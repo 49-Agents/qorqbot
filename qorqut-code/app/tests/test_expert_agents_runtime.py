@@ -443,9 +443,11 @@ class Fixture(unittest.TestCase):
 
     # -- the model and effort -----------------------------------------------------------------------------------------
 
-    def test_the_role_defaults_are_the_clients_own(self):
-        self.assertEqual(self.runtime.role_defaults("claude"), ("opus", "medium"))
-        self.assertEqual(self.runtime.role_defaults("codex"), ("gpt-6-luna", "high"))
+    def test_the_defaults_are_the_clients_own(self):
+        # The one rule the start and the options screen read: without a choice of its own, a row starts on Ordubashy's
+        # role defaults for its client.
+        self.assertEqual(self.runtime.option_defaults({"provider": "claude"}), ("opus", "medium"))
+        self.assertEqual(self.runtime.option_defaults({"provider": "codex"}), ("gpt-6-luna", "high"))
 
     def test_a_set_model_and_effort_reach_an_open_host_and_no_host_is_started_for_them(self):
         # No host: nothing is started, and the stored value applies at the next start.

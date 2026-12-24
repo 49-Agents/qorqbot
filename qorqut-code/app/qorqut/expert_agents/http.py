@@ -7,9 +7,10 @@ the store or the disk is touched. Nothing on this surface is a registered operat
 The session routes are the contract the expert agents screen is built against:
 
     GET  /classes                    the classes installed, the folders refused and the clients offered
-    GET  /sessions                   every session that is not archived, newest change first
+    GET  /sessions                   {sessions, groups}: every session that is not archived, newest change first, and the
+                                     classes the list is grouped by
     POST /sessions                   {class, provider?, name?} -> the row
-    POST /sessions/<id>              {name?, state?} -> the row
+    POST /sessions/<id>              {name?, state?, group?} -> the row
     POST /sessions/<id>/archive      the row, after its host is closed
     POST /sessions/<id>/seen         the row
 
@@ -33,7 +34,9 @@ start, as does a value set while the host is closed (the row's own values are wh
 
 The parts this drives are the ``SessionStore`` and the ``ExpertRuntime``, both supplied by ``service.build``: nothing
 here imports them, so a fake of each covers every route. ``start``/``stop`` run the runtime's ``tick`` on one service
-thread, started with the other service threads (``service/runtime.py``).
+thread, started with the other service threads (``service/runtime.py``), and with them the recording of the conversations
+those clients keep beside Qorqbot (``recording.py``), which runs on its own thread so that a first run over a large folder
+never holds a request.
 
 Every POST is counted as session work until it has written its result (``native_chat/session_work.py``), as the agent
 chat's are: the service's stop waits for it, and refuses a new one. A client that runs already is not counted: its host
@@ -48,6 +51,7 @@ import os
 import re
 import time
 import uuid
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread
@@ -68,6 +72,7 @@ from qorqut.transport.results import response
 from qorqut_system import private_files
 
 from . import history
+from .store import WORK_DIRECTORY, is_found
 
 LOG = logging.getLogger(__name__)
 MAX_BODY = 8 * 1024              # the session routes' bodies are a few short fields
@@ -88,28 +93,37 @@ class ExpertHttp:
 
     ``providers()`` is the service's own ``{"providers": [{id, name, ready}], "default_provider": ...}``
     (``service.py`` reads it from the existing client code); ``classes_root`` is ``<operations>/expert-agents``, whose
-    ``loaded-classes`` the class loader reads and whose parent is the operations root the file viewer serves."""
+    ``loaded-classes`` the class loader reads and whose parent is the operations root the file viewer serves.
+    ``recording`` is the part that keeps every conversation of that folder in the archive (``recording.py``); it is
+    started and stopped with this surface's own thread."""
 
-    def __init__(self, *, store, runtime, classes_root, providers, session_work=None):
+    def __init__(self, *, store, runtime, classes_root, providers, session_work=None, recording=None):
         self.store, self.runtime = store, runtime
         self.session_work = session_work or SessionWork()     # Chat's own in the service: its stop waits for what is counted
         self.classes_root, self.providers = Path(classes_root), providers
+        self.recording = recording
         self.stop_event, self.thread = Event(), None
         self.interval = TICK_SECONDS
 
     # ----- the service thread ----------------------------------------------------------------------------------------
 
     def start(self):
-        """Run the runtime's tick every ``interval`` seconds. Idempotent, as the other service threads are."""
+        """Run the runtime's tick every ``interval`` seconds and record the conversations beside it. Idempotent, as the
+        other service threads are."""
         if self.thread is not None and self.thread.is_alive():
             return
         self.stop_event.clear()
         self.thread = Thread(target=self._loop, name="qorqut-expert-agents", daemon=True)
         self.thread.start()
+        if self.recording is not None:
+            self.recording.start()
 
     def stop(self, timeout=5):
-        """Stop the tick and prove it stopped; a tick still running is an unproven drain."""
+        """Stop the tick and prove it stopped; a tick still running is an unproven drain. The recording stops with it: a
+        conversation it is capturing is finished, and no other one is started."""
         self.stop_event.set()
+        if self.recording is not None:
+            self.recording.stop(timeout)
         thread, self.thread = self.thread, None
         if thread is None:
             return
@@ -158,7 +172,7 @@ class ExpertHttp:
             if tail == ["classes"]:
                 return self._answer(await run(self._classes), request_id)
             if tail == ["sessions"]:
-                return self._answer({"sessions": await run(self._sessions)}, request_id)
+                return self._answer(await run(self._sessions), request_id)
             if len(tail) >= 3 and tail[0] == "sessions":
                 session_id, rest = tail[1], tail[2:]
                 if rest == ["chat"]:
@@ -186,12 +200,13 @@ class ExpertHttp:
             if provider not in PROVIDERS:
                 raise DomainError("validation_error", "provider must be claude or codex")
             name = _text(body["name"], "name", empty=True) if body.get("name") is not None else None
-            return self._answer(await self._change(partial(self.store.create, _text(body["class"], "class"), provider, name)), request_id)
+            return self._answer(await self._change(
+                partial(self._created, _text(body["class"], "class"), provider, name)), request_id)
         if len(tail) >= 2 and tail[0] == "sessions":
             session_id, rest = tail[1], tail[2:]
             if not rest:
                 body = await read_json(request, limit=MAX_BODY)
-                checked_fields(body, {"name", "state"})
+                checked_fields(body, {"name", "state", "group"})
 
                 def edit():
                     row = None
@@ -199,15 +214,17 @@ class ExpertHttp:
                         row = self.store.rename(session_id, _text(body["name"], "name", empty=True))
                     if "state" in body:
                         row = self.store.set_state(session_id, _text(body["state"], "state"))
-                    return row if row is not None else self.store.get(session_id)
+                    if "group" in body:
+                        row = self.store.set_group(session_id, body["group"])
+                    return self._present(row if row is not None else self.store.get(session_id))
                 return self._answer(await self._change(edit), request_id)
             if rest == ["archive"]:
                 def archive():
                     self.runtime.close(session_id)      # first: an archived session leaves nothing running behind it
-                    return self.store.archive(session_id)
+                    return self._present(self.store.archive(session_id))
                 return self._answer(await self._change(archive), request_id)
             if rest == ["seen"]:
-                return self._answer(await self._change(partial(self.store.mark_seen, session_id, _now())), request_id)
+                return self._answer(await self._change(partial(self._seen, session_id)), request_id)
             if rest == ["chat", "options"]:
                 return await self._change_options(request, session_id, request_id)
             if rest == ["chat", "messages"]:
@@ -230,11 +247,25 @@ class ExpertHttp:
                 "refused": list(refused), "providers": list(offered["providers"]),
                 "default_provider": offered["default_provider"]}
 
-    def _sessions(self) -> list:
-        """Every session that is not archived, newest change first, each with what the screen's row and dot read."""
+    def _sessions(self) -> dict:
+        """Every session that is not archived, newest change first, each with what the screen's row and dot read; and the
+        groups the list is drawn in, in the order the classes were loaded."""
         rows = [row for row in self.store.list(include_archived=False)]
         rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
-        return [self._present(row) for row in rows]
+        return {"sessions": [self._present(row) for row in rows], "groups": self._groups()}
+
+    def _groups(self) -> list:
+        """The classes this installation loaded, in the loader's own order: the list's group headers."""
+        valid, _refused = _classes_module().load(self.classes_root)
+        return [{"id": item.id, "title": item.title} for item in valid]
+
+    def _created(self, class_id, provider, name) -> dict:
+        """Create one session and answer the row the list will draw, not the store's own bare record."""
+        return self._present(self.store.create(class_id, provider, name))
+
+    def _seen(self, session_id) -> dict:
+        """Mark the newest reply seen and answer the row the screen draws, so its unread dot goes from this answer."""
+        return self._present(self.store.mark_seen(session_id, _now()))
 
     def _default_provider(self) -> str:
         offered = self.providers()
@@ -242,10 +273,14 @@ class ExpertHttp:
         return provider if provider in PROVIDERS else PROVIDERS[0]
 
     def _present(self, row, status=None) -> dict:
-        """One index row as the screen reads it: the store's own fields plus the attention dot and the session's state."""
+        """One row as the screen reads it: the store's own fields, the attention dot and the session's state, and what the
+        grouped list needs to draw it: where it came from, which group it belongs to, the name it reads as, its folder,
+        when it was last active, whether it may be moved, and which other client holds it now."""
         status = self._status(row["id"]) if status is None else status
         return {**row, "unread": _unread(row), "open": bool(status.get("open")),
-                "turn_running": bool(status.get("turn_running"))}
+                "turn_running": bool(status.get("turn_running")), "origin": "found" if is_found(row) else "own",
+                "group": _group_of(row), "display_name": _display_name(row), "folder": self._folder(row),
+                "active_at": _active_at(row), "movable": _movable(row), "elsewhere": self._elsewhere(row["id"])}
 
     def _status(self, session_id) -> dict:
         """What the runtime says about the session now; one it cannot read is a closed session, never an error page."""
@@ -255,6 +290,15 @@ class ExpertHttp:
             LOG.debug("The expert session status is unavailable for %s", session_id, exc_info=True)
             return {}
         return found if isinstance(found, dict) else {}
+
+    def _elsewhere(self, session_id) -> dict | None:
+        """The other client that holds the session's conversation now (``{app, busy}``), or None. A runtime that cannot
+        answer is one with no other client."""
+        try:
+            found = self.runtime.elsewhere(session_id)
+        except Exception:  # noqa: BLE001 - the row is drawn without it rather than failing the whole read
+            return None
+        return found if isinstance(found, dict) else None
 
     # ----- the model and effort --------------------------------------------------------------------------------------
 
@@ -266,28 +310,38 @@ class ExpertHttp:
         """The options view of one row: what is stored (``null`` = not set), the client's defaults for a field that is
         not, and whether a value set just now reached the session's open host."""
         client = _client(row)
-        default_model, default_effort = self._defaults(client)
+        default_model, default_effort = self._default_options(row)
         return {"client": client, "model": row.get("model"), "effort": row.get("effort"),
                 "default_model": default_model, "default_effort": default_effort, "applied": bool(applied)}
 
     def _models(self, session_id) -> dict:
-        """The models and efforts the session's client reports, and the model and effort it uses when nothing is chosen."""
-        from qorqut.managed_runtime import model_catalog
-        client = _client(self.store.get(session_id))
-        found = (model_catalog.catalog(client) or {}) if client in PROVIDERS else {}
-        return {"client": client, "models": found.get("models") or [],
-                "current": found.get("current") or dict(model_catalog.NO_CURRENT)}
+        """The models and efforts the session's client reports, and the model and effort it uses when nothing is chosen.
 
-    def _defaults(self, client) -> tuple:
-        """Ordubashy's role defaults for the session's client: what a session starts with when nothing is stored."""
-        if client not in PROVIDERS:
+        A conversation found on disk that has no model of its own runs on the model its transcript used last, so the pill
+        is told that model, by the same rule the start uses."""
+        from qorqut.managed_runtime import model_catalog
+        row = self.store.get(session_id)
+        client = _client(row)
+        found = (model_catalog.catalog(client) or {}) if client in PROVIDERS else {}
+        current = dict(found.get("current") or model_catalog.NO_CURRENT)
+        if is_found(row) and not row.get("model"):
+            model, _effort = self._default_options(row)
+            if model:
+                current["model"] = model
+        return {"client": client, "models": found.get("models") or [], "current": current}
+
+    def _default_options(self, row) -> tuple:
+        """The model and effort a session of this row starts with when nothing is stored, from the runtime's own rule:
+        the transcript's last model for a conversation found on disk, else the role's default."""
+        if _client(row) not in PROVIDERS:
             return None, None
         try:
-            found = self.runtime.role_defaults(client)
+            found = self.runtime.option_defaults(row)
         except Exception:  # noqa: BLE001 - a default that cannot be read is no default
             return None, None
         model, effort = found if isinstance(found, (tuple, list)) and len(found) == 2 else (None, None)
-        return model, effort
+        return (model if isinstance(model, str) and model else None,
+                effort if isinstance(effort, str) and effort else None)
 
     async def _change_options(self, request, session_id, request_id):
         """Store the owner's model and/or effort, hand a set value to an open host, and answer the options view."""
@@ -323,14 +377,18 @@ class ExpertHttp:
     # ----- chat routes -----------------------------------------------------------------------------------------------
 
     def _chat_state(self, session_id, limit=history.DEFAULT_PAGE) -> dict:
-        """The session and the newest page of its conversation, as the shared chat view reads them."""
+        """The session and the newest page of its conversation, as the shared chat view reads them.
+
+        A found conversation another client holds is shown from its own transcript, and reads as working while that client
+        answers it, so a conversation held elsewhere is followed live rather than read as idle."""
         row = self.store.get(session_id)
         status = self._status(session_id)
+        held = self._elsewhere(session_id)
         entries, older = self._entries(row, None, limit)
         return {"session": self._present(row, status), "state": "live" if status.get("open") else "offline",
-                "provider": row.get("provider"), "conversation_id": status.get("conversation_id") or row.get("conversation_id"),
-                "working": bool(status.get("turn_running")), "activity": status.get("activity"), "entries": entries,
-                "older": older}
+                "provider": _client(row), "conversation_id": status.get("conversation_id") or row.get("conversation_id"),
+                "working": bool(status.get("turn_running")) or bool(held and held.get("busy")),
+                "activity": status.get("activity"), "entries": entries, "older": older}
 
     def _older(self, session_id, before, limit=history.DEFAULT_PAGE) -> dict:
         """The page before the one the caller already holds."""
@@ -339,13 +397,21 @@ class ExpertHttp:
 
     def _entries(self, row, before, limit) -> tuple[list, int | None]:
         """One page of the session's conversation from the client's own transcript file."""
-        located = history.location(self._runtime_root(), row["uuid"])
-        client = located.get("client") or row.get("provider")
+        located = self._transcript(row)
+        client = located.get("client") or _client(row)
         if not located.get("path") or client not in PROVIDERS:
             return [], None
         found = history.read(client, located.get("conversation_id") or row.get("conversation_id"), located["path"],
                              before=before, limit=limit)
         return found["entries"], found["older"]
+
+    def _transcript(self, row) -> dict:
+        """Where the conversation is: the host's own record once a Qorqbot host wrote one, else the file a found
+        conversation lives in, which is how one another client holds is read at all."""
+        located = history.location(self._runtime_root(), row["uuid"])
+        if located.get("path") or not is_found(row):
+            return located
+        return {"client": _client(row), "conversation_id": row.get("conversation_id"), "path": row.get("path")}
 
     async def _message(self, request, session_id, request_id):
         """Open the session when it has none, then send the message; answers the chat state and the message's uuid."""
@@ -396,7 +462,9 @@ class ExpertHttp:
         return self._answer(await self._change(partial(self._save, session_id, key, name, b"".join(body))), request_id)
 
     def _save(self, session_id, key, name, data) -> dict:
-        """Save one attachment into ``work/<class>/<id>/uploads/`` and answer what the composer appends."""
+        """Save one attachment into the session's own uploads folder and answer what the composer appends: an own
+        session's is in its work folder, a found conversation's is ``<expert-agents>/uploads/<id>/``, because nothing is
+        written into the folder that conversation runs in."""
         uploads.validate(key, name, data)
         filename = re.sub(r"[%<>]", "_", name)      # what the existing uploads keep from a Markdown target
         folder = self._open_uploads(session_id)
@@ -413,7 +481,7 @@ class ExpertHttp:
             raise DomainError("file_unavailable", "The attachment could not be saved in the session's work folder") from error
         finally:
             folder.close()
-        path = Path(self.store.work_folder(session_id)) / UPLOAD_FOLDER / filename
+        path = self._uploads_folder(session_id) / filename
         try:
             relative = path.relative_to(self._operations()).as_posix()
         except ValueError:                      # a work folder outside this instance has no viewer link
@@ -423,13 +491,21 @@ class ExpertHttp:
                 "reference": f"[{escape_label(name)}](<{path}>)"}
 
     def _open_uploads(self, session_id):
-        """The session's ``uploads`` folder, created private inside its own work folder."""
-        folder = Path(self.store.work_folder(session_id)) / UPLOAD_FOLDER
+        """The session's ``uploads`` folder, created private."""
+        folder = self._uploads_folder(session_id)
         try:
             private_files.make_folder_path(folder, mode=0o700, parents=True)
             return private_files.open_folder(folder)
         except OSError as error:
             raise DomainError("file_unavailable", "The session's work folder is unavailable") from error
+
+    def _uploads_folder(self, session_id) -> Path:
+        """Where one session's attachments belong: its own work folder, or for a conversation found on disk the
+        installation's ``expert-agents/uploads/<id>/``."""
+        row = self.store.get(session_id)
+        if is_found(row):
+            return self.classes_root / UPLOAD_FOLDER / str(row["id"])
+        return Path(self.store.work_folder(session_id)) / UPLOAD_FOLDER
 
     async def _events(self, request, session_id):
         """Server-sent events: one ``changed`` event whenever anything about the session changed.
@@ -461,16 +537,20 @@ class ExpertHttp:
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     def _fingerprint(self, session_id) -> dict:
-        """Everything a chat page shows that can change without this process: the row, the host and the transcript."""
+        """Everything a chat page shows that can change without this process: the row, the host, the transcript and the
+        other client that holds the conversation. A held conversation's turn ends and its client closes without a byte
+        written, so without it the page keeps showing that turn and that client."""
         row = self.store.get(session_id)
         status = self._status(session_id)
-        located = history.location(self._runtime_root(), row["uuid"])
+        held = self._elsewhere(session_id)
+        located = self._transcript(row)
         try:
             info = os.stat(located["path"]) if located.get("path") else None
         except OSError:
             info = None
         return {"kind": "changed", "state": "live" if status.get("open") else "offline",
-                "working": bool(status.get("turn_running")), "activity": status.get("activity"), "session_state": row.get("state"),
+                "working": bool(status.get("turn_running")) or bool(held and held.get("busy")),
+                "elsewhere": held, "activity": status.get("activity"), "session_state": row.get("state"),
                 "updated_at": row.get("updated_at"), "unread": _unread(row),
                 "transcript": {"exists": info is not None, "size": info.st_size if info is not None else 0,
                                "mtime": info.st_mtime_ns if info is not None else 0}}
@@ -484,6 +564,14 @@ class ExpertHttp:
     def _runtime_root(self) -> Path:
         """Where each session's host state lives: ``<operations>/.runtime/expert-agents``."""
         return self._operations() / ".runtime" / "expert-agents"
+
+    def _folder(self, row) -> str:
+        """The session's work folder relative to the operations root, which is what the screen's file pane reads: an own
+        session's prepared folder, or the folder a found conversation ran in."""
+        if not is_found(row):
+            return f"expert-agents/{WORK_DIRECTORY}/{row['class']}/{row['id']}"
+        parts = _relative_parts(row.get("cwd"), self._operations())
+        return "/".join(parts) if parts is not None else str(row.get("cwd") or "")
 
     def _answer(self, data, request_id):
         result = response(OperationResult.ok(data, request_id=request_id))
@@ -516,9 +604,65 @@ def _text(value, field, *, empty=False):
 
 
 def _client(row):
-    """The session's own client, fixed at creation; None for one the installation cannot run."""
-    provider = row.get("provider")
+    """The session's own client, fixed at creation (or, for a conversation found on disk, the client that wrote it); None
+    for one the installation cannot run."""
+    provider = row.get("provider") or row.get("client")
     return provider if provider in PROVIDERS else None
+
+
+def _group_of(row):
+    """The class whose group the row is drawn in: an own session's class, or the class of the folder a found one ran in;
+    the class the owner moved it to; and null for the group of everything else."""
+    if not is_found(row):
+        return row.get("class")
+    return row.get("class") or row.get("group")
+
+
+def _display_name(row) -> str:
+    """The name a row reads as: the owner's, else the client's title (or the name it gave itself), else the first thing a
+    person typed in it, else Untitled."""
+    name = str(row.get("name") or "").strip()
+    if name:
+        return name
+    if is_found(row):
+        for field in ("title", "first_message"):
+            value = str(row.get(field) or "").strip()
+            if value:
+                return value
+    return "Untitled"
+
+
+def _active_at(row):
+    """The newest of the row's activity stamps, compared as instants: a transcript writes a shorter ISO form than the
+    store does, so their text is not compared."""
+    newest, newest_at = None, None
+    for value in (row.get("last_active_at"), row.get("last_reply_at"), row.get("created_at")):
+        instant = _instant(value)
+        if instant is not None and (newest_at is None or instant > newest_at):
+            newest, newest_at = value, instant
+    return newest
+
+
+def _instant(value):
+    """One ISO timestamp as an instant, or None when it is not one."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _movable(row) -> bool:
+    """Whether the owner may move the row to a class: only a conversation found in no class folder has a place to move
+    from and a group to choose."""
+    return is_found(row) and row.get("class") is None
+
+
+def _relative_parts(path, ancestor):
+    """The names below ``ancestor`` of ``path``, matched by ``samefile`` on the way up (``found.py``), or None."""
+    from . import found
+    return found.relative_parts(path, ancestor)
 
 
 def _who(row) -> str:

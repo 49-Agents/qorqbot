@@ -641,6 +641,17 @@ def open_files(pid):
     return found
 
 
+def opened_for_writing(pid, descriptor):
+    """Whether ``pid`` opened its ``descriptor``, a name that ``open_files`` gave, for writing. A descriptor that cannot be
+    read, or has closed by now, raises ``OSError``; macOS shows no descriptor table, so none is found there."""
+    if darwin():
+        return False
+    for line in Path(f'/proc/{int(pid)}/fdinfo/{descriptor}').read_text().splitlines():
+        if line.startswith('flags:'):
+            return bool(int(line.split()[1], 8) & os.O_ACCMODE)
+    return False
+
+
 
 
 

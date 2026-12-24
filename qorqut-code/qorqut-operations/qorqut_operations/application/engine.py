@@ -655,6 +655,8 @@ class Application:
                                      self.file_executor.execute(self, context, descriptor, plan, options, input_hash))
         if descriptor.external is not None and not needs_signoff:
             descriptor.external(context, plan)  # Slow provider calls never hold SQLite's write lock.
+        if descriptor.deliver is not None and not needs_signoff:
+            descriptor.deliver(context, plan)  # Delivery runs outside SQLite's write lock before the final receipt.
         with self.database.transaction() as uow:
             self.ensure_writes_open(uow)
             context = self._options_context(self.current_context(context, uow), options)

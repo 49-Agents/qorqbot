@@ -457,6 +457,11 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
 
 def _expert(name, defaults, overrides, registry, *, role_id, scope, resolve):
     if role_id == 'expert':
+        # The class's own map holds the mode each tool of its groups carries, from the tool's own declaration.
+        # Those are Global tools, and the message is the one fixed write; everything else is denied, whatever a role file
+        # or an override says.
+        if name != 'agents_message_send' and scope == 'global' and defaults.get(name) in ('allow', 'signoff'):
+            return PolicyDecision(defaults[name], 'expert_group_tool')
         return PolicyDecision('allow' if name == 'agents_message_send' and scope == 'global' else 'deny',
                               'expert_message_only')
 

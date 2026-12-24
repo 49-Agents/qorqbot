@@ -2,10 +2,15 @@
 // with the Journal's classes (css/notes.css) and the work folder with the Files tab's (css/agent-files.css); this tab's few
 // rules of its own are in css/expert-agents.css. The chat on the left belongs to another file: a click on a row calls
 // window.expertAgentsOpenChat?.(session), and leaving the tab calls window.expertAgentsCloseChat?.().
+//
+// The list is grouped by the class of a session, in the order `GET /sessions` gives its `groups`, then the group of
+// everything without a loaded class. A group header folds and unfolds, shows how many sessions it holds and starts a new
+// one of that class. A conversation Qorqbot found on disk that sits in no class folder may be dragged to another group.
 const XA_ENDPOINT = '/root/expert-agents';
-const XA_WORK_ROOT = 'expert-agents/work';
-const XA_POLL_MS = 10000;              // GET /sessions again while the tab stays mounted
+const XA_POLL_MS = 3000;               // GET /sessions again while the tab stays mounted
 const XA_SELECTED_KEY = 'expert-agents:selected';
+const XA_FOLDED_KEY = 'qorqut.expertAgents.folded';   // the folded groups, by class id ("" is the group of everything else)
+const XA_CLICK_MS = 500;               // a second click on the same row within this starts its rename
 // The two draggable dividers of the tab: the session list's width, and the work folder's tree width (that one is
 // kept by the Explorer's own list/reader split). Each area keeps a minimum width while the other gives way.
 const XA_NAV_W = 220, XA_NAV_MIN = 160, XA_WORK_MIN = 240, XA_NAV_KEY = 'qorqut.expertAgents.navWidth';
@@ -21,25 +26,82 @@ T_VIEW_ICON.expert_agents = aicon('zap', 'currentColor', 20);
 // task derives from its own input. The owner's state is never given to the model.
 function xaStateLabel(state) { return T_LABEL[state] || state; }
 function xaStateMenu() { return T_STATES.filter(state => state !== 'needs_input'); }
-// The row as the nav draws it. A session the model has not named yet reads as Untitled, as an untitled page does.
+
+// One instant as a number, for an order: a transcript writes a shorter ISO form than the session store does.
+function expertAgentsActiveAt(value) {
+  const at = Date.parse(String(value ?? ''));
+  return Number.isFinite(at) ? at : 0;
+}
+// The day a session was last active, in the three letters the owner reads: "15 Dec".
+function expertAgentsShortDate(value) {
+  const at = expertAgentsActiveAt(value);
+  if (!at) return '';
+  const date = new Date(at);
+  try {
+    return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short',
+      timeZone: typeof SJ_ZONE === 'string' ? SJ_ZONE : undefined }).format(date);
+  } catch (_) { return date.toISOString().slice(0, 10); }
+}
+// The row as the nav draws it. It reads as the owner's name, else the client's own name for the conversation, else the
+// first thing a person typed in it, else Untitled; its second line is the summary, or else the day it was last active,
+// followed by where another client holds it now.
 function expertAgentsRowModel(row) {
-  const name = String(row?.name || '').trim(), summary = String(row?.summary || '').replace(/\s+/g, ' ').trim();
-  return {id: String(row?.id || ''), classId: String(row?.class || ''), name: name || 'Untitled', summary,
-    state: T_LABEL[row?.state] ? row.state : T_ORDER[0], unread: row?.unread === true};
+  const name = String(row?.display_name || row?.name || '').trim();
+  const summary = String(row?.summary || '').replace(/\s+/g, ' ').trim();
+  const elsewhere = row?.elsewhere && typeof row.elsewhere === 'object' && row.elsewhere.app
+    ? { app: row.elsewhere.app === 'claude-app' ? 'claude-app' : 'terminal', busy: row.elsewhere.busy === true } : null;
+  const away = elsewhere ? (elsewhere.app === 'claude-app' ? ' · open in Claude app' : ' · open in terminal') : '';
+  const date = expertAgentsShortDate(row?.active_at);
+  return {id: String(row?.id || ''), classId: String(row?.class || ''),
+    groupId: row?.group === null || row?.group === undefined ? '' : String(row.group), name: name || 'Untitled', summary,
+    second: (summary || date) + away, state: T_LABEL[row?.state] ? row.state : T_ORDER[0], unread: row?.unread === true,
+    movable: row?.movable === true, elsewhere, folder: String(row?.folder || ''),
+    activeAt: expertAgentsActiveAt(row?.active_at)};
 }
-function expertAgentsBallNext(state) {
-  const index = T_ORDER.indexOf(state);
-  return index < 0 ? T_ORDER[0] : T_ORDER[(index + 1) % T_ORDER.length];
+// The list as the groups draw it: the loaded classes in their own order, then the group of everything else, and each
+// group's rows newest active first. A class with no session keeps its header; the last group exists only when it holds one.
+function expertAgentsGroupList(answer, sessions) {
+  const declared = (Array.isArray(answer?.groups) ? answer.groups : [])
+    .map(group => ({id: String(group?.id || ''), title: String(group?.title || group?.id || ''), other: false, rows: []}))
+    .filter(group => group.id);
+  const known = new Map(declared.map(group => [group.id, group]));
+  const other = {id: '', title: 'Other', other: true, rows: []};
+  for (const row of sessions || []) {
+    const model = expertAgentsRowModel(row);
+    (known.get(model.groupId) || other).rows.push(model);
+  }
+  for (const group of [...declared, other]) {
+    group.rows.sort((a, b) => b.activeAt - a.activeAt || String(a.id).localeCompare(String(b.id)));
+  }
+  return [...declared, other].filter(group => !group.other || group.rows.length);
 }
-// What each save sends: the state ball's value, the owner's name, and a new chat's class with only the choices he made.
+// The groups the owner has folded, by class id: a group stays folded when the tab is left and opened again.
+function expertAgentsFolded() {
+  try {
+    const saved = JSON.parse((typeof localStorage === 'undefined' ? null : localStorage.getItem(XA_FOLDED_KEY)) || '[]');
+    return new Set(Array.isArray(saved) ? saved.map(String) : []);
+  } catch (_) { return new Set(); }
+}
+function expertAgentsSaveFolded(folded) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(XA_FOLDED_KEY, JSON.stringify([...folded]));
+  } catch (_) { /* The tab works without storage; the fold then lasts for this visit. */ }
+}
+// What each save sends: the state ball's value, the owner's name, a new chat's class with only the choices he made, and
+// the class a found conversation is moved to (null puts it back among the ungrouped ones).
 function expertAgentsStateBody(state) { return {state}; }
 function expertAgentsNameBody(name) { return {name: String(name ?? '').trim()}; }
+function expertAgentsGroupBody(group) { return {group: group === null || group === undefined || group === '' ? null : String(group)}; }
 function expertAgentsCreateBody({classId, provider = '', name = ''} = {}) {
   const body = {class: String(classId || '')};
   if (provider) body.provider = String(provider);
   const chosen = String(name || '').trim();
   if (chosen) body.name = chosen;
   return body;
+}
+function expertAgentsBallNext(state) {
+  const index = T_ORDER.indexOf(state);
+  return index < 0 ? T_ORDER[0] : T_ORDER[(index + 1) % T_ORDER.length];
 }
 
 // The session list's divider: pointer drag, arrow keys, double-click (or Home/Escape) to reset, a width kept in
@@ -56,7 +118,6 @@ function expertAgentsNavSplit(layout, side) {
   layout.appendChild(handle);
   let width = null;
   try { const saved = Number.parseFloat(localStorage.getItem(XA_NAV_KEY)); if (Number.isFinite(saved) && saved > 0) width = saved; } catch (_) { /* Works without storage. */ }
-  // Never wider than the work folder it leaves: the same shape as the Explorer's split.
   const bounds = () => {
     const total = layout.clientWidth || 0, min = XA_NAV_MIN;
     return {min, max: Math.max(min, total - XA_WORK_MIN)};
@@ -102,10 +163,12 @@ function expertAgentsMount(p) {
   const host = $('#agpad-body', p.el);
   if (!host) return;
   host.classList.add('xagents-host');
-  const s = {sessions: [], selected: ls(XA_SELECTED_KEY) || '', loading: true, error: '',
-    polledAt: 0, generation: 0, restored: false, files: null, dead: false};
+  const s = {sessions: [], groups: [], selected: ls(XA_SELECTED_KEY) || '', loading: true, error: '', signature: '',
+    polledAt: 0, generation: 0, restored: false, files: null, dead: false, renaming: null, lastClick: null, drag: null,
+    pendingPaint: false};
   p.expertAgentsState = s;
   xaScreen = s;
+  const folded = expertAgentsFolded();
   const shell = document.createElement('section');
   shell.className = 'xagents';
   shell.setAttribute('aria-label', 'Expert agents');
@@ -126,45 +189,164 @@ function expertAgentsMount(p) {
   const sessionById = id => s.sessions.find(row => String(row.id) === String(id)) || null;
 
   // ---- the nav
-  function rowHtml(row) {
-    const model = expertAgentsRowModel(row), chosen = model.id === s.selected, label = xaStateLabel(model.state);
-    return `<div class="ntrow xa-row${chosen ? ' on' : ''}" data-id="${esc(model.id)}" aria-current="${chosen}"${model.unread ? ' data-unread="true"' : ''}>
+  const escapeAttribute = value => String(value ?? '').replace(/["\\]/g, '\\$&');
+  function activeKey() {
+    const active = document.activeElement;
+    if (!active || !list.contains(active)) return '';
+    if (active.classList.contains('xa-namein')) return 'rename';
+    const ball = active.closest?.('[data-ball]');
+    if (ball) return 'ball:' + ball.dataset.ball;
+    const add = active.closest?.('[data-group-new]');
+    if (add) return 'new:' + add.dataset.groupNew;
+    const header = active.closest?.('[data-group]');
+    return header ? 'group:' + header.dataset.group : '';
+  }
+  function restoreActive(key) {
+    if (!key) return;
+    if (key === 'rename') {
+      const input = list.querySelector('.xa-namein');
+      if (input) focusRename(input);
+      return;
+    }
+    const [kind, value] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+    const selector = kind === 'ball' ? `[data-ball="${escapeAttribute(value)}"]`
+      : kind === 'new' ? `[data-group-new="${escapeAttribute(value)}"]`
+        : `[data-group="${escapeAttribute(value)}"]`;
+    list.querySelector(selector)?.focus({ preventScroll: true });
+  }
+  function focusRename(input) {
+    input.focus({ preventScroll: true });
+    try { input.setSelectionRange(s.renaming?.start ?? 0, s.renaming?.end ?? input.value.length); } catch (_) { /* A field without a selection is still usable. */ }
+  }
+  function rowHtml(model) {
+    const chosen = model.id === s.selected, label = xaStateLabel(model.state);
+    const renaming = s.renaming && s.renaming.id === model.id;
+    const title = renaming
+      ? `<input class="ntrttl-in xa-namein" type="text" aria-label="Session name" autocomplete="off" spellcheck="false" placeholder="${esc(model.name)}" value="${esc(s.renaming.value)}">`
+      : `<span class="ntrttl">${esc(model.name)}</span>`;
+    return `<div class="ntrow xa-row${chosen ? ' on' : ''}${model.movable ? ' xa-movable' : ''}" data-id="${esc(model.id)}" aria-current="${chosen}"${model.unread ? ' data-unread="true"' : ''}${model.movable ? ' draggable="true"' : ''}>
       <button class="ball ${esc(model.state)}" type="button" data-ball="${esc(model.id)}" title="Status: ${esc(label)}. Click to change it; right-click for all states." aria-label="Status: ${esc(label)}. Click to change it."><span class="core"></span></button>
-      <span class="xa-text"><span class="ntrttl">${esc(model.name)}</span><span class="xa-sum">${esc(model.summary)}</span></span>
+      <span class="xa-text">${title}<span class="xa-sum">${esc(model.second)}</span></span>
     </div>`;
   }
+  function groupHtml(group) {
+    const open = !folded.has(group.id), unread = group.rows.some(row => row.unread);
+    return `<div class="ntgroup xa-group" role="button" tabindex="0" data-group="${esc(group.id)}" aria-expanded="${open}"${!open && unread ? ' data-unread="true"' : ''}>
+        <span class="xa-gchev${open ? ' open' : ''}">${agentFilesIcon('chevron')}</span>
+        <span class="xa-gtitle">${esc(group.title)}</span>
+        <span class="xa-gcount">${group.rows.length}</span>
+        <button class="xa-gnew" type="button" data-group-new="${esc(group.id)}" title="New chat in ${esc(group.title)}" aria-label="New chat in ${esc(group.title)}">${ICO_PLUS}</button>
+      </div>` + (open ? group.rows.map(rowHtml).join('') : '');
+  }
   function paintNav() {
-    const focused = list.contains(document.activeElement) ? document.activeElement.closest('[data-id]')?.dataset.id || '' : '';
-    const scroll = list.scrollTop;
+    const active = activeKey(), scroll = list.scrollTop;
     if (s.error) list.innerHTML = `<div class="ntfaint ntfaint-pad">${esc(s.error)}</div>`;
     else if (s.loading) list.innerHTML = '<div class="ntfaint ntfaint-pad">Loading sessions…</div>';
-    else if (!s.sessions.length) list.innerHTML = '<div class="ntfaint ntfaint-pad">No sessions yet.</div>';
-    else list.innerHTML = s.sessions.map(rowHtml).join('');
+    else {
+      const groups = expertAgentsGroupList({ groups: s.groups }, s.sessions);
+      list.innerHTML = groups.length ? groups.map(groupHtml).join('')
+        : '<div class="ntfaint ntfaint-pad">No sessions yet.</div>';
+    }
     foot.textContent = s.loading || s.error ? '' : `${s.sessions.length} ${s.sessions.length === 1 ? 'session' : 'sessions'}`;
     list.scrollTop = scroll;
-    const again = focused && [...list.querySelectorAll('[data-id]')].find(row => row.dataset.id === focused);
-    if (again) again.focus({ preventScroll: true });
+    wireRename();
+    restoreActive(active);
+  }
+  // The field an in-place rename is typed in is drawn from the rename state, so a save or a repaint never destroys what is
+  // being typed: the same field comes back with the text, the caret and the focus it had.
+  function wireRename() {
+    const input = list.querySelector('.xa-namein');
+    if (!input) return;
+    input.oninput = () => {
+      if (!s.renaming) return;
+      s.renaming.value = input.value;
+      s.renaming.start = input.selectionStart ?? 0;
+      s.renaming.end = input.selectionEnd ?? 0;
+    };
+    input.onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void finishRename(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void finishRename(false); }
+    };
+    input.onblur = () => {
+      // A repaint takes this field out of the document; the same field comes back with the caret from the rename state,
+      // so that blur is not the owner leaving it. Only a still-connected field saves.
+      const id = s.renaming?.id;
+      queueMicrotask(() => {
+        if (!input.isConnected) {
+          const again = list.querySelector('.xa-namein');
+          if (again && s.renaming) focusRename(again);
+          return;
+        }
+        if (!s.renaming || s.renaming.id !== id) return;
+        void finishRename(true);                          // leaving the field saves, as leaving it always has
+      });
+    };
+    input.onclick = event => event.stopPropagation();
+  }
+  function startRename(id) {
+    const row = sessionById(id);
+    if (!row) return;
+    const value = String(row.name || '');
+    s.renaming = {id: String(id), value, start: 0, end: value.length};
+    paintNav();
+    const input = list.querySelector('.xa-namein');
+    if (input) focusRename(input);                     // the field starts focused, with the whole name selected
+  }
+  async function finishRename(save) {
+    const state = s.renaming, row = state && sessionById(state.id);
+    if (!state) return;
+    const input = list.querySelector('.xa-namein');
+    const value = String(input ? input.value : state.value ?? '').trim();
+    s.renaming = null;
+    paintNav();
+    if (!save || !row || value === String(row.name || '').trim()) return;
+    try {
+      const answer = coreData(await post(`${XA_ENDPOINT}/sessions/${encodeURIComponent(state.id)}`, expertAgentsNameBody(value)));
+      if (!live()) return;
+      const current = sessionById(state.id);
+      if (current && answer) { current.name = String(answer.name ?? value); current.display_name = answer.display_name || current.display_name; }
+      s.signature = '';
+      paintNav();
+      paintWork();
+    } catch (error) {
+      if (live()) toast(uiFailure(error));
+    }
+  }
+  function toggleFold(id) {
+    const key = String(id ?? '');
+    if (folded.has(key)) folded.delete(key); else folded.add(key);
+    expertAgentsSaveFolded(folded);
+    paintNav();
   }
   async function load() {
     const generation = ++s.generation;
     s.polledAt = Date.now();
+    let data;
     try {
-      const data = coreData(await api(`${XA_ENDPOINT}/sessions`));
-      if (!live() || generation !== s.generation) return;
-      s.sessions = Array.isArray(data.sessions) ? data.sessions : [];
-      s.loading = false;
-      s.error = '';
-      if (s.selected && !sessionById(s.selected)) { s.selected = ''; ls(XA_SELECTED_KEY, ''); }
-      paintNav();
-      restoreOpen();
-      paintWork();
-      return;
+      data = coreData(await api(`${XA_ENDPOINT}/sessions`));
     } catch (error) {
       if (!live() || generation !== s.generation) return;
       s.loading = false;
       s.error = uiFailure(error, { load: true });
+      paintNav();
+      paintWork();
+      return;
     }
+    if (!live() || generation !== s.generation) return;
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    const groups = Array.isArray(data.groups) ? data.groups : [];
+    const signature = JSON.stringify([sessions, groups]);
+    s.loading = false;
+    s.error = '';
+    if (signature === s.signature) return;             // the same answer as last time: nothing is repainted
+    s.signature = signature;
+    s.sessions = sessions;
+    s.groups = groups;
+    if (s.selected && !sessionById(s.selected)) { s.selected = ''; ls(XA_SELECTED_KEY, ''); }
+    // A drag is never cut short by an answer: the rows it moves are painted when it ends.
+    if (s.drag) { s.pendingPaint = true; return; }
     paintNav();
+    restoreOpen();
     paintWork();
   }
   // The session this tab showed last opens again when the owner returns to it.
@@ -204,34 +386,30 @@ function expertAgentsMount(p) {
     dropdown(ball, xaStateMenu().map(state => ({ value: state, label: xaStateLabel(state) })),
       value => setState(model.id, value), model.state);
   }
-  function renameFlow(session) {
-    const model = expertAgentsRowModel(session);
-    modal({
-      title: 'Rename session', width: 420,
-      body: `<input id="xa-namein" class="inp" type="text" value="${esc(String(session.name || ''))}" placeholder="Untitled" autocomplete="off" spellcheck="false">`,
-      onOpen: el => el.querySelector('#xa-namein')?.select(),
-      actions: [
-        { label: 'Cancel', onClick: close => close() },
-        { label: 'Save', primary: true, onClick: async (close, el) => {
-          const name = el.querySelector('#xa-namein')?.value ?? '';
-          close();
-          try {
-            const answer = coreData(await post(`${XA_ENDPOINT}/sessions/${encodeURIComponent(model.id)}`, expertAgentsNameBody(name)));
-            if (!live()) return;
-            const current = sessionById(model.id);
-            if (current) current.name = String(answer?.name ?? name).trim();
-            paintNav();
-            paintWork();
-          } catch (error) { toast(uiFailure(error)); }
-        } },
-      ],
-    });
-    const input = document.getElementById('xa-namein');
-    if (input) input.onkeydown = event => {
-      if (event.key !== 'Enter') return;
-      event.preventDefault();
-      document.querySelector('.modal .mfoot .primary')?.click();
-    };
+  // The classes this conversation may be moved to, as the context menu names them: the keyboard's and the phone's way
+  // to a group, where a row cannot be dragged.
+  function moveItems(model) {
+    if (!model.movable) return [];
+    const offered = [...s.groups.map(group => ({group: String(group.id), title: String(group.title || group.id)})),
+      {group: '', title: 'Other'}];
+    return offered.filter(option => option.group !== model.groupId).map(option => ({
+      label: 'Move to ' + option.title, icon: agentFilesIcon('folder'),
+      onClick: () => void moveTo(model.id, option.group)}));
+  }
+  async function moveTo(id, group) {
+    const row = sessionById(id);
+    if (!row || String(row.group ?? '') === String(group ?? '')) return;
+    try {
+      const answer = coreData(await post(`${XA_ENDPOINT}/sessions/${encodeURIComponent(id)}`, expertAgentsGroupBody(group)));
+      if (!live()) return;
+      const current = sessionById(id);
+      if (current) { current.group = answer?.group ?? null; current.movable = answer?.movable === true; }
+      s.signature = '';                                // the next answer paints the list again, moved
+      paintNav();
+      paintWork();
+    } catch (error) {
+      if (live()) toast(uiFailure(error));
+    }
   }
   function archiveFlow(session) {
     const model = expertAgentsRowModel(session);
@@ -258,7 +436,7 @@ function expertAgentsMount(p) {
       ],
     });
   }
-  async function newChat() {
+  async function newChat(preferred = '') {
     let classes;
     try { classes = coreData(await api(`${XA_ENDPOINT}/classes`)); }
     catch (error) { toast(uiFailure(error, { load: true })); return; }
@@ -266,13 +444,15 @@ function expertAgentsMount(p) {
     const offered = Array.isArray(classes?.classes) ? classes.classes : [];
     if (!offered.length) { toast('No class is loaded for expert agents yet.'); return; }
     const providers = Array.isArray(classes?.providers) ? classes.providers : [];
-    // The provider the owner uses for Ordubashy is preselected; the class and the optional name are his to choose.
+    // The group's own class is chosen when the owner starts from its +, else the first one; the provider the owner uses
+    // for Ordubashy is preselected, and the name is his to give.
+    const start = offered.some(item => String(item.id) === String(preferred)) ? String(preferred) : String(offered[0]?.id || '');
     const chosen = String(classes?.default_provider || providers[0]?.id || '');
     modal({
       title: 'New chat', width: 460,
       body: `<div class="xa-form">
         <label class="xa-field"><span>Class</span><select id="xa-classin" class="inp">${offered.map(item =>
-          `<option value="${esc(item.id)}">${esc(item.title || item.id)}</option>`).join('')}</select></label>
+          `<option value="${esc(item.id)}"${String(item.id) === start ? ' selected' : ''}>${esc(item.title || item.id)}</option>`).join('')}</select></label>
         ${providers.length ? `<label class="xa-field"><span>Provider</span><select id="xa-providerin" class="inp">${providers.map(item =>
           `<option value="${esc(item.id)}"${item.id === chosen ? ' selected' : ''}>${esc(item.name || item.id)}${item.ready === false ? ' (not ready)' : ''}</option>`).join('')}</select></label>` : ''}
         <label class="xa-field"><span>Name <small>(optional)</small></span><input id="xa-newin" class="inp" type="text" placeholder="The session names itself" autocomplete="off" spellcheck="false"></label>
@@ -296,10 +476,28 @@ function expertAgentsMount(p) {
     });
   }
   list.addEventListener('click', event => {
+    if (event.target.closest?.('.xa-namein')) return;
+    const add = event.target.closest?.('[data-group-new]');
+    if (add) { event.stopPropagation(); void newChat(add.dataset.groupNew); return; }
     const ball = event.target.closest?.('[data-ball]');
     if (ball) { event.stopPropagation(); const session = sessionById(ball.dataset.ball); if (session) setState(session.id, expertAgentsBallNext(expertAgentsRowModel(session).state)); return; }
+    const header = event.target.closest?.('[data-group]');
+    if (header) { toggleFold(header.dataset.group); return; }
     const row = event.target.closest?.('[data-id]');
-    if (row && list.contains(row)) select(row.dataset.id);
+    if (!row || !list.contains(row)) return;
+    const id = row.dataset.id, now = Date.now(), last = s.lastClick;
+    s.lastClick = {id, at: now};
+    // A click selects; the second click of a double-click renames in its row. The row is tracked by id because the
+    // selection repaints the list, so the browser's own dblclick may land on a row that no longer exists.
+    if (last && last.id === id && now - last.at < XA_CLICK_MS) { startRename(id); return; }
+    select(id);
+  });
+  list.addEventListener('keydown', event => {
+    const header = event.target.closest?.('[data-group]');
+    if (!header || event.target.closest?.('[data-group-new]')) return;
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    toggleFold(header.dataset.group);
   });
   list.addEventListener('contextmenu', event => {
     const ball = event.target.closest?.('[data-ball]');
@@ -307,12 +505,61 @@ function expertAgentsMount(p) {
     if (!session) return;
     event.preventDefault();
     if (ball) { stateMenu(ball, session); return; }
+    const model = expertAgentsRowModel(session);
     ctxMenu(event.clientX, event.clientY, [
-      { label: 'Rename', icon: ICO_PENCIL, onClick: () => renameFlow(session) },
+      { label: 'Rename', icon: ICO_PENCIL, onClick: () => startRename(model.id) },
+      ...moveItems(model),
       { label: 'Archive', icon: aicon('archive', 'currentColor', 16), onClick: () => archiveFlow(session) },
     ]);
   });
-  shell.querySelector('#xa-new').onclick = () => newChat();
+  // A row Qorqbot may move is dragged onto another group's header or rows; the class it lands on is what is saved.
+  const sameGroup = (id, group) => String(sessionById(id)?.group ?? '') === String(group ?? '');
+  // The header a drop lands on: the one under the pointer, or the one of the row it was dropped on.
+  function dropHeader(event) {
+    const under = event.target.closest?.('[data-group], [data-id]');
+    if (!under) return null;
+    if (under.hasAttribute('data-group')) return under;
+    const group = String(sessionById(under.dataset.id)?.group ?? '');
+    return [...list.querySelectorAll('.xa-group')].find(node => node.dataset.group === group) || null;
+  }
+  const clearDrop = () => { for (const node of list.querySelectorAll('.xa-drop')) node.classList.remove('xa-drop'); };
+  function endDrag() {
+    clearDrop();
+    for (const node of list.querySelectorAll('.dragging')) node.classList.remove('dragging');
+    s.drag = null;
+    if (s.pendingPaint) { s.pendingPaint = false; paintNav(); paintWork(); }
+  }
+  list.addEventListener('dragstart', event => {
+    const row = event.target.closest?.('[data-id][draggable="true"]');
+    if (!row) { event.preventDefault(); return; }
+    s.drag = {id: row.dataset.id};
+    try { event.dataTransfer.setData('text/plain', row.dataset.id); event.dataTransfer.effectAllowed = 'move'; } catch (_) { /* The row is still the drag's own. */ }
+    row.classList.add('dragging');
+  });
+  list.addEventListener('dragover', event => {
+    if (!s.drag) return;
+    const header = dropHeader(event);
+    if (!header || sameGroup(s.drag.id, header.dataset.group)) return;
+    event.preventDefault();
+    try { event.dataTransfer.dropEffect = 'move'; } catch (_) { /* A drop is still taken. */ }
+    clearDrop();
+    header.classList.add('xa-drop');
+  });
+  list.addEventListener('dragleave', event => {
+    const header = dropHeader(event);
+    if (header && !header.contains(event.relatedTarget)) header.classList.remove('xa-drop');
+  });
+  list.addEventListener('drop', event => {
+    if (!s.drag) return;
+    const header = dropHeader(event);
+    if (!header) return;
+    event.preventDefault();
+    const id = s.drag.id, group = header.dataset.group;
+    endDrag();
+    void moveTo(id, group);
+  });
+  list.addEventListener('dragend', endDrag);
+  shell.querySelector('#xa-new').onclick = () => void newChat();
 
   // ---- the work folder
   function emptyWork() {
@@ -332,7 +579,13 @@ function expertAgentsMount(p) {
       work.replaceChildren(emptyWork());
       return;
     }
-    const model = expertAgentsRowModel(session), root = `${XA_WORK_ROOT}/${model.classId}/${model.id}`;
+    const model = expertAgentsRowModel(session), root = model.folder;
+    if (!root) {
+      s.files?.dispose?.();
+      s.files = null;
+      work.replaceChildren(emptyWork());
+      return;
+    }
     if (s.files?.root === root) { s.files.setTitle(model.name); return; }
     s.files?.dispose?.();
     s.files = mountFiles(root, model.name);

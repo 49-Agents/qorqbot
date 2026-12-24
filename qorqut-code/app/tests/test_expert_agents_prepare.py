@@ -79,11 +79,8 @@ class Prepared(unittest.TestCase):
         self.assertIs(claude["enableAllProjectMcpServers"], False)
         codex = json.loads((self.work / ".codex/hooks.json").read_text())
         self.assertIn(expected, codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
-        # The same hook keeps the conversation at the end of each turn and of the session, in both clients.
         for hooks in (claude["hooks"], codex["hooks"]):
-            self.assertEqual(sorted(hooks), ["SessionEnd", "Stop", "UserPromptSubmit"])
-            for event in ("Stop", "SessionEnd"):
-                self.assertIn(expected, hooks[event][0]["hooks"][0]["command"])
+            self.assertEqual(sorted(hooks), ["UserPromptSubmit"])
 
     def test_the_allow_list_follows_the_class_web_grant(self):
         self.prepare(class_def(web="full"))
@@ -159,7 +156,7 @@ class Prepared(unittest.TestCase):
             self.assertIn("only when the owner asks you to in this conversation", filled)
             self.assertIn("never on your own initiative", filled)
             self.assertIn("only after the owner approves them", filled)
-            self.assertIn("with a later owner message", filled)
+            self.assertIn("directly in the named session", filled)
 
     def test_every_other_file_in_the_folder_is_left_alone(self):
         session_md = self.work / "SESSION.md"

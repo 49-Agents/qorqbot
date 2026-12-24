@@ -461,6 +461,17 @@ class OpenFileTable(Started):
         self.assertEqual(len(found), 1)
         self.assertEqual((found[0].device, found[0].inode), (os.stat(root / "held").st_dev, os.stat(root / "held").st_ino))
 
+    def test_a_file_opened_for_writing_is_told_from_one_that_is_only_read(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root)
+        mac = sys.platform == "darwin"          # it shows no descriptor table, so nothing is found there
+        for mode, writes in (("w", True), ("r", False), ("a", True), ("r+", True)):
+            with self.subTest(mode), (root / "held").open(mode) as held:
+                self.assertIs(processes.opened_for_writing(os.getpid(), str(held.fileno())), writes and not mac)
+        if not mac:
+            with self.assertRaises(OSError):
+                processes.opened_for_writing(os.getpid(), "1000000")
+
 
 
 @unittest.skipIf(WINDOWS, "the first Windows version does not scan for the processes of a folder")

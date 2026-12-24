@@ -12,7 +12,7 @@ const kinds={
   // A listed Signoff carries the input form, not a queue row's ``asks``: a question, and a brief (owner_brief.py brief_submit).
   question:(id,n)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question'}},n),
   brief:(id,n)=>sig(id,{category:'input_request',operation_name:'brief_submit',input:{kind:'request'}},n)};
-function rig(list){
+function rig(list,extra={}){
   let rows=list;const posts=[],urls=[],opened=[],viewed=new Set(),state={handles:[]};
   const key=s=>`signoff:${s.id}:1:h${s.id}`;
   const queue=()=>({items:rows.filter(s=>!viewed.has(key(s))).map(s=>({id:key(s),kind:'signoff',signoff_id:s.id,viewed_ids:[key(s)]}))});
@@ -31,7 +31,7 @@ function rig(list){
       createElement:()=>({listeners:{},addEventListener(t,fn){this.listeners[t]=fn;}})},window:{addEventListener(){},focusExpansion},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
     api:async url=>url.startsWith('/root/signoffs')?{items:rows.map(s=>({...s})),next_cursor:null}:queue(),
     post:async(url,change)=>{urls.push(url);posts.push(JSON.parse(JSON.stringify(change)));(change.viewed||[]).forEach(id=>viewed.add(id));(change.unviewed||[]).forEach(id=>viewed.delete(id));return queue();},
-    AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,toast(){},Date,Promise,Map,Set};
+    AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,toast(){},Date,Promise,Map,Set,...extra};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
   const opener=(item,hooks)=>{opened.push(item.id);const handle=makeSurface(item.title);state.handles.push({handle,hooks});return handle;};
   const dispose=context.queue.mountSignoffs(host,null,opener);
@@ -329,6 +329,23 @@ test('a message or email row has an Approve button for hover; other kinds have n
   await r.click({signoffGroup:'browser'});
   assert.doesNotMatch(r.list().box.innerHTML,/data-approve-id|focus-queue-approve/);
   r.dispose();
+});
+
+test('a brief row has an accent Copy for Expert button for the owner; it copies the card\'s instruction and opens nothing', async()=>{
+  const copied=[],toasts=[],owner={principal_kind:'human',is_owner:true};
+  const extra={sgExpertBriefLine:s=>`Read brief ${s.id}`,state:{session:owner},toast:m=>toasts.push(m),
+    navigator:{clipboard:{writeText:async text=>{copied.push(text);}}}};
+  const r=rig([kinds.brief('br1',10),kinds.brief('br2',20)],extra);await tick();await tick();
+  await r.click({signoffGroup:'brief'});
+  assert.match(r.list().box.innerHTML,/class="focus-queue-approve focus-queue-copy" data-approve-id="br1" data-row-action="copy"[^>]*>Copy for Expert<\/button>/);
+  r.list().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:'br1',rowAction:'copy'}}:null}});await tick();
+  assert.deepEqual(copied,['Read brief br1']);assert.deepEqual(toasts,['Copied for Expert.']);
+  assert.deepEqual(r.opened,[],'copying does not open the brief');assert.ok(!r.urls.some(url=>url.includes('br1')),'nor decide it');
+  r.dispose();
+  const other=rig([kinds.brief('br1',10),kinds.brief('br2',20)],{...extra,state:{session:{...owner,is_owner:false}}});await tick();await tick();
+  await other.click({signoffGroup:'brief'});
+  assert.doesNotMatch(other.list().box.innerHTML,/focus-queue-copy/,'only the owner gets the button, as on the card');
+  other.dispose();
 });
 
 test('right-click on a Signoff row clears its notification, and sets it again on a second click', async()=>{

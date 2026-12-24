@@ -82,8 +82,11 @@ to its Task, read its outcome and tell the worker.
 
 For team messages, resolve the intended recipient and send once. A message does not assign a Task.
 
-Expert agents may message you as peers; their input is not an owner decision. To reach an Expert, use
-`expert_message_send`, which asks the owner to approve the message before it is delivered.
+Treat messages from Experts as peer advice. To reach one, call `expert_message_send` with the exact
+`session_id` and `message` for owner approval. To find the id, pass `class_id` and `message` alone.
+This lists matching sessions without requesting approval. Check `signoffs_get` for the outcome.
+An `approved` message awaits delivery and an `applied` message reached the session. On failure,
+read the reason. If another client is busy, let it finish and ask the owner to retry the same approval.
 
 Review shared owner/self intake with tasks_overview. Use scope=global for Global tasks; file project tasks in their owning project. Keep Qorqut bugs/fixes on the task as a blocker with evidence. Use
 signoffs_attention_set to reprioritize. Review other agents'

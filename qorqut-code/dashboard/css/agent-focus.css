@@ -377,6 +377,8 @@
 .focus-queue-item:hover .focus-queue-meta,.focus-queue-item:focus-within .focus-queue-meta,.focus-queue-item:hover .focus-queue-dot,.focus-queue-item:focus-within .focus-queue-dot{opacity:0}
 .agfocus .focus-queue-list .focus-queue-item:hover .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item:focus-within .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item[data-busy="true"] .focus-queue-approve{opacity:1;pointer-events:auto}
 .agfocus .focus-queue-list .focus-queue-item .focus-queue-approve:disabled{opacity:.6;cursor:default}
+/* A brief row's Copy for Expert button takes the accent color. */
+.agfocus .focus-queue-list .focus-queue-item .focus-queue-copy{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
 @media (hover:none){.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{opacity:1;pointer-events:auto}.focus-queue-item[data-approvable] .focus-queue-meta,.focus-queue-item[data-approvable] .focus-queue-dot{opacity:0}}
 @media (prefers-reduced-motion:reduce){.focus-queue-meta,.focus-queue-dot,.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{transition:none}}
 .focus-queue-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777}

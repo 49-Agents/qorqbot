@@ -191,11 +191,20 @@ const attentionQueue=(()=>{
     const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
     const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${recipientKinds.includes(kind)?` title="${esc(title)}"`:''}>${signoffIcon(s)}<span class="focus-queue-title">${esc(to||title)}</span><span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
     // A message or email waiting for approval shows an Approve button on hover, where the name and age were; something to read shows
-    // an Acknowledge button. A Signoff with unsaved edits shows neither.
-    const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':'';
+    // an Acknowledge button; a brief shows Copy for Expert. A Signoff with unsaved edits shows none.
+    const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':rowExpertLine(kind,s)?'copy':'';
     if(!action||unsaved)return row;
-    const busy=rowBusy.has(s.id),verb=action==='approve'?['Approve','Approving…']:['Acknowledge','Acknowledging…'];
-    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve" data-approve-id="${esc(s.id)}" data-row-action="${action}" aria-label="${esc(`${verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${busy?verb[1]:verb[0]}</button></div>`;
+    const busy=rowBusy.has(s.id),verb={approve:['Approve','Approving…'],acknowledge:['Acknowledge','Acknowledging…'],copy:['Copy for Expert','Copy for Expert']}[action];
+    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='copy'?' focus-queue-copy':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}" aria-label="${esc(`${verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${busy?verb[1]:verb[0]}</button></div>`;
+  }
+  // A brief's row copies the same instruction for an Expert as its card's Copy for Expert button; only the owner gets it, as on the card.
+  const rowExpertLine=(kind,s)=>kind==='brief'&&s.state==='pending'&&typeof sgExpertBriefLine==='function'
+    &&typeof state!=='undefined'&&state?.session?.principal_kind==='human'&&state.session.is_owner===true?sgExpertBriefLine(s):'';
+  function copyRow(group,id,ls){
+    const line=rowExpertLine(group,groupList(group, ls.host).find(item=>item.id===id));
+    if(!line)return;
+    // Written in the click itself (an async body runs at once): some browsers allow the clipboard only during the click.
+    (async()=>navigator.clipboard.writeText(line))().then(()=>toast('Copied for Expert.'),()=>toast('Clipboard unavailable. Open the brief to copy it.'));
   }
   // Only messages and emails are approved from their row: their own card is a plain Approve or Reject of what will be sent.
   const rowApprovable=(kind,s)=>recipientKinds.includes(kind)&&s.category!=='input_request'&&s.state==='pending';
@@ -265,6 +274,7 @@ const attentionQueue=(()=>{
         box.addEventListener('click',event=>{
           const approve = event.target.closest?.('[data-approve-id]');
           if (approve && approve.dataset.rowAction==='done') { void dismissRow(approve.dataset.approveId,ls); return; }
+          if (approve && approve.dataset.rowAction==='copy') { copyRow(group,approve.dataset.approveId,ls); return; }
           if (approve) { void approveRow(group,approve.dataset.approveId,ls,approve.dataset.rowAction||'approve'); return; }
           const row = event.target.closest?.('[data-queue-id]'), item = row && listItems(group, host).find(s=>listId(group,s)===row.dataset.queueId);
           if (item) void selectEntry(listEntry(group,item),host,group);

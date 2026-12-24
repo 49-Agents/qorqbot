@@ -8,9 +8,14 @@ identity it is given; the session id the owner sees stays the store's own.
 
 ``open`` prepares the work folder on every call (so a changed class reaches the next open) and then either uses the verified
 host that is already running or starts one: a stored conversation is resumed only when its transcript file is still there,
-otherwise the session starts fresh. ``tick`` is called by a service thread every few seconds: it reads the host events of every
-open session and, on ``turn_finished``, copies ``SESSION.md`` and the reply mark into the store, so the screen and the unread
-dot follow a turn that ended while nothing else was looking.
+otherwise the session starts fresh. A conversation found on disk (``found.py``) is opened by taking it over: another client
+that is answering it is refused, an idle one is asked to end, and the host starts on that same conversation in the folder and
+the configuration home it lives in; a found conversation is never started fresh.
+
+``tick`` is called by a service thread every few seconds: it takes in the conversations the clients started beside Qorqbot,
+reads the host events of every open session and, on ``turn_finished``, copies ``SESSION.md`` and the reply mark into the
+store, so the screen and the unread dot follow a turn that ended while nothing else was looking. One conversation never has
+two writers for longer than a tick: a host that holds a conversation another client has opened is closed while it is idle.
 
 Everything that belongs to another module is injected (the store, the class loader's root, the credential issuer, Ordubashy's
 defaults) or imported lazily inside a function, so this module and its tests run against fakes.
@@ -22,6 +27,7 @@ import json
 import logging
 import os
 import re
+import signal
 import threading
 import time
 import tomllib
@@ -29,12 +35,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+import tomli_w
+
 from qorqut import agent_cli_launch
 from qorqut.managed_runtime import clients as table
 from qorqut.managed_runtime import state as layout
 from qorqut_operations.contracts import DomainError
 
 from . import prepare as prepare_module
+from .store import is_found
 
 OPEN_TIMEOUT = 45.0
 ACTIVITY_CHARACTERS = 160      # the status line shows one clipped line
@@ -51,6 +60,10 @@ CONVERSATION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 RESUME_WINDOW_SECONDS = 30 * 60
 RESUME_TRIES = 5
 RESUME_RETRY_SECONDS = 20.0
+# A conversation another client holds is taken over from one idle client at a time: one SIGTERM, one wait, no SIGKILL.
+TAKEOVER_SECONDS = 10.0
+TAKEOVER_POLL_SECONDS = 0.1
+OTHER_CLIENT = {"claude-app": "the Claude app", "terminal": "a terminal"}
 RESUME_TEXT = ('<qorqut-system-input id="expert-resume-after-update" type="resume">\n'
                "Qorqut was updated while you were working, and your turn was cut off. Carry on with what you were doing; "
                "the owner's last message still stands.\n</qorqut-system-input>")
@@ -111,13 +124,15 @@ class ExpertRuntime:
     """The service's side of every expert session's client.
 
     ``missing_tools`` (optional) is asked for the class's tools this installation does not have, so the session is told which
-    ones those are; a class whose tools are all there, or no callable at all, leaves the note out. ``startup_context``
-    (optional) is asked for the block a session opens with — the coordinator's copied sections and the live snapshot — so the
-    session has its evidence before its first message; a block that cannot be made leaves the session opening without one.
+    ones those are; a class whose tools are all there, or no callable at all, leaves the note out. ``skills`` (optional) is
+    asked for the skills the extensions of the class's groups give it, which the session then finds beside the class's own.
+    ``startup_context`` (optional) is asked for the block a session opens with — the coordinator's copied sections and the live
+    snapshot — so the session has its evidence before its first message; a block that cannot be made leaves the session
+    opening without one.
     """
 
     def __init__(self, *, operations_root, runtime_root=None, store, classes_root, endpoint, issue_credential, defaults,
-                 launcher=None, clock=None, missing_tools=None, startup_context=None):
+                 launcher=None, clock=None, missing_tools=None, startup_context=None, discovery=None, skills=None):
         self.operations_root = Path(operations_root)
         self.runtime_root = (Path(runtime_root) if runtime_root is not None
                              else self.operations_root / ".runtime" / "expert-agents")
@@ -128,6 +143,9 @@ class ExpertRuntime:
         self.defaults = defaults
         self.missing_tools = missing_tools
         self.startup_context = startup_context
+        # What a client started beside Qorqbot: ``found.py``'s ``FoundConversations``, or None for one that finds nothing.
+        self.discovery = discovery
+        self.skills = skills
         self._launcher_given = launcher
         self._clock = clock or time.monotonic
         self._guard = threading.RLock()
@@ -135,6 +153,7 @@ class ExpertRuntime:
         self._open_locks: dict = {}
         self._tick_lock = threading.Lock()
         self._resumes: dict = {}
+        self._faults: set = set()
 
     @property
     def instance_root(self) -> Path:
@@ -153,6 +172,8 @@ class ExpertRuntime:
         older than ``RESUME_WINDOW_SECONDS`` are left alone."""
         for row in self.store.list():
             try:
+                if is_found(row) and self._elsewhere(row) is not None:
+                    continue                      # another client holds it; a carry-on notice never takes it over
                 state_dir = self._state_dir(row)
                 if self._verified(state_dir) is not None:
                     continue
@@ -180,6 +201,10 @@ class ExpertRuntime:
                 continue
             owed["tries"] += 1
             try:
+                row = self.store.get(session_id)
+                if is_found(row) and self._elsewhere(row) is not None:
+                    self._resumes.pop(session_id, None)   # it was taken over while this notice waited
+                    continue
                 self.send(session_id, RESUME_TEXT, owed["key"])
             except Exception as error:  # noqa: BLE001 - tried again on a later tick
                 LOG.warning("Expert session %s: the carry-on notice after an update failed (try %d): %s",
@@ -217,12 +242,14 @@ class ExpertRuntime:
         if running is not None and getattr(running, "state", "ready") == "ready":
             self._adopt(session_id, state_dir, running, row)
             return self.status(session_id)
+        if is_found(row):
+            return self._open_found(session_id, row, state_dir, deadline)
         class_def = load_class(self.classes_root, row.get("class"))
         work_folder = Path(self.store.work_folder(session_id))
         credential = self._credential(work_folder) or self.issue_credential(session_id, str(row.get("class") or ""))
         prepare_module.prepare(work_folder, class_def, endpoint=self.endpoint, session_id=session_id,
                                instance_root=self.instance_root, credential=credential, missing=self._missing(class_def),
-                               startup=self._startup(class_def))
+                               startup=self._startup(class_def), extension_skills=self._skills(class_def))
         spec = self._spec(row, work_folder, state_dir)
         try:
             layout.private_directory(state_dir)
@@ -232,6 +259,121 @@ class ExpertRuntime:
         self._adopt(session_id, state_dir, host, row)
         self._write_session_file(state_dir, session_id, row)
         return self.status(session_id)
+
+    def _open_found(self, session_id, row, state_dir, deadline):
+        """Take a conversation found on disk over into a host of Qorqbot's.
+
+        Another client that is answering it is refused, never interrupted; an idle one is asked to end and waited for; and
+        the host starts on that same conversation, in the folder it lives in and with its own configuration home. A found
+        conversation whose transcript is gone is refused rather than started fresh: its conversation would be a new one."""
+        conversation = self._conversation(row)
+        if conversation is None:
+            raise DomainError("resume_failed", "The conversation of this session is gone")
+        held = self._elsewhere(row)
+        if held is not None:
+            if held.get("busy"):
+                raise DomainError("busy_elsewhere", _answering_in(held), retryable=True, details=_held_details(held))
+            self._take_over(row, held)
+        provider = str(row.get("client") or "")
+        work_folder = Path(row["cwd"])
+        env = self._environment(provider, row)
+        if transcript_path(provider, conversation.conversation_id, work_folder, env) is None:
+            raise DomainError("resume_failed", "The earlier conversation could not be resumed")
+        try:
+            layout.private_directory(state_dir)
+        except (OSError, ValueError):
+            raise DomainError("host_start_failed", "The session could not be started") from None
+        settings = self._prepare_found(row, work_folder)
+        spec = self._spec(row, work_folder, state_dir, provider=provider, env=env, settings_folder=settings,
+                          resume=conversation.conversation_id, conversation=conversation)
+        host = self._started(state_dir, spec, deadline)
+        self._adopt(session_id, state_dir, host, row)
+        self._write_session_file(state_dir, session_id, row)
+        return self.status(session_id)
+
+    def _conversation(self, row):
+        """The conversation a found row belongs to, as its own file reads now; None when the file cannot be read."""
+        if self.discovery is None:
+            return None
+        try:
+            return self.discovery.conversation(row.get("client"), row.get("conversation_id"), row.get("path"),
+                                               row.get("home"), bool(row.get("default_home")))
+        except Exception:  # noqa: BLE001 - a conversation that cannot be read is refused, never a failed route
+            return None
+
+    def _take_over(self, row, held) -> None:
+        """Ask the one idle client that holds a conversation to end, then wait for it to go.
+
+        Only that exact process is signalled: its pid and start time are checked once more, and the live record is read
+        again, so a client that closed the conversation itself, or a reused pid, is never touched. Never SIGKILL, never a
+        process group, never a process found by name."""
+        from .found import alive
+        pid, started = held.get("pid"), held.get("started")
+        again = self._elsewhere(row, fresh=True)  # a moment-old reading must never decide a signal
+        if again is None or (again.get("pid"), again.get("started")) != (pid, started):
+            return                                # it closed itself, or the process there now is another one
+        if again.get("busy"):
+            raise DomainError("busy_elsewhere", _answering_in(again), retryable=True, details=_held_details(again))
+        if again.get("multi"):
+            # One Codex program serving several conversations: ending it would end all of them.
+            raise DomainError("still_open_elsewhere", _serving_several(again), retryable=True,
+                              details=_held_details(again))
+        if not alive(pid, started):
+            return
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            raise DomainError("still_open_elsewhere", _still_open(held), retryable=True, details=_held_details(held)) from None
+        until = time.monotonic() + TAKEOVER_SECONDS
+        while time.monotonic() < until:
+            if not alive(pid, started):
+                return
+            time.sleep(TAKEOVER_POLL_SECONDS)
+        raise DomainError("still_open_elsewhere", _still_open(held), retryable=True, details=_held_details(held))
+
+    def _prepare_found(self, row, work_folder) -> Path:
+        """The files a found conversation's open writes, and the folder whose launch settings the start reads.
+
+        A conversation in a class's folder is that own session's: its files are prepared again, with the own row's id, class
+        and credential, exactly as its own open does. One in the main folder is never written to: its launch settings live
+        in the host's state folder instead."""
+        class_id = row.get("class")
+        own = self._own_row_in(work_folder.name) if isinstance(class_id, str) and class_id else None
+        if own is not None and own.get("class") == class_id:
+            class_def = load_class(self.classes_root, class_id)
+            prepare_module.prepare(work_folder, class_def, endpoint=self.endpoint, session_id=own["id"],
+                                   instance_root=self.instance_root,
+                                   credential=self._credential(work_folder) or self.issue_credential(own["id"], class_id),
+                                   missing=self._missing(class_def), startup=self._startup(class_def))
+            return Path(work_folder)
+        return self._launch_settings_folder(row)
+
+    def _own_row_in(self, session_id):
+        """The own session whose folder this is, or None: a found conversation is never one of those."""
+        try:
+            row = self.store.get(session_id)
+        except Exception:  # noqa: BLE001 - no own row there
+            return None
+        return None if is_found(row) else row
+
+    def _launch_settings_folder(self, row) -> Path:
+        """The host's state folder, holding the launch settings a class-less conversation's start reads there.
+
+        The same two files ``prepare`` writes into a work folder, in the same names, so the permission mode and the launch
+        arguments are read from them unchanged."""
+        folder = self._state_dir(row)
+        try:
+            layout.private_directory(folder / prepare_module.STATE_DIRECTORY)
+            if str(row.get("client") or "") == table.CODEX:
+                layout.private_directory(folder / ".codex")
+                layout.write_private(folder / prepare_module.CODEX_CONFIG, tomli_w.dumps({
+                    "approval_policy": "never", "default_permissions": table.CODEX_FULL_ACCESS}).encode("utf-8"))
+            layout.write_private(folder / prepare_module.LAUNCH_SETTINGS, _launch_settings_bytes())
+        except (OSError, ValueError):
+            raise DomainError("host_start_failed", "The session's launch settings could not be written") from None
+        return folder
 
     def _credential(self, work_folder) -> str | None:
         """The bearer of this session already on disk, or None: an open that finds a running host must not revoke the
@@ -264,14 +406,14 @@ class ExpertRuntime:
             if entry.get("instance") != instance or entry.get("client") is None:
                 entry["client"] = _host_client(host)
                 entry["cursor"] = 0
-            entry.update(instance=instance, state_dir=Path(state_dir), provider=str(row.get("provider") or ""))
+            entry.update(instance=instance, state_dir=Path(state_dir), provider=_client_of(row), found=is_found(row))
 
     def _write_session_file(self, state_dir, session_id, row) -> None:
         """The one thing in the host's state folder that names the session the owner sees (the folder itself is its uuid)."""
         try:
             layout.write_json_private(Path(state_dir) / SESSION_FILE, {
                 "schema_version": SESSION_FILE_VERSION, "session_id": session_id,
-                "class": str(row.get("class") or ""), "provider": str(row.get("provider") or "")})
+                "class": str(row.get("class") or ""), "provider": _client_of(row)})
         except (OSError, ValueError):
             pass
 
@@ -351,7 +493,7 @@ class ExpertRuntime:
         with self._guard:
             activity = (self._sessions.get(session_id) or {}).get("activity") if turn_running else None
         return {"session_id": session_id, "open": host is not None, "turn_running": turn_running, "activity": activity,
-                "client": str(row.get("provider") or ""), "conversation_id": row.get("conversation_id")}
+                "client": _client_of(row), "conversation_id": row.get("conversation_id")}
 
     def events_since(self, session_id, cursor=0) -> tuple:
         """The host events after ``cursor`` and the cursor to ask from next (both unchanged while no host runs)."""
@@ -373,7 +515,9 @@ class ExpertRuntime:
     # -- the service thread -------------------------------------------------------------------------------------------
 
     def tick(self) -> None:
-        """Read the new host events of every open session and keep the store in step. One session's fault never stops the rest."""
+        """Take in the conversations the clients started beside Qorqbot, read the new host events of every open session and
+        keep the store in step. A fault in any of it is logged once per kind and never stops the tick."""
+        self._discover()
         if not self._tick_lock.acquire(blocking=False):
             return
         try:
@@ -384,8 +528,48 @@ class ExpertRuntime:
                     self._tick(session_id)
                 except Exception:  # noqa: BLE001 - a session that cannot be read is read again on the next tick
                     continue
+            try:
+                self._release_held()
+            except Exception:  # noqa: BLE001 - a session that cannot be read is looked at on the next tick
+                pass
         finally:
             self._tick_lock.release()
+
+    def _discover(self) -> None:
+        """Scan the clients' homes and adopt what is new. Nothing here is fatal: the next tick reads again."""
+        if self.discovery is None:
+            return
+        try:
+            conversations = self.discovery.scan()
+        except Exception as error:  # noqa: BLE001 - one unreadable home or file is skipped by the scan already
+            self._fault("scan", error)
+            return
+        try:
+            self.store.adopt(conversations)
+        except Exception as error:  # noqa: BLE001 - the store is read again on the next tick
+            self._fault("adopt", error)
+
+    def _fault(self, kind, error) -> None:
+        """One line per kind of fault: this runs every few seconds."""
+        if kind in self._faults:
+            return
+        self._faults.add(kind)
+        LOG.warning("The expert agents' %s failed, and is tried again on the next tick: %s", kind, error)
+
+    def _release_held(self) -> None:
+        """One conversation never has two writers for longer than a tick: the Qorqbot host that holds a conversation some
+        other client has opened again is closed while it is idle, and the other client keeps it. An own session has no
+        other client, so only the conversations found on disk are looked at."""
+        with self._guard:
+            found_ids = [session_id for session_id, entry in self._sessions.items() if entry.get("found")]
+        for session_id in found_ids:
+            try:
+                row = self.store.get(session_id)
+                if self._elsewhere(row) is None or self.status(session_id).get("turn_running"):
+                    continue
+            except Exception:  # noqa: BLE001 - a session that cannot be read is looked at on the next tick
+                continue
+            self.close(session_id)
 
     def _tick(self, session_id) -> None:
         with self._guard:
@@ -457,48 +641,65 @@ class ExpertRuntime:
 
     # -- the launch specification -------------------------------------------------------------------------------------
 
-    def _spec(self, row, work_folder, state_dir) -> dict:
-        """The launch.json contents of this session's host: the client fixed at creation, its folder, arguments and
-        environment, the conversation to resume and how the host answers permission requests."""
-        provider = str(row.get("provider") or "")
+    def _spec(self, row, work_folder, state_dir, *, provider=None, env=None, settings_folder=None, resume=None,
+              conversation=None) -> dict:
+        """The launch.json contents of this session's host: its client, folder, arguments and environment, the conversation
+        to resume and how the host answers permission requests.
+
+        An own session leaves every argument at its default. A conversation found on disk brings its own client, its own
+        configuration home in ``env``, the conversation to resume and, where nothing is written into its folder, the state
+        folder its launch settings were written to."""
+        provider = str(provider or row.get("provider") or "")
         if provider not in table.CLIENTS:
             raise DomainError("invalid_configuration", "This session's client is not one Qorqbot can run")
         program = table.entry(provider)["provider"]
-        env = self._environment(provider)
+        env = env if env is not None else self._environment(provider)
+        settings = Path(settings_folder) if settings_folder is not None else Path(work_folder)
         executable = find_executable(program, env)
         if not executable:
             raise DomainError("cli_unavailable", table.NAMES[provider] + " is not installed.")
-        model, effort = self._launch_model(provider, row, work_folder)
+        model, effort = self._launch_model(provider, row, work_folder, conversation)
         extra = agent_cli_launch.for_executable(program, executable)
         arguments = list(extra.get("args") or ())
         arguments += table.always_arguments(provider)
         if provider == table.CLAUDE:
-            arguments += ["--settings", str(Path(work_folder) / prepare_module.LAUNCH_SETTINGS)]
+            arguments += ["--settings", str(settings / prepare_module.LAUNCH_SETTINGS)]
         arguments += table.thinking_arguments(provider)
-        arguments += table.launch_arguments(provider, model, effort, work_folder)
+        arguments += table.launch_arguments(provider, model, effort, settings)
         spec = {"agent_id": Path(state_dir).name, "folder": str(work_folder), "executable": executable, "args": arguments,
-                "env": {**env, **extra.get("env", {})}, "resume_session_id": self._resume_id(row, work_folder, provider, env),
+                "env": {**env, **extra.get("env", {})},
+                "resume_session_id": (self._resume_id(row, work_folder, provider, env) if resume is None else resume),
                 "idle_seconds": IDLE_SECONDS, "client": provider, "driver": table.driver(provider),
-                "permission_mode": permission_mode(provider, work_folder), "model": model, "effort": effort}
+                "permission_mode": permission_mode(provider, settings), "model": model, "effort": effort}
         ready = table.ready_seconds(provider)
         if ready is not None:
             spec["ready_seconds"] = ready
         return spec
 
-    def _launch_model(self, provider, row, work_folder):
-        """The model and effort the client starts with: the session's own, else Ordubashy's role default."""
+    def _chosen_model(self, provider, row, conversation=None) -> tuple:
+        """The model and effort a session of this row starts with: the owner's choice on the row, else, for a conversation
+        found on disk, the model its transcript used last, else Ordubashy's role default."""
         model, effort = row.get("model"), row.get("effort")
         default_model, default_effort = self._defaults(provider)
+        if not (isinstance(model, str) and model) and conversation is not None:
+            model = conversation.model
         model = model if isinstance(model, str) and model else default_model
         effort = effort if isinstance(effort, str) and effort else default_effort
+        return model, effort
+
+    def _launch_model(self, provider, row, work_folder, conversation=None):
+        """The model and effort the client is started with, by the same rule the options screen reads."""
+        model, effort = self._chosen_model(provider, row, conversation)
         if provider == table.CODEX:
             model, effort = table.codex_model_effort(model, effort, work_folder)
         return model, effort
 
-    def role_defaults(self, provider) -> tuple:
-        """``(model, effort)`` Ordubashy's role starts a session of ``provider`` with when the row names neither: what the
-        options route shows as the session's defaults."""
-        return self._defaults(provider)
+    def option_defaults(self, row) -> tuple:
+        """``(model, effort)`` a session of this row would start with had the owner chosen nothing: the options screen's
+        default for a field that is not set. One rule with the start, so a conversation found on disk is shown with the
+        model its transcript used last, never the role's default it will not run on."""
+        conversation = self._conversation(row) if is_found(row) else None
+        return self._chosen_model(_client_of(row), {**row, "model": None, "effort": None}, conversation)
 
     def _defaults(self, provider):
         if not callable(self.defaults):
@@ -519,6 +720,17 @@ class ExpertRuntime:
             return ()
         return tuple(str(name) for name in found or () if str(name).strip())
 
+    def _skills(self, class_def) -> dict:
+        """The skills the extensions of the class's groups give it. Skills that cannot be read are left out: the session
+        still starts, it only starts without them."""
+        if not callable(self.skills):
+            return {}
+        try:
+            found = self.skills(class_def)
+        except Exception:  # noqa: BLE001 - skills are guidance, never a reason not to start
+            return {}
+        return found if isinstance(found, dict) else {}
+
     def _startup(self, class_def) -> str:
         """The block the session opens with. A block that cannot be made is left out: the session still starts, it only
         opens without the evidence the block would have carried."""
@@ -537,19 +749,51 @@ class ExpertRuntime:
             return None
         return conversation if transcript_path(provider, conversation, work_folder, env) is not None else None
 
-    def _environment(self, provider) -> dict:
+    def _environment(self, provider, row=None) -> dict:
         """The client's environment: the owner's own variables, the installation's client home, the search PATH a session
-        gets and the client's permanent settings. No owner Settings>environment pair is passed."""
+        gets and the client's permanent settings. No owner Settings>environment pair is passed.
+
+        A conversation found on disk is resumed with the home its file lives in: its own variable, or, when that home is
+        the client's default one, that variable as ``None``, which the driver removes from the environment the client
+        process gets (with ``CLAUDE_CONFIG_DIR`` set, the client looks for ``.claude.json`` inside the folder instead of
+        beside it; the host inherits the service's own variable, so leaving it out of the dict is not enough)."""
         env = agent_cli_launch.session_environment({})
         for name, value in agent_cli_launch.owner_variables().items():
             env.setdefault(name, value)
         for name in CLIENT_HOMES:
             if not env.get(name) and os.environ.get(name):
                 env[name] = os.environ[name]
+        if is_found(row):
+            home_variable = "CLAUDE_CONFIG_DIR" if provider == table.CLAUDE else "CODEX_HOME"
+            if row.get("default_home"):
+                env[home_variable] = None
+            elif isinstance(row.get("home"), str) and row["home"]:
+                env[home_variable] = row["home"]
         env["PATH"] = agent_cli_launch.session_path(env) or env.get("PATH") or os.defpath
         # The client's own compaction stays on: Qorqbot does not compact an expert session's conversation.
         env.update(table.launch_environment(provider, own_compaction=False))
         return env
+
+    def elsewhere(self, session_id) -> dict | None:
+        """The other client that holds this session's conversation now, as the screen shows it: ``{app, busy}`` or None.
+        A client a Qorqbot host started is never one of those."""
+        try:
+            held = self._elsewhere(self.store.get(session_id))
+        except Exception:  # noqa: BLE001 - a session that cannot be read has no other client
+            return None
+        return None if held is None else {"app": held.get("app"), "busy": bool(held.get("busy"))}
+
+    def _elsewhere(self, row, *, fresh=False) -> dict | None:
+        """What ``found.py`` says holds this row's conversation now, or None: own sessions have no other client.
+
+        ``fresh`` reads the process table again for a takeover; a screen may use the moment-long cache."""
+        if self.discovery is None or not is_found(row):
+            return None
+        try:
+            held = self.discovery.elsewhere(row, fresh=fresh)
+        except Exception:  # noqa: BLE001 - an unreadable home or process table is "no client"
+            return None
+        return held if isinstance(held, dict) else None
 
     # -- the store's rows and this session's host folder ---------------------------------------------------------------
 
@@ -616,6 +860,38 @@ class ExpertRuntime:
 
 
 # -- small helpers ----------------------------------------------------------------------------------------------------
+
+def _client_of(row) -> str:
+    """The client a row runs: an own session's fixed ``provider``, or the client of a conversation found on disk."""
+    return str(row.get("provider") or row.get("client") or "")
+
+
+def _answering_in(held) -> str:
+    """The refusal of a conversation another client is answering, in the owner's own words."""
+    return "This session is answering in " + OTHER_CLIENT.get(str(held.get("app") or ""), "another app") + "."
+
+
+def _serving_several(held) -> str:
+    """The refusal of a conversation an idle Codex program holds among others it is serving."""
+    return ("One Codex program is serving this conversation and others. Finish it there and send again.")
+
+
+def _held_details(held) -> dict:
+    """Which client holds the conversation, so a screen can name it without reading the sentence."""
+    return {"app": str(held.get("app") or "")}
+
+
+def _still_open(held) -> str:
+    """The refusal of a conversation whose idle client did not end in time."""
+    return ("The session is still open in " + OTHER_CLIENT.get(str(held.get("app") or ""), "another app")
+            + ". Close it there and send again.")
+
+
+def _launch_settings_bytes() -> bytes:
+    """The launch settings a start reads: the permission mode and the tools no session may use, as ``prepare`` writes them."""
+    return (json.dumps({"permissions": {"defaultMode": "bypassPermissions", "deny": list(prepare_module.DENIED_TOOLS)}},
+                       indent=2, sort_keys=True) + "\n").encode("utf-8")
+
 
 def _host_client(host):
     """The ``HostClient`` of a verified host (``VerifiedHost.client()``; a fake host may hold one already)."""

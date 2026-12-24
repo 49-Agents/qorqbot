@@ -204,6 +204,11 @@ class InstancePaths:
         """The installation's expert agent classes and session work folders."""
         return self._checked(self._operations / "expert-agents")
 
+    def expert_workspace(self, class_id: str) -> Path:
+        """One Expert class's own folder, ``expert-agents/work/<class id>``, beside the sessions' folders there: what the
+        class's exports and the files it names are relative to."""
+        return self._checked(self._operations / "expert-agents" / "work" / _segment(class_id, "class id"))
+
     @property
     def expert_agents_runtime(self) -> Path:
         """Host state of the expert agent sessions, beside the other runtime directories."""

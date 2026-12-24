@@ -1065,6 +1065,10 @@ def open_files(pid):
     raise UnsupportedSystem("This first Windows version does not list the files another process holds open")
 
 
+def opened_for_writing(pid, descriptor):
+    raise UnsupportedSystem("This first Windows version does not read how another process opened a file")
+
+
 
 
 

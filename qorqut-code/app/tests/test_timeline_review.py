@@ -372,6 +372,21 @@ class TimelineReviewTests(Fixture):
         self.assertEqual(filed.status, 'ok', filed.to_dict())
         self.assertEqual(self.rows('SELECT kind,item_id FROM timeline_entries'), [('decision', self.item['id'])])
 
+    def test_the_answer_asks_for_the_stale_check_only_when_it_is_a_decision(self):
+        decision = self.ask('Which currency?')
+        self.respond(decision, selected_choices=['usd'])
+        filed = self.file_answer(decision, 'Pay every creator in dollars.')
+        self.assertEqual(filed.status, 'ok', filed.to_dict())
+        self.assertEqual(plain(filed.data)['check_stale'],
+                         'You recorded a decision on Task "Pay creators". Check now whether this Task or any open subtask '
+                         'below it is stale under it: no longer needed, or going against it. Close or change those. Open '
+                         'subtasks below it now: 0.')
+        fact = self.ask('Which bank?')
+        self.respond(fact, selected_choices=['usd'])
+        told = self.file_answer(fact, 'Pay from the dollar account.', kind='fact')
+        self.assertEqual(told.status, 'ok', told.to_dict())
+        self.assertNotIn('check_stale', plain(told.data))
+
 
 if __name__ == '__main__':
     unittest.main()
