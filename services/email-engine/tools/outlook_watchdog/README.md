@@ -106,8 +106,12 @@ Run from the repository root in an environment with the email-engine dependencie
 ```sh
 python3 services/email-engine/tools/outlook_watchdog/test_watchdog.py
 node --test services/email-engine/tools/outlook_watchdog/test_probe.mjs
-PYTHONPATH=services/email-engine python3 -m unittest discover -s services/email-engine/tests
+PYTHONPATH=services/email-engine python3 -X pycache_prefix=~/.cache/qorqut-tests/pycache -m unittest discover -s services/email-engine/tests
 ```
+
+These checks are not part of the repository test runner's suites; the compile-cache
+prefix is the shared one described in
+[Running tests](../../../../qorqut-code/README.md#running-tests).
 
 Checks use synthetic tabs, real temporary flock files, a loopback stand-in for
 the service, and temporary health snapshots. They cover an unresponsive/crashed renderer,

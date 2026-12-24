@@ -21,3 +21,7 @@ Navigation faces follow the page cursor with bounded eye translation, separate f
 ## Navigation hierarchy
 
 Navigation keeps Ordubashy and Learning Applier at 31.68px (20% above their previous 26.4px). Ordubashy’s eyes are shifted 10 view-box units left. Remaining agents use 18px Tiny Spirits: stable colored silhouettes with two eyes and no mustache. The horizontal separator and button sizes stay unchanged. Every navigation face retains cursor tracking and reduced-motion behavior. Chat and reference artwork keeps the shared glyphs and sizing.
+
+## Watcher
+
+The Watcher (`watcher` role) is drawn by `qorqbotWatcherGlyph`: a tall white ellipse with one of Ordubashy's almond eyes and his classic mustache, upright and centred. Its view box is wider than the other faces', so it is drawn about 15% smaller at the same size. The eye uses the shared gaze and blink groups. In navigation it sits right under Learning Applier, above the separator.

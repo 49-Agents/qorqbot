@@ -56,7 +56,7 @@ class RegistrationTests(TraceCase):
         for name, entry in found.items():
             self.assertEqual((entry.effect_kind, entry.exposure, entry.scope_kinds, entry.supports_signoff),
                              ('read', frozenset({'mcp'}), frozenset({'global'}), False), name)
-            self.assertTrue(entry.description.startswith('Learning Applier only.'), name)
+            self.assertTrue(entry.description.startswith('Learning Applier and Watcher only.'), name)
             self.assertTrue(entry.description.rstrip().endswith('Changes nothing.'), name)
 
     def test_the_arguments(self):
@@ -90,22 +90,26 @@ class PolicyTests(TraceCase):
     def decision(self, name, role, *, defaults=None, overrides=None):
         return resolve_operation_policy(name, defaults or {}, overrides or {}, self.runtime.registry, role_id=role, scope='global').mode
 
-    def test_they_are_the_learning_appliers_alone(self):
+    def test_they_are_the_learning_appliers_and_the_watchers_alone(self):
         self.assertLessEqual(TRACE_READS, EXPERIENCE_WORK)
         self.assertFalse(TRACE_READS & EXPERIENCE_READS)
         for name in NAMES:
-            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
-                             ['allow', 'deny', 'deny', 'deny'], name)
-            # no role file and no override gives one to another role; a deny is respected
+            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'watcher', 'ordubashy', 'global-worker', None)],
+                             ['allow', 'allow', 'deny', 'deny', 'deny'], name)
+            # no role file and no override gives one to another role; a deny on another role is respected
             self.assertEqual(self.decision(name, 'ordubashy', overrides={name: 'allow'}), 'deny')
             self.assertEqual(self.decision(name, 'global-worker', defaults={name: 'allow'}), 'deny')
             self.assertEqual(self.decision(name, 'learning-applier', defaults={name: 'deny'}), 'deny')
 
-    def test_nobody_but_the_learning_applier_in_person_gets_through_the_handler(self):
+    def test_only_the_learning_applier_and_the_watcher_get_through_the_handler(self):
+        watcher = self.agent('watcher', 'Sentinel')
         for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker):
             for name, args in (('trace_overview', {'from': '2026-12-03', 'to': '2026-12-04'}), ('trace_read', {'from': '2026-12-03', 'to': '2026-12-04'}),
                                ('trace_open', {'event_id': '0' * 32}), ('trace_search', {'text': 'x'})):
                 self.refused(name, args, ctx=ctx, code='forbidden')
+        for ctx in (self.applier, watcher):
+            self.assertIn('report', self.ok('trace_read', {'from': '2026-12-03', 'to': '2026-12-04'}, ctx=ctx))
+            self.assertIn('report', self.ok('trace_overview', {'from': '2026-12-03', 'to': '2026-12-04'}, ctx=ctx))
 
 
 class ReadTests(TraceCase):

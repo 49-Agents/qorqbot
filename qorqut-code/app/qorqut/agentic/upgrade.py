@@ -26,7 +26,7 @@ import sqlite3
 from qorqut_agentic import AgenticLayer
 from qorqut_operations.contracts import DomainError
 
-from .installation import (MAX_RECORD, OPTIONAL, OVERSEER_REFS, RECORD, SOURCES, _open_record, _seed_provenance,
+from .installation import (MAX_RECORD, OPTIONAL, OVERSEER_REFS, RECORD, RETIRED, SOURCES, _open_record, _seed_provenance,
                            current_seed_files, digest, open_installation, prepare_installation)
 from .plans import apply_import_plan, build_import_plan
 from .support import relative
@@ -253,7 +253,8 @@ def _profile_grants(paths, *, immutable=False):
 # adds no Agentic source, package or binding (``OPTIONAL`` has no entry for it). ``treg``, ``openrouter``, ``slack`` and
 # ``google`` are under the extension contract now and their plugin parts are
 # copied by the extension registry, not here; their ids stay readable so a binding made while they were still selected
-# can be upgraded.
+# can be upgraded. ``content`` and ``paper`` are retired-only data kept readable for the same reason: recorded bindings
+# and retained updates still name them (see ``installation.RETIRED``); never remove them while any binding records the id.
 SELECTION_IDS = frozenset({"content", "paper", "fastmail", "telegram", "whatsapp", "google_calendar", "google", "treg", "openrouter", "slack", "email-management", "agent-terminal-control"})
 
 
@@ -272,7 +273,10 @@ def _installed_selection(record):
 
 
 def _requested_selection(selected_extensions):
-    """The explicit request, validated the same way; sorting keeps the recorded form comparable."""
+    """The explicit request, validated the same way; sorting keeps the recorded form comparable.
+
+    A retired instruction selection cannot be requested again; only a recorded binding may still name one.
+    """
     if (not isinstance(selected_extensions, (list, tuple, set))
             or any(not isinstance(item, str) or not item for item in selected_extensions)):
         raise DomainError("invalid_plan", "selected_extensions must be an explicit list of extension IDs")
@@ -281,6 +285,10 @@ def _requested_selection(selected_extensions):
     if unknown:
         raise DomainError("invalid_plan", "Unknown optional-extension selection entries",
                           details={"unsupported_extensions": unknown})
+    retired = sorted(set(selected) & RETIRED)
+    if retired:
+        raise DomainError("invalid_plan", "Retired extension selection cannot be newly selected",
+                          details={"retired_extensions": retired})
     return selected
 
 
@@ -301,17 +309,22 @@ def _missing_selected_components(export_root, selected):
     return sorted(required - present)
 
 
-def prepare_upgrade(paths, export_root, selected_extensions=None, *, acknowledge_grants=False):
+def prepare_upgrade(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, retire_extensions=None):
     """Read-only plan. Unsupported/conflicting state is recorded, never repaired.
 
     An omitted ``selected_extensions`` keeps the optional-extension selection the installed binding recorded: providing a
-    different one is a separate explicit installation/update decision, never an implicit change to this upgrade.
+    different one is a separate explicit installation/update decision, never an implicit change to this upgrade. An
+    explicit ``retire_extensions`` is the same kind of decision and only the managed (schema 2) path supports it.
     """
     record, record_sha256 = read_binding(paths)
     inventory = record.get("inventory")
     if isinstance(inventory, dict) and inventory.get("schema_version") == 2:
         from .managed_plan import prepare
-        return prepare(paths, export_root, selected_extensions, acknowledge_grants=acknowledge_grants)
+        return prepare(paths, export_root, selected_extensions, acknowledge_grants=acknowledge_grants,
+                       retire_extensions=retire_extensions)
+    if retire_extensions is not None:
+        raise DomainError("operation_conflict",
+                          "Retiring an extension selection requires the managed schema-2 update path")
     installed = _installed_selection(record)
     if selected_extensions is None:
         selected = installed
@@ -324,7 +337,8 @@ def prepare_upgrade(paths, export_root, selected_extensions=None, *, acknowledge
                               "separate explicit installation/update.",
                               details={"selected_extensions": installed, "requested_extensions": selected})
     try:
-        prepared = prepare_installation(export_root, selected)
+        # This path preserves a recorded selection, including an id retired after the binding was made.
+        prepared = prepare_installation(export_root, selected, _historical=True)
     except DomainError as exc:
         missing = _missing_selected_components(export_root, selected)
         if missing:
@@ -419,7 +433,7 @@ def apply_upgrade(paths, plan, *, attribution, acknowledge_grants=False):
                 try:
                     from .layout_upgrade import prepare_layout
                     record, record_sha = read_binding(paths)
-                    prepared = prepare_installation(plan["export"]["root"], plan["selected_extensions"])
+                    prepared = prepare_installation(plan["export"]["root"], plan["selected_extensions"], _historical=True)
                     current = prepare_layout(paths, record, record_sha, prepared)
                 except (KeyError, TypeError) as exc:
                     raise DomainError("invalid_plan", "The offline layout plan is malformed") from exc

@@ -329,6 +329,8 @@ def validate(root, manifest_raw, standard, seeds, witnesses, selected):
         sid = source['id']
         name, prefix = _location(source)
         component = components.get(name)
+        # The content-library mapping is retired-only data: a retained update that witnessed content re-derives through it.
+        # Never remove it while any binding or retained intent records the id.
         owner = {'email': 'email-management', 'content-library': 'content'}.get(sid, sid)
         enabled = sid in {'host', 'roles'} or owner in (set(selected) | CORE)
         if component is None:

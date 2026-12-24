@@ -15,10 +15,10 @@ there is no reset, resume or force option, and nothing is retried.
 
 The instance is then built with the same production primitives the host-foundation checks use: the selected target store with its
 operations history, one human owner and the installation row, the packaged shared instructions, the ``ordubashy``,
-``global-worker`` and ``learning-applier`` role sources published through the catalog, and only Ordubashy and the Learning
-Applier registered, with Ordubashy as the management coordinator. No worker, project, conversation, routine or provider job is
-created and no service starts. ``config/`` (0700) receives the selected extension configuration, a random owner bootstrap token
-(its value is written only there, never printed or recorded) and the initialization receipt, each 0600.
+``global-worker``, ``learning-applier`` and ``watcher`` role sources published through the catalog, and only Ordubashy, the
+Learning Applier and the Watcher registered, with Ordubashy as the management coordinator. No worker, project, conversation,
+routine or provider job is created and no service starts. ``config/`` (0700) receives the selected extension configuration, a
+random owner bootstrap token (its value is written only there, never printed or recorded) and the initialization receipt, each 0600.
 
 Last, ``bootstrap.history_repository`` provisions the private Git repository at ``operations/`` that the retained table and nightly
 history publishers need: the neutral branch ``qorqut-instance`` holding ONE empty-tree bootstrap commit, no remote, no hooks, no
@@ -62,8 +62,9 @@ MAX_JSON = 4 * 1024 * 1024
 # InstancePaths component -> (source component name in SOURCE-MANIFEST.json, subdirectory of its destination).
 COMPONENT_SOURCES = {"app": ("qorqut-code", "app"), "operations_engine": ("qorqut-operations", ""),
                      "context_engine": ("qorqut-context", ""), "dashboard": ("dashboard", ""), "roles": ("qorqut-agentic", "src/qorqut_agentic/resources/defaults")}
-# The authored role sources published into the catalog; only the first and last are registered as agents.
-ROLES = ("ordubashy", "global-worker", "learning-applier")
+# The authored role sources published into the catalog; all but the worker are registered as agents (the Watcher through
+# ``qorqut.watcher.seed.ensure_watcher``, which the offline release adoption step uses too).
+ROLES = ("ordubashy", "global-worker", "learning-applier", "watcher")
 # The plugins Ordubashy holds from the first start: email guidance, and the agent-control tools (status, start, restart, kill, ping,
 # execute_command) that the unreachable-agent alert tells him to use. Only he holds them; the policy refuses them to every other
 # role, and a worker created later receives only what Ordubashy grants it.
@@ -285,6 +286,10 @@ def seed_instance(paths: InstancePaths, workspace: Path, selection, owner_name: 
                 created[role] = data["agent_id"]
             _ok(runtime.application.invoke(context, "management_coordinator_set", {"coordinator_id": created["ordubashy"]},
                                            InvocationOptions(idempotency_key="initialize-coordinator")), "Selecting the coordinator")
+            # The Watcher takes the coordinator's runtime, so it is registered once the coordinator is chosen. An existing
+            # installation receives the same profile from the offline release adoption step, through the same function.
+            from qorqut.watcher.seed import ensure_watcher
+            created["watcher"] = ensure_watcher(runtime, context, role_ref=pins["watcher"])
             # The explicit installation prerequisite for background programs, including the scheduled Overseer due
             # program. Register their definitions in this installation runtime, then create missing system workers
             # only; no disabled identity is reactivated.

@@ -16,13 +16,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from qorqut.agentic.installation import initialize_installation, open_installation, prepare_installation
+from qorqut.agentic.installation import open_installation
 from qorqut.agentic.provisioning import apply as provision
 from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_carry as module
-from qorqut.bootstrap.initialize import COMPONENT_SOURCES, RECEIPT, seed_instance
+from qorqut.bootstrap.initialize import RECEIPT
 from qorqut.extensions import NO_EXTENSIONS
-from qorqut.instance_paths import InstancePaths
 from qorqut.migration import upgrade
 from qorqut.service.ownership import InstanceOwnership
 from qorqut.source_snapshot import component_digest, validate_export
@@ -30,7 +29,6 @@ from qorqut_agentic import AgenticLayer
 from qorqut_operations.storage.database import Database
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-EXPORTOR = REPOSITORY / 'qorqut-code/tools/export-unified.py'
 FILES = REPOSITORY / 'qorqut-code/tools/distribution/native_update_carry.py'
 MANAGED = 'operations/agentic-management/bootstrap.md'
 EDITABLE = 'user-preferences/SKILL.md'
@@ -130,12 +128,10 @@ class CarryFixture(unittest.TestCase):
         cls.new = base / 'new'
         initial.mkdir()
         cls.new.mkdir()
-        spec = importlib.util.spec_from_file_location('export_for_carry', EXPORTOR)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         commit = subprocess.run(['git', '-C', str(REPOSITORY), 'rev-parse', 'HEAD'],
                                 capture_output=True, text=True, check=True).stdout.strip()
-        exporter.export(REPOSITORY, commit, initial / 'src')
+        from instance_template import export_copy, seeded_instance
+        export_copy(REPOSITORY, commit, initial / 'src')
         source = initial / 'src'
         if cls.HAS_PRIOR_UPDATE:
             previous = base / 'previous'
@@ -154,16 +150,10 @@ class CarryFixture(unittest.TestCase):
         cls.root = base / 'installed'
         cls.root.mkdir()
         instance = cls.root / 'instance'
-        instance.mkdir(mode=0o700)
-        manifest, _ = validate_export(initial / 'src')
-        sources = {item['name']: item['destination'] for item in manifest['components']}
-        components = {name: (initial / 'src' / sources[source] / suffix).resolve()
-                      for name, (source, suffix) in COMPONENT_SOURCES.items()}
-        cls.paths = InstancePaths(instance, components)
-        initialize_installation(cls.paths, prepare_installation(initial / 'src', ()))
+        cls.paths, seeded = seeded_instance(instance, initial / 'src', repository=REPOSITORY, commit=commit,
+                                            source_export=initial / 'src')
         (instance / 'config/extensions.json').write_text('{"extensions": []}\n')
         os.chmod(instance / 'config/extensions.json', 0o600)
-        seeded = seed_instance(cls.paths, initial / 'src', NO_EXTENSIONS, 'Owner')
         provision(cls.paths)
         (cls.root / '.update-staging').mkdir(mode=0o700)
         if cls.HAS_PRIOR_UPDATE:

@@ -803,10 +803,11 @@ class DashboardCompatibility:
     @staticmethod
     def context_upload_args(body):
         """The context_upload field mapping shared by the project and Global routes."""
-        checked_fields(body, {"text", "notes", "topic", "task_ids", "origin", "occurred_on", "participants"} | OPTIONS, {"text"})
+        checked_fields(body, {"text", "notes", "topic", "task_ids", "transcript"} | OPTIONS, {"text"})
         args = {"body": body["text"], "title": body.get("topic") or body.get("notes") or "Context upload",
                 "source": "dashboard", "task_ids": body.get("task_ids", [])}
-        args.update({key: body[key] for key in ("origin", "occurred_on", "participants") if key in body})
+        if "transcript" in body:
+            args["transcript"] = body["transcript"]
         return args
 
     @staticmethod

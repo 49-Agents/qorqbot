@@ -1,0 +1,14 @@
+contract: 1
+id: content
+name: Content
+summary: A synthetic content extension with one skill, for the retirement contract tests.
+version: 0.1.0
+delivery: downloadable
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.8.0"
+setup:
+  kind: none
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

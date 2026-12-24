@@ -18,10 +18,10 @@ import json
 
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.contracts import plain
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
 
 # The only roles a current global may hold. Retired and unknown role ids stay readable in history, never current.
-SUPPORTED_GLOBAL_ROLES = frozenset({ORDUBASHY_ROLE, LEARNING_APPLIER_ROLE, GLOBAL_WORKER_ROLE})
+SUPPORTED_GLOBAL_ROLES = frozenset({ORDUBASHY_ROLE, LEARNING_APPLIER_ROLE, GLOBAL_WORKER_ROLE, WATCHER_ROLE})
 # The one role several current globals may hold at once; every other supported role has at most one active holder.
 REPEATABLE_GLOBAL_ROLES = frozenset({GLOBAL_WORKER_ROLE})
 

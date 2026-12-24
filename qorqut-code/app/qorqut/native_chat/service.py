@@ -134,6 +134,11 @@ class NativeBackend:
         experience = getattr(self.runtime, 'experience', None)
         if experience is not None:
             experience.runs.step()
+        # The Watcher's hourly runs (``watcher/runs.py``): its own driver, so they neither wait for nor hold back the
+        # Learning Applier's. Paced, and never a wait.
+        watcher = getattr(self.runtime, 'watcher', None)
+        if watcher is not None:
+            watcher.runs.step()
         # The Trace: what is new in every agent's archived transcripts becomes events (``trace/indexer.py``). Bounded per pass,
         # so the first build of a large installation proceeds in slices; a failure here never stops Chat.
         trace = getattr(self.runtime, 'trace', None)

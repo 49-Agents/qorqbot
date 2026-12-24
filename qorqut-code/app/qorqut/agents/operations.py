@@ -125,11 +125,12 @@ class AgentOperations:
 
     @staticmethod
     def _default_runtime(role_id, uow):
-        """Ordubashy defaults to Codex; a worker inherits the coordinator's saved runtime."""
+        """Ordubashy defaults to Codex; a worker and the Watcher inherit the coordinator's saved runtime."""
         if role_id == roles.ORDUBASHY_ROLE:
             return "codex"
         manager = active_global(uow.connection, configured_ordubashy(uow))
-        return manager["runtime"] if role_id == roles.GLOBAL_WORKER_ROLE and manager else "claude-code"
+        return (manager["runtime"] if role_id in (roles.GLOBAL_WORKER_ROLE, roles.WATCHER_ROLE) and manager
+                else "claude-code")
 
     def _require_manager_authority(self, ctx, operation, profile, before, uow):
         """An agent manager reaches only workers, and never grants one more core authority than it holds itself.

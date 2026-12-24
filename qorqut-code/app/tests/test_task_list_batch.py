@@ -19,7 +19,7 @@ from qorqut_operations.tasks.schema import CLOSED_STATES, PAUSED_STATES, STATES
 from qorqut_operations.tasks.types import attributes, custom_fields
 from qorqut_operations.tasks.workers import project_workers
 
-from tests import test_task_change_records as records
+import test_task_change_records as records
 
 ADDED = ("project_name", "assignees", "blockers")
 

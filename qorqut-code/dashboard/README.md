@@ -57,7 +57,7 @@ opens the Signoff in Focus, where it is read, edited and answered. A row waiting
 on the owner has an accent edge; decided rows are quieter. A nearby row rereads
 its Signoff, so it follows decisions made elsewhere. Showing the row is never an
 owner read. Drawer and Focus layouts are unchanged.
-Check: `node --test tests/signoff-chat-reference.test.js`.
+Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k signoff-chat-reference.test.js`.
 
 The Focus toolbar keeps Browser/Desktop fixed on the left and shows pending
 Signoffs in a scrolling row on the right. Each opens the existing review window;
@@ -76,7 +76,7 @@ card in Chat or a record shows the button only, since a conversation is already
 beside it. These items are left out of the Signoffs count; the tab shows an outlined
 to-read count only when no decision is waiting. Their Focus chips show an eye, read "Attention" and
 come after the decisions, and their notification is titled "For your attention".
-Check: `node --test tests/signoff-acknowledge.test.js`.
+Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k signoff-acknowledge.test.js`.
 
 ## Setup and lifecycle
 
@@ -113,7 +113,7 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   todos as "-" lines in the Focus notes (the feather left of Browser in Focus returns to them). A saved
   or linked `attentionBoard` view opens Focus, and task links open the task record in
   Focus. The server's todo operations are unchanged for agents.
-  Check: `node --test tests/todo-tab-removed.test.js tests/task-focus-routing.test.js`.
+  Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k todo-tab-removed.test.js` and `-k task-focus-routing.test.js`.
 - **Chat focus.** The top strip of the chat input, above a thin line, shows Ordubashy's
   icon and recorded focus; input and focus are one box. Click the strip to expand or
   collapse; the button also works with Enter and Space. Expanded, it shows his intent
@@ -127,7 +127,7 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   reference is never shown. Other-agent reads
   stop while collapsed, and all focus reads stop when the chat is hidden.
   Working dots remain tied to the chat's
-  own session. Check: `node --test tests/chat-focus.test.js` (requires Playwright Chromium).
+  own session. Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-focus.test.js` (requires Playwright Chromium).
 - **No main menu.** The Agents navigation (roster, Walkthrough and Settings below it)
   is the only navigation. A non-Agent top-level page such as Settings offers one
   **Back to agents** action. First visits open Global → Agents with the registered
@@ -161,7 +161,7 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   every page of the date-filtered action read before displaying totals; failed
   pages show an unavailable state. Selecting a day filters the complete weekly
   action list. Task totals remain the separate historical counts across workspaces.
-  Check: `node --test tests/agent-nav-overlay.test.js` (requires Playwright Chromium).
+  Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k agent-nav-overlay.test.js` (requires Playwright Chromium).
 - **Testing mode.** Global Settings has one owner-wide Testing mode switch, off by
   default, stored per owner in the runtime's dashboard preferences and read/written
   through `GET|POST /api/root/testing-mode`. While it is off, Overseer stays in the
@@ -199,7 +199,7 @@ Journal's status ball (`js/status-ball.js`, `css/status-ball.css`), and the stat
 with the text. Until the owner saves anything it shows "Your notes here"; after that it
 keeps exactly what they left, even empty. No agent
 reads or writes the notes, and agents cannot place anything on Focus. Check:
-`node --test tests/focus-notes.test.js`.
+`python3 qorqut-code/tools/run_tests.py --suite dashboard -k focus-notes.test.js`.
 
 - A thread opens in the Chat area on the left, under a header with "‹ Chat" and the
   thread's title; the record's details fill the board on the right, under the launcher
@@ -212,11 +212,11 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   Reads and sends use `owner_conversation_get`, `owner_conversation_send` and
   `owner_conversation_mark_read`; only a visible Chat selection/load through the latest
   sequence acknowledges it. Source-keyed drafts survive closing and reopening the record. See
-  [the record workspace](docs/RECORD-WORKSPACE.md). Check: `node --test tests/chat-takeover.test.js`.
+  [the record workspace](docs/RECORD-WORKSPACE.md). Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-takeover.test.js`.
 - Focus's top area is one row: Notes, Browser and Desktop (and Calendar while a calendar is connected,
   see [Calendar](#calendar)), a thin divider that shows only while the queue does, then the attention queue (pending Signoffs, due reminders, calendar events and recovery
   actions, `/root/attention-queue`), which scrolls sideways when it does not fit. Check:
-  `node --test tests/focus-strip-row.test.js`. Reply
+  `python3 qorqut-code/tools/run_tests.py --suite dashboard -k focus-strip-row.test.js`. Reply
   notifications poll `/root/reply-notifications` every 10 seconds while visible and
   every 30 seconds hidden. Checks: `tests/test_attention_queue_browser.js`,
   `tests/test_owner_attention_browser.js`, `tests/test_reply_notifications_browser.js`.
@@ -226,7 +226,7 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   until the owner right-clicks it away. Discards are saved per owner on the server
   (`POST /root/attention-queue` with `discarded`, kept 30 days) and never touch the provider
   event. The browser reads a window from seven days back to two hours ahead (see
-  [Calendar](#calendar)). Check: `node --test tests/calendar-attention.test.js`.
+  [Calendar](#calendar)). Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-attention.test.js`.
 - Task state circles update optimistically (a dashed outline marks saving), serialize
   per task and reconcile on failure. Check: `node tests/test_task_state.js`.
 - Story and Email Task types show an icon in place of the state ball, with no
@@ -388,8 +388,8 @@ and the drawer Calendar, never a provider change, and a recurring event's status
 belongs to the clicked occurrence. Checks: `tests/test_calendar_browser.js` (needs the
 host fixture) and
 `PLAYWRIGHT_MODULE=/path/to/playwright node tests/test_agent_calendar_browser.js`.
-Timezone regression checks: `node --test tests/calendar-timezone.test.js tests/calendar-focus.test.js`
-and `PLAYWRIGHT_MODULE=/path/to/playwright CHROME_PATH=/path/to/chrome node --test tests/calendar-timezone-browser.test.js`.
+Timezone regression checks: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone.test.js` and `-k calendar-focus.test.js`,
+and `PLAYWRIGHT_MODULE=/path/to/playwright CHROME_PATH=/path/to/chrome python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone-browser.test.js`.
 
 Until a calendar can be connected from the app, a new user never meets the Calendar as a dead end. Every way into it (the
 Focus launcher, the pane's Calendar view, `?workspace=calendar` and old `#/global/calendar` links) exists only while the
@@ -398,8 +398,8 @@ calendar list (`calendar_calendars_list`) says `configured`; while that is unkno
 strip's calendar read, opening the Calendar) plus one check when the first agent pane mounts; a link that arrives before
 that check waits for it. The walkthrough has no Calendar step (progress saved there resumes at Projects). An empty Calendar
 says only "No calendar connected yet."; the developer guide is linked there in Testing mode alone. Checks:
-`node --test tests/testing-mode-views.test.js tests/calendar-focus.test.js tests/onboarding-plan.test.js`, and with
-Chrome `tests/focus-strip-row.test.js` and `tests/calendar-timezone-browser.test.js`.
+`python3 qorqut-code/tools/run_tests.py --suite dashboard -k testing-mode-views.test.js`, `-k calendar-focus.test.js` and `-k onboarding-plan.test.js`, and with
+Chrome `-k focus-strip-row.test.js` and `-k calendar-timezone-browser.test.js`.
 
 ## Tasks, notes and uploads
 
@@ -422,7 +422,7 @@ Chrome `tests/focus-strip-row.test.js` and `tests/calendar-timezone-browser.test
   Reopening the same scope paints the last successful in-memory list immediately and
   refreshes in the background; an unchanged response keeps the editor intact. Failed
   initial loads offer Retry, and failed refreshes retain the visible notes. Check:
-  `PLAYWRIGHT_MODULE=/path/to/playwright node --test tests/journal-loading.test.js`.
+  `PLAYWRIGHT_MODULE=/path/to/playwright python3 qorqut-code/tools/run_tests.py --suite dashboard -k journal-loading.test.js`.
 - The upload form has a **Context | Call | Meeting** switch and participant typeahead
   over People. Global uploads go through `/api/root/context/upload` and
   `/api/root/context/people`, are owner-only and refuse media or data files. Checks:
@@ -479,8 +479,18 @@ owner-only `/api/root/files/*` routes. Checks: `tests/test_file_viewer_browser.j
 
 ## Tests
 
-From this directory, with the host's `app` checkout and an interpreter that has the pinned
-Operations and Context engines installed:
+The Node `--test` files run through the repository's test runner, invoked from the
+repository root; the per-feature `Check:` commands in this document are that runner's
+dashboard suite with a `-k` file filter (see [Running tests](../README.md#running-tests)):
+
+```sh
+python3 qorqut-code/tools/run_tests.py --suite dashboard
+python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone.test.js
+```
+
+Plain-script browser fixtures are run directly, from this directory, with the host's
+`app` checkout and an interpreter that has the pinned Operations and Context engines
+installed:
 
 ```sh
 QORQUT_CORE_ROOT=/absolute/path/to/qorqut-code/app \

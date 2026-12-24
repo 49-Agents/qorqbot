@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from jsonschema import Draft202012Validator, FormatChecker
 
 from qorqut_operations.contracts import DomainError, canonical_hash, freeze, new_id, plain
+from qorqut_operations.application.registry import check_schema_cached
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,9 @@ class Program:
             raise ValueError("Unavailable programs require an explicit reason")
         if self.external and not callable(self.recover):
             raise ValueError("External programs require an explicit recovery implementation")
-        Draft202012Validator.check_schema(plain(self.input_schema))
+        # The digest-keyed process-wide cache: each program's schema is registered again by every
+        # runtime start, and identical schemas are checked once per process.
+        check_schema_cached(plain(self.input_schema))
         object.__setattr__(self, "input_schema", freeze(self.input_schema))
         object.__setattr__(self, "permissions", freeze(self.permissions))
 

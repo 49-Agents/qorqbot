@@ -5,7 +5,6 @@ folder, then starts of ``build_runtime``.
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
 import gc
-import importlib.util
 import json
 import logging
 import os
@@ -99,36 +98,17 @@ class RuntimeCase(unittest.TestCase):
         tool = REPOSITORY / "qorqut-code" / "tools" / "export-unified.py"
         if commit is None or not tool.is_file():
             raise unittest.SkipTest("needs a Git checkout of the repository")
-        from qorqut.agentic.installation import initialize_installation, prepare_installation
-        from qorqut.bootstrap.initialize import COMPONENT_SOURCES, seed_instance
-        from qorqut.extensions import NO_EXTENSIONS
-        from qorqut.instance_paths import InstancePaths
-        from qorqut.source_snapshot import validate_export
-
         root = Path(tempfile.mkdtemp()).resolve()
         cls.addClassCleanup(remove_tree, root)
-        spec = importlib.util.spec_from_file_location("export_unified", tool)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         cls.export = root / "export"
-        exporter.export(REPOSITORY, commit, cls.export)
-        manifest, _ = validate_export(cls.export)
-        sources = {item["name"]: item["destination"] for item in manifest["components"]}
-        components = {name: (cls.export / sources[source] / sub).resolve()
-                      for name, (source, sub) in COMPONENT_SOURCES.items()}
         instance = root / "instance"
-        instance.mkdir(mode=0o700)
-        cls.paths = InstancePaths(instance, components)
-        initialize_installation(cls.paths, prepare_installation(cls.export, ()))
-        cls.created = seed_instance(cls.paths, cls.export, NO_EXTENSIONS, "Owner")
+        # Other built-ins are removed from this private export; the starts under test keep the built-in treg.
+        from instance_template import seeded_instance
+        cls.paths, cls.created = seeded_instance(
+            instance, cls.export, repository=REPOSITORY, commit=commit,
+            removed=tuple(name for name in ("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram")
+                          if name not in cls.KEEP))
         shutil.copytree(cls.FOLDER, cls.paths.installed_extensions / cls.FOLDER.name)
-        # The other built-in folders (OpenRouter, Slack, WhatsApp, Google, the email engine, Fastmail and Telegram) are not under
-        # test in these starts (their own ``test_*_contract.py`` files start them): taking them out keeps them to the one
-        # built-in treg they were written for.
-        for name in ("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"):
-            folder = cls.paths.component("app").parent / "extensions" / name
-            if name not in cls.KEEP and folder.is_dir():
-                shutil.rmtree(folder)
 
     def setUp(self):
         # Another test file may have imported treg from this checkout's folder, as the whole suite in one process does.

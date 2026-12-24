@@ -455,6 +455,8 @@ def catalog(extensions=()):
             TableClassification('agentic_delta_proposal_links', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
             TableClassification('workflow_runs', PRIVATE_EXCLUDED, 'A run of a saved workflow by an agent carries its arguments, its result and the owner\'s or Ordubashy\'s request; excluded from general history.'),
             TableClassification('workflow_schedules', PRIVATE_EXCLUDED, 'A schedule of a saved workflow carries the arguments each run is given; excluded from general history.'),
+            TableClassification('watcher_runs', PRIVATE_EXCLUDED, 'The Watcher\'s hourly queue and the summary of its report are operational state about the owner\'s private conversations; excluded from general history.'),
+            TableClassification('watcher_items', PRIVATE_EXCLUDED, 'The items of the Watcher\'s reports quote the owner\'s messages and the records as they stand; excluded from general history.'),
             TableClassification('agent_current_work', PRIVATE_EXCLUDED, 'Authored worker status is shared by source permission and can describe private work; it is never exported to general history.'),
             TableClassification('agent_checkpoint_findings', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
             TableClassification('browser_handles', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),

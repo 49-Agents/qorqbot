@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import uuid
 from datetime import UTC, datetime
@@ -26,6 +27,16 @@ Clock = Callable[[], datetime]
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def load_cache_enabled() -> bool:
+    """Whether the process-wide catalog parse and schema-check caches are on.
+
+    ``QORQUT_DISABLE_LOAD_CACHE=1`` turns them off, so every load parses and every schema is
+    checked again, exactly as it was before the caches existed. The value is read per call so a
+    test can turn the caches on and off inside one process.
+    """
+    return os.environ.get("QORQUT_DISABLE_LOAD_CACHE") != "1"
 
 
 def canonical_json(value: Any) -> str:

@@ -64,18 +64,19 @@ const globalWorkspaceTerminal = id => globalWorkspaceTerminalId(id)
 // The shell is offered only while agents run in terminals. Where it is not offered, a saved or linked shell id is not an agent:
 // it is read as "nothing saved" and the page opens Ordubashy without a message.
 const globalRetiredSelection = globalWorkspaceTerminalId;
-// Ordubashy and Learning Applier are singletons; any number of permanent workers share `global-worker`.
-const GLOBAL_AGENT_ROLES = ['ordubashy', 'global-worker', 'learning-applier'];
+// Ordubashy, Learning Applier and the Watcher are singletons; any number of permanent workers share `global-worker`.
+const GLOBAL_AGENT_ROLES = ['ordubashy', 'global-worker', 'learning-applier', 'watcher'];
 // Keep the owner's primary agents first, independent of API order.
 const globalAgentNavRank = agent => {
   const role = agent.role?.id || agent.role_id;
   if (role === 'ordubashy') return 0;
   if (role === 'learning-applier') return 1;
+  if (role === 'watcher') return 1.5; // right under Learning Applier, above the workers
   return 2;
 };
 // Size varies by location; the saved profile and shared renderer select the artwork.
 function globalAgentNavAvatar(agent) {
-  const primary = primaryAgent(agent), name = agent.display_name || agent.name;
+  const primary = primaryAgent(agent) || agentRole(agent) === 'watcher', name = agent.display_name || agent.name;
   return `<span class="identity-avatar identity-agent ${primary ? 'nav-primary-face' : 'nav-secondary-icon'}" role="img" aria-label="${esc(name)}">${agentGlyph(agent, primary ? 31.68 : 18)}</span>`;
 }
 // Reuse the shared focus snapshots, limiting concurrent reads and discarding updates after close.

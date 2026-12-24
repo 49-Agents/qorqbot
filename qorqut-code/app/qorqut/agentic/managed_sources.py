@@ -61,9 +61,12 @@ def _custom(source_id):
     return source_id.startswith('custom-') or source_id == 'email-guidance'
 
 
-def target_inventory(prior, standard, selected, manifest_sha):
-    """Retain absent explicit custom snapshots without changing their authority."""
-    from .installation import _verify_inventory
+def target_inventory(prior, standard, selected, manifest_sha, *, required_roles=None):
+    """Retain absent explicit custom snapshots without changing their authority.
+
+    ``required_roles``: the roles the target must bind. A new plan passes ``installation.REQUIRED_ROLES``; replaying a
+    retained update (managed_intent) keeps the stored set, since its witnessed sources may predate a later role."""
+    from .installation import STORED_REQUIRED_ROLES, _verify_inventory
     from .view import HostAgenticView
     HostAgenticView(None, prior)
     result = deepcopy(standard)
@@ -131,6 +134,6 @@ def target_inventory(prior, standard, selected, manifest_sha):
     result['source_digest'] = digest(result['sources'])
     result['coverage']['asset_count'] = len(result['assets'])
     result['coverage']['package_count'] = len(result['packages'])
-    _verify_inventory(result, selected, manifest_sha)
+    _verify_inventory(result, selected, manifest_sha, required_roles=required_roles or STORED_REQUIRED_ROLES)
     HostAgenticView(None, result)
     return result

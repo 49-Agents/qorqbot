@@ -10,6 +10,8 @@ from qorqut_operations.global_agents import REPEATABLE_GLOBAL_ROLES, SUPPORTED_G
 GLOBAL_WORKER_ROLE = "global-worker"
 ORDUBASHY_ROLE = "ordubashy"
 LEARNING_APPLIER_ROLE = "learning-applier"
+# The read-only hourly watcher (docs/WATCHER.md).
+WATCHER_ROLE = "watcher"
 
 # SUPPORTED_GLOBAL_ROLES, the only roles an active profile may hold (one ecosystem registration
 # per role except the repeatable REPEATABLE_GLOBAL_ROLES), is owned by the shared Operations eligibility authority and

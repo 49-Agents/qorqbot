@@ -18,3 +18,8 @@ entries:
   description: 'Native role brief: ordubashy'
   when_to_use: 'Native role brief: ordubashy'
   path: native/roles/ordubashy/BRIEF.md
+- id: asset-3050b93ae909af0f5ea8
+  kind: instruction
+  description: 'Native role brief: watcher'
+  when_to_use: 'Native role brief: watcher'
+  path: native/roles/watcher/BRIEF.md

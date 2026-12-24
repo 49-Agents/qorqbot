@@ -20,6 +20,8 @@ from qorqut_operations.storage.locks import LockPaths
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
 
+from db_template import initialize_target
+
 PROGRAM = 'example.idle_check'
 # A second program on its own queue, as a provider's programs are routed to theirs.
 OTHER_PROGRAM, OTHER_QUEUE = 'example.provider_check', 'provider'
@@ -66,7 +68,7 @@ class WriteUnits:
 
 def build(root, *, clock=None, run=None):
     clock = clock or (lambda: datetime(2026, 11, 1, 9, 0, 30, tzinfo=timezone.utc))
-    database = Database(root / 'operations.sqlite', assembly=host_assembly(ChangeFeed())).initialize_target()
+    database = initialize_target(Database(root / 'operations.sqlite', assembly=host_assembly(ChangeFeed())))
     owner = new_id()
     programs = ProgramRegistry()
     calls = []

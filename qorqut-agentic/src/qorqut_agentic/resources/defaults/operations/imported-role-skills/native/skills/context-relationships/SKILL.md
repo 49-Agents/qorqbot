@@ -53,7 +53,18 @@ existing grants.
 
 Exact source input enters through the existing authorized operations: upload, note,
 journal (the owner's `journal_upload_to_filer` action keeps that historical name) or
-accepted learning. Use `context_upload` for exact new evidence. For a concrete,
+accepted learning. Use `context_upload` for exact new evidence.
+
+A call or meeting transcript the owner shares, pasted, as a file or as a link, goes
+into Context whole: fetch a linked one first, then upload the complete transcript text
+with `context_upload` and `transcript: true`. Never upload a summary, excerpt or your
+own notes in its place, and a copy in your workspace does not count as filed. One
+transcript per upload; if one is over the size limit, upload it in consecutive parts
+whose titles say "part N of M". Your own notes on the call may go in a separate,
+untagged upload. If you cannot call `context_upload`, save the complete transcript and
+ask Ordubashy to upload that file's full text with `transcript: true`.
+
+For a concrete,
 source-backed correction use `context_instruct` with the exact text, the people involved
 and the rationale. Keep it focused and within the selected scope (a project, or Global);
 do not use it for hypotheses, tasks, approvals or broad extraction. These operations

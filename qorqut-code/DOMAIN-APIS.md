@@ -147,41 +147,24 @@ A metadata-only `notes_update` on a Journal record adopts that format and kind
 without changing any source file bytes. Normal subsequent edits preserve the
 format and use the regular revision/hash checks.
 
-## Call And Meeting Uploads
+## Transcript Uploads
 
-`context_upload` accepts an optional `origin` (`call` or `meeting`), an optional
-`occurred_on` date (`YYYY-MM-DD`) and up to 20 `participants`, each
-`{person_id?, name}`. Participants and dates require an `origin`. A `person_id`
-must name an active Person of the selected project and is bound to the prepared
-plan with its revision, so a missing, archived, cross-project or Global Person
-fails before anything is written. Names are stripped, kept as chosen (never replaced
-by the Person's stored name) and must be distinct. The details live in the upload's
-metadata, survive `context_retry` and the move to `context_dump`, and need no
-migration. The dashboard sends them to `POST /api/project/<slug>/context/upload` and
-finds Persons for its participant typeahead with `context_people_list` through the
-generic operation route.
+`context_upload` accepts an optional `transcript: true`, which marks the body as a
+verbatim call or meeting transcript. The upload is stored with the material tag
+`transcript`, and its Context source carries `tags: ["transcript"]` (no other tag
+is ever sent, so tagging a document later never changes its source). The filer's
+general input policy reads a tagged source as a transcript: it records who said what
+that matters later, with the speaker named. `context_items_list`, `context_list` and
+`context_search` find these uploads with `tag: "transcript"`. The dashboard sends
+`transcript` to `POST /api/project/<slug>/context/upload` (and the Global route) from
+its Uploads "Transcript" switch.
 
-Only for these uploads, the `context.file` program adds an `encounter` block to its
-model input, with a stable `participant-N` key per participant. Linkage is enforced in
-code after the model answers rather than requested from it: every derived note becomes
-`material_type: conversation`, carries the upload's `origin` and `occurred_on`, and
-links every participant. These notes are always new materials: a `material_id` from
-the model is ignored, because appending would keep the older material's own type and
-origin. A picked Person is linked by ID. A typed name the model matches to an existing
-Person links that Person and adds the typed spelling as one more `aka` entry, with
-`filer_evidence` as the only other change. When the model links a typed name to no
-existing Person, whether it gives no entry or proposes a new Person for it, the filer
-links the one existing Person whose name or alias equals it, ignoring case (nothing is
-recorded on them, since the spelling is already theirs, and a proposed new Person is
-dropped), and creates a new Person named as typed when no Person or several Persons
-match. A picked Person archived
-or merged after the upload fails the filing, leaving the upload failed with
-"Participant is no longer a Person in this project"; restore them and use
-`context_retry`. `context_items_list`, `context_list` and `context_search` filter the
-derived notes with `origin: "call"` or `"meeting"`. `context_items_list` is project
-scope only; see Global Context Upload below for `context_list`/`context_search`.
+The earlier call and meeting fields (`origin` `call`/`meeting`, `occurred_on`,
+`participants`) are no longer accepted. Uploads made with them keep those values in
+their stored metadata, and their sources still carry them unchanged so their digests
+do not move.
 
-For every upload, not only these, a filing answer that lists one existing Person in two
+For every upload, a filing answer that lists one existing Person in two
 `people` entries is refused with a diagnostic and gets the usual second attempt, rather
 than failing once the plan is built and leaving the upload pending.
 
@@ -193,12 +176,10 @@ no new capability was added. `context_upload` additionally requires the installa
 owner at Global (the `context_retry` pattern), so a teammate or an ecosystem agent
 holding `read_global_context` cannot upload there even if their tool policy allows the
 operation. `story_ids` is rejected at Global with `validation_error` "Stories are per
-project"; an empty list is accepted. Everything above (encounter fields, participant
-linkage, archived-participant failure, `context_retry`) applies the same way, against
-Global Persons and Global topics under the projects root rather than a project's
-`context`. A project Person ID is not a Global participant and fails with
-`not_found`, and `context_people_list`/`context_people_get` never cross the project/Global
-boundary in either direction.
+project"; an empty list is accepted. Everything above (the transcript tag,
+`context_retry`) applies the same way, against Global topics under the projects root
+rather than a project's `context`. `context_people_list`/`context_people_get` never
+cross the project/Global boundary in either direction.
 
 Global documents are classified like project ones: `classification()` in
 `materials.py` admits a row when `project_id` is set or `namespace` is `"global"`, so a

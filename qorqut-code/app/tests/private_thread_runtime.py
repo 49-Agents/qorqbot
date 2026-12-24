@@ -23,6 +23,8 @@ from qorqut.reminders.service import ReminderService
 from qorqut.service.changes import ChangeFeed
 from qorqut.signoffs.ports import HostExecution, HostPeers, HostReferences, HostTasks, PrivateSignoffVisibility
 
+from db_template import initialize_target
+
 
 class Policy:
     def resolve(self, ctx, descriptor, targets, uow):
@@ -34,7 +36,7 @@ class Policy:
 
 def build_runtime(tmp_path):
     database = Database(tmp_path / 'operations.sqlite', assembly=host_assembly(ChangeFeed()))
-    database.initialize_target()
+    initialize_target(database)
     registry = builtin_registry()
     ports = SignoffPorts(execution=HostExecution(), peers=HostPeers(), tasks=HostTasks(), references=HostReferences(),
         platform=ABSENT, email=ABSENT, management=ABSENT, focus=ABSENT, narrowing=PrivateSignoffVisibility({}))

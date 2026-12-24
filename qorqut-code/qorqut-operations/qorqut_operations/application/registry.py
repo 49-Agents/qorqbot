@@ -6,7 +6,9 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import hashlib
 import json
+import os
 import threading
 from typing import Any
 
@@ -19,6 +21,14 @@ from qorqut_operations.contracts import DomainError, OPERATION_NAME, canonical_b
 SCHEMA_CHECK_CACHE_LIMIT = 2048
 _CHECKED_SCHEMAS: OrderedDict[bytes, None] = OrderedDict()
 _CHECKED_SCHEMAS_LOCK = threading.Lock()
+_CHECKED_SCHEMAS_PID = os.getpid()
+
+
+def _load_cache_enabled() -> bool:
+    """``QORQUT_DISABLE_LOAD_CACHE=1`` turns this cache off, so every schema is checked again.
+
+    The value is read per call so a test can turn the cache on and off inside one process."""
+    return os.environ.get("QORQUT_DISABLE_LOAD_CACHE") != "1"
 
 
 def check_schema_cached(schema) -> None:
@@ -26,19 +36,34 @@ def check_schema_cached(schema) -> None:
 
     The key is the schema's complete canonical JSON, never its identity or an operation name, so a changed schema is
     a different key and an equivalent one built elsewhere is a hit. A miss validates a value decoded from the key
-    itself; an invalid schema is checked, and rejected, every time.
+    itself; an invalid schema is checked, and rejected, every time. ``QORQUT_DISABLE_LOAD_CACHE=1`` checks every
+    schema every time, exactly as an empty cache does.
     """
-    key = canonical_bytes(schema)
-    with _CHECKED_SCHEMAS_LOCK:
-        if key in _CHECKED_SCHEMAS:
+    canonical = canonical_bytes(schema)
+    key = hashlib.sha256(canonical).digest()
+    if _load_cache_enabled():
+        _reset_schema_cache_after_fork()
+        with _CHECKED_SCHEMAS_LOCK:
+            if key in _CHECKED_SCHEMAS:
+                _CHECKED_SCHEMAS.move_to_end(key)
+                return
+    Draft202012Validator.check_schema(json.loads(canonical))
+    if _load_cache_enabled():
+        _reset_schema_cache_after_fork()
+        with _CHECKED_SCHEMAS_LOCK:
+            _CHECKED_SCHEMAS[key] = None
             _CHECKED_SCHEMAS.move_to_end(key)
-            return
-    Draft202012Validator.check_schema(json.loads(key))
-    with _CHECKED_SCHEMAS_LOCK:
-        _CHECKED_SCHEMAS[key] = None
-        _CHECKED_SCHEMAS.move_to_end(key)
-        while len(_CHECKED_SCHEMAS) > SCHEMA_CHECK_CACHE_LIMIT:
-            _CHECKED_SCHEMAS.popitem(last=False)
+            while len(_CHECKED_SCHEMAS) > SCHEMA_CHECK_CACHE_LIMIT:
+                _CHECKED_SCHEMAS.popitem(last=False)
+
+
+def _reset_schema_cache_after_fork() -> None:
+    """Discard inherited checks and replace a lock that may belong to a vanished thread."""
+    global _CHECKED_SCHEMAS, _CHECKED_SCHEMAS_LOCK, _CHECKED_SCHEMAS_PID
+    if _CHECKED_SCHEMAS_PID != os.getpid():
+        _CHECKED_SCHEMAS = OrderedDict()
+        _CHECKED_SCHEMAS_LOCK = threading.Lock()
+        _CHECKED_SCHEMAS_PID = os.getpid()
 
 
 @dataclass(frozen=True)

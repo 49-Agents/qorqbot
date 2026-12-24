@@ -68,6 +68,7 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [inbox-nudge](messages/inbox-nudge.md) | inbox_nudges/contracts.py | conditional |
 | [initial-learning-assignment](messages/initial-learning-assignment.md) | bootstrap/initialize.py | conditional |
 | [initial-ordubashy-assignment](messages/initial-ordubashy-assignment.md) | bootstrap/initialize.py | conditional |
+| [initial-watcher-assignment](messages/initial-watcher-assignment.md) | bootstrap/initialize.py | conditional |
 | [learning-applier-assignment](messages/learning-applier-assignment.md) | bootstrap/learning_applier.py | conditional |
 | [overseer-extraction-due](messages/overseer-extraction-due.md) | overseer/due.py | conditional |
 | [plugin-discovery](messages/plugin-discovery.md) | agents/preferences.py | conditional |

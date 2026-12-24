@@ -860,7 +860,7 @@ class Lookup:
 # ----- the operation ---------------------------------------------------------------------------------------------------
 
 DESCRIPTION = (
-    'Learning Applier only. What an agent\'s instructions said at a past time. time is an ISO date-time (a bare date or time is read '
+    'Learning Applier and Watcher only. What an agent\'s instructions said at a past time. time is an ISO date-time (a bare date or time is read '
     'in the owner\'s time zone; a bare date means 00:00 that day); it must have passed. Without path: the pieces in force at that '
     'time, each with its commit or version, the time it took effect and its size, grouped (shared instructions, the shared '
     'instruction documents, tool-instruction texts, and with agent, a name or id, its role file and brief, role skills and plugin '
@@ -935,9 +935,9 @@ class InstructionAt:
     """The ``instruction_at`` operation: reads the layer, the ledger, the role artifacts and the shared documents of the
     instance and answers one question."""
 
-    def __init__(self, runtime, applier, *, zone: Callable[[], str], clock: Callable[[], datetime], git=FIND):
+    def __init__(self, runtime, reader, *, zone: Callable[[], str], clock: Callable[[], datetime], git=FIND):
         """``git``: the Git program, or ``None`` for a system without one; by default the host finds it."""
-        self.runtime, self.app, self.applier, self.zone, self.clock = runtime, runtime.application, applier, zone, clock
+        self.runtime, self.app, self.reader, self.zone, self.clock = runtime, runtime.application, reader, zone, clock
         self.git = git
 
     def register(self):
@@ -948,7 +948,7 @@ class InstructionAt:
         return self
 
     def read(self, ctx, args, options, uow):
-        self.applier(self.app, ctx, uow)
+        self.reader(self.app, ctx, uow)
         try:
             zone = ZoneInfo(self.zone())
         except Exception:                                # an unknown zone name: the lookup still answers, in UTC
@@ -993,7 +993,7 @@ class InstructionAt:
 
 
 def register(experience) -> InstructionAt:
-    """Register ``instruction_at`` on the host's registry. Called once from ``Experience.register``, which holds the Learning
-    Applier's identity check and the owner's time zone."""
-    from qorqut.experience.access import applier
-    return InstructionAt(experience.runtime, applier, zone=lambda: experience.runs.zone, clock=experience.clock).register()
+    """Register ``instruction_at`` on the host's registry. Called once from ``Experience.register``, which holds the Trace
+    reader check (the Learning Applier or the Watcher, in person) and the owner's time zone."""
+    from qorqut.experience.access import trace_reader
+    return InstructionAt(experience.runtime, trace_reader, zone=lambda: experience.runs.zone, clock=experience.clock).register()

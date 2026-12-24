@@ -149,19 +149,75 @@ Keep the code checkout and interpreter as explicit absolute paths; do not reuse 
 
 ### Running tests
 
-Current tests live in `app/tests` and `dashboard/tests`. With the current
-first-party packages and service dependencies installed in a development venv,
-run from the repository root:
+The test suites are `app/tests` (the default), `qorqut-system/tests`, `tools/tests`,
+`tools/distribution/tests`, `qorqut-context/tests`, `tools/ci/tests` and the dashboard's
+Node `--test` files. Create the test environment once; it builds a venv under
+`~/.cache/qorqut-tests` with this checkout's first-party packages and test dependencies,
+and the runner finds it by itself:
 
 ```sh
-python -I -B -m unittest discover -s qorqut-code/app/tests
-node --test --test-concurrency=2 qorqut-code/dashboard/tests/*.test.js
+python3 qorqut-code/tools/test_env.py create
 ```
 
-Backend tests also need `psutil` for mocked macOS process adapters on Linux.
-Browser-dependent Node checks report skips when their optional browser is absent.
-The migration, managed-witness and staging-preflight tests exercise upgrade
-boundaries. Startup does not implicitly migrate an old installation.
+Daily work runs only the test files affected by the diff against `origin/dev` (the
+branch's commits plus the working tree). `--list` prints that selection and the reason
+for each file without running anything:
+
+```sh
+python3 qorqut-code/tools/run_tests.py --changed
+python3 qorqut-code/tools/run_tests.py --changed --list
+```
+
+Run every suite once before merging:
+
+```sh
+python3 qorqut-code/tools/run_tests.py --suite all
+```
+
+Options:
+
+- `--suite app|system|tools|distribution|context|ci|dashboard|all` selects the suite (default: app).
+- `--jobs N` shards the suite's files over N worker processes (default `max(1, min(6, cpu_count - 2))`), scheduled slowest first from the timing cache.
+- `--changed [BASE]` runs only the test files affected by the diff against BASE (default `origin/dev`).
+- `--list` prints the selection and the reason for each file and runs nothing.
+- `-k PATTERN` filters the selected files.
+- `--serial` runs the whole suite in one process.
+- `--per-file` runs one process per file (isolation).
+- `--python PATH` chooses the interpreter; otherwise `$QORQUT_TEST_PYTHON`, the venv created above, or the current interpreter.
+- `--installed` runs the tests against the installed first-party packages, as CI does.
+- `--no-cache` runs the child processes with `-B` instead of the compile cache.
+
+The runner shards a suite's files over a few long-lived worker processes instead of one
+process per file, so per-process work (imports, catalog loading, schema builds) is paid
+once per worker and in-process caches stay warm. Children run
+`<python> -X pycache_prefix=~/.cache/qorqut-tests/pycache -m unittest ...` with
+`PYTHONPATH` set to this checkout's source directories and every other `PYTHON*`
+variable cleared. The compiled-bytecode cache under `~/.cache/qorqut-tests/pycache` is
+reused across runs; the prefix is passed with `-X` rather than `-B` (which writes no
+bytecode to reuse) or the `PYTHONPYCACHEPREFIX` variable (which `-I` ignores together
+with every other `PYTHON*` variable).
+
+Three test-side caches can be switched off to compare behaviour with a cold path:
+`QORQUT_TEST_NO_TEMPLATE=1` (seeded-instance template), `QORQUT_TEST_NO_DB_TEMPLATE=1`
+(database template) and `QORQUT_DISABLE_LOAD_CACHE=1` (catalog/schema caches).
+
+Every run writes its logs to `~/.cache/qorqut-tests/runs/<UTC timestamp>/`, prints a
+summary and exits non-zero on any failure. The per-file times used for scheduling are
+kept in `~/.cache/qorqut-tests/times.json`.
+
+On a machine you share with other work, start long runs with `nice -n 10` and keep `--jobs`
+small.
+
+How long a full run of the app suite takes depends on the machine. As one process, the caches above (`--serial`)
+save about half the time; four workers (`--jobs 4`) bring what is left down to about a third. Tests known to fail on `dev` are listed in
+[Known failing app tests](docs/KNOWN-TEST-FAILURES.md); a failure not on that list is new.
+
+Dashboard Node checks are part of the same runner:
+`python3 qorqut-code/tools/run_tests.py --suite dashboard`; browser-dependent checks
+report skips when their optional browser is absent. Backend tests also need `psutil`
+for mocked macOS process adapters on Linux. The migration, managed-witness and
+staging-preflight tests exercise upgrade boundaries. Startup does not implicitly
+migrate an old installation.
 
 [CI and release preparation](docs/CI-AND-RELEASES.md) describes the automatic
 change selection. The [download runbook](docs/distribution/RELEASE-RUNBOOK.md)

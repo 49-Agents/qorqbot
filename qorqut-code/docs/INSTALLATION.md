@@ -326,11 +326,12 @@ application from that reference. If that chat is offline, stopped or paused, the
 same reference can be admitted after the owner resumes the same conversation. No delivery advances coverage or
 completes a workflow.
 
-For a reproducible synthetic walk-through of exactly that path (real scheduler, program output, ordinary inbox
-and same-chat admission, with no provider or native session), run from the repository:
+The synthetic walk-through of this whole path that this section used to name no longer exists. The focused
+check of the due-reconcile step (occurrences to one inbox request, with no provider or native session) runs from
+the repository (see [Running tests](../README.md#running-tests)):
 
 ```sh
-python -m pytest -q app/tests/test_overseer_schedule_due.py
+python3 qorqut-code/tools/run_tests.py -k test_due_reconcile_query.py
 ```
 
 It initializes disposable instances, registers the same worker prerequisite, creates the routine through the real

@@ -1,0 +1,5 @@
+id: content
+tools: tools.yaml
+rules: rules.yaml
+config_schema: config.schema.json
+skills: []

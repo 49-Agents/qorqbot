@@ -1,7 +1,6 @@
 """Material classification, independent of file layout and access policy."""
 
 MATERIAL_TYPES = ("conversation", "document", "excerpt", "post", "note", "mixed", "content")
-ENCOUNTER_ORIGINS = ("call", "meeting")
 DOCUMENT_KINDS = {"context_note", "context", "pillar", "content", "context_upload", "context_dump", "email_message"}
 RAW_KINDS = {"context_upload", "context_dump"}
 TAG = {"type": "string", "minLength": 1, "maxLength": 100, "pattern": r"\S"}

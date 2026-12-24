@@ -93,7 +93,7 @@ jobs:
       - name: Run application and release-tool unit tests
         run: |
           python -I -B -m unittest discover -s qorqut-system/tests
-          python -I -B -m unittest discover -s qorqut-code/app/tests --durations 30
+          python qorqut-code/tools/run_tests.py --suite app --jobs 4 --installed --python python
           python -I -B -m unittest discover -s qorqut-code/tools/tests
           python -I -B -m unittest discover -s qorqut-code/tools/distribution/tests
       - name: Compare every default agent's start text with the base commit
@@ -152,7 +152,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/qorqut-code/app/tests
         run: |
           python -I -B -m unittest discover -s qorqut-system/tests
-          python -I -B -m unittest discover -s qorqut-code/app/tests
+          python qorqut-code/tools/run_tests.py --suite app --jobs 4 --installed --python python
           python -I -B -m unittest discover -s qorqut-code/tools/tests
           python -I -B -m unittest discover -s qorqut-code/tools/distribution/tests
 

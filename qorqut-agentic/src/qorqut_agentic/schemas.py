@@ -6,12 +6,16 @@ the files authors write. They are documented in docs/FILE-FORMATS.md.
 
 from __future__ import annotations
 
+import json
+import os
+import threading
+from collections import OrderedDict
 from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-from .util import ID_PATTERN, REF_PATTERN
+from .util import ID_PATTERN, REF_PATTERN, canonical_json, load_cache_enabled, sha256_hex
 
 ENTRY_KINDS = ("skill", "instruction", "preference", "workflow", "tool", "template")
 TEXT_REF_KINDS = ("instruction", "skill", "preference", "template")
@@ -238,17 +242,63 @@ def schema_issues(instance: Any, schema: dict[str, Any], *, limit: int = 20) -> 
     return [f"{_format_path(error)}: {error.message}" for error in errors[:limit]]
 
 
+# Embedded schemas that already passed ``check_embedded_schema``, most recently used first. Only
+# successes are kept: an invalid schema is checked, and refused, every time. The key is a digest of
+# the schema's canonical JSON, never its identity, so the same embedded schema in two catalog parses
+# is checked once per process. ``QORQUT_DISABLE_LOAD_CACHE=1`` turns it off.
+EMBEDDED_SCHEMA_CACHE_LIMIT = 512
+_CHECKED_EMBEDDED: OrderedDict[str, None] = OrderedDict()
+_CHECKED_EMBEDDED_LOCK = threading.Lock()
+_CHECKED_EMBEDDED_PID = os.getpid()
+
+
+def _reset_embedded_after_fork() -> None:
+    # A fork may inherit the lock held by a thread that no longer exists. Replace it before
+    # acquiring it, as well as discarding the checks (see ``catalog_api.CatalogReader``).
+    global _CHECKED_EMBEDDED_LOCK, _CHECKED_EMBEDDED, _CHECKED_EMBEDDED_PID
+    if _CHECKED_EMBEDDED_PID != os.getpid():
+        _CHECKED_EMBEDDED_LOCK = threading.Lock()
+        _CHECKED_EMBEDDED = OrderedDict()
+        _CHECKED_EMBEDDED_PID = os.getpid()
+
+
 def check_embedded_schema(schema: Any) -> str | None:
     """Return a problem with a user-supplied JSON Schema, or ``None``.
 
     Besides metaschema validity, remote references are refused: only in-document
     ``#...`` references are allowed so validation never reaches the network.
+    Both are pure functions of the schema's content, so a schema whose canonical
+    JSON was already checked clean is accepted without re-checking. Only a value
+    that is exactly its own canonical JSON is keyed: a tuple, for instance, has the
+    same canonical text as the list it turns into, yet the two do not check alike,
+    so such a value is checked again each time, exactly as before.
     """
+    key = None
+    if load_cache_enabled():
+        try:
+            canonical = canonical_json(schema)
+            if json.loads(canonical) == schema:  # the cache stands for this very value, not just its JSON text
+                key = sha256_hex(canonical.encode("utf-8"))
+        except (TypeError, ValueError):
+            key = None  # not a plain JSON value; check it, uncached, exactly as before
+    if key is not None:
+        _reset_embedded_after_fork()
+        with _CHECKED_EMBEDDED_LOCK:
+            if key in _CHECKED_EMBEDDED:
+                _CHECKED_EMBEDDED.move_to_end(key)
+                return None
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         return exc.message
     problem = _find_remote_ref(schema)
+    if key is not None and problem is None:
+        _reset_embedded_after_fork()
+        with _CHECKED_EMBEDDED_LOCK:
+            _CHECKED_EMBEDDED[key] = None
+            _CHECKED_EMBEDDED.move_to_end(key)
+            while len(_CHECKED_EMBEDDED) > EMBEDDED_SCHEMA_CACHE_LIMIT:
+                _CHECKED_EMBEDDED.popitem(last=False)
     return problem
 
 

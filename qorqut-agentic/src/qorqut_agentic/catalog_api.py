@@ -16,7 +16,7 @@ from .errors import (AgenticError, InvalidRequestError, NotFoundError, RevisionC
                      StateConflictError, UnsafePathError, UnavailableError)
 from .files import DiskSource, split_path
 from .schemas import ENTRY_KINDS
-from .util import is_id, is_ref, sha256_hex, split_frontmatter
+from .util import is_id, is_ref, load_cache_enabled, sha256_hex, split_frontmatter
 
 MAX_RESOURCE_BYTES = 1024 * 1024
 MAX_ISSUES = 100
@@ -69,6 +69,8 @@ class CatalogReader:
 
     def _parsed_catalog(self, source):
         """The cached container for exactly ``source``'s bytes, if one was published."""
+        if not load_cache_enabled():
+            return None
         self._reset_parsed_after_fork()
         with self._parsed_lock:
             entry = self._parsed
@@ -81,6 +83,8 @@ class CatalogReader:
 
     def _remember_catalog(self, source, catalog) -> None:
         """Keep the one parsed container produced by a verified snapshot."""
+        if not load_cache_enabled():
+            return
         self._reset_parsed_after_fork()
         with self._parsed_lock:
             self._parsed_pid = os.getpid()

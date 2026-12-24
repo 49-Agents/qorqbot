@@ -25,8 +25,10 @@ not a reason to skip tests. Inspect a selection locally with:
 python3 qorqut-code/tools/ci/changes.py qorqut-code/dashboard/app.css
 python3 qorqut-code/tools/ci/changes.py qorqut-code/extensions/fastmail/code/qorqut_fastmail/extension.py
 python3 qorqut-code/tools/ci/changes.py qorqut-code/extensions/telegram/code/pyproject.toml
-python3 -B -m unittest discover -s qorqut-code/tools/ci/tests
+python3 qorqut-code/tools/run_tests.py --suite ci
 ```
+
+The runner and its options are described in [Running tests](../README.md#running-tests).
 
 Backend CI installs the current first-party sources and runs the current
 `app/tests`, preparation tests and distribution unit tests. Dashboard CI uses
