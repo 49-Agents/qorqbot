@@ -152,6 +152,111 @@ class ChatNameSearch(unittest.TestCase):
         self.assertEqual(search("Mike", limit=1, after_chat=first["next_after"])["chats"], mikes[1:])
 
 
+class Index:
+    """The connector's index in memory: the chats newest first and the messages that hold a query, as its read socket serves
+    them. ``asked`` lists the reads it got."""
+
+    def __init__(self, chats=(), messages=()):
+        self.chats, self.messages, self.asked = chats, messages, []
+
+    def read(self, request):
+        self.asked.append(request)
+        if request["action"] == "chats":
+            assert request["query"] == ""
+            return {"chats": [row for row in self.chats if row["last_message_at"] >= (request.get("since") or 0)]}
+        before = json.loads(base64.urlsafe_b64decode(request["before"] + "=="))["Time"] if request.get("before") else 2**63
+        found = [row for row in self.messages if request["query"].lower() in row["text"].lower() and row["sent_at"] < before
+                 and request.get("chat_id") in (None, "", row["chat_id"])]
+        limit = request.get("limit") or 50
+        return {"messages": found[:limit], **({"next_before": "older"} if len(found) > limit else {})}
+
+
+def chat(identity, name, at=1, aliases=()):
+    return {"id": identity, "name": name, "last_message_at": at, "aliases": list(aliases), "is_group": False}
+
+
+class NothingFound(unittest.TestCase):
+    """What a search says when it finds nothing: names spelled alike, never as matches, and what its own limits left out."""
+
+    HIDDEN = [{"chat_id": "h@lid", "aliases": [], "mode": "hidden", "name": "Quenby"},
+              {"chat_id": "s@lid", "aliases": [], "mode": "send_only", "name": "Ottoline"}]
+
+    def chats(self, index, query, rules=(), **args):
+        return reader.search_chats(index, {"action": "chats", "query": query, **args}, list(rules))
+
+    def test_a_name_spelled_alike_is_offered_apart_from_the_matches(self):
+        index = Index([chat("k@lid", "Tarquin Vale", 5, ["k@s.whatsapp.net"]), chat("k@s.whatsapp.net", "Tarquin Vale", 9, ["k@lid"]),
+                       chat("n", "Zebedee", 4)])
+        found = self.chats(index, "Tarkvin")
+        self.assertEqual(found["chats"], [])
+        self.assertEqual(found["near_spellings"]["words"], [
+            {"asked": "Tarkvin", "written": "Tarquin", "in": [{"id": "k@s.whatsapp.net", "name": "Tarquin Vale"}]}])
+        # A match that only stands inside another word, or is only part of the asked one, is not the asked name.
+        index = Index([chat("a", "Florinda", 5), chat("b", "Nora", 4), chat("c", "Oren", 3), chat("d", "Ida Noravchek", 2)])
+        found = self.chats(index, "orin")
+        self.assertEqual(([row["match"] for row in found["chats"]], found["near_spellings"]["words"][0]["written"]), (["contains"], "Oren"))
+        found = self.chats(index, "Noravcek")
+        self.assertEqual(([row["name"] for row in found["chats"]], found["near_spellings"]["words"][0]["in"]),
+                         (["Nora"], [{"id": "d", "name": "Ida Noravchek"}]))
+
+    def test_a_name_is_found_by_words_that_do_not_stand_side_by_side(self):
+        index = Index([chat("a", "Tarquin Printer & CO Vale", 5), chat("b", "Tarquin Rowe", 9), chat("c", "Valeria Tarquinson", 7)])
+        found = self.chats(index, "vale tarquin")
+        self.assertEqual([(row["id"], row["match"]) for row in found["chats"]], [("c", "words"), ("a", "words")])
+        self.assertNotIn("near_spellings", found)
+        self.assertEqual([row["id"] for row in self.chats(index, "Tarquin R")["chats"]], ["b"])
+
+    def test_a_name_in_another_alphabet_is_offered_and_a_found_name_costs_one_reading(self):
+        index = Index([chat("k", "Тимофей", 5), chat("n", "Vəndila", 4)])
+        found = self.chats(index, "Timofei")
+        self.assertEqual((found["chats"], found["near_spellings"]["words"]),
+                         ([], [{"asked": "Timofei", "written": "Тимофей", "in": [{"id": "k", "name": "Тимофей"}]}]))
+        index.asked.clear()
+        for query, match in (("Vendila", "folded"), ("Тимофей", "exact"), ("ven", "prefix")):
+            found = self.chats(index, query, since=2)
+            self.assertEqual(([row["match"] for row in found["chats"]], set(found)), ([match], {"chats"}))
+        self.assertEqual(len(index.asked), 3)
+
+    def test_since_says_which_chats_it_hid(self):
+        index = Index([chat("n", "Zebedee", 9), chat("k", "Tarquin", 5), chat("m", "Tarquin Vale", 4)])
+        for limit, line in ((10, {"matches": 2}), (1, {"matches": 1, "more": True})):
+            found = self.chats(index, "tarquin", since=8, limit=limit)
+            self.assertEqual((found["chats"], found["left_out"]), ([], [
+                {"why": "since", **line, "with": {"action": "chats", "query": "tarquin", "limit": limit}}]))
+            shown = reader.search_chats(index, found["left_out"][0]["with"], [])
+            self.assertEqual((len(shown["chats"]), "next_after" in shown), (line["matches"], line.get("more", False)))
+
+    def test_a_hidden_chat_is_never_named_or_counted(self):
+        # The owner hid this person under one id; the connector also lists another id of the same person.
+        index = Index([chat("h@lid", "Quenby", 5), chat("h@s.whatsapp.net", "Quenby Rowe", 6, ["h@lid"]), chat("s@lid", "Ottoline", 0)],
+                      [{"chat_id": identity, "id": "1", "sent_at": 5, "text": "the invoice"} for identity in ("h@lid", "s@lid")])
+        for query in ("Quenby", "Quenbi", "Rowe", "Rove"):
+            for args in ({}, {"since": 9}):
+                self.assertEqual(self.chats(index, query, self.HIDDEN, **args), {"chats": []})
+        self.assertEqual(self.chats(index, "Otoline", self.HIDDEN)["near_spellings"]["words"][0]["written"], "Ottoline")
+        for limits in ({"chat_id": "o@lid"}, {"sent_from": 8}, {"chat_id": "h@lid"}):
+            self.assertEqual(reader.search_messages(index, {"action": "messages", "query": "invoice", **limits}, self.HIDDEN),
+                             {"messages": []})
+
+    def test_a_message_search_says_what_its_chat_and_period_left_out(self):
+        index = Index(messages=[{"chat_id": "k", "id": str(at), "sent_at": at, "text": "The invoice"} for at in (9, 5, 4)])
+        search = lambda **args: reader.search_messages(index, {"action": "messages", "query": "invoice", **args}, [])      # noqa: E731
+        for args, lines in (({"sent_from": 10}, [("sent_from", 3, None)]), ({"sent_from": 10, "limit": 2}, [("sent_from", 2, True)]),
+                            ({"chat_id": "other"}, [("chat_id", 3, None)]), ({"sent_until": 3}, [("sent_until", 3, None)]),
+                            ({"chat_id": "other", "sent_from": 6}, [("chat_id", 1, None)])):
+            found = search(**args)
+            self.assertEqual((found["messages"], [(line["why"], line["matches"], line.get("more")) for line in found["left_out"]]),
+                             ([], lines), args)
+            for line in found["left_out"]:
+                shown = reader.search_messages(index, line["with"], [])
+                self.assertEqual((len(shown["messages"]), "next_before" in shown), (line["matches"], line.get("more", False)))
+        index.asked.clear()
+        self.assertEqual(set(search(chat_id="k", sent_from=5)), {"messages"})       # found: one read, and nothing more to say
+        self.assertEqual(len(index.asked), 1)
+        search(sent_from=10)                                                       # the page already read tells it
+        self.assertEqual(len(index.asked), 2)
+
+
 class TargetedReads(unittest.TestCase):
     def setUp(self):
         self.row = {"chat_id": "chat", "id": "M1", "sent_at": 10, "text": "x" * 23000 + " Apartment " + "y" * 320}

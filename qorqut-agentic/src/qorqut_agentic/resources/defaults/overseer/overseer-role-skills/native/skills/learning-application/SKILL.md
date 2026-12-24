@@ -18,9 +18,9 @@ standing instructions. Use the accepted queue, which includes direct instruction
 changes after an unconditional owner approval. Never refile a queued change. Leave responses
 with notes for clarification. Core and extension releases stay outside this workflow.
 
-For a per-skill owner rule, check its key in the `skills` returned by `skill_rules_list`,
+For a per-skill owner preference, check its key in the `skills` returned by `preferences_list`,
 then publish the approved text at `user-preferences/scoped/skills/<key>.md`. Only a direct
-instruction is published as a skill rule file alone. A plugin proposal must change files
+instruction is published as a preference file alone. A plugin proposal must change files
 under its own plugin, `plugins/<package>/`; without such a change its publication is refused.
 
 When the owner should decide whether to begin application, use the dedicated

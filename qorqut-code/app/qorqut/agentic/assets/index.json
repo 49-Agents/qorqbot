@@ -44,6 +44,12 @@
       "source_site": "app/qorqut/agents/context.py:compose_context"
     },
     {
+      "id": "working-rules",
+      "path": "app/qorqut/agentic/assets/working-rules.md",
+      "parameters": [],
+      "source_site": "app/qorqut/agents/context.py:compose_context"
+    },
+    {
       "id": "response-style",
       "path": "app/qorqut/agentic/assets/response-style.md",
       "parameters": [],

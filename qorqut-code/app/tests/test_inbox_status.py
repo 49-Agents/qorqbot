@@ -3,6 +3,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
+from qorqut.inbox import status
 from qorqut.intake_contracts import InboxStatus
 from qorqut.transport.mcp_presentation import present
 from qorqut_operations.contracts import new_id
@@ -98,6 +99,21 @@ class InboxStatusTests(unittest.TestCase):
                                source=source, complete=True)
         self.assertEqual(receipt['saved'], [])
         self.assert_counts(unaccounted=1)
+
+    def test_the_events_are_passed_over_once_however_many_cards_the_owner_answered(self):
+        def count(answers):
+            for _ in range(answers):
+                self.answered()
+            self.sql("UPDATE signoff_submission_state SET status='handled'")
+            ran = []
+            with self.db.read() as uow:
+                uow.connection.set_trace_callback(ran.append)
+                try:
+                    return status.unaccounted(self.inbox, self.worker, uow, PAST), len(ran)
+                finally:
+                    uow.connection.set_trace_callback(None)
+        first = count(1)
+        self.assertEqual((first[0], count(2)), (0, first))
 
     # ----- the other counts ----------------------------------------------------------------------------------------
 

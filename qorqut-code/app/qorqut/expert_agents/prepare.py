@@ -10,7 +10,7 @@ Two files are private exactly as the owner-session preparation writes them: ``.e
 header: a managed client runs headless in a folder it was never asked to trust, so it does not run a header helper there.
 ``.expert/launch-settings.json`` carries the permission mode the host answers the client's permission requests with, and
 ``.claude/settings.local.json`` and ``.codex/hooks.json`` carry the session's hook: with each owner message it gives the
-class's message text to the model, and at a start or with a message it says which skills' owner rules apply or changed. Any
+class's message text to the model, and at a start or with a message it says which skills' preferences apply or changed. Any
 client started in the folder reads these files, so a session the owner starts there from a terminal gets it too. The
 conversations themselves are kept by ``recording.py``, not by a hook.
 
@@ -25,8 +25,10 @@ until now. A skill is written with front matter both clients read (a ``name`` eq
 that has none is not written at all. ``.expert/skills.json`` records the names written, already before the first file is
 written or removed, so a skill no longer granted is removed at the next open, also after a write that was cut off, while a
 skill the owner or the session put there itself is never touched.
-``.expert/owner-rules.json`` records the hash of the owner rule in each group skill, for the hook's notice. It is written
-after the skill files, so a notice never names a rule its file does not hold yet.
+The owner's general preferences are a section of the instruction file, and ``.expert/preferences.md`` holds them as they
+are now, for a conversation whose instruction file was written before a change. ``.expert/owner-rules.json`` records their
+hash and that of the preferences in each group skill, for the hook's notice. It is written after those files, so a notice
+never names a text its file does not hold yet.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ import sys
 
 import tomli_w
 
+from qorqut.bootstrap.owner_rules import preferences_hash
 from qorqut_agentic.util import split_frontmatter
 from qorqut_operations.storage import safe_io
 from qorqut_system import programs as _programs
@@ -53,6 +56,12 @@ FILE_LINKS = ("When a reply is about a file in your work folder that the owner s
 EXPERT_MESSAGING = ("You may message Ordubashy with agents_message_send only when the owner asks you to in this conversation, "
                     "never on your own initiative. Ordubashy's messages arrive directly in the named session "
                     "only after the owner approves them.")
+# The core working rules every other agent has in its start file (assets/working-rules.md), as an Expert follows them: it
+# asks the owner in its own conversation.
+WORKING_RULES = ("Before anything is paid or a card is entered, the owner says here whether to pay and with which card. Ask "
+                 "every time: an answer for one payment does not cover the next. Do the work's own steps yourself, including "
+                 "uploads, clicks and human checks, and ask only when you are stuck. Before saying a document or an answer is "
+                 "missing, look everywhere it could have landed, as far as your tools reach.")
 MISSING_NOTE = "missing tools note"
 NAMING_NOTE = "only while the session has no name"
 NAMING_LINE = "Also give this session a short name in SESSION.md."
@@ -73,6 +82,7 @@ SKILL_FOLDERS = (".claude/skills", ".agents/skills")
 SKILL_FILE = "SKILL.md"
 SKILLS_RECORD = ".expert/skills.json"
 RULES_SNAPSHOT = ".expert/owner-rules.json"
+PREFERENCES_FILE = ".expert/preferences.md"
 # A skill's folder name, which its front matter's ``name`` must equal for both clients.
 SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SKILL_DESCRIPTION_MOST = 600
@@ -91,16 +101,20 @@ BLOCK = re.compile(r"^\{[^\n{}]*\}[ \t]*$")
 
 # -- the class's own text, filled in -----------------------------------------------------------------------------------
 
-def fill_instructions(text: str, work_folder, missing=(), startup="") -> str:
-    """The class's instruction text with its work folder, the note that lists missing tools and, last, the startup context
-    block when there is one."""
+def fill_instructions(text: str, work_folder, missing=(), startup="", preferences=None) -> str:
+    """The class's instruction text with its work folder, the note that lists missing tools, the owner's general preferences
+    when there are any and, last, the startup context block when there is one."""
     filled = str(text or "").replace(WORK_FOLDER, str(work_folder))
     note = missing_note(missing)
     filled, found = _replace_block(filled, MISSING_NOTE, note)
     if note and not found:
         filled = filled.rstrip("\n") + "\n\n" + note + "\n"
     prefix = filled.rstrip("\n")
-    filled = (prefix + "\n\n" if prefix else "") + FILE_LINKS + "\n\n" + EXPERT_MESSAGING + "\n"
+    filled = (prefix + "\n\n" if prefix else "") + "\n\n".join((WORKING_RULES, FILE_LINKS, EXPERT_MESSAGING)) + "\n"
+    if preferences:
+        # Instructions, so before the startup block, which is evidence; the line under the heading is what the hook reads.
+        filled += (f"\n# Preferences\n[source=user-preferences/preferences; hash={preferences_hash(preferences)}]\n"
+                   f"{preferences.strip()}\n")
     if startup:
         prefix = filled.rstrip("\n")
         filled = (prefix + "\n\n" if prefix else "") + str(startup).strip() + "\n"
@@ -148,10 +162,12 @@ def _replace_block(text: str, prefix: str, replacement: str):
 
 # -- the files --------------------------------------------------------------------------------------------------------
 
-def hook_program(session_id: str, instance_root) -> list:
+def hook_program(session_id: str, instance_root, client: str = "claude-code") -> list:
     """The program a prompt hook runs: this package's hook module for one session, through the installation's stable helper
     when it has one, else through this service's own interpreter (``-I``, as ``bootstrap/preparation.py`` starts its helpers)."""
     arguments = [HOOK_MODULE, "--session", str(session_id), "--instance-root", str(instance_root)]
+    if client == "codex":
+        arguments += ["--runtime", client]    # after a compaction Codex lacks what Claude Code reads anew (``hook.py``)
     stable = None
     try:
         from qorqut.installation import helper_launcher
@@ -165,7 +181,7 @@ def hook_program(session_id: str, instance_root) -> list:
 
 def hook_command(client: str, session_id: str, instance_root) -> str:
     """The command string the client is given for its prompt hook, quoted for the shell that client runs it through."""
-    return _programs.hook_command(client, hook_program(session_id, instance_root))
+    return _programs.hook_command(client, hook_program(session_id, instance_root, client))
 
 
 def web_enabled(class_def) -> bool:
@@ -183,6 +199,7 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
     names and this installation does not have, ``startup`` is the startup context block appended after the instructions, and
     ``extension_skills`` is what the extensions of the class's groups give it (``expert_agents.access.group_skills``), by
     skill name, which reaches the client beside the class's own ``skills/`` folder; ``UNREAD`` when it could not be read.
+    The general preferences come with it (``service.build``); without a read of them the folder keeps those it holds.
     """
     folder = Path(work_folder)
     base = _service_url(endpoint)
@@ -190,7 +207,8 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
     headers = {"Authorization": "Bearer " + bearer} if bearer else None
     written = []
     files = {
-        AGENTS_FILE: fill_instructions(getattr(class_def, "instructions", ""), folder, missing, startup).encode("utf-8"),
+        AGENTS_FILE: fill_instructions(getattr(class_def, "instructions", ""), folder, missing, startup,
+                                       _preferences(folder, extension_skills)).encode("utf-8"),
         CLAUDE_FILE: b"@AGENTS.md\n",
         MCP_FILE: _json({"mcpServers": {SERVER: _claude_server(base, headers)}}),
         CLAUDE_SETTINGS: _json(_claude_settings(class_def, hook_command("claude-code", session_id, instance_root))),
@@ -244,9 +262,26 @@ def session_skills(folder, class_def, extension_skills=None) -> list:
     if not unread:
         rules = {name: digest for name, digest in getattr(given, "rules", {}).items()
                  if name in granted and name not in own}
-        safe_io.atomic_write(folder / RULES_SNAPSHOT, _json({"rules": rules}), mode=PRIVATE_FILE_MODE, enforce_mode=True)
+        read = getattr(extension_skills, "preferences", None)    # ``given`` drops it from an answer without skills
+        if read is not None:    # before the snapshot, like the skill files
+            safe_io.atomic_write(folder / PREFERENCES_FILE, read.encode("utf-8"), mode=PRIVATE_FILE_MODE, enforce_mode=True)
+            written.append(PREFERENCES_FILE)
+        held = _preferences(folder, extension_skills)
+        snapshot = {"rules": rules, **({} if held is None else {"preferences": preferences_hash(held)})}
+        safe_io.atomic_write(folder / RULES_SNAPSHOT, _json(snapshot), mode=PRIVATE_FILE_MODE, enforce_mode=True)
         written.append(RULES_SNAPSHOT)
     return written
+
+
+def _preferences(folder, given) -> str | None:
+    """The general preferences ``given`` was read with; without a read of them, those the folder already holds."""
+    read = getattr(given, "preferences", None)
+    if read is not None:
+        return read
+    try:
+        return (Path(folder) / PREFERENCES_FILE).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def skill_files(name, files) -> dict | None:

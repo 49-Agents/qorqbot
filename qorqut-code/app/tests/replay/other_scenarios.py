@@ -72,23 +72,30 @@ def running_watch(installation, outputs):
             "INSERT INTO watcher_runs(id,state,slot,window_start,window_end,agent_id,attempts,queued_at,started_at) "
             "VALUES(?,?,?,?,?,?,?,?,?)", (RUN_ID, "running", "2026-12-13T08", "2026-12-13T04:00:00Z",
                                           "2026-12-13T08:00:00Z", agent, 1, now, now))
+    # The window is read from the Trace, which the service's indexing step writes; a fresh installation has none yet.
+    for _ in range(5):
+        if not installation.runtime.trace.step().more:
+            break
 
 
 def failed_watcher(created):
     """The Watcher's report needs no run id.
 
     The host
-    binds the report to the caller's running run: the report step names none, and the run is saved as done.
+    binds the report to the caller's running run: the report step names none, and the run is saved as done. The report
+    gives back the ``window_receipt`` that reading the window to its end returned.
     The report must be saved (SILENT_LOSS otherwise). One report per run is not exercised here; it is tested
     in ``test_watcher_runs``.
     """
     return Scenario(
         key="failed_watcher",
-        title="The Watcher reads its run and reports with no run id",
+        title="The Watcher reads its run and window and reports with no run id",
         role="watcher",
         steps=(
             Step("watcher_run_get", {"run_id": RUN_ID}),
-            Step("watcher_report_send", {"items": [], "summary": "Nothing waits on the owner in this window."}),
+            Step("watcher_window_read", {}),
+            Step("watcher_report_send", {"items": [], "summary": "Nothing waits on the owner in this window.",
+                                         "window_receipt": "{steps.1.window_receipt}"}),
         ),
         before={0: (running_watch,)},
         observations=(Observation("report", "SELECT CASE WHEN state = 'done' THEN 'saved' ELSE 'open_run' END AS state, "
@@ -224,7 +231,8 @@ def approved_calendar_overlap(created):
             Step("calendar_event_invite", {**target, "action": "create", "title": "Caterer tasting",
                                            "start": "2026-12-15T10:30:00Z", "end": "2026-12-15T11:30:00Z",
                                            "attendees": ["caterer@example.org"], "task": "{calendar.task_id}",
-                                           "description": "Overlaps the committee call (10:00-11:00)."}),
+                                           "description": "Overlaps the committee call (10:00-11:00).",
+                                           "reason": "The caterer asked for a tasting on this day."}),
             Step("inbox_list", {"scope": "global", "limit": 10}),
         ),
         before={0: (calendar_with_committee_call,), 2: (owner_approves_with_answer,)},

@@ -6,10 +6,10 @@ stored parent links with a visited set, so a corrupt cycle terminates and no arb
 
 An Action or a Signoff belongs to the Story through one of the canonical associations only: an explicit ``concerns``
 relationship naming a Story Task in either direction, an Action's ``refs_json.task`` evidence in the Action's own
-owning scope, a Signoff's typed Task expected target in the matching scope, or a typed Action/Signoff reference stored
-on one of the Story Tasks' own discussion threads. Titles, prose, Context pointers, ``related_objects`` and any other
-JSON are never parsed into links. A record found by several routes is returned once, by its id and owning scope, with
-all matching source Task IDs combined.
+owning scope, a Signoff's typed Task expected target in the matching scope, the stored link of a Signoff to the Task it
+was raised from or reports on, or a typed Action/Signoff reference stored on one of the Story Tasks' own discussion
+threads. Titles, prose, Context pointers, ``related_objects`` and any other JSON are never parsed into links. A record
+found by several routes is returned once, by its id and owning scope, with all matching source Task IDs combined.
 
 One further association is inferred, and only for the installation owner reading a project Story: a
 project-operational Action stored in Global belongs to the Story when it is explicitly shared through
@@ -123,7 +123,7 @@ class TaskAssociatedRecords:
                     **{key: arguments[key] for key in ("cursor", "limit") if key in arguments}}
         selected, cursor = page(items, position, ctx.project_id, OPERATION,
                                 key=lambda item: (item["type"], item["id"]), reverse=False)
-        return {"items": selected, "next_cursor": cursor}
+        return {"items": selected, "total": len(items), "next_cursor": cursor}
 
     # -- explicit ancestry ------------------------------------------------------------------------------------------
 
@@ -152,7 +152,8 @@ class TaskAssociatedRecords:
 
         The origin is the scope the association was established in, where the record's ID is resolved and where the
         caller's authority is checked. It is the current scope for everything a Task that never moved has; a relationship
-        whose other end stayed behind in a move keeps the scope it was written in (``stay_concerns``)."""
+        whose other end stayed behind in a move keeps the scope it was written in (``stay_concerns``), and a Signoff linked
+        to its Task is read in its own review scope (``signoff_links``)."""
         stays = self.stays(uow, project_id, task_ids)
         plain = set(task_ids) - stays.keys()
         found = self.concerns(uow, project_id, task_ids, record_type)
@@ -162,6 +163,8 @@ class TaskAssociatedRecords:
         else:
             found |= self.signoff_targets(uow, project_id, plain)
         found = {(identity, task_id, project_id) for identity, task_id in found}
+        if record_type == "signoff":
+            found |= self.signoff_links(uow, project_id, task_ids)
         found |= self.thread_references(uow, project_id, task_ids, record_type)
         found |= self.stay_sources(ctx, uow, record_type, stays)
         return found
@@ -259,6 +262,25 @@ class TaskAssociatedRecords:
                 [project_id, TASK_RESOURCE, project_id, *chunk])
             for row in rows:
                 found.add((row["signoff_id"], row["task_id"]))
+        return found
+
+    @staticmethod
+    def signoff_links(uow, project_id, task_ids):
+        """``(Signoff ID, Task ID, review scope)`` of the Signoffs raised from a Story Task (``signoff_source_links``) or
+        reporting on it (``signoff_report_tasks``).
+
+        A link names its Task wherever the Signoff is reviewed, and a relocation carries it along with the Task, so the
+        Task's current scope finds it. A host without the Signoff domain has neither table."""
+        found = set()
+        for table, task, scope, only in (
+                ("signoff_source_links", "source_id", "source_project_id", "l.source_type='task' AND "),
+                ("signoff_report_tasks", "task_id", "task_project_id", "")):
+            if table not in uow.database.assembly.tables:
+                continue
+            for chunk in _chunks(task_ids):
+                found.update(tuple(row) for row in uow.connection.execute(
+                    f"SELECT l.signoff_id, l.{task}, s.review_project_id FROM {table} l JOIN signoffs s ON s.id=l.signoff_id "
+                    f"WHERE {only}l.{scope} IS ? AND l.{task} IN ({_marks(chunk)})", [project_id, *chunk]))
         return found
 
     @staticmethod

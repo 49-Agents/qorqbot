@@ -71,7 +71,7 @@ class ExtensionTest(unittest.TestCase):
         # both set-up tools are registered on the open registry by install
         extension.install(NS(paths=NS(instance_root=Path(tempfile.gettempdir())), registry=registry, programs=ProgramRegistry(),
                              application=NS(database=None), extension_private=lambda name: PrivateFolder(Path(tempfile.gettempdir()), name),
-                             database=None))
+                             contact_times=NS(provide=lambda source, read: None), database=None))
         self.assertEqual((registry.get(text.START_TOOL).supports_signoff, registry.get(text.SETUP_TOOL).supports_signoff), (True, False))
         self.assertIn("read_global_context", {registry.get(text.START_TOOL).global_capability})
 

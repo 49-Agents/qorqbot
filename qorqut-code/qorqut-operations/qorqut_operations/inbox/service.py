@@ -526,7 +526,7 @@ class InboxService:
             # An owner response is cleared by handling its submission, never by acknowledging the event: saying so
             # in the result keeps a caller from reading an uncleared event as cleared work.
             return {'acknowledged': cleared, **({'still_pending': [{'event_id': identity,
-                'reason': 'an owner response stays until signoffs_submission_handle'} for identity in still_pending]}
+                'reason': 'an owner response stays until inbox_resolve has recorded every ask in it'} for identity in still_pending]}
                 if still_pending else {}), **({'unavailable': unavailable} if unavailable else {})}
         if plan.operation_name == 'inbox_unsubscribe':
             if 'source_type' in args:

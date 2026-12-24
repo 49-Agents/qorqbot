@@ -360,7 +360,8 @@ class TimelineTests(Fixture):
         change = [{'action': 'add', 'kind': 'decision', 'text': 'Reply in plain words.'}]
         self.refused(self.file(self.lead, self.global_item, change), NO_GLOBAL)
         for text in (NO_GLOBAL, NO_GLOBAL_ANSWER):
-            self.assertIn('flare_raise', text)
+            self.assertIn('preference_set', text)
+            self.assertNotIn('flare_raise', text)
             self.assertNotIn('experience_observation_file', text)
         # Who is not the coordinator is told so first, whatever item the call names.
         self.assertEqual(self.code(self.file(self.worker, self.global_item, change)), 'forbidden')

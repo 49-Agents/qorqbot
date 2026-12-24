@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 
+from qorqut.signoffs.execution import shown_state
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions
 from qorqut_operations.application.plans import schema, timestamp, utc_clock
@@ -296,7 +297,7 @@ class _Briefing:
             found = True
             result["signoff_outcomes_14d"] = outcomes["count"]
             result["signoff_outcomes"] = [compact({"id": row["id"], "title": clip(row.get("title"), 80),
-                "state": row["state"], "execution": row.get("execution_state"), "at": when(row.get("updated_at"))})
+                "state": shown_state(row), "execution": row.get("execution_state"), "at": when(row.get("updated_at"))})
                 for row in outcomes["items"]]
         if not found:
             raise DomainError("policy_denied", "Task, log and Signoff reads are not available")

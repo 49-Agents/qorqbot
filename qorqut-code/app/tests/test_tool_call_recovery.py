@@ -314,8 +314,13 @@ class RevisionTests(Harness):
         pinned = {target.resource.resource_id: target.revision for target in plan.expected_targets
                   if target.resource.resource_type == 'tasks'}
         self.assertEqual(pinned, {task['id']: task['revision']})
-        # The Task moves between preparation and application, as it can while a change waits for a Signoff.
+        # The Task moves between preparation and application, as it can while a change waits for a Signoff. Only a change of
+        # what the plan writes counts.
         moved = self.invoke('tasks_comment', {'task_id': task['id'], 'text': 'Meanwhile.'}, ctx=self.worker)
+        self.assertEqual(moved.status, 'ok', moved.to_dict())
+        with self.db.transaction() as uow:
+            self.app.check_targets(self.ctx, plan, uow)
+        moved = self.invoke('tasks_update', {'task_id': task['id'], 'changes': {'due': '2026-11-01'}}, ctx=self.worker)
         self.assertEqual(moved.status, 'ok', moved.to_dict())
         with self.db.transaction() as uow:
             with self.assertRaises(DomainError) as raised:

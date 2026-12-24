@@ -400,6 +400,7 @@ class WorkReviewPresentationTests(unittest.TestCase):
             return [{"at": f"2026-12-10T00:00:0{position}Z", "id": f"{prefix}-{position}"} for position in range(count)]
         return {"status": "ok", "data": {
             "since": "2026-12-09T00:00:00Z", "until": "2026-12-10T00:00:00Z",
+            "carried_out": {"count": 8, "results": {"completed": 8}, "items": rows("sent", 8), "more": 0},
             "tasks": {"created": {"count": 9, "by": [{"id": "agent-1", "name": "Harbor", "count": 9}],
                                   "items": rows("created", 9), "more": 3},
                       "closed": {"count": 0, "by": [], "items": [], "more": 0}},
@@ -412,6 +413,8 @@ class WorkReviewPresentationTests(unittest.TestCase):
     def test_every_list_keeps_its_newest_rows_and_its_counts(self):
         shown = present("work_review_get", self.review(), "compact")["data"]
 
+        # What was carried out is what the review is searched for: it stays whole.
+        self.assertEqual(len(shown["carried_out"]["items"]), 8)
         created = shown["tasks"]["created"]
         self.assertEqual(created["count"], 9)
         self.assertEqual(created["by"], [{"id": "agent-1", "name": "Harbor", "count": 9}])

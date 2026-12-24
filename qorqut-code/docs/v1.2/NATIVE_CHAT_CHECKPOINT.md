@@ -63,8 +63,8 @@ broadcasts, terminal-control direct messages and the future inbox nudge.
   (adapter, client, composer fingerprint, a hash of the terminal identity — never screen text or message text), `marker`.
 * Crash boundary: the durable `submitting` claim. From it on an input is never typed again; a crash, restart or doubtful
   outcome is `uncertain`. A deferral after the claim is `failed` with `not_typed:<reason>` and the same producer key may retry.
-* A waiting Chat input is typed only into the session it was admitted for; if that session ended or another conversation took
-  over it becomes `undelivered`. A different or ended session never receives it.
+* A waiting owner Chat message whose session ended stays `waiting` and is typed once, in order, into the agent's next session;
+  an agent that is asleep and on is opened for it. `/exit`, and every waiting input of another type, becomes `undelivered`.
 * System nudge path (for the backend-inbox stream): `arbiter.admit_nudge(agent, source_key, text, metadata=…)` types the text
   behind `<qorqut-system-input id="<random 128-bit>" type="inbox_nudge">…</qorqut-system-input>`; the marker id is returned in
   `InputResult.marker` and stored on the input. Chat attributes an entry as a verified system input only by that stored marker. No
@@ -83,7 +83,7 @@ broadcasts, terminal-control direct messages and the future inbox nudge.
 
 Switching agents or opening Chat launches nothing; offline Chat is rejected (`terminal_offline`); a busy agent is steered where
 the client supports it (Chat opts in) or the message waits for the same conversation; the owner's composer text is never
-touched; a definitely-unsent message becomes `undelivered` at session end; an uncertain outcome is never replayed; terminal
+touched; a definitely-unsent owner message waits for the agent's next session; an uncertain outcome is never replayed; terminal
 control policy and manual lifecycle are unchanged (the launcher typed into an idle shell stays in `execute`).
 
 Capture and reply indexing run in the backend thread whether or not Chat is open.

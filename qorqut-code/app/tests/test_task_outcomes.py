@@ -36,12 +36,12 @@ class OutcomeTests(Harness):
             expected_outcome_revision=outcome['revision'], decision=decision, reason='Owner explicitly ' + decision + 's this result',
             **extra), task['project_id'])
 
-    def report(self, task, outcome, **extra):
+    def report(self, task, outcome, who=None, **extra):
         args = dict(task_id=task['id'], outcome_id=outcome['id'], expected_outcome_revision=outcome['revision'],
                     evidence_key=outcome['evidence_key'], reference='Job accepted; actual provider state not confirmed',
                     label='worker_reported', next_actor_id=self.worker, next_check_at=FUTURE)
         args.update(extra)
-        return self.invoke(self.worker, 'tasks_outcome_report', args, task['project_id'])
+        return self.invoke(who or self.worker, 'tasks_outcome_report', args, task['project_id'])
 
     def denied(self, result):
         self.assertNotEqual(result.status, 'ok', result.to_dict())
@@ -194,6 +194,61 @@ class OutcomeTests(Harness):
         self.assertEqual((reopened['state'], reopened['evidence_label']), ('open', 'owner_reopened'))
         self.assertEqual(self.rows('SELECT status FROM tasks WHERE id=?', task['id'])[0]['status'], 'open')
 
+    def finished(self, who, parent=None):
+        """A closed Task whose one required result ``who`` recorded and verified."""
+        task = self.task(None, title='Send the plan ' + uuid4().hex[:6], who=who, **({'parent_id': parent['id']} if parent else {}))
+        item = self.add(task, who=who)
+        self.ok(self.report(task, item, who=who, label='verified', reference='Read it back'))
+        self.ok(self.close(who, task))
+        return task, self.outcome(task, item['id'])
+
+    def test_a_wrong_result_and_its_closed_task_reopen_on_a_stated_reason(self):
+        parent = self.task(None)
+        task, item = self.finished(self.lead, parent)
+        self.ok(self.close(self.lead, parent))
+        refused = self.update(self.lead, task, {'status': 'open'}).error
+        self.assertEqual(refused['code'], 'settled_outcomes')
+        self.assertIn('label="reopened"', refused['message'])
+        self.assertEqual(self.report(task, item, who=self.lead).error['code'], 'revision_conflict')
+        reason = 'It went to the wrong person.'
+        again = dict(who=self.lead, label='reopened', reference=reason)
+        self.denied(self.report(task, {**item, 'revision': item['revision'] - 1}, **again))
+        self.ok(self.report(task, item, **again))
+        current = self.outcome(task, item['id'])
+        self.assertEqual((current['state'], current['evidence_label'], current['evidence_reference']),
+                         ('open', 'unverified', 'Reopened: ' + reason))
+        self.assertEqual({row['status'] for row in self.rows('SELECT status FROM tasks')}, {'open'})
+        shown = self.invoke(self.owner, 'tasks_notes_list', {'task_id': task['id'], 'audience': 'owner'}, None)
+        self.assertEqual([note['body'] for note in shown.data['notes']], ['Reopened: ' + reason])
+        self.assertEqual(self.report(task, current, **again).error['code'], 'validation_error')  # it is open already
+        self.denied(self.close(self.lead, task))
+        self.ok(self.report(task, current, who=self.lead, label='verified', reference='Read back by the right person'))
+        self.ok(self.close(self.lead, task))
+
+    def test_who_reopens_a_settled_result(self):
+        again = dict(label='reopened', reference='It is not there')
+        task, item = self.finished(self.lead)
+        self.assertEqual(self.report(task, item, **again).error['code'], 'forbidden')  # neither recorded it nor coordinates
+        task, item = self.finished(self.worker)
+        self.ok(self.report(task, item, who=self.lead, **again))
+        task = self.task(None, title='Pay the invoice')
+        item = self.add(task, who=self.lead)
+        self.ok(self.decide(task, item, 'confirm'))
+        self.ok(self.close(self.lead, task))
+        self.assertIn('only the owner', self.report(task, self.outcome(task, item['id']), who=self.lead, **again).error['message'])
+
+    def test_the_store_itself_keeps_an_owner_decision_from_an_agents_report(self):
+        task = self.task(None)
+        item = self.add(task)
+        self.ok(self.decide(task, item, 'confirm'))
+        current = self.outcome(task, item['id'])
+        with self.assertRaises((DomainError, sqlite3.IntegrityError)):
+            with self.db.transaction() as uow:
+                uow.repository('task_outcome_evidence').insert(dict(id='e', outcome_id=item['id'], outcome_revision=current['revision'],
+                    evidence_key=item['evidence_key'], label='unverified', reference='No', recorded_by=self.lead, created_at=FUTURE))
+                uow.repository('task_outcomes').update(item['id'], dict(state='open', evidence_id='e', next_check_at=FUTURE),
+                                                       expected_revision=current['revision'])
+
     def test_explicit_child_reopen_opens_only_necessary_ancestor_containers(self):
         root = self.task(self.alpha, title='Root container')
         middle = self.task(self.alpha, title='Middle container', parent_id=root['id'])
@@ -251,6 +306,18 @@ class OutcomeTests(Harness):
         self.ok(self.report(task, current, next_check_at='2099-03-01T00:00:00Z'))
         with restarted.transaction() as uow:
             self.assertEqual(len(reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-03-01T00:00:00Z')), 1)
+
+    def test_a_reminder_makes_no_reading_stale_but_another_report_does(self):
+        task = self.task(None)
+        reported, decided = self.add(task, 'reported'), self.add(task, 'decided')
+        with self.db.transaction() as uow:
+            self.assertEqual(len(reconcile_outcomes(uow, self.tasks.ports.routing, now=FUTURE)), 2)
+        later = {'next_check_at': '2099-03-01T00:00:00Z'}
+        self.ok(self.report(task, reported, **later))
+        self.assertEqual(self.report(task, reported, **later).error['code'], 'revision_conflict')
+        self.ok(self.decide(task, decided, 'confirm'))
+        with self.db.transaction() as uow:
+            self.assertEqual(reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-02-01T00:00:00Z'), [])
 
     def test_no_delivery_retries_then_surfaces_visible_bounded_blocker(self):
         task = self.task(None)

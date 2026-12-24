@@ -101,6 +101,10 @@ def _revision(db):
     return row[0] if row else None
 
 
+def _tokens(query):
+    return list(dict.fromkeys(re.findall(r"\w+", query)))
+
+
 class SQLiteIndex:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -168,7 +172,7 @@ class SQLiteIndex:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ContextError("limit must be an integer between 1 and 1000")
         filters = {k: set(map(value_key, v)) for k, v in normalize_attributes(attributes or {}).items()}
-        tokens = list(dict.fromkeys(re.findall(r"\w+", query)))
+        tokens = _tokens(query)
         if not tokens and query.strip():
             return [], "all"
 
@@ -207,3 +211,11 @@ class SQLiteIndex:
                 # Avoid noisy short prefixes in partial results when longer words exist.
                 collect(db, [w for w in tokens if len(w) >= 3] or tokens, " OR ")
             return list(hits.values()), mode
+
+    def absent(self, revision, query):
+        """The words of the query that begin no word of any record, whatever its kind or attributes."""
+        with _connection(self.path) as db:
+            if _revision(db) != revision:
+                raise StaleIndex("Search index does not represent the requested revision")
+            held = "SELECT 1 FROM words WHERE words MATCH ? LIMIT 1"
+            return [word for word in _tokens(query) if db.execute(held, (f'"{word}"*',)).fetchone() is None]

@@ -6,7 +6,7 @@ import unittest
 from uuid import uuid4
 
 from qorqut.composition.assembly import host_assembly
-from qorqut.domains.skill_rules import SkillRules
+from qorqut.domains.preferences import Preferences
 from qorqut.service.changes import ChangeFeed
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.plans import schema
@@ -86,9 +86,9 @@ class Harness(unittest.TestCase):
         # The write is available and allowed to the coordinator on purpose: the catalog must never take it. The
         # coordinator-only reads are in his own list too, so only the catalog's own rule keeps them out.
         self.resolver = Resolver([tool(name) for name in (*OPERATIONAL, *CONTEXT, WRITE, *COORDINATOR_ONLY_READS,
-                                                          "skill_rules_list")]
+                                                          "preferences_list")]
                                  + [tool("owner_conversation_get", available=False), tool("learnings_review_get", mode="deny")])
-        SkillRules(self.resolver).register(self.registry)
+        Preferences(self.resolver).register(self.registry)
 
     def catalog(self, **class_args):
         return catalog_for(class_of(**class_args), self.application, self.resolver)
@@ -150,16 +150,16 @@ class Harness(unittest.TestCase):
         # The role allows a Task read and withholds the Learning Applier's review reads.
         self.assertIn("tasks_get", found.names)
         self.assertNotIn("learnings_review_get", found.names)
-        self.assertNotIn("skill_rules_list", found.names)
+        self.assertNotIn("preferences_list", found.names)
         self.assertEqual(self.resolver.asked, [])
 
-    def test_skill_rules_list_is_excluded_from_expert_layers_and_add(self):
+    def test_preferences_list_is_excluded_from_expert_layers_and_add(self):
         found = self.catalog(operational="read", context="read")
-        self.assertNotIn("skill_rules_list", found.names)
+        self.assertNotIn("preferences_list", found.names)
         self.assertEqual(found.missing, ())
-        added = self.catalog(add=("skill_rules_list",))
-        self.assertNotIn("skill_rules_list", added.names)
-        self.assertEqual(added.missing, ("skill_rules_list",))
+        added = self.catalog(add=("preferences_list",))
+        self.assertNotIn("preferences_list", added.names)
+        self.assertEqual(added.missing, ("preferences_list",))
 
 
 if __name__ == "__main__":

@@ -66,7 +66,8 @@ MESSAGE_MARKER_PREFIX = "message-"
 INPUT_TYPES = {TYPE_CHAT: ORIGIN_OWNER, TYPE_TELEGRAM: ORIGIN_OWNER, TYPE_BROADCAST: ORIGIN_OWNER,
                TYPE_DIRECT: ORIGIN_OWNER, TYPE_NUDGE: ORIGIN_SYSTEM, TYPE_RECOVERY: ORIGIN_SYSTEM}
 
-# Delivery states. ``waiting`` was admitted and nothing was typed; it is delivered only into the binding it was admitted for.
+# Delivery states. ``waiting`` was admitted and nothing was typed; it is delivered only into the binding it was admitted for,
+# except an owner Chat message, which the agent's next session receives when that binding ends first.
 # ``submitting`` is the durable claim: from it on the input is never typed again by this code. ``submitted`` is the
 # transport's report that the submit key was sent (processing is not confirmed). ``uncertain`` may have reached the
 # session and is never replayed. ``failed`` and ``undelivered`` were definitely not typed: the transport refused it, or the
@@ -132,7 +133,7 @@ class InputRequest:
 
     ``source_key`` makes the request idempotent per agent: a repeated key returns the saved result and never types twice,
     and a key reused for different content is refused. ``wait`` selects the producer's semantics: ``True`` (Chat) admits the
-    input durably and delivers it when the same session's composer is ready, ``False`` (Telegram, broadcasts, direct
+    input durably and delivers it when the agent's session is ready, ``False`` (Telegram, broadcasts, direct
     messages, nudges) attempts it once now and reports ``deferred`` when the session is not ready. ``body`` is what the
     owner sees for it; ``text`` is what is typed when it differs (private payloads are never stored: a sensitive input
     carries only ``text`` and no durable body). ``steer`` lets the text be typed while the native turn is still running, where the

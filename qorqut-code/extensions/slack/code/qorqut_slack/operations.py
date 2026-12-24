@@ -75,7 +75,7 @@ class SlackSendOperations:
             scope_kinds={"global"}, exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global",
             global_capability="read_global_context", signoff_category="internal_change", description=DESCRIPTION,
             prepare=self.prepare, apply=self.apply, validate_targets=self.validate_targets,
-            editable_fields=("text",), revise=self.revise))
+            editable_fields=("text",), revise=self.revise, sends=True))
         return self
 
     # -- preparation: reads Slack, posts nothing -------------------------------------------------------------------------

@@ -210,6 +210,12 @@ class RoundTripTest(unittest.TestCase):
         self.assertTrue(same)
         self.assertEqual(report.schema_version, contracts.SCHEMA_VERSION)
         self.assertNotIn("run_id", WatcherReport.model_json_schema()["properties"])
+        # v2.6, additive: what the tool sends now; a report without them, as above, is still a valid payload.
+        report, same = round_trip(WatcherReport, {**value, "window_receipt": "0f1e2d3c4b5a6978", "items": [
+            {**value["items"][0], "record": "4k5m6n", "check_receipt": "9a8b7c6d5e4f3021"}]})
+        self.assertTrue(same)
+        self.assertEqual((report.items[0].record, report.items[0].check_receipt, report.window_receipt),
+                         ("4k5m6n", "9a8b7c6d5e4f3021", "0f1e2d3c4b5a6978"))
 
     def test_an_empty_watcher_report_round_trips(self):
         report, same = round_trip(WatcherReport, {"summary": "Nothing needs you this hour."})

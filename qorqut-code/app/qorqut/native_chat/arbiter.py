@@ -7,15 +7,17 @@ the opener (``opener.py``) in the branch below.
 
 Delivery rules, in order of precedence:
 
-* Nothing is sent unless the session the input was admitted for is still the verified live one, checked again at the
-  adapter's checkpoint. A different or ended session never receives it.
+* Nothing is sent unless the session it is sent to is still the verified live one, checked again at the adapter's checkpoint.
+  That is the session the input was admitted for; only an owner Chat message that was still waiting when its session ended goes
+  to the agent's next one.
 * The durable claim (``waiting``/new row -> ``submitting``) is the crash boundary. From it on an input is never sent again:
   a crash, a restart or a doubtful adapter outcome leaves it ``uncertain``.
 * An input that was definitely never sent (the adapter deferred, or the session ended/changed while it waited) is not
-  uncertain: a waiting one becomes ``undelivered`` at session end; an attempt that deferred after its claim is ``failed``
-  (``not_typed``) and the same source key may be attempted again.
-* Chat inputs wait (durably, in order) for the same conversation to be ready; every other producer attempts once, now, and is
-  told ``deferred`` when the session is not ready.
+  uncertain: a waiting one becomes ``undelivered`` at session end, unless it is an owner Chat message; an attempt that deferred
+  after its claim is ``failed`` (``not_typed``) and the same source key may be attempted again.
+* Chat inputs wait (durably, in order) for the agent's session to be ready, and outlive it: the next session receives them, and
+  an agent that is asleep and on is opened for them. Every other producer attempts once, now, and is told ``deferred`` when the
+  session is not ready.
 * A session has no terminal: an owner Chat input that is a command only a terminal can show (``commands.unrunnable``: a menu
   command of Claude, or a Codex built-in other than ``/model <name>`` and ``/exit``) is refused (``managed_command``) before
   anything is stored or sent. Qorqbot's ``/compact`` and ``/clear`` session commands are refused before admission and guarded again
@@ -366,8 +368,9 @@ class InputArbiter:
     def dispatch(self, agent_id: str) -> bool:
         """Try the oldest waiting input of this agent once. Returns whether an attempt was made.
 
-        Only the head of the queue is attempted, so a deferred head keeps every later input behind it. An input admitted for a
-        session that is no longer the open one is never sent into the new one: it becomes ``undelivered``."""
+        Only the head of the queue is attempted, so a deferred head keeps every later input behind it. An owner Chat message
+        whose session ended goes into the one that is open now, and opens an agent that is asleep and on; any other input
+        admitted for a session that is no longer the open one becomes ``undelivered``."""
         with self.locks(agent_id):
             with self.database.read() as uow:
                 waiting = store.waiting_inputs(uow.connection, agent_id)
@@ -382,9 +385,11 @@ class InputArbiter:
             with self.database.read() as uow:
                 waiting = store.waiting_inputs(uow.connection, agent_id)
             if reconciled.session is None or not reconciled.live:
+                if waiting and self.opener is not None and observed.reason in NO_SESSION and self.opener.wakeable(agent_id):
+                    self.opener.wake_quietly(profile, TYPE_CHAT)
                 return False
             session = reconciled.session
-            stale = [row for row in waiting if row["session_id"] != session["id"]]
+            stale = [row for row in waiting if row["session_id"] != session["id"] and row["input_type"] != TYPE_CHAT]
             if stale:
                 self._undeliver(stale, "conversation_changed")
             head = next((row for row in waiting if row not in stale), None)

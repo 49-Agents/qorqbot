@@ -3,12 +3,14 @@
 ``work_review_get`` is the companion of ``conversation_history_search``. That read lists what the owner asked; this one lists
 what was recorded as done in the same period, so the two can be compared without relying on anyone's memory:
 
+* ``carried_out``: everything the owner's approval sent or changed, each with who it went to, when it was carried out and its
+  id. It is the list to look in before saying that something was not done;
 * ``tasks``: Tasks created, closed, reopened and handed to other Workers, from the Task rows and the system line every
   Task write leaves in its thread;
 * ``actions``: Actions recorded;
 * ``signoffs``: proposals put to the owner and proposals decided;
-* ``owner_facing``: how many notes agents posted for the owner, replies in the private owner threads and completed
-  chat replies, per agent;
+* ``owner_facing``: how many notes agents posted for the owner, replies in the private owner threads, completed chat
+  replies and Telegram messages to the owner, per agent;
 * ``standing_now``: how much open work there is now and how much of it is unassigned, stale or waiting on the owner,
   and the reports put to the owner to read: how many are unacknowledged and when the last one was posted.
   The list itself is ``tasks_overview(view="holders")``; it is not repeated here.
@@ -26,7 +28,8 @@ from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.project_lifecycle import in_active_project
 from qorqut_operations.contracts import DomainError, InvocationOptions
 
-from qorqut.domains.owner_inputs import MAX_HOURS, PAGE_LIMIT, TIME, cut, stamp
+from qorqut.domains.card_outcomes import CARD, DONE_AT, EXECUTION, TRIED, CardOutcomes
+from qorqut.domains.owner_inputs import MAX_HOURS, PAGE_LIMIT, TELEGRAM, TIME, cut, has_telegram, stamp
 from qorqut.domains.records_health import CHECKS, PARKED_STALE, TOTALS, WORK, WORKING_STALE
 
 DEFAULT_ITEMS = 30
@@ -34,11 +37,16 @@ TEXT = 200
 DESCRIPTION = (
     "Owner and coordinator read. What the records say was done in a period, to set beside conversation_history_search for the same "
     "period. Choose it with hours (default 24) or since/until (ISO-8601 with a UTC offset); agent_id keeps one agent's work. "
-    "tasks: created, closed (with the Task's status line), reopened and workers_changed (delegations and hand-backs), each "
-    "with count, by (who did how many) and the newest items, oldest first; more says how many older ones were left out. "
+    "carried_out: everything sent or changed through a Signoff in the period, oldest first, each with at (when it was carried "
+    "out), id, operation, about (first who it went to) and result: completed or applied means carried out, queued not yet "
+    "ended, any other that it was not confirmed. results counts them. It lists 100 unless limit says fewer; when it is cut, "
+    "read_on is the call that reads the older ones. Before you report that something was not sent or not done, look here for "
+    "that person. tasks: created, closed (with the Task's status line), reopened and workers_changed (delegations and "
+    "hand-backs), each with count, by (who did how many) and the newest items, oldest first; more says how many older ones were left out: "
+    "read them with until set to the at of the oldest one shown. "
     "actions: Actions recorded. signoffs: proposed and decided. owner_facing: counts of notes posted for the owner, replies "
-    "in private owner threads and completed chat replies per agent. standing_now: open work now, and how much of it has no "
-    "Worker, is stale or waits on the owner; read tasks_overview(view=\"holders\") for the list. pending_signoffs counts "
+    "in private owner threads, completed chat replies and Telegram messages sent to the owner per agent. standing_now: open "
+    "work now, and how much of it has no Worker, is stale or waits on the owner; read tasks_overview(view=\"holders\") for the list. pending_signoffs counts "
     "decisions waiting on the owner; unacknowledged counts reports posted for the owner to read (form.kind=acknowledge) that "
     "are not acknowledged yet, and last_report is the newest such report: at, title, state and acknowledged_at. A section that cannot be "
     "read is {unavailable: code}. A record here shows that something was written, not that an ask was met: read the Task, "
@@ -76,6 +84,7 @@ NOTES = ("thread_messages m JOIN principals p ON p.id=m.author_id AND p.kind='ag
          "AND (:actor IS NULL OR m.author_id=:actor)")
 THREAD_REPLIES = ("owner_conversation_messages m JOIN owner_conversations c ON c.id=m.conversation_id WHERE c.peer_agent_id IS NULL "
                   "AND m.author_role='coordinator' AND m.created_at>=:since AND m.created_at<:until")
+TELEGRAM_SENT = f"({TELEGRAM}) m WHERE m.result='sent' AND m.at>=:since AND m.at<:until AND (:actor IS NULL OR m.actor=:actor)"
 CHAT_REPLIES = ("native_replies r WHERE r.completed_at>=:since AND r.completed_at<:until AND (r.origin='user' OR r.user_work=1) "
                 "AND (:actor IS NULL OR r.agent_id=:actor)")
 STANDING = ("open_without_worker", "working_untouched", "parked_untouched", "parked_without_wake_time")
@@ -100,7 +109,7 @@ class WorkReview:
         window = inputs.window(args)
         review = _Review(self, reading.ctx, uow, window, args, inputs.clock())
         return {"since": window["since"], "until": window["until"],
-                **{name: review.section(name) for name in ("tasks", "actions", "signoffs", "owner_facing", "standing_now")}}
+                **{name: review.section(name) for name in ("carried_out", "tasks", "actions", "signoffs", "owner_facing", "standing_now")}}
 
 
 class _Review:
@@ -108,7 +117,7 @@ class _Review:
 
     def __init__(self, service, ctx, uow, window, args, now):
         self.app, self.ctx, self.uow, self.connection, self.now = service.app, ctx, uow, uow.connection, now
-        self.limit = args.get("limit", DEFAULT_ITEMS)
+        self.limit, self.carried_limit = args.get("limit", DEFAULT_ITEMS), args.get("limit", PAGE_LIMIT)
         self.period = {"since": window["since"], "until": window["until"], "actor": args.get("agent_id")}
         self.names = {}
 
@@ -150,6 +159,26 @@ class _Review:
         return {"id": row["id"], "project_id": row["project_id"], "title": cut(row["title"], 120), "status": row["status"]}
 
     # ----- sections --------------------------------------------------------------------------------------------------
+
+    def carried_out(self):
+        cards = CardOutcomes(self.app, self.ctx, self.uow)
+        since, until, actor = self.period["since"], self.period["until"], self.period["actor"]
+        body = f"{TRIED} AND {DONE_AT}>=? AND {DONE_AT}<? AND (? IS NULL OR s.proposer_principal_id=?)"
+        values = (since, until, actor, actor)
+        results = dict(tuple(row) for row in cards.rows(f"{EXECUTION} AS result,count(*) AS n", body, values,
+                                                        "GROUP BY result ORDER BY n DESC,result"))
+        count = sum(results.values())
+        if count > self.carried_limit:
+            # Cards that ended at the same moment stay together, so reading on until that moment leaves none out.
+            oldest = cards.rows(f"{DONE_AT} AS at", body, values, "ORDER BY at DESC LIMIT 1 OFFSET ?", (self.carried_limit - 1,))
+            values = (oldest[0]["at"], *values[1:])
+        rows = cards.rows(CARD, body, values, "ORDER BY done_at,s.id")
+        found = {"count": count, "results": results, "items": [{"at": row["done_at"], **cards.line(row)} for row in rows],
+                 "more": count - len(rows)}
+        if found["more"]:
+            found["read_on"] = (f'work_review_get(since="{since}", until="{values[0]}"' + (f', agent_id="{actor}"' if actor else "")
+                                + f") reads the {found['more']} older ones")
+        return found
 
     def tasks(self):
         self.allowed("tasks_overview")
@@ -204,7 +233,8 @@ class _Review:
     def owner_facing(self):
         replies = self.connection.execute(f"SELECT count(*) FROM {THREAD_REPLIES}", self.period).fetchone()[0]
         return {"notes_for_owner": self.counted(NOTES, "m.author_id"), "thread_replies": replies,
-                "chat_replies": self.counted(CHAT_REPLIES, "r.agent_id")}
+                "chat_replies": self.counted(CHAT_REPLIES, "r.agent_id"),
+                **({"telegram_messages": self.counted(TELEGRAM_SENT, "m.actor")} if has_telegram(self.connection) else {})}
 
     def standing_now(self):
         self.allowed("tasks_overview")

@@ -6,10 +6,13 @@ from zoneinfo import ZoneInfo
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
 from qorqut_operations.storage.repositories import decode_row
-from .inputs import ACKNOWLEDGE_SQL, acknowledges, browser_action
+from .inputs import acknowledges, browser_action
 from .ports import ABSENT
 
 EASTERN = ZoneInfo('America/New_York')
+SUMMARY_HOUR = 8
+SUMMARY = f'the daily summary ({SUMMARY_HOUR:02d}:00 {EASTERN.key})'
+WAITS_LONG = timedelta(days=1)    # a card that waits longer is in the daily summary, also with its notification off
 
 # The one owner selection of the notification tick; the read-only preflight and the transaction share this text.
 ACTIVE_OWNERS_SQL = """SELECT DISTINCT p.id FROM principals p
@@ -23,6 +26,23 @@ def instant(value):
 
 def stamp(value):
     return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+def snoozed(attention, now):
+    return bool(attention.get('snoozed_until')) and instant(attention['snoozed_until']) > now
+
+
+def repeats(attention):
+    """Whether the owner is reminded every hour while the card waits."""
+    return bool(attention['notify'] and (attention['urgent'] or attention['blocking']))
+
+
+def in_summary(row, now):
+    """Whether a waiting card belongs to the daily summary: its notification is on or it has waited long. An urgent or blocking
+    one has its own reminders, and something to read is no decision."""
+    if repeats(row['attention']) or acknowledges(row['input']):
+        return False
+    return bool(row['attention']['notify']) or instant(row['created_at']) <= now - WAITS_LONG
 
 
 class SignoffNotifications:
@@ -103,13 +123,14 @@ class SignoffNotifications:
 
     def _deliver(self, owner, kind, rows, key, now, uow):
         # A disconnected dashboard should see the newest reminder, not a backlog.
+        identities = json.dumps([r['id'] for r in rows])
         if kind == 'summary':
             uow.connection.execute("UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='summary' AND dismissed_at IS NULL", (now, owner))
-        else:
-            uow.connection.execute("""UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='individual'
-                AND dismissed_at IS NULL AND EXISTS(SELECT 1 FROM json_each(signoff_ids_json) WHERE value=?)""", (now, owner, rows[0]['id']))
+        uow.connection.execute("""UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='individual'
+            AND dismissed_at IS NULL AND EXISTS(SELECT 1 FROM json_each(signoff_ids_json) told
+            WHERE told.value IN (SELECT fresh.value FROM json_each(?) fresh))""", (now, owner, identities))
         uow.connection.execute('''INSERT OR IGNORE INTO signoff_notifications(id,owner_id,delivery_key,kind,signoff_ids_json,created_at)
-            VALUES(?,?,?,?,?,?)''', (new_id(),owner,key,kind,json.dumps([r['id'] for r in rows]),now))
+            VALUES(?,?,?,?,?,?)''', (new_id(),owner,key,kind,identities,now))
 
     def _may_have_due_work(self, current, eastern):
         """Read-only and conservative: whether the tick below could deliver or schedule anything at this instant.
@@ -120,17 +141,14 @@ class SignoffNotifications:
         """
         with self.database.read() as uow:
             try:
-                for a in uow.connection.execute(f"""SELECT a.urgent,a.blocking,a.next_notify_at,a.snoozed_until,
-                        {ACKNOWLEDGE_SQL} AS once
+                for a in uow.connection.execute("""SELECT a.next_notify_at,a.snoozed_until
                         FROM signoff_attention a JOIN signoffs s ON s.id=a.signoff_id
-                        WHERE a.notify=1 AND s.state='pending' AND s.superseded_by_id IS NULL"""):
-                    if a['snoozed_until'] and instant(a['snoozed_until']) > current:
-                        continue
-                    if (a['urgent'] or a['blocking'] or a['once']) and a['next_notify_at'] and instant(a['next_notify_at']) <= current:
+                        WHERE a.notify=1 AND a.next_notify_at IS NOT NULL AND s.state='pending' AND s.superseded_by_id IS NULL"""):
+                    if instant(a['next_notify_at']) <= current and not snoozed(dict(a), current):
                         return True
             except (ValueError, TypeError, AttributeError):
                 return True
-            if eastern.hour >= 8:
+            if eastern.hour >= SUMMARY_HOUR:
                 date = eastern.date().isoformat()
                 # Any selected owner without today's schedule entry may need one, even when no notification results.
                 for _, last_summary_date in uow.connection.execute(f"""SELECT o.id,(SELECT s.last_summary_date
@@ -159,17 +177,15 @@ class SignoffNotifications:
                 ordinary = []
                 for row in rows:
                     a = row['attention']
-                    if not a['notify'] or (a.get('snoozed_until') and instant(a['snoozed_until']) > current):
+                    if snoozed(a, current):
                         continue
-                    if a['urgent'] or a['blocking'] or acknowledges(row['input']):
-                        if a.get('next_notify_at') and instant(a['next_notify_at']) <= current:
-                            key = canonical_hash({'owner': owner, 'id': row['id'], 'due': a['next_notify_at']})
-                            self._deliver(owner,'individual',[row],key,now,uow)
-                            # Something to read is announced once and never joins the daily summary.
-                            (once if acknowledges(row['input']) else due).add(row['id'])
-                    else:
+                    if a['notify'] and a['next_notify_at'] and instant(a['next_notify_at']) <= current:
+                        key = canonical_hash({'owner': owner, 'id': row['id'], 'due': a['next_notify_at']})
+                        self._deliver(owner,'individual',[row],key,now,uow)
+                        (due if repeats(a) else once).add(row['id'])
+                    elif in_summary(row, current):
                         ordinary.append(row)
-                if eastern.hour >= 8:
+                if eastern.hour >= SUMMARY_HOUR:
                     date = eastern.date().isoformat()
                     schedule = uow.connection.execute('SELECT last_summary_date FROM signoff_notification_schedule WHERE owner_id=?', (owner,)).fetchone()
                     if not schedule or schedule[0] < date:
@@ -181,6 +197,23 @@ class SignoffNotifications:
             for identity in once:
                 uow.connection.execute('UPDATE signoff_attention SET next_notify_at=NULL,updated_at=? WHERE signoff_id=?', (now,identity))
 
+    def announced(self, row, uow):
+        """What the owner is sent about this pending card (its DTO) and when, for the agent that has just set its notification."""
+        a, now = row['attention'], instant(self.service.clock())
+        management = self.service.ports.management
+        if management is not ABSENT and uow.connection.execute(
+                f'SELECT 1 FROM signoffs s WHERE s.id=? AND ({management.managed_input_sql})', (row['id'],)).fetchone():
+            return 'Nothing is sent to the owner: this question waits for the coordinator.'
+        if not a['notify']:
+            return f'No message is sent. If the card still waits after a day, it is listed in {SUMMARY}.'
+        due = a['next_notify_at']
+        start = (f"when the owner's snooze ends ({a['snoozed_until']})" if snoozed(a, now)
+                 else f'at {due}' if due and instant(due) > now else 'within a minute')
+        if repeats(a):
+            return f'A message goes to the owner {start}, then one every hour while the card waits.'
+        told = f'One message goes to the owner {start}.' if due else 'The owner has already had the message; it is not repeated.'
+        return told if acknowledges(row['input']) else f'{told} While the card waits it is also listed in {SUMMARY}.'
+
     def deliveries(self, context, *, all_items=False):
         with self.database.read() as uow:
             return self.deliveries_in(context, uow, all_items=all_items)
@@ -189,13 +222,13 @@ class SignoffNotifications:
         """The owner's current deliveries inside a caller's unit of work (also used by the Telegram Signoffs bridge)."""
         context, _, rows = self._rows(context, uow, include_managed=all_items)
         now = instant(self.service.clock())
-        visible = {r['id']:r for r in rows if r['attention']['notify'] and
-            (not r['attention'].get('snoozed_until') or instant(r['attention']['snoozed_until']) <= now)}
+        awake = [r for r in rows if not snoozed(r['attention'], now)]
+        visible = {'individual': {r['id']: r for r in awake if r['attention']['notify']},
+                   'summary': {r['id']: r for r in awake if in_summary(r, now)}}
         deliveries = []
         for raw in uow.connection.execute('SELECT * FROM signoff_notifications WHERE owner_id=? AND dismissed_at IS NULL ORDER BY created_at,id', (context.principal_id,)):
-            items = [visible[i] for i in json.loads(raw['signoff_ids_json']) if i in visible]
-            items = [r for r in items if bool(r['attention']['urgent'] or r['attention']['blocking'] or acknowledges(r['input']))
-                     == (raw['kind']=='individual')]
+            shown = visible[raw['kind']]
+            items = [shown[i] for i in json.loads(raw['signoff_ids_json']) if i in shown]
             if items:
                 deliveries.append({'id':raw['id'], 'kind':raw['kind'], 'created_at':raw['created_at'], 'items':items})
         return {'items':deliveries}

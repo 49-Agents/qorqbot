@@ -14,7 +14,8 @@ import logging
 import secrets
 import threading
 
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations import local_time
+from qorqut_operations.contracts import DomainError, new_id, utc_now
 from qorqut_operations.signoffs import questions
 from qorqut_operations.signoffs.inputs import acknowledges, validate_response
 from qorqut.transport.mcp import named_result
@@ -56,6 +57,9 @@ class Prepared:
 def came_to(decision, after) -> dict:
     """In words what a yes to an action came to, for a result of ``signoff_confirm``."""
     said = OUTCOMES.get(after.get("execution_state")) if decision in ("approve", "retry") else None
+    at = (after.get("preview") or {}).get("not_before")
+    if said == NOT_YET and at and at > utc_now():
+        said = f"Approved. It goes out {local_time.local(at):%A %Y-%m-%d at %H:%M}, not now."
     return {"message": said} if said else {}
 
 

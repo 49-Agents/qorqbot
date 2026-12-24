@@ -3,7 +3,8 @@
 The tool is a read that returns at once. It validates the message and each reference through the existing read authorization and
 returns the normalized, identity-only presentation; that successful tool result in the agent's native transcript is the one source Chat
 projects (``projection.py``). It creates no request, queue, answer, lease or Done state, and it changes no Task, Signoff, Focus
-card, chat input or browser: a Signoff is decided through the Signoff API, a browser is used through ``browser_turn``, and a Task
+card, chat input or browser: a Signoff is decided through the Signoff API (one that is already decided is not shown again, and the
+agent is told the decision), a browser is used through ``browser_turn``, and a Task
 or a browser tab is only shown. A tab reference names one open page of an agent's managed Chrome; it grants no control and no
 authorization, and the owner's live view of it stays the owner's alone.
 
@@ -25,6 +26,7 @@ from qorqut.errors import domain_error_from_agentic
 from qorqut_operations.items import UNAVAILABLE, authorize_item_read
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
+from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.management.identity import configured_ordubashy
 
@@ -37,6 +39,11 @@ MAX_TAB_LABEL = 200
 # closing message that repeats it or says where it is only adds noise. Chat never shows or stores it (``projection._user_input``).
 NEXT = ("The owner now sees this message and its cards in Chat. If nothing else is left to do, end your turn now without a "
         "closing reply. Write one only to say something this message does not; never repeat it or say where the card is.")
+DECIDED = ("A card with shown false is already decided or closed, so the owner was not asked about it: go on with what it says, and "
+           "correct your message if it still asks for that decision. ")
+MAX_SAID = 1000
+# What the owner can act on; a Task or a Project is only pointed to.
+ASKS = frozenset({refs.TYPE_SIGNOFF, refs.TYPE_BROWSER, refs.TYPE_DELTA, refs.TYPE_TAB})
 DESCRIPTION = (
     instruction_text('user-input-ordubashy-or-the-current-overseer-show-the'))
 SCHEMA = schema({
@@ -86,22 +93,60 @@ class UserInput:
             raise DomainError("validation_error", str(error)) from None
         listed = {}      # each agent's open tabs, listed once however many of its tabs are named
         named = []       # what the agent is told about each tab it showed, in order
+        cards = []       # and about each Signoff it named: its state now
         for position, reference in enumerate(shown["references"], 1):
             try:
                 found = self.resolve(ctx, reference, uow, tabs=listed)
                 if reference["type"] == refs.TYPE_TAB:
                     named.append({"id": reference["id"], "title": found["title"], "url": found["url"]})
+                elif reference["type"] == refs.TYPE_SIGNOFF:
+                    cards.append(self.card(reference["id"], uow))
             except DomainError as error:
                 if error.code not in UNAVAILABLE:
                     raise
                 raise DomainError("not_found", f"Reference {position} ({reference['type']}) is not available; read it first and "
                                   "use its exact id") from None
+        closed = {card["id"] for card in cards if not card["shown"]}
+        if closed:
+            shown["references"] = [reference for reference in shown["references"]
+                                   if reference["type"] != refs.TYPE_SIGNOFF or reference["id"] not in closed]
+            if not any(reference["type"] in ASKS for reference in shown["references"]):
+                raise DomainError("invalid_transition", "Nothing is left to ask, so nothing was shown to the owner: every Signoff named "
+                                  "here is already decided or closed, as details.cards says. Go on with that.",
+                                  details={"cards": cards})
         # A reference is only an id: the page's title and address, as the tab has them now, let the agent check that the tab it
         # named is the page it told the owner about. They and ``next`` are the agent's alone: Chat keeps ``user_input`` and
         # nothing else (``projection._user_input``). A tab that is no longer open is already refused above, by its place in the list.
         result = {"user_input": shown, "tabs": named} if named else {"user_input": shown}
-        result["next"] = NEXT
+        if cards:
+            result["cards"] = cards
+        result["next"] = DECIDED + NEXT if closed else NEXT
         return result
+
+    def card(self, identity, uow):
+        """How a Signoff the caller has just read stands at this moment: waiting for the owner (``shown``), or what became of it
+        and what the owner said."""
+        signoffs = self.app.signoffs
+        dto = signoffs._dto(decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id=?", (identity,)).fetchone()), uow,
+                            detail=False)
+        card = {"id": identity, "title": dto["title"], "shown": dto["actionable"]}
+        decision = dto["decision"]
+        if dto["superseded_by_id"]:
+            return {**card, "state": "replaced", "replaced_by": dto["superseded_by_id"]}
+        if not decision:
+            return {**card, "state": dto["state"]}
+        form = dto["input"] or {}
+        questions = {question["id"]: question for question in form.get("questions", ())}
+        said = []
+        for answer in decision.get("answers") or [decision]:
+            asked = questions.get(answer.get("question_id"), form)
+            labels = {choice["id"]: choice["label"] for choice in asked.get("choices", ())}
+            parts = [", ".join(labels.get(choice, choice) for choice in answer.get("selected_choices") or ()),
+                     signoffs.decision_text(answer, uow)]
+            said.append(": ".join(part for part in parts if part))
+        said = " | ".join(part for part in said if part)
+        return {**card, "state": dto["decision_state"], "decided_at": decision.get("at"), "execution_state": dto["execution_state"],
+                **({"owner_said": said if len(said) <= MAX_SAID else said[:MAX_SAID] + "… (signoffs_get has it whole)"} if said else {})}
 
     # ----- resolution ----------------------------------------------------------------------------------------------------
 

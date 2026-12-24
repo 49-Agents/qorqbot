@@ -248,7 +248,7 @@ class RemovedTest(unittest.TestCase):
 
     def test_the_table_names_the_tools_of_the_cloudflare_helper_the_content_sessions_and_delegation(self):
         self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT, *DELEGATION, *WORKFLOW_SCHEDULES,
-                                                                   *TASK_PLANS, *retired_operations._TODO_FOCUS, *TERMINAL_CONTROL, *retired_operations._BROADCASTS, *retired_operations._REMINDERS, *retired_operations._ROUTINES, "viewbox_place", "agents_create", "brief_submit"}))
+                                                                   *TASK_PLANS, *retired_operations._TODO_FOCUS, *TERMINAL_CONTROL, *retired_operations._BROADCASTS, *retired_operations._REMINDERS, *retired_operations._ROUTINES, *retired_operations._DIRECTIVES, "viewbox_place", "agents_create", "brief_submit"}))
         self.assertFalse(set(TELEGRAM) & retired_operations.REMOVED)
 
     def test_a_saved_agent_create_override_and_role_default_load_without_the_tool(self):

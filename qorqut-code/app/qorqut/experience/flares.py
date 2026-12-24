@@ -24,8 +24,8 @@ RAISED = 'Flare raised. Nothing else to do: carry on with your work.'
 HOOK_NOTE = 'Notes written as plain files'
 DESCRIPTIONS = {
     'flare_raise': ('Any agent. Mark a complaint, failure or misleading tool for the Learning Applier to investigate. '
-                    'Tag the affected items. For a future preference relay the original to Ordubashy for '
-                    'owner_directive_capture. A flare does not activate policy or authorize actions.'),
+                    'Tag the affected items. Relay the owner\'s preference to Ordubashy, who proposes it with preference_set for owner approval of the diff. '
+                    'A flare does not activate policy or authorize actions.'),
     'flares_list': 'The Learning Applier, Ordubashy and the owner can list flares with their items and open total.',
     'flare_get': 'The Learning Applier, Ordubashy and the owner can read a flare, its items and the Trace around it.',
     'flare_close': ('The Learning Applier closes a flare with observations or a note. File observations first with '

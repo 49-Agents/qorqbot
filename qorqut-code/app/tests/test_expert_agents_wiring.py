@@ -379,6 +379,28 @@ class ServiceBuildTest(Fixture):
         self.assertEqual((actor.expert_session_id, actor.expert_class_id), (row["id"], CLASS))
 
 
+    def test_the_owners_preferences_reach_an_experts_folder_and_a_change_reaches_it_again(self):
+        body = ["Short lists."]
+        entry = {"ref": "user-preferences/preferences", "kind": "skill", "path": "SKILL.md",
+                 "root_path": "user-preferences/SKILL.md", "revision": "1"}
+        catalog = SimpleNamespace(read_entry=lambda ref: {"entry": entry, "body": body[0]})
+        self.resolver.agentic_view = SimpleNamespace(change_marker=lambda: body[0], consistent=lambda read: read(),
+                                                     layer=SimpleNamespace(catalog=catalog))
+        runtime = Runtime(database=self.db, root=self.paths.instance_root, workspace=self.base / "export",
+                          registry=self.registry, resolver=self.resolver, policy=None, application=self.application,
+                          agents=None, catalog=None, publisher=None, domains=None, file_applier=None, signoffs=None)
+        runtime.paths = self.paths
+        surface = service.build(runtime, endpoint=ENDPOINT + "/mcp")
+        surface.runtime._launcher_given = self.launcher
+        row = surface.store.create(CLASS, "claude")
+        surface.runtime.open(row["id"])
+        work = surface.store.work_folder(row["id"])
+        self.assertIn("Short lists.", (work / "AGENTS.md").read_text())
+        body[0] = "Long lists."
+        surface.runtime.tick()
+        self.assertEqual((work / ".expert/preferences.md").read_text(), "Long lists.")
+
+
 @unittest.skipUnless(SERVICE, "Starlette is not installed")
 class DefaultProviderTest(Fixture):
     """The client a new session starts on: Ordubashy's own, unless this installation cannot run it now."""

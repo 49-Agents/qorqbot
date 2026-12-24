@@ -33,10 +33,11 @@ from qorqut_context.git_store import config_version, published_ref_signature
 from qorqut_context.schema import ContextError, attributes as normalize_attributes
 from qorqut_context.search import SQLiteIndex, project
 from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.near_spelling import near_spellings
 from qorqut_system import private_files
 
 from . import cursor as cursors
-from .graph import KINDS, OBJECT_RELATIONSHIPS, PublishedGraph, ref as make_ref
+from .graph import KINDS, OBJECT_RELATIONSHIPS, PublishedGraph, clip, first_label, ref as make_ref
 from .schemas import (CHANGES_LIMIT, EXPAND_LIMIT, FIND_LIMIT, HISTORY_LIMIT, HOME_LIMIT, MAX_SEARCH_WINDOW,
                       OVERVIEW_EDGES, OVERVIEW_NODES, PERSONAL_HIDDEN, TEXT_LIMIT)
 
@@ -46,6 +47,7 @@ UNSUPPORTED_FORMAT = "Unsupported context format"
 DIRECTIONS = ("out", "in", "both")
 SNAPSHOT_CACHE = 4
 INDEX_CACHE = 2
+NEAR_TITLE_CHARS = 100
 
 
 class _NotReady(Exception):
@@ -68,6 +70,29 @@ def _bounded(value, field, spec):
     if type(value) is not int or not low <= value <= high:
         raise _invalid(field, f"{field} must be an integer between {low} and {high}")
     return value
+
+
+def _titled(snapshot, kind):
+    """``(place, text)`` of every node, note and source title of the snapshot, those of ``kind`` first."""
+    def place(name, item, title):
+        return {"ref": make_ref(name, item["id"]), "title": clip(title, NEAR_TITLE_CHARS)[0]}
+
+    def nodes():
+        for node in snapshot.nodes.values():
+            attributes = node["attributes"]
+            yield (place("node", node, first_label(attributes, ("name",), NEAR_TITLE_CHARS) or node["summary"]),
+                   " ".join((node["summary"], *(str(value) for group in attributes.values() for value in group))))
+
+    def notes():
+        return ((place("note", note, note["text"]), note["text"]) for note in snapshot.notes.values())
+
+    def sources():
+        return ((place("source", event["source"], event["source"]["title"]), event["source"]["title"])
+                for event in snapshot.sources.values() if event["operation"] != "remove")
+
+    kinds = {"node": nodes, "note": notes, "source": sources}
+    for name in sorted(kinds, key=lambda name: name != kind):
+        yield from kinds[name]()
 
 
 def _page(returned, limit, more, next_cursor, **extra) -> dict:
@@ -462,7 +487,10 @@ class SharedContextReader:
     def find(self, query="", *, kind=None, attributes=None, limit=None, cursor=None, revision=None) -> dict:
         """Literal word/prefix search over published summaries, attributes, note text and source text, most relevant
         first: records holding every word, then records holding only some. ``match`` is ``all_words`` when at least
-        one record holds every word and ``any_word`` when none does; an empty query browses."""
+        one record holds every word and ``any_word`` when none does; an empty query browses.
+
+        A first page that misses a word also carries ``near_spellings``, the words spelled like the ones no record holds,
+        and an empty one ``left_out``, what ``kind`` or ``attributes`` kept out and the arguments that show it."""
         limit = _bounded(limit, "limit", FIND_LIMIT)
         if not isinstance(query, str) or len(query) > 2000:
             raise _invalid("query", "query must be text of at most 2000 characters")
@@ -482,6 +510,8 @@ class SharedContextReader:
             return error.dto()
         try:
             hits, match = index.matched(graph.revision, query, kind=kind, attributes=filters or None, limit=window)
+            missed = cursor is None and match != "browse" and (match == "any" or not hits)
+            unfound = self._unfound(graph, index, query, kind, filters, bool(hits)) if missed else {}
         except (ContextError, OSError) as error:
             raise DomainError("operation_unavailable", "Context search is unavailable", retryable=True) from error
         finally:
@@ -492,9 +522,31 @@ class SharedContextReader:
         items = [graph.entity(hit.kind, hit.id) for hit in selected]
         return {"status": "ready", "revision": graph.revision, "query": query,
                 "match": {"all": "all_words", "any": "any_word", "browse": "browse"}[match], "items": items,
+                **unfound,
                 "page": _page(len(items), limit, more,
                               cursors.encode("context_find", scope, graph.revision, offset + len(selected)) if more else None,
                               window_exhausted=exhausted)}
+
+    @staticmethod
+    def _unfound(graph, index, query, kind, filters, found) -> dict:
+        """The words spelled like the ones no record holds, and, when nothing was found, what the filters left out."""
+        result = {}
+        absent = index.absent(graph.revision, query)
+        near = near_spellings(" ".join(absent), _titled(graph.snapshot, kind)) if absent else None
+        if near is not None:
+            result["near_spellings"] = near
+        unfiltered = {"attributes": {}} if filters else {}
+        lifted = [("attributes", unfiltered)] if filters else []
+        if kind:
+            lifted += [("kind", {"kind": other, **unfiltered}) for other in KINDS if other != kind]
+        left_out = []
+        for why, change in lifted if not found else ():
+            matches = len(index.matched(graph.revision, query, limit=MAX_SEARCH_WINDOW, **{"kind": kind, **change})[0])
+            if matches:
+                left_out.append({"why": why, "matches": matches, "with": change})
+        if left_out:
+            result["left_out"] = left_out
+        return result
 
     def _acquire_index(self, graph) -> SQLiteIndex:
         """Admit the search under the same lock as close. Matching itself runs outside the lock."""

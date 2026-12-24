@@ -7,15 +7,20 @@ from dataclasses import dataclass, replace
 import json
 
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
-    OperationResult, PolicyDecision, canonical_hash, plain)
+    OperationResult, PolicyDecision, canonical_hash, plain, utc_now)
+from qorqut_operations.errors import NotInEffect
 from qorqut_operations.global_agents import effective_project_ids, global_profile
 from qorqut_operations.project_lifecycle import is_archived_project, is_installation_owner, owner_may_act
 from qorqut_operations.records import public_inputs, receipt_ids
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
 from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts, file_application_id
 from qorqut_operations.authority import AuthorityGate, AuthorityLedger, worker_claim
+from .plans import held_until, on_current_records
 from .registry import OperationRegistry
 from .review import ReviewScopeException, review_scope
+
+
+RULES_CHANGED = "The rules for this action changed after it was prepared"
 
 
 @dataclass(frozen=True)
@@ -130,9 +135,26 @@ class Application:
 
     @staticmethod
     def _input_hash(descriptor, arguments, options, project_id, review_project_id):
+        given = {**plain(options), "project_id": project_id, "review_project_id": review_project_id, "idempotency_key": None}
+        del given["reason"]            # said beside the call: the same call with other words is still the same call
+        if options.not_before is None:
+            del given["not_before"]    # receipts written before there was a send time still match
         return canonical_hash({"operation": descriptor.name, "version": descriptor.version,
-            "arguments": arguments, "options": {**plain(options), "project_id": project_id,
-            "review_project_id": review_project_id, "idempotency_key": None}})
+            "arguments": arguments, "options": given})
+
+    @staticmethod
+    def _explained(descriptor, plan, reason):
+        """The card's preview with the reason of the call: the operation's own ``rationale`` or ``reason`` argument, else the
+        ``reason`` every tool call can carry. The owner decides on the card alone, so a tool call that gives none is refused."""
+        own = plan.arguments.get("reason")
+        said = plan.preview.get("rationale") or (own if isinstance(own, str) else reason)
+        if said and said.strip():
+            return {**plain(plan.preview), "rationale": said.strip()}
+        if reason is not None:
+            name = "rationale" if "rationale" in descriptor.input_schema.get("properties", {}) else "reason"
+            raise DomainError("validation_error", f"The owner decides this call on a card. Give {name}: one or two sentences "
+                              "on why now and what it answers")
+        return plan.preview
 
     def _locate(self, context, descriptor, arguments, options, uow):
         """A call that selects no project runs where the record it names is, exactly as if it had selected it.
@@ -242,7 +264,7 @@ class Application:
                 raise DomainError("forbidden", "Principal may not act in this project")
         if descriptor.plugin_requirement and context.principal_kind == "agent" and namespace != "global":
             if descriptor.plugin_requirement not in {ref.id for ref in context.enabled_plugin_refs}:
-                raise DomainError("forbidden", "Required plugin is not enabled")
+                raise NotInEffect("forbidden", "Required plugin is not enabled")
         if self.policy is None:
             raise DomainError("policy_denied", "No authority policy is installed")
         effective = (descriptor.project_policy
@@ -253,8 +275,9 @@ class Application:
         if decision.mode == "deny":
             # A rule may say what the caller should do instead (``binding["refusal"]``); it grants nothing.
             refusal = decision.binding.get("refusal")
-            raise DomainError("policy_denied", refusal if isinstance(refusal, str) and refusal
-                              else "Operation is denied by the active policy")
+            kind = NotInEffect if decision.provenance in ("not_in_effect", "plugin_unavailable") else DomainError
+            raise kind("policy_denied", refusal if isinstance(refusal, str) and refusal
+                       else "Operation is denied by the active policy")
         if decision.mode == "signoff" and not descriptor.supports_signoff:
             raise DomainError("invalid_policy", "Operation cannot stage its exact effects")
         # Also covers composed effects and trusted transport bridges that authorize before their own dispatch.
@@ -316,10 +339,18 @@ class Application:
                     inner["role"] = {"id": role["id"]}
         return binding
 
+    # A rule that no longer asks the owner took nothing from what he approves, so an operation prepared for his approval
+    # still matches when it is allowed now. The other way round it does not.
     @classmethod
     def _binding_matches(cls, current, prepared):
-        return (canonical_hash(current) == canonical_hash(prepared)
-                or canonical_hash(cls._authority_facts(current)) == canonical_hash(cls._authority_facts(prepared)))
+        if canonical_hash(current) == canonical_hash(prepared):
+            return True
+        current, prepared = cls._authority_facts(current), cls._authority_facts(prepared)
+        asked = prepared.get("operations") if isinstance(prepared, dict) else None
+        for name, entry in ((current.get("operations") or {}) if asked and isinstance(current, dict) else {}).items():
+            if entry.get("mode") == "allow" and (asked.get(name) or {}).get("mode") == "signoff":
+                entry["mode"] = "signoff"
+        return canonical_hash(current) == canonical_hash(prepared)
 
     @staticmethod
     def _binding(context, decisions):
@@ -378,7 +409,7 @@ class Application:
             return dict(row) if row is not None else None
         tables = self.database.assembly.tables
         if resource.resource_type not in tables:
-            raise DomainError("invalid_plan", "Prepared resource type has no registered resolver")
+            raise NotInEffect("invalid_plan", "Prepared resource type has no registered resolver")
         spec = tables[resource.resource_type]
         repository = uow.repository(resource.resource_type, project_id=resource.project_id)
         keys = tuple(key for key in spec.keys if key != spec.scope_column)
@@ -416,6 +447,8 @@ class Application:
         return applier
 
     def check_targets(self, context, plan, uow, *, receipt_id=None, allow_unverified_files=False):
+        """Hold the plan to the state it was prepared on. Returns the plan to apply: the same effects on the current records
+        (see ``on_current_records``)."""
         files_verified = set()
         recovering_files = {}
         if allow_unverified_files and not receipt_id:
@@ -436,7 +469,7 @@ class Application:
                         if change.action == DIRECTORY_ACTION:
                             # A directory is re-proven from its recorded identity each time it is relied on, never from its hash.
                             self._directory_applier().verify_directory(change, progress)
-        rederived = self._rederived_targets(plan)
+        rederived, moved = self._rederived_targets(plan), {}
         tables = self.database.assembly.tables
         for target in plan.expected_targets:
             claim = uow.repository("resource_claims").get(ApplyReceipts.resource_key(plan, target.resource))
@@ -461,7 +494,13 @@ class Application:
                         raise DomainError("revision_conflict", "Prepared target content changed", current_revision=revision)
             if (target.revision is not None and revision != target.revision
                     and target.resource not in rederived):
-                raise DomainError("revision_conflict", "Prepared target revision changed", current_revision=revision)
+                moved[target.resource] = current
+        if not moved:
+            return plan
+        # What was already done outside for this exact plan, or written to a file, belongs to the records as they were.
+        descriptor = self.registry.get(plan.operation_name)
+        fixed = descriptor.external or descriptor.deliver or any(change.kind == "file" for change in plan.changes)
+        return on_current_records(plan, moved, fixed=bool(fixed))
 
     @staticmethod
     def _check_approval(plan, approval, uow):
@@ -473,13 +512,27 @@ class Application:
             raise DomainError("approval_required", "No active approval binds this exact prepared change")
 
     def validate_prepared(self, context, plan, uow, *, approval=None, receipt_id=None, allow_unverified_files=False,
-                          require_approval=True, _writes_checked=False):
-        """Revalidate stored authority and targets without executing a domain handler.
+                          require_approval=True):
+        """Revalidate stored authority and targets without executing a domain handler."""
+        self.ensure_writes_open(uow)
+        return self._validated(context, plan, uow, approval=approval, receipt_id=receipt_id,
+                               allow_unverified_files=allow_unverified_files, require_approval=require_approval)[:2]
 
-        ``_writes_checked`` is for this engine alone: its own write unit has already read the maintenance state and
-        written nothing since, so reading it again in the same unit could not answer differently."""
-        if not _writes_checked:
-            self.ensure_writes_open(uow)
+    def refusal(self, context, plan, uow):
+        """The refusal that the owner's approval of this stored plan would meet now, or None. The operation's own check is
+        left out unless it is a ``local_check``: it may ask a provider."""
+        actor = uow.actor_id
+        try:
+            self._validated(context, plan, uow, approval=None, receipt_id=None, require_approval=False, own_check=False)
+        except DomainError as error:
+            return error
+        finally:
+            uow.actor_id = actor
+        return None
+
+    def _validated(self, context, plan, uow, *, approval, receipt_id, allow_unverified_files=False, require_approval=True,
+                   own_check=True):
+        """The validated context and descriptor, and the plan to apply (see ``check_targets``)."""
         context = self.current_context(context, uow)
         descriptor = self.registry.get(plan.operation_name)
         if (plan.principal_id != context.principal_id or descriptor.version != plan.operation_version
@@ -495,29 +548,33 @@ class Application:
         decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=plan.target_namespace)
         binding = self.authority.check_proposal(context, descriptor, plan, uow)
         if not self._binding_matches(self._binding(context, decisions), binding):
-            raise DomainError("revision_conflict", "Authority configuration changed after preparation")
+            raise DomainError("revision_conflict", RULES_CHANGED)
         if require_approval and (descriptor.signoff_category == "platform_action"
                 or any(decision.mode == "signoff" for decision in decisions.values())
                 or self.authority.needs_owner_signoff(context, descriptor, uow)):
             self._check_approval(plan, approval, uow)
         if require_approval and any(change.kind == "file" for change in plan.changes) and not receipt_id:
             raise DomainError("apply_incomplete", "File effects require a verified durable application receipt")
-        self.check_targets(context, plan, uow, receipt_id=receipt_id, allow_unverified_files=allow_unverified_files)
-        if descriptor.validate_targets:
-            descriptor.validate_targets(context, plan, uow)
-        return context, descriptor
+        current = self.check_targets(context, plan, uow, receipt_id=receipt_id, allow_unverified_files=allow_unverified_files)
+        if descriptor.validate_targets and (own_check or descriptor.local_check):
+            descriptor.validate_targets(context, current, uow)
+        return context, descriptor, current
 
     def apply_prepared(self, context, plan, uow, *, approval=None, receipt_id=None, _writes_checked=False):
-        """Finalize only exact validated effects inside the caller's short transaction."""
+        """Finalize only exact validated effects inside the caller's short transaction.
+
+        ``_writes_checked`` is for this engine alone: its own write unit has already read the maintenance state and
+        written nothing since, so reading it again in the same unit could not answer differently."""
         # This transaction already owns SQLite's write lock. The outer invocation
         # or file executor takes recovery admission before opening it; taking a
         # filesystem lock here would invert recovery's lock order.
         uow.require_write()
-        context, descriptor = self.validate_prepared(context, plan, uow, approval=approval, receipt_id=receipt_id,
-                                                     _writes_checked=_writes_checked)
+        if not _writes_checked:
+            self.ensure_writes_open(uow)
+        context, descriptor, current = self._validated(context, plan, uow, approval=approval, receipt_id=receipt_id)
         effect_id = self.authority.admit_plan(context, descriptor, plan, uow,
             signoff_id=approval.signoff_id if isinstance(approval, ApprovalBinding) else None)
-        result = self.result(context, descriptor.apply(context, plan, uow))
+        result = self.result(context, descriptor.apply(context, current, uow))
         if result.status in ("error", "signoff_required"):
             raise DomainError("invalid_result", "An apply handler must complete or enqueue its exact prepared effects")
         result = descriptor.validate_output(result)
@@ -525,7 +582,8 @@ class Application:
             AuthorityLedger.finish(uow, effect_id, claim=worker_claim(context), state="succeeded",
                                    receipt={"kind": "transaction_committed", "operation": descriptor.name,
                                             "apply_receipt_id": receipt_id, "payload_hash": plan.payload_hash})
-        return result
+        voided = self.signoffs.void_outdated_by(plan, uow) if self.signoffs is not None else ()
+        return replace(result, warnings=(*result.warnings, *voided)) if voided else result
 
     def invoke_or_raise(self, context, operation_name, arguments=None, options=None):
         """Run mutations under the installed recovery admission gate."""
@@ -553,6 +611,8 @@ class Application:
         descriptor = self.registry.get(operation_name)
         if descriptor.transport_only:
             raise DomainError("operation_unavailable", "This tool requires its authenticated MCP dispatcher")
+        if options.not_before is not None and not descriptor.sends:
+            raise DomainError("validation_error", "not_before is only for tools that send a message or an email")
         outside = None
         with self.database.read() as uow:
             # A public name the caller typed is translated to the internal id it names before the arguments validate, so
@@ -595,11 +655,15 @@ class Application:
                 pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
                            if self.file_executor and hasattr(self.file_executor, "pending") else None)
                 if pending is None:
+                    if options.not_before is not None and options.not_before <= utc_now():
+                        raise DomainError("validation_error", "not_before has passed; leave it out to send as soon as the owner approves")
                     plan = descriptor.prepare(context, arguments, options, uow)
                     if (not isinstance(plan, ChangeSet) or plan.operation_name != descriptor.name
                             or plan.operation_version != descriptor.version or plan.principal_id != context.principal_id
                             or plan.target_namespace != namespace or canonical_hash(plan.arguments) != canonical_hash(arguments)):
                         raise DomainError("invalid_plan", "Prepare handler returned an incorrectly bound change set")
+                    if options.not_before is not None:
+                        plan = held_until(plan, options.not_before)
                     self._scope_plan(context, plan, uow, descriptor)
                     self.authority.guard(context, descriptor, uow, plan=plan)
                     decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
@@ -613,6 +677,7 @@ class Application:
                         raise DomainError("validation_error", "Review destination is determined by resource ownership")
                     review_scope = self._review_scope(context, plan)
                     plan = replace(plan, policy_binding=self._binding(context, decisions),
+                                   preview=self._explained(descriptor, plan, options.reason) if needs_signoff else plan.preview,
                                    review_project_id=review_project, review_scope=review_scope, encoding_version=2,
                                    proposer_agent_id=context.agent_id,
                                    initiated_by_principal_id=context.initiated_by_principal_id)
@@ -652,7 +717,7 @@ class Application:
             if needs_signoff:
                 current = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
                 if not self._binding_matches(self._binding(context, current), plan.policy_binding):
-                    raise DomainError("revision_conflict", "Authority configuration changed after preparation")
+                    raise DomainError("revision_conflict", RULES_CHANGED)
                 self.check_targets(context, plan, uow)
                 if self.signoffs is None:
                     raise DomainError("operation_unavailable", "Owner signoff staging is not installed")

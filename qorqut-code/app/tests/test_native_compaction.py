@@ -1495,6 +1495,30 @@ class NativeCompactionTests(HandoffCase):
         self.assertNotIn('step 17 ', tail)
         self.assertEqual(transcript_tail('/nonexistent/rollout.jsonl', 'codex'), '')
 
+    def talk(self, *records):
+        """The host has no usage (a provider whose live stream carries none); the transcript has the conversation."""
+        self.session.usage, self.session.transcript = None, str(self.workspaces / 'talk.jsonl')
+        Path(self.session.transcript).write_text(''.join(json.dumps(record) + '\n' for record in records))
+
+    def test_without_live_numbers_the_last_answers_own_count_and_an_error_text_has_none(self):
+        def answer(tokens):
+            return {'type': 'assistant', 'message': {'content': [], 'usage': {'input_tokens': tokens, 'cache_read_input_tokens': 20_000}}}
+        self.talk(answer(400_000))
+        self.step()
+        self.assertEqual(self.session.sent, [])
+        self.talk(answer(510_000), {'type': 'assistant', 'message': {'content': [], 'usage': {'input_tokens': 0}}})
+        self.step()
+        self.assertEqual(len(self.session.sent), 1)
+
+    def test_without_any_numbers_the_text_is_measured_against_the_models_own_limit(self):
+        self.talk({'type': 'user', 'message': {'content': 'word ' * 120_000}})                  # 150,000 tokens
+        self.step()
+        self.assertEqual(self.session.sent, [])
+        with mock.patch.object(compaction.sessions, 'get', lambda connection, agent: {'model': 'small', 'client': 'claude'}), \
+                mock.patch.object(compaction.session_models, 'entry_for_row', lambda paths, row: {'context_tokens': 200_000}):
+            self.step()
+        self.assertEqual(len(self.session.sent), 1)
+
 
 class ResumeCutNoteTests(unittest.TestCase):
     def setUp(self):

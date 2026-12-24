@@ -1,7 +1,6 @@
 # Mail instructions
 
-For a recurring mail preference, refer the owner's original instruction to Ordubashy for
-owner_directive_capture. Only an owner-approved change can update this file. Entries under "Examples" are
+Relay the owner's recurring mail preference to Ordubashy, who proposes it with preference_set for the owner to approve the diff. Only an owner-approved change can update this file. Entries under "Examples" are
 illustrations with synthetic data; they are not active until the owner adopts one.
 
 ## Default rules
@@ -76,6 +75,6 @@ Wait for the owner's actual direction. Record the chosen account access method i
 - Provider choice by account: "Mail for the Bright Widgets alias goes through the provider's own tools
   when they are installed and visible, otherwise the browser." Record it in `inboxes/shared-mailbox.md`.
 - Recording handled mail: "For my personal Gmail, record each handled email as a Task, with sender,
-  decision and next step in its thread." Refer this preference for owner_directive_capture. For
+  decision and next step in its thread." Relay this preference to Ordubashy. For
   mail the owner has asked you to record now, reuse the conversation's Task or create one with
   `tasks_create`. Add the context with `tasks_comment`.

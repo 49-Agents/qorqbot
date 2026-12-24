@@ -491,6 +491,10 @@ class TransportLookupTests(Harness):
                 over_mcp = self.send('tasks_associated_records', base)
                 self.assertEqual(over_mcp['status'], 'ok', over_mcp)
                 self.assertEqual([item['id'] for item in over_mcp['data']['items']], [item['id'] for item in items[20:]])
+                # The compact view an agent gets by default keeps what it asked to include.
+                shown = self.send('tasks_get', {'task_id': task['id'], 'include': ['actions']})['data']['task']['associated']['actions']
+                self.assertEqual((len(shown['items']), shown['total']), (20, 25))
+                self.assertIn('cursor=next_cursor', shown['more'])
 
     def test_a_generated_short_id_is_found_by_its_exact_match(self):
         # tasks_create gives a short id (six characters): passed alone over MCP it is found exactly, in its project, for

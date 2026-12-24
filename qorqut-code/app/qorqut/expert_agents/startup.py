@@ -1,8 +1,8 @@
 """The startup context an expert session opens with, written into its instruction file on every open.
 
 An expert session starts from its class's instructions alone, so its first answer can only use what its tools happen to read.
-This module gives it the evidence the coordinator itself starts with: the Projects, Context Home, Response Style and User
-Preferences sections of the coordinator's composed mandatory context, copied verbatim, and the live snapshot of
+This module gives it the evidence the coordinator itself starts with: the Projects, Context Home and Response Style
+sections of the coordinator's composed mandatory context, copied verbatim, and the live snapshot of
 ``expert_agents/snapshot.py``. Every part is best-effort: a section that cannot be produced is named in one line at the end of
 the block and the session still starts, though a failure anywhere in making the block leaves only its header and that one line.
 
@@ -19,7 +19,7 @@ from qorqut_operations.contracts import DomainError, plain
 from . import snapshot
 from .access import coordinator_principal
 
-COPIED = ("Projects", "Context Home", "Response Style", "User Preferences")
+COPIED = ("Projects", "Context Home", "Response Style")
 # The live sections the snapshot renders, in the order its contract states: the ones this block reports when it leaves them out.
 LIVE = ("Waiting on you", "Decisions that hold now")
 MAX_CHARACTERS = 60000

@@ -1,6 +1,7 @@
 """An Action tool that changes one Action needs only its action_id: the project that stores it is found from the row."""
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from qorqut_operations.actions.lookup import ActionLookup
@@ -94,7 +95,7 @@ if __name__ == '__main__':
     unittest.main()
 
 class ActionSearchTests(Harness):
-    def seed(self, count, *, text='Sent Edwin an email', target='edwin@example.com'):
+    def seed(self, count, *, text='Sent Edwin an email', target='edwin@example.com', project=None):
         from datetime import datetime, timedelta, timezone
         ids = [str(uuid4()) for _ in range(count)]
         with self.db.transaction() as uow:
@@ -102,9 +103,12 @@ class ActionSearchTests(Harness):
             for n, action_id in enumerate(ids):
                 stamp = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=existing + n)).isoformat().replace('+00:00', 'Z')
                 uow.repository('action_logs', project_id=None).insert(dict(
-                    id=action_id, category='global-operational', action_text=text, performed_by=self.agent,
+                    id=action_id, category='project-operational' if project else 'global-operational', action_text=text, performed_by=self.agent,
                     recorded_by=self.agent, origin='agent', occurred_at=stamp, occurred_date=stamp[:10],
                     refs_json={'recipient': target}, created_at=stamp, updated_at=stamp))
+                if project:
+                    uow.connection.execute('INSERT INTO action_projects (action_id, project_id, created_at) VALUES (?, ?, ?)',
+                                           (action_id, project, stamp))
         return ids
 
     def listed(self, **args):
@@ -119,12 +123,33 @@ class ActionSearchTests(Harness):
         self.assertEqual([row['action_id'] for row in self.listed(target='edwin@example.com')['actions']], [wanted])
         self.assertEqual(self.listed(target='edwin')['actions'], [])
 
-    def test_search_cap_and_continuation(self):
-        wanted = self.seed(1, text='Needle in an email')[0]
-        self.seed(2000, text='Other message')
-        first = self.listed(query='needle')
-        self.assertEqual(first['actions'], [])
-        self.assertTrue(first['search_capped'])
-        older = self.listed(query='needle', search_cursor=first['search_cursor'])
-        self.assertEqual([row['action_id'] for row in older['actions']], [wanted])
-        self.assertFalse(older['search_capped'])
+    def test_the_window_bounds_a_search_that_finds_something_and_never_one_that_finds_nothing(self):
+        old = self.seed(1, text='Needle and thread')[0]
+        new = self.seed(1, text='Needle in an email')[0]
+        self.seed(2, text='Other message')
+        with patch('qorqut_operations.actions.operations.SEARCH_WINDOW', 3):
+            first = self.listed(query='needle')
+            self.assertEqual([row['action_id'] for row in first['actions']], [new])
+            self.assertTrue(first['search_capped'])
+            older = self.listed(query='needle', search_cursor=first['search_cursor'])
+            self.assertEqual([row['action_id'] for row in older['actions']], [old])
+            self.assertFalse(older['search_capped'])
+            self.assertEqual([row['action_id'] for row in self.listed(query='thread')['actions']], [old])
+
+    def test_a_search_that_finds_nothing_says_what_is_near_and_what_it_left_out(self):
+        sent = self.seed(1, text='Sent Çağla the draft', project=self.alpha)[0]
+        self.seed(1, text='Sent Çağla the secret', project=self.gamma)
+        self.assertEqual([row['action_id'] for row in self.listed(query='ÇAĞLA')['actions']], [sent])
+        place = {'id': sent, 'title': 'Sent Çağla the draft', 'projects': [{'id': self.alpha, 'name': 'Alpha'}]}
+        for filters in ({}, {'project': self.beta}, {'since': '2026-06-01'}):
+            nothing = self.listed(query='Cagla', **filters)
+            self.assertEqual([(word['written'], word['in']) for word in nothing['near_spellings']['words']], [('Çağla', [place])])
+            self.assertNotIn('left_out', nothing)
+        search = {'query': 'çağla', 'since': '2026-06-01', 'project': self.beta}
+        nothing = self.listed(**search)
+        self.assertNotIn('near_spellings', nothing)
+        entry, = nothing['left_out']
+        self.assertEqual((entry['matches'], entry['with'], entry['without'], entry['in']),
+                         (1, {'since': '2026-01-01'}, ['project'], [place]))
+        del search['project']
+        self.assertEqual([row['action_id'] for row in self.listed(**{**search, **entry['with']})['actions']], [sent])

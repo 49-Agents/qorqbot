@@ -14,7 +14,7 @@ class Registry:
         self.frozen = frozen
         self.descriptor = SimpleNamespace(name='sample', description='Example', effect_kind='read',
             external_read=False, input_schema={'type': 'object', 'properties': {}},
-            transport_only=False, alias_bindings={})
+            transport_only=False, supports_signoff=False, alias_bindings={})
 
     def get(self, name):
         if name not in ('sample', 'alias'):
@@ -74,6 +74,14 @@ class DiscoveryCacheTests(unittest.TestCase):
         self.assertNotIn('relay', others[0].inputSchema.get('required', []))
         self.assertIn('note', others[0].inputSchema['properties'])
         self.assertIn('relay', ordubashy[0].inputSchema['properties'])
+
+    def test_a_reason_is_asked_only_of_the_caller_whose_call_waits_for_the_owner(self):
+        self.registry.descriptor.supports_signoff = True
+        listed = {mode: self.transport._discover_tools([{**row(aliases=()), 'effective_mode': mode}])[0].inputSchema
+                  for mode in ('allow', 'signoff')}
+        self.assertNotIn('reason', listed['allow']['properties'])
+        self.assertIn('reason', listed['signoff']['properties'])
+        self.assertIn('reason', listed['signoff']['required'])
 
     def test_without_relay_takes_it_out_of_every_branch_and_leaves_other_schemas_alone(self):
         schema = {'type': 'object', 'properties': {'relay': {}, 'a': {}}, 'required': ['relay', 'a'],

@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -64,9 +65,10 @@ from qorqut.agents import unreachable
 from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
 from qorqut.composition.locations import agent_workspace_of
 from qorqut.domains.compaction_handoff import stamp
-from qorqut.managed_runtime import account_errors
+from qorqut.managed_runtime import account_errors, session_models
 from qorqut.managed_runtime import clients as table
 from qorqut.management.identity import configured_ordubashy
+from qorqut.sessions import store as sessions
 from qorqut_operations.storage.database import labelled
 
 from . import store
@@ -419,6 +421,52 @@ def _transcript_records(path):
     return records
 
 
+def _characters(value) -> int:
+    """How much text a message holds; pictures and signatures are no text."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(_characters(item) for key, item in value.items()
+                   if key not in ("data", "image_url", "signature", "encrypted_content"))
+    return sum(map(_characters, value)) if isinstance(value, list) else 0
+
+
+def transcript_tokens(path) -> int | None:
+    """How many tokens the conversation at ``path`` holds: what its last answer recorded there, or, when no answer recorded
+    anything, one for every four characters said since the client last compacted it. None without a transcript."""
+    for record in reversed(_transcript_records(path)):
+        message, payload = record.get("message"), record.get("payload")
+        if record.get("type") == "assistant" and not record.get("isSidechain") and isinstance(message, dict):
+            usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            counts = [usage.get(key) for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")]
+        elif isinstance(payload, dict) and payload.get("type") == "token_count":
+            counts = [((payload.get("info") or {}).get("last_token_usage") or {}).get("total_tokens")]
+        else:
+            continue
+        found = sum(item for item in counts if type(item) is int)
+        if found:
+            return found
+    characters = 0
+    try:
+        with open(path, "rb") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(record, dict) or record.get("isSidechain"):
+                    continue
+                if record.get("type") == "compacted" or record.get("subtype") == "compact_boundary":
+                    characters = 0
+                elif record.get("type") in ("user", "assistant") and isinstance(record.get("message"), dict):
+                    characters += _characters(record["message"].get("content"))
+                elif record.get("type") == "response_item":
+                    characters += _characters(record.get("payload"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return characters // 4
+
+
 def _claude_cut(records):
     calls = {}
     pending = []
@@ -557,6 +605,7 @@ class CompactionController:
         self._clock = clock
         self._spawn = spawn or self._thread
         self._flows: dict[str, dict] = {}
+        self._measured: dict[str, tuple] = {}      # agent -> (transcript, its size, tokens) where the host has no numbers
         self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
         self._exits: dict[str, threading.Lock] = {}  # agent -> one exit from its block at a time
         self._checked = float("-inf")
@@ -684,6 +733,10 @@ class CompactionController:
         except Exception:  # noqa: BLE001 - asked while a session starts: that start must not fail here
             LOG.debug("The flow of %s could not be read for compaction", agent_id, exc_info=True)
             return False
+
+    def under_way(self, agent_id) -> bool:
+        """Whether this agent's conversation is being replaced, from the ask for a handoff until the fresh one has its opening."""
+        return agent_id in self._flows
 
     # ----- blocked: a fresh conversation failed on a full context too ---------------------------------------------------
 
@@ -860,6 +913,7 @@ class CompactionController:
         host, status = self._host(agent_id)
         if status is not None:
             self._client_compacted(agent_id, status)
+            status = {**status, "usage": self._usage(agent_id, status)}
         current = flow["session"] if flow is not None else status["session_id"] if status is not None else None
         if self._left_alone(agent_id, current):
             self._flows.pop(agent_id, None)
@@ -1160,6 +1214,30 @@ class CompactionController:
             return
         self._flows[agent_id] = flow
         self._send(flow, host)
+
+    def _usage(self, agent_id, status) -> dict:
+        """The host's reading (``tokens``, ``window``), completed for the size guard: a provider whose live stream carries no
+        numbers is measured by its transcript, and a session's model may state a smaller context than its client reports."""
+        usage = dict(status["usage"]) if isinstance(status.get("usage"), dict) else {}
+        if not isinstance(usage.get("tokens"), int):
+            path = status.get("transcript_path")
+            try:
+                size = os.path.getsize(path)
+            except (OSError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if self._measured.get(agent_id, ())[:2] != (path, size):
+                    self._measured[agent_id] = (path, size, transcript_tokens(path))
+                usage["tokens"] = self._measured[agent_id][2]
+        try:
+            with labelled(self.database, 'native_chat.compaction.model'), self.database.read() as uow:
+                row = sessions.get(uow.connection, agent_id)
+            own = session_models.entry_for_row(self.runtime.paths, row).get("context_tokens") if row else None
+        except (DomainError, sqlite3.Error):
+            own = None
+        if own and not (isinstance(usage.get("window"), int) and 0 < usage["window"] < own):
+            usage["window"] = own
+        return usage
 
     def _client_compacted(self, agent_id, status) -> None:
         """One warning line each time the host says the client compacted this conversation by itself (``client_compacted`` in

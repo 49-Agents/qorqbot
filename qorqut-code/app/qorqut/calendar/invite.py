@@ -23,6 +23,10 @@ immediate for everything that tells nobody else, refuse the change that does, an
 tool the owner holds: it is staged like any other proposal, its card shows the title, the time, the people invited and
 what changes, and its application makes the same provider call with the frozen request key.
 """
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from qorqut_operations import local_time
 
 # The one held tool, and the direct tool each of its actions stands in for.
 INVITE = "calendar_event_invite"
@@ -83,12 +87,23 @@ def invites(action, arguments, current, own):
     return bool(others(attending | added, own))
 
 
+def _here(value, zone):
+    """A start or end in the owner's time zone, which it names; an all-day date and a time without any zone stay as they are."""
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if moment.tzinfo is None and zone and "T" in value:
+            moment = moment.replace(tzinfo=ZoneInfo(zone))
+    except (ValueError, KeyError):
+        return value
+    return local_time.shown(moment) if moment.tzinfo else value
+
+
 def _time(event):
-    start, end = event.get("start"), event.get("end")
+    start, end, zone = event.get("start"), event.get("end"), event.get("timezone")
     if not start:
         return None
-    value = f"{start} – {end}" if end else start
-    return f"{value} ({event['timezone']})" if event.get("timezone") else value
+    value = " – ".join(_here(item, zone) for item in (start, end) if item)
+    return f"{value} (event in {zone})" if zone and zone != local_time.current_timezone() else value
 
 
 def _invited(action, before, arguments, own):

@@ -158,6 +158,9 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
         derived("Core Working Rules", agentic_view.runtime_instructions().render('ordubashy-core'),
                 "agentic:ordubashy-core", "Canonical operational intake and delegation workflow")
     add("Universal Foundation", required("foundation"), "Common rules for every registered agent")
+    working_rules = render(agentic_view, "host", "app/qorqut/agentic/assets/working-rules.md")
+    add("Working Rules", ContextSource("core:working-rules", working_rules, 1, content_hash(working_rules.encode()),
+        "qorqut-core:working-rules", "core"), "Paying, doing the work's own steps and looking first, for every agent")
     response_style = render(agentic_view, "host", "app/qorqut/agentic/assets/response-style.md")
     add("Response Style", ContextSource("core:response-style", response_style, 1,
         content_hash(response_style.encode()), "qorqut-core:response-style", "core"),

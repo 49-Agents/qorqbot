@@ -16,7 +16,7 @@ from qorqut.domains.records_health import disagreements
 from qorqut.domains.work_review import WorkReview
 from qorqut.native_chat import projection, store
 
-from private_thread_runtime import build_runtime, create, invoke, reply, report_task
+from private_thread_runtime import build_runtime, card, create, invoke, reply, report_task, telegram
 
 NOW = datetime(2026, 11, 12, 18, tzinfo=timezone.utc)
 BEFORE = "2026-11-01T09:00:00.000000Z"
@@ -138,6 +138,37 @@ class WorkReviewTests(unittest.TestCase):
         # Nothing before the period.
         self.assertEqual(self.read({"since": "2020-01-01T00:00:00Z", "until": "2020-01-02T00:00:00Z"})["signoffs"]["proposed"]["count"], 0)
 
+    def test_everything_carried_out_is_listed_with_who_it_went_to_and_what_became_of_it(self):
+        runtime = self.runtime
+        sent = card(runtime, {"chat_name": "Supplier", "text": "We accept."}, at="2026-11-10T09:00:00.000000Z", done=at(9))
+        many = [f"guest-{number}@example.test" for number in range(9)]
+        failed = card(runtime, {"to": many, "subject": "Invitation"}, at=at(9), done=at(10), execution="failed", operation="fastmail_send")
+        waiting = card(runtime, {"chat_name": "Venue"}, by=runtime.worker, at=at(11), done=at(11, 1), execution=None,
+                       apply_result_json='{"data":{"job_id":"job"}}')
+        card(runtime, {"chat_name": "Nobody yet"}, at=at(12), state="pending")
+        card(runtime, {"chat_name": "Earlier"}, at=BEFORE, done=BEFORE)
+        found = self.read()["carried_out"]
+        # A job that has not ended stands at the time of its approval.
+        self.assertEqual([(line["at"], line["id"], line["operation"], line["result"]) for line in found["items"]], [
+            (at(9), sent, "message_send", "completed"), (at(10), failed, "fastmail_send", "failed"), (at(11), waiting, "message_send", "queued")])
+        self.assertEqual(found["items"][0]["about"], "to Supplier, “We accept.”")
+        # A long line is cut, never its recipients.
+        self.assertTrue(all(person in found["items"][1]["about"] for person in many))
+        self.assertEqual((found["count"], found["more"], found["results"]), (3, 0, {"completed": 1, "failed": 1, "queued": 1}))
+        self.assertEqual([line["id"] for line in self.read({"agent_id": self.worker})["carried_out"]["items"]], [waiting])
+
+    def test_a_cut_list_of_what_was_carried_out_says_how_to_read_on_and_nothing_is_lost(self):
+        ids = {card(self.runtime, {"chat_name": f"Person {number}"}, at=at(8), done=at(9, number // 2)) for number in range(9)}
+        page, seen = self.read({"limit": 3})["carried_out"], []
+        while True:
+            seen += [line["id"] for line in page["items"]]
+            if not page["more"]:
+                break
+            self.assertIn(str(page["more"]), page["read_on"])
+            since, until = page["read_on"].split('"')[1:4:2]
+            page = self.read({"limit": 3, "since": since, "until": until})["carried_out"]
+        self.assertEqual((len(seen), set(seen)), (9, ids))
+
     def test_reports_to_read_are_counted_apart_from_decisions_and_the_last_one_is_named(self):
         runtime = self.runtime
         self.assertEqual({name: self.read()["standing_now"][name] for name in ("pending_signoffs", "unacknowledged", "last_report")},
@@ -179,7 +210,11 @@ class WorkReviewTests(unittest.TestCase):
                 store.insert_reply(uow.connection, lineage=projection.Lineage(self.worker, "claude", "session", "archive"),
                                    kind="raw_range", key=str(position), session_id=None, receipt_id="receipt", offset=position * 10,
                                    length=5, completed_at=at(14, position), preview="Done.", origin=origin, user_work=user_work)
+        self.assertNotIn("telegram_messages", self.read()["owner_facing"])
+        telegram(self.runtime, "t1", at(15))
+        telegram(self.runtime, "t2", at(15), state="failed")
         found = self.read(EVER)["owner_facing"]
+        self.assertEqual(found["telegram_messages"], {"count": 1, "by": [{"id": self.lead, "name": "agent", "count": 1}]})
         self.assertEqual(found["notes_for_owner"]["count"], 4)
         # In the period: the notes agents posted for the owner, not working notes and not the owner's own.
         self.assertEqual(self.read()["owner_facing"]["notes_for_owner"], {"count": 3, "by": [

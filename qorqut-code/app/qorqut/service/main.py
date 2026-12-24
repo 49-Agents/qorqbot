@@ -232,6 +232,19 @@ def terminal_shell():
     return shell if Path(shell).name in {"bash", "sh", "dash", "zsh", "fish"} else "/bin/bash"
 
 
+# Above this many open connections uvicorn answers 503. One dashboard page asks for all its scripts and styles at once,
+# and an HTTP/2 front (``tailscale serve``) opens a connection here for each of those requests; every open tab and agent
+# also holds event streams. The limit leaves room for that and stays below the usual soft limit of 1024 open files.
+CONNECTION_LIMIT = 600
+
+
+def server_config(app, host, port):
+    """The service's ``uvicorn.Config``."""
+    import uvicorn
+    return uvicorn.Config(app, host=host, port=port, proxy_headers=False, server_header=False, access_log=False,
+                          timeout_graceful_shutdown=10, limit_concurrency=CONNECTION_LIMIT, log_level="info")
+
+
 def server_class():
     """The service's ``uvicorn.Server``: a stop signal first tells open event streams to finish, and ``stop`` is the same
     stop asked for from inside (``service/restart.py``) with no signal recorded, so the process is not ended by a signal
@@ -391,9 +404,7 @@ def main(argv=None):
                 result = runtime.managed_launch.prepare(profile.agent_id, versions=versions)
                 print(json.dumps(result, sort_keys=True))
                 return 0
-        import uvicorn
-        server = server_class()(uvicorn.Config(app, host=args.host, port=args.port, proxy_headers=False, server_header=False, access_log=False,
-            timeout_graceful_shutdown=10, limit_concurrency=200, log_level="info"))
+        server = server_class()(server_config(app, args.host, args.port))
         from qorqut.service import restart
         restart.attach(server)
         server.run()

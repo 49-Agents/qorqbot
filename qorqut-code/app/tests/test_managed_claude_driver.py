@@ -96,6 +96,9 @@ def take(timeout):
                                                           "response": {"still_queued": [m["uuid"] for m in pending]}}})
             if state["running"]:
                 state["interrupted"] = True
+        elif sub in ("set_model", "apply_flag_settings") and record["request"].get("model") != "unknown":
+            if record["request"].get("model") != "silent":
+                out({"type": "control_response", "response": {"subtype": "success", "request_id": record["request_id"]}})
         else:
             out({"type": "control_response", "response": {"subtype": "error", "request_id": record["request_id"], "error": "unsupported"}})
     elif kind == "control_response":
@@ -620,6 +623,28 @@ class SendTests(DriverCase):
         self.assertTrue(all(len(text) <= 100 for text in texts))
         session.close()
 
+    def test_background_work_and_the_turn_it_wakes_are_told(self):
+        """The records Claude Code 2.1.354 wrote after a turn that left a helper running, with no message of ours in flight."""
+        session, recorder = self.make()
+        session.start()
+
+        def said(parent, *content):
+            return {"type": "assistant", "parent_tool_use_id": parent, "message": {"role": "assistant", "content": list(content)}}
+        tasks = [{"task_id": "a1", "task_type": "local_agent", "description": "wait"}, {"task_id": "w1", "task_type": "monitor", "ambient": True}]
+        for record in ({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks},
+                       said("toolu_1", {"type": "tool_use", "name": "Bash", "input": {"command": "sleep 10"}}),
+                       {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks[1:]},
+                       {"type": "system", "subtype": "init", "session_id": session.session_id},
+                       said(None, {"type": "text", "text": "The helper finished."}),
+                       {"type": "result", "subtype": "success", "result": "The helper finished.", "user_message_uuids": []}):
+            session._on_message(record)
+        recorder.wait("turn_finished")
+        self.assertEqual([(event["type"], event.get("count", event.get("text")), event.get("helper")) for event in recorder.events
+                          if event["type"] in ("background_tasks", "activity")],
+                         [("background_tasks", 1, None), ("activity", "Running a command", True), ("background_tasks", 0, None),
+                          ("activity", "Thinking", None), ("activity", "The helper finished.", None)])
+        session.close()
+
     def test_send_arguments_and_state_are_checked(self):
         session, recorder = self.make()
         with self.assertRaises(ClaudeSessionError):
@@ -719,6 +744,9 @@ class SettingsTests(DriverCase):
             time.sleep(0.02)
         self.assertEqual([item["request"] for item in self.inputs("control_request")],
                          [{"subtype": "set_model", "model": "sonnet"}, {"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}}])
+        self.assertFalse(session.update_settings(model="unknown"), "the CLI refused it")
+        with mock.patch.object(session, "SETTINGS_SECONDS", 0.2):
+            self.assertFalse(session.update_settings(model="silent"), "the CLI did not answer")
         for bad in ({"model": "--evil"}, {"effort": "ultra"}, {}):
             with self.assertRaises(ValueError):
                 session.update_settings(**bad)

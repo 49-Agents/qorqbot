@@ -27,6 +27,7 @@ import stat
 import uuid
 
 from qorqut_operations.contracts import utc_now
+from qorqut_operations.inbox_nudges import source_key, state as nudge_state
 from qorqut_system import private_files
 from qorqut_system.errors import LayerError
 
@@ -338,6 +339,7 @@ class Indexer:
             # Nothing to record: the row already holds exactly the state this step would write.
             result.finalized = finalized
             return
+        unread = self._unread_notices(archive, session, receipt) if unmarked else []
         with self.database.transaction(operation="native_chat.index") as uow:
             self.runtime.application.ensure_writes_open(uow)
             conn, now = uow.connection, utc_now()
@@ -380,9 +382,31 @@ class Indexer:
                 store.update_capture(conn, fresh, **changes)
             if finalized:
                 store.mark_final_captured(conn, session["id"], now)
+                for attempt_id in unread:
+                    nudge_state.unread(uow, attempt_id, now)
             if grew and (changes or result.completions):
                 store.bump(conn, session["agent_id"])
             result.finalized = finalized
+
+    def _unread_notices(self, archive, session, receipt) -> list[str]:
+        """The inbox notices of this ended session that its finished transcript does not hold: they still waited in the client
+        when the process stopped, and resuming the conversation does not bring them back."""
+        with self.database.read() as uow:
+            conn, sent = uow.connection, {}
+            for attempt_id in nudge_state.open_notices(uow, session["agent_id"], session["id"]):
+                row = store.input_by_key(conn, session["agent_id"], source_key(attempt_id))
+                if row is not None:
+                    sent[row["marker"]] = attempt_id
+            start = store.reply_end_before(conn, session, session["observed_at"]) if sent else 0
+        if sent:
+            projector = Projector(session["provider"], session["conversation_id"], ProjectorState(bound=True))
+            with archive.iter_records(receipt, offset=start) as records:
+                for record in records:
+                    if record.kind == "partial" or record.end > receipt.record_boundary:
+                        break
+                    for entry in projector.feed(record).entries:
+                        sent.pop(entry.marker, None)
+        return list(sent.values())
 
     def _settle_replies(self, uow, lineage, completions, silent, ended, now):
         """Give the owner messages whose recorded answer is this turn's reply that reply, or reopen them when the turn or the

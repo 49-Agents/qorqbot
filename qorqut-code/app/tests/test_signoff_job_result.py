@@ -1,6 +1,7 @@
 """Focused tests for Signoff recording and notification of background job outcomes."""
 from __future__ import annotations
 
+from collections import Counter
 import sys
 import tempfile
 import unittest
@@ -12,8 +13,9 @@ if str(TESTS_DIR) not in sys.path:
 
 import no_real_clients  # noqa: E402,F401 - before every product import
 from private_thread_runtime import Policy, build_runtime  # noqa: E402
-from qorqut.background.approved_send import approved_send_plan  # noqa: E402
+from qorqut.background.approved_send import approved_at, approved_send_plan  # noqa: E402
 from qorqut.signoffs.execution import execution_sql, execution_state  # noqa: E402
+from qorqut.transport.mcp_presentation import present  # noqa: E402
 from qorqut_operations.application.plans import PlanBuilder, apply_records  # noqa: E402
 from qorqut_operations.application.registry import OperationDescriptor  # noqa: E402
 from qorqut_operations.background import BackgroundAuthority, BackgroundService, Program, ProgramPending, ProgramRegistry, ProgramResult  # noqa: E402
@@ -52,6 +54,7 @@ class TestSignoffJobResult(unittest.TestCase):
         self.addCleanup(self.rt.database.close)
         self.rt.application.policy = _HeldPolicy(self.rt)
         self.behavior = {"mode": "succeed"}
+        self.sent = []
 
         self.programs = ProgramRegistry()
         self.programs.register(Program(
@@ -76,6 +79,9 @@ class TestSignoffJobResult(unittest.TestCase):
             description="Send scheduled letters.",
             prepare=self._prepare_send,
             apply=self._apply_send,
+            sends=True,
+            editable_fields=("batch",),
+            revise=lambda ctx, original, changes, uow: self._prepare_send(ctx, changes, None, uow),
         ))
         with self.rt.database.transaction() as uow:
             self.authority.register_workers(uow)
@@ -85,6 +91,7 @@ class TestSignoffJobResult(unittest.TestCase):
     def _run_program(self, control, args):
         with self.rt.database.read() as uow:
             approved_send_plan(control.job, args, OPERATION, uow)
+            self.approved_at = approved_at(control.job, uow)
         control.check()
         mode = self.behavior["mode"]
         if mode == "defer":
@@ -92,11 +99,14 @@ class TestSignoffJobResult(unittest.TestCase):
             return ProgramPending(retry_after=0)
         if mode == "fail":
             raise DomainError("letters_error", SEND_ERROR)
+        if mode == "unconfirmed":
+            raise DomainError("external_unconfirmed", "The send result is unknown")
         if mode == "cancel_on_check":
             with self.rt.database.transaction() as uow:
                 row = uow.repository("jobs", project_id=None).get(control.job["id"], required=True)
                 uow.repository("jobs", project_id=None).update(row["id"], {"state": "cancel_requested"}, expected_revision=row["revision"])
             control.check()
+        self.sent.append(args["batch"])
         return ProgramResult(data={"scheduled": args["batch"]})
 
     def _prepare_send(self, ctx, args, options, uow):
@@ -249,6 +259,34 @@ class TestSignoffJobResult(unittest.TestCase):
             {e["agent_id"] for e in events_can if notes_can[0]["id"] in (e["visibility_json"] or {}).get("note_ids", [])},
             {self.rt.worker.principal_id, self.rt.coordinator.principal_id},
         )
+
+    def _shown(self, signoff_id):
+        """What the proposer's own tools say about the card: its read, its list row, and the notices he was sent."""
+        ctx, options = self.rt.worker, InvocationOptions(idempotency_key=new_id())
+        got = present("signoffs_get", self.rt.application.invoke(ctx, "signoffs_get", {"signoff_id": signoff_id, "scope": "global"},
+                                                                  options).to_dict())["data"]["signoff"]["state"]
+        listed = present("signoffs_list", self.rt.application.invoke(ctx, "signoffs_list", {"scope": "global"}, options).to_dict())
+        self.assertEqual(got, next(item["state"] for item in listed["data"]["items"] if item["id"] == signoff_id))
+        self.assertEqual({state: count for state, count in listed["data"]["counts"].items() if count},
+                         dict(Counter(item["state"] for item in listed["data"]["items"])))
+        return got, [event["summary"] for event in self._signoff_deliveries(signoff_id)[0]
+                     if event["agent_id"] == self.rt.worker.principal_id and "action_outcome" in event["event_type"]]
+
+    def test_what_became_of_an_approved_action_is_told_apart_and_never_called_applied_before_it_is(self):
+        for mode, state, told in (("succeed", "applied", "Letter send: carried out"),
+                                  ("fail", "failed", f"Letter send: failed: {SEND_ERROR}"),
+                                  ("unconfirmed", "not_confirmed", "Letter send: not confirmed, it may or may not have been carried "
+                                   "out and is not repeated: The send result is unknown"),
+                                  ("cancel_on_check", "cancelled", "Letter send: cancelled, nothing was carried out: ")):
+            with self.subTest(mode=mode):
+                self.behavior["mode"] = mode
+                row, job_id = self._propose_and_apply()
+                self.assertEqual(self._shown(row["id"]), ("approved", []))
+                self.bg.run_one(job_id=job_id)
+                shown, (summary,) = self._shown(row["id"])
+                self.assertEqual((shown, self.approved_at), (state, row["decision_json"]["at"]))
+                self.assertTrue(summary.startswith(told), summary)
+                self.assertIsNone(self.bg.run_one(job_id=job_id))     # nothing runs again by itself
 
     def test_platform_action_ignored_by_finish_job_and_uses_is_for_global_sql(self):
         sid_sync = new_id()

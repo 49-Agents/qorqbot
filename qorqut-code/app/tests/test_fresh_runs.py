@@ -498,6 +498,42 @@ class HeldTests(DriverCase):
         self.assertEqual(self.state('r1'), ('running', 1, 'yesterday'))
 
 
+class StoppedRunTests(DriverCase):
+    def stopped(self, **last_turn):
+        """A run running in an idle conversation whose last turn is this one. Returns the closes asked for."""
+        self.source.add('r1', 'agent-a')
+        self.passes()
+        closed = []
+
+        def handle(agent_id):
+            conversation = self.hosts.conversations.get(agent_id)
+            status = {'status': 'ok', 'state': 'ready', 'phase': 'idle', 'session_id': conversation, 'last_turn': last_turn}
+            return None if conversation is None else NS(client=NS(status=lambda: status))
+
+        def close(agent_id, mode):
+            closed.append((agent_id, mode))
+            self.hosts.conversations.pop(agent_id)
+
+        self.hosts.handle, self.hosts.close = handle, close
+        self.hosts.owner_on_the_way = lambda agent_id: nullcontext(False)
+        return closed
+
+    def test_a_refused_sign_in_closes_the_run_at_once_and_abandons_it_the_second_time(self):
+        self.source.restarts_idle = True
+        closed = self.stopped(status='error', error_kind='sign_in', finished_at=stamp(NOW))
+        for _ in range(3):
+            self.passes()
+        self.assertEqual((len(closed), self.state('r1')[:2], self.source.runs['r1']['result']),
+                         (2, ('abandoned', 2), {'reason': "The account's usage limit or sign-in stopped the run before it "
+                                                          "was finished"}))
+
+    def test_a_source_that_did_not_ask_for_it_keeps_a_run_that_stopped_working(self):
+        closed = self.stopped(status='error', error_kind='usage_limit', finished_at=stamp(NOW))
+        self.now += timedelta(hours=2)
+        self.passes(3)
+        self.assertEqual((closed, self.state('r1')), ([], ('running', 1, 'conversation-1')))
+
+
 class FullConversationTests(DriverCase):
     def test_a_source_that_did_not_ask_for_it_keeps_a_run_whose_conversation_is_full(self):
         self.source.add('r1', 'agent-a')

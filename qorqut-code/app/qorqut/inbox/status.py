@@ -5,6 +5,7 @@ reads stored states and times, never the text of a message, and it changes nothi
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 from qorqut_operations.inbox import intake
@@ -63,24 +64,28 @@ def unaccounted(service, ctx, uow, start):
     reading = OwnerInputs(SimpleNamespace(application=service.app, private_conversations=service.app.private_conversations)).caller(
         ctx, uow)
     for kind, channel in CHANNELS.items():
-        for row in uow.connection.execute(
-                f"SELECT r.* FROM ({ROWS[channel]}) r WHERE r.at>=:start AND NOT EXISTS (SELECT 1 FROM intake_ledger l "
-                "WHERE l.source_kind=:kind AND l.source_id=r.item AND l.handled_at IS NOT NULL)",
-                {"owner": reading.owner, "start": start, "kind": kind}).fetchall():
+        rows = uow.connection.execute(
+            f"SELECT r.* FROM ({ROWS[channel]}) r WHERE r.at>=:start AND NOT EXISTS (SELECT 1 FROM intake_ledger l "
+            "WHERE l.source_kind=:kind AND l.source_id=r.item AND l.handled_at IS NOT NULL)",
+            {"owner": reading.owner, "start": start, "kind": kind}).fetchall()
+        own = reached(uow, ctx, [row["item"] for row in rows]) if channel == "note" else ()
+        for row in rows:
             if channel == "chat":
                 total += row["agent_id"] == ctx.principal_id and not row["redacted"]
-            elif channel == "thread" or reached(uow, ctx, row["item"]):
+            elif channel == "thread" or row["item"] in own:
                 total += reading.source(row["source_type"], row["source_id"], row["project_id"]) is not None
     return total
 
 
-def reached(uow, ctx, note):
-    """Whether this note is Ordubashy's to record by itself: an event brought it, and no submission carries it."""
-    events = intake.message_events(uow, note)
-    marks = ",".join("?" * len(events))
-    return bool(events) and bool(uow.connection.execute(
-        f"SELECT EXISTS (SELECT 1 FROM inbox_deliveries WHERE agent_id=? AND event_id IN ({marks})) AND NOT EXISTS "
-        f"(SELECT 1 FROM signoff_submission_state WHERE event_id IN ({marks}))", (ctx.principal_id, *events, *events)).fetchone()[0])
+def reached(uow, ctx, notes):
+    """Those of the notes that are Ordubashy's to record by themselves: an event brought them, and no submission carries them."""
+    events = intake.message_events(uow, notes)
+    listed = json.dumps([event for found in events.values() for event in found])
+    brought, carried = ({row[0] for row in uow.connection.execute(query, values)} for query, values in (
+        ("SELECT event_id FROM inbox_deliveries WHERE agent_id=? AND event_id IN (SELECT value FROM json_each(?))",
+         (ctx.principal_id, listed)),
+        ("SELECT event_id FROM signoff_submission_state WHERE event_id IN (SELECT value FROM json_each(?))", (listed,))))
+    return {note for note, found in events.items() if not brought.isdisjoint(found) and carried.isdisjoint(found)}
 
 
 def needs_attention(uow, ctx):

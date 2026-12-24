@@ -1,12 +1,15 @@
 """What Qorqbot knows, in memory, about the owner's Claude Code and Codex accounts beyond what the clients store: whether a usage
 limit was hit, and what the last account switch did.
 
-Nothing here is saved. A restart of the service forgets it; the first failed turn after that sets a limit again, and the
-clients' own stored sign-in is the truth about who is signed in. Three things live here:
+This module saves nothing; the clients' own stored sign-in is the truth about who is signed in. Four things live here:
 
 * **The limit of a product.** A usage limit belongs to the account, so one agent that hit it marks the whole product (``claude`` or
   ``codex``) as limited, for every agent on it. The mark ends at its reset time, when a turn on that product succeeds after the
   limited one, or when the account is switched. ``observe_turn`` is fed by the managed runtime from every agent's last turn.
+* **The agents a limit stopped.** An agent whose last turn was refused is held: what arrives for it stays waiting until a turn of
+  that agent gets through again (``held``, ``working``), because a client that refuses a turn has still taken the message. Only
+  Qorqbot's own notice to carry on goes to it, when ``due`` names it. ``native_chat/usage_limits.py`` sends that notice, tells the
+  owner, and keeps these records in a small file, so a restart of the service does not forget them.
 * **The last switch.** ``record_switch`` / ``update_switch`` keep the account before and after a sign-in, when it happened and how
   many agents it restarted and told to continue.
 * **The accounts as Settings reads them**, kept a short time (``clients_view``), so a Chat read that has to name the account does not
@@ -17,15 +20,21 @@ The text the owner sees is the dashboard's. Times are ISO 8601 in UTC.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 
 PROVIDERS = ("claude", "codex")
 CLIENTS_TTL = 30.0           # seconds Settings' view of the clients is reused by Chat
+# A limit can end before the time the client named, so one stopped agent per product tries again this often.
+TRY_AGAIN = timedelta(hours=1)
+RETRY = timedelta(minutes=5)  # the least time between two tries of one agent
 _lock = threading.RLock()
 _limits: dict = {}           # provider -> {"turn_at": datetime, "resets_at": iso | None, "resets_text": str | None}
 _ignore_before: dict = {}    # provider -> datetime: a turn that finished before it says nothing about the current account
+_worked: dict = {}           # provider -> datetime: the success that ended its last mark; an older refusal does not set it again
+_stopped: dict = {}          # agent id -> {"provider", "at": datetime, "resets_at", "resets_text", "held", "tried", "asked"}
+_resumed: dict = {}          # provider -> datetime: when an agent a limit had stopped last got through again
 _switches: dict = {}         # provider -> the last switch (see ``record_switch``)
 _clients: dict = {}          # {"at": monotonic, "view": {...}}
 
@@ -53,10 +62,12 @@ def _iso(moment):
 
 # ---------------------------------------------------------------- the limit of a product
 
-def observe_turn(provider, kind, resets_at, resets_text, finished_at, status, now=None):
+def observe_turn(provider, kind, resets_at, resets_text, finished_at, status, now=None, agent_id=None):
     """The last turn of one agent on ``provider`` ended at ``finished_at`` with ``status`` and ``kind`` (``usage_limit``, ``sign_in``
     or None). A limit marks the product (the newest turn wins); a turn that succeeded after the marked one ends the mark. A turn
-    from before the account was last switched or cleared is not looked at. Safe to call again with the same turn."""
+    from before the account was last switched or cleared is not looked at. Safe to call again with the same turn.
+
+    With ``agent_id`` the agent itself is held from its refused turn on, until a later turn of it ends any other way."""
     if provider not in PROVIDERS:
         return
     at = _moment(finished_at) or _now(now)
@@ -64,13 +75,22 @@ def observe_turn(provider, kind, resets_at, resets_text, finished_at, status, no
         floor = _ignore_before.get(provider)
         if floor is not None and at <= floor:
             return
-        current = _limits.get(provider)
+        current, stopped = _limits.get(provider), _stopped.get(agent_id)
         if kind == "usage_limit":
-            if current is None or at >= current["turn_at"]:
-                _limits[provider] = {"turn_at": at, "resets_at": resets_at if isinstance(resets_at, str) else None,
-                                     "resets_text": resets_text if isinstance(resets_text, str) else None}
-        elif status == "completed" and current is not None and at > current["turn_at"]:
-            del _limits[provider]
+            resets_at = resets_at if isinstance(resets_at, str) else None
+            resets_text = resets_text if isinstance(resets_text, str) else None
+            worked = _worked.get(provider)
+            if at >= current["turn_at"] if current is not None else worked is None or at > worked:
+                _limits[provider] = {"turn_at": at, "resets_at": resets_at, "resets_text": resets_text}
+            if agent_id is not None and (stopped is None or at > stopped["at"]):
+                _stopped[agent_id] = {"provider": provider, "at": at, "resets_at": resets_at, "resets_text": resets_text,
+                                      "held": True, "tried": None, "asked": False}
+        else:
+            if status == "completed" and current is not None and at > current["turn_at"]:
+                del _limits[provider]
+                _worked[provider] = at
+            if stopped is not None and at > stopped["at"]:
+                _release(stopped, at if status == "completed" else None)
 
 
 def limit(provider, now=None) -> dict:
@@ -92,7 +112,106 @@ def clear_limit(provider, now=None):
     """The account changed (or the owner says the limit is over): forget the mark, and every turn that finished up to now."""
     with _lock:
         _limits.pop(provider, None)
+        for agent_id in [agent for agent, stopped in _stopped.items() if stopped["provider"] == provider]:
+            del _stopped[agent_id]
         _ignore_before[provider] = _now(now)
+
+
+# ---------------------------------------------------------------- the agents a limit stopped
+
+def _release(stopped, at=None):
+    """Under the lock. The record stays, so the same refused turn, reported again, does not hold the agent again."""
+    if stopped["held"] and at is not None:
+        _resumed[stopped["provider"]] = at
+    stopped["held"] = False
+
+
+def working(agent_id, turn_started_at, answered_at):
+    """The model answered at ``answered_at`` in the turn that runs since ``turn_started_at``. When that turn began after the
+    refused one, the agent works again and what waits may be given to it, before the turn has ended."""
+    started, answered = _moment(turn_started_at), _moment(answered_at)
+    with _lock:
+        stopped = _stopped.get(agent_id)
+        if stopped is not None and started and answered and answered >= started > stopped["at"]:
+            _release(stopped, answered)
+
+
+def held(agent_id) -> dict | None:
+    """``{"provider", "resets_at", "resets_text"}`` while a usage limit stops this agent and no turn of it got through since:
+    nothing is given to it now. None otherwise."""
+    with _lock:
+        item = _stopped.get(agent_id)
+        return {key: item[key] for key in ("provider", "resets_at", "resets_text")} if item is not None and item["held"] else None
+
+
+def release(agent_id):
+    """The agent is not tried again (it is off or gone): once it is on again, what reaches it goes to it directly."""
+    with _lock:
+        if agent_id in _stopped:
+            _release(_stopped[agent_id])
+
+
+def ask(agent_id):
+    """The owner wrote to the agent: a held one tries again now rather than at its next time."""
+    with _lock:
+        if agent_id in _stopped:
+            _stopped[agent_id]["asked"] = True
+
+
+def stopped(provider) -> list:
+    """The refused turns of the agents held on ``provider``, oldest first: ``{"at", "resets_at", "resets_text"}``."""
+    with _lock:
+        found = [item for item in _stopped.values() if item["held"] and item["provider"] == provider]
+        return [{key: item[key] for key in ("at", "resets_at", "resets_text")} for item in sorted(found, key=lambda item: item["at"])]
+
+
+def resumed(provider):
+    """When an agent a limit had stopped on ``provider`` last got through again, or None."""
+    with _lock:
+        return _resumed.get(provider)
+
+
+def due(now=None) -> list:
+    """The held agents to try now, each marked as tried. Per product one agent finds out whether the limit is over: once its
+    reset time has passed, or every ``TRY_AGAIN`` before that. The others follow as soon as one got through; an agent the owner
+    wrote to does not wait for them."""
+    now, found = _now(now), []
+    with _lock:
+        for provider in PROVIDERS:
+            waiting = {agent: item for agent, item in _stopped.items() if item["held"] and item["provider"] == provider}
+            if not waiting:
+                continue
+
+            def last(item):
+                return item["tried"] or item["at"]
+
+            def over(item):
+                ends = _moment(item["resets_at"])
+                return ends is not None and item["at"] < ends <= now
+
+            newest, through = max(map(last, waiting.values())), _resumed.get(provider)
+            first = min(waiting, key=lambda agent: (not over(waiting[agent]), last(waiting[agent])))
+            for agent, item in waiting.items():
+                if item["tried"] is not None and now - item["tried"] < RETRY:
+                    continue
+                if (item["asked"] or (through is not None and through > item["at"])
+                        or (agent == first and (over(item) or now - newest >= TRY_AGAIN))):
+                    item["tried"], item["asked"] = now, False
+                    found.append(agent)
+    return found
+
+
+def saved() -> dict:
+    """The held agents as plain values, for ``restore`` after a restart of the service."""
+    with _lock:
+        return {agent: {"provider": item["provider"], "at": item["at"].isoformat(), "resets_at": item["resets_at"],
+                        "resets_text": item["resets_text"]} for agent, item in _stopped.items() if item["held"]}
+
+
+def restore(agents):
+    for agent_id, item in agents.items():
+        observe_turn(item.get("provider"), "usage_limit", item.get("resets_at"), item.get("resets_text"), item.get("at"), "error",
+                     agent_id=agent_id)
 
 
 # ---------------------------------------------------------------- the last switch
@@ -179,7 +298,7 @@ def problem(provider, kind, resets_at, resets_text, loader=None) -> dict:
 
 def reset_for_tests():
     with _lock:
-        _limits.clear()
-        _ignore_before.clear()
+        for table in (_limits, _ignore_before, _worked, _stopped, _resumed):
+            table.clear()
         _switches.clear()
         _clients.clear()

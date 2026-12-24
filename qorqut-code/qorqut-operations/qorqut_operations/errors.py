@@ -29,6 +29,11 @@ class DomainError(Exception):
         return result
 
 
+class NotInEffect(DomainError):
+    """A refusal that can pass without any change of the records or rules: what gives the operation, such as an extension,
+    is not there now."""
+
+
 def _contracts():
     """The JSON value rules (``freeze``, ``plain``) live with the contracts and are loaded when first needed."""
     from qorqut_operations import contracts

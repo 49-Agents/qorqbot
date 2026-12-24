@@ -20,7 +20,8 @@ test('Work is Ordubashy’s tab, just before the Explorer, with its assets after
     context.testingModeSetState(testing);
     const views = context.agentPaneViews('global', 'ordubashy');
     assert.ok(views.includes('work'));
-    assert.equal(views.indexOf('work'), views.indexOf('explorer') - 1);
+    // The Explorer itself shows only in Testing mode.
+    if (testing) assert.equal(views.indexOf('work'), views.indexOf('explorer') - 1);
   }
   for (const role of ['global-worker', 'learning-applier', null]) {
     assert.ok(!context.agentPaneViews('global', role, ['work']).includes('work'));

@@ -1,6 +1,7 @@
 """The conversation with the owner: the list of the owner's own messages over a period, and the search of both sides."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -8,15 +9,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 import no_real_clients  # noqa: F401 - before every product import
-from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
+from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, new_id, plain
 
 from qorqut.composition.policy import resolve_operation_policy
-from qorqut.domains.owner_inputs import OwnerInputs, PAGE_CHARACTERS
+from qorqut.domains.owner_inputs import NOTHING_MATCHED, OwnerInputs, PAGE_CHARACTERS
 from qorqut.inbox.private_conversations import PrivateConversations
 from qorqut.native_chat import projection, store
 from qorqut.native_chat.contracts import InputRequest, STATE_SUBMITTED, STATE_SUBMITTING
 
-from private_thread_runtime import build_runtime, create, invoke, reply, source
+from private_thread_runtime import build_runtime, card, create, invoke, reply, source, telegram
 
 NOW = datetime(2026, 11, 12, 18, tzinfo=timezone.utc)
 COVERED = "2026-11-10T00:00:00.000000Z"      # when chat indexing began in these tests
@@ -133,122 +134,47 @@ class OwnerInputsTests(unittest.TestCase):
                                                  InvocationOptions(idempotency_key=new_id()))
         return None if result.status == "ok" else plain(result.error)["code"]
 
-    def test_directive_visibility_is_checked_during_commit_listing_and_replay(self):
-        from qorqut.experience.operations import Experience
-        from qorqut.experience.instructions import Instructions
-        now = NOW.replace(hour=12)
-        service = Instructions(Experience(self.runtime, clock=lambda: now))
-        service.register()
-        first, _ = self.turn(self.lead, "Use short sentences", at(12), via="chat")
-        second, _ = self.turn(self.lead, "Use longer sentences", at(13), via="chat")
-        ctx = self.runtime.coordinator
-        op = "owner_directive_capture"
-        args = {"source_id": first, "clause_start": 0, "clause_end": 5, "scope_hint": "first"}
-        self.read(args, operation=op)
-        now = NOW.replace(hour=13)
-        other = {**args, "source_id": second, "scope_hint": "hidden"}
+    def stored_directive(self, service, text, replaces=None):
+        """A directive as the capture stored it before the preferences replaced it: its row, the owner's review and the
+        pending receipt. Returns its id and the review's Signoff."""
+        identity, ctx = new_id(), self.runtime.coordinator
+        form = {"title": "Review a captured instruction", "explanation": "Scope: replies\n\nProposed rule: " + text,
+                "kind": "request", "selection_mode": "single", "response_policy": "owner_only", "selection_required": True,
+                "notes_required": False, "choices": [{"id": "approve", "label": "Approve", "explanation": "Queue it."},
+                                                     {"id": "reject", "label": "Reject", "explanation": "Keep the rules."}]}
+        with self.runtime.database.transaction() as uow:
+            rows = uow.repository("owner_directives")
+            rows.insert({"id": identity, "owner_id": self.owner, "recorded_by": self.lead, "recorded_at": at(9),
+                         "source_id": "chat:" + identity, "source_hash": "0" * 64, "clause_start": 0,
+                         "clause_end": len(text), "scope_hint": "replies"})
+            signoff = service.experience.owner_question(ctx, f"owner-directive:{identity}:1", form, uow)
+            service._append(uow, {"subject_kind": "directive", "subject_id": identity,
+                                  "subject_hash": canonical_hash(rows.get(identity))}, "pending", self.lead, at(9),
+                            {"signoff_id": signoff, "replaces_id": replaces})
+        return identity, signoff
+
+    def receipts(self, identity):
         with self.runtime.database.read() as uow:
-            prepared = service.capture(ctx, other, None, uow)
-        original = service._original
+            return [row["state"] for row in uow.connection.execute(
+                "SELECT state FROM instruction_receipts WHERE subject_id=? ORDER BY sequence", (identity,))]
 
-        def lost(caller, identity, uow):
-            if identity == second:
-                raise DomainError("forbidden", "No longer visible")
-            return original(caller, identity, uow)
-
-        with patch.object(service, "_original", side_effect=lost), self.runtime.database.transaction() as uow:
-            with self.assertRaises(DomainError):
-                service.apply(ctx, prepared, uow)
-        message = self.archives[self.lead].records[-1].value["message"]
-        with patch.dict(message, content="Use shorter phrases"), self.runtime.database.transaction() as uow:
-            with self.assertRaises(DomainError) as stale:
-                service.apply(ctx, prepared, uow)
-            self.assertEqual(stale.exception.code, "stale_revision")
-        nonce = new_id()
-        stored = invoke(self.runtime, op, other, ctx=ctx, key=nonce)
-        target = {"subject_kind": "directive", "subject_id": stored["directive_id"]}
-        with patch.object(service, "_original", side_effect=lost):
-            page = self.read({"limit": 1}, operation="owner_directives_list")
-            self.assertEqual(page, {"directives": [], "next_offset": 1})
-            rest = self.read({"limit": 1, "offset": 1}, operation="owner_directives_list")
-            self.assertEqual([entry["source_id"] for entry in rest["directives"]], [first])
-            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "forbidden")
-            replay = self.runtime.application.invoke(ctx, op, {"scope": "global", **other},
-                                                      InvocationOptions(idempotency_key=nonce))
-            self.assertEqual(replay.status, "error")
-        self.assertEqual(self.read(target, operation="instruction_progress_get")["state"], "pending")
-
-        with patch.dict(message, content="Use shorter phrases"):
-            page = self.read({}, operation="owner_directives_list")
-            self.assertEqual([entry["source_id"] for entry in page["directives"]], [first])
-            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "stale_revision")
-
-        def redacted(caller, identity, uow):
-            item = original(caller, identity, uow)
-            return {**item, "redacted": True, "text": None} if identity == second else item
-
-        with patch.object(service, "_original", side_effect=redacted):
-            page = self.read({}, operation="owner_directives_list")
-            self.assertEqual([entry["source_id"] for entry in page["directives"]], [first])
-            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "validation_error")
-
-    def test_private_directive_intake_and_owner_review(self):
-        from qorqut.experience.operations import Experience
-        from qorqut.experience.instructions import Instructions
-        Instructions(Experience(self.runtime)).register()
-        text = "Keep internal replies short."
-        identity, _ = self.turn(self.lead, text, at(12), via="chat")
-        args = {"source_id": identity, "clause_start": 0, "clause_end": len(text), "scope_hint": "internal replies"}
-        capture = "owner_directive_capture"
-        stored = self.read(args, operation=capture)
-        self.assertTrue(stored["created"])
-        self.assertFalse(self.read(args, operation=capture)["created"])
-        self.assertEqual(self.refused(self.runtime.worker, capture, args), "forbidden")
-        self.assertEqual(self.refused(self.runtime.coordinator, capture, {**args, "clause_end": 200}), "validation_error")
-        secret, _ = self.turn(self.lead, text, at(13), redacted=True)
-        self.assertEqual(self.refused(self.runtime.coordinator, capture, {**args, "source_id": secret}), "validation_error")
-        listed = self.read(operation="owner_directives_list")
-        self.assertEqual(len(listed["directives"]), 1)
-        self.assertNotIn(text, str(listed))
-        from qorqut.transport.mcp import named_result
-        shown = named_result(self.runtime.database, "owner_directives_list",
-                             {"status": "ok", "data": listed}, new_id())
-        public_id = shown["data"]["directives"][0]["id"]
-        self.assertEqual(len(public_id), 6)
-        public_target = {"subject_kind": "directive", "subject_id": public_id}
-        self.assertEqual(self.read(public_target, operation="instruction_progress_get")["subject"]["id"],
-                         stored["directive_id"])
-        target = {"subject_kind": "directive", "subject_id": stored["directive_id"]}
-        pending = self.read(target, operation="instruction_progress_get")
-        self.assertEqual(pending["state"], "pending")
-        self.assertNotIn("receipts", pending)
-        self.assertFalse(self.runtime.registry.known("instruction_receipt_record"))
-
-    def test_a_conditional_approval_can_be_clarified_on_the_same_instruction(self):
-        from qorqut.experience.operations import Experience
-        from qorqut.experience.instructions import Instructions
+    def respond(self, signoff_id, choice, **extra):
         rt = self.runtime
-        service = Instructions(Experience(rt))
-        service.register()
-        source, _ = self.turn(self.lead, "Use short replies.", at(9), via="chat")
-        args = {"source_id": source, "clause_start": 0, "clause_end": 18,
-                "scope_hint": "chat", "proposed_rule": "Use short replies."}
-        first = self.read(args, operation="owner_directive_capture")
-        args["proposed_rule"] = "Use short replies for status updates."
-        self.assertEqual(self.refused(rt.coordinator, "owner_directive_capture", args), "conflict")
-        s = invoke(rt, "signoffs_get", {"signoff_id": first["signoff_id"]})["signoff"]
-        answer = rt.signoffs.respond(rt.owner, s["id"], proposal_revision=s["proposal_revision"],
-            expected_status_revision=s["status_revision"], payload_hash=s["payload_hash"],
-            idempotency_key=new_id(), selected_choices=["approve"], notes="Only for status updates.")
+        signoff = invoke(rt, "signoffs_get", {"signoff_id": signoff_id})["signoff"]
+        answer = rt.signoffs.respond(rt.owner, signoff["id"], proposal_revision=signoff["proposal_revision"],
+            expected_status_revision=signoff["status_revision"], payload_hash=signoff["payload_hash"],
+            idempotency_key=new_id(), selected_choices=[choice], **extra)
         self.assertEqual(answer.status, "ok", answer.error)
-        with rt.database.transaction() as uow:
+
+    def test_a_conditional_approval_of_a_stored_directive_queues_nothing(self):
+        from qorqut.experience.operations import Experience
+        from qorqut.experience.instructions import Instructions
+        service = Instructions(Experience(self.runtime))
+        identity, signoff = self.stored_directive(service, "Use short replies.")
+        self.respond(signoff, "approve", notes="Only for status updates.")
+        with self.runtime.database.transaction() as uow:
             service.settle(uow)
-        clarified = self.read(args, operation="owner_directive_capture")
-        self.assertEqual(clarified["directive_id"], first["directive_id"])
-        self.assertNotEqual(clarified["signoff_id"], first["signoff_id"])
-        current = self.read({"subject_kind": "directive", "subject_id": first["directive_id"]},
-                            operation="instruction_progress_get")
-        self.assertEqual((current["state"], current["signoff_id"]), ("pending", clarified["signoff_id"]))
+        self.assertEqual(self.receipts(identity), ["pending"])
 
     def test_review_publication_and_correction_update_one_status_automatically(self):
         from qorqut.experience.operations import Experience
@@ -260,7 +186,6 @@ class OwnerInputsTests(unittest.TestCase):
         rt = self.runtime
         rt.experience = Experience(rt)
         rt.experience.instructions = Instructions(rt.experience)
-        rt.experience.instructions.register()
         rt.overseer = OverseerOperations(rt)
         rt.overseer.executor_ready = True
         directory = tempfile.TemporaryDirectory()
@@ -280,30 +205,18 @@ class OwnerInputsTests(unittest.TestCase):
         def mutate(name, **args):
             return rt.overseer.mutate("overseer_" + name, rt.worker, {**args, "operation_id": new_id()})
 
-        def capture(text, hour, replaces=None):
-            src, _ = self.turn(self.lead, text + " Private detail.", at(hour), via="chat")
-            args = {"source_id": src, "scope_hint": "replies", "clause_start": 0, "clause_end": len(text),
-                    "proposed_rule": text}
-            if replaces:
-                args["replaces_id"] = replaces
-            data = self.read(args, operation="owner_directive_capture")
-            again = self.read(args, operation="owner_directive_capture")
-            self.assertEqual(data["signoff_id"], again["signoff_id"])
-            self.assertFalse(again["created"])
-            return data["directive_id"]
+        reviews = {}
 
-        def status(identity):
-            return self.read({"subject_kind": "directive", "subject_id": identity}, operation="instruction_progress_get")
+        def capture(text, replaces=None):
+            identity, reviews[identity] = self.stored_directive(rt.experience.instructions, text, replaces)
+            return identity
+
+        def state(identity):
+            return self.receipts(identity)[-1]
 
         def decide(identity, choice):
-            sid = status(identity)["signoff_id"]
-            signoff = invoke(rt, "signoffs_get", {"signoff_id": sid})["signoff"]
-            self.assertNotIn("Private detail.", signoff["input"]["explanation"])
-            self.assertEqual(status(identity)["state"], "pending")
-            answer = rt.signoffs.respond(rt.owner, signoff["id"], proposal_revision=signoff["proposal_revision"],
-                expected_status_revision=signoff["status_revision"], payload_hash=signoff["payload_hash"],
-                idempotency_key=new_id(), selected_choices=[choice])
-            self.assertEqual(answer.status, "ok", answer.error)
+            self.assertEqual(state(identity), "pending")
+            self.respond(reviews[identity], choice)
             if choice == "approve":
                 # Simulate interruption between the portable commit and the host commit.
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
@@ -334,31 +247,27 @@ class OwnerInputsTests(unittest.TestCase):
             applications.publish.return_value = applications.record_checks.return_value = {"application": app}
             mutate("application_publish", application_id=app["id"], expected_revision=1)
 
-        rejected = capture("Sign with A.", 9)
+        rejected = capture("Sign with A.")
         decide(rejected, "reject")
-        self.assertEqual(status(rejected)["state"], "rejected")
-        first = capture("Sign with B.", 10)
+        self.assertEqual(state(rejected), "rejected")
+        first = capture("Sign with B.")
         app = decide(first, "approve")
-        self.assertEqual(status(first)["state"], "approved")
+        self.assertEqual(state(first), "approved")
         applications.publication_checks_passed.return_value = True
         publish(app, [{"id": "catalog", "kind": "catalog", "phase": "post_merge"}])
-        self.assertEqual(status(first)["state"], "published")
-        second = capture("Replace B with C.", 11, replaces=first)
+        self.assertEqual(state(first), "published")
+        second = capture("Replace B with C.", replaces=first)
         app = decide(second, "approve")
-        self.assertEqual(status(first)["state"], "published")
+        self.assertEqual(state(first), "published")
         applications.publication_checks_passed.return_value = False
         publish(app, [{"id": "instruction_" + case, "phase": "post_merge", "kind": "command",
                        "argv": ["check", case]} for case in ("behavior", "control")])
-        self.assertEqual(status(second)["state"], "published")
-        self.assertEqual(status(first)["state"], "withdrawn")
+        self.assertEqual(state(second), "published")
+        self.assertEqual(state(first), "withdrawn")
         applications.publication_checks_passed.return_value = True
         for _ in range(2):
             mutate("application_record_checks", application_id=app["id"], phase="post_merge", expected_revision=2)
-        final = status(second)
-        self.assertEqual(final["state"], "verified")
-        self.assertTrue(all(final[k] for k in ("approved_at", "published_at", "verified_at")))
-        self.assertNotIn("receipts", final)
-        self.assertEqual(self.read({"pending_only": True}, operation="owner_directives_list")["directives"], [])
+        self.assertEqual(self.receipts(second), ["pending", "approved", "published", "verified"])
         with rt.database.read() as uow:
             self.assertEqual(uow.connection.execute("SELECT count(*) FROM instruction_receipts").fetchone()[0], 10)
 
@@ -374,7 +283,6 @@ class OwnerInputsTests(unittest.TestCase):
         rt = self.runtime
         rt.experience = Experience(rt)
         rt.experience.instructions = Instructions(rt.experience)
-        rt.experience.instructions.register()
         rt.overseer = OverseerOperations(rt)
         rt.overseer.executor_ready = True
         directory = tempfile.TemporaryDirectory()
@@ -432,20 +340,12 @@ class OwnerInputsTests(unittest.TestCase):
         layer.history.commit("Skills of each kind and an old skipped rule")
 
         def approve(text, replaces=None):
-            src, _ = self.turn(self.lead, text + " Private detail.", at(9), via="chat")
-            args = {"source_id": src, "scope_hint": "replies", "clause_start": 0, "clause_end": len(text),
-                    "proposed_rule": text, **({"replaces_id": replaces} if replaces else {})}
-            data = self.read(args, operation="owner_directive_capture")
-            signoff = invoke(rt, "signoffs_get", {"signoff_id": data["signoff_id"]})["signoff"]
-            answer = rt.signoffs.respond(rt.owner, signoff["id"], proposal_revision=signoff["proposal_revision"],
-                expected_status_revision=signoff["status_revision"], payload_hash=signoff["payload_hash"],
-                idempotency_key=new_id(), selected_choices=["approve"])
-            self.assertEqual(answer.status, "ok", answer.error)
+            identity, signoff = self.stored_directive(rt.experience.instructions, text, replaces)
+            self.respond(signoff, "approve")
             with rt.database.transaction() as uow:
                 rt.experience.settle(uow)
             with rt.database.read() as uow:
-                return data["directive_id"], latest(uow, "directive",
-                                                    data["directive_id"])["evidence_json"]["application_id"]
+                return identity, latest(uow, "directive", identity)["evidence_json"]["application_id"]
 
         def publisher(application, files):
             prepared = prepare_application(layer, rt.worker.principal_id, application, files)
@@ -453,38 +353,33 @@ class OwnerInputsTests(unittest.TestCase):
                     "operation_id": new_id()}
             return lambda: rt.overseer.mutate("overseer_application_publish", rt.worker, args)
 
-        def receipts(identity):
-            with rt.database.read() as uow:
-                return [row["state"] for row in uow.connection.execute(
-                    "SELECT state FROM instruction_receipts WHERE subject_id=? ORDER BY sequence", (identity,))]
-
         def refused(files, why, *, replaces=None):
             identity, application = approve("Change " + new_id(), replaces)
             publish = publisher(application, files)
             head, kept = layer.history.status()["head"], (layer.root / rule).read_bytes()
-            history = receipts(replaces) if replaces else None
+            history = self.receipts(replaces) if replaces else None
             with self.assertRaises(DomainError) as error:
                 publish()
             self.assertEqual(error.exception.code, "validation_error")
             self.assertIn(why, error.exception.message)
             self.assertEqual((layer.history.status()["head"], (layer.root / rule).read_bytes()), (head, kept))
-            self.assertEqual(receipts(identity), ["pending", "approved"])
+            self.assertEqual(self.receipts(identity), ["pending", "approved"])
             if replaces:
-                self.assertEqual(receipts(replaces), history)
+                self.assertEqual(self.receipts(replaces), history)
             self.assertIsNone(layer.overseer.applications.get(application)["merge"])
 
         first, application = approve("Sign with B.")
         publisher(application, {rule: "é" * 1024})()  # exactly 2,048 bytes
-        self.assertEqual(receipts(first), ["pending", "approved", "published"])
+        self.assertEqual(self.receipts(first), ["pending", "approved", "published"])
 
-        refused({rule: "é" * 1024 + "a"}, "exceeds 2048 bytes", replaces=first)
-        refused({rule: "é" * 1500}, "exceeds 2048 bytes", replaces=first)
+        refused({rule: "é" * 1024 + "a"}, "exceed 2048 bytes", replaces=first)
+        refused({rule: "é" * 1500}, "exceed 2048 bytes", replaces=first)
         refused({unknown: "Short."}, "No installed skill has this key")
         with patch.object(skill_rules, "MAX_TOTAL_BYTES", 2048):
             # The new rule fits by itself and sorts first: the rule that applies now would fall off.
             refused({earlier: "Short."}, f"{rule} would be skipped")
         with patch.object(skill_rules, "MAX_TOTAL_BYTES", 100):
-            refused({rule: "b" * 101}, "Global rule text exceeds", replaces=first)
+            refused({rule: "b" * 101}, "All skill preferences together exceed", replaces=first)
 
         # A rule counts only when agents would be handed the skill it lands in, with every file of that skill.
         send, greet, mail = (f"plugins/{name}/skills/{entry}/" for name, entry in (
@@ -511,7 +406,7 @@ class OwnerInputsTests(unittest.TestCase):
             with apps.ctx.store.reader() as conn:
                 execution = apps._last_execution(conn, application, 1)
             copied = apps._check_layer(execution, "pre_merge").root / rule
-            head, history = layer.history.status()["head"], receipts(first)
+            head, history = layer.history.status()["head"], self.receipts(first)
 
             def shorten(view, reader, **kwargs):
                 if view is not rt.agentic_view and copied.read_text() != "Short.":
@@ -523,7 +418,7 @@ class OwnerInputsTests(unittest.TestCase):
             with patch.object(HostAgenticView, "consistent", shorten), self.assertRaises(AgenticError) as error:
                 publish()
             self.assertEqual(error.exception.code, "active_tree_changed")
-            self.assertEqual((layer.history.status()["head"], receipts(identity), receipts(first)),
+            self.assertEqual((layer.history.status()["head"], self.receipts(identity), self.receipts(first)),
                              (head, ["pending", "approved"], history))
             self.assertIsNone(apps.get(application)["merge"])
 
@@ -532,13 +427,13 @@ class OwnerInputsTests(unittest.TestCase):
         publish()
         publish()
         self.assertEqual((layer.root / rule).read_text(), "Sign with C.")
-        self.assertEqual(receipts(second), ["pending", "approved", "published"])
-        self.assertEqual(receipts(first), ["pending", "approved", "published", "withdrawn"])
+        self.assertEqual(self.receipts(second), ["pending", "approved", "published"])
+        self.assertEqual(self.receipts(first), ["pending", "approved", "published", "withdrawn"])
 
         third, application = approve("No signature rule.", second)
         publisher(application, {rule: None})()
         self.assertFalse((layer.root / rule).exists())
-        self.assertEqual(receipts(third), ["pending", "approved", "published"])
+        self.assertEqual(self.receipts(third), ["pending", "approved", "published"])
 
         fourth, application = approve("Send nothing twice.")
         publish = publisher(application, {sent: "Send nothing twice.", greeted: "Greet once.", mailed: "Sign mail."})
@@ -547,7 +442,7 @@ class OwnerInputsTests(unittest.TestCase):
             publish()
         # What applies now and what would: one inventory each, and one application of all the written rules.
         self.assertEqual((inventory.call_count, applied.call_count), (2, 1))
-        self.assertEqual(receipts(fourth), ["pending", "approved", "published"])
+        self.assertEqual(self.receipts(fourth), ["pending", "approved", "published"])
 
     def task(self):
         identity = new_id()
@@ -596,7 +491,7 @@ class OwnerInputsTests(unittest.TestCase):
             (second, "chat", "chat", "Also chase the invoice.\nBefore noon.", self.worker)])
         self.assertEqual(result["items"][0]["followed_by"]["reply"], {"at": at(9, 5), "preview": "Sent the contract to Linden."})
         self.assertIsNone(result["items"][1]["followed_by"]["reply"])
-        self.assertEqual((result["unanswered"], result["next_cursor"], result["chat_covered_from"]), (1, None, COVERED))
+        self.assertEqual((result["nothing_matched"], result["next_cursor"], result["chat_covered_from"]), (1, None, COVERED))
         self.assertEqual((result["since"], result["until"]), ("2026-11-11T18:00:00.000000Z", "2026-11-12T18:00:00.000000Z"))
         self.assertEqual(result["gaps"], [])
         # The owner reads the same list.
@@ -644,18 +539,32 @@ class OwnerInputsTests(unittest.TestCase):
         self.stamp_thread("Did the supplier confirm?", at(9))
         self.stamp_thread("Yes, confirmed this morning.", at(9, 30))
         self.stamp_thread("And the second supplier?", at(11))
+        self.write("UPDATE signoffs SET updated_at=?", (at(8),))
         result = self.read({"channels": ["thread"]})
         self.assertEqual([(item["channel"], item["text"], item["source"]["type"], item["source"]["id"]) for item in result["items"]], [
             ("thread", "Did the supplier confirm?", "signoff", answered["id"]),
             ("thread", "And the second supplier?", "signoff", open_chat["id"])])
         self.assertEqual(result["items"][0]["followed_by"]["reply"], {"at": at(9, 30), "preview": "Yes, confirmed this morning."})
         self.assertIsNone(result["items"][1]["followed_by"]["reply"])
-        self.assertEqual(result["unanswered"], 1)
+        self.assertEqual(result["nothing_matched"], 1)
         self.assertEqual(self.read({"id": result["items"][0]["id"]}, operation="conversation_history_get")["item"]["text"],
                          "Did the supplier confirm?")
         # A retired per-worker channel is never read.
         self.write("UPDATE owner_conversations SET peer_agent_id=? WHERE source_id=?", (self.worker, open_chat["id"]))
         self.assertEqual([item["source"]["id"] for item in self.read({"channels": ["thread"]})["items"]], [answered["id"]])
+
+    def test_the_owners_message_to_the_inbox_is_read_by_its_id_alone(self):
+        owner, agent = self.runtime.owner.principal_id, self.runtime.coordinator.principal_id
+        for identity, sender in (("sent", owner), ("theirs", self.worker)):
+            self.write("INSERT INTO inbox_events(source_type,source_id,actor_id,event_type,summary,created_at) "
+                       "VALUES('agent_messages',?,?,'direct_message','',?)", (identity, sender, at(9)))
+            self.write("INSERT INTO agent_messages(id,event_id,sender_id,recipient_id,thread_id,body,created_at,current_sender_id,"
+                       "current_recipient_id) SELECT source_id,id,actor_id,?,source_id,'Is it sent?',created_at,actor_id,? "
+                       "FROM inbox_events WHERE source_id=?", (agent, agent, identity))
+        item = self.read({"id": "message:sent"}, operation="conversation_history_get")["item"]
+        self.assertEqual((item["text"], item["at"], item["by"], item["agent"]["id"]), ("Is it sent?", at(9), "owner", agent))
+        self.assertEqual(self.read()["items"], [])
+        self.assertEqual(self.refused(self.runtime.coordinator, "conversation_history_get", {"id": "message:theirs"}), "not_found")
 
     def test_a_source_the_caller_cannot_read_now_is_left_out(self):
         create(self.runtime, "Did the supplier confirm?")
@@ -702,6 +611,58 @@ class OwnerInputsTests(unittest.TestCase):
         with patch.object(PrivateConversations, "source_check", side_effect=DomainError("forbidden", "No access")):
             self.assertEqual(self.read()["items"][0]["followed_by"]["records"], [])
 
+    def test_the_cards_and_sends_that_followed_are_listed_with_who_they_went_to(self):
+        self.turn(self.lead, "Tell the supplier we accept.", at(9))
+        self.turn(self.lead, "And the venue?", at(10))
+        self.turn(self.lead, "Thanks.", at(12))
+        runtime = self.runtime
+        final = card(runtime, {"chat_name": "Supplier", "text": "We accept."}, at=at(9, 10), done=at(9, 30))
+        card(runtime, {"chat_name": "Supplier", "text": "We accept the offer."}, at=at(9, 5), state="pending", superseded_by_id=final)
+        asked = card(runtime, {}, at=at(10, 5), done=at(10, 20), state="answered", category="input_request", operation="signoffs_input_create",
+                     preview_json=json.dumps({"title": "Which venue?", "input": {"choices": [{"id": "a", "label": "The hall"}]}}),
+                     decision_json=json.dumps({"kind": "respond", "selected_choices": ["a"]}))
+        failed = card(runtime, {"to": ["venue@example.test"], "subject": "Booking"}, at=at(10, 30), done=at(10, 31), execution="failed",
+                      operation="fastmail_send")
+        card(runtime, {"chat_name": "Someone else"}, by=runtime.worker, at=at(10, 40), done=at(10, 41))
+        telegram(runtime, "t1", at(10, 50), body="The venue is asked.")
+        first, second, third = self.read()["items"]
+        shown = lambda item: [(line["id"], line["about"], line["result"], line.get("answer")) for line in item["followed_by"]["outcomes"]]
+        # The replaced card counts as the one that was sent, once.
+        self.assertEqual(shown(first), [(final, "to Supplier, “We accept.”", "completed", None)])
+        self.assertEqual((first["followed_by"]["outcomes"][0]["at"], first["followed_by"]["outcomes"][0]["done_at"]), (at(9, 5), at(9, 30)))
+        self.assertNotIn("note", first["followed_by"])
+        self.assertEqual(shown(second), [
+            (asked, "Which venue?", "answered", "The hall"),
+            (failed, "to venue@example.test, subject “Booking”", "failed", None),
+            ("t1", "to the owner, “The venue is asked.”", "sent", None)])
+        # Where nothing is matched the item says that this proves nothing.
+        self.assertEqual((third["followed_by"]["outcomes"], third["followed_by"]["note"]), ([], NOTHING_MATCHED))
+        # A read that a limit cut says from when on, and the message alone is read further.
+        with patch("qorqut.domains.owner_inputs.RECORD_SCAN", 2):
+            self.assertIn(at(10, 5), self.read()["items"][1]["followed_by"]["note"])
+        for minute in range(7):
+            card(runtime, {"chat_name": f"Guest {minute}"}, at=at(12, 10 + minute), done=at(13))
+        third = self.read()["items"][2]
+        self.assertEqual((len(third["followed_by"]["outcomes"]), third["followed_by"]["more_outcomes"]), (5, 2))
+        alone = self.read({"id": third["id"]}, operation="conversation_history_get")["item"]["followed_by"]
+        self.assertEqual((len(alone["outcomes"]), "more_outcomes" in alone), (7, False))
+
+    def test_what_the_owner_wrote_on_a_record_is_matched_with_the_cards_of_that_record(self):
+        task, other = self.task(), self.task()
+        self.note("m1", "task", task, "Tell them it is ready.", self.owner, at(9))
+        self.note("m2", "task", other, "Leave this one.", self.owner, at(9))
+        sent = card(self.runtime, {"chat_name": "Supplier"}, by=self.runtime.worker, at=at(9, 30), done=at(9, 40))
+        card(self.runtime, {"chat_name": "Someone else"}, by=self.runtime.worker, at=at(9, 35), done=at(9, 41))
+        self.write("INSERT INTO signoff_source_links(id,signoff_id,source_type,source_id,source_namespace,created_by,created_at) "
+                   "VALUES(?,?,'task',?,'global',?,?)", (new_id(), sent, task, self.worker, at(9, 30)))
+        self.write("INSERT INTO signoff_notes(id,signoff_id,body,created_by,created_at) VALUES(?,?,?,?,?)",
+                   ("n1", sent, "Yes, send it.", self.owner, at(9, 36)))
+        with patch.object(PrivateConversations, "source_check", return_value=None):
+            found = {item["id"]: item["followed_by"] for item in self.read({"channels": ["note"]})["items"]}
+        self.assertEqual({item: [line["id"] for line in followed["outcomes"]] for item, followed in found.items()},
+                         {"task-note:m1": [sent], "task-note:m2": [], "signoff-note:n1": [sent]})
+        self.assertEqual(found["task-note:m2"]["note"], NOTHING_MATCHED)
+
     def test_a_possibly_private_turn_has_no_text_and_one_broadcast_is_listed_once(self):
         hidden, _ = self.turn(self.lead, "secret-code-4417", at(9), redacted=True)
         self.turn(self.lead, "Team: stop all sends.", at(10), via="broadcast")
@@ -709,7 +670,7 @@ class OwnerInputsTests(unittest.TestCase):
         result = self.read()
         private, broadcast = result["items"]
         self.assertEqual((private["id"], private["text"], private["chars"], private["redacted"]), (hidden, None, None, True))
-        self.assertEqual(result["unanswered"], 1)
+        self.assertEqual(result["nothing_matched"], 1)
         self.assertEqual({broadcast["agent"]["id"], broadcast["also_to"][0]["id"]}, {self.lead, self.worker})
         self.assertNotIn("secret-code-4417", str(self.read({"id": hidden}, operation="conversation_history_get")))
 
@@ -899,6 +860,63 @@ class OwnerInputsTests(unittest.TestCase):
             self.assertEqual(self.refused(self.runtime.coordinator, args={"query": "linden", **args}), "validation_error", args)
         # The list takes days as well.
         self.assertEqual(len(self.read({"days": 3})["items"]), 3)
+
+    def test_a_search_that_finds_nothing_counts_what_its_own_arguments_left_out(self):
+        self.turn(self.lead, "Did Quenby write?", at(9))
+        self.said(self.lead, "Quenby wrote on Monday.", "2026-11-02T09:00:00.000000Z")
+        self.said(self.lead, "x " * 100 + "then Quenby wrote again.", "2026-11-01T09:00:00.000000Z")
+        self.said(self.lead, "Quenby wrote first.", "2026-10-01T09:00:00.000000Z")       # further back than the look goes
+        self.turn(self.worker, "Ask Tarquin.", at(9))
+        create(self.runtime, "Where is Ottoline?")
+        self.stamp_thread("Where is Ottoline?", at(12))
+        for args, expected in (
+                ({"query": "quenby", "by": "ordubashy", "hours": 12}, [("other_side", 1), ("older", 2)]),
+                ({"query": "quenby", "by": "ordubashy", "days": 2, "limit": 1}, [("other_side", 1), ("older", 1)]),
+                ({"query": "tarquin", "agent_id": self.lead}, [("other_agents", 1)]),
+                ({"query": "ottoline", "channels": ["chat", "note"]}, [("other_channels", 1)])):
+            found = self.read(args)
+            self.assertEqual((found["items"], [(line["why"], line["matches"]) for line in found["left_out"]]), ([], expected))
+            self.assertNotIn("near_spellings", found)
+            for line in found["left_out"]:
+                # The call it names is complete, and it returns exactly the messages that were counted.
+                shown = self.read(line["with"])
+                self.assertEqual((len(shown["items"]), shown["more"]), (line["matches"], line.get("more", False)), line)
+        self.assertEqual([line.get("more") for line in self.read({"query": "quenby", "by": "ordubashy", "limit": 1})["left_out"]],
+                         [None, True])
+        # Nothing further back either: the answer says how far that holds.
+        nothing = self.read({"query": "zebedee"})
+        self.assertEqual((nothing["since"][:10], nothing["searched_from"][:10]), ("2026-11-08", "2026-10-13"))
+        self.assertFalse({"left_out", "near_spellings"} & set(nothing))
+        with patch("qorqut.domains.owner_inputs.LOOK_SECONDS", 0):
+            # Out of time, only what needs no archive is counted, and the answer claims no more than was read.
+            late = self.read({"query": "quenby", "by": "ordubashy", "hours": 12})["left_out"]
+            self.assertEqual([(line["why"], line["matches"], line.get("more")) for line in late], [("older", 1, True)])
+            self.assertEqual(len(self.read(late[0]["with"])["items"]), 1)
+            self.assertEqual(self.read({"query": "wrote again", "hours": 12})["searched_from"], "2026-11-02T09:00:00.000000Z")
+
+    def test_a_search_that_finds_nothing_names_the_words_spelled_alike(self):
+        told = self.said(self.lead, "Katja Lindqvist signed.", at(9))
+        self.assertEqual(self.read({"query": "Катя"})["near_spellings"]["words"],
+                         [{"asked": "Катя", "written": "Katja", "in": [{"id": told, "at": at(9)}]}])
+        # A search that found something reads and says nothing more.
+        with patch("qorqut.domains.owner_inputs.near_spellings") as near, patch.object(OwnerInputs, "unfound") as unfound:
+            self.assertEqual(set(self.read({"query": "katja"})), {
+                "query", "words", "by", "since", "until", "channels", "order", "items", "more", "searched_from",
+                "chat_covered_from", "gaps"})
+            self.assertEqual(len(self.read({"days": 3})["items"]), 0)
+            self.assertFalse(near.called or unfound.called)
+
+    def test_a_search_that_finds_nothing_tells_nothing_of_a_message_the_caller_may_not_read(self):
+        self.turn(self.lead, "the code is with Quenby", at(9), redacted=True)
+        self.said(self.lead, "Saved the code of Quenby.", at(9, 1))
+        create(self.runtime, "Did Ottoline confirm?")
+        self.stamp_thread("Did Ottoline confirm?", at(12))
+        with patch.object(PrivateConversations, "source_check", side_effect=DomainError("not_found", "Signoff does not exist")):
+            for query in ("quenby", "quenbi", "ottoline", "otoline"):
+                for args in ({}, {"by": "ordubashy"}, {"by": "owner"}, {"channels": ["note"]}, {"since": at(17)}):
+                    found = self.read({"query": query, **args})
+                    self.assertEqual((found["items"], found.get("left_out"), found.get("near_spellings")), ([], None, None),
+                                     (query, args))
 
     def test_a_reply_is_read_in_full_with_the_owner_message_it_came_after(self):
         asked, _ = self.turn(self.lead, "Which card paid the Linden fee?", at(9))

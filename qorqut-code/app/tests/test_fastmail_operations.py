@@ -316,6 +316,16 @@ class ReceiptTests(Base):
 class BuildTests(Base):
     database = True
 
+    def test_a_reply_s_card_says_what_it_answers_and_who_else_gets_it_and_a_draft_needs_neither(self):
+        def facts(name):
+            with self.uow() as uow:
+                plan = self.rt.registry.get(name).prepare(self.context(), MUTATION_ARGS[name], None, uow)
+            return [(fact["label"], fact["text"]) for fact in plain(plan.preview)["facts"]]
+        answers, recipient, *_ = facts("fastmail_reply")
+        self.assertEqual(answers, ("Answers", "S · sender@example.net: “Booking” Table for two"))
+        self.assertEqual(recipient[0], "Recipient")
+        self.assertEqual(facts("fastmail_draft_create"), [])
+
     def test_a_search_and_a_send_proposal_go_through_the_engine_standing_in_for_fastmail(self):
         self.assertEqual(self.read("fastmail_messages_search", {"q": "booking"})["ids"], ["m1"])
         plan = self.build("fastmail_send")

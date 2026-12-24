@@ -66,6 +66,24 @@ test('internal_change cards show job execution states while leaving synchronous 
   }, LABELS), 'Approved · Sent');
 });
 
+test('a message with a send time says when it goes out, before and after the approval', () => {
+  const start = source.indexOf('const sgSendTime ='), end = source.indexOf('\n}', source.indexOf('function sgItemStatus')) + 2;
+  const context = { esc, sjDateTime: at => `[${at}]` };
+  vm.createContext(context);
+  vm.runInContext(`${source.slice(start, end)}\nthis.status = sgItemStatus; this.html = sgSendTimeHtml;`, context);
+  const later = new Date(Date.now() + 3600e3).toISOString(), past = '2026-01-01T00:00:00Z';
+  const card = (state, not_before) => context.html({ state, preview: { not_before } });
+  assert.ok(card('pending', later).includes(`Goes out [${later}], also if you approve it earlier`));
+  assert.match(card('pending', past), /now it goes out as soon as you approve it/);
+  assert.ok(card('applied', later).includes(`Not before [${later}]`));
+  const settled = more => context.html({ state: 'applied', preview: { not_before: later }, ...more });
+  assert.ok(settled({ held_until: later }).includes(`Approved, goes out [${later}]`));
+  assert.ok(settled({ execution_state: 'completed' }).includes(`Sent. It was planned for [${later}]`));
+  assert.ok(settled({ execution_state: 'canceled', execution: { error: { message: 'it had not gone out yet' } } }).includes('Cancelled: it had not gone out yet'));
+  assert.equal(card('pending', undefined), '');
+  assert.equal(context.status({ state: 'applied', category: 'internal_change', execution_state: 'queued', held_until: later }, LABELS), `Approved · Goes out [${later}]`);
+});
+
 test('detail controls render the failed job error message for an applied internal_change signoff', () => {
   const html = renderExecutionNotice({
     id: 's-1',

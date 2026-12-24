@@ -1,7 +1,8 @@
 """Signoffs in Telegram: one post per eligible item, exact reactions and replies, and cleanup after a durable handoff.
 
 Nothing here is a second decision path. Posts come from the same owner deliveries the dashboard shows
-(``SignoffNotifications``: scope, visibility, ``attention.notify``, urgent/blocking, snooze, reminders, supersession).
+(``SignoffNotifications``: scope, visibility, ``attention.notify``, urgent/blocking, snooze, reminders, supersession);
+the daily summary is one message that lists what waits.
 A thumb reaction or a reply is accepted only from the exact owner in the Signoffs chat on a known active post whose
 frozen binding (category, proposal revision, payload hash, status revision) still matches; it is recorded as a durable
 intent in the inbound transaction and executed through ``SignoffService.review`` / ``respond`` with an owner context
@@ -16,6 +17,7 @@ import hashlib
 import json
 import logging
 
+from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id
 from qorqut.agents.global_scope import active_global
 from qorqut.signoffs.execution import execution_sql
@@ -35,8 +37,10 @@ REFRESH_SECONDS = 24 * 3600
 REACTION_FEEDBACK = "Owner reacted 👎 in Telegram"
 BUTTON_FEEDBACK = "Owner rejected in Telegram"
 MAX_NOTES = 8000
+SUMMARY_LINES = 20
 TEXT_BUDGET = 3800
 PREVIEW_BUDGET = 1600
+FACTS_BUDGET = 1800
 DECISION_ATTEMPTS = 8
 # A card the owner may decide with buttons: the two forms a press answers. Everything else he answers in the app.
 CARD_FORMS = ("action", "binary_input")
@@ -52,6 +56,9 @@ ALREADY_TOASTS = {"approve": "Already approved.", "reject": "Already rejected.",
 # A post retired for these reasons is not re-posted for the same delivery and binding; the next reminder may post again.
 SUPPRESSING = ("replied", "decision_failed", "send_failed")
 RETRYABLE = frozenset({"busy", "maintenance", "operation_unavailable", "storage_error", "lock_held"})
+STATUS_TEXTS = {"conflicted": "This is outdated and was not carried out",
+                "failed": "This was approved but failed",
+                "reconciliation_required": "This was approved, but it is not confirmed whether it was carried out"}
 BROWSER_ACTION_HELP = "This is a browser action: open it in the app to do it."
 HELP = {
     "action": "React 👍 to approve or 👎 to reject. A reply adds a comment and never decides.",
@@ -223,27 +230,48 @@ class SignoffBridge:
     def _action_lines(self, dto, budget, share):
         preview = dto["preview"]
         lines = []
-        if preview.get("rationale"):
-            lines.append("Reason: " + budget.clip(preview["rationale"], 500))
-        effects = preview.get("effects") or []
-        lines += ["• " + budget.clip(effect, 220) for effect in effects[:8]]
-        if len(effects) > 8:
-            budget.truncated = True
+        if preview.get("not_before"):
+            lines.append(f"Goes out {local_time.local(preview['not_before']):%a %Y-%m-%d %H:%M %Z}, also if you approve it earlier.")
         for change in (preview.get("changes") or [])[:6]:
             label = (change.get("resource") or {}).get("label", "")
             if change.get("kind") == "text":
-                if change.get("before") and isinstance(change.get("diff"), str):
+                if (change.get("before") or dto.get("operation_name") == "preference_set") and isinstance(change.get("diff"), str):
                     lines += [f"- {label}:", *self._marked_lines(change["diff"], budget)]
                 else:
                     lines.append(f"- {label}: {budget.clip(change.get('after', ''), 500)}")
             else:
                 for field in (change.get("fields") or [])[:8]:
-                    lines.append(f"- {label} {field.get('path')}: {budget.clip(field.get('after'), 240)}")
+                    lines.append(f"- {label} {field.get('path')}: {budget.clip(self._shown(field.get('after')), 240)}")
         if len(preview.get("changes") or []) > 6:
             budget.truncated = True
         if dto.get("platform"):
             lines += self._field_lines(dto["platform"].get("submission") or {}, budget)
+        effects = preview.get("effects") or []
+        lines += ["• " + budget.clip(effect, 220) for effect in effects[:8]]
+        if len(effects) > 8:
+            budget.truncated = True
         return lines
+
+    @staticmethod
+    def _shown(value):
+        """A field's value; an instant in the owner's zone."""
+        return local_time.shown(value) if isinstance(value, str) else value
+
+    def _fact_lines(self, dto, budget):
+        """Why it is proposed, then what the program read for the owner: who gets it and what came before. The same facts, in the
+        same order, as the dashboard's card (``sgFactsHtml``)."""
+        preview = dto["preview"] or {}
+        lines = ["Reason: " + budget.clip(preview["rationale"], 500)] if preview.get("rationale") else []
+        for fact in preview.get("facts") or []:
+            when = f"{self._age(fact['at'])}, {local_time.shown(fact['at'])}" if fact.get("at") else ""
+            lines.append(f"{fact['label']}: " + budget.clip(" · ".join(filter(None, (fact["text"], when))), 450))
+        return lines
+
+    def _age(self, at):
+        minutes = max(0, int((store.parse(self.bridge.now()) - local_time.instant(at)).total_seconds() // 60))
+        count, unit = ((minutes, "minute") if minutes < 60 else (minutes // 60, "hour") if minutes < 1440
+                       else (minutes // 1440, "day"))
+        return f"{count} {unit}{'' if count == 1 else 's'} ago"
 
     def _input_lines(self, dto, budget):
         form = (dto["preview"] or {}).get("input") or {}
@@ -266,6 +294,7 @@ class SignoffBridge:
             budget = Budget()
             body = self._input_lines(dto, budget) if dto["category"] == "input_request" else self._action_lines(dto, budget, attempt)
             body = self._fit(body, attempt, budget)
+            facts = [] if dto["category"] == "input_request" else self._fit(self._fact_lines(dto, budget), FACTS_BUDGET, budget)
             buttons = form in CARD_FORMS and not budget.truncated
             attention = dto.get("attention") or {}
             draft_review = (dto.get('input') or {}).get('kind') == 'draft_review'
@@ -276,11 +305,11 @@ class SignoffBridge:
             if attention.get("reason"):
                 tail.append("Why now: " + budget.clip(attention["reason"], 400))
             if attention.get("deadline"):
-                tail.append("Deadline: " + attention["deadline"])
+                tail.append("Deadline: " + local_time.shown(attention["deadline"]))
             tail += [self._help(dto, form, buttons), f"Open the Signoffs view: {url}"]
             if budget.truncated:
                 tail.append(f"Truncated: the complete text is in the Signoffs view: {url}")
-            text = "\n".join([*head, "", *body, "", *tail]).strip()
+            text = "\n".join([*head, "", *body, "", *facts, *([""] if facts else []), *tail]).strip()
             if len(text) <= TEXT_BUDGET and store.utf16_units(text) <= store.MAX_UTF16_UNITS - 60:
                 return text, buttons
         raise DomainError("validation_error", "The Signoff post does not fit a Telegram message")
@@ -362,9 +391,14 @@ class SignoffBridge:
             ctx = self.context(uow)
             current = {}
             for delivery in self.service.notifications.deliveries_in(ctx, uow)["items"]:
+                if delivery["kind"] == "summary":
+                    changed = self._summary(uow, delivery, now) or changed
                 for item in delivery["items"]:
-                    if bridgeable(item):
+                    # A card the summary lists only because it waits long gets no post of its own.
+                    if bridgeable(item) and item["attention"]["notify"]:
                         current[item["id"]] = (delivery, item)
+                    elif delivery["kind"] == "individual":
+                        changed = self._private_waits(uow, item) or changed
             for post in self._current_posts(uow):
                 reason = self._retire_reason(uow, post, current, now, ctx.principal_id)
                 if reason:
@@ -386,6 +420,26 @@ class SignoffBridge:
         if changed:
             bridge.wake()
         return changed
+
+    def _summary(self, uow, delivery, now):
+        """One message for the daily summary: what still waits for the owner, with how long. A card that is not mirrored here is
+        only counted."""
+        shown = [item for item in delivery["items"] if bridgeable(item)]
+        lines = [f"Still waiting for you: {len(delivery['items'])}"]
+        for item in shown[:SUMMARY_LINES]:
+            days = (store.parse(now) - store.parse(item["created_at"])).days
+            lines.append(f"• {Budget().clip(item['title'], 120)} ({item.get('project_name') or 'Global'}"
+                         + (f", {days} day{'s' if days != 1 else ''})" if days else ")"))
+        more = len(delivery["items"]) - len(shown[:SUMMARY_LINES])
+        if more:
+            lines.append(f"{'And ' if shown else ''}{more} more in the app.")
+        lines.append(f"Open the Signoffs view: {self.url({})}")
+        return enqueue_notice(self.bridge, uow, "signoffs", "\n".join(lines), f"summary:{delivery['id']}")[2]
+
+    def _private_waits(self, uow, item):
+        """Says once that a card waits whose recipient and text stay in the app."""
+        return enqueue_notice(self.bridge, uow, "signoffs", "A personal message waits for your approval. Its text is only in the app: "
+                              + self.url(item), f"private:{item['id']}")[2]
 
     @staticmethod
     def _current_posts(uow):
@@ -571,10 +625,10 @@ class SignoffBridge:
         return changed
 
     def _status_notices(self, uow, ctx, state, now):
-        """A separate, non-actionable notice when a Signoff posted here later failed, conflicted or needs reconciliation.
+        """A separate, non-actionable notice when a Signoff posted here became outdated, failed, or ended not confirmed.
 
-        Approval counts as resolved; this only reports that what followed did not complete. Nothing is retried and the
-        notice is not an actionable post, so no reaction or reply on it ever decides anything.
+        Approval counts as resolved; this only reports that it was not carried out, or not surely. Nothing is retried and
+        the notice is not an actionable post, so no reaction or reply on it ever decides anything.
         """
         rows = uow.connection.execute(
             f"SELECT s.id, {execution_sql('s')} AS outcome FROM signoffs s WHERE s.category!='input_request' "
@@ -592,10 +646,12 @@ class SignoffBridge:
             dto = self.service._dto(row, uow)
             project = uow.repository("projects").get(row["review_project_id"]) if row["review_project_id"] else None
             dto.update(project_name=(project or {}).get("name") or "Global", project_slug=(project or {}).get("slug"))
-            detail = (row["error_json"] or {}).get("message") or ((dto.get("platform") or {}).get("execution") or {}).get("error")
-            detail = Budget().clip(detail if isinstance(detail, str) and detail else "The application did not complete.", 400)
-            text = (f"Status: {dto['title']}\n{dto['project_name']}\n\nThis was approved but did not complete "
-                    f"({kind.replace('_', ' ')}): {detail}\nNothing was retried automatically.\nDetails are in the Signoffs view: {self.url(dto)}")
+            detail = (row["error_json"] or (row["execution_json"] or {}).get("error")
+                      or ((dto.get("platform") or {}).get("execution") or {}).get("error"))
+            detail = detail.get("message") if isinstance(detail, dict) else detail
+            detail = Budget().clip(detail if isinstance(detail, str) and detail else "no reason was recorded", 400)
+            text = (f"Status: {dto['title']}\n{dto['project_name']}\n\n{STATUS_TEXTS[kind]}: {detail}\n"
+                    f"Nothing was retried automatically.\nDetails are in the Signoffs view: {self.url(dto)}")
             identity = new_id()
             generation = (uow.connection.execute("SELECT max(generation) FROM telegram_signoff_posts WHERE signoff_id=?",
                                                  (row["id"],)).fetchone()[0] or 0) + 1

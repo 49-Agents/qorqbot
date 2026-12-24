@@ -201,19 +201,24 @@ def touch_session(conn, session_id: str, now: str) -> None:
 
 
 def end_session(conn, session_id: str, reason: str, now: str) -> bool:
-    """Close a binding and settle its inputs: nothing that was waiting was typed, so it becomes undelivered; an input claimed
-    but not settled may have been typed, so it becomes uncertain. Neither is ever replayed."""
+    """Close a binding and settle its inputs. An input claimed but not settled may have been typed, so it becomes uncertain and
+    is never replayed. Nothing that was waiting was typed: an owner Chat message keeps waiting for the agent's next session,
+    except ``/exit`` (it asked for this end); every other input was meant for this session and becomes undelivered. The Chat
+    message this session was opened with was given to its process directly, before it waited here: it is uncertain too."""
     row = get_session(conn, session_id)
     if row is None or row["ended_at"] is not None:
         return False
     conn.execute("UPDATE native_sessions SET ended_at=?,end_reason=? WHERE id=? AND ended_at IS NULL", (now, reason[:120], session_id))
     for item in rows(conn.execute("SELECT * FROM native_inputs WHERE session_id=? AND state IN ('waiting','submitting') ORDER BY sequence",
                                   (session_id,))):
-        if item["state"] == STATE_WAITING:
-            settle_input(conn, item["id"], STATE_UNDELIVERED, "session_ended", {"session_end": reason[:120]}, (STATE_WAITING,))
-        else:
-            settle_input(conn, item["id"], STATE_UNCERTAIN, "session_ended_during_submit", {"session_end": reason[:120]},
-                         (STATE_SUBMITTING,))
+        if item["state"] == STATE_WAITING and json.loads(item["metadata_json"]).get("opened_session"):
+            settle_input(conn, item["id"], STATE_SUBMITTING, "claimed", {}, (STATE_WAITING,))
+        elif item["state"] == STATE_WAITING:
+            if item["input_type"] != TYPE_CHAT or (item["body"] or "").strip() == "/exit":
+                settle_input(conn, item["id"], STATE_UNDELIVERED, "session_ended", {"session_end": reason[:120]}, (STATE_WAITING,))
+            continue
+        settle_input(conn, item["id"], STATE_UNCERTAIN, "session_ended_during_submit", {"session_end": reason[:120]},
+                     (STATE_SUBMITTING,))
     bump(conn, row["agent_id"])
     return True
 
@@ -658,6 +663,14 @@ def _moment(stamp: str) -> datetime:
 def reply_by_sequence(conn, agent_id: str, sequence: int):
     row = conn.execute("SELECT * FROM native_replies WHERE agent_id=? AND completion_sequence=?", (agent_id, sequence)).fetchone()
     return dict(row) if row else None
+
+
+def reply_end_before(conn, session: dict, moment: str) -> int:
+    """Where the conversation's last indexed reply before ``moment`` ends in its archive (0 when there is none): a record
+    boundary that everything written since lies behind."""
+    return conn.execute("SELECT COALESCE(MAX(raw_offset+raw_length),0) FROM native_replies WHERE agent_id=? AND provider=? "
+                        "AND conversation_id=? AND completed_at<?",
+                        (session["agent_id"], session["provider"], session["conversation_id"], moment)).fetchone()[0]
 
 
 def replies_at(conn, agent_id: str, provider: str, conversation_id: str, offsets) -> list[dict]:

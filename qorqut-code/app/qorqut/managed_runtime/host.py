@@ -231,6 +231,7 @@ class ManagedHost:
         self._serving = False
         self._driver = None
         self._close_request = None                  # (mode, reason)
+        self._close_after_turn = False              # close once nothing runs; messages are taken until then
         self._driver_exit = None                    # (code, unexpected)
         self._ready_since = None
         # published record
@@ -239,6 +240,7 @@ class ManagedHost:
         # session facts
         self.session_id = self.transcript_path = self.claude_pid = self.claude_identity = None
         self.activity = self.turn_started_at = None
+        self.background = 0                         # background commands and helpers that run now, as far as the client tells
         self.pending: collections.OrderedDict = collections.OrderedDict()
         self.inflight: collections.OrderedDict = collections.OrderedDict()
         self.last_turn: dict | None = None
@@ -481,7 +483,7 @@ class ManagedHost:
         pending = [dict(item) for item in self.pending.values()]
         status = {**self._identity(), "phase": self._phase(), "activity": self.activity, "turn_started_at": self.turn_started_at,
                   "pending": pending, "last_turn_status": (self.last_turn or {}).get("status"), "last_turn": self.last_turn,
-                  "usage": self.usage, "client_compacted": self.client_compacted,
+                  "usage": self.usage, "client_compacted": self.client_compacted, "background": self.background,
                   "inflight": list(self.inflight)[:20], "seq": self.events.seq, "last_activity_at": self.last_activity_at,
                   "idle_seconds": self.launch["idle_seconds"], "last_error": self.last_error}
         if len(json.dumps(status, ensure_ascii=False, default=str)) > MAX_STATUS_BYTES:
@@ -592,6 +594,8 @@ class ManagedHost:
                     mode, reason = self._close_request
                 elif stop.is_set():
                     mode, reason = "graceful", "signal"
+                elif self._close_after_turn and self._resting() and not self.activity:     # also a turn the client started
+                    mode, reason = "graceful", "after_turn"
                 elif self._idle_due():
                     mode, reason = "graceful", "idle"
                 else:
@@ -620,8 +624,10 @@ class ManagedHost:
 
     def _idle_due(self) -> bool:
         seconds = self.launch["idle_seconds"]
-        return (seconds > 0 and self.phase_state == "ready" and not self.inflight and not self.pending
-                and time.monotonic() - self.last_activity_mono >= seconds)
+        return seconds > 0 and self._resting() and time.monotonic() - self.last_activity_mono >= seconds
+
+    def _resting(self) -> bool:
+        return self.phase_state == "ready" and not self.inflight and not self.pending
 
     def _become_ready(self):
         """Under the lock. The session exists: accept messages."""
@@ -789,8 +795,14 @@ class ManagedHost:
         self._touch()
 
     def _event_activity(self, event):
-        self.activity = str(event.get("text") or "")[:200] or None
+        # A helper that goes on after the turn is told by ``background``; without that, its words are the only sign of it.
+        if self.inflight or not (event.get("helper") and self.background):
+            self.activity = str(event.get("text") or "")[:200] or None
         self._touch()                                  # a turn the host did not start (a wake-up) is still activity
+
+    def _event_background_tasks(self, event):
+        self.background = event["count"]
+        self._touch()
 
     def _event_permission_request(self, event):
         # Never a pending request: the owner is not asked for permissions (``_answer_permission`` replies, outside the lock).
@@ -1024,20 +1036,26 @@ class ManagedHost:
             method = getattr(self._driver, "compact" if name == "compact" else "update_settings", None)
             if method is None:
                 return protocol.rejected(request_id, protocol.REJECT_UNSUPPORTED_COMMAND)
-            try:
-                accepted = bool(method() if name == "compact" else method(model=arguments["model"], effort=arguments["effort"]))
-            except ValueError:
-                return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the client refused that value")
-            except Exception:
-                return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
-            if accepted:
+            if name == "model" and self._close_after_turn:
+                return protocol.ok(request_id, name=name, accepted=False)
+        # Outside the lock: the driver waits for the client's answer, which reaches it through this host's own events.
+        try:
+            accepted = bool(method() if name == "compact" else method(model=arguments["model"], effort=arguments["effort"]))
+        except ValueError:
+            return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the client refused that value")
+        except Exception:
+            return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
+        if accepted:
+            with self._lock:
                 self._touch()
-            return protocol.ok(request_id, name=name, accepted=accepted)
+        return protocol.ok(request_id, name=name, accepted=accepted)
 
     def _op_close(self, request_id, arguments):
         mode = arguments["mode"]
         with self._lock:
-            if self._close_request is None and self.phase_state not in ("closing", "closed", "failed"):
+            if mode == "after_turn":
+                self._close_after_turn = True
+            elif self._close_request is None and self.phase_state not in ("closing", "closed", "failed"):
                 self._close_request = (mode, "requested")
             elif mode == "now" and self._close_request is not None and self._close_request[0] == "graceful":
                 self._close_request = ("now", self._close_request[1])

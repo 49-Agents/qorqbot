@@ -31,6 +31,8 @@ def build(runtime_parts, *, endpoint=None) -> ExpertHttp:
     same one to ``ManagedLaunch``: ``--service-url``/``QORQUT_MCP_URL`` or ``http://<host>:<port>/mcp``); when it is not
     given, the dashboard's first configured origin stands in. The runtime's ``prepare`` normalises either with
     ``bootstrap.client.service_url`` before appending ``/mcp/expert``."""
+    from qorqut.agents.preferences import load_preferences
+
     from . import access, credentials, startup
     from .found import FoundConversations
     from .recording import Recorder
@@ -40,6 +42,29 @@ def build(runtime_parts, *, endpoint=None) -> ExpertHttp:
     paths = runtime_parts.paths
     root = paths.expert_agents                       # <operations>/expert-agents: the classes, index.json and work folders
     store = SessionStore(root)
+
+    # The owner's general preferences are read with each class's group skills, so they reach every expert and a change of
+    # them moves the signal, also for a class without groups. The view is asked for per read: it may be attached later.
+    def skills(class_def):
+        view = getattr(runtime_parts.resolver, "agentic_view", None)
+        marker = None if view is None else view.change_marker()    # before the read: a change made while it runs shows
+        found = access.group_skills(class_def, runtime_parts.application, runtime_parts.resolver)
+        if view is not None:
+            try:
+                found.preferences = load_preferences(view).text
+            except Exception:  # noqa: BLE001 - the folder keeps the preferences it holds, and the next read tries again
+                marker = None
+            found.signal = None if found.signal is None or marker is None else (found.signal, marker)
+        return found
+
+    def skills_signal(class_def):
+        signal = access.group_signal(class_def, runtime_parts.application, runtime_parts.resolver)
+        view = getattr(runtime_parts.resolver, "agentic_view", None)
+        if view is None:
+            return signal
+        marker = view.change_marker()
+        return None if signal is None or marker is None else (signal, marker)
+
     sessions = ExpertRuntime(
         operations_root=paths.operations,
         runtime_root=paths.expert_agents_runtime,    # <operations>/.runtime/expert-agents
@@ -52,9 +77,9 @@ def build(runtime_parts, *, endpoint=None) -> ExpertHttp:
         missing_tools=lambda class_def: access.catalog_for(class_def, runtime_parts.application, runtime_parts.resolver).missing,
         # The skills the extensions in the class's groups give it, from the packages in the agentic layer, so a session
         # reads the same instructions the coordinator's agents do.
-        skills=lambda class_def: access.group_skills(class_def, runtime_parts.application, runtime_parts.resolver),
-        # What moves when those skills or the owner rules in them may have changed, asked before reading them again.
-        skills_signal=lambda class_def: access.group_signal(class_def, runtime_parts.application, runtime_parts.resolver),
+        skills=skills,
+        # What moves when those skills or the owner's preferences may have changed, asked before reading them again.
+        skills_signal=skills_signal,
         # The startup context block the session's instruction file opens with: the coordinator's copied sections and the
         # live snapshot, read when the session opens.
         startup_context=lambda class_def: startup.startup_text(runtime_parts.application, runtime_parts.resolver),

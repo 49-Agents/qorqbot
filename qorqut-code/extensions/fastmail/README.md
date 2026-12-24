@@ -28,6 +28,9 @@ read no token, contact nobody and take no configuration. A download carries the 
   list. The extension has no arrival source of its own.
 - The `fastmail` CalDAV connection type for the generic `calendar_*` operations keeps its login in the owner's `calendar.json`
   (see [docs/CALENDAR.md](docs/CALENDAR.md)); it needs no engine and is offered while the extension is ready.
+- A source of contact times (`runtime.contact_times`): for an email address it is asked about, the time of the newest mail that
+  address sent, or that the owner's account sent to it (To, Cc or Bcc). Drafts, trash, spam and mail to more than 20 recipients
+  do not count. Only the time leaves the extension, no message body is read and nothing about an address is logged.
 
 ## Connecting
 

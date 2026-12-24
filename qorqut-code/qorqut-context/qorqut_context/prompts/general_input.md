@@ -48,7 +48,9 @@ as "the narrator" stays in the text until the narrator's identity is established
 do not guess the narrator's name or merge narrators across sources without evidence.
 A mention inside a reported activity is not independent evidence for a new
 attribute or relationship; a clearly identified person or organization may still
-be an entity. Entity summaries may mention material context but must not reproduce notes.
+be an entity. A reported meeting, conversation, introduction or shared work
+between the owner and a person does show that they know each other: record that
+relationship. Entity summaries may mention material context but must not reproduce notes.
 
 Recording a report or request never accepts an operational Action, creates a task,
 authorizes execution or creates a deliverable entity: "we hired Jesse", "I registered

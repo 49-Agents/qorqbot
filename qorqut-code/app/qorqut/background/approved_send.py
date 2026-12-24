@@ -29,3 +29,14 @@ def approved_send_plan(job, args, operation, uow):
             or changes[0].values.get('kind') != job['kind']):
         raise denied
     return plan
+
+
+def approved_at(job, uow):
+    """When the owner approved the Signoff behind ``job``. An action whose provider asks for that moment takes it from here:
+    it does not exist while the card is made, so neither its arguments nor the card can hold it."""
+    row = uow.connection.execute(
+        "SELECT json_extract(decision_json,'$.at') FROM signoffs WHERE state='applied' AND json_extract(decision_json,'$.kind')='approve' "
+        "AND json_extract(apply_result_json,'$.data.job_id')=?", (job['id'],)).fetchone()
+    if row is None:
+        raise DomainError('forbidden', 'This job is not backed by an approved Signoff')
+    return row[0]

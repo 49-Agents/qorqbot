@@ -10,6 +10,7 @@ import unittest
 
 import uuid
 
+from qorqut import account_state
 from qorqut.managed_runtime import manager as hosts
 from qorqut.managed_runtime.client import HostUnavailable
 from qorqut.native_chat.adapters import ManagedAdapter
@@ -141,6 +142,19 @@ class Deferrals(Fixture):
                            "host_unverified")
         self.assertOutcome(self.submit(Managed(host(self.client(status_reply=OSError("socket"))))), "deferred", "host_unverified")
         self.assertUntouched()
+
+    def test_an_agent_at_its_usage_limit_is_sent_nothing_until_a_turn_gets_through(self):
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
+        refused = {"status": "error", "error": "limit", "error_kind": "usage_limit", "resets_at": None, "finished_at": "2026-12-15T10:00:00Z"}
+        limited = Managed(host(self.client(status_reply=status(last_turn_status="error", last_turn=refused))))
+        self.assertOutcome(self.submit(limited), "deferred", "usage_limit")
+        reopened = Managed(host(self.client()))                    # a new process of the agent has no turn behind it yet
+        self.assertOutcome(self.submit(reopened), "deferred", "usage_limit")
+        self.assertUntouched()
+        done = {"status": "completed", "finished_at": "2026-12-15T11:00:00Z"}
+        works = Managed(host(self.client(status_reply=status(last_turn_status="completed", last_turn=done))))
+        self.assertEqual(self.submit(works).status, "submitted")
 
     def test_a_host_that_went_away_between_looking_and_asking_is_a_closed_session(self):
         for reason in ("no_host", "not_running"):

@@ -46,6 +46,7 @@ class Login:
         self.emails, self.changes, self.state = {}, {}, "s1"
         self.addressed = []  # the JMAP account of every method call, in order
         self.writes = []     # the arguments of every Mailbox/set
+        self.reads = []      # (method, arguments) of every Email/query and Email/get
 
     def mail(self, identity, **more):
         """A message that arrived in this login's inbox."""
@@ -85,6 +86,8 @@ class Jmap:
         name, args, tag = json.loads(request.content)["methodCalls"][0]
         account = args["accountId"]
         login.addressed.append(account)
+        if name in {"Email/query", "Email/get"}:
+            login.reads.append((name, args))
         if name == "Mailbox/get":
             data = {"state": "m1", "list": login.folders[account], "notFound": []}
         elif name == "Mailbox/set":
@@ -285,6 +288,23 @@ class ServingTests(FastmailBase):
         self.assertNotIn(revoked, response.text + folders.text + json.dumps(self.listed()))
         fixed = self.put(token=TOKEN_A)  # a new token replaces the account and it is healthy again
         self.assertEqual((fixed.json()["state"], fixed.json()["address"]), ("ready", "owner-a@fastmail.test"))
+
+
+    def test_mail_with_one_correspondent_is_searched_and_read_without_its_body(self):
+        self.put()
+        self.login_a.folders["ua"] += [{"id": name, "role": name, "name": name} for name in ("drafts", "trash", "junk")]
+        self.login_a.mail("m1")
+        self.assertEqual(self.get("/accounts/fm-a/messages?correspondent=an%40example.test&limit=2").json()["ids"], ["m1"])
+        copied = {"operator": "OR", "conditions": [{field: "an@example.test"} for field in ("to", "cc", "bcc")]}
+        address = {"operator": "OR", "conditions": [{"from": "an@example.test"},
+            {"operator": "AND", "conditions": [{"inMailbox": "sent-ua"}, copied]}]}
+        self.assertEqual(self.login_a.reads[-1][1]["filter"], {"operator": "AND", "conditions": [
+            address, {"inMailboxOtherThan": ["drafts", "trash", "junk"]}, {"notKeyword": "$draft"}]})
+        self.assertEqual(self.get("/accounts/fm-a/messages/m1?body=false").status_code, 200)
+        asked = self.login_a.reads[-1][1]
+        self.assertNotIn("fetchAllBodyValues", asked)
+        self.assertFalse({"bodyValues", "textBody", "htmlBody", "attachments"} & set(asked["properties"]))
+        self.assertIn("bcc", asked["properties"])
 
 
 class ArrivalsTests(FastmailBase):

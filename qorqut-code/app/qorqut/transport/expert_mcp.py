@@ -44,14 +44,15 @@ class ExpertSessionCaller:
 
     def inventory(self, actor):
         rows = []
-        for name in sorted(self.catalog(actor).names):
+        grant = self._group_tools(self._require(actor))
+        for name in sorted(self.catalog(actor, grant=grant).names):
             try:
                 descriptor = self.runtime.registry.get(name)
             except DomainError:
                 continue
             rows.append({"canonical_operation": name, "exposed_aliases": [],
                 "input_schema_version": descriptor.version, "plugin_requirement": None,
-                "effective_mode": "allow", "supports_signoff": descriptor.supports_signoff,
+                "effective_mode": grant.tools.get(name, "allow"), "supports_signoff": descriptor.supports_signoff,
                 "source": {"kind": "expert_session"}, "available": True})
         return rows
 

@@ -15,13 +15,8 @@ boundary is not an OS sandbox.
 
 ## Raise a flare for review
 
-For a lasting preference about one skill, Ordubashy takes the key from skill_rules_list and proposes the
-rule file's full new text with skill_rule_set, keeping the rules already in it (skill_rules_list with the
-key shows them); the owner approves the diff on a Signoff. No directive is captured for it.
-For any other, Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and
-proposed_rule. The owner decides on the wording. Only the Learning Applier publishes it, through the
-owner-invoked application with an agreed plan. Keep personal values in Context.
-Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
+A preference about one Project or Task is a decision on its timeline; one about a skill or for all agents is proposed by Ordubashy: read preferences_list, send the complete new text with preference_set, and the owner approves the diff on a Signoff.
+Other agents relay the owner's words to Ordubashy. Keep personal values in Context. Apply current directions to the work they address.
 Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 
 ## Decide what a change needs
@@ -39,7 +34,7 @@ universal preference. If the request contradicts another rule or its intended
 scope is genuinely unclear, resolve that conflict with the owner.
 
 Never fabricate a Chat input. Do not edit active files through shell, generated
-instructions or a raw authoring call as a workaround. Apart from skill_rule_set, application
+instructions or a raw authoring call as a workaround. Apart from preference_set, application
 is the separately owner-invoked Overseer workflow with its approved plan Signoff.
 
 ## Find and update the canonical asset during approved application

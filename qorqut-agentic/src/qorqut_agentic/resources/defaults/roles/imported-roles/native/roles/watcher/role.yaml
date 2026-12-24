@@ -1,6 +1,6 @@
 schema_version: 1
 id: watcher
-version: 1.0.0
+version: 1.1.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/watcher/BRIEF.md

@@ -1,18 +1,25 @@
 """The Watcher's runs every 4 hours: when a run is due, the window it reads, and the one report it sends Ordubashy."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace as NS
 import unittest
 
+from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.application.plans import schema
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 from qorqut_operations.records import public_ids
 
+from qorqut import account_state
 from qorqut.intake_contracts import CompactReceipt, WatcherOpening
 from qorqut.native_chat.opener import SessionOpener
+from qorqut.signoffs.ports import HostInputSources
 
+from qorqut.watcher.asks import check_receipt
 from qorqut.watcher.operations import Watcher, report_body
 from qorqut.watcher.runs import Runs, cron
 from qorqut.watcher.schema import NOTE
+from qorqut.watcher.window import window_receipt
 
 from test_experience import ExperienceCase
 
@@ -35,7 +42,14 @@ class WatcherCase(ExperienceCase):
     def setUp(self):
         super().setUp()
         self.now = NOW
+        # As on the host: a report's stalled Task is judged with the Signoffs linked to it.
+        self.runtime.signoffs.ports = replace(self.runtime.signoffs.ports, sources=HostInputSources())
         self.watcher = self.agent('watcher', 'Watcher')
+        # The host's message tools are not part of this fixture: an agent's message is read where this one is allowed.
+        self.runtime.application.registry.register(OperationDescriptor(
+            'agents_messages_list', schema({'scope': {'enum': ['project', 'global']}}),
+            scope_kinds=frozenset({'project', 'global'}), global_capability='read_global_context', effect_kind='read',
+            supports_signoff=False, resolve_namespace=lambda ctx, args: 'global', read=lambda *a: {'items': []}))
         contexts = {ctx.principal_id: ctx for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker,
                                                       self.applier, self.watcher)}
         self.runtime.application.policy.context_for = lambda agent, **_: contexts[agent]
@@ -48,6 +62,8 @@ class WatcherCase(ExperienceCase):
         self.real_opener = SessionOpener(self.runtime, managed_of=lambda: self.opener, probe=None, registry=None, locks=None,
                                          wake=None, adopt=None, limits=lambda: (45.0, 0.0, 600.0), clock=lambda: self.tick)
         self.opener.owner_on_the_way = self.real_opener.owner_on_the_way
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
 
     # ----- fixtures --------------------------------------------------------------------------------------------------
 
@@ -78,18 +94,65 @@ class WatcherCase(ExperienceCase):
                 'result_json': None})
         return identity
 
-    def item(self, text='The owner asked for the invoice.', kind='unrecorded_ask', evidence='owner: "Send the invoice."'):
-        return {'kind': kind, 'text': text, 'evidence': evidence}
+    def item(self, text='The owner asked for the invoice.', kind='unrecorded_ask', evidence='owner: "Send the invoice."',
+             record=None):
+        """One report item. An ask with no ``record`` given is a request the running run has checked."""
+        item = {'kind': kind, 'text': text, 'evidence': evidence, **({'record': record} if record else {})}
+        if record is None and kind == 'unrecorded_ask':
+            item.update(record='a' * 32, check_receipt=self.checked('a' * 32))
+        return item
+
+    def checked(self, event_id):
+        """What ``watcher_ask_check`` returns to the Watcher's running run for this id."""
+        with self.runtime.database.read() as uow:
+            found = uow.connection.execute("SELECT id FROM watcher_runs WHERE state='running' AND agent_id=?",
+                                           (self.watcher.principal_id,)).fetchone()
+        return check_receipt(found, event_id) if found else 'none'
+
+    def quiet_task(self):
+        """A Task whose 24th hour without a change falls inside the window of ``run_row``."""
+        identity, changed = new_id(), at(self.now - timedelta(hours=24, minutes=30))
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute(
+                'INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) '
+                "VALUES(NULL,?,'Renew the domain.','open',?,?,?)", (identity, self.lead, changed, changed))
+        return identity
+
+    def question(self):
+        """A message of an agent to Ordubashy, three hours old and not answered."""
+        identity, sent = new_id(), at(self.now - timedelta(hours=3))
+        with self.runtime.database.transaction() as uow:
+            event = uow.connection.execute(
+                'INSERT INTO inbox_events(project_id,source_type,source_id,actor_id,event_type,summary,created_at) '
+                "VALUES(NULL,'agent_messages',?,?,'direct_message','Which one?',?)",
+                (identity, self.worker, sent)).lastrowid
+            uow.connection.execute(
+                'INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,created_at,'
+                "current_sender_id,current_recipient_id) VALUES(?,?,NULL,?,?,NULL,?,'Which one?',?,?,?)",
+                (identity, event, self.worker, self.lead, identity, sent, self.worker, self.lead))
+        return identity
+
+    def receipt(self):
+        """What the last page of the Watcher's running run returns; with no running run there is nothing to have read."""
+        with self.runtime.database.read() as uow:
+            found = uow.connection.execute("SELECT id FROM watcher_runs WHERE state='running' AND agent_id=?",
+                                           (self.watcher.principal_id,)).fetchone()
+            return window_receipt(uow.repository('watcher_runs').get(found['id'])) if found else 'none'
 
     def report(self, items, summary='One watch.', ctx=None):
+        arguments = {'items': items, 'summary': summary, 'window_receipt': self.receipt()}
         with self.runtime.database.transaction() as uow:
-            plan = self.watcher_ops.report_prepare(ctx or self.watcher, {'items': items, 'summary': summary}, None, uow)
+            plan = self.watcher_ops.report_prepare(ctx or self.watcher, arguments, None, uow)
             return self.watcher_ops.report_apply(ctx or self.watcher, plan, uow)
 
     def send_report(self, key=None, **args):
         """The report as the Watcher's tool call, through the engine: its schema, receipts and replay check."""
+        args.setdefault('window_receipt', self.receipt())
         return self.runtime.application.invoke(self.watcher, 'watcher_report_send', {'scope': 'global', **args},
                                                InvocationOptions(idempotency_key=key or new_id()))
+
+    def key(self, run_id, attempt):
+        return f'watcher:{run_id}:{self.row(run_id)["slot"]}:{attempt}'
 
     def public_id(self, identity):
         with self.runtime.database.read() as uow:
@@ -165,6 +228,8 @@ class WatcherCase(ExperienceCase):
         self.assertNotIn('watcher_report_send', opening.reads)
         self.assertTrue(text.startswith('<qorqut-workflow>\n') and text.endswith('\n</qorqut-workflow>'))
         for said in ('Nobody is waiting for a reply.', 'call watcher_report_send once', '"summary": "..."',
+                     'Start with watcher_window_read with no cursor', '"window_receipt": "..."',
+                     '"record": "..."', '"check_receipt": "..."', 'record is the id the item stands on',
                      'summary is always needed', 'Use a new idempotency_key', 'run_id is for logs only'):
             self.assertIn(said, text)
         self.assertNotIn('watcher_run_get, then', text)
@@ -176,7 +241,7 @@ class WatcherCase(ExperienceCase):
         self.tick += 100
         self.watcher_runs.step()          # records the conversation
         opened, = self.opener.opened
-        self.assertEqual((opened['closing'], opened['key']), ('', f'watcher:{run}:1'))
+        self.assertEqual((opened['closing'], opened['key']), ('', self.key(run, 1)))
         self.assertEqual(opening_of(opened['text']).run_id, self.public_id(run))
         row = self.row(run)
         self.assertEqual((row['state'], row['agent_id'], row['conversation_id'], row['attempts']),
@@ -278,7 +343,7 @@ class WatcherCase(ExperienceCase):
         run, = self.due()
         self.look(2)
         opened = self.opener.opened[-1]
-        self.assertEqual((opened['closing'], opened['key']), ('', f'watcher:{run}:1'))
+        self.assertEqual((opened['closing'], opened['key']), ('', self.key(run, 1)))
         self.assertEqual(self.row(run)['conversation_id'], 'conversation-2')
 
     def test_a_close_that_fails_is_tried_again_up_to_the_attempt_limit(self):
@@ -304,10 +369,10 @@ class WatcherCase(ExperienceCase):
 
     # ----- a full conversation ---------------------------------------------------------------------------------------
 
-    def filling_run(self):
-        """A run running in its conversation, in the middle of a turn that has filled it. Returns its id, the usage the host
-        reports (emptied or filled by the test) and the closes asked for."""
-        closed, usage = [], {}
+    def hosted_run(self):
+        """A run running in its conversation. Returns its id, what the host adds to its status (filled by the test) and the
+        closes asked for; a close ends the session."""
+        closed, extra = [], {}
 
         def close(agent_id, mode):
             closed.append((agent_id, mode))
@@ -317,33 +382,38 @@ class WatcherCase(ExperienceCase):
             if self.opener.conversation is None:
                 return None
             status = {'status': 'ok', 'state': 'ready', 'phase': self.opener.phase, 'session_id': self.opener.conversation,
-                      'usage': dict(usage)}
+                      **extra}
             return NS(client=NS(status=lambda: status))
 
         self.opener.close, self.opener.handle = close, handle
         run, = self.due()
         self.look(2)
+        return run, extra, closed
+
+    def filling_run(self):
+        """A hosted run in the middle of a turn that has filled its conversation."""
+        run, extra, closed = self.hosted_run()
         self.opener.phase = 'working'
-        usage.update(tokens=410_000, window=1_000_000)
-        return run, usage, closed
+        extra.update(usage={'tokens': 410_000, 'window': 1_000_000})
+        return run, extra, closed
 
     def test_a_running_watch_over_the_limit_is_closed_mid_turn_and_started_again_in_a_fresh_conversation(self):
-        run, usage, closed = self.filling_run()
+        run, host, closed = self.filling_run()
         self.look()                                          # the close is asked
         self.assertEqual((closed, self.row(run)['state']), ([(self.watcher.principal_id, 'graceful')], 'running'))
-        usage.clear()
+        host.clear()
         self.opener.phase = 'idle'
         self.now += timedelta(minutes=5)
         self.look(3)                                         # waiting, started, recorded
         first, second = self.opener.opened
-        self.assertEqual((second['closing'], second['key']), ('', f'watcher:{run}:2'))
+        self.assertEqual((second['closing'], second['key']), ('', self.key(run, 2)))
         before, after = opening_of(first['text']), opening_of(second['text'])
         self.assertEqual((after.run_id, after.window, after.reads), (before.run_id, before.window, before.reads))
         row = self.row(run)
         self.assertEqual((row['state'], row['attempts'], row['conversation_id']), ('running', 2, 'conversation-2'))
 
     def test_a_second_full_conversation_abandons_the_watch_and_opens_nothing(self):
-        run, usage, closed = self.filling_run()
+        run, _, closed = self.filling_run()
         self.look(4)                                         # closed, waiting, started again, recorded
         self.assertEqual(self.row(run)['conversation_id'], 'conversation-2')
         self.look(4)                                         # the fresh one is full too
@@ -368,10 +438,62 @@ class WatcherCase(ExperienceCase):
         self.opener.conversation = None                      # gone before the report
         self.now += timedelta(minutes=21)
         self.look(3)                                         # waiting, started, recorded
-        self.assertEqual([opened['key'] for opened in self.opener.opened], [f'watcher:{run}:1', f'watcher:{run}:2'])
+        self.assertEqual([opened['key'] for opened in self.opener.opened], [self.key(run, 1), self.key(run, 2)])
         self.report([self.item()])
         row = self.row(run)
         self.assertEqual((row['state'], row['attempts'], len(self.messages()), len(self.runs_of())), ('done', 2, 1, 1))
+
+    # ----- a run that stopped working --------------------------------------------------------------------------------
+
+    def test_a_watch_stopped_by_a_usage_limit_waits_it_out_and_starts_on_the_newest_window(self):
+        self.opener.client_for = lambda profile: 'claude'
+        run, host, closed = self.hosted_run()
+        first_key = self.key(run, 1)
+        ended, resets = at(self.now), at(self.now + timedelta(hours=4, minutes=30))
+        host.update(last_turn={'status': 'error', 'error_kind': 'usage_limit', 'resets_at': resets, 'finished_at': ended})
+        account_state.observe_turn('claude', 'usage_limit', resets, None, ended, 'error')     # as the managed runtime does
+        self.look()                                          # at once, with no idle time to wait out
+        self.assertEqual(closed, [(self.watcher.principal_id, 'graceful')])
+        host.clear()
+        self.look(3)
+        self.assertEqual((self.row(run)['state'], len(self.opener.opened)), ('queued', 1))
+        self.now += timedelta(hours=4)                        # the next slot, still limited
+        self.assertEqual(self.due(), [run])
+        self.look(3)
+        self.assertEqual((self.row(run)['state'], self.row(run)['attempts'], len(self.opener.opened)), ('queued', 0, 1))
+        self.now += timedelta(minutes=31)                     # the limit is over
+        self.look(2)
+        row, second = self.row(run), self.opener.opened[1]
+        self.assertEqual((row['state'], row['attempts'], row['slot']), ('running', 1, '2026-11-22T04:00:00.000000Z'))
+        self.assertEqual(opening_of(second['text']).window.end, '2026-11-22T04:00:00.000000Z')
+        self.assertEqual(second['key'], self.key(run, 1))
+        self.assertNotEqual(second['key'], first_key)
+
+    def test_an_idle_watch_is_started_again_then_abandoned_and_the_next_slot_runs(self):
+        run, _, closed = self.hosted_run()
+        self.now += timedelta(minutes=9)
+        self.look(2)
+        self.assertEqual(closed, [])
+        self.now += timedelta(minutes=2)                      # 11 minutes: in a turn, then the owner writing to it
+        self.opener.phase = 'working'
+        self.look(2)
+        self.opener.phase = 'idle'
+        message = self.owner_message('conversation-1')
+        self.look(2)
+        self.assertEqual(closed, [])
+        for change in ("state='submitting'", "state='submitted',body=NULL"):    # typed
+            with self.runtime.database.transaction() as uow:
+                uow.connection.execute(f'UPDATE native_inputs SET {change} WHERE id=?', (message,))
+        self.look(4)                                          # closed, waiting, started again, recorded
+        self.assertEqual((len(closed), self.row(run)['attempts'], self.row(run)['conversation_id']), (1, 2, 'conversation-2'))
+        self.now += timedelta(minutes=11)
+        self.look(2)
+        self.assertEqual((self.row(run)['state'], self.row(run)['result_json']),
+                         ('abandoned', {'reason': 'The conversation went idle before the run was finished'}))
+        self.now += timedelta(hours=4)
+        later, = self.due()
+        self.look(2)
+        self.assertEqual((self.row(later)['state'], self.row(later)['conversation_id']), ('running', 'conversation-3'))
 
     # ----- the read --------------------------------------------------------------------------------------------------
 
@@ -419,12 +541,13 @@ class WatcherCase(ExperienceCase):
     def test_a_report_with_items_is_one_message_to_ordubashy_and_finishes_the_run(self):
         run_id = self.run_row()
         items = [self.item(), self.item('A Task has had no step for a day.', kind='stalled_work',
-                                        evidence='task:abc "Renew the domain."')]
+                                        evidence='task:abc "Renew the domain."', record=self.quiet_task())]
         self.report(items)
         run = self.row(run_id)
         self.assertEqual(run['state'], 'done')
         self.assertEqual(run['result_json']['summary'], 'One watch.')
         self.assertEqual(run['result_json']['item_count'], 2)
+        self.assertEqual(run['result_json']['records'], [item['record'] for item in items])
         self.assertEqual([(row['position'], row['kind'], row['text']) for row in self.items(run_id)],
                          [(1, 'unrecorded_ask', 'The owner asked for the invoice.'),
                           (2, 'stalled_work', 'A Task has had no step for a day.')])
@@ -464,7 +587,8 @@ class WatcherCase(ExperienceCase):
         sent = self.report([], summary='Nothing was dropped.')
         run = self.row(run_id)
         self.assertEqual((run['state'], run['result_json']),
-                         ('done', {'summary': 'Nothing was dropped.', 'item_count': 0, 'message_id': None, 'body': None}))
+                         ('done', {'summary': 'Nothing was dropped.', 'item_count': 0, 'message_id': None, 'body': None,
+                                   'records': []}))
         self.assertEqual((sent['saved'], sent['event_state'], sent['run_state']), ([], 'handled', 'done'))
         self.assertEqual((self.messages(), self.items(run_id)), ([], []))
 
@@ -484,8 +608,10 @@ class WatcherCase(ExperienceCase):
         self.assertEqual((self.row(run_id)['state'], self.row(other)['state']), ('done', 'running'))
 
     def test_the_report_answers_with_the_shared_receipt(self):
-        self.run_row()
-        reported = self.send_report(items=[self.item(), self.item(kind='someone_waiting')], summary='One watch.')
+        self.run_row(window_start=at(self.now - timedelta(hours=8)))
+        question = self.question()
+        waiting = {**self.item(kind='someone_waiting', record=question), 'check_receipt': self.checked(question)}
+        reported = self.send_report(items=[self.item(), waiting], summary='One watch.')
         receipt = plain(reported.data)
         self.assertEqual(receipt, {
             'schema_version': 2, 'saved': [{'clause': 'c1', 'kind': 'unrecorded_ask'}, {'clause': 'c2', 'kind': 'someone_waiting'}],
@@ -496,7 +622,7 @@ class WatcherCase(ExperienceCase):
         run_id = self.run_row()
         refused = self.send_report(run_id=run_id, items=[self.item()], summary='One watch.')
         self.assertEqual((refused.status, refused.error['code']), ('error', 'validation_error'))
-        for said in ('items (0 to 12 objects with kind, text and evidence)', 'summary', 'with no run_id'):
+        for said in ('items (0 to 12 objects with kind, text, evidence and record)', 'summary', 'with no run_id'):
             self.assertIn(said, refused.error['message'])
         self.assertEqual((self.row(run_id)['state'], self.items(run_id), self.messages()), ('running', [], []))
 
@@ -511,7 +637,8 @@ class WatcherCase(ExperienceCase):
     def test_a_run_that_stopped_running_between_prepare_and_apply_is_refused(self):
         run_id = self.run_row()
         with self.runtime.database.transaction() as uow:
-            plan = self.watcher_ops.report_prepare(self.watcher, {'items': [self.item()], 'summary': 'One watch.'}, None, uow)
+            plan = self.watcher_ops.report_prepare(
+                self.watcher, {'items': [self.item()], 'summary': 'One watch.', 'window_receipt': self.receipt()}, None, uow)
         with self.runtime.database.transaction() as uow:
             uow.repository('watcher_runs').update(run_id, {'state': 'abandoned'})
         for replacement in (False, True):
@@ -532,20 +659,25 @@ class WatcherCase(ExperienceCase):
                          ('running', None, [], []))
 
     def test_an_earlier_watchs_key_is_refused_and_a_new_key_completes_the_later_run(self):
-        report = {'items': [self.item()], 'summary': 'One watch.'}
         self.run_row(slot=at(self.now - timedelta(hours=4)))
-        self.assertEqual(self.send_report('watch-report', **report).status, 'ok')
+        report = {'items': [self.item()], 'summary': 'One watch.'}
+        earlier = {**report, 'window_receipt': self.receipt()}
+        self.assertEqual(self.send_report('watch-report', **earlier).status, 'ok')
         later = self.run_row()
-        refused = self.send_report('watch-report', **report)
+        refused = self.send_report('watch-report', **earlier)
         self.assertEqual((refused.status, refused.error['code']), ('error', 'idempotency_conflict'))
         self.assertIn('new idempotency_key', refused.error['message'])
+        # With the later run's receipt it is other input under a used key, which the engine refuses first.
+        refused = self.send_report('watch-report', **report)
+        self.assertEqual((refused.status, refused.error['code']), ('error', 'idempotency_conflict'))
         self.assertEqual((self.row(later)['state'], len(self.messages())), ('running', 1))
-        self.assertEqual(self.send_report('watch-report-2', **report).status, 'ok')
+        # The later run checks its requests itself.
+        self.assertEqual(self.send_report('watch-report-2', **{**report, 'items': [self.item()]}).status, 'ok')
         self.assertEqual((self.row(later)['state'], len(self.messages())), ('done', 2))
 
     def test_a_retry_after_the_run_is_done_returns_the_saved_receipt_and_sends_nothing_more(self):
         run_id = self.run_row()
-        report = {'items': [self.item()], 'summary': 'One watch.'}
+        report = {'items': [self.item()], 'summary': 'One watch.', 'window_receipt': self.receipt()}
         first = self.send_report('watch-report', **report)
         again = self.send_report('watch-report', **report)
         self.assertEqual((first.status, again.status), ('ok', 'ok'), again.error and plain(again.error))

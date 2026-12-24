@@ -34,7 +34,7 @@ KIND_FOLLOW_UP = "follow_up"  # newly eligible events, to a conversation that al
 KINDS = (KIND_INITIAL, KIND_NEW_SESSION, KIND_FOLLOW_UP)
 
 # Attempt states. ``prepared`` is a reservation before any input. ``submitted`` is the native transport's report that the notice
-# was sent (the agent has not been shown to read anything). ``uncertain`` may have reached the session and is never replayed.
+# was sent (the agent has not been shown to read anything). ``uncertain`` may have reached the session.
 # Only these two cover their events for their conversation; every other state covers nothing.
 # ``deferred``, ``failed``, ``unavailable`` and ``stale`` are definitely not typed: the session was not safely ready, the
 # transport refused, the transport is not supported for this exact session, or the reservation was cancelled before input.

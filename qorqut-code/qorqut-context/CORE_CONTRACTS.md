@@ -296,8 +296,12 @@ pointer before returning. The seed supplies only the person type and a generic
 summary; its source records setup, not invented personal facts. Initialization
 must finish before the host exposes the new installation. The pointer remains
 unchanged during ordinary filing and edits. Profile deletion and removal of its
-person type are rejected. Ordinary propagation cannot mutate the profile or its
-incident relationships; controlled edit entry points rely on the host's configured
+person type are rejected. Ordinary propagation cannot mutate the profile. Of its
+incident relationships it may add, change and remove only those with another person
+(a node whose `basic_entity_type` includes `person`), in either direction and both
+before and after the change; a draft is judged as staged and again as a whole at
+publication. Nor may it change whether a node with a published relationship to the
+profile is a person. Controlled edit entry points rely on the host's configured
 Ordubashy authorization. Source evidence, edit timestamps and superseded values
 use the existing event/Git machinery.
 

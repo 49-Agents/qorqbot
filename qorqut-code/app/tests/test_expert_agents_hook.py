@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from qorqut.expert_agents import hook, prepare
 from qorqut.expert_agents.access import GroupSkills
@@ -22,8 +23,8 @@ MESSAGE_HOOK = ("Before you answer: update the summary in SESSION.md.\n"
                 "{only while the session has no name: Also give this session a short name in SESSION.md.}\n")
 PROMPT = {"hook_event_name": "UserPromptSubmit", "session_id": "aaaaaaaa-1111-4111-8111-111111111111", "prompt": "hello"}
 FIRST, SECOND = "sha256:" + "a" * 64, "sha256:" + "b" * 64
-APPLY = "Owner rules apply in these skills: send. Open the skill before working in its area."
-CHANGED = "Owner rules changed in: send. Open that skill again before acting in its area."
+APPLY = "Preferences apply in these skills: send. Open the skill before working in its area."
+CHANGED = "Preferences changed in: send. Open that skill again before acting in its area."
 
 
 class Folder(unittest.TestCase):
@@ -123,10 +124,10 @@ class OwnerRules(Folder):
         prepare.session_skills(self.work, SimpleNamespace(),
                                GroupSkills(skills, {name: digest for name, digest in rules.items() if digest}))
 
-    def told(self, event="UserPromptSubmit", conversation="one", source=None):
+    def told(self, event="UserPromptSubmit", conversation="one", source=None, *, runtime="claude-code"):
         given = {"hook_event_name": event, "session_id": conversation, **({"source": source} if source else {})}
         out = io.StringIO()
-        hook.run(io.StringIO(json.dumps(given)), session_id=SESSION, instance_root=self.base, out=out)
+        hook.run(io.StringIO(json.dumps(given)), session_id=SESSION, instance_root=self.base, out=out, runtime=runtime)
         found = json.loads(out.getvalue())
         if not found:
             return ""
@@ -154,14 +155,14 @@ class OwnerRules(Folder):
         self.assertIn(CHANGED, self.told())
         self.give(send=FIRST)
         self.assertEqual(self.told("SessionStart", source="compact"), CHANGED)
-        self.assertNotIn("Owner rules", self.told())
+        self.assertNotIn("Preferences ", self.told())
         self.assertEqual(self.told("SessionStart", source="resume"), APPLY)
 
     def test_a_skill_no_longer_granted_is_not_named(self):
         self.give(send=FIRST, plan=FIRST)
         self.told("SessionStart", source="startup")
         self.give(send=FIRST)
-        self.assertNotIn("Owner rules", self.told())
+        self.assertNotIn("Preferences ", self.told())
 
     def test_a_record_that_cannot_be_used_never_costs_the_message(self):
         message = "Before you answer: update the summary in SESSION.md."
@@ -175,6 +176,60 @@ class OwnerRules(Folder):
         (record,) = (self.work / hook.DELIVERED_DIRECTORY).iterdir()
         record.write_text('{"rules": []}')
         self.assertEqual(self.told(), message + "\n\n" + CHANGED)
+        self.assertEqual(self.told(), message)
+
+    def preferences(self, body):
+        given = GroupSkills()
+        given.preferences = body
+        prepare.session_skills(self.work, SimpleNamespace(), given)
+
+    def start_file(self, body):
+        (self.work / "AGENTS.md").write_text(prepare.fill_instructions("Work.", self.work, preferences=body))
+
+    def test_changed_preferences_reach_a_conversation_that_does_not_hold_them_once(self):
+        message = "Before you answer: update the summary in SESSION.md."
+        now = "The owner's preferences changed. They now read:\n\nLong lists."
+        self.preferences("Short lists.")
+        self.start_file("Short lists.")
+        self.assertEqual(self.told("SessionStart", source="startup"), "")
+        self.assertEqual(self.told(), message)
+        self.preferences("Long lists.")
+        self.assertEqual(self.told(), message + "\n\n" + now)
+        self.assertEqual(self.told(), message)
+        self.assertEqual(self.told("SessionStart", source="resume"), "")
+        # Started while the instruction file still holds the earlier text, and after it was written again.
+        self.assertEqual(self.told("SessionStart", "two", "startup"), now)
+        self.assertEqual(self.told(conversation="two"), message)
+        self.start_file("Long lists.")
+        self.assertEqual(self.told("SessionStart", "three", "startup"), "")
+        self.assertEqual(self.told(conversation="three"), message)
+
+    def test_after_a_compaction_codex_gets_the_preferences_again_and_claude_code_reads_its_instruction_file(self):
+        self.preferences("Short lists.")
+        self.start_file("Short lists.")
+        self.told("SessionStart", "codex", "startup", runtime="codex")
+        self.told("SessionStart", "claude", "startup")
+        self.preferences("Long lists.")
+        self.start_file("Long lists.")
+        self.assertEqual(self.told("SessionStart", "codex", "compact", runtime="codex"),
+                         "The owner's preferences changed. They now read:\n\nLong lists.")
+        self.assertEqual(self.told("SessionStart", "claude", "compact"), "")
+        program = prepare.hook_program(SESSION, self.base, "codex")    # the command Codex runs names the client
+        with mock.patch.object(hook, "run", return_value=0) as run:
+            hook.main(program[program.index("--session"):])
+        self.assertEqual(run.call_args.kwargs["runtime"], "codex")
+
+    def test_long_preferences_are_named_by_the_file_that_holds_them(self):
+        message = "Before you answer: update the summary in SESSION.md."
+        long = "Prefer this. " * 300
+        self.preferences("Short.")
+        self.start_file("Short.")
+        self.told("SessionStart", source="startup")
+        self.preferences(long)
+        path = self.work / prepare.PREFERENCES_FILE
+        self.assertEqual(self.told(),
+                         message + "\n\nThe owner's preferences changed. Read them before acting: " + str(path))
+        self.assertEqual(path.read_text(), long)
         self.assertEqual(self.told(), message)
 
     def test_many_names_are_counted_within_the_limit(self):

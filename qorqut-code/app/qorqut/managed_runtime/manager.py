@@ -196,7 +196,7 @@ CLOSED_VIEW = {"open": False, "state": "closed", "phase": None, "activity": None
 
 # Why a host that is gone stopped, in plain words. A host that ended because it was asked to, or sat idle, has no entry: nothing
 # went wrong. Any other reason still says that the session ended unexpectedly.
-NORMAL_ENDS = frozenset({"requested", "idle", "signal", "claude_ended"})
+NORMAL_ENDS = frozenset({"requested", "after_turn", "idle", "signal", "claude_ended"})
 END_TEXT = {
     "claude_exited": "{client} stopped unexpectedly. Send a message to start the session again.",
     "host_gone": "The session stopped unexpectedly. Send a message to start it again.",
@@ -247,7 +247,25 @@ def _view(record, status):
             "turn_error": _turn_error(status), "turn_error_kind": label.get("kind"), "turn_error_resets_at": label.get("resets_at"),
             "turn_error_resets_text": label.get("resets_text"),
             "turn_finished_at": last.get("finished_at") if isinstance(last.get("finished_at"), str) else None, "provider": provider,
-            "session_id": record.get("session_id"), "closed_reason": None, "closed_text": None, "usage": _context_usage(status)}
+            "session_id": record.get("session_id"), "closed_reason": None, "closed_text": None, "usage": _context_usage(status),
+            "last_activity_at": status.get("last_activity_at"), "background": status.get("background"),
+            "answered_at": (status.get("usage") or {}).get("at") if isinstance(status.get("usage"), dict) else None}
+
+
+def feed_account_state(agent_id, view):
+    """Tell ``account_state`` how this agent's last turn ended, so one agent's usage limit marks the whole product and holds what
+    arrives for the agent, and that a running turn is being answered, which ends the hold."""
+    if view.get("provider") and view.get("last_turn_status"):
+        account_state.observe_turn(view["provider"], view.get("turn_error_kind"), view.get("turn_error_resets_at"),
+                                   view.get("turn_error_resets_text"), view.get("turn_finished_at"), view.get("last_turn_status"),
+                                   agent_id=agent_id)
+    if view.get("phase") in WORKING:
+        account_state.working(agent_id, view.get("turn_started_at"), view.get("answered_at"))
+
+
+def view_of(host, status):
+    """What a host's fresh ``status`` says, as ``snapshot`` shows it."""
+    return _view(host.record, status)
 
 
 def _shown(view):
@@ -501,17 +519,10 @@ class ManagedRuntime:
                 self._activity_at[agent_id] = now
             self._views[agent_id] = view
             self._viewed[agent_id] = now
-            self._feed_account_state(view)
+            feed_account_state(agent_id, view)
             if old is None:
                 return view["open"]
             return _shown(old) != _shown(view)
-
-    @staticmethod
-    def _feed_account_state(view):
-        """Tell ``account_state`` how this agent's last turn ended, so one agent's usage limit marks the whole product."""
-        if view.get("provider") and view.get("last_turn_status") in ("completed", "error"):
-            account_state.observe_turn(view["provider"], view.get("turn_error_kind"), view.get("turn_error_resets_at"),
-                                       view.get("turn_error_resets_text"), view.get("turn_finished_at"), view.get("last_turn_status"))
 
     def drain_events(self, agent_id) -> list:
         """The host events read by ``refresh`` since the last drain, oldest first (each drained once)."""
@@ -852,6 +863,8 @@ class ManagedRuntime:
             model, effort = choice["model"], choice["effort"]
         args += table.allowed_tool_arguments(client, workspace)
         args += table.launch_arguments(client, model, effort, workspace)
+        if choice:
+            args = session_models.limited_arguments(client, choice["entry"], args)
         # The client is started with the owner's search PATH as well as the session's: a client that is a script
         # (``#!/usr/bin/env node``, an npm install) finds its interpreter where the owner's terminal does, not only where this
         # service does. The programs a self-contained installation ships come first, then the folders the session names.

@@ -158,6 +158,7 @@ def _setup_input(inp):
 
 
 def _private(tool):
+    # The retired tools stay listed: older transcripts still hold their calls.
     return re.split(r"__|\.", tool)[-1] in {"personal_set", "personal_get", "owner_directive_capture",
                                               "owner_directives_list", "instruction_progress_get", "instruction_receipt_record"}
 

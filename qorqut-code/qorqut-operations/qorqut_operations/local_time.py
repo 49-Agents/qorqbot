@@ -98,6 +98,12 @@ def local(value, zone=None):
     return parsed.astimezone(zone or current_zone()) if parsed else None
 
 
+def shown(value, zone=None):
+    """An instant as the owner reads it: in the owner's zone, which it names. Any other value stays as it is."""
+    here = local(value, zone)
+    return here.strftime("%Y-%m-%d %H:%M %Z") if here else value
+
+
 def local_date(value, zone=None):
     """Operational calendar date of an instant, or None when unknown."""
     parsed = local(value, zone)

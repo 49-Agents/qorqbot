@@ -174,24 +174,25 @@ conversation is starting and enable itself when `reason` becomes `live`.
   input_type: "chat" | "telegram" | "broadcast" | "direct_message" | "inbox_nudge" | "bootstrap_recovery",
   state: "waiting" | "submitting" | "submitted" | "uncertain" | "failed" | "undelivered",
   reason: string | null, body: string | null, session_id,
-  binding: SessionBinding | null,       // the session this input was admitted for; kept after that session ends
+  binding: SessionBinding | null,       // the session this input was admitted for; kept after that session ends (waiting: the open one)
   idempotency_key: string | null,       // the key the owner sent; only for origin "owner" + input_type "chat", else null
   evidence: object, created_at, settled_at }
 ```
 
 * `binding` is resolved from the input's immutable session reference, so a fresh page load still names the exact conversation and
-  generation an old receipt belongs to, whether or not that session is still open. An input is never moved to a replacement
-  session. A client shows or offers anything about a receipt only for the provider/conversation of its `binding`, never by a
+  generation an old receipt belongs to, whether or not that session is still open. Only an owner Chat message that still waits
+  goes to the agent's next session; while one is open, its `binding` names that session. A client shows or offers anything about a receipt only for the provider/conversation of its `binding`, never by a
   remembered mapping and never by treating an unknown binding as the current one.
 * `idempotency_key` lets the page that sent a Chat message find its own receipt. It is receipt metadata (there is no second
   message store); the source keys of Telegram, broadcast, direct-message and inbox inputs are internal and always `null` here.
 
-* `waiting` — admitted, nothing typed; it is typed into **the conversation it was admitted for** when that composer is ready (the
-  owner's draft is never touched). `submitting` — the claim before typing. `submitted` — the submit key was sent (the transcript,
+* `waiting` — admitted, nothing typed; it is typed when the agent's composer is ready (the owner's draft is never touched). An
+  owner Chat message stays `waiting` when its session ends and is delivered once, in order, to the agent's next one; an agent
+  that is asleep and on is opened for it. Every other input is only for the session it was admitted for. `submitting` — the claim before typing. `submitted` — the submit key was sent (the transcript,
   not this record, is the confirmation; processing is not confirmed). `uncertain` — it may have reached the session; it is
   **never retyped** (show "may not have been delivered; check the conversation", offer no automatic resend). `failed` — definitely
-  not typed (refused by the transport). `undelivered` — definitely not typed because the session ended or a different
-  conversation took over; the composer may offer to resend the text (the application keeps `body` for a waiting input only).
+  not typed (refused by the transport). `undelivered` — definitely not typed and no longer due: another input than an owner
+  Chat message whose session ended, `/exit`, a restored copy, or an agent that is no longer active; the composer may offer to resend the text (the application keeps `body` for a waiting input only).
 * `body` is the text the application still holds only while the native conversation certainly does not hold the message
   (`waiting`, and `failed`/`undelivered` so the composer can show or resend it, and `uncertain` so the owner can compare); it is
   cleared once `submitted`, and a private payload (Telegram relay) is never stored at all. There is no writable normalized

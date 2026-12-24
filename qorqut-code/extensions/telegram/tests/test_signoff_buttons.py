@@ -16,6 +16,7 @@ import sys
 # The extension is not installed (nor in CI): its package comes from its own code folder.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
+from qorqut_operations import local_time
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.signoffs.inputs import validate_form
@@ -157,6 +158,26 @@ class PostTextTests(unittest.TestCase):
         self.assertEqual(reject["callback_data"], f"s1:{CARD_ID}:r:{expected_tag}")
         self.assertRegex(expected_tag, r"^[0-9a-f]{12}$")
 
+    def test_preference_card_shows_marked_lines_from_each_hunk(self):
+        diff = "--- a\n+++ a\n@@ -1,2 +1,2 @@\n-old one\n+new one\n same\n@@ -7 +7 @@\n-old seven\n+new seven"
+        preview = {"effects": [], "changes": [{"kind": "text", "resource": {"resource_type": "preference", "label": "All agents"},
+                                                  "before": "old one\nsame\nother\nold seven", "after": "new one\nsame\nother\nnew seven", "diff": diff}]}
+        text, buttons = self.bridge.compose(approval_dto(preview=preview, operation_name="preference_set"), "action", "https://example.test/signoffs")
+        self.assertTrue(buttons)
+        for line in ("  - old one", "  + new one", "    same", "  - old seven", "  + new seven"):
+            self.assertIn(line, text)
+        self.assertNotIn("@@", text)
+        preview["changes"][0].update(before="", after="new one", diff="--- a\n+++ a\n@@ -0,0 +1 @@\n+new one")
+        text, _ = self.bridge.compose(approval_dto(preview=preview, operation_name="preference_set"), "action", "https://example.test/signoffs")
+        self.assertIn("  + new one", text)
+
+    def test_a_send_time_is_shown_in_the_owner_s_timezone(self):
+        with patch("qorqut_operations.local_time.current_timezone", lambda: "America/New_York"):
+            text, buttons = self.bridge.compose(approval_dto(preview={"effects": [], "not_before": "2026-12-22T14:00:00.000000Z"}),
+                                                "action", "https://example.test/signoffs")
+        self.assertTrue(buttons)
+        self.assertIn("Goes out Tue 2026-12-22 09:00 EST, also if you approve it earlier.", text)
+
     def test_a_yes_no_question_gets_yes_and_no(self):
         form = choice_form()
         text, buttons = self.bridge.compose(question_dto(form), "binary_input", "https://example.test/signoffs")
@@ -198,6 +219,20 @@ class PostTextTests(unittest.TestCase):
         self.assertIn("- Calendar:\n    Keep.\n  - One line.\n  + Two lines.", text)
         change["diff"] += "\n+more" * 12
         self.assertFalse(self.bridge.compose(approval_dto(preview={"changes": [change]}), "action", "https://example.test/signoffs")[1])
+
+    def test_the_change_comes_first_then_the_reason_and_the_facts_in_the_owner_s_zone(self):
+        self.bridge.bridge = NS(now=lambda: NOW)
+        self.addCleanup(local_time.set_owner_timezone, None)
+        local_time.set_owner_timezone("America/New_York")
+        preview = {"rationale": "They asked.", "facts": [
+                       {"label": "Recipient", "text": "Dana Fields · dana@example.net"},
+                       {"label": "They wrote", "text": "Does Friday work?", "at": "2026-11-01T06:00:00Z"}],
+                   "changes": [{"kind": "structured", "resource": {"label": "Mail"},
+                                "fields": [{"path": "send_at", "after": "2026-11-01T15:00:00Z"}]}]}
+        text, buttons = self.bridge.compose(approval_dto(preview=preview), "action", "https://example.test/signoffs")
+        self.assertTrue(buttons)
+        self.assertIn("- Mail send_at: 2026-11-01 10:00 EST\n\nReason: They asked.\nRecipient: Dana Fields · dana@example.net\n"
+                      "They wrote: Does Friday work? · 3 hours ago, 2026-11-01 01:00 EST\n", text)
 
     def test_a_browser_action_post_has_no_buttons_and_points_to_the_app(self):
         form = validate_form({"kind": "browser_action", "title": "Sign in to the portal", "explanation": "Sign in there.",
@@ -368,6 +403,28 @@ class Fixture(unittest.TestCase):
 
     def notices(self):
         return [row["body"] for row in self.read("SELECT body FROM telegram_messages WHERE purpose='notice' ORDER BY rowid")]
+
+
+class StatusNoticeTests(Fixture):
+    def test_what_was_not_carried_out_is_told_apart_with_its_reason_and_told_once(self):
+        cases = {"This is outdated and was not carried out: The task changed": ("conflicted", {"message": "The task changed"}, None),
+                 "This was approved but failed: Refused": ("applied", None, {"state": "failed", "error": {"message": "Refused"}}),
+                 "This was approved, but it is not confirmed whether it was carried out: No answer":
+                     ("applied", None, {"state": "reconciliation_required", "error": {"message": "No answer"}})}
+        for provider, (state, error, execution) in enumerate(cases.values(), 900):
+            card = self.card(provider=provider, state=state)
+            with self.database.transaction() as uow:
+                uow.connection.execute("UPDATE signoffs SET error_json=?, execution_json=? WHERE id=?", (
+                    json.dumps(error) if error else None, json.dumps(execution or {}), card["signoff"]["id"]))
+        self.card(provider=950, state="applied")
+        self.bridge.runtime.signoffs = FakeSignoffs(None, approval_dto(review_project_id=None))
+        for expected in (True, False):
+            with self.database.transaction() as uow:
+                self.assertEqual(self.bridge.signoff_bridge._status_notices(uow, None, store.get_state(uow), NOW), expected)
+        said = [row["body"] for row in self.read("SELECT body FROM telegram_messages WHERE body LIKE 'Status:%'")]
+        self.assertEqual(len(said), len(cases))
+        for text in cases:
+            self.assertEqual(sum(text in body for body in said), 1, text)
 
 
 class PressTests(Fixture):

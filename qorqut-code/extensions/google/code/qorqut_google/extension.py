@@ -10,6 +10,7 @@ set-up handler, ``store.py`` the private files, the Gmail tools are the ``gmail`
 """
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from qorqut.extensions import Assets, CalendarProvider, Extension
@@ -20,6 +21,8 @@ from qorqut_operations.contracts import DomainError
 from . import setup, text
 from .calendar import Calendar
 from .gmail import Gmail
+from .gmail.client import GmailClient
+from .gmail.contacts import newest_mail
 
 ID = "google"
 MCP = frozenset({"mcp"})
@@ -108,6 +111,7 @@ class Google(Extension):
         setup.StartTool(runtime.application, self.setup).register(runtime.registry)
         setup.SetupTool(runtime.application, self.setup).register(runtime.registry)
         self.gmail.register(runtime)
+        runtime.contact_times.provide(self.id, partial(newest_mail, GmailClient(self)))
 
     def setup_handler(self):
         """The contract's set-up handler, once ``install`` has made the lifecycle."""

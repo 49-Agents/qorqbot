@@ -4,6 +4,7 @@
 the owner's first message, ``reply`` answers in it as the coordinator.
 """
 import itertools
+import json
 from types import SimpleNamespace
 
 from qorqut_operations.application import Application, OperationDescriptor
@@ -134,6 +135,36 @@ def source(signoff):
 
 def reply(runtime, signoff, text='Reply'):
     return invoke(runtime, 'owner_conversation_send', {'source': source(signoff), 'text': text}, ctx=runtime.coordinator)
+
+
+def card(runtime, fields, *, by=None, at, done=None, state='applied', execution='completed', operation='message_send', **values):
+    """A card an agent raised at ``at`` and what became of it: a send whose job ended at ``done``, unless said otherwise.
+    ``fields`` is what the card shows, by name."""
+    identity = new_id()
+    proposer = (by or runtime.coordinator).principal_id
+    with runtime.database.transaction() as uow:
+        fill_row(uow.connection, 'signoffs', {'id': identity, 'review_scope_kind': 'global', 'proposer_principal_id': proposer,
+            'proposer_agent_id': proposer, 'operation_name': operation, 'operation_version': 1, 'state': state,
+            'category': 'internal_change', 'created_at': at, 'updated_at': done or at, 'applied_at': done and at,
+            'execution_json': json.dumps({'state': execution, 'finished_at': done} if done and execution else {}),
+            'expected_targets_json': '[]', 'affected_scope_json': '{"kind":"global"}',
+            'policy_binding_json': '{"operations":[{"binding":{"global_capability":"read_global_context"}}]}',
+            'preview_json': json.dumps({'title': 'Card', 'changes': [{'fields': [
+                {'path': path, 'before': None, 'after': value} for path, value in fields.items()]}]}), **values})
+    return identity
+
+
+def telegram(runtime, identity, at, *, state='sent', body='A message'):
+    """A Telegram message of the coordinator to the owner, in the tables the extension would bring."""
+    from qorqut.composition.retired_storage.telegram import SCHEMA
+    agent = runtime.coordinator.principal_id
+    with runtime.database.transaction() as uow:
+        for statement in SCHEMA:
+            if statement.startswith(('CREATE TABLE telegram_messages ', 'CREATE TABLE telegram_outbox ')):
+                uow.connection.execute(statement.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS', 1))
+        fill_row(uow.connection, 'telegram_messages', {'id': identity, 'direction': 'outbound', 'chat_name': 'ordubashy', 'chat_id': 1,
+            'agent_id': agent, 'purpose': 'update', 'body': body, 'occurred_at': at})
+        fill_row(uow.connection, 'telegram_outbox', {'message_id': identity, 'state': state, 'agent_id': agent})
 
 
 _FILLED = itertools.count(1_000_000)

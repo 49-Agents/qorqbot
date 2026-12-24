@@ -43,7 +43,7 @@ async function panelFixture({sessions,theme='dark',clock=false}={}) {
       visible:()=>true,onChange:()=>{},workingTag,openSession:item=>opened.push(item.id),
     });
   });
-  const liveCount=sessions.filter(item=>['queued','starting','running','waiting'].includes(item.state)).length;
+  const liveCount=sessions.filter(item=>!['ended','crashed'].includes(item.state)).length;
   if(liveCount>0){
     await page.waitForFunction(count=>document.querySelectorAll('.wfpanel-agent').length===count,liveCount);
   }else{
@@ -61,7 +61,7 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
   const sessions=[
     {id:'s-ended',title:'weekly-report',state:'ended',created_at:todayAt.toISOString()},
     {id:'s-crashed',title:'weekly-report',state:'crashed',created_at:todayAt.toISOString()},
-    {id:'s-waiting',title:'weekly-report',state:'waiting',created_at:olderAt.toISOString()},
+    {id:'s-full',title:'weekly-report',state:'cannot_continue',reason:'Its conversation is too long.',created_at:olderAt.toISOString()},
     {id:'s-queued',title:'weekly-report',state:'queued',created_at:oldestAt.toISOString(),started_at:startedRecently.toISOString()},
     {id:'s-running',title:'weekly-report',state:'running',created_at:todayAt.toISOString()},
   ];
@@ -80,16 +80,17 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
     assert.deepEqual(await page.evaluate(()=>requests),['/root/sessions?state=active']);
     assert.deepEqual(
       await page.locator('.wfpanel-agent').evaluateAll(nodes=>nodes.map(n=>n.dataset.sessionId)),
-      ['s-running','s-waiting','s-queued'],
+      ['s-running','s-full','s-queued'],
     );
     const rowTexts=await page.locator('.wfpanel-agent').allTextContents();
     assert.equal(rowTexts[0].toLowerCase().includes('running'),false);
     assert.match(rowTexts[0],new RegExp(`^weekly-report · ${expectedToday.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · 12 min$`));
-    assert.match(rowTexts[1],new RegExp(`^weekly-report · ${expectedOlder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · waiting\\d+ h(?: \\d+ min)?$`));
+    assert.match(rowTexts[1],new RegExp(`^weekly-report · ${expectedOlder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · cannot continue\\d+ h(?: \\d+ min)?$`));
     assert.equal(rowTexts[2],`weekly-report · ${expectedOldest} · queued<1 min`);
     assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state .mchat-dots i').count(),3);
     assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state').getAttribute('aria-label'),'running');
-    assert.equal(await page.locator('[data-session-id="s-waiting"] .mchat-dots').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-full"] .mchat-dots').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-full"] .wfpanel-session-state').getAttribute('title'),'Its conversation is too long.');
     assert.equal(await page.locator('[data-session-id="s-queued"] .mchat-dots').count(),0);
     assert.equal(await page.locator('[data-session-id="s-crashed"]').count(),0);
     assert.equal(await page.locator('[data-session-id="s-ended"]').count(),0);
@@ -158,7 +159,7 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
 browserTest('state colours use theme tokens in light mode too',async()=>{
   const now=new Date().toISOString();
   const sessions=[
-    {id:'s-waiting',title:'weekly-report',state:'waiting',created_at:now},
+    {id:'s-question',title:'weekly-report',state:'question',created_at:now},
     {id:'s-starting',title:'weekly-report',state:'starting',created_at:now},
     {id:'s-crashed',title:'weekly-report',state:'crashed',created_at:now},
     {id:'s-ended',title:'weekly-report',state:'ended',created_at:now},
@@ -173,11 +174,11 @@ browserTest('state colours use theme tokens in light mode too',async()=>{
       };
       return {
         fg:probe('--fg'),
-        waiting:getComputedStyle(document.querySelector('[data-session-id="s-waiting"] .wfpanel-session-state')).color,
+        question:getComputedStyle(document.querySelector('[data-session-id="s-question"] .wfpanel-session-state')).color,
         starting:getComputedStyle(document.querySelector('[data-session-id="s-starting"] .wfpanel-session-state')).color,
       };
     });
-    assert.equal(colors.waiting,colors.fg);
+    assert.equal(colors.question,colors.fg);
     assert.equal(colors.starting,colors.fg);
     assert.equal(await page.locator('[data-session-id="s-crashed"]').count(),0);
     assert.equal(await page.locator('[data-session-id="s-ended"]').count(),0);
@@ -203,7 +204,7 @@ browserTest('durations format <1 min, min, h min from started_at else created_at
   const base=Date.parse('2026-12-19T18:00:00Z');
   const sessions=[
     {id:'s-under',title:'Fresh',state:'running',started_at:new Date(base-45000).toISOString(),created_at:new Date(base-300000).toISOString()},
-    {id:'s-mins',title:'Twelve',state:'waiting',started_at:new Date(base-12*60000).toISOString(),created_at:new Date(base-25*60000).toISOString()},
+    {id:'s-mins',title:'Twelve',state:'question',started_at:new Date(base-12*60000).toISOString(),created_at:new Date(base-25*60000).toISOString()},
     {id:'s-hours',title:'Long',state:'queued',started_at:null,created_at:new Date(base-65*60000).toISOString()},
   ];
   const browser=await chromium.launch({headless:true,executablePath:executable});

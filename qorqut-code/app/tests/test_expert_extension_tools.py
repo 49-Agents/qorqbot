@@ -613,7 +613,8 @@ class Mcp(Store):
         async with self.session() as post:
             read = self.wire(await post(self.call(READ_TOOL)))
             written = self.wire(await post(self.call(WRITE_TOOL, {"name": "a", "idempotency_key": new_id()})))
-            signed = self.wire(await post(self.call(SIGNOFF_TOOL, {"name": "a", "idempotency_key": new_id()})))
+            signed = self.wire(await post(self.call(SIGNOFF_TOOL, {"name": "a", "reason": "It was asked for today.",
+                                                                    "idempotency_key": new_id()})))
         self.assertEqual(read["status"], "ok", read)
         self.assertEqual(written["status"], "ok", written)
         self.assertEqual([item for item in self.seen], [(WRITE_TOOL, self.expert_principal())])
@@ -631,7 +632,8 @@ class Mcp(Store):
 
     async def test_a_signoff_tool_the_owner_rejects_is_refused_without_a_fault(self):
         async with self.session() as post:
-            staged = self.wire(await post(self.call(SIGNOFF_TOOL, {"name": "b", "idempotency_key": new_id()})))
+            staged = self.wire(await post(self.call(SIGNOFF_TOOL, {"name": "b", "reason": "It was asked for today.",
+                                                                    "idempotency_key": new_id()})))
         row = self.signoff(staged["signoff"]["id"])
         # There is no agent to notify: the proposal's agent column is empty, and the rejection still goes through.
         rejected = self.decide(row, "reject", feedback="Not this one")

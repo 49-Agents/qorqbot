@@ -19,6 +19,7 @@ from .common import (
 )
 from .reminders import read_reminders
 from .routines import read_routines
+from .sends import read_sends
 from .system import read_system
 from .tasks import read_tasks
 from .workflows import read_workflows
@@ -209,7 +210,7 @@ def build_scheduled_view(
         if item["status"] == "active" and not item["archived_project"] and _in_upcoming(next_dt, current):
             upcoming.append(item)
 
-    for item in snooze_items:
+    for item in [*snooze_items, *read_sends(connection, now=current, principals=principals)]:
         next_dt = parse_utc(item["next_at"])
         if _in_upcoming(next_dt, current):
             upcoming.append(item)

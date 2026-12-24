@@ -28,7 +28,8 @@ class Rejection:
             supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
             global_capability='read_global_context',
             resolve_namespace=lambda c,a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''),
-            description=instruction_text('rejection-ordubashy-only-reject-a-pending-action-signoff-with') + ' ' + LOCATED,
+            description=instruction_text('rejection-ordubashy-only-reject-a-pending-action-signoff-with')
+            + ' An approved message with held_until has not gone out yet: this cancels it. ' + LOCATED,
             locate_scope=self.service.lookup, complete_references=complete_signoff_id('signoffs_reject'),
             prepare=self.prepare, apply=self.apply),)
 
@@ -48,7 +49,8 @@ class Rejection:
             raise DomainError('historical_record', 'Historical signoffs cannot receive new decisions')
         if row['category'] == 'input_request':
             raise DomainError('invalid_transition', 'Input requests require an owner answer')
-        if (row['state'] != 'pending' or row['decision_json'] or row['superseded_by_id']
+        held = self.service.held_job(row, uow) is not None
+        if (not held and (row['state'] != 'pending' or row['decision_json']) or row['superseded_by_id']
                 or row['status_revision'] != args['expected_status_revision']
                 or not self.service._binding_matches(row, args['proposal_revision'], args['payload_hash'])):
             raise DomainError('revision_conflict', 'Signoff changed; read it again before deciding')
@@ -68,6 +70,10 @@ class Rejection:
         ctx = self.context(ctx, args, uow)
         row = self.target(ctx, args, uow)
         feedback = args.get('feedback', '').strip() or None
+        held = self.service.held_job(row, uow)
+        if held is not None:
+            self.service.cancel_held(row, held, feedback, uow)
+            return {'signoff': self.service._dto(self.service._row(ctx, row['id'], uow), uow, ctx=ctx)}
         message_id = self.service.notes.decision_message(ctx, row, feedback, uow, rejecting=True, summary=args.get('summary'))
         row = self.service._update(row, {'state': 'rejected', 'decision_json': {
             'kind': 'reject', 'by': ctx.principal_id, 'at': self.service.clock(), 'message_id': message_id}}, uow)

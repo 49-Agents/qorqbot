@@ -39,7 +39,7 @@ from .captures import Indexer
 from .opener import SessionOpener, WAKE_TEXT
 from .session_work import SessionWork
 from .contracts import (InputRequest, NativeChatError, PROVIDER_RUNTIMES, PROVIDERS, RESULT_DEFERRED, RESULT_REJECTED, RUNTIME_PROVIDERS,
-                        TYPE_CHAT)
+                        STATE_WAITING, TYPE_CHAT)
 from .probe import (BINDING, ProbeResult, REASON_CAPTURE_DISABLED, REASON_CAPTURE_NOT_READY, REASON_LIVE, REASON_NO_MARKER,
                     REASON_PROCESS_GONE, REASON_SESSION_END, REASON_UNSUPPORTED, REASON_UNSUPPORTED_RUNTIME, SessionProbe)
 from .projection import Lineage, SPEAKER_AGENT
@@ -47,6 +47,7 @@ from .reader import ConversationReader, entry_view, visible
 from .service import NativeBackend
 from .sessions import SessionRegistry
 from .transcripts import ArchiveTranscripts
+from .usage_limits import UsageLimits
 
 LOG = logging.getLogger(__name__)
 MAX_PAGE = 100
@@ -157,6 +158,8 @@ class NativeChat:
         self.backend.release_held = self.release_held
         # What follows a change of account: the sessions of the product are restarted, one agent can move to the other product.
         self.account_switch = AccountSwitch(self)
+        # What a usage limit holds back, how its agents carry on, and what the owner is told about it.
+        self.usage_limits = self.backend.usage_limits = UsageLimits(self)
         from .session_commands import SessionCommands
         self.session_commands = SessionCommands(self)
 
@@ -391,6 +394,10 @@ class NativeChat:
         summary["open"] = bool(found.get("open"))
         summary["can_stop"] = bool(found.get("can_stop"))
         summary["pending"] = [dict(item) for item in found.get("pending") or () if isinstance(item, dict)]
+        limit = account_state.held(profile["agent_id"])
+        if limit is not None:            # also while the agent is closed or was opened again: its messages wait for this
+            found = {**found, "turn_error_kind": "usage_limit", "provider": limit["provider"],
+                     "turn_error_resets_at": limit["resets_at"], "turn_error_resets_text": limit["resets_text"]}
         summary["account_problem"] = self._account_problem(found)
         # ``off``: the owner ended this agent's session (or Ordubashy killed the worker) and nothing but the owner's own input
         # starts it again. A closed session that is not off is asleep: anything that reaches the agent opens it.
@@ -445,7 +452,10 @@ class NativeChat:
             chosen = selection.selected(conn, agent_id)
             inputs = store.recent_inputs(conn, agent_id, 30)
             held = store.held_inputs(conn, agent_id, 30)
-            bindings = store.public_bindings(conn, [row["session_id"] for row in inputs])
+            # A waiting message goes to the session that is open now, also when it was written for an earlier one.
+            goes_to = {row["id"]: persisted["id"] if persisted and row["state"] == STATE_WAITING else row["session_id"]
+                       for row in inputs}
+            bindings = store.public_bindings(conn, list(goes_to.values()))
             last_read = store.last_read(conn, agent_id, principal_id)
             default = self._default(captures, latest, chosen)
             selected = default if pair is None else self._explicit(captures, pair)
@@ -461,7 +471,7 @@ class NativeChat:
                 "conversations": [{"conversation_id": c["conversation_id"], "provider": c["provider"], "updated_at": c["updated_at"],
                                    "current": default is not None and self._same(c, default)} for c in captures],
                 "entries": entries, "older": older, "rendered_boundary": rendered,
-                "inputs": [store.input_view(row, bindings.get(row["session_id"])) for row in inputs],
+                "inputs": [store.input_view(row, bindings.get(goes_to[row["id"]])) for row in inputs],
                 "held": [store.held_input_view(row) for row in held],
                 "last_read_sequence": last_read, "newest_sequence": counters["completion_sequence"]}
 
@@ -898,8 +908,13 @@ class NativeChat:
             raise DomainError("validation_error", "A new conversation can only be started when no session is open")
         elif not terminal:
             self.opener.turn_on(agent_id)  # owner input turns the agent on, whatever the session state
+        # A message that opened the session was handed to its process already (``send_first``): kept with the input, so that it
+        # is not given to another process as one that never left.
+        staged = getattr(self.managed, "staged_uuid", None)
+        handed = staged is not None and staged(agent_id, text) is not None
         request = InputRequest(agent_id, TYPE_CHAT, store.chat_source_key(principal_id, key), text, wait=True,
-                               principal_id=principal_id, expected_binding=expected_binding, steer=True)
+                               principal_id=principal_id, expected_binding=expected_binding, steer=True,
+                               metadata={"opened_session": True} if handed else {})
         try:
             result = self.arbiter.submit(request)
         except NativeChatError as error:
@@ -909,6 +924,7 @@ class NativeChat:
             refusals = {**_REFUSALS, **_TERMINAL_REFUSALS} if terminal else _REFUSALS
             code, message = refusals.get(result.reason or "", ("operation_unavailable", "Chat cannot send to this agent now"))
             raise DomainError(code, message)
+        account_state.ask(agent_id)
         with self.database.read() as uow:
             row = store.get_input(uow.connection, result.input_id)
             bindings = store.public_bindings(uow.connection, [row["session_id"]])
@@ -976,8 +992,13 @@ class NativeChat:
         cannot appear before Claude has taken up a first message, and the host sends a session none of its own, so the owner's
         message is delivered to the host directly, with a uuid derived from the request. The input admitted afterwards carries the same
         uuid, which the host recognises as already taken: it is typed once, and a retry of the same request can neither send it
-        twice nor open a second host. Opening turns the agent on."""
-        return self.opener.open(profile, text, key, new_conversation)
+        twice nor open a second host. Opening turns the agent on. While an earlier message still waits, the wake notice opens the
+        session instead, and both follow in their order. So it does while a usage limit holds the agent: the client would take the
+        message and refuse the turn, so the notice finds out whether the limit still stands."""
+        with self.database.read() as uow:
+            waits = store.has_waiting_inputs(uow.connection, profile["agent_id"])
+        waits = waits or account_state.held(profile["agent_id"]) is not None
+        return self.opener.open(profile, WAKE_TEXT if waits else text, key, new_conversation, notice=waits)
 
     @staticmethod
     def _open_failure(error: DomainError) -> DomainError:

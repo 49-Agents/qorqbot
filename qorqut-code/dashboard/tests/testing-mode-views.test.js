@@ -1,5 +1,5 @@
 'use strict';
-// Testing mode also gates the agent pane's Journal, Files, Expert agents and Context views and the record reader's Timeline tab (the latter is
+// Testing mode also gates six views of Ordubashy's pane and the record reader's Timeline tab (the latter is
 // checked in agent-work.test.js). A state that is still loading counts as off.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
@@ -16,15 +16,15 @@ function pane(extra = {}) {
   return context;
 }
 
-test('Journal, Files, Timeline and Expert agents are Ordubashy’s only while Testing mode is on; the Context graph is not gated', () => {
-  const context = pane();
-  const gated = ['journal', 'files', 'timeline', 'expert_agents'];
+test('Timeline, Journal, Files, Explorer, Expert agents and Agentic layer are Ordubashy’s only while Testing mode is on; the Context graph is not gated', () => {
+  const context = pane({agentWorkspaceViews: (scope, role) => role === 'ordubashy' ? ['calendar', 'context_graph', 'journal', 'agentic_layer'] : []});
+  const gated = ['journal', 'files', 'timeline', 'explorer', 'expert_agents', 'agentic_layer'];
   // Still loading: off.
   for (const view of gated) assert.equal(context.agentPaneViewAllowed('ordubashy', view), false, view);
   context.testingModeSetState(false);
   assert.ok(!context.agentPaneViews('global', 'ordubashy').some(view => gated.includes(view)));
   context.testingModeSetState(true);
-  for (const view of gated) assert.equal(context.agentPaneViewAllowed('ordubashy', view), true, view);
+  for (const view of gated) assert.ok(context.agentPaneViews('global', 'ordubashy').includes(view), view);
   for (const role of ['global-worker', 'learning-applier', null]) for (const view of gated) assert.equal(context.agentPaneViewAllowed(role, view), false, view);
   context.testingModeSetState(false);
   for (const view of gated) assert.equal(context.agentPaneViewAllowed('ordubashy', view), false, view);
@@ -90,7 +90,7 @@ test('a failed start-up check keeps the Calendar hidden and refuses a waiting li
 test('a Journal route is dropped while Testing mode is off, and the help text names the gated views', () => {
   assert.match(read('js/global-agents.js'), /request\?\.view === 'journal' && !testingModeEnabled\(\)\) \{ request = null; agentWorkspaceStore\(null\); \}/);
   assert.match(read('js/agent-workspace.js'), /!testingModeEnabled\(\)\) return;\s+await selectGlobal\('journal'\)/);
-  assert.match(read('js/settings.js'), /Also shows the Timeline, Journal, Files, Expert agents and Context views in Ordubashy’s pane\./);
+  assert.match(read('js/settings.js'), /Also shows the Timeline, Journal, Files, Explorer, Expert agents and Agentic layer views in Ordubashy’s pane\./);
 });
 
 test('the Learning Applier’s pane offers its Context page and the same Context graph Ordubashy has', () => {

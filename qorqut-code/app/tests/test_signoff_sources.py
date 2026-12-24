@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import json
 import unittest
+from unittest.mock import patch
 
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
@@ -193,6 +194,28 @@ class SignoffSourceTests(unittest.TestCase):
         result = self.app.invoke(self.ctx, 'signoffs_get', {'signoff_id': linked['id']}, {'idempotency_key': new_id()})
         self.assertEqual(result.status, 'ok', result.error)
         self.assertNotIn('sources', plain(result.data)['signoff'])
+
+    def test_a_task_read_returns_every_card_linked_to_it(self):
+        # Only the stored link says which Task a card belongs to; the report is reviewed in Global, its Task is in a project.
+        project_source = {**self.source, 'id': 'project-work', 'project_id': self.project}
+        raised = [self.create(f'card-{n}', source=project_source)['signoff']['id'] for n in range(21)]
+        report = self.create('report', source=False)['signoff']['id']
+        with self.db.transaction() as uow:
+            self.signoffs.reports.link(self.ctx, report, {'id': 'project-work', 'project_id': self.project}, uow)
+        self.create('elsewhere')
+        self.create('alone', source=False)
+
+        def read(ctx, item, uow):
+            return {'label': 'Card', 'state': self.signoffs._row(ctx, item['id'], uow)['state']}
+        with patch.object(type(self.tasks.associated), 'items', new=NS(kinds=('task', 'signoff'), resolve=read)):
+            found = self.invoke('tasks_associated_records', {'task_id': 'project-work', 'record_type': 'signoff'}, project=self.project)
+            shown = self.invoke('tasks_get', {'task_id': 'project-work', 'include': ['signoffs']}, project=self.project)
+        self.assertEqual({item['id'] for item in found['items']}, {*raised, report})
+        self.assertEqual({item['id']: item['project_id'] for item in found['items']}[report], None)
+        # A first page that is cut says how many there are and how to read on.
+        first = shown['task']['associated']['signoffs']
+        self.assertEqual((len(first['items']), first['total']), (20, 22))
+        self.assertIn('cursor=next_cursor', first['more'])
 
     def test_legacy_status_is_diagnostic_and_new_manual_status_is_refused(self):
         with self.db.transaction() as uow:

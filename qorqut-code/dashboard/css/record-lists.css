@@ -13,5 +13,5 @@
 /* The record's own field values follow its title, small and muted; a long one is cut rather than wrapped. */
 .record-lists-fields { flex:none; min-width:0; max-width:55%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   font-size:10.5px; color:var(--fg-3); }
-.record-lists-file { flex:none; min-height:22px; height:22px; padding:0 7px; font-size:10px; color:var(--fg-2); }
+.record-lists-file, .record-lists-context { flex:none; min-height:22px; height:22px; padding:0 7px; font-size:10px; color:var(--fg-2); }
 .record-lists-chip-icon { display:inline-flex; align-items:center; justify-content:center; flex:none; }

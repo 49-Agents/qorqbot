@@ -7,6 +7,7 @@ transaction: the reply's ID completes the answer, and a turn that ended without 
 from __future__ import annotations
 
 from datetime import datetime
+import json
 
 from qorqut_operations.contracts import utc_now
 from qorqut_operations.inbox import intake
@@ -51,11 +52,12 @@ class PendingReplies:
             handled = row["completed_at"] and all(clause["id"] in valid for clause in row["clauses_json"])
             row = ledger.save(row, {"dispositions_json": filled, **({"handled_at": utc_now()} if handled else {})}, row["revision"])
             if handled:
-                # A chat message has no event of its own, only the ones that told of an earlier reopening.
+                # The events that told of an earlier reopening, and the one an inbox message came with: a chat message has none.
                 uow.connection.execute(
                     "UPDATE inbox_deliveries SET acknowledged_at=?,outcome=COALESCE(outcome,'') WHERE acknowledged_at IS NULL "
-                    "AND event_id IN (SELECT id FROM inbox_events WHERE source_type=? AND source_id=?)",
-                    (utc_now(), LEDGER_EVENT, source[1]))
+                    "AND event_id IN (SELECT id FROM inbox_events WHERE source_type=? AND source_id=? "
+                    "UNION SELECT value FROM json_each(?))",
+                    (utc_now(), LEDGER_EVENT, source[1], json.dumps(intake.message_events(uow, [source[1]])[source[1]])))
         if silent:
             reopen_message(uow, ledger.get(source), lambda entry: entry["clause_id"] in silent, min(silent.values()),
                            event_type=NO_REPLY, summary=SUMMARY)

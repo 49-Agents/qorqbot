@@ -187,14 +187,14 @@ class RoleAdoptionTest(unittest.TestCase):
                          ["allow", "allow", "deny"])
 
     def test_the_stricter_rule_counts_when_the_old_role_is_not_known(self):
-        self.owner_publishes(self.v(0, 1), rules={"learnings_extract": "allow", "tasks_comment": "deny"})
+        self.owner_publishes(self.v(0, 1), rules={"shared_instructions_update": "allow", "tasks_comment": "deny"})
         self.shipped[:] = [row for row in self.shipped if row["id"] != "ordubashy"]
         self.release(self.v(1, 0), journal_entry_archive="deny")
         summary = self.summary(self.step())["ordubashy"]
         self.assertIn("the shipped version this role came from is not known, so the stricter rule counts for each tool", summary)
-        self.assertIn("could not be kept: tools journal_entry_archive, learnings_extract", summary)
+        self.assertIn("could not be kept: tools journal_entry_archive, shared_instructions_update", summary)
         rules = pinned(self.paths, "ordubashy")[1]["default_tool_policy"]
-        self.assertEqual([rules[name] for name in ("learnings_extract", "tasks_comment", "journal_entry_archive")],
+        self.assertEqual([rules[name] for name in ("shared_instructions_update", "tasks_comment", "journal_entry_archive")],
                          ["signoff", "deny", "deny"])
 
     def test_two_own_versions_keep_both_changes_also_under_the_number_of_the_release(self):

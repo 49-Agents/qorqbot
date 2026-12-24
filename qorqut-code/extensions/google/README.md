@@ -53,6 +53,9 @@ otherwise. `google_setup status` also asks the email engine whether Google still
   both counted only while Google is ready; the Signoff card script, the Signoff visibility and outcome rules, the policy rules
   that keep a send held, the capability `manage_gmail` and the error statuses.
 - One durable program, `gmail.account_mutation`, that posts each change to the email engine once.
+- A source of contact times (`runtime.contact_times`): for an email address it is asked about, the time of the newest mail that
+  address sent, or that the owner's account sent to it (To, Cc or Bcc). Drafts, trash, spam and mail to more than 20 recipients
+  do not count. Only the time leaves the extension, no message body is read and nothing about an address is logged.
 
 After set-up the bound Ordubashy gets `manage_gmail` and `manage_calendar` and his session is restarted once with a short
 notice. Disconnecting removes the account from the engine, revokes the key at Google (best effort), deletes the private files,

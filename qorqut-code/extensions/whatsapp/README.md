@@ -19,6 +19,14 @@ part (`plugin/`), its code (`code/qorqut_whatsapp`) and the source of its helper
   and needs no Signoff.
 - All four tools are for the one Global Ordubashy the phone was linked for. A policy override cannot widen that.
 
+## Contact times
+
+While WhatsApp is ready, another extension may ask Qorqbot when there was last contact with a phone number or a
+chat id without one (`<digits>@lid`)
+([EXTENSION-CONTRACT.md](../../docs/EXTENSION-CONTRACT.md), section 10). WhatsApp answers from the helper's chat list
+alone: the time of the newest message, received or sent, in the chat of that number or id. No message is read, and no group,
+broadcast or status chat counts. A hidden chat and a send-only chat answer nothing.
+
 ## Sending a file
 
 Ordubashy proposes one file to an existing chat with `whatsapp_send_file`. The source is a file below `exports/` or

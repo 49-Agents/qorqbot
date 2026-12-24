@@ -2,8 +2,9 @@
 
 The caller names an inbox event, or one owner message by its ``source``, and its items. The server stores the clauses, judges
 each item with the clause rules, writes what is accepted and answers with one receipt. An item that is refused leaves the
-others alone and is sent again by itself. The event is handled only once the caller declared the clause set ``complete`` and every stored
-clause has a valid record. Recording never approves, sends or executes anything.
+others alone and is sent again by itself; the answer is then an error that says why, with the receipt beside it. The event is
+handled only once the caller declared the clause set ``complete`` and every stored clause has a valid record. Recording never
+approves, sends or executes anything.
 
 A Signoff submission keeps its clauses in its own state, for whichever agent received it. An owner note, a private thread
 message and a chat message keep theirs in the intake ledger, which only the current Ordubashy writes: for another agent an
@@ -13,12 +14,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
 from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, TEXT, UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
-from qorqut_operations.contracts import DomainError, canonical_hash, plain
+from qorqut_operations.contracts import DomainError, OperationResult, canonical_hash, plain
 from qorqut_operations.inbox import intake
 from qorqut_operations.inbox.event_ids import EVENT_ID, names as event_names
 from qorqut_operations.inbox.intake_ledger import IntakeLedger
@@ -28,7 +30,7 @@ from qorqut_operations.signoffs.submissions import CLAUSE_LIMIT
 from qorqut_operations.signoffs.task_links import linked_task
 from qorqut_operations.tasks.outcomes import WHEN
 
-from qorqut.domains.clause_rules import ClauseRules
+from qorqut.domains.clause_rules import ENDED, ClauseRules, not_in_chat
 from qorqut.intake_contracts import (ACCEPTED_VERSIONS, CLAUSE_PATTERN, CLAUSE_TEXT_MAX, EVIDENCE_KINDS, ITEM_KINDS, REF_TYPES,
                                      SCHEMA_VERSION, SOURCE_KINDS, TASK_STATES, TASK_TYPES, Item)
 from qorqut.reminders.service import savepoint
@@ -49,19 +51,27 @@ WHOLE_CALL = frozenset({"busy", "revision_conflict", "maintenance", "storage_err
 ONLY_ORDUBASHY = ("Only the current Ordubashy may link owner input to a Task, for an input the owner sent. Record a result, an "
                   "answer, information, or a dependency with only a ref to a pending Signoff.")
 ALREADY = "This clause already has a different record. It was not changed."
+# What an item's field takes, for one that is absent or unusable.
+NEEDS = {"evidence": "the kind and ID of what proves it", "reply_id": "the ID of your answer", "ref": "the record it waits on",
+         "task_id": "an open Task you may link (or task for a new one)", "description": "what has to be done",
+         "evidence_requirement": "what will prove it", "next_actor_id": "the active person or agent who acts next",
+         "next_check_at": "a time still to come", "blocker": "what stops the work"}
 DESCRIPTION = (
     "Record what one inbox event asks for and what became of each ask, in one call. Read it first with "
     "inbox_list(event_id) and send its source_version as expected_version. Only Ordubashy may name an owner message instead, "
     "with source: its kind and the id conversation_history_search shows (no expected_version). One item per ask. "
     "An item without clause starts "
     "a new one and needs text, a label in your own words; clause: cN names a stored one. Kinds: result (done, with "
-    "evidence), answer (reply_id of your reply; pending_reply: true when this turn's chat reply is the answer), "
+    "evidence that belongs to this request: an Action naming its card, Task, link or ID, whatever the work was; the receipt "
+    "or verified outcome of a change to its card or Task; or a reply), answer (reply_id of your chat reply, card note, "
+    "to-read card or for_owner Task comment; pending_reply: true when this turn's chat reply is the answer), "
     "track (a Task and its required outcome), dependency (waits on ref), blocker "
     "(needs someone to act), information (nothing to act on). track, dependency and blocker take task_id or a new task and are "
     "Ordubashy's; another agent may send a dependency with only a ref to a Signoff. "
     "Send complete: true once every ask of the message has an item; the event is handled when all of them are valid. "
     "A message with no ask is closed with one information item and complete: true. The receipt lists saved, remaining, "
-    "missing (with the fields to add) and conflicts: send only those items again. With no items and no complete it returns "
+    "missing and conflicts. A refused item makes the answer an error that says why and what is accepted; what is in saved "
+    "stays saved: send only the refused items again. With no items and no complete it returns "
     "the receipt and changes nothing. An event with no owner message needs no items and is acknowledged. Recording never "
     "approves, sends or executes anything.")
 
@@ -96,7 +106,7 @@ class Entry:
             self.lacking.append("reply_id")
         if self.kind in WORK and not {"task_id", "task"} & set(given):
             self.lacking.append("task_id")
-        self.item, self.clause = None, None
+        self.item, self.clause, self.reported = None, None, False
         # The same content under the same clause is a replay, however the clause was named.
         self.mark = canonical_hash({key: value for key, value in given.items() if key not in {"clause", "text"}})
         where = f"items[{index}] ({self.kind})"
@@ -111,6 +121,20 @@ class Entry:
                 found = (wrong or error.errors(include_input=False, include_url=False))[0]
                 path = ".".join(str(part) for part in found["loc"][1:])
                 raise DomainError("validation_error", f"{where}{': ' + path if path else ''}: {found['msg']}") from error
+
+
+class Refused(NamedTuple):
+    """Why an item is not stored: with the ``fields`` it lacks, or without any for a conflict."""
+
+    reason: str
+    fields: tuple = ()
+
+
+def lacks(fields, why=""):
+    """The refusal of an item for these fields. ``why`` already explains its evidence, reply or ref."""
+    explained = {"evidence", "reply_id", "ref"} if why else set()
+    return Refused(" ".join(filter(None, [why, *(f"{name} must be {NEEDS[name]}." for name in fields
+                                                if name not in explained)])), tuple(fields))
 
 
 class ItemMissing(Exception):
@@ -175,9 +199,6 @@ class Submitted:
 
     def binding(self, clause_id):
         return self.signoffs.submission_tasks.binding(self.uow, self.source[1], clause_id)
-
-    def answered_on(self):
-        return {"type": "signoff", "id": self.judged["signoff_id"]}
 
     def settle(self, whole):
         """Handle it when ``whole``, else give it back; ``True`` when this call handled it."""
@@ -257,9 +278,6 @@ class Message:
     def binding(self, clause_id):
         return None
 
-    def answered_on(self):
-        return None
-
     def settle(self, whole):
         if not whole or self.judged["handled_at"]:
             return False
@@ -276,7 +294,8 @@ class InboxResolve:
             NAME, ARGUMENTS, supports_signoff=False, scope_kinds=frozenset({"project", "global"}),
             global_capability="read_global_context", takes_revision=False, server_retries=SERVER_RETRIES,
             resolve_namespace=lambda ctx, args: "global" if ctx.project_id is None else "project:" + ctx.project_id,
-            description=DESCRIPTION, prepare=self.prepare, apply=self.apply, replay_validator=self.validate_replay))
+            description=DESCRIPTION, prepare=self.prepare, apply=self.apply, replay_validator=self.validate_replay,
+            project_result=self.refused))
         return self
 
     def prepare(self, ctx, args, options, uow):
@@ -351,6 +370,16 @@ class InboxResolve:
         return Message(self.signoffs, self.app.current_context(replace(ctx, project_id=project, review_project_id=project), uow),
                        source, written, uow)
 
+    @staticmethod
+    def refused(result):
+        """A call with a refused item answers as an error, once its other items are saved. ``resolve`` keeps the reasons as
+        the stored result's warnings, so a repeated call answers the same."""
+        if result.status != "ok" or not result.warnings:
+            return result
+        error = DomainError("items_refused", "Not recorded: " + " ".join(result.warnings) + " The event is "
+                            f"{result.data['event_state']}. What is in saved stays saved: send only the refused items again.")
+        return replace(result, status="error", error=error.to_dict(), warnings=())
+
     def apply(self, ctx, plan, uow):
         uow.require_write()
         args = plain(plan.arguments)
@@ -365,7 +394,11 @@ class InboxResolve:
 
     def notification(self, ctx, row, entries, args, uow):
         if entries:
-            raise DomainError("validation_error", "This event is only a notification for you: send it without items. Only the "
+            raise DomainError("validation_error", "This event carries no words of the owner: send it without items. What the "
+                              "owner wrote elsewhere is recorded with source instead of event_id: its kind (owner_chat, "
+                              "owner_thread or owner_note) and the id conversation_history_search shows."
+                              if intake.keeps_ledger(ctx, uow) else
+                              "This event is only a notification for you: send it without items. Only the "
                               "current Ordubashy records what an owner note or thread asks for.")
         receipt = {"schema_version": SCHEMA_VERSION, "saved": [], "remaining": [], "missing": [], "conflicts": []}
         acknowledged = uow.connection.execute("SELECT acknowledged_at FROM inbox_deliveries WHERE agent_id=? AND event_id=?",
@@ -407,14 +440,16 @@ class InboxResolve:
         if complete and ledger_row["completed_at"] is None:
             record.ledger.save(ledger_row, {"completed_at": self.signoffs.clock(), "completed_by": ctx.principal_id},
                                ledger_row["revision"])
-        missing, conflicts = [], []
+        missing, conflicts, reasons = [], [], []
         for entry in entries:
             refused = self.item(record, entry, uow)
-            name = {"clause": entry.given["clause"] if entry.clause is None else clause_name(entry.clause), "kind": entry.kind}
-            if isinstance(refused, str):
-                conflicts.append({**name, "reason": refused})
-            elif refused:
-                missing.append({**name, "fields": refused})
+            if refused is not None:
+                name = {"clause": entry.given["clause"] if entry.clause is None else clause_name(entry.clause), "kind": entry.kind}
+                if refused.fields:
+                    missing.append({**name, "fields": list(refused.fields)})
+                else:
+                    conflicts.append({**name, "reason": refused.reason})
+                reasons.append(f"{name['clause']} ({entry.kind}): {refused.reason}")
             record.refresh()
         record.refresh()
         valid = {found["clause_id"] for found in record.dispositions if intake.recorded(found)}
@@ -422,7 +457,8 @@ class InboxResolve:
                      and all(clause["id"] in valid for clause in record.clauses))
         if record.settle(whole):
             self.close(ctx, row, record, uow)
-        return self.receipt(record, uow, missing, conflicts)
+        receipt = self.receipt(record, uow, missing, conflicts)
+        return OperationResult.ok(receipt, warnings=reasons) if reasons else receipt
 
     def close(self, ctx, row, record, uow):
         """Acknowledge the caller's deliveries whose every owner message is handled now."""
@@ -434,31 +470,31 @@ class InboxResolve:
                 self.acknowledge(ctx, event["id"], uow)
 
     def item(self, record, entry, uow):
-        """Save one item: ``None`` when it is stored, the fields it lacks, or the reason it conflicts."""
+        """Save one item: ``None`` when it is stored, else why it is refused."""
         if entry.clause is None:
             place = int(entry.given["clause"][1:])
             if place > len(record.clauses):
-                return "There is no such clause. Leave clause out and give text to start a new one."
+                return Refused("There is no such clause. Leave clause out and give text to start a new one.")
             entry.clause = record.clauses[place - 1]
         clause, kind = entry.clause, entry.kind
         stored = next((found for found in record.dispositions
                        if found["clause_id"] == clause["id"] and found["kind"] != REOPENED), None)
         # An answer that waits for its reply is no decision yet: the reply itself may be named instead.
         if stored is not None and not ("pending_reply" in stored and kind == "answer" and "reply_id" in entry.given):
-            return None if self.same(record, entry, stored) else ALREADY
+            return None if self.same(record, entry, stored) else Refused(ALREADY)
         if kind in WORK and clause["kind"] == "informational":
-            return "This clause is recorded as information. Start a new clause for the work."
+            return Refused("This clause is recorded as information. Start a new clause for the work.")
         if kind == "information" and clause["kind"] != "informational":
-            return "This clause asks for something. Record its result, answer, Task, dependency or blocker."
+            return Refused("This clause asks for something. Record its result, answer, Task, dependency or blocker.")
         if kind in WORK and not record.tasks and not self.waits_only(entry):
-            return ONLY_ORDUBASHY
+            return Refused(ONLY_ORDUBASHY)
         refused = self.judged(record, entry, uow)
         if refused is None:
             try:
                 with savepoint(uow, "inbox_resolve_item"):
                     self.save(record, entry, uow)
             except ItemMissing as error:
-                refused = [error.field]
+                refused = lacks([error.field])
             except DomainError as error:
                 refused = item_refusal(error, uow)
         prefix = clause_name(clause) + ":"
@@ -466,8 +502,8 @@ class InboxResolve:
             for key in record.ledger.get(record.source)["refusals_json"]:
                 if key.startswith(prefix):
                     record.ledger.clear_refusal(record.source, key)
-        elif not isinstance(refused, str):
-            record.ledger.record_refusal(record.source, prefix + kind, refused)
+        elif refused.fields:
+            record.ledger.record_refusal(record.source, prefix + kind, refused.fields)
         return refused
 
     @staticmethod
@@ -480,7 +516,9 @@ class InboxResolve:
         rules = ClauseRules(self.signoffs, record.ctx, record.judged, uow, link_task=linked_task)
         if not record.tasks and entry.kind == "dependency":
             ref = entry.given.get("ref")
-            return None if ref and rules.waits_on(SimpleNamespace(ref=SimpleNamespace(**ref))) else ["ref"]
+            if not ref:
+                return lacks(["ref"])
+            return None if rules.waits_on(SimpleNamespace(ref=SimpleNamespace(**ref))) else lacks(["ref"], ENDED)
         if entry.given.get("task_id"):
             # The rules answer only that the Task is unusable; a link out of reach also says which rule it broke.
             try:
@@ -488,12 +526,14 @@ class InboxResolve:
             except DomainError as error:
                 return item_refusal(error, uow)
         if entry.lacking:
-            return entry.lacking
+            return lacks(entry.lacking)
         if entry.given.get("pending_reply") and not (isinstance(record, Message)
                                                      and record.written["agent_id"] == record.ctx.principal_id):
-            return ["reply_id"]  # the host sees only the replies of the caller's own chat
+            # The host sees only the replies of the caller's own chat.
+            return lacks(["reply_id"], not_in_chat(record.source[0]))
         verdict = rules.judge(entry.item, None)
-        return None if verdict.status == "accepted" else list(dict.fromkeys(verdict.reasons))
+        entry.reported = verdict.reported
+        return None if verdict.status == "accepted" else lacks(dict.fromkeys(verdict.reasons), verdict.why)
 
     @staticmethod
     def same(record, entry, stored):
@@ -538,23 +578,28 @@ class InboxResolve:
         elif entry.kind == "dependency":
             disposition = {"kind": "waiting", "ref": given["ref"]}
         elif entry.kind == "result":
-            disposition = {"kind": "done", "evidence": given["evidence"]}
+            # The agent's own report of the work stays distinguishable from an effect the server verified.
+            disposition = {"kind": "done", "evidence": given["evidence"], **({"label": "worker_reported"} if entry.reported else {})}
         elif entry.kind == "answer" and "reply_id" not in given:
             disposition = {"kind": "answered", "pending_reply": {
                 "agent_id": record.written["agent_id"], "conversation_id": record.written["conversation_id"],
                 "since": self.signoffs.clock()}}
         elif entry.kind == "answer":
-            ref = self.answered_on(record, given["reply_id"], uow)
+            ref = self.answered_on(given["reply_id"], uow)
             disposition = {"kind": "answered", **({"ref": ref} if ref else {}), "reply_id": given["reply_id"]}
         else:
             disposition = {"kind": "no_action", "reason": clause["text"][:2000]}
         record.put({"clause_id": clause["id"], **disposition})
 
     @staticmethod
-    def answered_on(record, reply_id, uow):
-        """The record the accepted reply was written on when a read can name it: a Task's discussion or the Signoff."""
-        row = uow.connection.execute("SELECT item_id FROM thread_messages WHERE id=? AND item_type='task'", (reply_id,)).fetchone()
-        return {"type": "task", "id": row["item_id"]} if row else record.answered_on()
+    def answered_on(reply_id, uow):
+        """The record the accepted reply was written on when a read can name it: a Task's discussion or a Signoff, which a
+        to-read card is itself."""
+        row = uow.connection.execute(
+            "SELECT 'task' AS type, item_id AS id FROM thread_messages WHERE id=:reply AND item_type='task' "
+            "UNION ALL SELECT 'signoff', signoff_id FROM signoff_notes WHERE id=:reply "
+            "UNION ALL SELECT 'signoff', id FROM signoffs WHERE id=:reply", {"reply": reply_id}).fetchone()
+        return dict(row) if row else None
 
     @staticmethod
     def outcome_key(record, clause, kind, uow):
@@ -612,13 +657,13 @@ def clause_name(clause):
 
 
 def item_refusal(error, uow):
-    """The reason text of a refusal about one item; one about the call or the storage goes on up."""
+    """The refusal of one item; one about the call or the storage goes on up."""
     if error.retryable or error.code in WHOLE_CALL:
         raise error
     if twin := (error.details or {}).get("existing_task_id"):
         twin = public_ids.public_for(uow.connection, twin) or twin
-        return f"An open Task with this title already exists: link it with task_id {twin}, or give the new one another title."
-    return f"{error.code}: {error.message}"[:2000]
+        return Refused(f"An open Task with this title already exists: link it with task_id {twin}, or give the new one another title.")
+    return Refused(f"{error.code}: {error.message}"[:2000])
 
 
 __all__ = ["InboxResolve", "NAME"]

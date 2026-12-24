@@ -45,7 +45,6 @@ class UnmetTests(unittest.TestCase):
                 ('no_disposition', record()),
                 ('closed_without_proof', record(disposition='tracked', task=CANCELLED)),
                 ('closed_without_proof', record(disposition='tracked', task=DONE, outcome=UNSETTLED)),
-                ('closed_without_proof', record(disposition='done')),
                 ('target_gone', record(disposition='waiting', target=Target('s', None))),
                 ('target_gone', record(disposition='waiting', target=Target('s', 'cancelled'))),
                 ('target_gone', record(disposition='waiting', target=Target('s', 'rejected'))),
@@ -57,6 +56,7 @@ class UnmetTests(unittest.TestCase):
 
     def test_each_never_listed_case(self):
         for case, silent in (
+                ('done, with no proof rule connected', record(disposition='done')),
                 ('satisfied', record(disposition='tracked', task=CANCELLED, outcome=Outcome('o', 'satisfied'))),
                 ('waived', outcome_row(task=DONE, outcome=Outcome('o', 'waived'))),
                 ('answered', record(disposition='answered')),
@@ -289,7 +289,8 @@ class ReadTests(unittest.TestCase):
         self.start_run()
         self.assertEqual(self.listed()['total'], 2)
         self.watcher = replace(self.watcher, allowed_project_ids=frozenset())
-        contexts = {self.watcher.principal_id: self.watcher}
+        # ``self.worker`` is the fixture's configured coordinator, whose context the Watcher's Signoff reads ask for.
+        contexts = {ctx.principal_id: ctx for ctx in (self.worker, self.watcher)}
         self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
             contexts[principal_id], project_id=project_id, review_project_id=review_project_id)
         answer = self.listed()

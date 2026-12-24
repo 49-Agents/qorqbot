@@ -34,6 +34,7 @@ CONNECTIONS = {
     "askless": {"provider": "askless"},
 }
 START, END = "2026-12-01T10:00:00+00:00", "2026-12-01T11:00:00+00:00"
+WHEN = "2026-12-01 10:00 UTC – 2026-12-01 11:00 UTC"      # as the card shows them in the owner's zone
 # What a provider says about a calendar whose guests another provider invites (Fastmail syncing a Google calendar).
 ELSEWHERE = ("This calendar syncs its events from Google, which sends the invitations invisibly to us: make the "
              "change through the account's own Google connection")
@@ -251,7 +252,7 @@ class InviteSignoffTests(unittest.TestCase):
                                       {**self.invite(attendees=with_guest), "connection_id": "fastmail"})[0])
         signoff, _ = self.staged({**self.invite(attendees=with_guest), "connection_id": "fastmail",
                                   "organizer": ALIAS, "action": "create"})
-        self.assertEqual({"title": (None, "Planning"), "time": (None, f"{START} – {END} (UTC)"),
+        self.assertEqual({"title": (None, "Planning"), "time": (None, WHEN),
                           "people_invited": (None, GUEST), "what_changes": (None, "New event")}, self.card(signoff))
         self.approve(signoff)
         operation, mutation = self.record.calls[-1]
@@ -274,7 +275,7 @@ class InviteSignoffTests(unittest.TestCase):
         detail = self.detail(signoff)
         self.assertEqual(("pending", "Invite people to a calendar event"), (detail["state"], detail["title"]))
         self.assertEqual({"title": (None, "Planning"),
-                          "time": (None, f"{START} – {END} (UTC)"),
+                          "time": (None, WHEN),
                           "people_invited": (None, GUEST),
                           "what_changes": (None, "New event")}, self.card(signoff))
 
@@ -310,7 +311,7 @@ class InviteSignoffTests(unittest.TestCase):
         self.event()
         signoff, _ = self.staged({"connection_id": "main", "calendar_id": "primary", "action": "cancel",
                                   "event_id": "evt-1", "revision": "2"})
-        self.assertEqual({"title": ("Planning", None), "time": (f"{START} – {END} (UTC)", None),
+        self.assertEqual({"title": ("Planning", None), "time": (WHEN, None),
                           "people_invited": (None, GUEST),
                           "what_changes": (None, "Cancelled: the invited people are told")}, self.card(signoff))
         self.approve(signoff)

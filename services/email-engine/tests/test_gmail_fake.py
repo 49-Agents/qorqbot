@@ -9,7 +9,6 @@ import base64
 import itertools
 import json
 import re
-import shlex
 import unittest
 from email import policy
 from email.message import EmailMessage
@@ -255,36 +254,49 @@ class FakeGoogle:
         return httpx.Response(204)
 
     def terms(self, query):
-        return shlex.split(query or "")
+        """Words (a quoted part keeps its spaces) and the brackets of groups."""
+        found = re.findall(r'[(){}]|(?:"[^"]*"|[^\s(){}"])+', query or "")
+        return [item.replace('"', "") for item in found]
+
+    def verdicts(self, message_id, terms, end=None):
+        """One verdict for each word or group up to ``end``: ``{}`` asks for any of its members, ``()`` for all."""
+        for term in terms:
+            if term == end:
+                return
+            if term in ("{", "("):
+                members = list(self.verdicts(message_id, terms, "}" if term == "{" else ")"))
+                yield any(members) if term == "{" else all(members)
+            else:
+                yield self.matches_word(message_id, term)
 
     def matches(self, message_id, query):
+        return all(list(self.verdicts(message_id, iter(self.terms(query)))))
+
+    def matches_word(self, message_id, term):
         entry, message = self.messages[message_id], self.parsed(message_id)
-        for term in self.terms(query):
-            negative = term.startswith("-")
-            key, _, value = term.lstrip("-").partition(":")
-            if key == "rfc822msgid":
-                ok = str(message["Message-ID"] or "").strip().strip("<>") == value.strip("<>")
-            elif key == "subject":
-                ok = value.lower() in (message["Subject"] or "").lower()
-            elif key in {"from", "to"}:
-                ok = value.lower() in str(message[key] or "").lower()
-            elif key == "in":
-                labels = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT", "trash": "TRASH", "spam": "SPAM"}
-                ok = labels.get(value, value.upper()) in entry["labels"]
-            elif key == "is":
-                ok = value.upper() in entry["labels"]
-            elif key in {"after", "before"}:
-                stamp = int(value)
-                ok = entry["internal"] // 1000 >= stamp if key == "after" else entry["internal"] // 1000 < stamp
-            elif key == "newer_than":
-                ok = True
-            elif value == "":
-                ok = key.lower() in (message["Subject"] or "").lower() or key.lower() in str(message.get_body(("plain",)).get_content()).lower()
-            else:
-                ok = True
-            if ok == negative:
-                return False
-        return True
+        negative = term.startswith("-")
+        key, _, value = term.lstrip("-").partition(":")
+        if key == "rfc822msgid":
+            ok = str(message["Message-ID"] or "").strip().strip("<>") == value.strip("<>")
+        elif key == "subject":
+            ok = value.lower() in (message["Subject"] or "").lower()
+        elif key in {"from", "to", "cc", "bcc"}:
+            ok = value.lower() in str(message[key] or "").lower()
+        elif key == "in":
+            labels = {"inbox": "INBOX", "sent": "SENT", "drafts": "DRAFT", "trash": "TRASH", "spam": "SPAM"}
+            ok = labels.get(value, value.upper()) in entry["labels"]
+        elif key == "is":
+            ok = value.upper() in entry["labels"]
+        elif key in {"after", "before"}:
+            stamp = int(value)
+            ok = entry["internal"] // 1000 >= stamp if key == "after" else entry["internal"] // 1000 < stamp
+        elif key == "newer_than":
+            ok = True
+        elif value == "":
+            ok = key.lower() in (message["Subject"] or "").lower() or key.lower() in str(message.get_body(("plain",)).get_content()).lower()
+        else:
+            ok = True
+        return ok != negative
 
     def paged(self, call, items, key):
         size, start = int(call.param("maxResults", "100")), int(call.param("pageToken", "0"))

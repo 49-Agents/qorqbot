@@ -15,7 +15,7 @@ from qorqut.experience.schema import SEED_CLASSES
 from qorqut.migration import (action_digest, context_step_aside, delegation_columns, delegation_tables, delta_proposal_targets, extension_deliveries, installed_extensions,
                               observation_classes, project_hierarchy, rule_checks, upgrade, workflow_runs, flares, calendar_event_tasks, public_ids,
                               watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
-                              signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger, schedules, session_schedules, sessions, viewbox_tables, terminal_control_removal, worker_current_work_removal, broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries)
+                              signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger, schedules, session_schedules, sessions, viewbox_tables, terminal_control_removal, worker_current_work_removal, broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries, outcome_reopening)
 from qorqut.migration import removal
 from qorqut.service.changes import ChangeFeed
 from qorqut_operations.contracts import DomainError
@@ -27,7 +27,8 @@ from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 (BASE, RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
  RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS,
- RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES) = upgrade.STATES
+ RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES,
+ REOPENING) = upgrade.STATES
 # The composition, with no extension selected, of the last build before the first transform of the chain (dev at 24 November
 # 2026).
 RELEASED_BASE_DIGEST = '6b63091fac1eb65975ae566b61abc66a90145cce931317fcda1262972d602988'
@@ -64,7 +65,7 @@ class ChainTests(unittest.TestCase):
                                           'installed_extensions', 'extension_deliveries', 'delta_proposal_targets',
                                           'observation_classes', 'workflow_runs', 'attention_state', 'flares', 'calendar_event_tasks', 'public_ids',
                                           'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks',
-                                          'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries'))
+                                          'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries', 'outcome_reopening'))
         released = upgrade.chain(ExtensionSet(()), tables=())
         self.assertEqual(released[0][0].target.digest, RELEASED_BASE_DIGEST)
         predecessor = released[upgrade.STATES.index(WATCHER_RUNS)]
@@ -237,14 +238,14 @@ class UpgradeTests(unittest.TestCase):
         install_sql_functions(connection)
         connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) VALUES('owner','human','Owner','now','now')")
         result = upgrade.apply(connection, self.extensions)
-        self.assertEqual((result['from'], result['added']), (FLARES, [CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]))
+        self.assertEqual((result['from'], result['added']), (FLARES, [CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]))
         self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='owner'").fetchone(), ('Owner',))
         connection.execute("INSERT INTO calendar_event_tasks VALUES('main','primary','event','task','owner','now')")
         with self.assertRaises(DomainError):
             upgrade.revert(connection, self.extensions, to=FLARES)
         self.assertEqual(connection.execute('SELECT count(*) FROM calendar_event_tasks').fetchone()[0], 1)
         self.assertEqual(upgrade.revert(connection, self.extensions, to=FLARES, discard_rows=True)['dropped_rows'],
-                         {PUBLIC_IDS: 0, CALENDAR_TASKS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0})
+                         {PUBLIC_IDS: 0, CALENDAR_TASKS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0})
         self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='owner'").fetchone(), ('Owner',))
 
     def test_public_ids_upgrade_and_revert_preserve_existing_data(self):
@@ -261,7 +262,7 @@ class UpgradeTests(unittest.TestCase):
                            "VALUES('p1','abcde','Legacy','open','owner','now','now')")
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['held_rows'][PUBLIC_IDS]),
-                         (CALENDAR_TASKS, [PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], 0))
+                         (CALENDAR_TASKS, [PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], 0))
         # The table starts empty: an existing Task keeps its id and is named by the backfill, not by this step.
         self.assertEqual(connection.execute('SELECT project_id,id,title FROM tasks').fetchall(), [('p1', 'abcde', 'Legacy')])
         self.assertEqual(connection.execute('SELECT count(*) FROM public_ids').fetchone()[0], 0)
@@ -281,7 +282,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {PUBLIC_IDS: 1}})
         self.assertEqual(connection.execute('SELECT count(*) FROM public_ids').fetchone()[0], 1)
         self.assertEqual(upgrade.revert(connection, self.extensions, to=CALENDAR_TASKS, discard_rows=True)['dropped_rows'],
-                         {PUBLIC_IDS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0})
+                         {PUBLIC_IDS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0})
         self.assertEqual(connection.execute('SELECT project_id,id,title FROM tasks').fetchall(), [('p1', 'abcde', 'Legacy')])
         upgrade.apply(connection, self.extensions)
         self.assertEqual((connection.execute('SELECT count(*) FROM public_ids').fetchone()[0],
@@ -304,11 +305,11 @@ class UpgradeTests(unittest.TestCase):
         before = connection.execute('SELECT agent_id,revision,updated_at FROM agent_attention').fetchall()
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual(result['from'], RUNS)
-        self.assertEqual(result['added'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries'])
+        self.assertEqual(result['added'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries', 'outcome_reopening'])
         self.assertEqual(connection.execute('SELECT agent_id,revision,updated_at FROM agent_attention').fetchall(), before)
         self.assertEqual(connection.execute('SELECT focus_revision,board_reminded_key FROM agent_attention').fetchall(), [(0, None)])
         self.assertEqual(connection.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
-        self.assertEqual(upgrade.revert(connection, self.extensions, to=RUNS)['removed'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries'])
+        self.assertEqual(upgrade.revert(connection, self.extensions, to=RUNS)['removed'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts', 'outbound_attempts', 'intake_ledger', 'schedules', 'sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables', 'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries', 'outcome_reopening'])
         upgrade.apply(connection, self.extensions)
         self.assertEqual(connection.execute('SELECT focus_revision,board_reminded_key FROM agent_attention').fetchall(), [(0, None)])
 
@@ -316,15 +317,15 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(self.connection)
         self.assertEqual(upgrade.inspect(self.connection, self.extensions), {
             'store': BASE, 'applied': [], 'pending': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
-                                                      RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
+                                                      RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
             'held_rows': {},
             'digest': self.states[0][0].target.digest, 'target_digest': self.states[-1][0].target.digest})
         result = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store'], result['held_rows']),
                          (BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          INBOX_DELIVERIES, {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0, DELIVERIES: 0,
-                                      TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                                ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          REOPENING, {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0, DELIVERIES: 0,
+                                      TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
         after = read_objects(self.connection)
         # The observations, projects, delta proposals, attention and broadcasts tables changed and the old indexes were
         # replaced or removed, each matching the compiled target.
@@ -364,8 +365,8 @@ class UpgradeTests(unittest.TestCase):
                       "VALUES('p2','beta','/w/alpha/subprojects/beta','Beta','now','now','p1','alpha/subprojects/beta')")
         again = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((again['from'], again['added'], again['held_rows']),
-                         (INBOX_DELIVERIES, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
-                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                         (REOPENING, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
+                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
         # A store opened by this build's database at its own target.
         database = Database(self.path, assembly=self.states[-1][0])
         database.open_existing()
@@ -382,9 +383,9 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_objects(self.connection), target)
         result = upgrade.revert(self.connection, self.extensions, to=BASE, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (INBOX_DELIVERIES, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (REOPENING, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 0, RULE_CHECKS: 1}, BASE))
         self.assertEqual(read_objects(self.connection), objects)
         # The rule itself stays; only the mark went with its columns. Forward again, it has none.
@@ -407,14 +408,14 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {PROJECT_HIERARCHY: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=RULE_CHECKS, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (INBOX_DELIVERIES, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (REOPENING, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 1}, RULE_CHECKS))
         self.assertNotIn('parent_id', self.project())
         # Both projects remain, now as an earlier build sees them.
         self.assertEqual(self.connection.execute('SELECT count(*) FROM projects').fetchone()[0], 2)
         self.assertEqual(upgrade.inspect(self.connection, self.extensions)['pending'],
-                         [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES])
+                         [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING])
         upgrade.apply(self.connection, self.extensions)
         self.assertIsNone(self.project()['parent_id'])
 
@@ -437,7 +438,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_objects(self.connection), target)
         result = upgrade.revert(self.connection, self.extensions, to=DELIVERIES, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 1}, DELIVERIES))
+                         ([TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 1}, DELIVERIES))
         # The table is exactly the one the step before has, and the proposal itself stays; only its target went with the columns.
         self.assertEqual(read_objects(self.connection), dict(self.states[upgrade.STATES.index(DELIVERIES)][1]) | {
             key: value for key, value in read_objects(self.connection).items() if key[1] == 'synthetic_records'})
@@ -493,7 +494,7 @@ class UpgradeTests(unittest.TestCase):
         target = read_objects(self.connection)
         result = upgrade.revert(self.connection, self.extensions, to=TARGETS)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0}, TARGETS))
+                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0}, TARGETS))
         self.assertEqual(read_objects(self.connection), dict(self.states[upgrade.STATES.index(TARGETS)][1]) | {
             key: value for key, value in read_objects(self.connection).items() if key[1] == 'synthetic_records'})
         self.assertNotIn(('table', 'experience_classes'), read_objects(self.connection))
@@ -515,7 +516,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.classed()['misc'], 'wasted_effort')
         result = upgrade.revert(self.connection, self.extensions, to=TARGETS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 4}, TARGETS))
+                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 4}, TARGETS))
         self.assertEqual(self.connection.execute('SELECT count(*) FROM experience_observations').fetchone()[0], 5)
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(self.classed(), {'rule': 'owner_complaint', 'failure': 'agent_failure', 'problem': 'tool_problem',
@@ -542,8 +543,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {ACTION_DIGEST: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=STEP_ASIDE, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 1}, STEP_ASIDE))
+                         ([ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 1}, STEP_ASIDE))
         self.assertNotIn(('table', 'context_action_backlog'), read_objects(self.connection))
         self.assertNotIn(('trigger', 'context_action_digest_inputs'), read_objects(self.connection))
         upgrade.apply(self.connection, self.extensions)
@@ -560,8 +561,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {EXTENSIONS: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=ACTION_DIGEST, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 1}, ACTION_DIGEST))
+                         ([EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 1}, ACTION_DIGEST))
         self.assertNotIn(('table', 'extensions'), read_objects(self.connection))
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(installed_extensions.held_rows(self.connection), 0)
@@ -579,7 +580,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {DELIVERIES: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=EXTENSIONS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 1},
+                         ([DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 1},
                           EXTENSIONS))
         self.assertFalse(extension_deliveries.OBJECTS & set(read_objects(self.connection)))
         upgrade.apply(self.connection, self.extensions)
@@ -613,7 +614,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {RUNS: 3}})
         result = upgrade.revert(self.connection, self.extensions, to=CLASSES, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 3}, CLASSES))
+                         ([RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 3}, CLASSES))
         self.assertFalse(workflow_runs.OBJECTS & set(read_objects(self.connection)))
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(workflow_runs.held_rows(self.connection), 0)
@@ -642,7 +643,7 @@ class UpgradeTests(unittest.TestCase):
 
         with patch('qorqut.migration.schedules.zone_name', return_value='America/La_Paz'):
             first = upgrade.apply(connection, self.extensions)
-        self.assertEqual((first['from'], first['added'], first['store']), (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+        self.assertEqual((first['from'], first['added'], first['store']), (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertFalse(schedules.CHANGED & set(read_objects(connection)))
         self.assertTrue(schedules.OBJECTS <= set(read_objects(connection)))
         self.assertEqual(session_schedules.held_rows(connection), 0)
@@ -682,14 +683,14 @@ class UpgradeTests(unittest.TestCase):
 
         reverted = upgrade.revert(connection, self.extensions, to=LEDGER)
         self.assertEqual((reverted['removed'], reverted['store'], reverted['dropped_rows']),
-                         ([SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], LEDGER, {SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                         ([SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], LEDGER, {SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
         self.assertFalse(schedules.OBJECTS & set(read_objects(connection)))
         self.assertEqual(connection.execute("SELECT * FROM workflow_schedules ORDER BY id").fetchall(), before_ws)
         self.assertEqual(connection.execute("SELECT * FROM workflow_runs ORDER BY id").fetchall(), before_wr)
 
         with patch('qorqut.migration.schedules.zone_name', return_value='America/La_Paz'):
             second = upgrade.apply(connection, self.extensions)
-        self.assertEqual((second['from'], second['added'], second['store']), (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+        self.assertEqual((second['from'], second['added'], second['store']), (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertEqual(connection.execute("SELECT * FROM schedules ORDER BY id").fetchall(), rows_first)
 
     def test_reminders_schedules_upgrade_maps_every_state_creates_no_occurrence_and_reverts_identically(self):
@@ -735,7 +736,7 @@ class UpgradeTests(unittest.TestCase):
         before_o = connection.execute('SELECT * FROM reminder_occurrences ORDER BY id').fetchall()
 
         first = upgrade.apply(connection, self.extensions)
-        self.assertEqual((first['from'], first['added'], first['store']), (BROADCASTS_SCHEDULES, [REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+        self.assertEqual((first['from'], first['added'], first['store']), (BROADCASTS_SCHEDULES, [REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertEqual(connection.execute('SELECT * FROM reminder_occurrences ORDER BY id').fetchall(), before_o)  # none made, none closed
         self.assertEqual(connection.execute("SELECT count(*) FROM schedule_firings").fetchone()[0], 0)
         found = {r[0]: r[1:] for r in connection.execute(
@@ -764,14 +765,14 @@ class UpgradeTests(unittest.TestCase):
 
         reverted = upgrade.revert(connection, self.extensions, to=BROADCASTS_SCHEDULES)
         self.assertEqual((reverted['removed'], reverted['store'], reverted['dropped_rows']),
-                         ([REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], BROADCASTS_SCHEDULES, {REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                         ([REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], BROADCASTS_SCHEDULES, {REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
         self.assertEqual(connection.execute(f'SELECT {columns} FROM reminders ORDER BY id').fetchall(), before)
         self.assertEqual(connection.execute('SELECT * FROM reminder_occurrences ORDER BY id').fetchall(), before_o)
         self.assertEqual(connection.execute("SELECT count(*) FROM schedules WHERE json_extract(action_ref_json,'$.reminder_id') IS NOT NULL").fetchone()[0], 0)
         self.assertIn(('index', 'reminders_due'), read_objects(connection))
 
         again = upgrade.apply(connection, self.extensions)
-        self.assertEqual(again['added'], [REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES])
+        self.assertEqual(again['added'], [REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING])
         self.assertEqual(connection.execute("SELECT * FROM schedules WHERE json_extract(action_ref_json,'$.reminder_id') IS NOT NULL ORDER BY id").fetchall(),
                          schedules_first)
 
@@ -809,7 +810,7 @@ class UpgradeTests(unittest.TestCase):
         before_slots = connection.execute('SELECT * FROM routine_slots').fetchall()
 
         applied = upgrade.apply(connection, self.extensions)
-        self.assertEqual(applied['store'], INBOX_DELIVERIES)
+        self.assertEqual(applied['store'], REOPENING)
         found = {r[0]: r[1:] for r in connection.execute(
             "SELECT id, status, paused_reason, next_at, last_slot, json_extract(when_json,'$.cron'), json_extract(action_ref_json,'$.routine_id') "
             "FROM schedules WHERE action_kind='script'")}
@@ -1024,7 +1025,7 @@ class UpgradeTests(unittest.TestCase):
 
         first = upgrade.apply(connection, self.extensions)
         self.assertEqual((first['from'], first['added'], first['store']),
-                         (WORK_REMOVAL, [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+                         (WORK_REMOVAL, [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertEqual(first['held_rows'][BROADCASTS_SCHEDULES], 0)
         state, error = connection.execute("SELECT state,error_json FROM signoffs WHERE id='removed-card'").fetchone()
         self.assertEqual((state, json.loads(error)['message']), ('conflicted', 'the tool was replaced; ask again'))
@@ -1057,7 +1058,7 @@ class UpgradeTests(unittest.TestCase):
 
         reverted = upgrade.revert(connection, self.extensions, to=WORK_REMOVAL)
         self.assertEqual((reverted['removed'], reverted['store'], reverted['dropped_rows']),
-                         ([BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], WORK_REMOVAL, {BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                         ([BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], WORK_REMOVAL, {BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
         self.assertIn(('index', broadcasts_schedules.LEGACY_INDEX), read_objects(connection))
         expected_b = [(*r[:12], 0, *r[13:]) if r[0] == 'b-int' else r for r in before_b]
         self.assertEqual(connection.execute('SELECT * FROM broadcasts ORDER BY id').fetchall(), expected_b)
@@ -1080,7 +1081,7 @@ class UpgradeTests(unittest.TestCase):
 
         second = upgrade.apply(connection, self.extensions)
         self.assertEqual((second['from'], second['added'], second['store']),
-                         (WORK_REMOVAL, [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+                         (WORK_REMOVAL, [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertEqual(connection.execute('SELECT * FROM schedules ORDER BY id').fetchall(), rows_first)
 
     def test_revert_gives_the_old_dispatcher_an_anchor_and_a_next_slot_for_rows_made_after_the_upgrade(self):
@@ -1146,8 +1147,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {WATCHER_RUNS: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=PUBLIC_IDS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {WATCHER_RUNS: 1, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}, PUBLIC_IDS))
+                         ([WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {WATCHER_RUNS: 1, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}, PUBLIC_IDS))
         self.assertFalse(watcher_runs.OBJECTS & set(read_objects(self.connection)))
         self.assertEqual(self.connection.execute("SELECT display_name FROM principals WHERE id='watcher'").fetchone(), ('Watcher',))
         upgrade.apply(self.connection, self.extensions)
@@ -1159,20 +1160,20 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(connection)
         digest = self.states[-1][0].target.digest
         self.assertEqual(upgrade.inspect(connection, self.extensions), {
-            'store': INBOX_DELIVERIES, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                            ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
+            'store': REOPENING, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                            ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
             'pending': [], 'held_rows': {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
-                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}, 'digest': digest,
+                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}, 'digest': digest,
             'target_digest': digest})
         result = upgrade.apply(connection, self.extensions)
-        self.assertEqual((result['from'], result['added'], result['store']), (INBOX_DELIVERIES, [], INBOX_DELIVERIES))
+        self.assertEqual((result['from'], result['added'], result['store']), (REOPENING, [], REOPENING))
         self.assertEqual(read_objects(connection), objects)
         # Walked back, the base it reaches is exactly the one an earlier build creates.
         result = upgrade.revert(connection, self.extensions, to=BASE)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows']),
-                         (INBOX_DELIVERIES, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (REOPENING, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 0, RULE_CHECKS: 0}))
         self.assertEqual(read_objects(connection), read_objects(self.connection))
         self.assertEqual(connection.execute('SELECT value FROM synthetic_records').fetchall(), [('kept',)])
@@ -1240,12 +1241,12 @@ class UpgradeTests(unittest.TestCase):
         status, response, owner = self.command('inspect')
         self.assertEqual((status, response['ok'], response['result']['store'], response['result']['pending']),
                          (0, True, BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
-                                          RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]))
+                                          RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]))
         owner.assert_not_called()
         self.assertEqual(read_objects(self.connection), objects)
 
     def test_cli_apply_and_revert_hold_exclusive_ownership_and_release_it(self):
-        for arguments, store in ((('apply',), INBOX_DELIVERIES), (('revert', '--to', BASE), BASE)):
+        for arguments, store in ((('apply',), REOPENING), (('revert', '--to', BASE), BASE)):
             status, response, owner = self.command(*arguments)
             self.assertEqual((status, response['ok'], response['result']['store']), (0, True, store))
             owner.return_value.acquire.assert_called_once_with()
@@ -1322,7 +1323,7 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         old_objects = read_objects(connection)
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store']),
-                         (WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+                         (WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         self.assertEqual(self.history(connection), before)
         self.assert_empty_ledgers(connection)
         objects = read_objects(connection)
@@ -1338,7 +1339,7 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         restarted = sqlite3.connect(path, isolation_level=None)
         self.addCleanup(restarted.close)
         result = upgrade.apply(restarted, self.extensions)
-        self.assertEqual((result['from'], result['added'], result['store']), (INBOX_DELIVERIES, [], INBOX_DELIVERIES))
+        self.assertEqual((result['from'], result['added'], result['store']), (REOPENING, [], REOPENING))
         self.assertEqual(self.history(restarted), before)
         self.assert_empty_ledgers(restarted)
         database = Database(path, assembly=self.states[-1][0])
@@ -1355,7 +1356,7 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                            "VALUES('compact-1','worker','context','now','{}','now','later')")
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store']),
-                         (ROUTINES_SCHEDULES, [HELD_INPUTS, INBOX_DELIVERIES], INBOX_DELIVERIES))
+                         (ROUTINES_SCHEDULES, [HELD_INPUTS, INBOX_DELIVERIES, REOPENING], REOPENING))
         connection.execute("INSERT INTO native_held_inputs(id,agent_id,principal_id,compaction_id,source_key,request_hash,body,sequence,state,created_at) "
                            "VALUES('held-1','worker','worker','compact-1','chat:key',?, 'hello',1,'held','now')", ('a' * 64,))
         with self.assertRaises(DomainError) as refusal:
@@ -1363,30 +1364,30 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {HELD_INPUTS: 1}})
         reverted = upgrade.revert(connection, self.extensions, to=ROUTINES_SCHEDULES, discard_rows=True)
         self.assertEqual((reverted['removed'], reverted['dropped_rows'], reverted['store']),
-                         ([HELD_INPUTS, INBOX_DELIVERIES], {HELD_INPUTS: 1, INBOX_DELIVERIES: 0}, ROUTINES_SCHEDULES))
+                         ([HELD_INPUTS, INBOX_DELIVERIES, REOPENING], {HELD_INPUTS: 1, INBOX_DELIVERIES: 0, REOPENING: 0}, ROUTINES_SCHEDULES))
         self.assertNotIn(('table', 'native_held_inputs'), read_objects(connection))
         upgrade.apply(connection, self.extensions)
         self.assertEqual(native_chat_held_inputs.held_rows(connection), 0)
 
     def test_each_additive_intermediate_state_is_recognised_and_reaches_the_exact_target(self):
-        cases = ((WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (SUBMISSIONS, [AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (AUTHORITY, [OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (OUTCOMES, [FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (FOLLOWUPS, [RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (RECIPIENTS, [INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (INSTRUCTIONS, [OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (OUTBOUND, [LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (SCHEDULES, [SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (SESSIONS, [SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (SESSION_SCHEDULES, [COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (COLUMNS, [DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (DELEGATION, [VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (VIEWBOX, [TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (TERMINAL_REMOVAL, [WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]),
-                 (ROUTINES_SCHEDULES, [HELD_INPUTS, INBOX_DELIVERIES]), (HELD_INPUTS, [INBOX_DELIVERIES]),
-                 (INBOX_DELIVERIES, []))
+        cases = ((WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (SUBMISSIONS, [AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (AUTHORITY, [OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (OUTCOMES, [FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (FOLLOWUPS, [RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (RECIPIENTS, [INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (INSTRUCTIONS, [OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (OUTBOUND, [LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (LEDGER, [SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (SCHEDULES, [SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (SESSIONS, [SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (SESSION_SCHEDULES, [COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (COLUMNS, [DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (DELEGATION, [VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (VIEWBOX, [TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (TERMINAL_REMOVAL, [WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]),
+                 (ROUTINES_SCHEDULES, [HELD_INPUTS, INBOX_DELIVERIES, REOPENING]), (HELD_INPUTS, [INBOX_DELIVERIES, REOPENING]),
+                 (INBOX_DELIVERIES, [REOPENING]), (REOPENING, []))
         for state, pending in cases:
             with self.subTest(state=state):
                 _, connection = self.store(state, name=state)
@@ -1394,20 +1395,20 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 before = self.history(connection)
                 self.assertEqual(upgrade.inspect(connection, self.extensions)['pending'], pending)
                 result = upgrade.apply(connection, self.extensions)
-                self.assertEqual((result['from'], result['added'], result['store']), (state, pending, INBOX_DELIVERIES))
+                self.assertEqual((result['from'], result['added'], result['store']), (state, pending, REOPENING))
                 self.assertEqual(read_objects(connection), self.states[-1][1])
                 self.assertEqual(self.history(connection), before)
                 self.assert_empty_ledgers(connection)
                 # An empty ledger may be rolled back without altering any legacy data.
                 result = upgrade.revert(connection, self.extensions, to=WATCHER_RUNS)
                 self.assertEqual((result['removed'], result['store'], result['dropped_rows']),
-                                 ([SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES], WATCHER_RUNS,
-                                  {SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0}))
+                                 ([SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING], WATCHER_RUNS,
+                                  {SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, OUTBOUND: 0, LEDGER: 0, SCHEDULES: 0, SESSIONS: 0, SESSION_SCHEDULES: 0, COLUMNS: 0, DELEGATION: 0, VIEWBOX: 0, TERMINAL_REMOVAL: 0, WORK_REMOVAL: 0, BROADCASTS_SCHEDULES: 0, REMINDERS_SCHEDULES: 0, ROUTINES_SCHEDULES: 0, HELD_INPUTS: 0, INBOX_DELIVERIES: 0, REOPENING: 0}))
                 self.assertEqual(read_objects(connection), self.states[upgrade.STATES.index(WATCHER_RUNS)][1])
                 self.assertEqual(self.history(connection), before)
 
     def test_a_failure_after_any_additive_transform_rolls_back_objects_and_identity(self):
-        for transform in (signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger, schedules, broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries):
+        for transform in (signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger, schedules, broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries, outcome_reopening):
             with self.subTest(transform=transform.NAME):
                 _, connection = self.store(WATCHER_RUNS, name=transform.NAME)
                 self.seed_history(connection)
@@ -1425,10 +1426,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 self.assertFalse(connection.in_transaction)
                 self.assertEqual(list(connection.iterdump()), before)
                 self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], WATCHER_RUNS)
-                self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES])
+                self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING])
 
     def test_revert_failure_restores_all_later_ledgers_and_target_identity(self):
-        _, connection = self.store(INBOX_DELIVERIES)
+        _, connection = self.store(REOPENING)
         self.seed_history(connection)
         before = list(connection.iterdump())
         backward = ordubashy_authority.backward
@@ -1443,12 +1444,12 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.code, 'simulated_interruption')
         self.assertFalse(connection.in_transaction)
         self.assertEqual(list(connection.iterdump()), before)
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INBOX_DELIVERIES)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], REOPENING)
 
     def test_private_instruction_history_is_immutable_even_during_forced_rollback(self):
         _, connection = self.store(RECIPIENTS)
         self.seed_history(connection)
-        self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES])
+        self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING])
         connection.execute("INSERT INTO owner_directives VALUES('d','owner','owner','now','chat:i','h',0,1,'mail')")
         connection.execute("INSERT INTO instruction_receipts VALUES('r','directive','d','h',1,'approved','owner','now','{}')")
         for table in ('owner_directives', 'instruction_receipts'):
@@ -1460,10 +1461,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
             upgrade.revert(connection, self.extensions, to=RECIPIENTS, discard_rows=True)
         self.assertEqual(refusal.exception.code, 'invalid_transition')
         self.assertEqual(list(connection.iterdump()), before)
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INBOX_DELIVERIES)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], REOPENING)
 
     def test_rollback_refuses_canonical_submissions_and_retains_full_payload_and_processing(self):
-        _, connection = self.store(INBOX_DELIVERIES)
+        _, connection = self.store(REOPENING)
         self.seed_history(connection)
         payload = json.dumps({'selected': ['go-live'], 'notes': 'Never on the homepage. ' * 400})
         connection.execute('INSERT INTO signoff_submissions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -1478,10 +1479,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {SUBMISSIONS: 1}})
         self.assertEqual(list(connection.iterdump()), before)
         self.assertEqual(connection.execute('SELECT payload_json FROM signoff_submissions').fetchone()[0], payload)
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INBOX_DELIVERIES)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], REOPENING)
 
     def test_rollback_refuses_outcome_and_evidence_rows_without_erasing_legacy_work(self):
-        _, connection = self.store(INBOX_DELIVERIES)
+        _, connection = self.store(REOPENING)
         self.seed_history(connection)
         connection.execute("INSERT INTO task_outcomes(id,task_id,outcome_key,description,source_ref,evidence_key,"
                            "evidence_requirement,next_actor_id,next_check_at,created_by,created_at,updated_at) "
@@ -1536,10 +1537,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             connection.execute("UPDATE signoff_submission_tasks SET task_id='another-task'")
         self.assertEqual(connection.execute('SELECT * FROM signoff_submission_tasks').fetchall(), [binding])
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INBOX_DELIVERIES)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], REOPENING)
 
     def test_authority_rollback_cannot_erase_a_hold_even_with_discard_rows(self):
-        _, connection = self.store(INBOX_DELIVERIES)
+        _, connection = self.store(REOPENING)
         self.seed_history(connection)
         connection.execute("INSERT INTO owner_authority_rollout(id,mode,epoch,owner_principal_id,created_at) "
                            "VALUES('service','hold',1,'owner','now')")
@@ -1552,11 +1553,11 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 with self.assertRaises(DomainError):
                     upgrade.revert(connection, self.extensions, to=WATCHER_RUNS, discard_rows=discard_rows)
                 self.assertEqual(list(connection.iterdump()), before)
-                self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INBOX_DELIVERIES)
+                self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], REOPENING)
 
     def test_startup_refuses_a_mismatched_target_in_both_directions_without_implicit_migration(self):
         predecessor = self.states[upgrade.STATES.index(WATCHER_RUNS)][0]
-        for state, reader in ((WATCHER_RUNS, self.states[-1][0]), (INBOX_DELIVERIES, predecessor)):
+        for state, reader in ((WATCHER_RUNS, self.states[-1][0]), (REOPENING, predecessor)):
             with self.subTest(store=state):
                 path, connection = self.store(state, name=state)
                 self.seed_history(connection)
@@ -1578,7 +1579,7 @@ class OrdubashyUpgradeTests(unittest.TestCase):
             status = upgrade.main(['inspect', '--instance-root', str(path.parent)])
         response = json.loads(output.getvalue())
         self.assertEqual((status, response['ok'], response['result']['store'], response['result']['pending']),
-                         (0, True, WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES]))
+                         (0, True, WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS, OUTBOUND, LEDGER, SCHEDULES, SESSIONS, SESSION_SCHEDULES, COLUMNS, DELEGATION, VIEWBOX, TERMINAL_REMOVAL, WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES, HELD_INPUTS, INBOX_DELIVERIES, REOPENING]))
         owner.assert_not_called()
         self.assertEqual(list(connection.iterdump()), before)
 

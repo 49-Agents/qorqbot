@@ -1,6 +1,7 @@
 """Paginated own work indexes, using canonical visibility without consuming inbox."""
 from dataclasses import replace
 
+from qorqut.signoffs.execution import shown_state
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, canonical_hash
 from .inventory_cursors import inventory_cursors, is_handle
 
@@ -34,7 +35,7 @@ def _task_item(row, project_id):
 
 
 def _signoff_item(row, project_id, fields=SIGNOFF_FIELDS):
-    item = {**compact(row, fields), 'project_id': project_id}
+    item = {**compact(row, fields), 'state': shown_state(row), 'project_id': project_id}
     item['attention'] = compact(row.get('attention', {}), ('urgent', 'blocking', 'notify'))
     return item
 

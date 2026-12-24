@@ -84,12 +84,7 @@ in Global through urgent human Signoff.
 Read project-tables for tables and CRM, reminders for scheduled notices, and calendar
 for events or invitations. Follow each skill's owner-approval requirements.
 
-A lasting preference for one skill: find its key with skill_rules_list and propose the rule file's full
-new text with skill_rule_set, keeping the rules already in it (skill_rules_list with the key shows them).
-The owner approves the diff on a Signoff; do not also capture a directive.
-For any other, Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and
-proposed_rule; the owner decides on the wording and only the Learning Applier publishes it, through the
-owner-invoked application with an agreed plan. Keep personal values in Context.
-Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
+A preference about one Project or Task is a decision on its timeline; one about a skill or for all agents is proposed by Ordubashy: read preferences_list, send the complete new text with preference_set, and the owner approves the diff on a Signoff.
+Other agents relay the owner's words to Ordubashy. Keep personal values in Context. Apply current directions to the work they address.
 Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 Never edit active instructions as a workaround.

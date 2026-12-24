@@ -53,7 +53,7 @@ may be typed, and a receipt of another binding never settles it.
   or time pass, or whatever the agent says about deferring it. Chat neither rearms nor holds back a notice.
 * A newly eligible event is announced independently of older pending ones: a notice covers only events not yet covered.
 * A new native conversation receives a batch of the outstanding eligible events (`new_session`). Reattaching or restarting the
-  same conversation (a new exact binding, a backend restart) replays nothing.
+  same conversation (a new exact binding, a backend restart) announces again only what the ended session never read.
 * Offline (no binding) keeps the need pending (`Waiting("offline")`); nothing here starts or resumes an agent.
 
 Kinds keep their stored names for receipt compatibility, with event-based meanings: `initial` is the agent's first notice that
@@ -74,8 +74,14 @@ A need's `cycle` counts its activations and gates nothing; the earlier progress 
 The coverage of a conversation is every event id in `event_ids_json` of the agent's `submitted` and `uncertain` attempts whose
 `binding_json` names the same provider and conversation id, across all of the agent's history and every cycle: nothing is
 capped, cleared, reseeded or migrated, so rows left by the earlier rule count as they are. `deferred`, `failed`, `unavailable`,
-`stale` and `prepared` attempts cover nothing. An `uncertain` attempt suppresses only its own events for its own conversation:
-it is never replayed and never holds back a newer event. Membership is decided in SQL (`json_each` over the stored lists,
+`stale` and `prepared` attempts cover nothing. An `uncertain` attempt suppresses only its own events for its own conversation
+and never holds back a newer event.
+
+A notice accepted by the client waits there while a turn runs and is lost when the process stops. At the final capture of an
+ended session the host therefore looks for each of its notices that announces a still pending event in the finished transcript.
+One that is not there was never read: `state.unread` adds a `stale` evidence row (`ended_unread`) to the attempt, which ends its
+coverage, and the events are announced again. A notice that is in the transcript is not repeated, and one whose transcript could
+not be captured stays covered. Membership is decided in SQL (`json_each` over the stored lists,
 restricted to the agent and conversation, evaluated once per page), so a scan never materializes the history in Python and
 covered rows cost no page budget or authorization.
 

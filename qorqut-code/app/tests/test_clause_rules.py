@@ -18,6 +18,7 @@ from qorqut_operations.actions.operations import ActionOperations
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.background import BackgroundService
 from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.records import public_ids
 from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.tasks.outcomes import record_verified
 from qorqut_slack.extension import Slack
@@ -76,9 +77,19 @@ class ClauseRuleTests(unittest.TestCase):
         self.assertEqual(result.status, 'ok', result.error)
         return result
 
-    def input(self):
-        signoff, submission, _ = self.claimed()
+    def input(self, notes='Get screenshots and check billing.'):
+        """An owner answer on a card that reports on the Task ``work``."""
+        signoff, submission, _ = self.claimed(notes)
         return signoff, self.read_submission(signoff, submission['id'])
+
+    def recorded(self, **args):
+        """The ID of an Action recorded now, with these arguments of ``actions_record``."""
+        return plain(self.call('actions_record', {'text': 'Sent the lease.', 'category': 'global-operational',
+                                                  **args}).data)['action']['action_id']
+
+    def edited(self, task_id):
+        """The receipt of an edit of this Task."""
+        return self.call('tasks_update', {'task_id': task_id, 'changes': {'title': 'Edited ' + new_id()}}).receipt_id
 
     def judge(self, record, item, **options):
         with self.db.read() as uow:
@@ -153,39 +164,75 @@ class ClauseRuleTests(unittest.TestCase):
         self.assert_missing(self.proven(record, 'outcome', outcome['id']), 'evidence')
 
     def test_completed_proof_is_accepted_and_an_older_one_refused(self):
-        older = self.call('tasks_create', {'title': 'Before the ask'}).receipt_id
+        older = self.edited('work')
         signoff, record = self.input()
-        receipt = self.call('tasks_create', {'title': 'After the ask'}).receipt_id
-        self.assert_accepted(self.proven(record, 'receipt', receipt))
+        self.assert_accepted(self.proven(record, 'receipt', self.edited('work')))
         self.assert_missing(self.proven(record, 'receipt', older), 'evidence')
         outcome = self.outcome()
         self.satisfy(outcome)
         self.assert_accepted(self.proven(record, 'outcome', outcome['id']))
 
-        # Another principal's receipt counts only when they are a Worker of a linked Task.
-        other = self.call('tasks_create', {'title': "The owner's own"}, ctx=self.ctx).receipt_id
+        # Another principal's receipt counts only when they are a Worker of a Task of the request.
+        other = self.call('tasks_update', {'task_id': 'work', 'changes': {'title': "The owner's own"}}, ctx=self.ctx).receipt_id
         self.assert_missing(self.proven(record, 'receipt', other), 'evidence')
-        record['processing']['dispositions'] = [{'clause_id': 'x', 'kind': 'tracked', 'ref': {'type': 'task', 'id': 'work'}}]
         link = lambda workers: lambda app, ctx, task_id, uow: NS(read=lambda uow: {'id': task_id, 'project_id': None,
             'status': 'working', 'archived': False, 'worker_ids': workers})
         item = ResultItem(kind='result', clause='c1', evidence=evidence('receipt', other))
         self.assert_accepted(self.judge(record, item, link_task=link([self.owner])))
         self.assert_missing(self.judge(record, item, link_task=link([])), 'evidence')
 
-        # An Action counts once it names an applied Signoff.
+        # An Action that names an applied Signoff on the request's Task is verified, and none before it is applied.
         self.policy.modes['tasks_update'] = 'signoff'
         proposed = self.app.invoke(self.worker, 'tasks_update', {'scope': 'global', 'task_id': 'work',
             'changes': {'title': 'Lease sent'}}, {'idempotency_key': new_id()})
         self.assertEqual(proposed.status, 'signoff_required', proposed.error)
         row = plain(proposed.signoff)
-        action = plain(self.call('actions_record', {'text': 'Sent the lease.', 'category': 'global-operational',
-            'evidence': {'signoff': row['id']}}).data)['action']['action_id']
+        action = self.recorded(task_id='work', evidence={'signoff': row['id']})
         self.assert_missing(self.proven(record, 'action', action), 'evidence')
         self.signoffs.review(self.ctx, row['id'], decision='approve', proposal_revision=row['proposal_revision'],
             payload_hash=row['payload_hash'], expected_status_revision=row['status_revision'], idempotency_key=new_id())
         self.signoffs.run_one(row['id'])
-        self.assert_accepted(self.proven(record, 'action', action))
+        verdict = self.proven(record, 'action', action)
+        self.assert_accepted(verdict)
+        self.assertFalse(verdict.reported)
         self.assert_missing(self.check(evidence('action', action), not_before=FUTURE), 'evidence')
+
+    def test_work_recorded_as_an_action_counts_when_it_names_the_request(self):
+        page = 'https://example.org/lease'
+        signoff, record = self.input(f'Put the page online ({page}/) and tell me.')
+        with self.db.transaction() as uow:
+            card = public_ids.public_for(uow.connection, signoff['id'])
+        for named in ({'task_id': 'work'}, {'evidence': {'signoff': card}}, {'evidence': {'request': record['id']}},
+                      {'evidence': {'url': page}}):
+            with self.subTest(named):
+                verdict = self.proven(record, 'action', self.recorded(**named))
+                self.assert_accepted(verdict)
+                self.assertTrue(verdict.reported)
+        other = self.posted(self.worker, key='other', report_task={'id': self.task()['id'], 'project_id': None})
+        for named in ({}, {'task_id': self.task('Another')['id']}, {'evidence': {'signoff': other['id']}},
+                      {'evidence': {'url': 'https://example.org/other', 'pull_request': '12'}}):
+            with self.subTest(named):
+                verdict = self.proven(record, 'action', self.recorded(**named))
+                self.assert_missing(verdict, 'evidence')
+                self.assertIn(f'evidence.request {card}', verdict.why)
+
+    def test_proof_of_other_work_does_not_prove_the_request(self):
+        _, record = self.input()
+        other = self.task()
+        outcome = self.outcome(other['id'], 'other')
+        self.satisfy(outcome)
+        created = self.call('tasks_create', {'title': 'Order the parts'}).receipt_id
+        for kind, identity in (('receipt', self.edited(other['id'])), ('receipt', created), ('outcome', outcome['id'])):
+            self.assert_missing(self.proven(record, kind, identity), 'evidence')
+
+        # An Action does not become proof because the unrelated change it names was applied.
+        self.policy.modes['tasks_update'] = 'signoff'
+        row = plain(self.app.invoke(self.worker, 'tasks_update', {'scope': 'global', 'task_id': other['id'],
+            'changes': {'title': 'Edited'}}, {'idempotency_key': new_id()}).signoff)
+        self.signoffs.review(self.ctx, row['id'], decision='approve', proposal_revision=row['proposal_revision'],
+            payload_hash=row['payload_hash'], expected_status_revision=row['status_revision'], idempotency_key=new_id())
+        self.signoffs.run_one(row['id'])
+        self.assert_missing(self.proven(record, 'action', self.recorded(evidence={'signoff': row['id']})), 'evidence')
 
     def test_waiting_without_a_relevant_dependency_is_refused(self):
         signoff, record = self.input()
@@ -260,6 +307,20 @@ class ClauseRuleTests(unittest.TestCase):
         self.assert_accepted(self.proven(record, 'reply', note['id']))
         self.assertEqual(self.count('tasks'), tasks)
 
+    def test_another_card_answers_when_it_was_written_for_the_owner_after_the_request(self):
+        earlier = self.posted(self.worker, key='earlier')
+        signoff, record = self.input()
+        report = self.posted(self.worker, key='report')
+        question = self.posted(self.worker, key='question', form={'title': 'Which copy?', 'kind': 'question',
+            'selection_mode': 'none', 'notes_required': True, 'explanation': 'Which copy?'})
+        note = plain(self.call('signoffs_comment', {'signoff_id': question['id'], 'text': 'It is online.'}).data)['note']
+        for reply_id in (report['id'], note['id']):
+            self.assert_accepted(self.judge(record, AnswerItem(kind='answer', clause='c1', reply_id=reply_id)))
+        for reply_id in (signoff['id'], earlier['id'], question['id']):
+            verdict = self.judge(record, AnswerItem(kind='answer', clause='c1', reply_id=reply_id))
+            self.assert_missing(verdict, 'reply_id')
+            self.assertIn('a to-read card', verdict.why)
+
     def test_check_evidence_works_without_a_record(self):
         other = self.task()
         self.comment('work')
@@ -272,6 +333,9 @@ class ClauseRuleTests(unittest.TestCase):
         self.assert_missing(self.check(evidence('reply', replies['work']), task='work', not_before=FUTURE), 'evidence')
         receipt = self.call('tasks_create', {'title': 'Order the parts'}).receipt_id
         self.assert_accepted(self.check(evidence('receipt', receipt)))
+        # A Worker's report on an outcome may be an Action, once it names the outcome's Task.
+        self.assert_accepted(self.check(evidence('action', self.recorded(task_id='work')), task='work'))
+        self.assert_missing(self.check(evidence('action', self.recorded(task_id=other['id'])), task='work'), 'evidence')
 
     def test_notes_threads_and_chat_take_their_own_replies(self):
         owner, lead = self.owner, self.worker.principal_id
@@ -300,6 +364,7 @@ class ClauseRuleTests(unittest.TestCase):
         self.assert_accepted(answer(chat, 'reply:' + replied.reply_id('native_id', 'later')))
         self.assert_missing(answer(chat, 'reply:' + replied.reply_id('native_id', 'before')), 'reply_id')
         self.assert_accepted(self.judge(chat, AnswerItem(kind='answer', clause='c1', pending_reply=True)))
+        self.assert_accepted(answer(chat, self.posted(self.worker, key='chat-report')['id']))
 
         # Thread: Ordubashy's message in the same private conversation.
         self.sql('INSERT INTO owner_conversations(id,source_key,source_type,source_id,audience,created_at,updated_at) '

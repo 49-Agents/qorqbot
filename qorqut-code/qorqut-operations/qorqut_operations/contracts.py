@@ -179,6 +179,9 @@ class InvocationContext:
         return replace(self, project_id=target)
 
 
+REASON_LIMIT = 500
+
+
 @dataclass(frozen=True)
 class InvocationOptions:
     expected_revision: int | None = None
@@ -187,6 +190,11 @@ class InvocationOptions:
     review_project_id: str | None = None
     supersedes_signoff_id: str | None = None
     expected_superseded_status_revision: int | None = None
+    # Why an agent's tool call is made, for the owner's card: "" when the call did not say, None where no tool call is made.
+    # It is no part of the call: neither the idempotency hash nor what is carried out knows it.
+    reason: str | None = None
+    # When a message or an email may go out at the earliest (see ``plans.held_until``); kept as a UTC instant.
+    not_before: str | None = None
     # Transport-internal read projection hint. It is deliberately absent from
     # public option schemas: callers select it through MCP response_detail.
     omit_work_briefing: bool = False
@@ -196,12 +204,22 @@ class InvocationOptions:
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
                 raise DomainError("validation_error", f"{name} must be a positive integer")
+        if self.not_before is not None:
+            try:
+                moment = datetime.fromisoformat(self.not_before)
+                if moment.tzinfo is None:
+                    raise ValueError("no offset")
+            except (TypeError, ValueError) as exc:
+                raise DomainError("validation_error", "not_before must be a time with its offset, for example 2026-12-22T09:00:00-04:00") from exc
+            object.__setattr__(self, "not_before", moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"))
         if type(self.omit_work_briefing) is not bool:
             raise DomainError("validation_error", "omit_work_briefing must be a boolean")
         if self.idempotency_key is not None and (
                 not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip()
                 or len(self.idempotency_key) > 200 or "\0" in self.idempotency_key):
             raise DomainError("validation_error", "idempotency_key must contain 1-200 characters")
+        if self.reason is not None and (not isinstance(self.reason, str) or len(self.reason) > REASON_LIMIT or "\0" in self.reason):
+            raise DomainError("validation_error", f"reason must be text of at most {REASON_LIMIT} characters")
         if bool(self.supersedes_signoff_id) != (self.expected_superseded_status_revision is not None):
             raise DomainError("validation_error", "Signoff replacement requires its ID and current status revision")
         for name in ("project_id", "review_project_id", "supersedes_signoff_id"):
@@ -317,10 +335,12 @@ class ChangePreview:
     resources: tuple[PreviewResource, ...]
     changes: tuple[StructuredPreview | TextPreview, ...]
     effects: tuple[str, ...] = ()
+    # What the program itself tells the owner beside the change: {"label", "text"} and, for a past event, its instant "at".
+    facts: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "affected_scope", freeze(self.affected_scope))
-        for name in ("resources", "changes", "effects"):
+        for name in ("resources", "changes", "effects", "facts"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
 
 

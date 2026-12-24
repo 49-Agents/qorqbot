@@ -15,6 +15,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from qorqut.agentic import access as native_access
+from qorqut.agents.diagnostics import AgentDiagnostics
 from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut.composition.assembly import host_assembly
 from qorqut.composition.catalog import builtin_registry
@@ -159,6 +160,28 @@ class Harness(unittest.TestCase):
         self.assertEqual(removed['status'], 'ok', removed)
         self.assertEqual(removed['data'], {'removed': True})
         self.assertEqual(call('project_items_list', {'project_id': self.alpha})['data']['items'], [])
+
+
+class DescribeTests(Harness):
+    def test_a_tool_an_agent_may_only_use_in_a_project_is_not_called_denied(self):
+        allowed = self.policy.resolve
+
+        def resolve(context, descriptor, targets, uow):
+            if context.project_id is None and descriptor.name == 'sample_scoped_read' or descriptor.name == 'sample_selector_read':
+                return PolicyDecision('deny', 'test')
+            return allowed(context, descriptor, targets, uow)
+        self.policy.resolve = resolve
+        plain_text = NS(description=lambda text: text, metadata=lambda value: value)
+        tool = AgentDiagnostics(NS(registry=self.registry, application=self.app, resolver=NS(
+            require_agentic_view=lambda: NS(tool_instructions=lambda: plain_text))))
+        ctx = InvocationContext(Principal(self.agent, 'agent'), allowed_project_ids=frozenset({self.alpha, self.beta}),
+                                global_capabilities=READS, source='mcp')
+        with self.db.read() as uow:
+            scoped, denied, everywhere = tool.describe(
+                ctx, {'names': ['sample_scoped_read', 'sample_selector_read', 'sample_global_read']}, None, uow)['tools']
+        self.assertEqual((scoped['available'], scoped['mode'], scoped['only_with']), (True, 'allow', 'project_id'))
+        self.assertEqual(denied, {'name': 'sample_selector_read', 'available': False, 'reason': 'policy_denied'})
+        self.assertEqual((everywhere['available'], 'only_with' in everywhere), (True, False))
 
 
 class OwnProjectRuleTests(Harness):

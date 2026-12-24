@@ -110,7 +110,7 @@ One active native conversation per agent is supported. Switching/selecting an ag
 | Ready | Submit into the exact existing native conversation |
 | Busy with supported steering | Steer that ongoing conversation |
 | Busy without supported steering | Queue for the next turn of that same exact conversation |
-| Definitely unsent when that session ends | Mark undelivered; the owner can resend |
+| Definitely unsent when that session ends | Keep it waiting and deliver it once, in order, to the agent's next session |
 | Submission outcome uncertain | Preserve uncertainty and receipt evidence; do not automatically replay into that or another session |
 
 Use one arbitration/locking path for all input producers: Chat, inbox nudges and retained authorized terminal delivery. Bind every accepted input to a durable ID and exact session. Respect human composer ownership and verified provider readiness; never paste into an unknown prompt, take over an unverified terminal or use a blanket interrupt. The provider adapter must actually submit accepted text, not merely leave it typed in the composer.

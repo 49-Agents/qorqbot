@@ -21,7 +21,8 @@ Operations and their arguments:
     command    name="compact"|"model", model, effort   a client command the client takes only through its own interface, not as
                                                    message text (Codex: ``thread/compact/start``, ``thread/settings/update``); a
                                                    client without that command rejects it as ``unsupported_command``
-    close      mode="graceful"|"now"               end the session and exit
+    close      mode="graceful"|"now"|"after_turn"  end the session and exit; ``after_turn`` lets the running turn end first and takes
+                                                   messages until then, but no ``model`` command: the next process has its own
     events     since=0, limit=200                  events with ``seq > since``
 """
 
@@ -57,7 +58,7 @@ ERROR_CODES = (ERROR_BAD_REQUEST, ERROR_UNAUTHORIZED, ERROR_UNKNOWN_OP, ERROR_TO
 
 PHASES = ("starting", "idle", "working", "blocked", "closing")
 SEND_MODES = ("started", "queued")
-CLOSE_MODES = ("graceful", "now")
+CLOSE_MODES = ("graceful", "now", "after_turn")
 
 # Event types a host records: the driver's (session_started, turn_started, activity, permission_request, question,
 # request_cancelled, prompt_blocked, turn_finished, error, exited) and the host's own.
@@ -238,7 +239,7 @@ def validate_request(message: dict):
     elif op == "close":
         mode = message.get("mode", "graceful")
         if mode not in CLOSE_MODES:
-            raise ProtocolError(ERROR_BAD_REQUEST, "mode must be graceful or now")
+            raise ProtocolError(ERROR_BAD_REQUEST, "mode must be graceful, now or after_turn")
         arguments = {"mode": mode}
     elif op == "events":
         arguments = {"since": int(_number(message.get("since"), "since", 0, 0, 2 ** 53)),

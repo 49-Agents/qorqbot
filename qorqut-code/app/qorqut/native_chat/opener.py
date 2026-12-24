@@ -48,6 +48,7 @@ import time
 import uuid
 
 from qorqut_operations.contracts import DomainError
+from qorqut import account_state
 from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import BLOCKED_TEXT
 from qorqut.managed_runtime import clients, mode
@@ -347,6 +348,9 @@ class SessionOpener:
             raise DomainError("session_closed", "This agent is not offered while Testing mode is off")
         if not force and self.desired(agent_id) in NOT_WAKEABLE:
             raise DomainError("session_closed", "This agent is turned off")
+        # An owner's Chat message has its own try (``NativeChat.send``); one from Telegram has only this.
+        if not force and source != "telegram" and account_state.held(agent_id):
+            raise DomainError("session_closed", "This agent waits for the end of a usage limit")
         if self.blocked(agent_id):
             if not force and source not in OWNER_SOURCES:
                 raise DomainError("session_closed", BLOCKED_TEXT)
@@ -646,6 +650,10 @@ class SessionOpener:
     def _lock(self, agent_id: str) -> threading.Lock:
         with self._guard:
             return self._flights.setdefault(agent_id, threading.Lock())
+
+    def busy(self, agent_id: str) -> bool:
+        """Whether an open, a restart or a replacement of this agent's session is under way."""
+        return self._lock(agent_id).locked()
 
     def _flight(self, agent_id: str, deadline: float, error: str):
         opener = self

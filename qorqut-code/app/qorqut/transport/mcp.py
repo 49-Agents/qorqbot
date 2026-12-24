@@ -22,7 +22,7 @@ from mcp.shared.exceptions import McpError
 from starlette.requests import Request
 
 from qorqut_operations.application.plans import UUID as ID_SCHEMA
-from qorqut_operations.contracts import DomainError, InvocationOptions, OperationResult, new_id, plain
+from qorqut_operations.contracts import REASON_LIMIT, DomainError, InvocationOptions, OperationResult, new_id, plain
 from qorqut_operations.records import public_ids
 from qorqut_operations.application.batches import NAME as BATCH_NAME
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
@@ -121,7 +121,14 @@ OPTION_SCHEMAS = {
     "review_project_id": ID_SCHEMA,
     "supersedes_signoff_id": ID_SCHEMA,
     "expected_superseded_status_revision": {"type": "integer", "minimum": 1},
+    "not_before": {"type": "string", "format": "date-time",
+                   "description": "Only to send at a certain time: that time with its offset, for example 2026-12-22T09:00:00-04:00. "
+                                  "The owner sees it on the card and may approve before it; the message then goes out at that time."},
 }
+# Offered on the tools whose call waits for the owner (``tool_schema``), and taken from the call by ``split_reason``.
+REASON_SCHEMA = {"type": "string", "minLength": 1, "maxLength": REASON_LIMIT,
+                 "description": "For the owner's card: why now, and what it answers. One or two sentences; not part of what is "
+                                "carried out."}
 # The options that name a record: which one is a public id and which is an internal id is decided by the resolver.
 OPTION_IDS = ("project_id", "review_project_id", "supersedes_signoff_id")
 
@@ -149,6 +156,15 @@ def split_options(arguments, *, domain_fields=(), resolve=None):
         # Before InvocationOptions validates them: what the context selects is always the internal id.
         options = named_options(options, resolve)
     return {key: value for key, value in arguments.items() if key not in options}, InvocationOptions.from_mapping(options)
+
+
+def split_reason(descriptor, arguments):
+    """The arguments without the ``reason`` the caller gives the owner, and that reason ("" when none was given). A read has
+    none, and an operation with a ``reason`` argument of its own keeps it: the engine reads it there."""
+    if (descriptor.effect_kind == "read" or not isinstance(arguments, dict)
+            or "reason" in descriptor.input_schema.get("properties", {})):
+        return arguments, None
+    return {key: value for key, value in arguments.items() if key != "reason"}, arguments.get("reason") or ""
 
 
 def own_project(descriptor):
@@ -308,7 +324,9 @@ async def validation_hint(value, operation, *, read_instructions):
         return value
 
 
-def tool_schema(registry, name):
+def tool_schema(registry, name, *, asks_owner=False):
+    """The tool's input as its caller sees it. ``asks_owner``: this caller's calls wait for the owner's approval, so they say
+    why, in the operation's own ``rationale`` or in ``reason``."""
     descriptor = registry.get(name)
     schema = plain(descriptor.input_schema)
     if descriptor.transport_only:
@@ -317,6 +335,8 @@ def tool_schema(registry, name):
                {key: OPTION_SCHEMAS[key] for key in ("project_id", "review_project_id")})
     if not getattr(descriptor, "takes_revision", True):
         options = {key: value for key, value in options.items() if key != "expected_revision"}
+    if not getattr(descriptor, "sends", False):
+        options = {key: value for key, value in options.items() if key != "not_before"}
     schema["properties"] = {**options, **schema.get("properties", {})}
     if descriptor.name in mcp_presentation.COMPACT_OPERATIONS:
         schema["properties"]["response_detail"] = (
@@ -333,6 +353,12 @@ def tool_schema(registry, name):
     required = set(schema.get("required", []))
     if descriptor.effect_kind != "read":
         required.add("idempotency_key")
+    if asks_owner:
+        if "rationale" in schema["properties"]:
+            required.add("rationale")
+        else:
+            schema["properties"].setdefault("reason", REASON_SCHEMA)
+            required.add("reason")
     if descriptor.name == "project_archive":
         # Archive guards the exact project revision before staging its owner approval.
         # Make that requirement visible at discovery rather than asking an agent to guess.
@@ -727,7 +753,9 @@ class MCPTransport:
                     covering = sorted({skill for pattern, skill in row.get("skill_gate", ())
                                        if skill_gate_covers(pattern, name)})
                     skill = covering[0] if covering else None
-                    key = (name, skill, relays)
+                    asks_owner = descriptor.supports_signoff and "signoff" in (
+                        row["effective_mode"], *row.get("scope_modes", {}).values())
+                    key = (name, skill, relays, asks_owner)
                     with self._discovery_lock:
                         definition = (self._discovery_definitions.get(key)
                             if frozen and current_generation() else None)
@@ -737,7 +765,7 @@ class MCPTransport:
                         if skill:
                             description = (f"Read the {skill} skill first in this conversation; "
                                            f"the call is refused until you do. " + description)
-                        shown = tool_schema(registry, name)
+                        shown = tool_schema(registry, name, asks_owner=asks_owner)
                         if not relays:
                             shown = without_relay(shown)
                         definition = types.Tool(name=name,
@@ -930,7 +958,9 @@ class MCPTransport:
             # still route.
             domain_fields = (descriptor.input_schema.get("properties", {}) if descriptor.scope_kinds == {"global"}
                              else ("project_id",) if own_project(descriptor) else ())
+            arguments, reason = split_reason(descriptor, arguments)
             args, options = split_options(arguments, domain_fields=domain_fields, resolve=self._option_record)
+            options = replace(options, reason=reason)
             self.caller.validate_options(actor, canonical_name, options)
             self.caller.validate_arguments(actor, canonical_name, args)
             notes_limit = args.get("notes_limit")
@@ -1086,7 +1116,7 @@ class MCPTransport:
                     presented = self._omit_write_timeline(presented, canonical_name, args, result)
             if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
                 presented = await self._stale_check_hint(presented, context, request_id)
-            return await self._recoverable(presented, known_operation, name, renamed)
+            return await self._recoverable(presented, known_operation, name, renamed, context)
         except DomainError as exc:
             if result is None:
                 refusal = OperationResult.failure(exc, request_id=request_id)
@@ -1178,14 +1208,27 @@ class MCPTransport:
             return presented
         return {**presented, "data": {**data, "check_stale": line}}
 
-    async def _recoverable(self, value, operation, name, renamed):
+    def _asks_owner(self, context, name):
+        """Whether this caller's calls of the tool wait for the owner's approval, as its tool list says."""
+        application, descriptor = self.runtime.application, self.runtime.registry.get(name)
+        if context is None or not descriptor.supports_signoff:
+            return False
+        try:
+            with application.database.read() as uow:
+                return application.authorize(context, descriptor, (), uow,
+                                             namespace=application.namespace(context, descriptor, {})).mode == "signoff"
+        except (DomainError, KeyError):
+            return False
+
+    async def _recoverable(self, value, operation, name, renamed, context=None):
         """The result as the caller needs it to correct or learn from this call: which guessed argument names were
         accepted as which real ones, and, for rejected arguments, what the called tool accepts plus the recovery hint."""
         if renamed:
             value = {**value, "renamed_arguments": renamed}
         if operation is not None:
             # ``name`` is the tool as it was called, so an alias is described with its own fixed bindings.
-            value = argument_guidance(value, lambda: tool_schema(self.runtime.registry, name))
+            value = await anyio.to_thread.run_sync(argument_guidance, value, lambda: tool_schema(
+                self.runtime.registry, name, asks_owner=self._asks_owner(context, name)))
         return await validation_hint(value, operation,
             read_instructions=lambda: self.runtime.resolver.require_agentic_view().runtime_instructions())
 

@@ -1132,6 +1132,14 @@ class AgentConfigResolver:
         owner_rules = {skill["name"]: skill["owner_rules"]["hash"] for skill in data.get("skills", [])
                        if isinstance(skill.get("owner_rules"), dict) and isinstance(skill["owner_rules"].get("hash"), str)}
         result["owner_rules"] = owner_rules
+        view = getattr(self, "agentic_view", None)
+        if view is not None:
+            # The general preferences as they are now: the hook gives them to a conversation that does not hold them.
+            from qorqut.bootstrap.owner_rules import PREFERENCES_TEXT_LIMIT
+            from .preferences import load_preferences
+            source = load_preferences(view)
+            result["preferences"] = {"hash": source.content_hash,
+                                     **({"text": source.text} if len(source.text) <= PREFERENCES_TEXT_LIMIT else {})}
         result["inbox_available"] = any(tool["canonical_operation"] == "inbox_list" and tool["available"] for tool in data["tools"])
         if result["inbox_available"]:
             result["inbox_session_note"] = data["inbox_session_note"]

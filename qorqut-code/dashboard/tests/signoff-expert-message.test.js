@@ -29,7 +29,7 @@ function loadOutcomeAndDetailHelpers() {
   const statusBlock = source.slice(source.indexOf('function sgPlatformStatus'), source.indexOf('function sgEmailOutcomeHtml'));
   const itemStart = source.indexOf('function sgItemStatus');
   const expertEnd = source.indexOf('\n}', source.indexOf('function sgExpertOutcomeHtml')) + 2;
-  const ctrlStart = source.indexOf('if (s.operation_name === "expert_message_send" && s.state !== "pending"');
+  const ctrlStart = source.indexOf('if (s.state !== "pending" && s.error?.message');
   const ctrlEnd = source.indexOf('const changedNote =', ctrlStart);
   const retryableLine = source.match(/  const expertExpected = .*;\n  const expertRetryable = .*;/)[0];
   const context = {
@@ -86,7 +86,7 @@ test('an Expert message uses the Expert icon and displays its exact class, sessi
   ]}]}).ok, false);
 });
 
-test('Expert message outcome, s.error.message and retry control stay scoped to expert_message_send', () => {
+test('Expert message outcome and retry control stay scoped to expert_message_send; every card that was not carried out says why', () => {
   const {sgItemStatus, sgExpertOutcomeHtml, renderControls} = loadOutcomeAndDetailHelpers();
   const labels = {pending:'Pending', approved:'Approved, applying', applied:'Applied', failed:'Failed'};
   const sessionPreview = {changes:[{kind:'structured',resource:{resource_type:'expert_message'},fields:[
@@ -112,5 +112,9 @@ test('Expert message outcome, s.error.message and retry control stay scoped to e
   assert.match(retryHtml, /Close Remote Control &lt;client&gt;\./);
   assert.match(retryHtml, /data-sg="retry"/);
   assert.doesNotMatch(renderControls({...failed, error:{code:'not_found', message:'Archived.', retryable:false}}), /data-sg="retry"/);
-  assert.equal(renderControls({id:'s2', operation_name:'generic_change', state:'failed', error:{code:'busy', message:'Other error', retryable:true}}), '');
+  for (const state of ['failed', 'conflicted']) {
+    const other = renderControls({id:'s2', operation_name:'generic_change', state, error:{code:'busy', message:'Other error', retryable:true}});
+    assert.match(other, /Other error/);
+    assert.doesNotMatch(other, /data-sg=/);
+  }
 });

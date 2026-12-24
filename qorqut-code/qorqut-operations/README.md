@@ -171,8 +171,8 @@ title, id, overview, status line, next step and comments, with Unicode case fold
 Every Task view names what its ids point at: `project_name`, `assignees`
 (`{id, kind, name}`) and `blockers` (`{id, title, status}`), beside the existing id
 lists. `tasks_get` accepts `include: ["actions", "signoffs"]` to return the first page of
-each as `tasks_associated_records` would, under that operation's own grant; a type the
-caller may not read or the host does not install is reported as `unavailable`.
+each, with the `total`, as `tasks_associated_records` would, under that operation's own grant; a
+type the caller may not read or the host does not install is reported as `unavailable`.
 
 ### Customers
 

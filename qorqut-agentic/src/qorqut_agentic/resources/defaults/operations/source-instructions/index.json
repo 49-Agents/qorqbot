@@ -152,6 +152,10 @@
     },
     {
       "source": "host",
+      "path": "app/qorqut/agentic/assets/working-rules.md"
+    },
+    {
+      "source": "host",
       "path": "app/qorqut/agentic/assets/scope.md"
     },
     {

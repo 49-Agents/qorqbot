@@ -9,6 +9,7 @@ assembly's ``RecordEffectHooks``."""
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
@@ -167,6 +168,7 @@ class PlanBuilder:
                                                  if ctx.project_id else {"kind": "global"})
         self.at = timestamp(clock)
         self.targets, self.changes, self.previews, self.resources, self.effects = {}, [], [], [], []
+        self.facts = []
 
     def expect(self, resource, before):
         spec = self.tables.get(resource.resource_type)
@@ -199,6 +201,11 @@ class PlanBuilder:
     def policy_effect(self, resource, operation, description):
         self.changes.append(PreparedChange("record", resource, "policy_effect", {"description": description}, operation_name=operation))
 
+    def fact(self, label, text, at=None):
+        """One line the owner's card shows below the change: who it reaches, what came before, how many. The program reads it
+        itself; it is no part of what is carried out. ``at`` is the instant of what it tells, shown in the owner's zone."""
+        self.facts.append({"label": label, "text": text, **({"at": at} if at else {})})
+
     def build(self):
         scope = self.affected_scope
         resources = {}
@@ -207,8 +214,78 @@ class PlanBuilder:
             resources.setdefault((value["resource_type"], value["resource_id"]), resource)
         return ChangeSet(self.operation, self.version, self.ctx.principal_id, self.namespace, self.arguments, scope,
             tuple(self.targets.values()), tuple(self.changes), ChangePreview(self.title, self.arguments.get("rationale", ""), scope,
-                tuple(resources.values()), tuple(self.previews), tuple(self.effects)),
+                tuple(resources.values()), tuple(self.previews), tuple(self.effects), tuple(self.facts)),
             review_project_id=self.ctx.review_project_id, proposer_agent_id=self.ctx.agent_id)
+
+
+def held_until(plan, when):
+    """``plan``, which queues one job that sends something, with that job not due before ``when`` (a UTC instant), or due at
+    once without it. The card shows the time and offers the owner to have it sent at once instead."""
+    preview = {key: value for key, value in plain(plan.preview).items() if key not in {"not_before", "amend_and_approve"}}
+    if when is not None:
+        preview.update(not_before=when, amend_and_approve={"label": "Approve and send now", "changes": {"not_before": None}})
+    return replace(plan, preview=preview, changes=tuple(
+        replace(change, values={**plain(change.values), "next_retry_at": when}) if change.resource.resource_type == "jobs"
+        else change for change in plan.changes))
+
+
+# A column that holds independent fields: each is compared and written on its own, as a column is.
+FIELD_COLUMNS = frozenset({"fields_json", "cells_json", "$task"})
+STAMPS = frozenset({"created_at", "updated_at"})
+
+
+def on_current_records(plan, moved, *, fixed=False):
+    """``plan`` as it applies to records that changed after it was prepared.
+
+    ``moved`` maps a resource to its current row. An update stays exactly what its preview shows as long as nobody changed
+    a field it writes: those fields must still hold the value the preview shows as before, and every other field keeps its
+    current value. Anything else, and every change of a ``fixed`` plan, is a ``revision_conflict`` that names the record and
+    the fields."""
+    changes, targets = list(plan.changes), {target.resource: target for target in plan.expected_targets}
+    tables, shown = active_tables(), {}
+    for item in plain(plan.preview).get("changes") or ():
+        resource = item["resource"]
+        shown.setdefault((resource["resource_type"], resource["resource_id"]), {}).update(
+            {field["path"]: field for field in item.get("fields") or ()})
+    for resource, row in moved.items():
+        written = [index for index, change in enumerate(changes) if change.resource == resource and change.action != "policy_effect"]
+        revision = tables[resource.resource_type].revision_column if resource.resource_type in tables else "revision"
+        fields = shown.get((resource.resource_type, resource.resource_id), {})
+        lost = []
+        if not fixed and len(written) == 1 and changes[written[0]].kind == "record" and changes[written[0]].action == "update":
+            change = changes[written[0]]
+            values = {}
+            for key, after in plain(change.values).items():
+                before = fields[key]["before"] if key in fields else after
+                values[key] = after if key in STAMPS else _written(key, before, after, plain(row.get(key)), lost)
+            if not lost:
+                changes[written[0]] = replace(change, values=values)
+                targets[resource] = replace(targets[resource], revision=row[revision])
+                continue
+        name = row.get("title") or row.get("name") or f"{resource.resource_type} {resource.resource_id}"
+        raise DomainError("revision_conflict", f"\"{name}\" changed after this was prepared"
+                          + (": " + ", ".join(sorted(lost)) if lost else ""),
+                          current_revision=row.get(revision))
+    return replace(plan, changes=tuple(changes), expected_targets=tuple(targets.values()))
+
+
+def _written(key, before, after, now, lost):
+    """What one field holds after the write, given its value ``now``; a field written over a newer value joins ``lost``."""
+    if key in FIELD_COLUMNS and all(value is None or isinstance(value, dict) for value in (before, after, now)):
+        # A record without any of these fields has no value here at all: that is an empty set of fields.
+        before, after, merged = before or {}, after or {}, dict(now or {})
+        for name in before.keys() | after.keys():
+            if before.get(name) == after.get(name):
+                continue
+            value = _written(name, before.get(name), after.get(name), merged.get(name), lost)
+            if name in after or name in FIELD_COLUMNS and value:
+                merged[name] = value
+            else:
+                merged.pop(name, None)
+        return merged
+    if now not in (before, after):
+        lost.append(key.removesuffix("_json"))
+    return after
 
 
 def apply_records(ctx, plan, uow):

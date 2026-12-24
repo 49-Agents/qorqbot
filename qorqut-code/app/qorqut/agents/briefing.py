@@ -11,6 +11,7 @@ from qorqut_operations import local_time
 
 from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut.composition import public_ids as host_public_ids
+from qorqut.signoffs.execution import shown_state
 from qorqut.transport import mcp_presentation
 from qorqut_operations.contracts import DomainError, InvocationOptions, utc_now
 from qorqut.catalog.packages import content_hash
@@ -213,6 +214,7 @@ class _Briefing:
             row = self.read("signoffs_get", {**scope, "signoff_id": row["id"]}).get("signoff")
             if not row:
                 continue
+            row = {**row, "state": shown_state(row)}
             self.add("Decisions And Outcomes", row.get("title", "Signoff"), select(row,
                 ("id", "title", "state", "status_revision", "updated_at", "feedback", "decision", "error", "affected_scope", "category", "decision_state", "execution_state", "platform", "outcome")),
                 reason="your proposal or owner feedback", read=f"signoffs_get(signoff_id={row['id']})", limit=2500)

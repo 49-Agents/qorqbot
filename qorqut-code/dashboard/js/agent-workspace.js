@@ -51,9 +51,9 @@ const AGENT_PANE_DESTINATIONS = {
 };
 let agentWorkspaceRequest = null, agentWorkspaceApplied = 'null';
 // Only a role whose pane offers the view may store or restore its descriptor; no role inherits another's.
-const AGENT_PANE_DESCRIPTOR_VIEWS = ['global_context', 'project', 'journal', 'calendar'];
+const AGENT_PANE_DESCRIPTOR_VIEWS = ['global_context', 'context_graph', 'project', 'journal', 'calendar'];
 const agentWorkspaceDescriptorRole = (view, role) => view === 'global_context' ? role === 'learning-applier'
-  : view === 'journal' || view === 'calendar' ? role === 'ordubashy'
+  : view === 'context_graph' || view === 'journal' || view === 'calendar' ? role === 'ordubashy'
   : view === 'project' && agentWorkspaceViews('global', role).includes('project');
 // Map an old top-level destination (including the legacy Context aliases) to its agent view and sub-route.
 function agentWorkspaceLegacyDestination(tab, hash) {
@@ -67,6 +67,12 @@ async function agentWorkspaceRedirect(destination) {
   const navigation = workspaceNavigation;
   let agent = null;
   try {
+    // A Context object's page is the Learning Applier's, which is closed while Testing mode is off. Its address then opens
+    // the Context graph in Ordubashy's pane, which every mode shows, with that record selected.
+    if (destination.tab === 'context' && destination.route?.startsWith('object/')) {
+      await testingModeReady();
+      if (!testingModeEnabled()) destination = {...destination, role: 'ordubashy', view: 'context_graph'};
+    }
     agent = (await loadGlobalAgentProfiles()).find(candidate => globalRosterAgent(candidate)
       && (candidate.role?.id || candidate.role_id) === destination.role) || null;
   } catch (_) { /* reported as unavailable below */ }
@@ -315,7 +321,13 @@ function agentWorkspaceMount(p, view) {
     const host = document.createElement('div');
     host.className = 'cbrain-host';
     body.replaceChildren(host);
-    const dispose = contextBrainMount(host, {isCurrent: () => _agpad === p && p.view === 'context_graph' && host.isConnected});
+    // A redirected object address (``object/<encoded ref>``) names the record to select. The stored destination names it
+    // still when the pane is mounted again, as when the tab list arrives after a reload.
+    const linked = hint || history.state?.agentPane;
+    let ref = linked?.view === view && linked.agentId === p.agentId && linked.route?.startsWith('object/')
+      ? linked.route.slice('object/'.length) : '';
+    try { ref = decodeURIComponent(ref); } catch (_) { /* a broken escape names no record, which the graph says */ }
+    const dispose = contextBrainMount(host, {ref, isCurrent: () => _agpad === p && p.view === 'context_graph' && host.isConnected});
     p.workspaceDispose = () => { dispose(); host.remove(); };
     return true;
   }

@@ -1,6 +1,7 @@
 """Small scoped diagnostics, independent of mandatory document availability."""
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
+from dataclasses import replace
 import json
 
 from qorqut import owner_sessions
@@ -58,14 +59,27 @@ class AgentDiagnostics:
                     raise DomainError('forbidden', 'Not exposed in the owner-session catalog')
                 if not owner_route and (descriptor.owner_only or 'mcp' not in descriptor.exposure):
                     raise DomainError('forbidden', 'Not exposed to agents')
-                decision = self.runtime.application.authorize(ctx,
-                    descriptor.project_policy if ctx.project_id else descriptor, (), uow)
+                in_project = False
+                try:
+                    decision = self.runtime.application.authorize(ctx,
+                        descriptor.project_policy if ctx.project_id else descriptor, (), uow)
+                except DomainError:
+                    # An agent names its project on each call. What it may not do outside one is answered as such a call
+                    # is: every active project has the same rules for an agent, so any of them gives that answer.
+                    if (owner_route or ctx.project_id or not ctx.allowed_project_ids
+                            or 'project' not in descriptor.scope_kinds):
+                        raise
+                    decision = self.runtime.application.authorize(replace(ctx, project_id=min(ctx.allowed_project_ids)),
+                        descriptor.project_policy, (), uow)
+                    in_project = True
                 required = self.runtime.registry.required_plugin_for(name)
                 if required and required not in {r.id for r in ctx.enabled_plugin_refs}:
                     raise DomainError('plugin_unavailable', 'Plugin is not granted')
                 tools.append({'name': name, 'available': True, 'mode': decision.mode,
+                    **({'only_with': 'project_id'} if in_project else {}),
                     'description': instructions.description(descriptor.description),
-                    'input_schema': instructions.metadata(tool_schema(self.runtime.registry, name))})
+                    'input_schema': instructions.metadata(tool_schema(self.runtime.registry, name,
+                                                                      asks_owner=decision.mode == 'signoff'))})
             except DomainError as error:
                 tools.append({'name': name, 'available': False, 'reason': error.code})
         plugins = []

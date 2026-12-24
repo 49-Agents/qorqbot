@@ -129,6 +129,14 @@ class Engine:
             raise DomainError('validation_error', f'{ref} is not a workflow')
         return found['definition']
 
+    def text(self, ref: str, selection: dict | None) -> str:
+        """All a run of the saved workflow gives its agent to read: its own file and those of the entries it depends on."""
+        try:
+            found = self.layer.catalog.read_entry(ref, selection, include_dependency_bodies=True)
+        except AgenticError as error:
+            raise refusal(error, ref) from None
+        return '\n'.join(part.get('body') or '' for part in (found, *found['dependencies']))
+
     def start(self, ref: str, arguments: dict, selection: dict | None, operation_id: str) -> dict:
         """Start the engine run: the run as it begins. The arguments carry the source ``run request``; a record carries its
         note and confirmation too."""

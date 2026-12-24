@@ -981,6 +981,49 @@ class LifecycleTest(ManagedTestCase):
         self.assertEqual(running.join(), 0)
         self.assertEqual(layout.read_host(self.state)["exit"], {"code": 0, "reason": "requested"})
 
+    def test_a_close_after_the_turn_waits_for_it_and_takes_messages_but_no_model_until_then(self):
+        running = InProcessHost(self)
+        client = running.ready()
+        client.send("ASK", new_uuid())
+        settle(client, "blocked")
+        self.assertEqual(client.close("after_turn")["state"], "ready")
+        self.assertEqual(client.command("model", model="other")["accepted"], False)
+        self.assertEqual(client.send("and this", new_uuid(), steer=True)["status"], "ok")
+        time.sleep(0.5)
+        self.assertEqual(client.status()["phase"], "blocked")
+        client.answer(client.status()["pending"][0]["request_id"], True)
+        self.assertEqual(running.join(), layout.EXIT_STOPPED)
+        self.assertEqual(layout.read_host(self.state)["exit"], {"code": 0, "reason": "after_turn"})
+
+    def test_background_work_is_shown_and_a_closed_session_leaves_how_it_ended(self):
+        from qorqut.sessions import turns
+
+        def left():
+            with mock.patch.object(turns.host_state, "agent_state", lambda paths, agent: self.state):
+                return turns.left(None, self.agent)
+        running = InProcessHost(self)
+        client, driver = running.ready(), FakeSession.last
+        client.send("start it", new_uuid())
+        wait_for(lambda: client.status()["last_turn_status"], message="the turn")
+        driver._emit("background_tasks", count=1)
+        driver._emit("activity", text="Running a command", helper=True)
+        status = wait_for(lambda: (lambda s: s if s["background"] else None)(client.status()), message="background work")
+        self.assertEqual((status["phase"], status["activity"]), ("idle", None))
+        self.assertIsNotNone(left()[0])                                     # a stop now cuts it
+        driver._emit("background_tasks", count=0)
+        wait_for(lambda: client.status()["background"] == 0, message="its end")
+        self.assertIsNone(left()[0])
+        driver._emit("activity", text="Thinking")                           # a turn the client starts by itself
+        wait_for(lambda: client.status()["activity"], message="its own turn")
+        client.close("after_turn")
+        time.sleep(0.5)
+        self.assertEqual(client.status()["activity"], "Thinking")           # it ends first
+        driver._emit("background_tasks", count=1)                           # a server it leaves running
+        driver.emit_autonomous_turn()
+        self.assertEqual(running.join(), layout.EXIT_STOPPED)
+        began, turn = left()
+        self.assertEqual((began, turn["status"]), (None, "completed"))      # asked for: nothing was cut
+
     def test_close_now_passes_a_zero_grace_to_the_driver(self):
         running = InProcessHost(self)
         running.ready().close("now")

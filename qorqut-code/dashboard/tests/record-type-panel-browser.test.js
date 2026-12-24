@@ -40,7 +40,7 @@ async function open(browser, types, task, mount = 'recordCustomerMount') {
     window.taskTypeIcon = () => ''; window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.modal = () => {};
   }, types);
-  await page.addScriptTag({path: path.join(root, 'js/editable-field.js')});
+  for (const file of ['js/editable-field.js', 'js/context-published.js', 'js/global-context-base.js']) await page.addScriptTag({path: path.join(root, file)});
   await page.addScriptTag({content: typeSource});
   await page.evaluate(() => { window.taskLinksMount = () => ({refresh() {}, dispose() {}}); window.taskLinkOpen = () => {}; });
   await page.addScriptTag({path: path.join(root, 'js/record-panel.js')});

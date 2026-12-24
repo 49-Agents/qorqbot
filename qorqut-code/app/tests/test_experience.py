@@ -247,14 +247,13 @@ class ProposalTests(ExperienceCase):
     def test_review_approval_is_not_a_release_or_a_verification(self):
         _, _, proposal = self.proposed()
         self.answer(proposal['approval_request']['signoff_id'], selected_choices=['approve'])
-        target = {'subject_kind': 'proposal', 'subject_id': proposal['id']}
         self.assertEqual(self.proposal(proposal['id'])['implementation'], 'awaiting_application')
-        owner = self.runtime.owner
-        current = self.ok('instruction_progress_get', target, ctx=owner)
-        self.assertEqual(current['state'], 'approved')
-        self.assertTrue(current['approved_at'])
-        self.assertNotIn('published_at', current)
-        self.assertNotIn('receipts', current)
+        from qorqut.experience.instructions import latest
+        with self.runtime.database.transaction() as uow:
+            self.experience.settle(uow)
+        with self.runtime.database.read() as uow:
+            self.assertIsNone(latest(uow, 'proposal', proposal['id'], state='published'))
+        self.assertEqual(self.proposal(proposal['id'])['implementation'], 'awaiting_application')
 
     def test_only_unconditional_plugin_approval_queues_once_and_never_starts_application(self):
         from qorqut_agentic.layer import AgenticLayer
@@ -364,59 +363,6 @@ class ProposalTests(ExperienceCase):
         call()  # the same operation again
         self.assertEqual((layer.root / NOTE).read_text(), TEXT)
         self.assertEqual(receipts(identity), ['approved', 'published'])
-
-    def test_a_signoff_note_can_contain_a_separate_future_instruction(self):
-        _, _, proposal = self.proposed()
-        signoff = proposal['approval_request']['signoff_id']
-        note = 'No. Use bullet points for reports.'
-        self.answer(signoff, selected_choices=['reject'], notes=note)
-        with self.runtime.database.read() as uow:
-            row = uow.connection.execute("SELECT id, json_extract(decision_json,'$.message_id') AS note_id "
-                                         "FROM signoff_submissions WHERE signoff_id=?", (signoff,)).fetchone()
-            submission = row['id']
-        args = {'source_id': 'submission:' + submission, 'scope_hint': 'reports',
-                'clause_start': 4, 'clause_end': len(note)}
-        captured = self.ok('owner_directive_capture', args, ctx=self.runtime.owner)
-        self.assertTrue(captured['created'])
-        alias = {**args, 'source_id': 'signoff-note:' + row['note_id']}
-        duplicate = self.ok('owner_directive_capture', alias, ctx=self.runtime.owner)
-        self.assertEqual(duplicate, {'created': False, 'directive_id': captured['directive_id']})
-        self.refused('owner_directive_capture', {**alias, 'scope_hint': 'unrelated'}, ctx=self.runtime.owner, code='conflict')
-        self.assertEqual(self.proposal(proposal['id'])['implementation'], 'rejected')
-        self.assertEqual(self.ok('owner_directives_list', ctx=self.runtime.owner)['directives'][0]['state'], 'pending')
-
-    def test_capture_uses_the_original_comment_feedback_or_answer_notes(self):
-        _, _, proposal = self.proposed()
-        signoff = proposal['approval_request']['signoff_id']
-        owner, service = self.runtime.owner, self.runtime.signoffs
-        note = 'Use bullet points for reports.'
-        args = {'scope_hint': 'reports', 'clause_start': 0, 'clause_end': len(note)}
-        for kind, payload, selector in (
-                ('comment', {'text': note}, ''),
-                ('decision', {'decision': 'reject', 'feedback': note}, ''),
-                ('response', {'answers': [{'question_id': 'a'}, {'question_id': 'b', 'notes': note}]}, ':answer:1')):
-            with self.subTest(kind=kind):
-                with self.runtime.database.transaction() as uow:
-                    row = uow.repository('signoffs', project_id=None).get(signoff)
-                    message = ('Format? Other. ' if selector else '') + note
-                    note_id = service.notes.decision_message(owner, row, message, uow)
-                    decision = {'message_id': note_id}
-                    if selector:
-                        decision = {'answers': [{}, decision]}
-                    saved = service.submissions.capture(owner, row, payload, decision, uow, kind=kind)
-                source = 'submission:' + saved['submission_id']
-                selection = {**args, 'source_id': source + selector}
-                record = self.ok('owner_directive_capture', selection, ctx=owner)
-                self.assertTrue(record['created'])
-                alias = {**args, 'source_id': 'signoff-note:' + note_id}
-                if selector:
-                    self.refused('owner_directive_capture', alias, ctx=owner)
-                    for suffix in ('', ':answer:0', ':answer:01', ':answer:2'):
-                        self.refused('owner_directive_capture', {**args, 'source_id': source + suffix}, ctx=owner)
-                else:
-                    duplicate = self.ok('owner_directive_capture', alias, ctx=owner)
-                    self.assertEqual(duplicate, {'created': False, 'directive_id': record['directive_id']})
-        self.assertEqual(len(self.ok('owner_directives_list', ctx=owner)['directives']), 3)
 
     def test_the_owners_choice_sets_the_proposal_approved_or_rejected(self):
         _, _, first = self.proposed()
@@ -609,12 +555,12 @@ class PolicyTests(ExperienceCase):
                                                 TRACE_READS)
         # ``experience_conversations`` and ``experience_message_get`` are retired: their names stay declared, nothing handles them.
         retired = {'experience_conversations', 'experience_message_get'}
-        # The full service registers skill_rules_list with the other domains; this test runtime does not.
-        from qorqut.domains.skill_rules import SkillRules
-        SkillRules(None).register(self.runtime.registry)
+        # The full service registers preferences_list with the other domains; this test runtime does not.
+        from qorqut.domains.preferences import Preferences
+        Preferences(None).register(self.runtime.registry)
         registered = {entry.name for entry in self.runtime.registry.entries()
                       if (entry.name.startswith(('experience_', 'agentic_delta_proposal', 'instruction_at'))
-                          or entry.name in {'flare_raise', 'flare_close', 'flare_get', 'flares_list', 'skill_rules_list'})
+                          or entry.name in {'flare_raise', 'flare_close', 'flare_get', 'flares_list', 'preferences_list'})
                       and entry.name not in retired}
         # The four trace_* read tools are in the same set; ``test_trace_tools`` registers and checks them.
         trace_tools = TRACE_READS - {'instruction_at'}

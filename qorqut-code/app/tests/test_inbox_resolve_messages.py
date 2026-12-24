@@ -3,7 +3,6 @@ from types import SimpleNamespace as NS
 import unittest
 
 from qorqut.inbox.pending_replies import PendingReplies
-from qorqut.intake_contracts import FullReceipt
 from qorqut.native_chat import projection
 from qorqut_operations.contracts import new_id
 from qorqut_operations.signoffs.dependencies import dependency_ended
@@ -72,10 +71,7 @@ class OwnerMessageTests(unittest.TestCase):
         return self.app.invoke(ctx or self.worker, 'inbox_resolve', {'scope': 'global', **({'items': items} if items else {}),
                                                                      **args}, {'idempotency_key': new_id()})
 
-    def resolve(self, items=None, **args):
-        receipt = self.ok(self.call(items, **args))
-        FullReceipt.model_validate(receipt)
-        return receipt
+    resolve = fixture.InboxResolveTests.resolve
 
     def acknowledged(self, event):
         return self.one('SELECT acknowledged_at FROM inbox_deliveries WHERE event_id=?', event)[0]
@@ -153,6 +149,36 @@ class OwnerMessageTests(unittest.TestCase):
         self.assertIsNotNone(self.acknowledged(event))
         self.assertEqual(self.count('intake_ledger'), 0)
 
+    # ----- a message to the inbox, as one from Telegram ------------------------------------------------------------
+
+    def message(self, identity='m', sender=None):
+        event = self.event('agent_messages', identity, 'direct_message')
+        sender = sender or self.owner
+        self.sql('INSERT INTO agent_messages(id,event_id,sender_id,recipient_id,thread_id,body,created_at,current_sender_id,'
+                 "current_recipient_id) VALUES(?,?,?,?,?,'Is the lease sent?',?,?,?)", identity, event, sender,
+                 self.worker.principal_id, identity, AT, sender, self.worker.principal_id)
+        return event
+
+    def test_the_owners_inbox_message_is_recorded_like_a_chat_message(self):
+        event = self.message()
+        [row] = self.listed()['items']
+        self.assertEqual((row['kind'], row['status']), ('owner_chat', 'open'))
+        self.assertEqual(self.listed(event_id=row['id'])['input']['body'], 'Is the lease sent?')
+        answer = {'kind': 'answer', 'text': 'Asked whether the lease is sent', 'pending_reply': True}
+        receipt = self.resolve([answer], event_id=row['id'], complete=True)
+        self.assertEqual((receipt['event_state'], receipt['pending']), ('partial', [{'clause': 'c1', 'kind': 'answer'}]))
+        self.assertIsNone(self.acknowledged(event))
+        self.settle((fixture.NEXT, 'answer'))
+        self.assertEqual(self.resolve(source={'kind': 'owner_chat', 'id': 'message:m'})['event_state'], 'handled')
+        self.assertIsNotNone(self.acknowledged(event))
+
+    def test_an_agents_message_stays_a_notification_and_the_refusal_names_the_way(self):
+        event = self.message(sender=self.agent('session').principal_id)
+        self.assertEqual(self.listed()['items'][0]['kind'], 'notification')
+        refused = self.refused(self.call([NO_ASK], event_id=event), 'validation_error')
+        self.assertIn('source instead of event_id', refused['message'])
+        self.assertEqual(self.resolve(event_id=event)['event_state'], 'handled')
+
     # ----- direct chat ---------------------------------------------------------------------------------------------
 
     def test_a_chat_answer_waits_for_its_reply(self):
@@ -229,7 +255,7 @@ class OwnerMessageTests(unittest.TestCase):
 
     def test_the_receipt_of_the_tasks_worker_proves_a_result(self):
         peer, source = self.agent('session'), self.turn(self.worker.principal_id)
-        written = self.app.invoke(peer, 'tasks_create', {'scope': 'global', 'title': 'Sent it'},
+        written = self.app.invoke(peer, 'tasks_update', {'scope': 'global', 'task_id': 'work', 'changes': {'title': 'Sent it'}},
                                   {'idempotency_key': new_id()})
         self.ok(written)
         result = {'kind': 'result', 'text': 'Send it', 'evidence': {'kind': 'receipt', 'id': written.receipt_id}}

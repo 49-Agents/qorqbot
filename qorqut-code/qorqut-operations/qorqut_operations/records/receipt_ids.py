@@ -27,7 +27,8 @@ COMPLETE = ("applied", "succeeded")
 class ResolvedReceipt:
     """One proof receipt. ``project_id`` is ``None`` for Global. ``state`` is ``applied`` for a write that started no job,
     the job's state for one that did (``unknown`` when nothing records it any more), and the application's own state for a
-    file application that is not ``applied``. ``complete`` is true only for ``applied`` and ``succeeded``."""
+    file application that is not ``applied``. ``complete`` is true only for ``applied`` and ``succeeded``. ``data`` is what the
+    write answered, and ``signoff_id`` the Signoff it was applied through, if any."""
 
     operation_name: str
     principal_id: str
@@ -35,6 +36,8 @@ class ResolvedReceipt:
     saved_at: str
     complete: bool
     state: str
+    data: object = None
+    signoff_id: str | None = None
 
 
 def direct_target(principal_id, namespace, operation_name, idempotency_key) -> str:
@@ -100,7 +103,8 @@ def _receipt(connection, registry, target) -> ResolvedReceipt | None:
         return None
     state = _outcome_state(connection, state, result, signoff_id)
     project_id = namespace.removeprefix("project:") if namespace.startswith("project:") else None
-    return ResolvedReceipt(operation_name, principal_id, project_id, saved_at, state in COMPLETE, state)
+    return ResolvedReceipt(operation_name, principal_id, project_id, saved_at, state in COMPLETE, state,
+                           json.loads(result).get("data") if result else None, signoff_id)
 
 
 def signoff_complete(connection, signoff_id) -> bool:

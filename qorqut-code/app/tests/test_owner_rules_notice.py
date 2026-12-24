@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.bootstrap.activity_hook import skill_gate_record_path
 from qorqut.bootstrap.claude_session import run
@@ -15,10 +16,13 @@ from qorqut.catalog.packages import content_hash
 from qorqut_agentic.behavior.instructions import from_catalog
 from qorqut_operations.contracts import Principal
 
+from test_extension_runtime import REPOSITORY, _commit, remove_tree, stop_runtime
+
 CALENDAR = 'qorqut-role-calendar'
 OWNER_INPUT = 'qorqut-role-owner-input'
 MAIL = 'qorqut-role-mail'
 EXTENSION = 'qorqut-plugin-video_studio.v2'
+CHANGED = "The owner's preferences changed."
 
 
 def rule(body):
@@ -81,6 +85,71 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         return path
 
+    def start_file(self, text):
+        (self.root / 'AGENTS.md').write_text(
+            f'## User Preferences\n[source=user-preferences/preferences; revision=r; hash={rule(text)}]\n{text}\n')
+
+    def preferences(self, text):
+        self.response['preferences'] = {'hash': rule(text), **({'text': text} if len(text) <= 3000 else {})}
+
+    def test_a_running_conversation_gets_changed_preferences_once(self):
+        whole = CHANGED + ' They now read:\n\n'
+        for runtime in ('codex', 'claude-code'):
+            with self.subTest(runtime):
+                self.start_file('Old.')
+                self.preferences('Old.')
+                self.assertNotIn(CHANGED, self.deliver('SessionStart', runtime, runtime))
+                self.assertNotIn(CHANGED, self.deliver('UserPromptSubmit', runtime, runtime))
+                self.preferences('New.')
+                self.assertIn(whole + 'New.', self.deliver('UserPromptSubmit', runtime, runtime))
+                self.assertNotIn(CHANGED, self.deliver('UserPromptSubmit', runtime, runtime))
+                # The start file is written again while the conversation runs: it still holds only what it was told.
+                self.start_file('Later.')
+                self.preferences('Later.')
+                self.assertIn(whole + 'Later.', self.deliver('UserPromptSubmit', runtime, runtime))
+
+    def test_a_started_or_resumed_conversation_has_the_current_preferences_once(self):
+        self.preferences('New.')
+        self.start_file('New.')
+        for source in ('startup', 'resume', 'clear', 'compact', 'fork'):
+            self.assertNotIn(CHANGED, self.deliver('SessionStart', source, source=source))
+            self.assertNotIn(CHANGED, self.deliver('UserPromptSubmit', source))
+        self.start_file('Old.')  # not written again yet
+        self.assertEqual(self.deliver('SessionStart', 'stale').count('New.'), 1)
+        self.assertNotIn(CHANGED, self.deliver('UserPromptSubmit', 'stale'))
+        self.assertNotIn(CHANGED, self.deliver('SessionStart', 'stale', source='resume'))
+        # A compaction loads the old start file again without what a hook had said.
+        self.assertIn('New.', self.deliver('SessionStart', 'stale', source='compact'))
+        self.assertIn('New.', self.deliver('SessionStart', 'never-told', source='resume'))
+
+    def test_after_a_compaction_codex_gets_the_preferences_again_and_claude_code_reads_its_start_file(self):
+        self.start_file('Old.')
+        self.preferences('Old.')
+        for runtime in ('codex', 'claude-code'):
+            self.deliver('SessionStart', runtime, runtime)
+        self.start_file('New.')
+        self.preferences('New.')
+        self.assertIn(CHANGED + ' They now read:\n\nNew.', self.deliver('SessionStart', 'codex', 'codex', 'compact'))
+        self.assertNotIn(CHANGED, self.deliver('SessionStart', 'claude-code', 'claude-code', 'compact'))
+
+    def test_long_preferences_are_named_and_an_undelivered_change_is_retried(self):
+        self.start_file('Old.')
+        self.preferences('Old.')
+        self.deliver('SessionStart')
+        self.preferences('x' * 3001)
+        self.deliver('UserPromptSubmit', stream=BrokenOnce())
+        output = self.deliver('UserPromptSubmit')
+        self.assertIn(CHANGED + ' Read them before acting: send {"operation":"catalog.read_entry",'
+                      '"arguments":{"ref":"user-preferences/preferences"}} on stdin to ', output)
+        self.assertIn(str(self.root / '.qorqut/agentic'), output)
+        self.assertNotIn('xxx', output)
+        self.assertNotIn(CHANGED, self.deliver('UserPromptSubmit'))
+        # Without room even for the line at a compaction, the next prompt tells it.
+        self.preferences('y' * 3001)
+        with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', 20):
+            self.assertNotIn(CHANGED, self.deliver('SessionStart', source='compact'))
+        self.assertIn(CHANGED, self.deliver('UserPromptSubmit'))
+
     def test_resolver_reports_projected_names_and_hashes_for_each_event(self):
         calendar, reminders = rule('calendar rule'), rule('reminders rule')
         data = {'preparation': {'ready': True}, 'context_refresh_required': False, 'tools': [],
@@ -114,10 +183,10 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                 session = runtime + source
                 self.response['owner_rules'] = {CALENDAR: calendar, OWNER_INPUT: input_rule}
                 start = self.deliver('SessionStart', session, runtime, source)
-                self.assertIn('Owner rules apply in these skills: qorqut-role-owner-input, qorqut-role-calendar. '
+                self.assertIn('Preferences apply in these skills: qorqut-role-owner-input, qorqut-role-calendar. '
                               'Open the skill before working in its area.', start)
                 prompt = self.deliver('UserPromptSubmit', session, runtime)
-                self.assertNotIn('Owner rules changed', prompt)
+                self.assertNotIn('Preferences changed', prompt)
                 self.assertEqual(json.loads(self.record_path(session).read_text()),
                                  {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
                 self.assertFalse(skill_gate_record_path(self.root, session).exists())
@@ -129,9 +198,9 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                 with self.subTest(runtime=runtime, source=source):
                     session = runtime + '-' + source
                     self.response['owner_rules'] = {CALENDAR: calendar, OWNER_INPUT: input_rule}
-                    self.assertIn('Owner rules apply in these skills: qorqut-role-owner-input, qorqut-role-calendar.',
+                    self.assertIn('Preferences apply in these skills: qorqut-role-owner-input, qorqut-role-calendar.',
                                   self.deliver('SessionStart', session, runtime, 'startup'))
-                    self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', session, runtime))
+                    self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', session, runtime))
                     # The skill is read and has a released refusal; a control skill is also read and refused.
                     gate = skill_gate_record_path(self.root, session)
                     self.assertFalse(gate.exists())
@@ -142,7 +211,7 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                     # An edit to calendar only names calendar and clears only its gate entries.
                     self.response['owner_rules'] = {CALENDAR: changed, OWNER_INPUT: input_rule}
                     start = self.deliver('SessionStart', session, runtime, source)
-                    self.assertIn('Owner rules changed in: qorqut-role-calendar. '
+                    self.assertIn('Preferences changed in: qorqut-role-calendar. '
                                   'Open that skill again before acting in its area.', start)
                     self.assertNotIn('qorqut-role-owner-input', start)
                     if runtime == 'claude-code':
@@ -151,8 +220,8 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                     else:
                         self.assertFalse(gate.exists())
                     # Start plus the next prompt delivered the whole change; the unchanged prompt stays quiet.
-                    self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', session, runtime))
-                    self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', session, runtime))
+                    self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', session, runtime))
+                    self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', session, runtime))
                     self.assertEqual(json.loads(self.record_path(session).read_text()),
                                      {'rules': {CALENDAR: changed, OWNER_INPUT: input_rule}})
                     # Removing calendar before the other start names only calendar; owner-input still survives.
@@ -163,9 +232,9 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                     self.response['owner_rules'] = {OWNER_INPUT: input_rule}
                     other = 'compact' if source == 'resume' else 'resume'
                     start = self.deliver('SessionStart', session, runtime, other)
-                    self.assertIn('Owner rules changed in: qorqut-role-calendar.', start)
+                    self.assertIn('Preferences changed in: qorqut-role-calendar.', start)
                     self.assertNotIn('qorqut-role-owner-input', start)
-                    self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', session, runtime))
+                    self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', session, runtime))
                     if runtime == 'claude-code':
                         self.assertEqual(json.loads(gate.read_text()),
                                          {'read': [MAIL], 'other': 1, 'refusals': {MAIL: {'rounds': 1}}})
@@ -176,14 +245,14 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         for source in ('resume', 'compact'):
             with self.subTest(source):
                 self.response['owner_rules'] = {}
-                self.assertNotIn('Owner rules', self.deliver('SessionStart', source, 'claude-code', 'startup'))
+                self.assertNotIn('Preferences ', self.deliver('SessionStart', source, 'claude-code', 'startup'))
                 self.assertFalse(self.record_path(source).exists())
                 gate = self.seed_gate(source, {'read': [CALENDAR, MAIL], 'refusals': {CALENDAR: {'released_at': 1}}})
                 self.response['owner_rules'] = {CALENDAR: rule('calendar')}
-                self.assertIn('Owner rules apply in these skills: qorqut-role-calendar.',
+                self.assertIn('Preferences apply in these skills: qorqut-role-calendar.',
                               self.deliver('SessionStart', source, 'claude-code', source))
                 self.assertEqual(json.loads(gate.read_text()), {'read': [MAIL], 'refusals': {}})
-                self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', source, 'claude-code'))
+                self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', source, 'claude-code'))
 
     def test_a_start_with_room_for_no_name_leaves_the_rules_for_the_prompt(self):
         from qorqut.bootstrap.owner_rules import notice
@@ -199,17 +268,17 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         self.response['owner_rules'] = {CALENDAR: changed, OWNER_INPUT: input_rule}
         with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', 20):
             start = self.deliver('SessionStart', 'room', 'claude-code', 'resume')
-        self.assertNotIn('Owner rules', start)
+        self.assertNotIn('Preferences ', start)
         self.assertEqual(json.loads(self.record_path('room').read_text()),
                          {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
         self.assertEqual(json.loads(gate.read_text()), {'read': [CALENDAR, MAIL], 'refusals': {CALENDAR: {'released_at': 1}}})
         # The prompt retries the change and clears the gate entries with it.
         prompt = self.deliver('UserPromptSubmit', 'room', 'claude-code')
-        self.assertIn('Owner rules changed in: qorqut-role-calendar.', prompt)
+        self.assertIn('Preferences changed in: qorqut-role-calendar.', prompt)
         self.assertEqual(json.loads(gate.read_text()), {'read': [MAIL], 'refusals': {}})
         self.assertEqual(json.loads(self.record_path('room').read_text()),
                          {'rules': {CALENDAR: changed, OWNER_INPUT: input_rule}})
-        self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', 'room', 'claude-code'))
+        self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', 'room', 'claude-code'))
 
     def test_failed_output_leaves_the_change_to_retry(self):
         calendar, changed, input_rule = rule('calendar'), rule('changed calendar'), rule('owner input')
@@ -221,53 +290,53 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.record_path('failed').read_text()),
                          {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
         prompt = self.deliver('UserPromptSubmit', 'failed', 'claude-code')
-        self.assertIn('Owner rules changed in: qorqut-role-calendar.', prompt)
-        self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', 'failed', 'claude-code'))
+        self.assertIn('Preferences changed in: qorqut-role-calendar.', prompt)
+        self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', 'failed', 'claude-code'))
 
     def test_a_start_that_only_lists_current_rules_does_not_retire_the_change(self):
         calendar, changed, input_rule = rule('calendar'), rule('changed calendar'), rule('owner input')
         self.seed_record('stale', {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
         self.response['owner_rules'] = {CALENDAR: changed, OWNER_INPUT: input_rule}
         with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', 20):
-            self.assertNotIn('Owner rules', self.deliver('SessionStart', 'stale', 'claude-code', 'resume'))
+            self.assertNotIn('Preferences ', self.deliver('SessionStart', 'stale', 'claude-code', 'resume'))
         # A start whose line does not fit leaves the record as it was; the next prompt still names the change.
         self.assertEqual(json.loads(self.record_path('stale').read_text()),
                          {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
         prompt = self.deliver('UserPromptSubmit', 'stale', 'claude-code')
-        self.assertIn('Owner rules changed in: qorqut-role-calendar.', prompt)
+        self.assertIn('Preferences changed in: qorqut-role-calendar.', prompt)
         self.assertEqual(json.loads(self.record_path('stale').read_text()),
                          {'rules': {CALENDAR: changed, OWNER_INPUT: input_rule}})
 
     def test_empty_start_and_conversation_isolation_and_gate_reset(self):
         calendar, mail = rule('calendar'), rule('mail')
         self.response['owner_rules'] = {}
-        self.assertNotIn('Owner rules', self.deliver('SessionStart'))
+        self.assertNotIn('Preferences ', self.deliver('SessionStart'))
         self.response['owner_rules'] = {CALENDAR: calendar}
-        self.assertIn('Owner rules apply in these skills: qorqut-role-calendar.', self.deliver('SessionStart', 'two'))
+        self.assertIn('Preferences apply in these skills: qorqut-role-calendar.', self.deliver('SessionStart', 'two'))
         gate = self.seed_gate('one', {'read': [CALENDAR, MAIL], 'refusals': {CALENDAR: {'released_at': 1},
                                                                               MAIL: {'rounds': 1}}, 'other': 1})
-        self.assertIn('Owner rules changed in: qorqut-role-calendar.', self.deliver('UserPromptSubmit'))
+        self.assertIn('Preferences changed in: qorqut-role-calendar.', self.deliver('UserPromptSubmit'))
         self.assertEqual(json.loads(gate.read_text()),
                          {'read': [MAIL], 'refusals': {MAIL: {'rounds': 1}}, 'other': 1})
         self.response['owner_rules'] = {CALENDAR: calendar, MAIL: mail}
-        self.assertIn('Owner rules changed in: qorqut-role-mail.', self.deliver('UserPromptSubmit', 'two'))
+        self.assertIn('Preferences changed in: qorqut-role-mail.', self.deliver('UserPromptSubmit', 'two'))
 
     def test_long_lists_are_bounded_and_an_undelivered_line_is_retried(self):
         rules = {f'qorqut-role-skill-{n:03d}': rule(f'body-{n}') for n in range(100)}
         self.response['owner_rules'] = rules
         start = self.deliver('SessionStart')
-        line = next(line for line in start.splitlines() if line.startswith('Owner rules apply'))
+        line = next(line for line in start.splitlines() if line.startswith('Preferences apply'))
         self.assertLessEqual(len(line), 400)
         self.assertIn('qorqut-role-skill-000', start)
         self.assertIn('more. Open the skill', start)
         self.response['owner_rules'] = {name: rule(f'changed-{n}') for n, name in enumerate(rules)}
         changed = self.deliver('UserPromptSubmit')
-        line = next(line for line in changed.splitlines() if line.startswith('Owner rules changed'))
+        line = next(line for line in changed.splitlines() if line.startswith('Preferences changed'))
         self.assertLessEqual(len(line), 400)
         self.assertIn('more. Open that skill', line)
         with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', 20):
-            self.assertNotIn('Owner rules', self.deliver('SessionStart', 'small'))
-        self.assertIn('Owner rules changed', self.deliver('UserPromptSubmit', 'small'))
+            self.assertNotIn('Preferences ', self.deliver('SessionStart', 'small'))
+        self.assertIn('Preferences changed', self.deliver('UserPromptSubmit', 'small'))
 
     def test_always_loaded_skills_are_named_before_a_long_list_is_cut(self):
         from qorqut.bootstrap.owner_rules import notice
@@ -283,7 +352,7 @@ class OwnerRulesNoticeTests(unittest.TestCase):
     def test_large_rule_maps_are_recorded_without_repeating_the_notice(self):
         self.response['owner_rules'] = {f'qorqut-role-skill-{n:04d}': content_hash(f'body-{n}'.encode()) for n in range(1000)}
         self.deliver('SessionStart')
-        self.assertNotIn('Owner rules changed', self.deliver('UserPromptSubmit'))
+        self.assertNotIn('Preferences changed', self.deliver('UserPromptSubmit'))
 
     def test_no_rules_never_create_a_record_and_unchanged_rules_are_not_rewritten(self):
         calendar = rule('calendar')
@@ -297,7 +366,7 @@ class OwnerRulesNoticeTests(unittest.TestCase):
             self.deliver('UserPromptSubmit')
             self.deliver('SessionStart')
         self.response['owner_rules'] = {}
-        self.assertIn('Owner rules changed in: qorqut-role-calendar.', self.deliver('UserPromptSubmit'))
+        self.assertIn('Preferences changed in: qorqut-role-calendar.', self.deliver('UserPromptSubmit'))
         with mock.patch('qorqut.bootstrap.activity_hook.write_state', side_effect=AssertionError('unexpected write')):
             self.deliver('UserPromptSubmit')
 
@@ -317,12 +386,12 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                 session = f'damaged-{index}'
                 self.seed_record(session, value)
                 output = self.deliver('UserPromptSubmit', session)
-                line = next(line for line in output.splitlines() if line.startswith('Owner rules changed'))
+                line = next(line for line in output.splitlines() if line.startswith('Preferences changed'))
                 self.assertLessEqual(len(line), 400)
                 self.assertIn('qorqut-role-owner-input, qorqut-role-calendar', line)
                 self.assertEqual(json.loads(self.record_path(session).read_text()),
                                  {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
-                self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', session))
+                self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', session))
         # Unreadable bytes and an oversized record also become a clean record after a delivery.
         for session, data in (('bytes', b'\xff\xfe\x00'), ('oversized', json.dumps(
                 {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}}).encode())):
@@ -335,7 +404,7 @@ class OwnerRulesNoticeTests(unittest.TestCase):
                         output = self.deliver('UserPromptSubmit', session)
                 else:
                     output = self.deliver('UserPromptSubmit', session)
-                self.assertIn('Owner rules changed in:', output)
+                self.assertIn('Preferences changed in:', output)
                 self.assertEqual(json.loads(path.read_text()),
                                  {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
 
@@ -348,15 +417,15 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         self.response['owner_rules'] = {CALENDAR: calendar, OWNER_INPUT: input_rule,
                                         'qorqut-role-z\nInjected': calendar, MAIL: 'not-a-hash'}
         output = self.deliver('UserPromptSubmit', 'entries')
-        lines = [line for line in output.splitlines() if line.startswith('Owner rules changed')]
+        lines = [line for line in output.splitlines() if line.startswith('Preferences changed')]
         self.assertEqual(len(lines), 1)
         self.assertLessEqual(len(lines[0]), 400)
-        self.assertEqual(lines[0], 'Owner rules changed in: qorqut-plugin-video_studio.v2. '
+        self.assertEqual(lines[0], 'Preferences changed in: qorqut-plugin-video_studio.v2. '
                                    'Open that skill again before acting in its area.')
         self.assertNotIn('Injected', output)
         self.assertEqual(json.loads(self.record_path('entries').read_text()),
                          {'rules': {CALENDAR: calendar, OWNER_INPUT: input_rule}})
-        self.assertNotIn('Owner rules', self.deliver('UserPromptSubmit', 'entries'))
+        self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit', 'entries'))
 
     def test_an_unsafe_record_symlink_is_neither_followed_nor_repaired(self):
         target = self.root / 'target.json'
@@ -366,6 +435,64 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         path.symlink_to(target)
         self.response['owner_rules'] = {OWNER_INPUT: rule('owner input')}
         output = self.deliver('UserPromptSubmit', 'linked')
-        self.assertNotIn('Owner rules', output)
+        self.assertNotIn('Preferences ', output)
         self.assertEqual(target.read_text(), json.dumps({'rules': {CALENDAR: rule('calendar')}}))
         self.assertTrue(path.is_symlink())
+
+
+class ChangedPreferencesInstallationTest(unittest.TestCase):
+    """One real installation from this checkout's last commit: the prepared agent, the real editor and bootstrap."""
+
+    def test_a_change_keeps_the_prepared_agent_ready_and_reaches_it(self):
+        commit = _commit()
+        if commit is None:
+            self.skipTest('needs a Git checkout of the repository')
+        from instance_template import seeded_instance
+        from qorqut.agentic import browse_http
+        from qorqut.background.integration import attach_background
+        from qorqut.bootstrap.claude_session import preferences_read_with
+        from qorqut_agentic.cli import dispatch
+        from qorqut.bootstrap.owner_rules import start_file_preferences
+        from qorqut.bootstrap.preparation import prepare_agent
+        from qorqut.service.runtime import build_runtime
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(remove_tree, root)
+        paths, created = seeded_instance(
+            root / 'instance', root / 'export', repository=REPOSITORY, commit=commit,
+            removed=('openrouter', 'slack', 'whatsapp', 'google', 'mail', 'fastmail', 'telegram'))
+        runtime = build_runtime(root / 'export', paths=paths, make_tables=True)
+        attach_background(runtime, runtime.programs).start = lambda: None
+        runtime.context_services.start = runtime.signoffs.start = lambda: None
+        runtime.start()
+        self.addCleanup(stop_runtime, runtime)
+        principal = Principal(created['coordinator_id'], 'agent')
+        prepared = prepare_agent(runtime.resolver, principal, endpoint='http://127.0.0.1:1096',
+                                 versions={'claude-code': '99.0.0'})
+        workspace = Path(prepared['workspace'])
+        before = start_file_preferences(workspace)
+        self.assertIsNotNone(before)
+
+        layer, path = runtime.agentic_layer, 'user-preferences/SKILL.md'
+        current = browse_http.read_file(layer, path)
+        browse_http.save_file(layer, created['owner_principal_id'], {
+            'path': path, 'expected_sha256': current['sha256'],
+            'content': current['content'] + '\nOffer mornings first.\n'}, runtime.agentic_view)
+
+        def answer(event):
+            return runtime.resolver.bootstrap(principal, registration_id=prepared['registration_id'], session_id='one',
+                event=event, last_effective_config_id=prepared['effective_config_id'], runtime='claude-code')
+
+        for event in ('prompt', 'startup', 'resume'):
+            result = answer(event)
+            # Changed preferences are no projection drift: nothing asks for the agent to be prepared again.
+            self.assertTrue(result['ready'], result)
+            self.assertEqual(result['preparation']['projection_drift'], [])
+            self.assertIn('Offer mornings first.', result['preferences']['text'])
+            self.assertNotEqual(result['preferences']['hash'], before)
+        self.assertEqual(start_file_preferences(workspace), before)
+        # The request a long text's line names reads the current text.
+        line = preferences_read_with(workspace)
+        request = json.loads(line[line.index('{'):line.rindex('}') + 1])
+        self.assertIn('Offer mornings first.', dispatch(layer, request)['body'])
+        prepare_agent(runtime.resolver, principal, endpoint='http://127.0.0.1:1096', versions={'claude-code': '99.0.0'})
+        self.assertEqual(start_file_preferences(workspace), answer('prompt')['preferences']['hash'])

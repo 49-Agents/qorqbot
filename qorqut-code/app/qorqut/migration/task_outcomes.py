@@ -12,15 +12,22 @@ from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.tasks.outcome_schema import SCHEMA, TABLES
 
 NAME = 'task_outcomes'
-_ORDER = tuple((match.group(1).lower(), match.group(2)) for statement in SCHEMA
-               if (match := re.match(r'CREATE (TABLE|INDEX|TRIGGER) (\w+)', statement.strip())))
+
+
+def _key(statement):
+    match = re.match(r'CREATE (TABLE|INDEX|TRIGGER) (\w+)', statement.strip())
+    return match and (match.group(1).lower(), match.group(2))
+
+
+_ORDER = tuple(key for statement in SCHEMA if (key := _key(statement)))
 OBJECTS = frozenset(_ORDER)
 
 
 def strip(contribution):
+    """By name: a later transform may have changed a definition."""
     if type(contribution) is StorageContribution and contribution.owner == 'tasks':
         return replace(contribution, tables={k: v for k, v in contribution.tables.items() if k not in TABLES},
-                       schema=tuple(statement for statement in contribution.schema if statement not in SCHEMA))
+                       schema=tuple(statement for statement in contribution.schema if _key(statement) not in OBJECTS))
     return contribution
 
 

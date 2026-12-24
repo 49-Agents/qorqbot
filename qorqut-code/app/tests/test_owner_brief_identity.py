@@ -118,7 +118,9 @@ class BriefIdentity:
         normal = self.ok(self.input_create(self.coordinator, nonce, **args))
         self.assertNotEqual(normal['signoff']['id'], self.brief['id'])
         self.configure(None)
-        self.assertEqual(self.ok(self.input_create(self.coordinator, **args)), normal)
+        # The request exists by now: a new call for it changes no alert, so it says nothing about one.
+        self.assertEqual(self.ok(self.input_create(self.coordinator, **args)),
+                         {key: value for key, value in normal.items() if key != 'notification'})
         self.policy.modes['signoffs_get'] = 'deny'
         self.assertEqual(self.ok(self.input_create(self.coordinator, nonce, **args)), normal)
         self.assertEqual(self.count('signoffs'), 2)

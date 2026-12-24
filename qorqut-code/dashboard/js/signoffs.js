@@ -27,7 +27,7 @@ function sgPlatformStatus(s) {
   if (s.state === "pending" && s.execution_state === "awaiting_approval") return "";
   const labels = { awaiting_approval: "Awaiting approval", queued: "Queued", not_started: "Preparing execution",
     dispatched: "Awaiting delivery result", completed: "Completed",
-    canceled: "Canceled", failed: "Failed", reconciliation_required: "Needs reconciliation" };
+    canceled: "Canceled", failed: "Failed", reconciliation_required: "Not confirmed" };
   return `${s.decision_state === "approved" ? "Approved" : s.decision_state === "rejected" ? "Rejected" : "Pending"} · ${labels[s.execution_state] || "Not started"}`;
 }
 // Account-email Signoffs keep the approval state; the send result is a separate outcome object. Outcome kind, never operation_name, marks them.
@@ -57,7 +57,19 @@ function sgEmailOutcomeHtml(s) {
     + (note ? `<p class="sg-notice sg-outcome-note">${esc(note)}</p>` : "")
     + (codes.length ? `<p class="sg-notice sg-outcome-codes">${codes.map(esc).join(" · ")}</p>` : "") + `</div>`;
 }
+// When a message with a send time goes out, in the owner's timezone.
+const sgSendTime = at => sjDateTime(at, {weekday:'short', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'short'});
+function sgSendTimeHtml(s) {
+  const at = s.preview?.not_before;
+  if (!at) return '';
+  return `<p class="sg-notice sg-send-time">${s.execution_state === 'canceled' ? `Cancelled: ${esc(s.execution?.error?.message || 'it was not sent')}`
+    : s.execution_state === 'completed' ? `Sent. It was planned for ${esc(sgSendTime(at))}`
+    : s.held_until ? `Approved, goes out ${esc(sgSendTime(s.held_until))}` : s.state !== 'pending' ? `Not before ${esc(sgSendTime(at))}`
+    : Date.parse(at) > Date.now() ? `Goes out ${esc(sgSendTime(at))}, also if you approve it earlier`
+    : `Was to go out ${esc(sgSendTime(at))}; now it goes out as soon as you approve it`}</p>`;
+}
 function sgItemStatus(s, labels) {
+  if (s.held_until) return `Approved · Goes out ${sgSendTime(s.held_until)}`;
   if (s.state === 'answered' && s.decision?.talk_first) return 'Talk first';
   if (s.input?.kind === 'draft_review' && s.state === 'answered') return 'Draft returned';
   if (sgIsAcknowledge(s) && s.state === 'answered') return 'Acknowledged';
@@ -86,7 +98,7 @@ function sgExpertOutcomeHtml(s) {
   const status = stage === 'approved' ? 'Approved · Awaiting delivery'
     : stage === 'applied' ? 'Sent'
     : stage === 'failed' ? 'Approved · Delivery failed'
-    : 'Conflicted';
+    : 'Outdated';
   const err = s.error && typeof s.error === 'object' ? s.error : null;
   const code = sgOutcomeText(err?.code, 80);
   const retryable = err?.retryable === true;
@@ -356,10 +368,16 @@ function sgLabel(segment) {
 }
 const sgSegments = path => String(path).split('.').filter(part => part && !/^\d+$/.test(part));
 const sgTextBlock = (text, label) => `<div class="sg-text" tabindex="0" role="region" aria-label="${esc(label)}">${esc(text)}</div>`;
+// An instant on a card in the owner's time zone, which it names; '' for any other value.
+function sgInstant(v) {
+  return typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)$/.test(v)
+    ? sjDateTime(v, {year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'}) : '';
+}
 function sgValue(v) {
   if (v == null) return '<span class="sg-none">None</span>';
   if (typeof v === 'boolean') return v ? 'Yes' : 'No';
   if (typeof v === 'number') return esc(String(v));
+  if (sgInstant(v)) return esc(sgInstant(v));
   if (typeof v === 'string') return v === '' ? '<span class="sg-none">Empty</span>' : v.length > 240 || v.split('\n').length > 6 ? sgTextBlock(v, 'Full text') : `<span class="sg-val-text">${esc(v)}</span>`;
   if (Array.isArray(v)) return v.length ? `<ul class="sg-val-list">${v.map(x => `<li>${sgValue(x)}</li>`).join('')}</ul>` : '<span class="sg-none">None</span>';
   const entries = Object.entries(v).filter(([k]) => !SG_INTERNAL_KEY.test(k));
@@ -569,6 +587,14 @@ const sgNonblank = v => typeof v === 'string' && v.trim() !== '';
 const sgStringList = v => Array.isArray(v) && v.every(sgNonblank);
 const sgUnavailable = what => ({ ok: false, html: `<div class="sg-content sg-unavailable" role="alert"><h3>Preview unavailable</h3><p>The exact ${esc(what)} could not be shown, so this proposal cannot be approved from here.</p></div>` });
 const sgField = (label, valueHtml) => `<div class="sg-content-row" data-sg-field="${esc(String(label).toLowerCase())}"><span class="sg-content-label">${esc(label)}</span><span class="sg-content-value">${valueHtml}</span></div>`;
+// Why it is proposed, then what the program read for the owner beside the change: who gets it and what came before. Telegram
+// lists the same facts in the same order (`_fact_lines`).
+function sgFactsHtml(preview) {
+  const facts = (Array.isArray(preview.facts) ? preview.facts : []).filter(f => f && sgNonblank(f.label));
+  return facts.length ? `<section class="sg-content sg-facts" aria-label="Facts">${facts.map(f => sgField(f.label,
+    [sgNonblank(f.text) ? esc(f.text) : '', sgInstant(f.at) ? `<span class="sg-fact-time">${esc(relativeDueTime(f.at))}, ${esc(sgInstant(f.at))}</span>` : '']
+      .filter(Boolean).join(' · '))).join('')}</section>` : '';
+}
 // Only selected same-origin extension assets register provider renderers.
 const SG_MESSAGE_RENDERERS = new Map();
 function registerSignoffRenderer(operation, renderer) {
@@ -709,24 +735,51 @@ registerSignoffRenderer('expert_message_send', {
   fieldError() { return 'This field cannot be edited.'; }
 });
 
-// One skill's rule: its whole text with the changed lines marked. The marked lines must be exactly the text that will be written.
-registerSignoffRenderer('skill_rule_set', {
-  preview(preview, effects) {
-    const changes = (preview && Array.isArray(preview.changes) ? preview.changes : []).filter(c => c && c.kind === 'text' && c.resource && c.resource.resource_type === 'skill_rule');
-    const change = changes.length === 1 ? changes[0] : null;
-    if (!change || typeof change.diff !== 'string' || typeof change.before !== 'string' || typeof change.after !== 'string') return sgUnavailable('rule change');
-    const lines = change.diff.split('\n').slice(3), text = value => value.replace(/\n+$/, '');  // after the two names and the one position line
-    const side = other => lines.filter(line => line[0] !== other).map(line => line.slice(1)).join('\n');
-    if (!lines.length || side('-') !== text(change.after) || side('+') !== text(change.before)) return sgUnavailable('rule change');
-    const row = line => { const kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : '';
-      return `<div class="sg-diff-line${kind ? ' ' + kind : ''}"><span class="sg-diff-mark"${kind ? ` role="img" aria-label="${kind === 'add' ? 'Added' : 'Removed'}"` : ''}>${kind ? (kind === 'add' ? '+' : '−') : ''}</span><span>${esc(line.slice(1))}</span></div>`; };
-    return { ok: true, hiddenResources: ['skill_rule'], html: `<section class="sg-content sg-rule-change"><span class="sg-content-label">Your rule for this skill</span>`
-      + `<div class="sg-text sg-diff" tabindex="0" role="region" aria-label="Rule change">${lines.map(row).join('')}</div>`
-      + (effects || []).map(effect => `<p class="sg-rule-effect">${esc(effect)}</p>`).join('') + `</section>` };
-  },
-  values() { return null; },
-  fieldError() { return 'This field cannot be edited.'; }
-});
+// Apply every hunk to the frozen text before showing an approvable change.
+function sgPreferenceChange(preview, effects, resourceType) {
+  const changes = (preview && Array.isArray(preview.changes) ? preview.changes : []).filter(c => c && c.kind === 'text' && c.resource?.resource_type === resourceType);
+  const change = changes.length === 1 ? changes[0] : null;
+  if (!change || typeof change.diff !== 'string' || typeof change.before !== 'string' || typeof change.after !== 'string') return sgUnavailable('preference change');
+  const textLines = text => text ? text.replace(/\n+$/, '').split('\n') : [];
+  const before = textLines(change.before), after = textLines(change.after), diff = change.diff.split('\n');
+  if (!diff[0]?.startsWith('--- ') || !diff[1]?.startsWith('+++ ')) return sgUnavailable('preference change');
+  let i = 2, oldPos = 0, newPos = 0; const applied = [], hunks = [];
+  while (i < diff.length) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)$/.exec(diff[i++]);
+    if (!match) return sgUnavailable('preference change');
+    const oldCount = match[2] === undefined ? 1 : Number(match[2]), newCount = match[4] === undefined ? 1 : Number(match[4]);
+    const oldStart = Number(match[1]) - (oldCount ? 1 : 0), newStart = Number(match[3]) - (newCount ? 1 : 0);
+    if (oldStart < oldPos || newStart < newPos || oldStart > before.length || newStart > after.length || oldStart - oldPos !== newStart - newPos) return sgUnavailable('preference change');
+    applied.push(...before.slice(oldPos, oldStart)); oldPos = oldStart; newPos = newStart;
+    let oldUsed = 0, newUsed = 0; const lines = [];
+    while (i < diff.length && !diff[i].startsWith('@@ ')) {
+      const line = diff[i++], mark = line[0], value = line.slice(1);
+      if (![' ', '+', '-'].includes(mark)) return sgUnavailable('preference change');
+      if (mark !== '+') { if (before[oldPos++] !== value) return sgUnavailable('preference change'); oldUsed++; }
+      if (mark !== '-') { applied.push(value); newPos++; newUsed++; }
+      lines.push(line);
+    }
+    if (!lines.length || oldUsed !== oldCount || newUsed !== newCount) return sgUnavailable('preference change');
+    hunks.push(lines);
+  }
+  applied.push(...before.slice(oldPos));
+  if (!hunks.length || applied.length !== after.length || applied.some((line, index) => line !== after[index])) return sgUnavailable('preference change');
+  const row = line => { const kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : '';
+    return `<div class="sg-diff-line${kind ? ' ' + kind : ''}"><span class="sg-diff-mark"${kind ? ` role="img" aria-label="${kind === 'add' ? 'Added' : 'Removed'}"` : ''}>${kind ? (kind === 'add' ? '+' : '−') : ''}</span><span>${esc(line.slice(1))}</span></div>`; };
+  let target = '';
+  try { target = JSON.parse(change.resource.resource_id)[0]; } catch (_) {}
+  const label = resourceType === 'skill_rule' ? 'Your rule for this skill' : target === 'all' ? 'Preferences for all agents' : 'Preferences for this skill';
+  return { ok: true, hiddenResources: [resourceType], html: `<section class="sg-content sg-rule-change"><span class="sg-content-label">${label}</span>`
+    + `<div class="sg-text sg-diff" tabindex="0" role="region" aria-label="Preference change">${hunks.map(lines => lines.map(row).join('')).join('<div class="sg-diff-line">…</div>')}</div>`
+    + (effects || []).map(effect => `<p class="sg-rule-effect">${esc(effect)}</p>`).join('') + `</section>` };
+}
+for (const [operation, resourceType] of [['skill_rule_set', 'skill_rule'], ['preference_set', 'preference']]) {
+  registerSignoffRenderer(operation, {
+    preview: (preview, effects) => sgPreferenceChange(preview, effects, resourceType),
+    values() { return null; },
+    fieldError() { return 'This field cannot be edited.'; }
+  });
+}
 
 // A proposal may name its Approve button, and offer one more button that makes the owner's edit of its editable fields
 // and approves the edited proposal in one click. Both come from the proposal's own preview, never from a list here.
@@ -765,7 +818,7 @@ function sgProposal(s, effects) {
 // Scope-specific review. The server owns preparation, decisions and application.
 const sgViews = new Set();
 const SG_DENIED_CODES = ['forbidden', 'not_found', 'policy_denied', 'invalid_principal'];
-const SG_STATE_LABELS = { pending: "Pending", approved: "Approved, applying", applied: "Applied", rejected: "Rejected", conflicted: "Conflicted", failed: "Failed", answered: "Answered", cancelled: "Withdrawn" };
+const SG_STATE_LABELS = { pending: "Pending", approved: "Approved, applying", applied: "Applied", rejected: "Rejected", conflicted: "Outdated", failed: "Failed", answered: "Answered", cancelled: "Withdrawn" };
 // `notSaved`: decisions that left at once and were then refused, by Signoff id. `reviewKept`: the text typed into a draft review whose
 // decision left at once, so a refusal gives it back when the card is opened again.
 const sgShared = { drafts: new Map(), choices: new Map(), questionDrafts: new Map(), busy: new Map(), receipts: new Map(), refreshed: new Set(), executions: new Map(),
@@ -1221,9 +1274,10 @@ function sgCreateView(options) {
       sg.counts[old.state] = Math.max(0, (sg.counts[old.state] || 0) - 1);
       sg.counts[item.state] = (sg.counts[item.state] || 0) + 1;
     }
-    // Background send results change without a new status_revision; the newest outcome object replaces the old one.
+    // Background send results change without a new status_revision; the newest outcome object replaces the old one, and a
+    // message that went out or was cancelled is no longer held.
     const next = { ...old, ...item };
-    if (old && !("outcome" in item)) delete next.outcome;
+    for (const field of ["outcome", "held_until"]) if (!(field in item)) delete next[field];
     sg.items.set(item.id, next);
     return true;
   }
@@ -1241,8 +1295,10 @@ function sgCreateView(options) {
     const effects = (preview.effects || []).map(effect => typeof effect === "string" ? effect : effect && effect.description).filter(effect => typeof effect === "string");
     const proposal = sgProposal(s, effects);
     const warning = sgSendWarning(preview), rest = warning.preview;
-    const content = warning.html + (proposal ? proposal.html + (proposal.ok ? sgChangesHtml({ ...rest, changes: rest.changes.filter(c => !(c && c.resource && (proposal.hiddenResources || []).includes(c.resource.resource_type))) }) : "") : sgChangesHtml(rest));
-    return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${preview.rationale ? `<div class="sg-rationale${proposal ? " sg-message-rationale" : ""}"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3>${sgRichText(preview.rationale)}</div>` : ""}${content}`;
+    const content = warning.html + sgSendTimeHtml(s) + (proposal ? proposal.html + (proposal.ok ? sgChangesHtml({ ...rest, changes: rest.changes.filter(c => !(c && c.resource && (proposal.hiddenResources || []).includes(c.resource.resource_type))) }) : "") : sgChangesHtml(rest));
+    const why = preview.rationale ? `<div class="sg-rationale"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3>${sgRichText(preview.rationale)}</div>` : "";
+    // A message comes first; what an unnamed change is for comes before its fields.
+    return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${proposal ? content + why : why + content}${sgFactsHtml(preview)}`;
   }
   function completePreview(s) {
     if (s.input && Object.hasOwn(s.input, 'schema_version')) return !!s.preview && sgQuestionFormValid(s)
@@ -1346,7 +1402,7 @@ function sgCreateView(options) {
     const priorityText = attention.urgent || attention.blocking ? [attention.urgent ? 'Urgent' : '', attention.blocking ? 'Blocking' : '', `Set by ${attention.priority_updated_by_name || 'not recorded'}`].filter(Boolean).join(' · ') : '';
     const attentionText = [options.focusLayout ? '' : priorityText.replace(/ · Set by .*/, ''), attention.reason || '',
       options.focusLayout ? '' : priorityText ? `Set by ${attention.priority_updated_by_name || 'not recorded'}` : '',
-      attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}` : '',
+      attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}${sgInstant(attention.deadline) ? ` (${sgInstant(attention.deadline)})` : ''}` : '',
       attention.snoozed_until && Date.parse(attention.snoozed_until) > Date.now() ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
     html(detail.querySelector('.sg-attention-meta'), attentionText ? `<p class="sg-notice">${esc(attentionText)}</p>` : '');
     // A card shown from the chip's row while its detail is read: the header and the reason, and decision buttons that do nothing yet.
@@ -1440,11 +1496,16 @@ function sgCreateView(options) {
       if (execution.cancellation) controls += `<p class="sg-notice">Cancellation: ${esc(execution.cancellation.outcome || execution.cancellation.state || "requested")}</p>`;
       if (execution.result?.url && /^https?:\/\//.test(execution.result.url)) controls += `<p><a href="${esc(execution.result.url)}" target="_blank" rel="noopener">View result</a></p>`;
       if (pending) controls += `<p class="sg-notice">${pending.unknown ? "Response lost. Check the saved execution request." : "Saving execution request…"}</p>${pending.unknown ? '<button type="button" class="sg-command" data-sg="check-execution">Check execution</button>' : ""}`;
-    } else if (s.state !== "pending" && s.category !== "platform_action" && s.execution?.error?.message) {
+    } else if (s.state !== "pending" && s.category !== "platform_action" && s.execution?.error?.message
+      && !(s.preview?.not_before && s.execution_state === "canceled")) {   // the send time's line says it
       controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;
     }
-    if (s.operation_name === "expert_message_send" && s.state !== "pending" && s.error?.message && s.error.message !== s.execution?.error?.message) {
+    if (s.state !== "pending" && s.error?.message && s.error.message !== s.execution?.error?.message) {
       controls += `<div class="sg-error" role="alert"><span>${esc(s.error.message)}</span></div>`;
+    }
+    if (s.held_until && owner()) {
+      const held = !verified || busy || error || sg.error ? " disabled" : "";
+      controls += `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="cancel-send"${held}>Cancel sending</button><button type="button" class="sg-approve" data-sg="send-now"${held}>Send now</button></div>`;
     }
     if (expertRetryable(s) && owner()) {
       const retryDisabled = !verified || !!sg.error || !!error || !!busy ? " disabled" : "";
@@ -1467,8 +1528,9 @@ function sgCreateView(options) {
     // The global endpoint returns the same project-scoped proposals as a project
     // queue, so render from that unified result instead of duplicating attention
     // summaries (which used to produce a broken, non-actionable urgent toast).
-    // The selected account-email Signoff stays visible after approval so its send outcome can be read; deselecting drops it.
-    const retainedEmail = s => !options.execution && s.id === sg.selected && s.state !== "pending" && (s.outcome?.kind === "account_email" || s.operation_name === "expert_message_send" || sgIsDraftReview(s) || sgIsQuestionnaire(s));
+    // The selected account-email Signoff stays visible after approval so its send outcome can be read, and one that became
+    // outdated so that its reason can; deselecting drops it.
+    const retainedEmail = s => !options.execution && s.id === sg.selected && s.state !== "pending" && (s.outcome?.kind === "account_email" || s.operation_name === "expert_message_send" || s.state === "conflicted" || s.held_until || sgIsDraftReview(s) || sgIsQuestionnaire(s));
     const urgentLocal = s => s.state === 'pending' && (s.attention?.urgent || s.attention?.blocking);
     // Something to read is not a decision: it has its own group, and stays there while selected after it is acknowledged.
     const toRead = s => sgIsAcknowledge(s) && (s.state === 'pending' || (!options.execution && s.id === sg.selected && s.state === 'answered'));
@@ -1967,6 +2029,19 @@ function sgCreateView(options) {
     await submit(receipt);
     sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
   }
+  // An approved message that waits for its send time: send it now, or cancel it before it goes out.
+  async function heldCommand(action) {
+    const s = sg.items.get(sg.selected);
+    if (!s?.held_until || !active() || !owner()) return;
+    const c = capture(), key = busyKey(c.slug, s);
+    if (sg.busy.has(key)) return;
+    ownedWrites.add(key); sg.busy.set(key, { key, loading: true }); render();
+    try { coreData(await post(`${path(c.slug, s.id)}/${action}`, {})); }
+    catch (error) { toast(error.message || 'Could not change the message.'); }
+    sg.busy.delete(key);
+    if (current(c) && sg.selected === s.id) await loadDetail(s.id, true);
+    sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
+  }
   async function executionCommand(action) {
     const s = sg.items.get(sg.selected);
     if (!options.execution || !active() || !s || !owner()) return;
@@ -2096,6 +2171,7 @@ function sgCreateView(options) {
         else if (action === "reconcile") { const s = sg.items.get(sg.selected); const receipt = s && sg.busy.get(busyKey(sg.slug, s)); if (receipt) reconcile(receipt); }
         else if (["cancel-execution", "retry-execution", "check-execution"].includes(action)) executionCommand(action);
         else if (action === "amend-approve") void amendAndApprove();
+        else if (["send-now", "cancel-send"].includes(action)) void heldCommand(action);
         else decide(action, command.dataset.answer);
         return;
       }

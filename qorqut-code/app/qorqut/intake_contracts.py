@@ -161,10 +161,15 @@ class Ref(Contract):
 
 @dataclass(frozen=True)
 class ClauseVerdict:
-    """One clause rule's answer for one item: accepted, or missing with the reasons a client can act on."""
+    """One clause rule's answer for one item: accepted, or missing with the reasons a client can act on.
+
+    ``why`` says in words which condition failed and what would be accepted. ``reported`` marks accepted evidence that is
+    the agent's own report of the work, not an effect the server can verify."""
 
     status: Literal["accepted", "missing"]
     reasons: tuple[str, ...] = ()
+    why: str = ""
+    reported: bool = False
 
 
 class ClauseRule(Protocol):
@@ -639,12 +644,20 @@ class WatcherOpening(Contract):
 
 
 class WatcherItem(Contract):
-    """One report item: its kind, its text, and the evidence the owner can check."""
+    """One report item: its kind, its text, and the evidence the owner can check.
+
+    v2.6: ``record`` and ``check_receipt``. ``record`` is optional here, as every additive field is, but the
+    ``watcher_report_send`` tool itself requires it and checks it against the records.
+    """
 
     kind: ReportKind
     text: Annotated[str, Field(min_length=1, max_length=600)]
     evidence: Annotated[str, Field(min_length=1, max_length=600,
                                    description="The owner's exact words with time, or a record ID and title.")]
+    record: Identity | None = Field(
+        default=None, description="v2.6: the ID of the record the item stands on; the tool requires it.")
+    check_receipt: Identity | None = Field(
+        default=None, description="v2.6: what watcher_ask_check returned for the owner's or agent's message that record names.")
 
 
 class WatcherReport(Contract):
@@ -653,6 +666,8 @@ class WatcherReport(Contract):
     schema_version: RequestVersion = SCHEMA_VERSION
     items: Annotated[list[WatcherItem], Field(max_length=12)] = Field(default_factory=list)
     summary: Annotated[str, Field(min_length=1, max_length=4000)]
+    window_receipt: Identity | None = Field(
+        default=None, description="v2.6: what the last page of watcher_window_read returned; the tool requires it.")
 
 
 class Promise(Contract):

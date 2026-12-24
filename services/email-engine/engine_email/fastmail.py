@@ -243,6 +243,9 @@ class Fastmail:
             "in_mailbox": "inMailbox", "has_keyword": "hasKeyword", "before": "before",
             "after": "after"}
         for key, value in params.items():
+            if key == "correspondent":
+                conditions.extend(self._correspondent(value))
+                continue
             if key not in mapping:
                 continue
             if key in {"before", "after"}:
@@ -255,6 +258,17 @@ class Fastmail:
             raise ProviderError("invalid_account_search_response")
         return {"ids": result["ids"], "position": result.get("position", position),
             "total": result["total"], "query_state": result.get("queryState")}
+
+    def _correspondent(self, address):
+        """Mail ``address`` sent, or mail this account sent with it in To, Cc or Bcc, without drafts, trash and spam."""
+        folders = self.account_folders()
+        sent = next((item["id"] for item in folders if item.get("role") == "sent"), None)
+        either = {"from": address}
+        if sent is not None:
+            either = {"operator": "OR", "conditions": [either, {"operator": "AND", "conditions": [{"inMailbox": sent},
+                {"operator": "OR", "conditions": [{field: address} for field in ("to", "cc", "bcc")]}]}]}
+        unwanted = [item["id"] for item in folders if item.get("role") in {"drafts", "trash", "junk"}]
+        return [either, {"inMailboxOtherThan": unwanted}, {"notKeyword": "$draft"}]
 
     def account_thread(self, identity, *, limit=50, position=0):
         if not isinstance(identity, str) or not identity or not 1 <= limit <= ACCOUNT_MAX_RESULTS or position < 0:
@@ -276,7 +290,7 @@ class Fastmail:
         if not isinstance(identity, str) or not identity:
             raise ProviderError("invalid_account_message_id", status=400)
         properties = [*FIELDS, "blobId"] if body else ["id", "threadId", "mailboxIds", "keywords", "subject",
-            "from", "to", "cc", "replyTo", "receivedAt", "sentAt", "hasAttachment", "attachments"]
+            "from", "to", "cc", "bcc", "replyTo", "receivedAt", "sentAt"]
         args = {"ids": [identity], "properties": properties}
         if body:
             args.update(fetchAllBodyValues=True, maxBodyValueBytes=ACCOUNT_READ_BODY_BYTES)

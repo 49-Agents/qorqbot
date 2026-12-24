@@ -30,8 +30,9 @@ class FlareTextTests(unittest.TestCase):
     def test_handoff_separates_explicit_preferences_from_flares(self):
         from qorqut.domains.compaction_handoff import ASK, FILE_DESCRIPTION
         for text in (ASK, FILE_DESCRIPTION):
-            self.assertIn('rule or preference', text)
-            self.assertIn('owner_directive_capture', text)
+            self.assertIn('preference', text)
+            self.assertIn("owner's words", text)
+            self.assertNotIn('owner_directive_capture', text)
             self.assertIn('flare_raise', text)
             self.assertNotIn('experience_observation_file', text)
 
@@ -808,7 +809,8 @@ class CompactionHandoffTests(HandoffCase):
                 run("INSERT INTO flare_observations VALUES('mine',?)", (identity,))
         text = self.opening()["text"]
         self.assertIn("Check the invoice.", text)
-        self.assertIn("owner_directives_list", text)
+        self.assertIn("Follow the instructions and preferences you have now.", text)
+        self.assertNotIn("preferences_list", text)
         self.assertNotIn("DO NOT REPLAY", text)
         self.assertNotIn("RULES THE OWNER STATED", text)
 

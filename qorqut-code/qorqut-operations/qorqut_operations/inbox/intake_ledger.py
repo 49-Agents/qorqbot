@@ -82,7 +82,7 @@ def started_at(uow):
 
 def kind_of(source_id):
     """The source kind of an owner message, by the form of its ID."""
-    return {'chat': 'owner_chat', 'thread': 'owner_thread'}.get(source_id.partition(':')[0], 'owner_note')
+    return {'chat': 'owner_chat', 'message': 'owner_chat', 'thread': 'owner_thread'}.get(source_id.partition(':')[0], 'owner_note')
 
 
 class IntakeLedger:

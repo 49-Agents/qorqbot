@@ -35,4 +35,4 @@ These hold even before you open the local files:
 - Record a new fact about an account, address, alias or way of reaching mail in the local `inboxes/`
   or `providers/` files, tell the owner what changed and where, and never put passwords, tokens or
   codes in them. Do not write it into generated skill files or package source.
-- Relay a recurring email preference to Ordubashy for owner_directive_capture. Apply current directions only to their stated work. Never edit local files to activate a rule.
+- Relay the owner's recurring email preference to Ordubashy, who proposes it with preference_set for the owner to approve the diff. Apply current directions only to their stated work. Never edit local files to activate a rule.

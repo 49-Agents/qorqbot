@@ -85,6 +85,17 @@ def is_coordinator(connection, principal_id) -> bool:
                 and profile['profile']['role']['id'] == ORDUBASHY_ROLE)
 
 
+def watched_coordinator(connection, principal_id) -> str | None:
+    """The coordinator whose private reads ``principal_id`` shares: the configured, active coordinator when the caller is
+    the active Watcher, its read-only copy (docs/WATCHER.md §2); None for every other caller, or with no coordinator."""
+    profile = global_profile(connection, principal_id)
+    if not profile or profile['profile']['role']['id'] != WATCHER_ROLE:
+        return None
+    installation = connection.execute("SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()
+    coordinator = installation and installation[0]
+    return coordinator if is_coordinator(connection, coordinator) else None
+
+
 def global_agent_ids(connection) -> list[str]:
     return [row["agent_id"] for row in connection.execute(
         _GLOBAL_PROFILES + " WHERE a.status='active' ORDER BY a.agent_id")
@@ -96,4 +107,4 @@ def effective_project_ids(connection, agent_id) -> frozenset:
 
 
 __all__ = ["REPEATABLE_GLOBAL_ROLES", "SUPPORTED_GLOBAL_ROLES", "current_global_data", "current_global_row", "effective_project_ids",
-           "global_agent_ids", "global_profile", "is_global_agent", "is_coordinator"]
+           "global_agent_ids", "global_profile", "is_global_agent", "is_coordinator", "watched_coordinator"]

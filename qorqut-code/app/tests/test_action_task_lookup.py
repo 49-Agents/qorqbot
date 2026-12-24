@@ -167,7 +167,7 @@ class ActionTaskLookupTests(Harness):
         def stage(context, descriptor, plan, options, uow):
             staged.append(plan)
             return OperationResult(context.request_id, 'signoff_required', signoff={'id': str(uuid4())})
-        self.app.signoffs = NS(stage=stage)
+        self.app.signoffs = NS(stage=stage, void_outdated_by=lambda plan, uow: ())
         result = self.record(task_id=task['id'])
         self.assertEqual(result.status, 'signoff_required', result.to_dict())
         plan = staged[0]

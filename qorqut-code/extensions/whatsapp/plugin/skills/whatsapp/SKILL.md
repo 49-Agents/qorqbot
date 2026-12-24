@@ -34,8 +34,9 @@ quoting or acting on it. Use `full_text=true` to read a whole page in full. If t
   when every returned chat was read, and the new review time is saved in your private working notes only then.
 - **The right chat.** For a repeated check, use the `chat_id` recorded on the Task, and record it there once it is
   confirmed. `chats` with a `query` searches stored chat names and ids only, so a group without a subject never matches.
-  When nothing matches, page through `chats` without a query, or search `messages` for words from an earlier exchange.
-  A group named in an old note, or one that shares a member, is not proof. If it is still unclear, ask the owner.
+  When nothing matches, `near_spellings` names chats whose names are only spelled alike: check that it is the person meant
+  before you use the id. Otherwise page through `chats` without a query, or search `messages` for words from an earlier
+  exchange. A group named in an old note, or one that shares a member, is not proof. If it is still unclear, ask the owner.
 - **The right person.** In a group, `sender_name` is the name the sender chose, sometimes a single letter. Before you
   name someone on a Task, timeline or card, match `sender` to an id already confirmed for that person, or to the `id`
   or `aliases` of their direct chat, and record a newly confirmed id on the Task. Without a match, write "unknown
