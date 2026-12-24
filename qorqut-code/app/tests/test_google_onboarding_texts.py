@@ -30,8 +30,8 @@ class ConnectToolsTextTest(unittest.TestCase):
 
     def test_the_browser_path_stays_for_the_other_services(self):
         text = flat(CONNECT_TOOLS)
-        self.assertIn("The agent browser is the default path and works with both Claude Code and Codex", text)
-        self.assertIn("Browser tab", text)        # where the owner signs in, unchanged
+        self.assertIn("This website setup opens Shared Chrome from Claude Code or Codex", text)
+        self.assertIn("your Browser view", text)
         self.assertIn("password or code", text)   # still the fallback, and only that
         self.assertIn("`whatsapp_setup` with `start`", text)
 

@@ -20,10 +20,12 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import termios
 import threading
 import time
@@ -238,11 +240,14 @@ def keys() -> list[str]:
 # ------------------------------------------------------------------ tmux sessions
 #
 # The tmux server is started (by the first `new-session`) under the dashboard's cleaned
-# environment only. A project's `.env` reaches its session through `new-session -e K=V` (session
-# scope): the server's global environment never holds a project secret, so nothing leaks between
-# projects. `-e` puts the values in the argv of `new-session -d`, a process that exits within
-# milliseconds; the long-lived `attach-session` client carries no secrets. An already-running
-# session keeps the env it was created with: a changed `.env` needs `kill-session` + a fresh open.
+# environment only. A project's `.env` reaches its session as that session's own process
+# environment: the server's global environment never holds a project secret, so nothing leaks
+# between projects. Secrets are NEVER passed as `new-session -e K=V`: the first `new-session` on a
+# socket turns into the long-lived tmux server and keeps its whole command line, so `ps` would show
+# every secret for as long as the server runs. They go through a private (0600) file that the
+# session's own start command sources and deletes (`_with_private_env`); no command line holds a
+# value. An already-running session keeps the env it was created with: a changed `.env` needs
+# `kill-session` + a fresh open.
 #
 # Server options come from a config file passed with `-f` (read when the server starts): no status
 # bar and no prefix key (the terminal is transparent, Ctrl-B reaches the shell), tmux-256color
@@ -346,6 +351,39 @@ def submit_input(session: str, text: str) -> None:
         raise
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_LOADER = 'set -a; . "$1" || exit 1; rm -f -- "$1"; set +a; shift; exec "$@"'
+
+
+def _with_private_env(env: dict, cmd: list[str]) -> tuple[list[str], str]:
+    """Wrap `cmd` so it starts with `env` in its environment, without a value on any command line.
+
+    The values are written to a new 0600 file (unpredictable name, owner only); the wrapper
+    sources it, deletes it, then execs `cmd`. Returns (wrapped command, file path). The caller
+    removes the file if the session was not created; otherwise the wrapper already has."""
+    lines = []
+    for key, value in env.items():
+        if not _ENV_NAME.fullmatch(str(key)):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        lines.append(f"{key}={shlex.quote(str(value))}\n")
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    fd, path = tempfile.mkstemp(prefix="qorqut-env-", dir=base if base and os.path.isdir(base) else None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("".join(lines))
+    except BaseException:
+        _remove_quietly(path)
+        raise
+    return ["/bin/sh", "-c", _ENV_LOADER, "sh", path, *cmd], path
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def ensure_session(name: str, cmd: list[str], cwd: str, env: dict | None = None,
                    cols: int = 120, rows: int = 32) -> bool:
     """Create the session running `cmd` in `cwd` unless it exists. `env` is session-scoped.
@@ -354,8 +392,6 @@ def ensure_session(name: str, cmd: list[str], cwd: str, env: dict | None = None,
     if session_alive(name):
         return False
     args = ["new-session", "-d", "-s", name, "-c", cwd, "-x", str(cols), "-y", str(rows)]
-    for k, v in (env or {}).items():
-        args += ["-e", f"{k}={v}"]
     # tmux may predate an app restart and retain the old app HOME/config.
     # Restore the invoking user's paths in the child itself, including unsets.
     # Explicit per-session Settings still take precedence. Keep TMUX_TMPDIR
@@ -371,7 +407,17 @@ def ensure_session(name: str, cmd: list[str], cwd: str, env: dict | None = None,
             values.append(f"{key}={value}")
     if native:
         cmd = ["/usr/bin/env", *unset, *values, *cmd]
-    rc, out = tmux(*args, "--", *cmd)
+    env_file = None
+    if env:
+        cmd, env_file = _with_private_env(env, cmd)
+    try:
+        rc, out = tmux(*args, "--", *cmd)
+    except BaseException:
+        if env_file:
+            _remove_quietly(env_file)
+        raise
+    if rc and env_file:
+        _remove_quietly(env_file)  # no session started, so nothing will source and delete it
     if rc and "duplicate session" not in out:
         raise RuntimeError(f"tmux new-session failed: {out.strip()}")
     if rc == 0:

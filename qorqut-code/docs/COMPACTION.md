@@ -14,7 +14,7 @@ Paths are relative to `qorqut-code/app/qorqut/` unless they say otherwise.
 
 | Kind of context | What happens to it |
 |---|---|
-| Instructions (role, rules, plugins) | Not carried. The fresh session's own role command loads them again. |
+| Instructions (role, rules, plugins) | Not carried. The fresh session's start file (`AGENTS.md`) loads them again. |
 | Skills and tool results read along the way | Not carried. The agent reads them again if it needs them. |
 | Operational state (Tasks, Signoffs, Actions) | Not copied. The handoff names the Task that holds each piece of work. |
 | The owner's messages | Quoted in their exact words from the records, each with a status the agent gave it. An agent gets the messages the owner sent to it; Ordubashy also gets the private owner threads. |
@@ -62,8 +62,7 @@ not running is never read, started or woken.
 3. **Stop.** After the filing the controller waits for the turn to end. A turn
    that goes on for two minutes is interrupted.
 4. **Replace.** `SessionOpener.replace` closes the host and starts a fresh
-   conversation, whose host sends the role command; the opening is its next
-   message. Both happen under the agent's one open at a time, so no other input
+   conversation whose first message is the opening. Both happen under the agent's one open at a time, so no other input
    can open the agent in between and resume the closed conversation. The
    opening is written after the close, so an owner message that reached the
    closing conversation is in it.
@@ -196,10 +195,6 @@ moved by 10,000 tokens, as the Claude Code driver does, so a long turn is asked
 for its handoff when it crosses the limit and not when it ends. Every Codex
 session is also started with `-c project_doc_max_bytes=1048576`: Codex otherwise
 stops reading the instruction file at 32 KiB without saying so.
-
-In a Codex conversation the role command the host sends (`$role`) is a command
-entry in Chat, as `/role` is in a Claude Code conversation: shown, never one of
-the owner's messages, so it is not listed in a handoff.
 
 The last messages come from the client's own file: the Claude Code transcript or
 the Codex rollout (`response_item` messages, tool calls and their outputs).

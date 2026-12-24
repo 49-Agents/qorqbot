@@ -168,10 +168,14 @@ class EffectiveClient(base.Fixture):
 class ClientTable(base.Fixture):
     def test_the_entries(self):
         self.assertEqual(clients.CLIENTS, ("claude", "codex"))
-        self.assertEqual((clients.driver("claude"), clients.receipt_client("claude"), clients.role_command("claude")),
-                         ("qorqut.managed_runtime.claude_driver:ClaudeSession", "claude", "/role"))
-        self.assertEqual((clients.driver("codex"), clients.receipt_client("codex"), clients.role_command("codex")),
-                         ("qorqut.managed_runtime.codex_driver:CodexSession", "codex", "$role"))
+        self.assertEqual((clients.driver("claude"), clients.receipt_client("claude")),
+                         ("qorqut.managed_runtime.claude_driver:ClaudeSession", "claude"))
+        self.assertEqual((clients.driver("codex"), clients.receipt_client("codex")),
+                         ("qorqut.managed_runtime.codex_driver:CodexSession", "codex"))
+        # No client has a first message of its own: nothing in the table names a role command.
+        for client in clients.CLIENTS:
+            self.assertNotIn("role", clients.entry(client))
+        self.assertFalse(hasattr(clients, "role_command"))
         self.assertEqual((clients.by_provider("claude"), clients.by_provider("codex"), clients.by_provider("gemini")),
                          ("claude", "codex", None))
         self.assertEqual((clients.runtime_client("claude-code"), clients.runtime_client("codex"), clients.runtime_client(None)),
@@ -274,8 +278,9 @@ class ManagerLaunch(base.ManagerFixture):
         self.open()
         spec = self.spec()
         self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
-        self.assertEqual((spec["client"], spec["driver"], spec["send_role"], spec["permission_mode"]),
-                         ("claude", "qorqut.managed_runtime.claude_driver:ClaudeSession", "/role", "deny"))
+        self.assertEqual((spec["client"], spec["driver"], spec["permission_mode"]),
+                         ("claude", "qorqut.managed_runtime.claude_driver:ClaudeSession", "deny"))
+        self.assertNotIn("send_role", spec)
         self.assertEqual((spec["model"], spec["effort"]), (None, None))
 
     def test_allow_rules_of_the_prepared_settings_reach_the_command_line(self):
@@ -325,10 +330,11 @@ class ManagerLaunch(base.ManagerFixture):
         self.open()
         self.assertEqual(self.spec()["permission_mode"], "bypass")
 
-    def test_a_resumed_session_gets_no_role_command(self):
+    def test_a_resumed_session_is_launched_on_its_own_id_and_with_no_role_command(self):
         self.resume = base.SESSION
         self.open()
-        self.assertIs(self.spec()["send_role"], False)
+        self.assertEqual(self.spec()["resume_session_id"], base.SESSION)
+        self.assertNotIn("send_role", self.spec())
 
     def test_the_first_successful_open_stores_the_client_used(self):
         self.assertIsNone(options.read(self.paths, AGENT).client)
@@ -355,8 +361,9 @@ class ManagerLaunch(base.ManagerFixture):
         with mock.patch.object(hosts.ManagedRuntime, "_resume_id", return_value=None) as resume:
             self.manager.ensure_open(base.PROFILE, 30)
         spec = self.spec()
-        self.assertEqual((spec["client"], spec["driver"], spec["send_role"], spec["model"], spec["effort"]),
-                         ("codex", "qorqut.managed_runtime.codex_driver:CodexSession", "$role", "gpt-x", "high"))
+        self.assertEqual((spec["client"], spec["driver"], spec["model"], spec["effort"]),
+                         ("codex", "qorqut.managed_runtime.codex_driver:CodexSession", "gpt-x", "high"))
+        self.assertNotIn("send_role", spec)
         self.assertEqual(spec["permission_mode"], "deny")
         self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576", "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
         self.assertEqual(spec["ready_seconds"], 0)
@@ -394,7 +401,8 @@ class ManagerLaunch(base.ManagerFixture):
         (self.workspace / ".codex/config.toml").write_text('default_permissions = ":danger-full-access"\n')
         self.open(client="codex")
         spec = self.spec()
-        self.assertEqual((spec["client"], spec["permission_mode"], spec["send_role"]), ("codex", "bypass", "$role"))
+        self.assertEqual((spec["client"], spec["permission_mode"]), ("codex", "bypass"))
+        self.assertNotIn("send_role", spec)
         self.assertIn("--bypass-permissions", spec["args"])
         self.assertNotIn("--settings", spec["args"], "the Claude settings file is a Claude flag")
 

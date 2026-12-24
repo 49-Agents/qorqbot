@@ -53,10 +53,6 @@ def guidance(*, agentic_view):
     return "\n" + render(agentic_view, "whatsapp", "qorqut_whatsapp/guidance.md") + "\n"
 
 
-def orientation(prepared, ordubashy, **_):
-    return "" if prepared else "\nWhatsApp is not linked. When the owner asks for it, set it up with whatsapp_setup.\n"
-
-
 class WhatsApp(Extension):
     id = "whatsapp"
 
@@ -83,7 +79,7 @@ class WhatsApp(Extension):
 
     def native_connections(self):
         return (NativeConnection(binding.NAME, binding.NAME, status, entry, lambda *_: {},
-            orientation, guidance, roles=("ordubashy",), tools=tuple(binding.TOOLS), require_new_binding=True),)
+            lambda *_, **__: "", guidance, roles=("ordubashy",), tools=tuple(binding.TOOLS), require_new_binding=True),)
 
     def assets(self):
         return Assets(Path(__file__).parent / "assets", scripts=("whatsapp.js",), styles=("whatsapp.css",))

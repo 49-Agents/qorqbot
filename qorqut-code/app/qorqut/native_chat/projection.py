@@ -40,7 +40,6 @@ import json
 import re
 from typing import Any, Callable, Iterable, Iterator
 
-from qorqut.managed_runtime import clients
 from qorqut.transcript_provenance import is_compaction
 
 from . import references as user_input
@@ -530,8 +529,6 @@ class Projector:
                 return Result()
             if inner == "user_message":
                 text = payload.get("message") or ""
-                if self._codex_role(text):
-                    return self._codex_command((KIND_RAW, f"{record.offset}#0"), text, value, record)
                 state.turn_open, state.turn_done, state.candidate = True, False, None
                 return self._user((KIND_RAW, f"{record.offset}#0"), text, value, record)
             if inner == "item_completed":
@@ -540,8 +537,6 @@ class Projector:
                     native = item.get("id") if isinstance(item.get("id"), str) and item.get("id") else None
                     identity = (KIND_NATIVE, native) if native else (KIND_RAW, f"{record.offset}#0")
                     text = text_blocks(item.get("content"))
-                    if self._codex_role(text):
-                        return self._codex_command(identity, text, value, record)
                     state.turn_open, state.turn_done, state.candidate = True, False, None
                     return self._user(identity, text, value, record)
                 thread = payload.get("thread_id")
@@ -578,17 +573,6 @@ class Projector:
                                    "timestamp": _timestamp(value), "preview": text.strip()[:240]}
             return Result(entry=entry, completion=completion)
         return Result()
-
-    @staticmethod
-    def _codex_role(text) -> bool:
-        """The role command the host sends at the start of every fresh Codex conversation (``$role``), and nothing else."""
-        return isinstance(text, str) and text.strip() == clients.role_command(clients.CODEX)
-
-    @staticmethod
-    def _codex_command(identity, text, value, record) -> Result:
-        """Codex's role command as Claude Code's ``/role`` is shown: a command entry, not a turn; no turn state changes."""
-        return Result(entry=replace(_user_entry(identity[0], identity[1], text.strip(), value, record.offset, record.length),
-                                    command=True))
 
     def _codex_turn_end(self, payload: dict, value: dict, record) -> Result:
         state = self.state

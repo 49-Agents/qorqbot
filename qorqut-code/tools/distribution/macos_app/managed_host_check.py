@@ -101,7 +101,7 @@ class Scenario:
 
     def spec(self):
         return {"agent_id": self.agent_id, "folder": str(self.workspace), "executable": self.executable, "args": [], "env": self.env,
-                "resume_session_id": None, "send_role": False, "idle_seconds": self.idle_seconds}
+                "resume_session_id": None, "idle_seconds": self.idle_seconds}
 
 
 def processes_matching(markers):

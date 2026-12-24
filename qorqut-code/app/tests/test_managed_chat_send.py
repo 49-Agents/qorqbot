@@ -93,7 +93,7 @@ class FakeManaged:
         self.view = dict(CLOSED_VIEW)
         self.running = False
         self.opened, self.on_open, self.open_error = [], None, None
-        self.open_options, self.role_pending = [], False
+        self.open_options = []
         self.first, self.on_first, self.first_error = [], None, None
         self.holds, self.hold_error, self.live = [], None, None
         self.host, self.host_error = None, None
@@ -131,7 +131,7 @@ class FakeManaged:
             raise self.open_error
         if self.on_open is not None:
             self.on_open()
-        return {"agent_id": profile["agent_id"], "state": "ready", "role_pending": self.role_pending}
+        return {"agent_id": profile["agent_id"], "state": "ready"}
 
     first_message_uuid = staticmethod(ManagedRuntime.first_message_uuid)
 
@@ -491,42 +491,32 @@ class OpenFlowTests(ChatCase):
     # ----- the first message of a session --------------------------------------------------------------------------------
 
     def test_a_resumed_session_binds_only_once_the_owners_message_is_delivered_to_the_host(self):
-        """No ``/role`` is sent on a resume and nothing announces the session until a message arrives: the owner's message is
-        handed to the host with a uuid derived from the request, and the session binds after it."""
+        """Nothing announces the session until a message arrives: the owner's message is handed to the host with a uuid derived
+        from the request, and the session binds after it."""
         self.managed.on_open = None
         self.managed.on_first = self.bring_up
         result = self.chat.send(OWNER, AGENT, "carry on", "key-0000041")
         self.assertEqual(self.managed.first, [(AGENT, "carry on", ManagedRuntime.first_message_uuid(AGENT, "key-0000041", "carry on"))])
         self.assertEqual((result["created"], result["input"]["state"], self.inputs()), (True, STATE_WAITING, 1))
 
-    def test_a_fresh_session_that_binds_from_its_role_prompt_is_not_sent_the_message_twice(self):
-        self.managed.role_pending = True
-        self.managed.on_open = None
-        reads = []
-        original = self.probe._marker_reader
-
-        def marker_reader(profile):
-            reads.append(1)
-            if len(reads) == 3:
-                self.bring_up()  # the role prompt was taken up: Claude announced its session
-            return original(profile)
-        self.probe._marker_reader = marker_reader
-        with mock.patch.object(chat_module, "ROLE_GRACE_SECONDS", 5.0):
-            self.chat.send(OWNER, AGENT, "hello", "key-0000042")
-        self.assertEqual(self.managed.first, [])
-
-    def test_a_fresh_session_whose_role_prompt_was_blocked_is_given_the_message_after_the_grace_instead_of_waiting_forever(self):
-        """A hook-blocked prompt writes no transcript record and announces nothing: the binding would never come. After
-        ``ROLE_GRACE_SECONDS`` the owner's message itself is delivered."""
-        self.managed.role_pending = True
+    def first_message_at_once(self, key, new_conversation):
+        """The host sends a fresh session nothing of its own, so there is nothing to wait for: the message is handed to the host
+        before the opener's first pause."""
         self.managed.on_open = None
         self.managed.on_first = self.bring_up
-        started = time.monotonic()
-        with mock.patch.object(chat_module, "ROLE_GRACE_SECONDS", 0.15):
-            result = self.chat.send(OWNER, AGENT, "hello", "key-0000043")
-        self.assertGreaterEqual(time.monotonic() - started, 0.15)
-        self.assertEqual(len(self.managed.first), 1)
-        self.assertEqual((result["created"], self.inputs()), (True, 1))
+        slept = []
+        self.chat.opener._sleep = lambda seconds: slept.append(len(self.managed.first))
+        result = self.chat.send(OWNER, AGENT, "hello", key, new_conversation=new_conversation)
+        self.assertEqual(self.managed.first, [(AGENT, "hello", ManagedRuntime.first_message_uuid(AGENT, key, "hello"))])
+        self.assertEqual(slept[:1] or [1], [1], "no pause came before the message was handed to the host")
+        self.assertTrue(result["created"])
+        self.assertFalse(hasattr(chat_module, "ROLE_GRACE_SECONDS"))
+
+    def test_a_session_is_given_the_owners_message_at_once_with_no_grace_wait(self):
+        self.first_message_at_once("key-0000043", False)
+
+    def test_a_new_conversation_is_given_the_owners_message_at_once_with_no_grace_wait(self):
+        self.first_message_at_once("key-0000047", True)
 
     def test_a_host_that_cannot_take_the_first_message_is_a_refusal_not_a_hang(self):
         self.managed.on_open = None

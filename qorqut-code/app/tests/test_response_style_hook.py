@@ -59,16 +59,43 @@ class ResponseStyleHookTests(unittest.TestCase):
                     'additionalContext': self.reminder})
                 self.assertIsNone(receipt)
 
-    def test_refresh_delivers_reminder_last_and_preserves_configuration_hash(self):
+    def test_coordinator_notices_skip_owner_reminders_without_suppressing_refresh(self):
+        self.cached_receipt()
+        self.registration['operational_intake_enabled'] = True
+        self.response['context_reads_available'] = True
+        for runtime in ('codex', 'claude-code'):
+            for prompt in ('<qorqut-system-input id="abcdefgh" type="inbox_nudge">\nPending\n</qorqut-system-input>',
+                           '<qorqut-handoff-request>File the handoff</qorqut-handoff-request>',
+                           '<qorqut-handoff>Resume open work</qorqut-handoff>'):
+                with self.subTest(runtime=runtime, prompt=prompt):
+                    output, receipt, _ = self.deliver(runtime, prompt=prompt)
+                    self.assertEqual(output, {})
+                    self.assertIsNone(receipt)
+            output, _, _ = self.deliver(runtime, prompt='What is due today?')
+            text = output['hookSpecificOutput']['additionalContext']
+            for rule in (self.instructions.render('operational-intake'), 'context_find', self.reminder):
+                self.assertIn(rule, text)
+        # A refresh is recorded but delivers no rules, context or skills: those reach the next conversation through AGENTS.md.
+        self.response['refresh_required'] = True
+        output, receipt, _ = self.deliver('codex', prompt='<qorqut-handoff-request>File the handoff</qorqut-handoff-request>')
+        self.assertEqual(output, {})
+        self.assertIsNotNone(receipt)
+
+    def test_a_role_command_is_an_ordinary_owner_prompt_now(self):
+        self.cached_receipt()
+        self.registration['operational_intake_enabled'] = True
+        for runtime, prompt in (('codex', '$role'), ('claude-code', '/role')):
+            with self.subTest(runtime=runtime):
+                output, _, _ = self.deliver(runtime, prompt=prompt)
+                self.assertIn(self.instructions.render('operational-intake'), output['hookSpecificOutput']['additionalContext'])
+
+    def test_refresh_delivers_only_the_reminder_and_preserves_configuration_hash(self):
         self.cached_receipt()
         self.response['refresh_required'] = True
         for runtime in ('claude-code', 'codex'):
             with self.subTest(runtime=runtime):
                 output, receipt, _ = self.deliver(runtime)
-                text = output['hookSpecificOutput']['additionalContext']
-                self.assertTrue(text.startswith('Mandatory instructions.'))
-                self.assertTrue(text.endswith(self.reminder))
-                self.assertEqual(text.count(self.reminder), 1)
+                self.assertEqual(output['hookSpecificOutput']['additionalContext'], self.reminder)
                 self.assertEqual(receipt['bundle_hash'], content_hash(b'Mandatory instructions.'))
 
     def test_startup_and_compaction_do_not_add_prompt_reminder(self):
@@ -79,35 +106,28 @@ class ResponseStyleHookTests(unittest.TestCase):
                     self.assertNotIn(self.reminder, output['hookSpecificOutput']['additionalContext'])
                     self.assertIsNotNone(receipt)
 
-    @mock.patch('qorqut.bootstrap.claude_session.BOOTSTRAP_BUDGET', MAX_CONTEXT_CHARACTERS)
-    def test_reminder_has_space_before_optional_briefing_and_environment(self):
-        reminder = self.reminder
-        mandatory = 'x' * (MAX_CONTEXT_CHARACTERS - len(reminder) - 2)
+    def test_a_context_at_the_budget_never_reaches_the_hook_output(self):
+        mandatory = 'x' * MAX_CONTEXT_CHARACTERS
         self.response['mandatory_context'] = mandatory
         self.response['work_briefing'] = {'rendered': 'Optional briefing.', 'compact': True}
-        output, receipt, _ = self.deliver('codex')
-        self.assertEqual(output['hookSpecificOutput']['additionalContext'], mandatory + '\n\n' + reminder)
-        self.assertIsNone(receipt['briefing_hash'])
-        # Claude Code shows at most 10,000 characters of hook output: the same text goes to a file the model is told
-        # to read, and the reminder stays last in what it sees.
-        output, receipt, _ = self.deliver('claude-code')
-        text = output['hookSpecificOutput']['additionalContext']
-        self.assertTrue(text.endswith(reminder))
-        self.assertLessEqual(len(text), 10_000)
-        self.assertEqual((self.root / '.qorqut/startup-context.md').read_text(), mandatory + '\n\n' + reminder)
-        self.assertIsNone(receipt['briefing_hash'])
+        for runtime in ('claude-code', 'codex'):
+            with self.subTest(runtime=runtime):
+                output, receipt, _ = self.deliver(runtime, 'SessionStart', source='startup')
+                self.assertNotIn('xxxx', output['hookSpecificOutput']['additionalContext'])
+                self.assertNotIn('Optional briefing.', output['hookSpecificOutput']['additionalContext'])
+                self.assertLessEqual(len(output['hookSpecificOutput']['additionalContext']), 10_000)
+                self.assertEqual(receipt['bundle_hash'], content_hash(mandatory.encode()))
+                self.assertNotIn('briefing_hash', receipt)
 
-    def test_cached_prompt_preserves_operational_skills(self):
+    def test_cached_prompt_keeps_the_operational_intake_reminder(self):
         self.cached_receipt()
         self.registration['operational_intake_enabled'] = True
-        with mock.patch('qorqut.bootstrap.always_skills.handle', return_value={
-                'hookSpecificOutput': {'additionalContext': 'Operational skills.'}}):
-            for runtime in ('claude-code', 'codex'):
-                with self.subTest(runtime=runtime):
-                    output, receipt, _ = self.deliver(runtime)
-                    self.assertEqual(output['hookSpecificOutput']['additionalContext'],
-                                     'Operational skills.\n\n' + self.reminder)
-                    self.assertIsNone(receipt)
+        intake = self.instructions.render('operational-intake')
+        for runtime in ('claude-code', 'codex'):
+            with self.subTest(runtime=runtime):
+                output, receipt, _ = self.deliver(runtime)
+                self.assertEqual(output['hookSpecificOutput']['additionalContext'], intake + '\n\n' + self.reminder)
+                self.assertIsNone(receipt)
 
     def test_oversized_reminder_is_rejected_before_cached_return(self):
         self.cached_receipt()

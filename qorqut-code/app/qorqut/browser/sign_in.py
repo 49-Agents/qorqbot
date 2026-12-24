@@ -172,15 +172,15 @@ def open_in_live_view(runtime, principal_id, site, url):
                     "title": page.get("title", ""), "url": page.get("url", url),
                     "next": f"{site}'s sign-in page is open in a new tab of the Shared browser. Ask the owner to sign in there with a browser-action Signoff: signoffs_input_create with "
                             "form kind browser_action, selection_mode none, tab set to this reference's id, an explanation of "
-                            "what to do in the page, and source naming the Task that waits. Every agent uses this browser, so "
-                            "all of them get the sign-in. When the owner answers Done, open the site in your browser and check "
+                            "what to do in the page, and source naming the Task that waits. Agents using Shared Chrome share this sign-in. "
+                            "When the owner answers Done, open the site in Shared Chrome and check "
                             "that the account is signed in; if they could not, read their note, and ask for the password or code "
                             "only if they cannot use the tab."}
     return {"opened": site, "where": "live_view", "agent": name,
             "next": f"{site}'s sign-in page is open in the Shared browser. Tell the owner to open "
-                    f"{name}'s Browser tab in the dashboard (the {site} page, if another is shown) and sign in there "
-                    "themselves. Every agent uses this browser, so all of them have the sign-in. Qorqbot cannot see when they "
-                    "are done: wait until they say so, then open the site in your browser and check that the account is signed "
+                    f"{name}'s Browser view in the dashboard and sign in on the {site} page. "
+                    "Agents using Shared Chrome share this sign-in. Qorqbot cannot see when they are done: wait until they say so, "
+                    "then open the site in Shared Chrome and check that the account is signed "
                     "in. If they cannot use the live view, ask for the password or code instead."}
 
 

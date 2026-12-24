@@ -31,7 +31,6 @@ from qorqut.extension_package import package_id as extension_package_id
 from qorqut.composition.locations import agent_workspace, project_code, project_root
 from qorqut.inbox.defaults import legacy_inbox_skill
 from qorqut.instance_paths import InstancePaths
-from . import role_workflow
 
 # Active workers an agent may create without the owner's approval, counted in total.
 FREE_WORKERS = 3
@@ -251,6 +250,34 @@ class SnapshotReuse:
         with self._mutex:
             if self._record is None or self._record[2] <= at:
                 self._record = (revision, marker, at)
+
+
+def start_briefing(resolver, principal: Principal, data: dict) -> dict:
+    """The live evidence a start carries beside the mandatory context: the startup inventory, and for Ordubashy the team's
+    current work and the management intake. ``rendered`` is the text, within the room the mandatory context leaves.
+    ``resolver`` is the resolver whose readers (``startup_context``, ``activity``, ``management``) compose it."""
+    startup = getattr(resolver, 'startup_context', None)
+    briefing = startup.bootstrap(principal, data) if startup else resolver.briefing(principal, data)
+    activity = getattr(resolver, 'activity', None)
+    if not activity:
+        return briefing
+    team = activity.startup(principal, data)
+    management = getattr(resolver, 'management', None)
+    if management:
+        intake = management.startup(principal, data)
+        if intake: team = (team+'\n\n'+intake).strip()
+    if not team:
+        return briefing
+    # Existing container helpers already render work_briefing.
+    # Keep the summary usable without replacing their running image.
+    rendered = briefing.get('rendered', '') + '\n\n' + team
+    reserve = MAX_CONTEXT_CHARACTERS - len(data['mandatory_context']['rendered']) - 2048
+    if len(rendered) > reserve:
+        rendered = 'Before work, call agent_context_get(inventory=true) and follow next_cursor.\n\n' + team
+    if len(rendered) > reserve:
+        rendered = 'Before work, finish agent_context_get(inventory=true) and agents_activity_list continuation pages.'
+    return {**briefing, 'rendered': rendered, 'character_count': len(rendered),
+            'bundle_hash': content_hash(rendered.encode())}
 
 
 class AgentConfigResolver:
@@ -715,27 +742,34 @@ class AgentConfigResolver:
 
         return view.consistent(read)
 
-    def managed_skills(self, profile, *, selection, in_effect=()):
+    def managed_skills(self, profile, *, selection, in_effect=(), available_operations=()):
         """Current instruction bodies with the immutable native names and grants. ``in_effect`` is what
         ``ExtensionRegistry.in_effect`` gave for the agent in the read that composed its configuration."""
         view = self.require_agentic_view()
         if isinstance(profile, Mapping):
             profile = AgentProfile(profile)
 
+        from .operational_delegation import supports_durable_delegation_version
+        role_pin = profile.data["role"]
+        legacy_delegation = (
+            supports_durable_delegation_version(role_pin["version"], role_pin["id"])
+            and "manage_delegated_assignments" in profile.scope.global_capabilities
+            and bool({"delegated_assignments_create", "delegated_assignments_list"} & set(available_operations))
+        )
+
         def read():
             metadata, bodies = [], {}
-            for workflow in (role_workflow, cleanup_workflow):
-                item = workflow.skill_metadata(agentic_view=view)
-                content = workflow.skill_files(agentic_view=view)
-                if workflow is role_workflow and profile.data["role"]["id"] == "ordubashy":
-                    content = {"SKILL.md": role_workflow.for_ordubashy(content["SKILL.md"].decode("utf-8")).encode("utf-8")}
-                item = {**item, "materialization_hash": files_digest(content)}
-                metadata.append(item)
-                bodies[item["name"]] = content
+            item = cleanup_workflow.skill_metadata(agentic_view=view)
+            content = cleanup_workflow.skill_files(agentic_view=view)
+            metadata.append({**item, "materialization_hash": files_digest(content)})
+            bodies[item["name"]] = content
             from qorqut.bootstrap import email_guidance
             for package in self.packages_for_profile(profile):
                 for skill in package.skills:
                     if legacy_inbox_skill(package.kind, skill):
+                        continue
+                    if (package.kind == "role" and skill["id"] == "operations-delegation"
+                            and not legacy_delegation):
                         continue
                     if email_guidance.is_package(package):
                         content = email_guidance.skill_files(package, self.paths, agentic_view=view)
@@ -828,17 +862,19 @@ class AgentConfigResolver:
         in_effect = snapshot["extensions"]
         selection = view.selection(profile, project_id=snapshot["project"]["id"] if snapshot["project"] else None,
                                    in_effect=in_effect)
-        skills, _ = self.managed_skills(profile, selection=selection, in_effect=in_effect)
         native_guidance_digest = self.native_guidance_digest(profile.to_dict())
         config_id = "sha256:" + canonical_hash({"fingerprint": snapshot["fingerprint"],
                                                "native_guidance_digest": native_guidance_digest})
         tools = effective_tool_policy(profile, role, self.registry, packages=packages, contract=contract_tools_in_effect(
             getattr(self, "extensions", None), profile, in_effect=in_effect))
         tools = view.tool_instructions().metadata(tools)
+        available_operations = frozenset(tool["canonical_operation"] for tool in tools if tool["available"])
+        skills, _ = self.managed_skills(profile, selection=selection, in_effect=in_effect,
+                                        available_operations=available_operations)
         mandatory = compose_context(profile, role, sources, effective_config_id=config_id,
             workspace=snapshot["row"]["workspace"], project=snapshot["project"],
             allowed_projects=tuple(snapshot["projects"]), owner_name=snapshot["owner_name"],
-            available_operations=frozenset(tool["canonical_operation"] for tool in tools if tool["available"]),
+            available_operations=available_operations,
             context_home=context_home, agentic_view=view, code_workspace=self.code_workspace(snapshot["project"]), extension_guidance=tuple(
                 callback(view) for callback in dict.fromkeys(
                     callback for name, callback in getattr(self.registry, "extension_operation_guidance", {}).items()
@@ -951,6 +987,10 @@ class AgentConfigResolver:
                     "available": False}
         return builder.build(principal, config)
 
+    def start_briefing(self, principal: Principal, data: dict) -> dict:
+        """The live evidence a start carries beside the mandatory context (see ``start_briefing`` below)."""
+        return start_briefing(self, principal, data)
+
     def bootstrap(self, principal: Principal, *, registration_id: str, session_id: str, event: str,
                   last_effective_config_id: str | None = None, runtime: str = "claude-code") -> dict:
         from qorqut.bootstrap.tool_permissions import preparation_lock
@@ -1021,7 +1061,7 @@ class AgentConfigResolver:
             if repair_error:
                 details.append(repair_error)
             message = "; ".join(details) or "This agent has not been prepared"
-            message += ". Operator action: reprepare this agent from its saved profile. A new conversation or /role cannot repair this configuration"
+            message += ". Operator action: reprepare this agent from its saved profile. A new conversation cannot repair this configuration"
             return {"ready": False, "effective_config_id": config.effective_config_id,
                     "error": {"code": "reprepare_required", "message": message},
                     "preparation": preparation}
@@ -1042,27 +1082,7 @@ class AgentConfigResolver:
             tool["canonical_operation"] for tool in data["tools"] if tool["available"]}
         if event != "prompt" or changed:
             result["mandatory_context"] = data["mandatory_context"]
-            startup = getattr(self, 'startup_context', None)
-            result["work_briefing"] = startup.bootstrap(principal, data) if startup else self.briefing(principal, data)
-            activity = getattr(self, 'activity', None)
-            if activity:
-                team = activity.startup(principal, data)
-                management = getattr(self,'management',None)
-                if management:
-                    intake = management.startup(principal,data)
-                    if intake: team = (team+'\n\n'+intake).strip()
-                if team:
-                    # Existing container helpers already render work_briefing.
-                    # Keep the summary usable without replacing their running image.
-                    briefing = result['work_briefing']
-                    rendered = briefing.get('rendered', '') + '\n\n' + team
-                    reserve = MAX_CONTEXT_CHARACTERS - len(data['mandatory_context']['rendered']) - 2048
-                    if len(rendered) > reserve:
-                        rendered = 'Before work, call agent_context_get(inventory=true) and follow next_cursor.\n\n' + team
-                    if len(rendered) > reserve:
-                        rendered = 'Before work, finish agent_context_get(inventory=true) and agents_activity_list continuation pages.'
-                    result['work_briefing'] = {**briefing, 'rendered': rendered,
-                        'character_count': len(rendered), 'bundle_hash': content_hash(rendered.encode())}
+            result["work_briefing"] = start_briefing(self, principal, data)
         # On every event, prompts included: the hook puts it first at startup and adds it to each prompt, so it reaches
         # the model even when a CLI shows only the start of a long startup context.
         management = getattr(self, 'management', None)
@@ -1072,8 +1092,7 @@ class AgentConfigResolver:
         return result
 
     def record_delivery(self, principal: Principal, *, registration_id: str, session_id: str,
-                        effective_config_id: str, bundle_hash: str, event: str, emitted_at: str,
-                        briefing_hash: str | None = None) -> dict:
+                        effective_config_id: str, bundle_hash: str, event: str, emitted_at: str) -> dict:
         from qorqut_operations.application import Application
         try:
             if datetime.fromisoformat(emitted_at).utcoffset() is None:
@@ -1085,8 +1104,6 @@ class AgentConfigResolver:
             raise DomainError("stale_delivery", "Current configuration changed before the delivery receipt")
         if event not in {"startup", "resume", "clear", "compact", "fork", "prompt"} or not isinstance(session_id, str) or not 1 <= len(session_id) <= 200:
             raise DomainError("validation_error", "Invalid delivery lifecycle or session ID")
-        if briefing_hash is not None and (not isinstance(briefing_hash, str) or len(briefing_hash) > 100):
-            raise DomainError("validation_error", "Invalid briefing hash")
         with self.database.transaction() as uow:
             Application.ensure_writes_open(uow)
             self.profile(principal, connection=uow.connection)
@@ -1094,8 +1111,7 @@ class AgentConfigResolver:
             rows = repository.list(filters={"registration_id": registration_id, "session_id": session_id}, limit=1)
             values = {"registration_id": registration_id, "session_id": session_id, "effective_config_id": effective_config_id,
                       "bundle_hash": bundle_hash, "lifecycle_event": event, "emitted_at": emitted_at,
-                      "metadata_json": {"observed": "hook_emitted", "model_compliance": "not_observed",
-                                        "briefing_hash": briefing_hash}}
+                      "metadata_json": {"observed": "hook_emitted", "model_compliance": "not_observed"}}
             if rows:
                 repository.update(rows[0]["id"], values, expected_revision=rows[0]["revision"])
             else:

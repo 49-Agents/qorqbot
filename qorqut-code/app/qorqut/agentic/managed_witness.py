@@ -196,9 +196,12 @@ class _WitnessInventory(Inventory):
     Files actually present in its witness still undergo the full inventory checks.
     It can also retire an alias the intent used: the replay still resolves it,
     because the retained text is in the witness, not in the installed library.
+    For the same reason it still knows the built-in skills that were retired: the
+    host module that read one was recorded as a composition contract.
     """
 
     include_retired_aliases = True
+    include_retired_builtin_skills = True
 
     def supplier(self, source, path):
         supplier, target = super().supplier(source, path)

@@ -57,7 +57,7 @@ class ShutdownTestCase(unittest.TestCase):
         folder = self.base / ("workspace-" + agent[:8])
         folder.mkdir()
         spec = {"agent_id": agent, "folder": str(folder), "executable": "/usr/bin/claude-fake", "args": [],
-                "env": {"FAKE_LOG": str(self.base / "fake.log")}, "resume_session_id": None, "send_role": False,
+                "env": {"FAKE_LOG": str(self.base / "fake.log")}, "resume_session_id": None,
                 "idle_seconds": 0, "close_seconds": 5, "driver": "test_managed_host:FakeSession"}
         spec.update(changes)
         self.started.append(state)

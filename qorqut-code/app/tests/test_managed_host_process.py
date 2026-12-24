@@ -751,7 +751,9 @@ class LockProbeTest(ManagedTestCase):
             for _ in range(1500):                       # what a starting host does, while the service polls at full speed
                 handle = locks.open_lock(self.state, "probe.lock")
                 try:
-                    if not layout.acquire_lock(handle.descriptor, attempts=20, delay=0.001):
+                    # About a second to get the lock, as the host allows, not 20 ms: on a busy two-core runner a probing
+                    # thread can keep its shared lock for several milliseconds, so a 20 ms window fails by chance.
+                    if not layout.acquire_lock(handle.descriptor, attempts=1000, delay=0.001):
                         failures += 1
                 finally:
                     handle.close()                      # closing the lock file lets go of the lock, as the host does

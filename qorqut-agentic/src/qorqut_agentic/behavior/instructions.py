@@ -22,8 +22,6 @@ TOKEN = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
 ALWAYS_SKILLS = (
     "qorqut-role-chat-references",
     "qorqut-role-owner-input", "qorqut-role-action-recording",
-    "qorqut-plugin-email-management", "qorqut-role-project-tables",
-    "qorqut-qorqbot-guide",
 )
 # Loaded with the always-loaded skills while the owner is new (the FIRST CONVERSATION and FIRST MESSAGE lines).
 FIRST_CONVERSATION_SKILLS = ("qorqut-role-get-set-up",)
@@ -148,7 +146,7 @@ def completion_wrapper(instructions, correction):
 
 
 # Where the texts of extensions that do not fit the room at a point are written in the agent's workspace, one file per
-# point, as the start context that does not fit is written to ``.qorqut/startup-context.md``.
+# point.
 EXTENSION_REST_FILE = ".qorqut/extension-notes-{point}.md"
 
 
@@ -179,7 +177,6 @@ def extension_notes(instructions, own, notes, limit, rest_file, *, separator="\n
             len(shown))
 
 
-DISCOVERY_SKIPPED = ("role",)  # /role is the first message of every conversation: it is loaded, not discovered.
 DISCOVERY_LINE_LIMIT = 220
 DISCOVERY_SECTION_LIMIT = 6000
 DISCOVERY_PHRASE_LIMIT = 160  # A skill's own phrase is under 120; a description's first sentence is cut to this.
@@ -256,35 +253,64 @@ def installed_skills(workspace, runtime):
     return found
 
 
+def skills_in_files(files, runtime="claude-code"):
+    """``[(name, front matter)]`` for every skill whose SKILL.md is among ``files`` (workspace-relative path to bytes, as a
+    preparation holds them before it writes them), by name; the same shape ``installed_skills`` gives for the folders of a
+    workspace. An unreadable SKILL.md is kept with an empty front matter."""
+    root = SKILL_ROOTS[runtime] + "/"
+    found = []
+    for path in sorted(files):
+        name, _, rest = path[len(root):].partition("/") if path.startswith(root) else ("", "", "")
+        if not name or rest != "SKILL.md":
+            continue
+        try:
+            front = skill_front_matter(bytes(files[path]).decode("utf-8")[:20000])
+        except UnicodeError:
+            front = {}
+        found.append((name, front))
+    return found
+
+
+def added_skills(workspace, listed=(), runtimes=("claude-code", "codex")):
+    """``[(name, front matter)]`` for the skill folders already in the workspace that Qorqbot does not manage, each once: a
+    folder of either client's skill directory (the first client named wins) whose SKILL.md reads and has a front matter, and
+    whose name is not one of Qorqbot's own (``qorqut-…``) and not already in ``listed``."""
+    seen = set(listed)
+    found = []
+    for runtime in runtimes:
+        for name, front in installed_skills(workspace, runtime):
+            if front and name not in seen and not name.startswith("qorqut-"):
+                seen.add(name)
+                found.append((name, front))
+    return found
+
+
+def unloaded_skills(skills, loaded=()):
+    """The ``skills`` the "Skills to read first" section lists: all but those loaded in full."""
+    return [(name, front) for name, front in skills if name not in set(loaded)]
+
+
 def discovery_entries(workspace, runtime, loaded=()):
-    """The installed skills the "Skills to read first" section lists: all but ``role`` and those loaded in full."""
-    skipped = set(DISCOVERY_SKIPPED) | set(loaded)
-    return [(name, front) for name, front in installed_skills(workspace, runtime) if name not in skipped]
+    """The installed skills the "Skills to read first" section lists: all but those loaded in full."""
+    return unloaded_skills(installed_skills(workspace, runtime), loaded)
 
 
-def render_skill_discovery(instructions, workspace, runtime, loaded=()):
-    """The "for this kind of work, read this skill first" section: one line for each installed skill that is not loaded in full.
-
-    ``loaded`` names the skills this start already carries in full. The ``role`` skill is never listed. A skill
-    brings its own short phrase as `read_for` in its front matter; without one its line is built from the first
-    sentence of its description. Returns "" when nothing is left to list.
-    """
-    entries = discovery_entries(workspace, runtime, loaded)
+def render_discovery(instructions, entries):
+    """The "for this kind of work, read this skill first" section: one line for each of ``entries`` (``[(name, front
+    matter)]``). A skill brings its own short phrase as `read_for` in its front matter; without one its line is built from
+    the first sentence of its description. The wording is the same for every client. Returns "" when there is nothing to
+    list."""
     if not entries:
         return ""
-    suffix = runtime  # Claude Code reads a skill by name; Codex opens the file, so its lines carry the path.
-    header = instructions.render("skill-discovery-header-" + suffix)
+    header = instructions.render("skill-discovery-header")
 
     def build(phrase_limit):
         lines = []
         for name, front in entries:
-            path = f"{SKILL_ROOTS[runtime]}/{name}/SKILL.md"
             work = front.get("read_for") or _first_sentence(front.get("description", "")) or "Work this skill covers"
             room = phrase_limit
             for _ in range(200):
-                where = {"PATH": path} if runtime == "codex" else {}
-                line = instructions.render("skill-discovery-line-" + suffix, WORK=_shorten(work, room),
-                                           NAME=name, **where)
+                line = instructions.render("skill-discovery-line", WORK=_shorten(work, room), NAME=name)
                 over = len(line) - DISCOVERY_LINE_LIMIT
                 if over <= 0 or room <= 8:
                     break
@@ -300,29 +326,59 @@ def render_skill_discovery(instructions, workspace, runtime, loaded=()):
     return section
 
 
-def render_skills(instructions, workspace, runtime, limit=SKILL_BUDGET, extra=()):
-    root = Path(workspace) / SKILL_ROOTS[runtime]
+def render_skill_discovery(instructions, workspace, runtime, loaded=()):
+    """The discovery section for the skills installed in a workspace folder, except those in ``loaded``."""
+    return render_discovery(instructions, discovery_entries(workspace, runtime, loaded))
+
+
+def skills_text(instructions, names, read, path_of, limit):
+    """The always-loaded section: one block for each of ``names`` whose text ``read(name)`` gives, with the room ``limit`` allows.
+    A skill that cannot be read is noted as skipped; one that does not fit is noted with the place to read it."""
     header = instructions.render("skills-header")
     parts, notes, size = [header], [], len(header)
-    names = (*ALWAYS_SKILLS, *extra)
     for name in names:
-        path = root / name / "SKILL.md"
         try:
-            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
-                raise OSError("symlink")
-            text = path.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
+            text = read(name)
+        except (OSError, UnicodeError, KeyError):
             notes.append(f"- {name}: not available in this workspace; skipped.")
             continue
-        block = f'<skill name="{name}" path="{path}">\n{text}\n</skill>'
+        block = f'<skill name="{name}" path="{path_of(name)}">\n{text}\n</skill>'
         if size + len(block) + 2 > limit - 250 * len(names):
-            notes.append(instructions.render("skills-omitted", NAME=name, PATH=str(path)))
+            notes.append(instructions.render("skills-omitted", NAME=name, PATH=path_of(name)))
             continue
         parts.append(block)
         size += len(block) + 2
     if notes:
         parts.append("Skill notes:\n" + "\n".join(notes))
     return "\n\n".join(parts)
+
+
+def render_skills(instructions, workspace, runtime, limit=SKILL_BUDGET, extra=(), names=None):
+    """The always-loaded section for the skills in a workspace folder: the always-loaded skills and ``extra``, or only the
+    skills in ``names`` when it is given."""
+    root = Path(workspace) / SKILL_ROOTS[runtime]
+
+    def read(name):
+        path = root / name / "SKILL.md"
+        if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+            raise OSError("symlink")
+        return path.read_text(encoding="utf-8").strip()
+
+    return skills_text(instructions, (*ALWAYS_SKILLS, *extra) if names is None else names, read,
+                       lambda name: str(root / name / "SKILL.md"), limit)
+
+
+def render_skills_from_files(instructions, files, limit=SKILL_BUDGET):
+    """The always-loaded skills section built from the skill files a preparation holds before it writes them. The file is
+    the same in both clients' folders, so each block names both places."""
+    def read(name):
+        return bytes(files[f"{SKILL_ROOTS['claude-code']}/{name}/SKILL.md"]).decode("utf-8").strip()
+
+    def where(name):
+        return " (Claude Code) or ".join((f"{SKILL_ROOTS['claude-code']}/{name}/SKILL.md",
+                                          f"{SKILL_ROOTS['codex']}/{name}/SKILL.md (Codex)"))
+
+    return skills_text(instructions, ALWAYS_SKILLS, read, where, limit)
 
 
 # The skill-read gate (Claude Code). A tool a listed skill's `read_for` names in backticks is refused until that skill

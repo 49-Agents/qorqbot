@@ -16,7 +16,6 @@ from qorqut.catalog.packages import ArtifactPackage, content_hash
 from qorqut_operations.contracts import DomainError, canonical_bytes
 from .models import AgentProfile
 from .roles import SUPPORTED_GLOBAL_ROLES
-from . import role_workflow
 from qorqut_agentic.behavior import composition as instruction_policy
 from qorqut.agentic.text import bundled, render
 
@@ -169,12 +168,6 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     brief = agentic_view.role_brief(role)
     add("Role Brief", ContextSource(f"role:{role.id}@{role.version}", brief["body"],
         brief["revision"], brief["sha256"], brief["path"], "agentic"), "Current authored mandatory responsibilities")
-    role_instructions = render(agentic_view, "host", "app/qorqut/agentic/assets/role-workflow.md")
-    if role.id == 'ordubashy':
-        role_instructions = role_workflow.for_ordubashy(role_instructions)
-    add("Role Work Loop", ContextSource("core:role-workflow", role_instructions, 1,
-        content_hash(role_instructions.encode()), "qorqut-core:role-workflow", "core"),
-        "Standing startup, continuation and idle behavior")
     toolkit = render(agentic_view, "host", "app/qorqut/agentic/assets/toolkit.md",
                      TOOLKIT_COMMAND=shlex.quote(str(Path(workspace) / ".qorqut/agentic")))
     add("Agentic Toolkit", ContextSource("core:agentic-toolkit", toolkit, 1, content_hash(toolkit.encode()),

@@ -41,14 +41,10 @@ entries:
   path: native/skills/calendar/SKILL.md
 - id: asset-da350cf43d15c553a310
   kind: skill
-  description: Show the owner a message in Chat with clickable cards for
-    Projects, Tasks, pending Signoffs, configured browsers or registered agents right
-    below it (request_user_input), also whenever the owner asks to refer, link or open
-    one, and select an exact browser with browser_turn action=list and browser_id.
-  when_to_use: Show the owner a message in Chat with clickable cards for
-    Projects, Tasks, pending Signoffs, configured browsers or registered agents right
-    below it (request_user_input), also whenever the owner asks to refer, link or open
-    one, and select an exact browser with browser_turn action=list and browser_id.
+  description: Show Projects, Tasks, Signoffs, configured browsers or Shared Chrome
+    tabs in Chat with request_user_input, or choose a browser using browser_turn.
+  when_to_use: When the owner asks to see a record or a browser, or when selecting
+    a browser for work.
   path: native/skills/chat-references/SKILL.md
 - id: asset-ce65b6ff912f3eb1a965
   kind: skill
@@ -66,14 +62,9 @@ entries:
   path: native/skills/ecosystem-review/SKILL.md
 - id: asset-99280e17c59527767821
   kind: skill
-  description: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
-  when_to_use: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
+  description: Use the agent's configured browser through browser_turn, including
+    Shared Chrome.
+  when_to_use: When the owner asks for browser work or the assignment needs it.
   path: native/skills/managed-browser-control/SKILL.md
 - id: asset-15e8b29ba53f81706f01
   kind: skill
@@ -88,14 +79,9 @@ entries:
   path: native/skills/operations-delegation/SKILL.md
 - id: asset-dc836f9e4e79b90ca724
   kind: skill
-  description: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
-  when_to_use: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
+  description: Use the agent's configured browser through browser_turn, including
+    Shared Chrome.
+  when_to_use: When the owner asks for browser work or the assignment needs it.
   path: native/skills/ordubashy-browser-control/SKILL.md
 - id: asset-e7fd82311103ade31a44
   kind: skill

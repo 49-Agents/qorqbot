@@ -20,18 +20,18 @@ const report = id => base(id,{title:'Daily report, 12 Nov',kind:'acknowledge',se
   explanation:'## Forgotten\n\nNothing was dropped.\n\n## Done\n\n- Linden contract **sent** ([contract](/files/view?path=linden.pdf))\n- Invoice filed'},'Daily report, 12 Nov');
 const question = id => base(id,{title:'Choose a date',kind:'question',selection_mode:'none',choices:[],selection_required:false,notes_required:true,response_policy:'owner_only',
   explanation:'Which date works?'},'Choose a date');
-const items={report:report('report'),card:report('card'),question:question('question')};
+const items={report:report('report'),card:report('card'),question:question('question'),note:report('note')};
 const api = async url => {
   if(url === '/session') return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
-  if(url.startsWith('/root/signoffs?')) return {data:{items:['report','question'].map(id=>items[id]).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
-    review_project_id:null,counts:{pending:2},to_read:1,next_cursor:null}};
+  if(url.startsWith('/root/signoffs?')) return {data:{items:['report','question','note'].map(id=>items[id]).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
+    review_project_id:null,counts:{pending:3},to_read:2,next_cursor:null}};
   return {data:{signoff:structuredClone(items[url.split('/').pop()])}};
 };
 const posts=[];
 const post = async (url,body) => {
   const id=url.split('/').at(-2); posts.push({id,action:url.split('/').at(-1),body:structuredClone(body)});
   const s=items[id]; s.state='answered'; s.actionable=false; s.status_revision++; s.decision_state='acknowledged';
-  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:null,selected_choices:[]};
+  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:body.notes?'message-'+id:null,selected_choices:[]};
   return {data:{signoff:structuredClone(s)}};
 };
 // The private conversation is its own component; this records how the card mounts it.
@@ -61,7 +61,7 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
   try {
     await wait(300);
     if(location.hash==='#shot') {hosts.card.hidden=true;row('report').querySelector('.sg-rowhead').click();return;}
-    out.ownGroup=JSON.stringify(rows('toread'))==='["report"]' && JSON.stringify(rows('waiting'))==='["question"]' && !q('list','.sg-toread').hidden
+    out.ownGroup=JSON.stringify(rows('toread'))==='["report","note"]' && JSON.stringify(rows('waiting'))==='["question"]' && !q('list','.sg-toread').hidden
       && q('list','.sg-toread h2').textContent==='For your attention';
     row('report').querySelector('.sg-rowhead').click();await wait(200);
     const card=row('report');
@@ -81,9 +81,15 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
     row('report').querySelector('[data-sg="respond"]').click();await wait(200);
     out.payload=posts[0];
     const done=row('report');
-    out.acknowledged=!!done && JSON.stringify(rows('toread'))==='["report"]' && !done.querySelector('[data-sg="respond"]')
+    out.acknowledged=!!done && JSON.stringify(rows('toread'))==='["report","note"]' && !done.querySelector('[data-sg="respond"]')
       && /^Acknowledged /.test(done.querySelector('.sg-savedresponse').textContent) && !done.querySelector('.sg-comment') && comments.length===0;
     out.onePost=posts.length===1;
+    // A comment written on the report goes with the acknowledgement as `notes`, in that one request.
+    row('note').querySelector('.sg-rowhead').click();await wait(200);
+    const field=row('note').querySelector('.sg-feedback');field.value='Should we ask Morgan?';field.dispatchEvent(new Event('input',{bubbles:true}));
+    row('note').querySelector('[data-sg="respond"]').click();await wait(200);
+    out.commentPayload=posts[1];
+    out.commentSent=posts.length===2 && posts[1].id==='note' && posts[1].body.notes==='Should we ask Morgan?';
     // In a chat it is one row that opens Focus: no button of its own, no report text and no nested comment box.
     out.inlineCard=q('card','.sg-chat-row-word')?.textContent==='Waiting' && !q('card','[data-sg]') && !q('card','.sg-report')
       && !q('card','.sg-comment') && comments.length===0;

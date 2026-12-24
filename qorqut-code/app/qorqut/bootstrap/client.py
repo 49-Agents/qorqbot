@@ -158,12 +158,6 @@ class BootstrapClient:
         return value.get("data", value)
 
 
-# Claude Code reads CLAUDE.md and its imports before the SessionStart hook runs and shows the model at most 10,000
-# characters of hook output, so a Claude Code agent's managed instructions travel in this file, which its CLAUDE.md
-# imports. Preparation writes the first copy; the session hook keeps it current.
-STARTUP_INSTRUCTIONS = ".qorqut/startup-instructions.md"
-
-
 def write_json_private(path: Path, value: dict) -> None:
     write_text_private(path, json.dumps(value, sort_keys=True, separators=(",", ":")))
 

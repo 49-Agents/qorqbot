@@ -44,7 +44,7 @@ No claim is made that arbitrary queue sizes fit inside one model context window
 or that model compliance follows merely from delivering instructions.
 
 Deployment requires core installation and re-preparation of affected agents to
-refresh the shared `/role` / `$role` procedure and bootstrap integration. No role
+refresh the work loop in `AGENTS.md` and bootstrap integration. No role
 package republishing, database migration or automatic session restart is needed.
 This branch does not deploy or change live agent profiles.
 

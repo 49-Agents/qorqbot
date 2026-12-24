@@ -520,8 +520,7 @@ class ManagedRuntime:
 
     def ensure_open(self, profile, timeout=OPEN_TIMEOUT, *, new_conversation=False) -> dict:
         """Make sure this managed agent has a ready host and return ``{"agent_id", "state", "session_id", "transcript_path",
-        "host_pid", "started", "role_pending"}`` (``started``: this call started it; ``role_pending``: it is a fresh session that
-        the host will send ``/role`` to). Raises ``ManagedError``. ``timeout`` is the whole budget of this call, waiting for
+        "host_pid", "started"}`` (``started``: this call started it). Raises ``ManagedError``. ``timeout`` is the whole budget of this call, waiting for
         another caller's open included.
 
         One open at a time per agent: a second concurrent caller waits for the first one's open and uses its host; it never
@@ -532,7 +531,7 @@ class ManagedRuntime:
         and the launch (executable, arguments, environment) is handed to the launcher, which writes it to ``launch.json`` with
         owner-only permissions: the environment is never an argument.
 
-        A fresh session is sent ``/role`` by the host itself; a resumed one is not. If the selected conversation cannot be
+        A session is started with no message of the host's own: the first message comes from the caller (``send_first``). If the selected conversation cannot be
         resumed because its transcript is gone, ``resume_unavailable`` is raised and nothing starts: it is never silently replaced
         by a fresh conversation. ``new_conversation=True`` is the owner's explicit choice to start a fresh one instead."""
         self._require_managed_mode()
@@ -658,8 +657,7 @@ class ManagedRuntime:
                 self._close_quietly(host, "now")
             raise ManagedError("resume_failed", "The selected conversation could not be resumed, so no session was opened")
         return {"agent_id": agent_id, "state": "ready", "session_id": record.get("session_id"),
-                "transcript_path": record.get("transcript_path"), "host_pid": record.get("host_pid"), "started": started,
-                "role_pending": bool(started and not resume)}
+                "transcript_path": record.get("transcript_path"), "host_pid": record.get("host_pid"), "started": started}
 
     def _find_or_none(self, agent_id):
         try:
@@ -748,8 +746,7 @@ class ManagedRuntime:
 
     def _start(self, profile, resume, timeout, client=table.CLAUDE):
         """Prepare, launch and wait for ``ready``. Returns the verified host's record. ``client`` is the agent's effective client:
-        it decides the executable, the driver, the first message of a fresh session, the model and effort flags, and how the host
-        answers permission requests."""
+        it decides the executable, the driver, the model and effort flags, and how the host answers permission requests."""
         agent_id = profile["agent_id"]
         if not table.available(client):
             raise ManagedError("driver_unavailable", "Running this agent with " + str(client).capitalize() + " is not available yet")
@@ -788,7 +785,7 @@ class ManagedRuntime:
         env["PATH"] = agent_cli_launch.session_path(env) or env.get("PATH") or os.defpath
         env.update(table.launch_environment(client, own_compaction=own_compaction))
         spec = {"agent_id": agent_id, "folder": workspace, "executable": found, "args": args, "env": {**env, **extra["env"]},
-                "resume_session_id": resume, "send_role": table.role_command(client) if resume is None else False,
+                "resume_session_id": resume,
                 "idle_seconds": self._idle, "client": client, "driver": table.driver(client),
                 "permission_mode": table.permission_mode(client, workspace), "model": model, "effort": chosen.effort}
         ready = table.ready_seconds(client)
@@ -910,8 +907,8 @@ class ManagedRuntime:
         """Hand the owner's message to the session's host directly, before the session is bound.
 
         Claude Code announces its session (so the hooks write the marker the binding is made from) only after it has taken up a
-        first message. A fresh session gets ``/role`` from the host; a resumed one gets nothing until the owner's message, and no
-        input can be admitted before there is a binding. So when no session is bound this delivers the message itself, with a
+        first message. The host sends a session nothing of its own, fresh or resumed, and no input can be admitted before there is a
+        binding. So when no session is bound this delivers the message itself, with a
         uuid the host keeps one copy of: sending it again (a retry, a slow answer) is harmless. The message is remembered here
         (``staged_uuid``), and the input admitted for it once the session is bound is recognised by the host as this same message,
         not typed a second time. Waits for the host to take input until ``deadline`` (``open_timeout``, retryable); a host that

@@ -501,6 +501,16 @@ class Conversation:
                 if len(key.data) > self._bound:
                     raise PipeExchange('bound', 'the program output passed its bound')
 
+    def _wait_for_end(self):
+        """Wait, until the deadline, for a program that closed its output to end.
+
+        A program closes its pipes a moment before its exit can be seen. With no pipe left nothing would wake ``_drain``,
+        so the wait is for the program itself."""
+        try:
+            self._process.wait(timeout=max(0, self._deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise self._timed_out() from None
+
     def send(self, data):
         """Write ``data`` to the program's input, draining its output while its input is full."""
         view = memoryview(data)
@@ -520,7 +530,8 @@ class Conversation:
     def expect(self, line):
         """Read one line of the program's output and require it to be ``line``."""
         while b'\n' not in self._output:
-            if self._process.poll() is not None and not self._selector.get_map():
+            if not self._selector.get_map():
+                self._wait_for_end()
                 raise PipeExchange('ended', 'the program ended before its acknowledgement')
             self._drain()
         found, _, rest = self._output.partition(b'\n')

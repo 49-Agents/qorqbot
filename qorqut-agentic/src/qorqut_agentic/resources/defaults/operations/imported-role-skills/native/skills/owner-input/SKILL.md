@@ -192,8 +192,46 @@ yet, so a recurring report keeps one key. One the owner already acknowledged is
 kept as it is.
 
 After the owner acknowledges, the Signoff is `state: answered` with
-`decision_state: acknowledged`; `decision.by` and `decision.at` say who and when.
-There are no notes or choices to read.
+`decision_state: acknowledged`; `decision.by` and `decision.at` say who and when. There
+are no choices. The owner may attach one optional comment: it is in `decision.notes`
+and its id is `decision.message_id` (both empty for a blank acknowledgement). A
+comment arrives in the same single `response_submitted` inbox event, never in a
+second `note_added` event, and `decision_state` is `acknowledged` either way, so
+`decision_state` alone never shows whether the owner wrote something.
+
+### Handle what the owner submitted
+
+For each Signoff response in the inbox, read that event's Signoff with `signoffs_get`
+and look at the submitted decision: `decision.notes` or `feedback`, `selected_choices`,
+`draft_values`, and each answer of a questionnaire. If a text is incomplete, read it
+from its source (`signoffs_notes_list`; `note_count` also counts discussion and older
+notes, so use `decision.message_id` to find the closing comment). A standalone note has
+its own event: read the new owner-authored text there. Task-thread and private
+conversation messages are read through their own tools.
+
+| Owner input | What to do |
+| --- | --- |
+| Blank acknowledgement | Clear the event quietly. |
+| Courtesy or informational note | Read it, use any fact in it, do not reply just to acknowledge it. |
+| One or more questions | Find every question. Check the records you can read, then answer all of them together in one owner-facing answer. Name any gap in the evidence. |
+| Correction, instruction or work request | Update the plan or Task and do the authorized work. If it continues later, record the concrete next step and its owner before clearing the event. |
+| Edited draft or explicit decision with a note | Use the submitted values and choice under the usual approval rules. Ask when the note and the choice conflict. |
+| Comment while the Signoff is still pending | Handle the comment; the decision state stays as it is. |
+
+A saved draft shows preparation, a submission receipt shows filing: say which you
+found, and if the records you could reach are inconclusive, say what you searched.
+Sending a message to a contact the owner mentions still follows the editable-draft
+workflow.
+
+Clear the event only after the answer or the tracked next step exists. For an
+acknowledged report that carries a comment, `inbox_acknowledge` needs
+`note_refs: [{event_id, message_id}]` with that event's `decision.message_id`; without
+it the call is refused and nothing in the batch is cleared, so retry with only the
+events you have handled. An event recorded before note tracking that cannot be tied
+to one note is refused with a pointer to `signoffs_notes_list`: review the notes, then
+pass `{event_id, reviewed_history: true}`. A reference shows which input you read;
+answering it is still your work. On a retry, check the existing reply, Task or action
+record before repeating a reply or an external action.
 
 Set `attention.notify: true` when the item should notify the owner. Delivery
 uses the available notification connector; do not promise a fixed daily summary.

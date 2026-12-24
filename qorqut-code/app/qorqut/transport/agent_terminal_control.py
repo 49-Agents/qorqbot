@@ -398,7 +398,7 @@ class AgentTerminalBackend:
         """Start one agent in its own terminal, as the Start action does but without a ``terminal_actions`` batch (the owner's
         installation-wide switch to Terminals calls this once per agent). The terminal is opened with the prepared shell, then the
         agent's selected Claude Code conversation is resumed, or, when nothing usable is selected, the client is launched fresh
-        and ``/role`` sent. Returns ``{"agent_id", "resumed"}``; any refusal is a ``DomainError`` with a plain message."""
+        and sent ``clients.TAKE_UP_WORK``. Returns ``{"agent_id", "resumed"}``; any refusal is a ``DomainError`` with a plain message."""
         from contextlib import nullcontext
         self.require_terminal_mode()
         with self.runtime.database.read() as uow:
@@ -472,7 +472,7 @@ class AgentTerminalBackend:
         # typing in the same tmux pane outside Qorqbot's lock cannot be excluded.)
         if not dev:
             self._require_same_shell_in_folder(row, snap, workspace)
-        # An agent with a selected native conversation is resumed as exactly that conversation, with no role bootstrap; a
+        # An agent with a selected native conversation is resumed as exactly that conversation, with nothing typed; a
         # launch that cannot be proved safe is refused, never replaced by a fresh conversation. That path verifies the pane's
         # shell by process identity and does its own line-clear, so nothing is typed before it has.
         resumed = native.attachment.resume_selected(row['agent_id'], authorized) if native is not None else None
@@ -482,21 +482,20 @@ class AgentTerminalBackend:
         code, _ = broker.tmux('send-keys','-t',snap['pane_id'],'C-u')
         if code: raise DomainError('operation_failed', 'Could not prepare shell input')
         if dev:
-            # Dev is owner-project-led: no role, work prompt or readiness scraping follows.
+            # Dev is owner-project-led: no work prompt or readiness scraping follows.
             broker.submit_input(session, dev)
             return 'Startup command submitted; readiness/work is not confirmed', False
         client = launcher
-        name, role_command = CLIENT_NAMES[client], '/role'
-        # The agent shell's wrapper would otherwise open a bare launch with the role prompt typed again just below. The stored
-        # model and effort ride on the command, as they do for a managed session.
-        broker.submit_input(session, 'QORQBOT_ROLE_SENT=1 ' + client + start_flags(self.runtime.paths, row['agent_id']))
+        name = CLIENT_NAMES[client]
+        # The stored model and effort ride on the command, as they do for a managed session.
+        broker.submit_input(session, client + start_flags(self.runtime.paths, row['agent_id']))
         self.wait_ready(row, client)
-        broker.submit_input(session, role_command)
+        broker.submit_input(session, clients.TAKE_UP_WORK)
         self.sleep(.2)
         snap = self.snapshot(row)
         if snap.get('command') != client:
-            raise DomainError('operation_failed', f'{name} exited during role submission')
-        return f'{name} started and {role_command} submitted; role work completion is not implied', False
+            raise DomainError('operation_failed', f'{name} exited during its first message')
+        return f'{name} started and its first message submitted; completion of its work is not implied', False
 
     # ----- owner input --------------------------------------------------------------------------------------
     # Typed into the exact registered client only when its screen positively shows an idle, empty composer. This is a

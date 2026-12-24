@@ -38,32 +38,24 @@ def codex(payload, offset):
                            offset=offset, length=10)
 
 
-class CodexRoleCommandTest(unittest.TestCase):
+class CodexUserMessageTest(unittest.TestCase):
+    """No Codex user message is special: Qorqbot sends no first command of its own, so ``$role`` is ordinary text."""
+
     def projector(self):
         projector = projection.Projector("codex", "s1")
         projector.feed(SimpleNamespace(kind="json", value={"type": "session_meta", "payload": {"id": "s1"}}, offset=0, length=10))
         return projector
 
-    def test_the_role_command_is_a_command_entry_and_opens_no_turn_in_both_record_forms(self):
+    def test_a_dollar_role_message_is_an_ordinary_message_that_opens_a_turn_in_both_record_forms(self):
         for offset, payload in ((10, {"type": "user_message", "message": "$role"}),
                                 (20, {"type": "item_completed", "item": {"type": "UserMessage", "id": "u-role",
                                                                          "content": [{"type": "text", "text": " $role\n"}]}})):
             with self.subTest(payload=payload["type"]):
                 projector = self.projector()
-                before = projector.state.dump()
                 result = projector.feed(codex(payload, offset))
-                self.assertEqual((result.entry.speaker, result.entry.text, result.entry.command),
-                                 (projection.SPEAKER_USER, "$role", True))
-                self.assertEqual(projector.state.dump(), before)
-                # The owner's message after it is still an ordinary message that opens a turn.
-                after = projector.feed(codex({"type": "item_completed", "item": {"type": "UserMessage", "id": "u-owner",
-                                              "content": [{"type": "text", "text": "Pay the creators today."}]}}, offset + 5))
-                self.assertFalse(after.entry.command)
+                self.assertEqual((result.entry.speaker, result.entry.text.strip(), result.entry.command),
+                                 (projection.SPEAKER_USER, "$role", False))
                 self.assertEqual(projector.state.origin, projection.ORIGIN_USER)
-
-    def test_text_that_only_contains_the_role_command_is_an_ordinary_message(self):
-        result = self.projector().feed(codex({"type": "user_message", "message": "Run $role again please"}, 10))
-        self.assertFalse(result.entry.command)
 
 
 class InterruptRecordTest(unittest.TestCase):

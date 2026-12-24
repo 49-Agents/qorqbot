@@ -82,8 +82,40 @@ Both CLI projections use the same registration and scoped credential through the
 loads `.claude/skills`; Codex loads `.agents/skills`. Both trees are generated
 from the same pinned bytes, never independently authored. The same writer removes
 revoked skills from both trees. Codex configuration uses the TOML serializer;
-hooks live in `.codex/hooks.json` and orientation in `AGENTS.md`. An existing
-unmanaged Codex file requires explicit migration before preparation overwrites it.
+hooks live in `.codex/hooks.json`. An existing unmanaged Codex file requires
+explicit migration before preparation overwrites it.
+
+### The start file
+
+`AGENTS.md` is the one start file of both clients. Preparation writes it, from the
+configuration and the skill files it is about to write, so the text is on disk
+before a client opens. It holds, in this order: the workspace text (identity,
+orientation, delegation, the software boundary, extension orientations, connection
+guidance, code roots); the managed rules; the startup context (the inbox session
+note, the mandatory context's own sections and the live briefing: startup
+inventory, team current work and management intake); the always-loaded skills, for
+the configured Ordubashy only; the skill discovery section; and, last, the work
+loop (`agents/role_workflow.py`, one text for every agent, in AGENTS.md only). The
+first-conversation line and the get-set-up skill are not in it: the start hook
+delivers them while the owner is new. `CLAUDE.md` is its own opening paragraph, the
+inbox guidance and the line `@AGENTS.md`, which Claude Code expands. Where a
+client's command is meant, the text names both clients' commands.
+
+The managed runtime prepares an agent just before it starts the client, for a new
+conversation and for a resume, and the Terminals mode prepares when it opens the
+terminal, so the file is as current as that preparation. The live briefing is as old
+as that preparation. A change to the rules, the context or the skills while a
+conversation runs is not delivered to it; it reaches the next conversation through
+the next preparation. Preparation also removes `.qorqut/startup-instructions.md`,
+`.qorqut/startup-context.md` and `.qorqut/startup-skills.md`, where earlier
+versions kept this text; nothing reads or writes them now. AGENTS.md counts as a
+file of both clients when preparation checks for drift.
+
+Codex reads at most `project_doc_max_bytes` of the file. The managed launcher
+passes 1,048,576 (`managed_runtime/clients.py`), and preparation refuses, with a
+plain error, to write an AGENTS.md longer than that. A Codex the owner starts by
+hand in an agent's terminal gets no such argument and reads Codex's own default
+limit.
 
 An ecosystem Ordubashy profile whose adopted, role-owned skills include
 `qorqut-role-operations-delegation` receives a Codex `[agents]` block with
@@ -98,7 +130,7 @@ source comparison. Existing Ordubashy pins
 without that exact role skill, plugin lookalikes and every other role retain the
 prior configuration. Native children inherit the parent's scoped MCP and current
 approval/sandbox settings; they are bounded helpers, not registered agents, and
-must not bootstrap, own an inbox watcher, consume events or take over `$role`.
+must not bootstrap, own an inbox watcher or consume events.
 Publish the companion role, adopt its immutable pin, reprepare the intended
 workspace and refresh the session before relying on these settings.
 
@@ -199,7 +231,8 @@ resolver.bootstrap(principal, **arguments). Allowed events are startup, resume,
 clear, compact, fork, prompt. Return the canonical status/data envelope. The
 response includes ready, effective_config_id, refresh_required, reload_skills,
 preparation, the full mandatory_context and a fresh work_briefing when required.
-The hook joins the two rendered sections within an 120,000-character total bound.
+The hook delivers none of that text: it uses mandatory_context for the hash of its
+receipt, and the text reaches the client through AGENTS.md (see the start file).
 Preparation retries temporary connection/gateway failures, maintenance and storage
 contention on a 30-second cadence within a 180-second window, with each request
 limited to 15 seconds and the remaining budget. Identity and payload remain the
@@ -244,39 +277,53 @@ acknowledge pending events or subscriptions. Keep the session claim records and
 current watcher row when maintaining operational history: they prevent replay.
 
 POST /api/agent/bootstrap/receipt takes {registration_id, session_id,
-effective_config_id, bundle_hash, event, emitted_at, briefing_hash?}. Authenticate and call
+effective_config_id, bundle_hash, event, emitted_at}. Authenticate and call
 resolver.record_delivery. This records bytes emitted by the hook, never proof
-that a model consumed or obeyed them. bundle_hash validates mandatory configuration;
-briefing_hash is the hook's observation of the separately emitted live evidence,
-saved in receipt metadata without recomputing potentially changed work. It grants
+that a model consumed or obeyed them. bundle_hash validates mandatory configuration. A start's receipt names the
+configuration the hook was answered with. A prompt that finds a changed
+configuration, or recovers a missed start, delivers no rules, context or skills,
+and its receipt records the session at the current configuration so that the
+following prompts are cheap again. It grants
 no authority and never acknowledges context reviews. Requests must reject unknown/actor/cwd
 fields and bind each registration to the authenticated principal.
 
-Every successful UserPromptSubmit emits the managed one-line response-style
-reminder from the prepared Agentic runtime instructions, including when the
-configuration is unchanged, for both supported CLIs. Cached delivery preserves
-any operational skills and does not create a configuration delivery receipt.
-Full deliveries reserve the reminder's space before optional briefing and
-environment text; the mandatory configuration hash remains unchanged. Explicit
+On both CLIs an owner prompt receives the managed response-style reminder even
+when the configuration is unchanged. For Ordubashy, identified system inputs
+(including role activation, inbox notices and compaction handoffs) skip the
+intake, context-lookup and style reminders. Older clients that omit the prompt
+keep the reminders. A prompt whose configuration is unchanged does not create a
+configuration delivery receipt. Explicit
 owner preferences and requests for detail override the brevity default.
 
-SessionStart always emits the bounded full bundle; failure emits a visible
-preparation error. The primary composer emits core and topic instructions before
-identity, assignment and contextual data. It incorporates the always-loaded skills
-instead of installing a second skills hook. While the owner is new, the composer
-also asks the hook for the get-set-up skill (`extra`), which stays out of the
-hook's digest. The combined limit preserves the
-previous mandatory-context and skill budgets (120,000 characters each).
-Every full delivery, for every agent, also carries the skill discovery section
-(`render_skill_discovery`, after the always-loaded skills): one line for each
+SessionStart emits only what exists for this session and cannot be in a file written
+before it: the first-conversation line and the get-set-up skill while the owner is
+new, the inbox binding's outcome (`Inbox notices are paused: <reason>.` when the
+binding failed), the `SESSION ID` line, the **Environment and credentials (names
+only)** section, and the start texts of the agent's extensions (what does not fit the
+hook's room goes to `.qorqut/extension-notes-start.md`). On Claude Code it also
+carries `reloadSkills`. It carries no rules, context, always-loaded skills, briefing
+or discovery section; those are in AGENTS.md. A failure or a pending
+refresh emits a visible notice (and says the instructions already in the
+conversation stay in force); a recovered start adds the recovery sentence. Neither
+hook installs a second skills hook. The AGENTS.md budget
+is the Codex limit above; the always-loaded skills keep their 120,000-character
+budget. The hook's output on Claude Code has to stay under 9,500 characters
+(`CLAUDE_HOOK_LIMIT`); nothing is written to a file when it does not, so the
+get-set-up skill (about 3,000 characters) and the environment section (at most
+2,400) are what it has to fit. Ordubashy opens the Qorqbot guide, project tables and email management
+skills when the work calls for them.
+Every agent's AGENTS.md also carries the skill discovery section
+(`render_discovery`, after the always-loaded skills): one line for each
 skill installed in the agent's `.claude/skills` or `.agents/skills` that this start
-does not load in full, saying "<kind of work>: read <skill>". The `role` skill
-and, for the configured Ordubashy, the always-loaded skills (and the get-set-up
-skill while the owner is new) are left out. The work phrase names the kind of work the skill is for. It is the `read_for`
+does not load in full, saying "<kind of work>: read <skill>". The managed skills
+come first, from the files preparation is writing; then any other skill folder
+already in either directory whose SKILL.md reads and has a front matter, each once. The wording is the
+same for both clients: its header says to read a skill with the Skill tool in Claude
+Code or by opening `.agents/skills/<name>/SKILL.md` in Codex. For the configured
+Ordubashy, the always-loaded skills (and the get-set-up
+skill while the line is set when the file is written, because the hook loads it then) are left out. The work phrase names the kind of work the skill is for. It is the `read_for`
 value in the skill's front matter, so a skill from an add-on brings its own; a
-skill without one gets a line built from its description. A cached prompt carries no
-discovery section. A prepared snapshot without the four `skill-discovery-*`
-messages delivers none.
+skill without one gets a line built from its description.
 On Claude Code the skill-read gate enforces the section (`activity_hook.py
 --skill-gate`, a `PreToolUse` hook for `mcp__qorqut__.*` and a `PostToolUse` hook
 for `Skill`). A Qorqut tool named in backticks in a listed skill's `read_for`
@@ -288,9 +335,12 @@ through the prepared `.qorqut/agentic-instructions.py`, so a skill refresh at
 bootstrap is seen at once. At most three refusal rounds per skill and
 conversation (refusals within 10 seconds of a round's first are that round), then
 the calls go through and the record says so. Any fault lets the call continue.
-UserPromptSubmit uses the same composer, emits a replacement when changed, and
-blocks when unready. Ordubashy's operational-intake reminder is emitted on every
-prompt, including when configuration and skills are unchanged. Cached prompts can additionally emit a
+UserPromptSubmit blocks when unready and never delivers rules, context or skills,
+whether the configuration changed, a refresh was required or a missed start is
+being recovered. It carries the first-conversation line (without the skill) while the owner is new, the
+reminders, Ordubashy's operational-intake reminder on every owner prompt, the
+`owner_message` texts of extensions, and, for a managed replacement conversation,
+the compaction opening's gate (the opening is admitted with no text added). Cached prompts can additionally emit a
 short uppercase inbox recovery reminder when `inbox_watcher_check_needed` is
 true. This advisory bootstrap field checks agent-level heartbeat freshness
 (five minutes plus one minute of grace) and lease expiry; it is not proof of
@@ -338,15 +388,16 @@ The service's environment must already contain a variable for Codex to inherit i
 an open session keeps the environment it started with, so a Global Settings change
 reaches an agent at its next session start.
 
-## Role work command
+## Work loop
 
-Core installs the shared `role` skill into both clients' prepared skill folders.
-Its digest is part of the effective configuration and preparation inventory;
-existing agents require re-preparation to adopt it. Use `/role` in Claude Code
-and `$role` in Codex. Mandatory startup guidance also establishes the task/inbox
-work loop after a greeting and across resume/compaction, preserving explicit
-pauses and current approval requirements. See [Role workflow](../../../docs/ROLE-WORKFLOW.md)
-for installation conflicts, operational limits and owner-run acceptance.
+The work loop is the last section of AGENTS.md (`# Work loop`), written once at
+preparation for every agent; no skill and no command carries it, and no session is
+sent a first message of Qorqbot's own to start it. It establishes the task/inbox
+work loop from the start of every conversation and across resume/compaction,
+preserving explicit pauses and current approval requirements. An agent prepared by
+an earlier version has the `role` skill folders it was given removed at its next
+preparation. See [Work loop](../../../docs/ROLE-WORKFLOW.md) for operational limits and
+owner-run acceptance.
 
 ### Temporary storage contention
 
@@ -380,8 +431,8 @@ check presence in the actual tool process before claiming access is unavailable.
 The inventory is bounded to 30 Settings entries and 2,400 characters; pagination
 is available through `environment_list`. Space-limited bootstraps use a short
 lookup reminder, or omit it if even that would exceed the context budget.
-Unchanged prompt bootstraps do not repeat the inventory. Existing sessions receive
-it on their next full lifecycle/refresh bootstrap after deployment; this change
+Only a start (SessionStart) carries the inventory. It stays in the hook, because the
+startup-process variable names exist only in the hook's own process; this change
 does not inject credentials into processes or restart sessions.
 
 ### Operator-selected Codex bypass

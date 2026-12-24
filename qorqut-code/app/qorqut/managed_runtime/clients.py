@@ -10,7 +10,6 @@ Per client:
 ``runtime``        the profile ``runtime`` value that names this client (``claude-code`` or ``codex``)
 ``driver``         ``module:Class`` of the driver the host loads
 ``receipt``        the client name written in input receipts
-``role``           the first message a fresh session gets (Claude ``/role``, Codex ``$role``)
 ``environment``    the name of the executable override environment variable (``agent_cli_install.EXECUTABLE_ENVIRONMENT``)
 ``efforts``        the effort levels the client's own command line accepts, and how the others are written (``minimal`` for Claude)
 ``compacted_here`` whether Qorqbot compacts this client's conversations itself (``native_chat/compaction.py``, asked through
@@ -57,10 +56,13 @@ CODEX_CONTEXT_WINDOW = 2_000_000
 CODEX_OWN_COMPACTION = ("-c", f"model_context_window={CODEX_CONTEXT_WINDOW}")
 CLIENTS = (CLAUDE, CODEX)
 NAMES = {CLAUDE: "Claude Code", CODEX: "Codex"}
+# What an agent is sent when it is started and nothing else is waiting for it (Ordubashy's start or restart of an agent, the
+# Start action of a terminal). Every such place sends this line and no other.
+TAKE_UP_WORK = "Take up your work: read your Todo and inbox and continue."
 
 TABLE = {
     CLAUDE: {"provider": "claude", "runtime": "claude-code", "driver": "qorqut.managed_runtime.claude_driver:ClaudeSession",
-             "receipt": "claude", "role": "/role", "settings": ".qorqut/claude-launch-settings.json",
+             "receipt": "claude", "settings": ".qorqut/claude-launch-settings.json",
              # ``claude --effort`` takes low, medium, high, xhigh, max (checked against ``--help`` of 2.1.269 and 2.1.327);
              # Qorqbot's ``minimal`` is the lowest of them.
              "effort_flags": {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
@@ -72,12 +74,11 @@ TABLE = {
              # so the owner's own Claude Code keeps its memory. ``autoMemoryEnabled`` in the prepared launch settings
              # (``bootstrap/preparation.py``) says the same for a client started from the agent's terminal.
              "always": dict(CLAUDE_MEMORY_OFF)},
-    # Codex: the first message is the ``$role`` skill text (the engine expands it; ``/role`` would be plain text). Model and effort
-    # reach the driver as ``--model`` / ``--effort`` in the arguments (it reads and strips them); the permission mode comes from the
+    # Codex: model and effort reach the driver as ``--model`` / ``--effort`` in the arguments (it reads and strips them); the permission mode comes from the
     # prepared ``.codex/config.toml`` (full access = ``bypass``), not from a Claude settings file. The host is ready only when the
     # driver announces the thread (``ready_seconds`` 0): ``session_started`` comes right after ``thread/start``.
     CODEX: {"provider": "codex", "runtime": "codex", "driver": "qorqut.managed_runtime.codex_driver:CodexSession",
-            "receipt": "codex", "role": "$role", "settings": ".codex/config.toml", "ready_seconds": 0,
+            "receipt": "codex", "settings": ".codex/config.toml", "ready_seconds": 0,
             # Checked in Codex 0.167.0 (``codex features list``): the override wins over ``memories = true`` in the
             # ``config.toml`` of the client's own folder. The feature is off unless a configuration turns it on.
             "always_arguments": [*CODEX_MEMORY_OFF, *CODEX_WHOLE_INSTRUCTIONS],
@@ -133,10 +134,6 @@ def driver(client) -> str:
 
 def receipt_client(client) -> str:
     return entry(client)["receipt"]
-
-
-def role_command(client) -> str:
-    return entry(client)["role"]
 
 
 def effort_argument(client, effort):

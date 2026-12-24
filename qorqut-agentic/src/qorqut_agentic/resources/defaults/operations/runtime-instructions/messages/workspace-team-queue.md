@@ -1,1 +1,1 @@
-For a legacy delegated assignment, check the creation response: queued is not running. Then continue other work or end
+For an explicitly selected legacy assignment, read the operations-delegation skill and check dispatch readiness. Queued work has not started. Resolve existing assignments and uncertain effects before taking over. Continue other work or end

@@ -221,7 +221,8 @@
     },
     {
       "source": "host",
-      "path": "app/qorqut/agents/skills/role/SKILL.md"
+      "path": "app/qorqut/agents/skills/role/SKILL.md",
+      "retired": true
     },
     {
       "source": "host",

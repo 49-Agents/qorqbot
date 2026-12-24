@@ -669,46 +669,24 @@
       "previous_source": "qorqut-code/app/qorqut/agents/diagnostics.py:128"
     },
     {
-      "id": "skill-discovery-header-claude-code",
-      "path": "messages/skill-discovery-header-claude-code.md",
+      "id": "skill-discovery-header",
+      "path": "messages/skill-discovery-header.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
+      "audience": "registered agents; every preparation",
       "previous_source": "bootstrap/claude_session.py"
     },
     {
-      "id": "skill-discovery-header-codex",
-      "path": "messages/skill-discovery-header-codex.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
-      "previous_source": "bootstrap/claude_session.py"
-    },
-    {
-      "id": "skill-discovery-line-claude-code",
-      "path": "messages/skill-discovery-line-claude-code.md",
+      "id": "skill-discovery-line",
+      "path": "messages/skill-discovery-line.md",
       "parameters": [
         "NAME",
         "WORK"
       ],
       "status": "conditional",
       "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
-      "previous_source": "bootstrap/claude_session.py"
-    },
-    {
-      "id": "skill-discovery-line-codex",
-      "path": "messages/skill-discovery-line-codex.md",
-      "parameters": [
-        "NAME",
-        "PATH",
-        "WORK"
-      ],
-      "status": "conditional",
-      "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
+      "audience": "registered agents; every preparation",
       "previous_source": "bootstrap/claude_session.py"
     },
     {
@@ -761,7 +739,7 @@
       "path": "messages/response-style-reminder.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "successful UserPromptSubmit, including cached configuration",
+      "trigger": "successful UserPromptSubmit, including cached configuration; identified automatic coordinator inputs are skipped",
       "audience": "all registered agents on Claude Code and Codex",
       "previous_source": "bootstrap/claude_session.py"
     },
@@ -890,8 +868,8 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
-      "id": "workspace-codex",
-      "path": "messages/workspace-codex.md",
+      "id": "workspace-agents",
+      "path": "messages/workspace-agents.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "trusted workspace preparation",
@@ -1050,7 +1028,7 @@
       "path": "messages/operational-intake.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "Ordubashy input hook",
+      "trigger": "owner input to Ordubashy, or a client prompt whose text was omitted",
       "audience": "configured Ordubashy",
       "previous_source": "owner-approved operational workflow"
     },
@@ -1059,7 +1037,7 @@
       "path": "messages/context-lookup-reminder.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "successful UserPromptSubmit when the four Context read tools are available",
+      "trigger": "eligible prompt reminder when the four Context read tools are available",
       "audience": "all registered agents on Claude Code and Codex",
       "previous_source": "owner-approved context retrieval change"
     }

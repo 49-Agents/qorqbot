@@ -21,6 +21,10 @@ from unittest import mock
 
 from qorqut.bootstrap import preparation
 from qorqut.managed_runtime import mode
+from qorqut_agentic.behavior.instructions import from_catalog
+
+INSTRUCTIONS = (Path(__file__).resolve().parents[3]
+                / "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/runtime-instructions")
 
 SHELL_FILES = (".qorqut/agent-shell.bash", ".qorqut/zsh/.zshenv", ".qorqut/zsh/.zshrc")
 
@@ -72,7 +76,8 @@ class Fixture(unittest.TestCase):
         @contextmanager
         def read():
             yield SimpleNamespace(connection=self.connection)
-        view = SimpleNamespace(runtime_instructions=lambda: SimpleNamespace(bytes=lambda: b"snapshot"))
+        instructions = from_catalog(lambda path: (INSTRUCTIONS / path).read_text(encoding="utf-8"))
+        view = SimpleNamespace(runtime_instructions=lambda: instructions)
         self.resolver = SimpleNamespace(
             paths=self.paths, database=SimpleNamespace(read=read), native_connections={}, registry=SimpleNamespace(entries=lambda: []),
             require_agentic_view=lambda: view, native_guidance_digest=lambda data: data["native_guidance_digest"],
@@ -150,14 +155,14 @@ class TerminalProjection(Fixture):
         for name in SHELL_FILES:
             self.assertEqual(projection.metadata["files"][name], preparation.content_hash(projection.files[name]))
 
-    def test_the_wrapper_passes_the_settings_file_and_the_role_rule_and_has_no_codex(self):
+    def test_the_wrapper_passes_the_settings_file_and_adds_no_role_prompt_and_has_no_codex(self):
         projection = self.build(True)
         settings = str(self.workspace / ".qorqut/claude-launch-settings.json")
         for name in SHELL_FILES[:1] + SHELL_FILES[2:]:
             text = projection.files[name].decode()
             self.assertIn("--settings " + shlex.quote(settings), text)
-            self.assertIn("set -- /role", text)
-            self.assertIn("QORQBOT_ROLE_SENT", text)
+            self.assertNotIn("/role", text)
+            self.assertNotIn("QORQBOT_ROLE_SENT", text)
             self.assertIn("QORQBOT_MANAGED_CLAUDE", text)
             self.assertIn(shlex.quote(str(self.runtime / "agent-trust.json")), text)
             self.assertIn("qorqut.agent_trust ensure", text)

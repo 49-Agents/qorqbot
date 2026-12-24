@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
-from qorqut.managed_runtime import mode, options
+from qorqut.managed_runtime import clients, mode, options
 from qorqut.transport.agent_terminal_control import AgentTerminalBackend
 from qorqut.transport.terminals import TerminalService
 
@@ -152,26 +152,26 @@ class StartAgentTest(Fixture):
         self.assertEqual(raised.exception.code, "terminal_mode_off")
         self.assertEqual((self.opened, self.broker.tmux_calls, self.broker.typed), ([], [], []))
 
-    def test_the_selected_conversation_is_resumed_and_the_role_is_not_sent(self):
+    def test_the_selected_conversation_is_resumed_and_nothing_is_sent(self):
         self.terminals()
         backend = self.backend([ABSENT, SHELL], resume="Claude Code resume of the selected conversation submitted")
         self.assertEqual(backend.start_agent("ordubashy"), {"agent_id": "ordubashy", "resumed": True})
         self.assertEqual((self.opened, self.resumed), (["ordubashy"], [("ordubashy", None)]))
         self.assertEqual(self.broker.typed, [])
 
-    def test_nothing_selected_launches_afresh_with_the_stored_model_and_effort_and_the_role(self):
+    def test_nothing_selected_launches_afresh_with_the_stored_model_and_effort_and_the_fixed_line(self):
         self.terminals()
         options.write(self.paths, "ordubashy", model="sonnet", effort="high")
         backend = self.backend([ABSENT, SHELL, CLIENT])
         self.assertEqual(backend.start_agent("ordubashy"), {"agent_id": "ordubashy", "resumed": False})
-        self.assertEqual(self.broker.typed, ["QORQBOT_ROLE_SENT=1 claude --model sonnet --effort high", "/role"])
+        self.assertEqual(self.broker.typed, ["claude --model sonnet --effort high", clients.TAKE_UP_WORK])
         self.assertIn(("send-keys", "-t", "%1", "C-u"), self.broker.tmux_calls)
 
     def test_a_first_launch_without_options_types_the_bare_client(self):
         self.terminals()
         backend = self.backend([ABSENT, SHELL, CLIENT])
         backend.start_agent("ordubashy")
-        self.assertEqual(self.broker.typed, ["QORQBOT_ROLE_SENT=1 claude", "/role"])
+        self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
 
     def test_a_terminal_already_running_the_client_is_refused_in_plain_words(self):
         self.terminals()
@@ -189,7 +189,7 @@ class StartAgentTest(Fixture):
         options.write(self.paths, "ordubashy", client="claude")
         backend = self.backend([ABSENT, SHELL, CLIENT], profile=self.CODEX_PROFILE, ready=lambda client: False)
         self.assertEqual(backend.start_agent("ordubashy"), {"agent_id": "ordubashy", "resumed": False})
-        self.assertEqual(self.broker.typed, ["QORQBOT_ROLE_SENT=1 claude", "/role"])
+        self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
 
     def test_with_no_settings_choice_the_effective_client_function_decides(self):
         # Profile says Codex, nothing stored, only Claude Code ready: options.effective_client answers claude.
@@ -199,7 +199,7 @@ class StartAgentTest(Fixture):
         backend = self.backend([ABSENT, SHELL, CLIENT], profile=self.CODEX_PROFILE, ready=ready)
         self.assertEqual(backend.terminal_client(self.CODEX_PROFILE), "claude")
         self.assertEqual(backend.start_agent("ordubashy")["resumed"], False)
-        self.assertEqual(self.broker.typed[0], "QORQBOT_ROLE_SENT=1 claude")
+        self.assertEqual(self.broker.typed[0], "claude")
 
     def test_with_no_settings_choice_and_codex_ready_the_agent_is_refused(self):
         self.terminals()

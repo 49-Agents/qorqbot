@@ -47,8 +47,10 @@ RESULT = {"type": "string", "minLength": 1, "maxLength": 1000,
           "description": "The outcome in one plain sentence for the owner, at most 240 characters. It becomes the Task's "
                          "status line and, when no note is given, the closing comment, so nothing else needs to repeat it."}
 DELEGATE = ("Hand a Task to the agent who will do it, in one write: that agent becomes the Task's recorded worker and the "
-            "brief is posted on the Task as the hand-over. The worker is notified. Use this instead of a separate message "
-            "plus a board entry; the Task stays yours to answer for. For work of more than a couple of steps add plan, the "
+            "brief is posted on the Task. handoff.state=queued confirms a required inbox delivery was saved for the worker; "
+            "it does not say the worker saw it or started. handoff.state=recorded confirms the assignment without a new "
+            "required delivery. Use this instead of a separate message plus a board entry; the Task stays yours to answer "
+            "for. For work of more than a couple of steps add plan, the "
             "ordered steps the worker follows without coming back to you, or template, a saved plan to copy; position "
             "places the Task in the worker's queue.")
 

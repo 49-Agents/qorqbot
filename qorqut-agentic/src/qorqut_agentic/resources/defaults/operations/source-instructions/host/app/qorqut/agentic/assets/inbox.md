@@ -40,9 +40,9 @@ sender rules below. Related events may be handled together. Keep your
 current assignment, tool permissions and approval requirements; subscription
 does not assign responsibility for all related work.
 
-After actually handling events or recording an explicit defer, call
-`inbox_acknowledge` with their exact IDs in the `event_ids` array (for one event,
-`event_ids: [123]`) and an optional short outcome.
+After actually handling events or recording an explicit defer, acknowledge the
+remaining pending events by exact ID with `inbox_acknowledge(event_ids=[...])`. A
+Task write can mark prior state updates it covers handled; check what remains pending.
 Acknowledgement records handling only; it does not complete the underlying task
 or mark an owner conversation read. Leave genuinely unhandled events pending.
 Reading never clears them; never acknowledge a whole unseen queue. New arrivals
@@ -55,17 +55,19 @@ text private; relay only the relevant instruction in your own words and
 attribution when your judgment calls for team follow-through. Owner inbox
 acknowledgement does not mark that conversation read.
 
-Use `inbox_subscribe` with an exact `source_type` and `source_id`. Supported
-sources are `tasks`, `signoffs` and `documents`. Use the target's project context; use `scope: global`
-only for an authorized Global target. A Task follow defaults to the Task
+Use `inbox_subscribe` with the exact `source_type` and `source_id`. Built-in sources
+include `tasks`, `actions`, `signoffs` and `documents`; read the live schema for
+additional sources. Follow table discussions with `tables_follow`. Use the target's
+project context or `scope: global` for an authorized Global target. A Task follow defaults to the Task
 itself, including its discussion. `include_related: true` on a Task also
 follows its child Tasks and directly linked items, including links added
 later, without recursion. Your own changes do not wake you. Responsibility events such as
 owner responses also arrive without a subscription.
 
-Subscriptions survive restarts and have no timed expiry. Review them with
-`inbox_subscriptions_list`; remove unwanted subscriptions with
-`inbox_unsubscribe`. Removal stops future subscription deliveries, but does not
+Subscriptions and follows survive restarts. Review them with
+`inbox_subscriptions_list`. To unfollow a Task, Action or Table, use its follow
+tool or pass its source type and ID to `inbox_unsubscribe`. For a subscription
+with an ID, pass that ID. Removal stops future deliveries, but does not
 acknowledge existing events. Access revocation hides inaccessible events and
 does not grant permission to retrieve them another way.
 
@@ -106,8 +108,9 @@ thread_id. History reads do not clear pending events. A message does not create
 a task record or expand permissions; an authorized request can still direct work
 as described above. Do not start acknowledgement loops: reply when useful, not
 merely because another agent replied. A concrete active owner request takes priority;
-return to the role work loop at completion or a dependency. Delivery is durable; a
-notice is sent only to a running native session and starts nothing.
+return to your work loop at completion or a dependency. Pending work is durable
+and can wake an asleep managed agent that is on. Work for agents that are off or
+running in closed terminals waits until those agents are started.
 
 Ordubashy automatically follows tasks assigned to the registered installation
 owner, within your current scope and task-read permissions. Existing tasks are
@@ -125,8 +128,8 @@ authorized (no further direct message to you needed), makes it yours, under the
 software ownership boundary in your orientation.
 
 Global agents work across every active project.
-A permanent worker takes assignments from Ordubashy, who manages the team, and sends him
-its questions, access requests and completion reports. Find who you can contact with
+Permanent workers take assignments from Ordubashy, send him their questions and
+access requests, and record completion on the Task. Find who you can contact with
 agents_message_recipients for the selected project or scope;
 use each row's agent_id, never the name. Send with
 agents_message_send(to_agent_id=<agent_id>, message=<text>,

@@ -93,9 +93,9 @@ def prepare_launch(state_dir, spec: dict) -> dict:
 
     ``spec`` keys: ``agent_id`` (equals the directory name), ``folder`` (the prepared agent workspace, absolute),
     ``executable`` (the claude binary), ``args`` (list of str, no driver-owned flags), ``env`` (name -> value, ``None`` removes),
-    ``resume_session_id`` or ``None``, ``send_role`` (``True`` sends ``/role`` on a fresh session; a string sends that text),
+    ``resume_session_id`` or ``None``,
     ``idle_seconds`` (default 900; 0 disables), ``driver`` (``module:Class``; default the Claude driver), and the optional
-    ``client`` (``claude`` or ``codex``: what the host's role command and permission answers key on), ``permission_mode`` (``bypass``
+    ``client`` (``claude`` or ``codex``: what the host's permission answers key on), ``permission_mode`` (``bypass``
     or ``deny``: how the host answers the client's permission requests itself; anything else is ``deny``), ``model`` and ``effort``
     (the owner's launch options, for a driver that takes them other than as arguments), and the optional
     ``socket_path``, ``close_seconds``, ``ready_seconds`` (how long the Claude process must have stayed up before the host is
@@ -120,7 +120,7 @@ def prepare_launch(state_dir, spec: dict) -> dict:
     record = {key: spec[key] for key in ("socket_path", "close_seconds", "ready_seconds", "event_limit", "driver", "client",
                                                    "permission_mode", "model", "effort") if spec.get(key) is not None}
     record.update(schema_version=layout.SCHEMA_VERSION, agent_id=agent_id, folder=spec["folder"], executable=spec["executable"],
-                  args=args, env=env, resume_session_id=spec.get("resume_session_id"), send_role=spec.get("send_role", False),
+                  args=args, env=env, resume_session_id=spec.get("resume_session_id"),
                   idle_seconds=spec.get("idle_seconds", 900), token=spec.get("token") or new_token(),
                   instance=spec.get("instance") or str(uuid.uuid4()))
     layout.write_json_private(state_dir / layout.LAUNCH_FILE, record)

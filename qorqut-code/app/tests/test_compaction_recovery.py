@@ -1,4 +1,4 @@
-"""A compaction whose refresh outlasts the hook's wait still restores the session's context and skills."""
+"""A compaction whose refresh outlasts the hook's wait is recovered: the session is told, and its recovery closed."""
 from concurrent.futures import Future
 from contextlib import contextmanager
 import hashlib
@@ -11,14 +11,13 @@ import unittest
 from unittest import mock
 
 from qorqut_agentic.behavior.instructions import from_catalog
-from qorqut.bootstrap import always_skills, handoff, recovery
+from qorqut.bootstrap import handoff, recovery
 from qorqut.bootstrap.claude_session import run
 from qorqut.bootstrap.supervisor import Supervisor
 
 SESSION = '00000000-0000-4000-8000-000000000001'
 MANDATORY = 'Mandatory instructions.'
 SKILLS = 'Full skill bodies.'
-INTAKE = 'Operational intake reminder.'
 RECOVERY_ROUTE = '/api/agent/inbox/recovery'
 
 
@@ -40,8 +39,6 @@ class CompactionRecoveryTests(unittest.TestCase):
         (self.path.parent / 'runtime-instructions.json').write_bytes(self.instructions.bytes())
         self.posts = []
         self.addCleanup(mock.patch.stopall)
-        policy = NS(SKILL_BUDGET=1000, render_skills=lambda *_args, **_values: SKILLS,
-                    from_prepared=lambda _path: NS(render=lambda _key: INTAKE))
         @contextmanager
         def observer(_root, _deadline):
             yield NS(hint=lambda: 'revision-1', observe=lambda: 'revision-1')
@@ -53,7 +50,6 @@ class CompactionRecoveryTests(unittest.TestCase):
             ('qorqut.bootstrap.catalog_revision.open_observer', observer),
             ('qorqut.bootstrap.native_binding.attest', mock.Mock(side_effect=lambda *_args: dict(self.native))),
             ('qorqut.bootstrap.claude_session.snapshot_transcript', mock.Mock()),
-            ('qorqut.bootstrap.always_skills.agentic_policy', mock.Mock(return_value=policy)),
             ('qorqut.bootstrap.supervisor.BootstrapClient', self.service),
         ):
             mock.patch(target, value).start()
@@ -116,9 +112,11 @@ class CompactionRecoveryTests(unittest.TestCase):
         wakes = [body for route, body in self.posts if route == RECOVERY_ROUTE]
         self.assertEqual([wake['notification_id'] for wake in wakes], [episode['failure_id']])
 
+        # The rules, context and skills are in AGENTS.md, loaded when the client started: the recovery delivers none of them.
         recovered = self.hook('UserPromptSubmit')
-        self.assertIn(MANDATORY, recovered)
-        self.assertIn(SKILLS, recovered)
+        self.assertIn(self.instructions.render('startup-recovered').strip(), recovered)
+        self.assertNotIn(MANDATORY, recovered)
+        self.assertNotIn(SKILLS, recovered)
         self.assertIsNone(recovery.read(self.registration, SESSION))
 
         # Once delivered, an unchanged prompt is short again and nothing wakes the session twice.
@@ -126,7 +124,7 @@ class CompactionRecoveryTests(unittest.TestCase):
         ordinary = self.hook('UserPromptSubmit')
         self.assertNotIn(MANDATORY, ordinary)
         self.assertNotIn(SKILLS, ordinary)
-        self.assertIn(INTAKE, ordinary)
+        self.assertIn(self.instructions.render('operational-intake'), ordinary)
         self.assertEqual(len([route for route, _ in self.posts if route == RECOVERY_ROUTE]), 1)
 
     def test_slow_refresh_after_compaction_is_delivered_to_claude_code(self):
@@ -155,13 +153,6 @@ class CompactionRecoveryTests(unittest.TestCase):
         with mock.patch('qorqut.bootstrap.handoff.offer', return_value=handoff.result_path(self.root, self.native)):
             self.assertEqual(self.hook('UserPromptSubmit'), self.instructions.render('startup-pending'))
         self.assertIsNone(recovery.read(self.registration, SESSION))
-
-    def test_skills_are_sent_in_full_on_request_despite_an_unchanged_digest(self):
-        self.begin('codex')
-        prompt = {'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION}
-        text = lambda **values: always_skills.handle(prompt, self.path, 'codex', **values)['hookSpecificOutput']['additionalContext']
-        self.assertEqual(text(), INTAKE)
-        self.assertEqual(text(force=True), INTAKE + '\n\n' + SKILLS)
 
 
 if __name__ == '__main__':

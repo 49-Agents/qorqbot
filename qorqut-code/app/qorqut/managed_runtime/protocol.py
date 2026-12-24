@@ -61,7 +61,7 @@ CLOSE_MODES = ("graceful", "now")
 
 # Event types a host records: the driver's (session_started, turn_started, activity, permission_request, question,
 # request_cancelled, prompt_blocked, turn_finished, error, exited) and the host's own.
-HOST_EVENTS = ("host_state", "role_sent")
+HOST_EVENTS = ("host_state",)
 
 DECISION_KEYS = ("behavior", "message", "interrupt", "answers")
 

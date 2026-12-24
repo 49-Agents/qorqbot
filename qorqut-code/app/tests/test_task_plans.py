@@ -9,6 +9,7 @@ from uuid import uuid4
 from qorqut.agents.task_plans import TaskPlans, plan_key
 from qorqut.instance_paths import InstancePaths
 from qorqut.signoffs.ports import HostExecution, HostInputSources, HostPeers, HostReferences, HostTasks
+from qorqut.transport.mcp_presentation import present
 from qorqut_agentic.layer import AgenticLayer
 
 import plan_template_package
@@ -171,6 +172,58 @@ class PlanFixture(Fixture):
 
 
 class HandOverTests(PlanFixture):
+    def test_closed_worker_session_still_gets_one_durable_handoff_receipt(self):
+        task = self.task(self.lead, 'Inspect sample manifest')
+        self.assertFalse(self.rows('SELECT agent_id FROM native_session_owners WHERE agent_id=?', self.worker))
+        args = {'scope': 'global', 'task_id': task['id'], 'worker_id': self.worker,
+                'brief': 'Inspect the manifest and attach the finding.', 'plan': PLAN}
+        options = {'idempotency_key': str(uuid4())}
+        response = self.app.invoke(self.ctx(self.lead), 'tasks_delegate', args, options)
+        receipt = self.ok(response)['handoff']
+        self.assertEqual(receipt['worker_id'], self.worker)
+        self.assertEqual(receipt['state'], 'queued')
+        for detail in ('compact', 'full', 'text'):
+            visible = present('tasks_delegate', plain(response.to_dict()), detail)
+            self.assertEqual(visible['data']['handoff'], receipt)
+        self.assertIn(task['title'], self.queue(self.worker))
+        event = receipt['inbox_event_id']
+        self.assertEqual(
+            [tuple(row) for row in self.rows(
+                'SELECT e.source_id,d.required,d.acknowledged_at FROM inbox_events e '
+                'JOIN inbox_deliveries d ON d.event_id=e.id WHERE e.id=? AND d.agent_id=?', event, self.worker)],
+            [(task['id'], 1, None)])
+        self.assertEqual(
+            [row[0] for row in self.rows("SELECT body FROM thread_messages WHERE event_id=? AND kind<>'system'", event)],
+            [args['brief']])
+        replay = self.app.invoke(self.ctx(self.lead), 'tasks_delegate', args, options)
+        self.assertEqual(self.ok(replay)['handoff'], receipt)
+        self.assertEqual(self.queue(self.worker).count(task['title']), 1)
+        self.assertEqual([row[0] for row in self.rows(
+            'SELECT e.id FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id '
+            'WHERE e.source_id=? AND d.agent_id=?', task['id'], self.worker)], [event])
+
+    def test_revising_the_same_workers_brief_queues_a_required_delivery(self):
+        task = self.planned()
+        brief = 'Include prices before tax.'
+        result = self.ok(self.invoke(self.lead, 'tasks_delegate',
+                                     {'task_id': task['id'], 'worker_id': self.worker, 'brief': brief}))
+        receipt = result['handoff']
+        self.assertEqual(receipt['state'], 'queued')
+        self.assertEqual(
+            [tuple(row) for row in self.rows(
+                'SELECT e.event_type,d.required FROM inbox_events e '
+                'JOIN inbox_deliveries d ON d.event_id=e.id WHERE e.id=? AND d.agent_id=?',
+                receipt['inbox_event_id'], self.worker)],
+            [('note_added', 1)])
+        self.assertEqual(self.queue(self.worker).count(task['title']), 1)
+
+    def test_assigning_a_task_to_yourself_does_not_claim_inbox_delivery(self):
+        task = self.task(self.lead, 'Check the source')
+        result = self.ok(self.invoke(self.lead, 'tasks_delegate',
+                                     {'task_id': task['id'], 'worker_id': self.lead, 'brief': 'Check the original.'}))
+        self.assertEqual(result['handoff'], {'worker_id': self.lead, 'state': 'recorded'})
+        self.assertEqual(result['task']['worker_ids'], (self.lead,))
+
     def test_a_delegated_task_carries_its_plan(self):
         task = self.planned()
         shown = self.read(self.worker, task)

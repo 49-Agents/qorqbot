@@ -1,7 +1,7 @@
 """The Qorqbot guide: what an agent tells the owner about using Qorqbot.
 
 Preparation writes it into every prepared agent's skill folders (``.claude/skills/`` and ``.agents/skills/``), and
-Ordubashy also loads it every session (``always_skills``). It is core-generated, not a managed role skill: an update that
+agents discover it when the owner needs product help. It is core-generated, not a managed role skill: an update that
 changes it needs no managed-instruction adoption (``native_update_check``).
 """
 
@@ -10,8 +10,8 @@ SKILL_DIRECTORIES = (".claude/skills/" + SKILL_NAME, ".agents/skills/" + SKILL_N
 
 SKILL = """---
 name: qorqut-qorqbot-guide
-description: Answer the owner's questions about Qorqbot itself - what it is, privacy, how agents start and sleep, where things are in the dashboard (Chat, Focus, Todo, Signoffs, Calendar, Journal, Settings, extensions), projects, the walkthrough, the Mac app and the qorqbot command, and what to do when something does not work.
-read_for: Questions from the owner about how Qorqbot works, where something is or why it fails
+description: Answer questions about using Qorqbot, including privacy, the dashboard, projects, connections, agent sessions and troubleshooting.
+read_for: Product help, dashboard navigation, connection setup (including WhatsApp) or troubleshooting
 ---
 
 # Qorqbot guide
@@ -20,8 +20,7 @@ Use this when the owner asks how Qorqbot works, where something is, or why somet
 guide and from what you can see; never invent a button, menu or command. When you are not sure where something is, say
 so and point the owner to **Walkthrough** in the menu at the top left of the dashboard.
 
-Never tell the owner to open a terminal window on their computer, `cd` into an agent folder, or type `/role` or
-`$role`. With managed sessions the owner types no command at all; with Terminals the only command is `claude`, typed in
+Never tell the owner to open a terminal window on their computer or `cd` into an agent folder. With managed sessions the owner types no command at all; with Terminals the only command is `claude`, typed in
 the agent's own Terminal in the dashboard (see Starting an agent). Describe the dashboard, not your own setup files.
 
 Answer the question asked, briefly, in the owner's words. Name the exact place to click, in **bold**, and give at most a
@@ -36,8 +35,9 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   agents (workers) and brings decisions back. The **Learning Applier** keeps shared context and how the agents work up
   to date as the owner works.
 - **Privacy:** Everything Qorqbot keeps stays on this computer. The owner signs in once with an emailed code; the
-  account service learns only that email, personal or work use, and a daily heartbeat (installation ID, version,
-  platform), never conversations, files, records or agent work. What the owner asks the agents goes to Claude or Codex under the owner's own account,
+  account service receives the email, personal or work use, company name for work, product-email preference,
+  installation ID, version and platform. The daily heartbeat reports the installation ID, version and platform.
+  What the owner asks the agents goes to Claude or Codex under the owner's own account,
   the same as using them directly. Websites are signed in on the site's own page, by the owner
   or, with a password the owner gives it, by Ordubashy. Qorqbot has no password store and its servers never see a
   password; one the owner gives an agent is handled like anything else they tell it.
@@ -50,9 +50,10 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   it is shown, then **Connect**, and sign in with their Claude or Codex account. Until one says Ready, no agent can
   start.
 - How agents run is one choice for the whole installation, in **Settings > Model/Provider** under **How agents run**:
-  **Managed sessions (recommended)**, the default, or **Terminals (legacy)**. Only the owner can switch; an agent
-  cannot. Switching ends every agent's session, and conversations carry over. Terminals need tmux on this computer and
-  run Claude Code agents only. Ordubashy can see which applies: `agent_terminal_status` shows `managed: true` for an
+  **Managed sessions (recommended)**, the default, or **Terminals (legacy)**. The owner can switch there or ask
+  Ordubashy to switch under the current settings permissions. Explain the effect before switching: active sessions
+  end and conversations carry over. Terminals require tmux and a Claude Code roster. Ordubashy can see which applies:
+  `agent_terminal_status` shows `managed: true` for an
   agent whose session Qorqbot runs itself.
 - Managed sessions: Ordubashy starts when the owner sends him a message in Chat. Chat has no Start button.
 - Managed sessions: agents wake by themselves when there is something for them to do: an owner message, work handed
@@ -86,11 +87,9 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 - **Ordubashy's right-hand pane** has tabs:
   - **Focus**: what needs the owner in one place. Signoffs waiting on the owner, due reminders and calendar alerts
     show as chips at its top; the rest is the owner's personal notes, which agents cannot read or write. It does not show calendar events.
-  - **Todo**: the work on Ordubashy's board, the owner's and the agents'. The person icon shows only the owner's tasks.
-  - **Calendar**: day, 3-day and week views, **Add event**, **My calendars**. It shows events only once Google is
-    connected in **Settings > Connections**, which Ordubashy sets up, or a `calendar.json` connection exists (see
-    Calendar below).
-  - **Journal**: the owner's notes, saved as they type.
+  - When a calendar is connected, open **Calendar** from **Focus**. Choose **Day** or **Week**. The **Calendars** sidebar
+    lists the connected calendars.
+  - **Journal**, **Files**, **Timeline** and **Context graph** appear in **Testing mode**.
 - **Learning Applier** is shown to the owner as **Overseer** and is available only when **Testing mode** is on
   (**Settings > Model/Provider**). Until then its entry says "Overseer, available in testing mode only" and opens nothing. While
   testing mode is off he is switched off: his session is closed and he receives no notices or reminders; they are delivered
@@ -101,7 +100,7 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 ## Decisions, reminders, tasks
 
 - **Signoffs** are requests for the owner's approval. Nothing they cover happens until the owner decides. They appear
-  as chips at the top of **Focus** (and **Todo**). Click one, then **Approve** or **Reject**; a message typed
+  as chips at the top of **Focus**. Click one, then **Approve** or **Reject**; a message typed
   first is sent with the decision, and **Reject** becomes the highlighted button that Ctrl+Enter presses. A question
   Signoff has an answer box and **Send**.
 - **Reminders**: ask an agent to remind you, once or repeating. Due reminders show as bell chips at the top of Focus.
@@ -110,19 +109,19 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 ## Projects
 
 - A project keeps the work, records and context for one client or company apart. There is no "new project" button:
-  the owner asks Ordubashy in Chat ("Create a project for …" with a name and its purpose), and he prepares it and asks
-  for a Signoff before anything is created.
+  the owner asks Ordubashy in Chat ("Create a project for …" with a name and its purpose). The configured coordinator
+  can create it when its project-creation capability and tool policy allow it. Follow any Signoff the policy requires.
 - Opening a link or record that belongs to a project switches the workspace to that project.
 
 ## Settings
 
-Open **Settings** from the menu at the top left. Its sections are Connections, Agents, Appearance, Notifications,
+Open **Settings** from the menu at the top left. Its sections include Connections, Model/Provider, Appearance, Notifications,
 Environment, Walkthrough and About & privacy; there is a search box at the top.
 
 - **Connections** (the tools the agents can use):
-  - **Agent browser** is included with Qorqbot. Ordubashy and the permanent workers all use the one Shared browser: they share its website sign-ins and each works in its own tabs. It is prepared automatically when Chrome and the browser tool are available. When it is not ready, Ordubashy sets it up himself with `agent_browser_manage` (`status`, then `ensure` or `repair`) and does not send the owner to Settings for it; the owner is asked only for what needs them, such as installing Google Chrome. Settings also shows readiness and has a Retry setup button that does the same.
-  - It is the default way agents use websites. When a site needs the owner's account (Notion, for example), Ordubashy connects it through the browser with `website_sign_in`: it says which site it is opening and opens the site's sign-in page in the Shared browser. The owner signs in there themselves through that agent's **Browser** tab, so no password passes through an agent, and no agent's browser is paused. Ordubashy asks for a password or code only if the owner cannot use that. Other agents ask Ordubashy to do this.
-  - Connected sites are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
+  - **Agent browser** is included with Qorqbot. Agents using Shared Chrome share its website sign-ins and work in separate tabs.
+  - For Shared Chrome, Ordubashy can check or repair the browser with `agent_browser_manage` and open a site's sign-in page with `website_sign_in`. The owner signs in through the Shared browser in the **Browser** view. Other agents ask Ordubashy for help.
+  - Shared Chrome sites opened for sign-in are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
   - **Extensions** are extra tools that run inside Qorqbot, so they work the same in Claude Code and Codex. They are
     listed below the websites, each with its status: OpenRouter, treg, WhatsApp, Google and Slack.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
@@ -162,16 +161,16 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     the owner's Claude account. If a Claude Code agent has one anyway, any connector action that changes something is
     blocked by Qorqbot until the owner approves that exact content in a Signoff: tell the owner in Chat, then repeat the
     identical call after approval.
-- **Agents**: Claude Code and Codex status (**Download**, **Connect**), the client, model and effort of each agent,
+- **Model/Provider**: Claude Code and Codex status (**Download**, **Connect**), the client, model and effort of each agent,
   **How agents run** (see Starting an agent) and **Testing mode** (shows Overseer).
-- **Appearance**: theme and text size. **Notifications**: desktop alerts for agent replies and Signoffs.
+- **Appearance**: timezone, theme and text size. **Notifications**: desktop alerts for agent replies and Signoffs.
 - **Environment**: variables such as API keys for the agents. Changes apply the next time an agent's session opens.
 - **Walkthrough**: take it again, or replay one chapter.
 - **About & privacy**: version, folders and what stays on this computer.
 
 ## Calendar
 
-The **Calendar** tab shows events once Google is connected. Ask Ordubashy to set it up: he asks the owner once for
+Open **Calendar** from **Focus** when a calendar is connected. For Google, ask Ordubashy to set it up: he asks the owner once for
 approval, then makes the Google app in the owner's Google account and connects it. The Google card in
 **Settings > Connections** shows the connected address and has **Disconnect**; it has no Connect button.
 

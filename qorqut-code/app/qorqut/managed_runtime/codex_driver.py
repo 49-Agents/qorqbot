@@ -37,8 +37,8 @@ blocked real model turns):
   turn (and a compaction, and a resume). ``total`` and ``last`` carry ``totalTokens, inputTokens, cachedInputTokens,
   cacheWriteInputTokens, outputTokens, reasoningOutputTokens``: ``total`` is cumulative over the thread, ``last`` is the most recent
   request (the size of the context it sent plus its output). The driver keeps the newest one and reports it in ``turn_finished.usage``.
-* ``/compact`` or ``/model`` typed as text are NOT commands (plain text for the model); ``$role`` typed as text IS expanded to
-  the skill. ``thread/compact/start`` and ``thread/settings/update`` are the real commands (``compact`` and ``update_settings``).
+* ``/compact`` or ``/model`` typed as text are NOT commands (plain text for the model). ``thread/compact/start`` and
+  ``thread/settings/update`` are the real commands (``compact`` and ``update_settings``).
 
 Threads: a reader (stdout), a stderr drain, a writer (stdin), a waiter (process exit) and an event dispatcher, exactly as in the
 Claude driver (the process code is shared). The reader never calls user code, and ``send``, ``answer`` and ``interrupt`` only queue

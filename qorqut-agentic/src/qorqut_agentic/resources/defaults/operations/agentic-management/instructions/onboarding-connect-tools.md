@@ -13,18 +13,17 @@ complete the step with an empty list.
 
 ## Connect each one
 
-The agent browser is the default path and works with both Claude Code and
-Codex. For each site, one at a time:
+This website setup opens Shared Chrome from Claude Code or Codex. For each site, one at a time:
 
 1. Call `website_sign_in` with action `open` and the site.
 2. Ask the owner to sign in as its result says: a browser-action Signoff shown
    with `request_user_input`, whose message, such as "Sign in to Gmail.", is
    the only text you write for it (without a tab reference in the result, tell
-   them in one line to sign in through your Browser tab). Then wait for their
+   them in one line to sign in through your Browser view). Then wait for their
    answer. Only if they cannot use it, ask for the password or code and type it
    yourself; never repeat it or write it anywhere else.
 3. Confirm it worked: `website_sign_in` with action `status` only shows that the
-   site left cookies, so open the site and check that the
+   site left cookies, so open the site in Shared Chrome and check that the
    owner's account is signed in. Read only; send, change or post nothing.
 4. Tell the owner in one line that the site is connected, or what went wrong.
 

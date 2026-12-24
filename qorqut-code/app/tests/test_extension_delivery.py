@@ -144,7 +144,7 @@ class StartHook(unittest.TestCase):
         nudge = InputArbiter._typed(InputRequest("worker", TYPE_NUDGE, "k", "x").origin, "f" * 32, TYPE_NUDGE,
                                     "You have new inbox events.")
         for runtime in RUNTIMES:
-            for prompt in (continuation, nudge, "<task-notification>done</task-notification>", "/role"):
+            for prompt in (continuation, nudge, "<task-notification>done</task-notification>"):
                 with self.subTest(runtime=runtime, prompt=prompt[:20]):
                     plain = self.deliver(runtime, prompt=prompt)
                     output = self.deliver(runtime, response=self.hooked("owner_message", "Note the people."), prompt=prompt)

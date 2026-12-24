@@ -84,10 +84,6 @@ _TERMINAL_REFUSALS = {
 # call gives up, and the owner's retry with the same key finds it.
 OPEN_TOTAL_SECONDS = 45.0
 OPEN_POLL_SECONDS = 0.25
-# A fresh session is sent ``/role`` by its host, which makes Claude announce the session. When the session is still not bound this
-# long after the host was ready (the role prompt was blocked by a hook, which writes nothing), the owner's own message is delivered
-# to the host directly: it is the message that makes a resumed session announce itself too.
-ROLE_GRACE_SECONDS = 6.0
 # How long a pinless retry of an open that gave up is still recognised by its key (the session may have come up since).
 OPEN_RECORD_SECONDS = 600.0
 # What ``ManagedRuntime.ensure_open`` can fail with, as the refusal the owner sees (nothing was stored or sent). The message is
@@ -134,7 +130,7 @@ class NativeChat:
         # the arbiter wakes an asleep agent through it, and so do the nudge pass, reminders and Telegram's retry.
         self.opener = SessionOpener(runtime, managed_of=lambda: self.managed, probe=probe, registry=registry, locks=self.locks,
                                     wake=lambda: self.backend.wake(), adopt=lambda profile: self.adopt_session(profile), failure=self._open_failure,
-                                    limits=lambda: (OPEN_TOTAL_SECONDS, OPEN_POLL_SECONDS, ROLE_GRACE_SECONDS, OPEN_RECORD_SECONDS))
+                                    limits=lambda: (OPEN_TOTAL_SECONDS, OPEN_POLL_SECONDS, OPEN_RECORD_SECONDS))
         self.arbiter.opener = self.opener
         self.backend.adopt = self.adopt_session
         # What follows a change of account: the sessions of the product are restarted, one agent can move to the other product.
@@ -715,9 +711,8 @@ class NativeChat:
 
         The flow is the opener's (``SessionOpener.open``), shared with every other input source: one shared deadline
         (``OPEN_TOTAL_SECONDS``) covers the host's readiness, another caller's open it had to wait for, and the binding. The binding
-        cannot appear before Claude has taken up a first message, so a fresh session is given ``ROLE_GRACE_SECONDS`` to bind from
-        the ``/role`` its host sends, and when it does not or when the session was resumed (no role is sent) the owner's message is
-        delivered to the host directly, with a uuid derived from the request. The input admitted afterwards carries the same
+        cannot appear before Claude has taken up a first message, and the host sends a session none of its own, so the owner's
+        message is delivered to the host directly, with a uuid derived from the request. The input admitted afterwards carries the same
         uuid, which the host recognises as already taken: it is typed once, and a retry of the same request can neither send it
         twice nor open a second host. Opening turns the agent on."""
         return self.opener.open(profile, text, key, new_conversation)

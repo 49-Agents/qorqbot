@@ -338,7 +338,7 @@ class ManagedTestCase(unittest.TestCase):
 
     def spec(self, **changes):
         spec = {"agent_id": self.agent, "folder": str(self.folder), "executable": "/usr/bin/claude-fake", "args": [],
-                "env": {"FAKE_LOG": str(self.log)}, "resume_session_id": None, "send_role": False, "idle_seconds": 0,
+                "env": {"FAKE_LOG": str(self.log)}, "resume_session_id": None, "idle_seconds": 0,
                 "close_seconds": 5}
         env = changes.pop("env", {})
         spec["env"].update(env)
@@ -1043,44 +1043,39 @@ class LifecycleTest(ManagedTestCase):
         self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
 
-class RoleTest(ManagedTestCase):
+class FirstMessageTest(ManagedTestCase):
+    """The host sends a session nothing of its own: no role command, fresh or resumed. The first message is the caller's."""
+
     def sent_texts(self):
         return [r["text"] for r in self.logged("send")]
 
-    def test_a_fresh_session_gets_role_first_through_the_hosts_own_send(self):
-        running = InProcessHost(self, send_role=True)
+    def test_a_fresh_session_is_sent_nothing_until_the_caller_sends(self):
+        running = InProcessHost(self)
         client = running.ready()
         settle(client)
-        self.assertEqual(self.sent_texts(), ["/role"])
-        self.assertTrue([e for e in client.events()["events"] if e["type"] == "role_sent"])
+        self.assertEqual(self.sent_texts(), [])
+        self.assertEqual([e for e in client.events()["events"] if e["type"] == "role_sent"], [])
         client.send("hello", new_uuid())
         settle(client)
-        self.assertEqual(self.sent_texts(), ["/role", "hello"])
+        self.assertEqual(self.sent_texts(), ["hello"])
 
-    def test_the_role_turn_makes_the_agent_busy_so_an_ordinary_send_waits(self):
+    def test_a_launch_that_still_says_send_role_changes_nothing(self):
         running = InProcessHost(self, send_role=True, env={"FAKE_INIT": "start"})
         client = running.ready()
-        state = client.status()
-        # right after ready the role turn is in flight or just finished; a non-steer send never overtakes a running turn
-        if state["phase"] == "working":
-            self.assertEqual(client.send("hi", new_uuid())["reason"], "turn_running")
+        settle(client)
+        self.assertEqual(self.sent_texts(), [])
 
-    def test_a_custom_role_text(self):
-        running = InProcessHost(self, send_role="$role")
-        settle(running.ready())
-        self.assertEqual(self.sent_texts(), ["$role"])
-
-    def test_the_first_message_is_the_clients_role_command_and_the_client_is_published(self):
-        for client_name, role in (("codex", "$role"), (None, "/role")):
+    def test_the_client_is_published_and_nothing_is_sent_for_either_client(self):
+        for client_name in ("codex", None):
             with self.subTest(client=client_name):
                 self.log.unlink() if self.log.exists() else None
                 state = self.root / "managed-agents" / str(uuid.uuid4())
                 layout.private_directory(state)
                 changes = {} if client_name is None else {"client": client_name}
-                running = InProcessHost(self, state=state, agent_id=state.name, send_role=True, **changes)
+                running = InProcessHost(self, state=state, agent_id=state.name, **changes)
                 client = running.ready()
                 settle(client)
-                self.assertEqual(self.sent_texts(), [role])
+                self.assertEqual(self.sent_texts(), [])
                 self.assertEqual(client.hello()["client"], client_name or "claude")
                 self.assertEqual(layout.read_host(state)["client"], client_name or "claude")
                 client.close()
@@ -1091,25 +1086,21 @@ class RoleTest(ManagedTestCase):
         self.assertEqual(running.join(), layout.EXIT_CONFIG)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "invalid_launch")
 
-    def test_a_resumed_session_and_a_session_without_send_role_get_no_role(self):
-        running = InProcessHost(self, send_role=True, resume_session_id=new_uuid())
+    def test_a_resumed_session_is_sent_nothing_either(self):
+        running = InProcessHost(self, resume_session_id=new_uuid())
         settle(running.ready())
         self.assertEqual(self.sent_texts(), [])
         self.assertEqual(self.logged("start")[0]["resume"], FakeSession.last.session_id)
         running.client().close()
         running.join()
-        other = Path(tempfile.mkdtemp(prefix="mh-", dir=self.root)) / self.agent
-        layout.private_directory(other)
-        quiet = InProcessHost(self, state=other, send_role=False)
-        settle(quiet.ready().__class__(other))
-        self.assertEqual(self.sent_texts(), [])
 
 
 class StartupOrderTest(ManagedTestCase):
     def test_a_cli_that_announces_its_session_only_after_the_first_message_becomes_ready_by_fallback(self):
-        running = InProcessHost(self, env={"FAKE_INIT": "late"}, ready_seconds=0.3, send_role=True)
+        running = InProcessHost(self, env={"FAKE_INIT": "late"}, ready_seconds=0.3)
         client = running.ready()
-        # ready came from the fallback; the role message started the turn and the session was announced after turn_started
+        # ready came from the fallback; the first message started the turn and the session was announced after turn_started
+        self.assertEqual(client.send("first message", new_uuid())["status"], "ok")
         status = wait_for(lambda: (lambda s: s if s["session_id"] and s["phase"] == "idle" else None)(client.status()),
                           message="the session announcement")
         self.assertEqual(status["session_id"], FakeSession.last.session_id)
