@@ -132,6 +132,9 @@ class Runtime:
     # The expert sessions' owner surface over their store and runtime (``qorqut/expert_agents/``). Installed once by
     # service composition; its ``start``/``stop`` are the runtime's ``tick`` thread.
     expert_agents: object = None
+    # On-call's owner surface over its runtime (``qorqut/oncall/``). Installed once by service composition; its ``start`` clears
+    # what an earlier service left, its ``stop`` ends the session.
+    oncall: object = None
     # The managed runtime: agents switched to a headless Claude session under a detached host. Started with ``native_chat`` (which
     # holds it too); it spawns nothing on start and never stops a host on stop, so hosts outlive this service.
     managed_runtime: object = None
@@ -457,6 +460,9 @@ class Runtime:
             # summary and reply mark. Installed by service composition; absent in a bare assembled runtime.
             step("expert_agents", self.expert_agents, lambda x: x.start(), stop_with_timeout,
                  "expert agents are not composed", running=thread_running("thread")),
+            # On-call's watcher thread. A start never resumes a session; a stop ends the one that is active.
+            step("oncall", self.oncall, lambda x: x.start(), stop_with_timeout,
+                 "On-call is not composed", running=thread_running("thread")),
             # Advisory inbox notices to running native sessions; independent of any Chat view. It only sends through the
             # native input arbiter and never starts, resumes or stops an agent.
             step("inbox_nudges", self.inbox_nudges, lambda x: x.start(), stop_with_timeout, "no inbox nudges", required=True),
@@ -505,7 +511,7 @@ class Runtime:
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
         stop_order = ("recovery_admin", "maintenance_capture", "recovery_settler", "agent_worker", "context", "history", "inbox_nudges",
-                      "expert_agents", "native_chat", "schedule_engine", "broadcast_dispatcher", "activity", "changes",
+                      "expert_agents", "oncall", "native_chat", "schedule_engine", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
         # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.

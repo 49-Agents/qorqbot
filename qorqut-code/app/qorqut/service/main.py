@@ -133,6 +133,9 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     # clients reach the service at the same advertised endpoint the managed sessions are given.
     from qorqut.expert_agents.service import build as build_expert_agents
     runtime.expert_agents = build_expert_agents(runtime, endpoint=endpoint)
+    # On-call, the owner's stand-in: active only between its Start and Stop, so composing it starts nothing.
+    from qorqut.oncall.service import build as build_oncall
+    runtime.oncall = build_oncall(runtime, endpoint=endpoint)
     if nightly_maintenance is _DEFAULT_MAINTENANCE:
         from qorqut.storage import backup_place
         from qorqut.storage.versioning import NightlyMaintenance

@@ -76,6 +76,8 @@ class AuthenticatedPrincipal:
     # its class, never an argument or an option.
     expert_session_id: str | None = None
     expert_class_id: str | None = None
+    # The On-call session a bearer belongs to, from credential metadata alone.
+    oncall_session_id: str | None = None
     # Registered application integration identity; unrelated to owner/agent tokens.
     integration_id: str | None = None
     integration_slug: str | None = None
@@ -228,6 +230,29 @@ class Authentication:
                 raise DomainError("unauthenticated", "Expert-session credential is invalid or revoked")
             return AuthenticatedPrincipal(owner, row["id"], expert_session_id=binding["session_id"],
                 expert_class_id=binding["class_id"])
+
+    def oncall_session(self, authorization):
+        """Resolve the On-call session's credential to the installation owner, with the session it belongs to.
+
+        Only ``/mcp/oncall`` asks this. Like an Expert session's, the credential satisfies no other resolver here, and no
+        other credential resolves here."""
+        from qorqut.oncall.credentials import credential_binding
+        if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+            raise DomainError("unauthenticated", "An On-call bearer credential is required")
+        token = authorization[7:]
+        if not 32 <= len(token) <= 512 or any(char.isspace() for char in token):
+            raise DomainError("unauthenticated", "Invalid On-call credential")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.database.read() as uow:
+            row = uow.connection.execute("SELECT c.*, p.kind, p.active principal_active FROM credentials c JOIN principals p ON p.id=c.principal_id WHERE c.token_hash=?", (digest,)).fetchone()
+            binding = credential_binding(row["metadata_json"]) if row else None
+            if (row is None or binding is None or row["kind"] != "human"
+                    or not row["principal_active"] or row["revoked_at"] or row["expires_at"]):
+                raise DomainError("unauthenticated", "On-call credential is invalid or revoked")
+            owner, _, _ = self.installation_owner(connection=uow.connection)
+            if row["principal_id"] != owner.id:
+                raise DomainError("unauthenticated", "On-call credential is invalid or revoked")
+            return AuthenticatedPrincipal(owner, row["id"], oncall_session_id=binding["session_id"])
 
     def verify_bootstrap_token(self, token):
         return isinstance(token, str) and bool(self.bootstrap_token) and hmac.compare_digest(token, self.bootstrap_token)

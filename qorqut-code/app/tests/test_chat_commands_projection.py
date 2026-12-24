@@ -33,6 +33,58 @@ class CommandRecordTest(unittest.TestCase):
             self.assertIsNone(result.entry, text)
 
 
+def answer(blocks, message="msg_1", stop="end_turn"):
+    """One record of a Claude message: Claude Code writes its thinking and its text as records of their own."""
+    value = {"type": "assistant", "uuid": f"{message}-{blocks[0]['type']}", "sessionId": "s1", "timestamp": "2026-12-21T10:00:00Z",
+             "message": {"role": "assistant", "id": message, "stop_reason": stop, "content": blocks}}
+    return SimpleNamespace(kind="json", value=value, offset=20, length=10)
+
+
+THINKING = [{"type": "thinking", "thinking": "Let me look."}]
+SAID = [{"type": "text", "text": "Done."}]
+
+
+class ThinkingFirstTest(unittest.TestCase):
+    """The thinking record is already marked as the end of the turn; the reply that follows keeps who started it."""
+
+    def projector(self, state=None):
+        return projection.Projector("claude", "s1", state, resolver=lambda marker, kind: kind)
+
+    def test_the_reply_keeps_who_started_the_turn(self):
+        for text, origin, work in (("How is it going?", projection.ORIGIN_USER, True),
+                                   (projection.marker_text("marker-01", "inbox_nudge", "Look."), projection.ORIGIN_NUDGE, False),
+                                   (projection.marker_text("marker-02", "reminder", "Due."), projection.ORIGIN_SYSTEM, False)):
+            with self.subTest(origin=origin):
+                projector = self.projector()
+                projector.feed(record(text, "u1"))
+                self.assertIsNone(projector.feed(answer(THINKING)).completion)
+                saved = projector.state.dump()  # indexing can stop between the two records
+                done = self.projector(projection.ProjectorState.load(saved)).feed(answer(SAID)).completion
+                self.assertEqual((done.origin, done.user_work), (origin, work))
+
+    def test_a_turn_that_ends_with_thinking_only_stays_silent_and_the_next_one_starts_fresh(self):
+        projector = self.projector()
+        projector.feed(record("How is it going?", "u1"))
+        projector.feed(answer(THINKING))
+        following = projector.feed(record(projection.marker_text("marker-01", "inbox_nudge", "Look."), "u2"))
+        self.assertTrue(following.silent_end)
+        done = projector.feed(answer(SAID, "msg_2")).completion
+        self.assertEqual((done.origin, done.user_work), (projection.ORIGIN_NUDGE, False))
+
+    def test_an_input_between_the_two_records_drops_what_was_kept(self):
+        projector = self.projector()
+        projector.feed(record("How is it going?", "u1"))
+        projector.feed(answer(THINKING))
+        projector.feed(record(projection.marker_text("marker-01", "inbox_nudge", "Look."), "u2"))
+        done = projector.feed(answer(SAID)).completion
+        self.assertEqual((done.origin, done.user_work), (projection.ORIGIN_NUDGE, False))
+
+    def test_a_state_saved_before_this_loads_without_it(self):
+        saved = projection.ProjectorState().dump()
+        del saved["ended"]
+        self.assertIsNone(projection.ProjectorState.load(saved).ended)
+
+
 def codex(payload, offset):
     return SimpleNamespace(kind="json", value={"type": "event_msg", "timestamp": "2026-11-28T16:42:00Z", "payload": payload},
                            offset=offset, length=10)

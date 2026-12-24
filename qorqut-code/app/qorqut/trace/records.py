@@ -65,6 +65,7 @@ import sqlite3
 import time
 
 from qorqut_operations import local_time
+from qorqut.oncall.actions import unmarked
 
 from . import store
 from .store import ensure_schema, event_id, get_position, norm_ts, now_ts, set_position, upsert  # noqa: F401  (re-exported)
@@ -768,7 +769,8 @@ def src_receipts(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
         data = result.get("data", result) if isinstance(result, dict) else result
         data = data if isinstance(data, dict) else {}
         op = r["operation_name"]
-        refs = {"operation_name": op, "receipt": r["idempotency_key"], "target_namespace": r["target_namespace"]}
+        key = unmarked(r["idempotency_key"])
+        refs = {"operation_name": op, "receipt": key, "target_namespace": r["target_namespace"]}
         rem = data.get("reminder") if isinstance(data.get("reminder"), dict) else None
         schedule = data.get("schedule") if isinstance(data.get("schedule"), dict) else None
         if rem is None and op in REMINDER_OPS and schedule and isinstance(schedule.get("reminder"), dict):
@@ -786,7 +788,7 @@ def src_receipts(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
             if op == "agents_update":
                 agents = ctx.agents_among(data.get("agent_id"))
         events.append(make_event(
-            f"db:idempotency_receipts#{r['principal_id']}|{r['target_namespace']}|{op}|{r['idempotency_key']}",
+            f"db:idempotency_receipts#{r['principal_id']}|{r['target_namespace']}|{op}|{key}",
             "owner_action", "", ts, ctx.actor(r["principal_id"]), summary, agents=agents, refs=refs))
     return events, {"ts": keep_max(pos.get("ts"), top)}
 

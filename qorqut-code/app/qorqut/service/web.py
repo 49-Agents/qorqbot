@@ -196,6 +196,10 @@ class SelectiveGZip:
             return False
         if parts[:2] == ["root", "agents"] and parts[3:4] == ["browser-live"]:
             return False  # The live browser view: a stream of JPEG pictures, and its small input posts.
+        if parts[:3] == ["root", "oncall", "events"]:
+            return False  # On-call's event stream.
+        if parts[:3] == ["root", "oncall", "speech"]:
+            return False  # On-call's voice: sound sent as it is made, which compression would hold back.
         if parts[:3] == ["root", "files", "download"]:
             return False  # Exact bytes with their own Content-Length, streamed from the opened file.
         return True
@@ -230,6 +234,10 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
         from qorqut.transport.expert_mcp import ExpertSessionCaller
         expert_mcp = MCPTransport(runtime, authentication, origins,
                                   caller=ExpertSessionCaller(runtime, authentication))
+    oncall_mcp = None
+    if not agent_only:
+        from qorqut.oncall.service import mcp_transport
+        oncall_mcp = mcp_transport(runtime, authentication, origins)
     if dashboard_root is None:
         from qorqut.installation import component
         dashboard_root = component(runtime.paths, "dashboard")
@@ -250,6 +258,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
                     await stack.enter_async_context(owner_mcp.manager.run())
                 if expert_mcp is not None:
                     await stack.enter_async_context(expert_mcp.manager.run())
+                if oncall_mcp is not None:
+                    await stack.enter_async_context(oncall_mcp.manager.run())
                 if manage_lifecycle:
                     async def prepare_agent_browsers():
                         from qorqut.browser.setup import ensure_all, loop_wait
@@ -367,6 +377,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
         mcp_routes.append(MCPRoute(owner_mcp, {"/mcp/owner", "/mcp/owner/"}))
     if expert_mcp is not None:
         mcp_routes.append(MCPRoute(expert_mcp, {"/mcp/expert", "/mcp/expert/"}))
+    if oncall_mcp is not None:
+        mcp_routes.append(MCPRoute(oncall_mcp, {"/mcp/oncall", "/mcp/oncall/"}))
     # The selected extensions' ASGI routes (an embedded proxy, a canvas) go before the wildcard API route. A route
     # contribution grants no authority: each extension handler applies the owner and bearer checks it needs.
     contributions = [extension.web(api, agent_only=agent_only) for extension in runtime.selection.extensions]
@@ -390,6 +402,7 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     application.state.mcp = mcp
     application.state.owner_mcp = owner_mcp
     application.state.expert_mcp = expert_mcp
+    application.state.oncall_mcp = oncall_mcp
     application.state.http_api = api
     application.add_middleware(ServiceBoundary, origins=origins, frame_rules=frame_rules)
     # Added after ServiceBoundary: Starlette's add_middleware inserts at the

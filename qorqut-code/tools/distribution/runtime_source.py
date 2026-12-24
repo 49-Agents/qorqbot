@@ -89,6 +89,10 @@ REQUIRED_RUNTIME_ASSETS = {
                          "qorqut-code/dashboard/js/agent-trust-row.js", "qorqut-code/dashboard/js/agent-terminal-view.js",
                          "qorqut-code/dashboard/css/legacy-terminals.css",
                          "qorqut-code/dashboard/LICENSES/xterm-MIT.txt", "qorqut-code/dashboard/THIRD-PARTY-NOTICES.md"),
+    # The licences of the browser code On-call's live call ships (js/vendor/vad, js/vendor/ort).
+    "on-call-licences": ("qorqut-code/dashboard/LICENSES/vad-web-ISC.txt", "qorqut-code/dashboard/LICENSES/onnxruntime-web-MIT.txt",
+                         "qorqut-code/dashboard/LICENSES/onnxruntime-web-ThirdPartyNotices.txt",
+                         "qorqut-code/dashboard/THIRD-PARTY-NOTICES.md"),
     "core-instructions": ("qorqut-agentic/src/qorqut_agentic/resources/defaults/roles/imported-roles",
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
     "email-engine": ("services/email-engine/pyproject.toml", "services/email-engine/LICENSE",

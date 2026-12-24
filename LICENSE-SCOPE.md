@@ -42,6 +42,9 @@ apply to those components independently. In particular:
   terms; see `qorqut-code/dashboard/THIRD-PARTY-NOTICES.md`.
 - `qorqut-code/dashboard/js/vendor/force-graph.min.js` retains its MIT terms (its bundled d3
   modules are ISC); see `qorqut-code/dashboard/THIRD-PARTY-NOTICES.md`.
+- `qorqut-code/dashboard/js/vendor/vad/` retains the ISC terms of vad-web and the MIT terms of the Silero VAD model, and
+  `qorqut-code/dashboard/js/vendor/ort/` the MIT terms of onnxruntime-web and those of the libraries built into it; see
+  `qorqut-code/dashboard/THIRD-PARTY-NOTICES.md`.
 - Python dependencies carry their own license files in their wheel metadata.
   Certifi is MPL-2.0; its Python and certificate source files are included in its
   wheel. Preserve their MPL rights and notices.

@@ -165,7 +165,7 @@ LEFT_OUT = (
                            _RUNTIME + "restore-placed.json",
                            "config/agentic-copy-identity.json", "config/extension-install.json",
                            "config/extension-change.json", "config/.agentic-layer.pending",
-                           _HOSTS, *_OWN_LOCKS),
+                           _HOSTS, _RUNTIME + "oncall", *_OWN_LOCKS),
          reason="Belongs to the running process or to the old folders.", what_to_do="Nothing.",
          owner="Files of the running Qorqbot"),
     Part("overseer_worktrees", ("operations/.agentic-worktrees", _RUNTIME + "agentic-worktrees"),
