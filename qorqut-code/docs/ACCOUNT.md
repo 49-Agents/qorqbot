@@ -45,9 +45,10 @@ Nothing else is sent: no conversations, prompts, files, records, agent names or 
   kept and shown while offline. The licence belongs to the email, so changing between personal and work use keeps it,
   and a different email, signing out or a revoked token forgets it. It is display only: it never blocks use, adds a
   reminder or enforces the January 1, 2027 date.
-- **Updates.** When the latest release is newer than the installed version, the dashboard shows a one-line notice
-  and Settings > About links to the download page. Nothing is downloaded or applied automatically; updating is still
-  `./qorqbot update ARCHIVE --sha256 HEX` or a new app download (`docs/distribution/UPDATES.md`).
+- **Updates.** When a newer release is available, a supported folder installation offers **Update** in the dashboard.
+  Download it, then click **Restart and update** to install it. Other installations keep the download link. Nothing is
+  downloaded or installed automatically. A manual archive update and the Mac app update are also available; see
+  [Updating Qorqbot](distribution/UPDATES.md).
 - **When sign-in is required.** Released builds (a folder install whose payload records a version) require it. A
   source checkout, used for development and the test harnesses, asks only with `QORQBOT_ACCOUNT=on`.
   `QORQBOT_ACCOUNT=off` turns it off anywhere.

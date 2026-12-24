@@ -188,7 +188,7 @@ class TickTests(Case):
         self.db.execute("INSERT INTO native_session_owners VALUES(?, 'running')", (AGENT,))
         self.rows = {}
         uow = SimpleNamespace(connection=self.db, repository=lambda name: FakeRepository(self.rows))
-        self.runtime.database.transaction = contextmanager(lambda: (yield uow))
+        self.runtime.database.transaction = contextmanager(lambda **kwargs: (yield uow))
         self.control.app = SimpleNamespace(ensure_writes_open=lambda uow: None)
         self.control._authorized = lambda action, uow: self.target
         self.executed = []

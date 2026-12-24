@@ -11,10 +11,11 @@ const accountGate = (() => {
   const RECHECK = 6 * 3600 * 1000, FIRST_RECHECK = 15000;
   let root = null, email = '', marketing = false, resolveGate = null, optional = false, blocked = [];
 
-  function updateMessage(view) {
-    const update = view && view.update;
+  function updateMessage(view, appView = null) {
+    const inApp = appView?.supported && appView.available;
+    const update = inApp || (view && view.update);
     if (!update || !update.version) return null;
-    return {text: `Qorqbot ${update.version} is available.`, action: 'Download', url: update.url || 'https://qorqbot.com/downloads/',
+    return {text: `Qorqbot ${update.version} is available.`, action: inApp ? 'Update' : 'Download', url: update.url || 'https://qorqbot.com/downloads/',
       version: update.version};
   }
   // "March 15, 2027" from an ISO date or timestamp, read as a calendar date so the time zone never shifts the day.
@@ -53,8 +54,8 @@ const accountGate = (() => {
     + '<g style="fill:var(--elevated,#161616)" transform="rotate(-22 80 86)"><path transform="translate(90 73) rotate(-12)" d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/><path transform="translate(116.5 72) rotate(-12)" d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g>'
     + '<g style="fill:var(--elevated,#161616)" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(.65) translate(-91 -103)" d="M91 101 C86 96 82 97 75 101 C64 107 54 103 53 90 C46 108 58 120 73 115 C82 113 88 108 91 105 C95 108 101 113 109 114 C123 117 134 106 127 89 C126 102 117 106 107 101 C100 97 96 96 91 101 Z"/></g></svg>';
   let shownUpdate = null;
-  function paintUpdate(view) {
-    const notice = updateMessage(view);
+  function paintUpdate(view, appView = typeof appUpdate === 'undefined' ? null : appUpdate.view()) {
+    const notice = updateMessage(view, appView);
     let dismissed = null;
     try { dismissed = sessionStorage.getItem(UPDATE_DISMISSED); } catch (_) { /* Shown again next time. */ }
     if (!notice || dismissed === notice.version || shownUpdate === notice.version) return;
@@ -62,7 +63,11 @@ const accountGate = (() => {
     const later = () => { try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ } };
     notify({text: notice.text, sub: 'New version', icon: UPDATE_ICON, actions: [
       {label: 'Later', run: later},
-      {label: notice.action, run: () => { later(); window.open(notice.url, '_blank', 'noopener,noreferrer'); }}]});
+      {label: notice.action, run: async () => {
+        later();
+        if (notice.action === 'Update') { await selectGlobal('settings'); settingsShowSection('about'); }
+        else window.open(notice.url, '_blank', 'noopener,noreferrer');
+      }}]});
   }
 
   async function read() { return coreData(await api('/root/account')); }
@@ -179,11 +184,19 @@ const accountGate = (() => {
   // Resolves once the owner may use the dashboard: already signed in, signed in now, sign-in not required, or not
   // the owner (agents' embedded views never reach here).
   async function boot() {
+    if (typeof appUpdate !== 'undefined') await appUpdate.start();
     let view;
     try { view = await read(); } catch (_) { return null; }
     paintUpdate(view);
     // The first read after a start only begins the release check; its answer is ready moments later.
-    const recheck = async () => { try { paintUpdate(await read()); } catch (_) { /* Checked again later. */ } };
+    const recheck = async () => {
+      try {
+        const account = await read();
+        let update = null;
+        try { if (typeof appUpdate !== 'undefined') update = await appUpdate.refresh(); } catch (_) { /* Use the download notice. */ }
+        paintUpdate(account, update);
+      } catch (_) { /* Checked again later. */ }
+    };
     setTimeout(recheck, FIRST_RECHECK);
     setInterval(recheck, RECHECK);
     if (!view.required) return view;

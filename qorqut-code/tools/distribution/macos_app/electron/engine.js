@@ -268,9 +268,8 @@ class Engine {
   }
 
   /**
-   * Whether the folder's own updater can apply the bundled version: it refuses a different database schema or
-   * platform (native_update.py). Checked before offering an update so the app never offers one that is certain
-   * to be refused. Resolves to { compatible, reason }.
+   * Whether the folder's updater can apply the bundled version. Older updaters refuse a different database schema;
+   * all updaters refuse a different platform. Resolves to { compatible, reason }.
    */
   async updateCompatibility() {
     let installed;
@@ -283,7 +282,8 @@ class Engine {
     if (!bundled) return { compatible: false, reason: 'unreadable' };
     const platform = (payload) => payload.platform || 'ubuntu24-x86_64';
     if (platform(bundled) !== platform(installed)) return { compatible: false, reason: 'platform' };
-    if (!bundled.schema_target || JSON.stringify(bundled.schema_target) !== JSON.stringify(installed.schema_target)) {
+    if (!bundled.schema_target || (JSON.stringify(bundled.schema_target) !== JSON.stringify(installed.schema_target)
+        && !(installed.update?.carry >= 1))) {
       return { compatible: false, reason: 'schema' };
     }
     return { compatible: true, reason: '' };

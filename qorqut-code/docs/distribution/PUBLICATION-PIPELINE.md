@@ -56,6 +56,10 @@ download qualification, not to every code change.
    archive's setup, verification, startup, local UI and owner, task creation,
    restart, running/bad-checksum update refusal, two same-schema updates, preserved
    database inode/record/document bytes, and writes confined to the installation.
+   With `--previous-archive PREVIOUS` (a release built with data carry) it also runs
+   the carry cases: update from the previous release with its records, an update killed
+   during the carry (before and after saved data has changed) and then recovered, and a refused
+   checksum; a release that advertises in-app update needs them.
    Agent preparation, browser operation and optional connector installation need
    their corresponding acceptance evidence too. Synthetic provider tests do not
    establish authenticated real-account connectivity.

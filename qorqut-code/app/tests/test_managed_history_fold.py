@@ -302,6 +302,21 @@ class ShortChainTests(Chain):
         self.assertEqual(self.verify(offline=True), set(self.digests))
 
 
+class NoHistoryTests(Chain):
+    COUNT = 0
+
+    def test_an_installation_that_never_updated_has_nothing_to_fold(self):
+        shutil.rmtree(self.history)
+        self.assertEqual(self.fold(), {'folded': 0})
+        self.assertFalse(self.history.exists())
+
+    def test_a_history_that_is_not_a_private_directory_is_still_refused(self):
+        shutil.rmtree(self.history)
+        self.history.write_text('not a directory')
+        with self.assertRaises(DomainError):
+            self.fold()
+
+
 class WalkTests(Chain):
     def folded_walk(self, offline):
         self.fold()

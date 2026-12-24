@@ -157,6 +157,19 @@ class AgenticInboxBridge:
         return {"instance_id": instance_id, "change_id": change_id, "sequence": sequence}
 
 
+def _reported(bridge, error):
+    """Record and log one failed step of the agentic reconcile as a bounded diagnostic.
+
+    No exception text, paths, attribution or file contents enter it. Pending durable work remains retryable.
+    """
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or re.fullmatch(r"[A-Za-z0-9_]{1,80}", code) is None:
+        code = "agentic_callback_failed"
+    error_type = type(error).__name__[:80]
+    bridge._last_callback_failure = {"code": code, "error_type": error_type, "observed_at": utc_now()}
+    LOG.warning("Agentic inbox reconcile failed: %s (%s)", code, error_type)
+
+
 def attach_agentic_inbox(runtime, layer, inbox):
     """Bind an installed layer to HostInbox and compose the existing nudge hook once.
 
@@ -172,11 +185,29 @@ def attach_agentic_inbox(runtime, layer, inbox):
     if existing is not None or bound is not None:
         if (isinstance(existing, AgenticInboxBridge) and existing is bound and existing.layer is layer
                 and getattr(existing, "_backend", None) is backend
+                and backend.before_reconcile is getattr(existing, "_scan", None)
                 and backend.reconcile is getattr(existing, "_hook", None)):
             return existing
         raise DomainError("invalid_configuration", "Conflicting agentic inbox attachment")
     bridge = AgenticInboxBridge(layer)
     previous = backend.reconcile
+    scanned = [True]   # whether this pass's scan ran, for the diagnostic the drain keeps while it lasts
+
+    def scan():
+        """Reconcile the module's external edits before the host write unit is opened.
+
+        The scan walks and hashes the whole authoring tree and commits in the module store: it takes the authoring
+        lock and its own transaction, so it runs with no host write unit open and holds no host writer. It never
+        waits for the authoring lock, and a pass that cannot have it fails here alone: the host duties of the pass
+        still run and the next pass scans again.
+        """
+        try:
+            layer.changes.scan(lock_timeout=0)
+        except Exception as error:
+            scanned[0] = False
+            _reported(bridge, error)
+        else:
+            scanned[0] = True
 
     def reconcile(uow):
         if previous is not None:
@@ -184,31 +215,24 @@ def attach_agentic_inbox(runtime, layer, inbox):
         connection = uow.connection
         connection.execute("SAVEPOINT agentic_inbox_drain")
         try:
-            # A restored/foreign feed must fail before scanning can append events
+            # A restored/foreign feed must fail before draining can append events
             # that happen to fill the missing sequence numbers.
             bridge.status(uow)
-            # Never wait for the module authoring lock while holding the main
-            # database writer. The next existing nudge pass retries the scan.
-            layer.changes.scan(lock_timeout=0)
             result = bridge.reconcile(uow)
         except Exception as error:
             connection.execute("ROLLBACK TO SAVEPOINT agentic_inbox_drain")
             connection.execute("RELEASE SAVEPOINT agentic_inbox_drain")
-            code = getattr(error, "code", None)
-            if not isinstance(code, str) or re.fullmatch(r"[A-Za-z0-9_]{1,80}", code) is None:
-                code = "agentic_callback_failed"
-            error_type = type(error).__name__[:80]
-            bridge._last_callback_failure = {"code": code, "error_type": error_type, "observed_at": utc_now()}
-            # No exception text, paths, attribution or file contents enter this
-            # bounded diagnostic. Pending durable work remains retryable.
-            LOG.warning("Agentic inbox reconcile failed: %s (%s)", code, error_type)
+            _reported(bridge, error)
             return None
         else:
             connection.execute("RELEASE SAVEPOINT agentic_inbox_drain")
-            bridge._last_callback_failure = None
+            # A scan that failed in this pass is the last failure there is to report, as when it ran here.
+            if scanned[0]:
+                bridge._last_callback_failure = None
             return result
 
-    bridge._backend, bridge._hook = backend, reconcile
+    bridge._backend, bridge._hook, bridge._scan = backend, reconcile, scan
     host.agentic_inbox_bridge = runtime.agentic_inbox_bridge = bridge
     backend.reconcile = reconcile
+    backend.before_reconcile = scan
     return bridge

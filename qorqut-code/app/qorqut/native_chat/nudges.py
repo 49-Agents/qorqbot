@@ -246,7 +246,9 @@ def _moment(text: str) -> float:
 
 class NudgeBackend:
     """``reconcile`` is the one optional hook run first in every pass inside its own write transaction (the later combined host
-    passes the accepted Task snooze reconciliation here). A failing hook never blocks nudges."""
+    passes the accepted Task snooze reconciliation here). A failing hook never blocks nudges. ``before_reconcile`` is the one
+    optional step run just before that transaction is opened, for the hook's own work outside the database (the agentic layer's
+    tree scan): it holds no writer, and it runs once even when the hook's first write is refused and the hook runs again."""
 
     def __init__(self, runtime, engine: InboxNudges, probe, registry, arbiter, locks, *, interval: float = PASS_SECONDS,
                  reconcile: Callable[[object], object] | None = None, monotonic: Callable[[], float] = time.monotonic,
@@ -255,6 +257,8 @@ class NudgeBackend:
         # The session opener that wakes an asleep agent (``native_chat/opener.py``); None while nothing is composed to open one.
         self.opener = opener
         self.interval, self.reconcile, self._monotonic = interval, reconcile, monotonic
+        # The hook's file work, run before its write unit is opened; None while nothing is composed to run one.
+        self.before_reconcile: Callable[[], object] | None = None
         self._stop_event = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -385,10 +389,12 @@ class NudgeBackend:
             # A snooze reconciliation writes events, so it is an admitted writer: the actual write admission first (a pass
             # begun before refusal settles, one begun after it writes nothing), the SQLite transaction inside it.
             # The pass runs every few seconds and usually finds nothing due, so it takes SQLite's writer only from
-            # its first real change. Until then its checks, some of which read files, hold nobody up. A pass that
-            # is refused the writer at that point starts over, which is why the steps registered here must not
-            # reach outside the database before they write to it.
+            # its first real change. The steps registered here must not reach outside the database before they write
+            # to it: the hook's own file work is the step just above the unit, so it runs with no write unit open and
+            # once, however often the unit itself runs.
             with self.runtime.application.writer_admission.writer():
+                if self.before_reconcile is not None:
+                    self.before_reconcile()
                 self.database.write_if_needed(self._reconcile_unit, operation="inbox_nudges.reconcile")
         except DomainError as error:
             if error.code in PASS_STOPPERS:

@@ -351,16 +351,26 @@ class ContextQueueDriver:
                 "due_at": due.isoformat(timespec="microseconds").replace("+00:00", "Z")}
 
     def reconcile(self) -> dict:
-        """Mechanical completion reconciliation: one transaction, no Context, Git, model or provider work.
+        """Mechanical completion reconciliation: one write unit per step and one per receipt it checks, no Context, Git,
+        model or provider work.
 
         It records the receipt of every final bound input that has none, marks a receipt whose bound job was cancelled or
         whose frozen definition is no longer registered as a visible conflict, and discards the unfinished input of a
         cancelled job through the queue's discard control (rejecting any retry still pending for it, so no new attempt starts).
-        A published or processing input is never touched by the last."""
-        with self.database.transaction(operation="context_queue_driver_reconcile") as uow:
+        A published or processing input is never touched by the last. The three steps run in that order, each in its own
+        write unit, and every receipt the last one checks runs in its own write unit too: the writer is free between them and
+        a failure leaves the steps and the receipts before it committed, where the one unit this replaced wrote all or none."""
+        with self.database.transaction(operation="context_queue_driver_reconcile.missing") as uow:
             recorded = context_filing.outcomes.record_missing(uow, driver_id=self.driver_id)
+        with self.database.transaction(operation="context_queue_driver_reconcile.stopped") as uow:
             stopped = completion.reconcile_stopped(uow, driver_id=self.driver_id, outcomes=self.outcomes)
-            conflicts = completion.verify_pending(uow, driver_id=self.driver_id, programs=self.programs)
+        with self.database.read() as uow:
+            pending = completion.unapplied(uow)
+        conflicts = []
+        for receipt_id in pending:
+            with self.database.transaction(operation="context_queue_driver_reconcile.verify") as uow:
+                conflicts.extend(completion.verify_pending(uow, driver_id=self.driver_id, programs=self.programs,
+                                                           receipt_id=receipt_id))
         return {"recorded": len(recorded), "discarded_for_cancelled_job": len(stopped), "conflicts": len(conflicts)}
 
     # ------------------------------------------------------------------ one attempt

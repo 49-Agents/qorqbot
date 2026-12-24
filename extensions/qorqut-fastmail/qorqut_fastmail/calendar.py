@@ -6,6 +6,7 @@ Fastmail extension. Without the extension a ``fastmail`` connection reports ``pr
 
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import unquote, urljoin, urlsplit
+import threading
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -16,6 +17,17 @@ from qorqut.calendar.providers import Provider, instant, invalid, validate_event
 DAV = "DAV:"
 CAL = "urn:ietf:params:xml:ns:caldav"
 FASTMAIL = "https://caldav.fastmail.com"
+# The principal and calendar-home URLs each connection found once. Calendar names and events are never kept here.
+DISCOVERY = {}
+DISCOVERY_LOCK = threading.Lock()
+# An answer that can mean a remembered URL is no longer the right one; the connection then discovers it once more.
+REMEMBERED_URL_ERRORS = {"not_found", "forbidden", "calendar_auth_required"}
+
+
+def forget_discovery():
+    """Forget the remembered principal and calendar-home URLs of every connection."""
+    with DISCOVERY_LOCK:
+        DISCOVERY.clear()
 
 
 class FastmailCalendar(Provider):
@@ -57,7 +69,17 @@ class FastmailCalendar(Provider):
     def propfind(self, url, prop, depth="0"):
         return self.xml("PROPFIND", url, f'<d:propfind xmlns:d="DAV:" xmlns:c="{CAL}"><d:prop>{prop}</d:prop></d:propfind>', depth)
 
-    def calendars(self):
+    @property
+    def discovery_key(self):
+        """The server and login the remembered URLs belong to; the password is never part of the key."""
+        return FASTMAIL, self.config["username"]
+
+    def remembered(self):
+        with DISCOVERY_LOCK:
+            return DISCOVERY.get(self.discovery_key)
+
+    def discover(self):
+        """Find the principal and calendar-home URLs, remember them and return them."""
         root = self.propfind(FASTMAIL + "/dav/", "<d:current-user-principal/>")
         principal = root.findtext(f".//{{{DAV}}}current-user-principal/{{{DAV}}}href")
         if not principal:
@@ -66,7 +88,14 @@ class FastmailCalendar(Provider):
         home = root.findtext(f".//{{{CAL}}}calendar-home-set/{{{DAV}}}href")
         if not home:
             raise DomainError("calendar_provider_error", "Fastmail did not return a calendar home")
-        root = self.propfind(self.url(home), "<d:displayname/><d:resourcetype/><d:current-user-privilege-set/>", "1")
+        found = self.url(principal), self.url(home)
+        with DISCOVERY_LOCK:
+            DISCOVERY[self.discovery_key] = found
+        return found
+
+    def listing(self, home):
+        """The calendars under the home, read fresh on every call."""
+        root = self.propfind(home, "<d:displayname/><d:resourcetype/><d:current-user-privilege-set/>", "1")
         rows = []
         for response in root.findall(f"{{{DAV}}}response"):
             if response.find(f".//{{{CAL}}}calendar") is None:
@@ -76,6 +105,19 @@ class FastmailCalendar(Provider):
                          "name": response.findtext(f".//{{{DAV}}}displayname") or href,
                          "organizers": self.identities, "writable": response.find(f".//{{{DAV}}}write") is not None})
         return rows
+
+    def calendars(self):
+        """List the calendars, reusing the remembered discovery URLs and finding them again once when they fail."""
+        found = self.remembered()
+        if found is not None:
+            try:
+                return self.listing(found[1])
+            except DomainError as error:
+                if error.code not in REMEMBERED_URL_ERRORS:
+                    raise
+                with DISCOVERY_LOCK:
+                    DISCOVERY.pop(self.discovery_key, None)
+        return self.listing(self.discover()[1])
 
     @staticmethod
     def parse(data):

@@ -303,7 +303,7 @@ class AgentActivity:
             except (OSError,ValueError,TypeError,KeyError,OverflowError):
                 continue
         if observations:
-            with self.writer(), self.app.database.transaction() as u:
+            with self.writer(), self.app.database.transaction(operation="agents_activity.sample") as u:
                 self.app.ensure_writes_open(u)
                 u.connection.executemany('UPDATE agent_activity SET state=?,sequence=?,last_seen_at=?,activity_at=?,checkpoint_state=?,checkpoint_checked_at=? '
                     'WHERE agent_id=? AND session_id=? AND sequence<=?', [(*row,row[1]) for row in observations])

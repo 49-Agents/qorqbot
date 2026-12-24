@@ -109,42 +109,49 @@ def mark_conflict(uow, *, driver_id: str, receipt_id: str, error: dict) -> dict:
     return receipt(uow, receipt_id)
 
 
-def verify_pending(uow, *, driver_id: str, programs) -> list[dict]:
-    """Mechanical recovery check of unapplied receipts against the registered programs (``programs.get(kind)`` returns the
+def unapplied(uow) -> list[str]:
+    """The receipts no job has applied yet, in the order the mechanical check takes them."""
+    return [row["id"] for row in uow.connection.execute(
+        "SELECT id FROM context_completions WHERE state != 'applied' ORDER BY created_at, id").fetchall()]
+
+
+def verify_pending(uow, *, driver_id: str, programs, receipt_id: str) -> list[dict]:
+    """Mechanical recovery check of one unapplied receipt against the registered programs (``programs.get(kind)`` returns the
     current definition). A receipt whose bound job is gone or cancelled (a cancelled job is not a completion worker and is
     never revived), or whose frozen program definition is no longer the registered one, can never be applied by the generic
     authority, so it is marked ``conflict`` with the reason instead of staying an unexplained pending item; a
-    ``binding_changed`` one that matches again returns to ``pending``. Nothing is applied and no job is changed."""
+    ``binding_changed`` one that matches again returns to ``pending``. Nothing is applied and no job is changed.
+
+    The caller runs it as its own unit of work, one receipt at a time, so the receipt's reads and its own update are together
+    and the writer is free between two receipts. It returns the receipt if it changed it, an empty list otherwise."""
     require_system(uow, driver_id)
-    changed = []
-    for row in uow.connection.execute("SELECT id FROM context_completions WHERE state != 'applied' ORDER BY created_at, id").fetchall():
-        stored = receipt(uow, row["id"])
-        bound = filing(uow, stored["filing_id"])
-        job = _job(uow, bound["job_id"])
-        current = programs.get(bound["program_id"])
-        reason = None
-        if job is None:
-            reason = "The bound job no longer exists"
-        elif job["state"] in STOPPED_JOB_STATES:
-            if stored["state"] == "pending":
-                changed.append(mark_conflict(uow, driver_id=driver_id, receipt_id=stored["id"], error={
-                    "code": "job_cancelled", "message": "The bound job was cancelled, so this completion cannot be applied by it"}))
-            continue
-        elif current is None or current["digest"] != bound["definition_digest"]:
-            reason = "The registered program definition changed since this filing was accepted; its job cannot apply the completion"
-        else:
-            definition = json.loads(job["definition_ref_json"])
-            if (job["project_id"] != bound["project_id"] or job["kind"] != bound["program_id"]
-                    or job["principal_id"] != bound["worker_id"] or definition.get("digest") != bound["definition_digest"]):
-                reason = "The bound job no longer matches the filing"
-        if reason and stored["state"] == "pending":
-            changed.append(mark_conflict(uow, driver_id=driver_id, receipt_id=stored["id"],
-                                         error={"code": "binding_changed", "message": reason}))
-        elif reason is None and stored["state"] == "conflict" and stored["application_json"].get("code") == "binding_changed":
-            uow.connection.execute("UPDATE context_completions SET state='pending', application_json=NULL, revision=revision+1 "
-                                   "WHERE id=?", (stored["id"],))
-            changed.append(receipt(uow, stored["id"]))
-    return changed
+    stored = receipt(uow, receipt_id)
+    bound = filing(uow, stored["filing_id"])
+    job = _job(uow, bound["job_id"])
+    current = programs.get(bound["program_id"])
+    reason = None
+    if job is None:
+        reason = "The bound job no longer exists"
+    elif job["state"] in STOPPED_JOB_STATES:
+        if stored["state"] == "pending":
+            return [mark_conflict(uow, driver_id=driver_id, receipt_id=stored["id"], error={
+                "code": "job_cancelled", "message": "The bound job was cancelled, so this completion cannot be applied by it"})]
+        return []
+    elif current is None or current["digest"] != bound["definition_digest"]:
+        reason = "The registered program definition changed since this filing was accepted; its job cannot apply the completion"
+    else:
+        definition = json.loads(job["definition_ref_json"])
+        if (job["project_id"] != bound["project_id"] or job["kind"] != bound["program_id"]
+                or job["principal_id"] != bound["worker_id"] or definition.get("digest") != bound["definition_digest"]):
+            reason = "The bound job no longer matches the filing"
+    if reason and stored["state"] == "pending":
+        return [mark_conflict(uow, driver_id=driver_id, receipt_id=stored["id"],
+                              error={"code": "binding_changed", "message": reason})]
+    if reason is None and stored["state"] == "conflict" and stored["application_json"].get("code") == "binding_changed":
+        uow.connection.execute("UPDATE context_completions SET state='pending', application_json=NULL, revision=revision+1 "
+                               "WHERE id=?", (stored["id"],))
+        return [receipt(uow, stored["id"])]
+    return []
 
 
 # -- reads ------------------------------------------------------------------------------------------------------------

@@ -373,7 +373,7 @@ class TerminalControl:
             return uow.connection.execute("SELECT 1 FROM terminal_actions WHERE state='queued' LIMIT 1").fetchone() is not None
 
     def _tick(self):
-        with self.runtime.database.transaction() as uow:
+        with self.runtime.database.transaction(operation="terminal_control.tick_claim") as uow:
             self.app.ensure_writes_open(uow)
             row = uow.connection.execute("SELECT id FROM terminal_actions WHERE state='queued' ORDER BY created_at,id LIMIT 1").fetchone()
             if not row: return False
@@ -419,7 +419,7 @@ class TerminalControl:
             state, detail = execution_outcome(exc)
             if state == 'uncertain':
                 logging.getLogger(__name__).exception('Terminal action %s outcome uncertain', action['id'])
-        with self.runtime.database.transaction() as uow:
+        with self.runtime.database.transaction(operation="terminal_control.tick_settle") as uow:
             row = uow.repository('terminal_actions').get(action['id'])
             uow.repository('terminal_actions').update(action['id'], {'state':state,'detail':detail}, expected_revision=row['revision'])
         return True

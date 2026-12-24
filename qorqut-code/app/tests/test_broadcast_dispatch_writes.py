@@ -107,7 +107,7 @@ class BroadcastDispatchWrites(unittest.TestCase):
         self.assertEqual(self.deliveries(), [])
         # The cancelling unit, then the check's own write unit, which found nothing and wrote nothing.
         opened, statements = self.units.take()
-        self.assertEqual(opened, [('transaction', None)] * 2)
+        self.assertEqual(opened, [('transaction', None), ('transaction', 'inbox_dispatch.tick')])
         self.assertEqual(statements[-1], ['BEGIN', 'IMMEDIATE'])
 
     def test_a_due_broadcast_is_claimed_and_delivered(self):

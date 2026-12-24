@@ -53,8 +53,9 @@ class RetentionDrain:
                    'conversation_id': session['conversation_id'], 'run_id': binding['run_id'] if binding else None,
                    'namespace': {'kind': 'global', 'project_id': None}}
         gate.authorize_retention(run_ref, action='read')
+        receipt = None   # what a native capture was read against, loaded before the commit unit below
         if event['kind'] == 'native_capture':
-            records, refs, targets, next_cursor, complete = self._native(gate, source, session, cursor)
+            records, refs, targets, next_cursor, complete, receipt = self._native(gate, source, session, cursor)
         elif event['kind'] in ('signoff', 'workflow_signoff'):
             records, refs, targets, next_cursor, complete = self._signoff(gate, source, binding, cursor)
         elif event['kind'] == 'task':
@@ -71,7 +72,8 @@ class RetentionDrain:
         self.runtime.require_authority()
         with self.runtime.database.transaction(operation='overseer.retention_commit') as uow:
             self.runtime.application.ensure_writes_open(uow)
-            fresh, _, _, _, _ = gate._resolve(uow)
+            # The receipt was read above, with no write unit open: the gate compares that same one here.
+            fresh, _, _, _, _ = gate._resolve(uow, receipt=receipt)
             if fresh['cursor_json'] != event['cursor_json'] or fresh['state'] != 'pending':
                 return
             if material is not None:
@@ -173,7 +175,7 @@ class RetentionDrain:
                 records.append({**base, 'actor_kind': 'agent', 'source_kind': 'native_agent', 'text': entry.text,
                                 'references': references, 'gaps': []})
                 targets.extend(ref for ref in references if ref['type'] in ('delta', 'application', 'batch'))
-        return records, refs, targets, {'before': window.older}, window.older is None
+        return records, refs, targets, {'before': window.older}, window.older is None, receipt
 
     def _signoff(self, gate, source, binding, cursor):
         sid, project = source['signoff_id'], binding['review_project_id']
