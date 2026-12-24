@@ -7,15 +7,20 @@ import secrets
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
+from unittest import mock
 from uuid import uuid4
 
 import httpx
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 from qorqut.composition.assembly import host_assembly
 from qorqut.composition.policy import HOST_POLICY_RULES
+from qorqut.domains.skill_rules import SkillRules
 from qorqut.service.changes import ChangeFeed
 from qorqut.transport.auth import Authentication, human_global_capabilities
 from qorqut.transport.expert_mcp import ExpertSessionCaller
+from qorqut.transport.http import HTTPAPI
 from qorqut.transport.mcp import MCPTransport
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.plans import schema
@@ -148,7 +153,8 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         self.policy = PolicyResolver(self.registry, rules=HOST_POLICY_RULES,
                                      human_global_capabilities=human_global_capabilities)
         self.application = Application(self.db, self.registry, policy=self.policy)
-        self.resolver = Resolver(("operations_describe", "tasks_get", "tasks_list"))
+        self.resolver = Resolver(("operations_describe", "tasks_get", "tasks_list", "skill_rules_list"))
+        SkillRules(self.resolver).register(self.registry)
         self.delivery = Delivery()
         self.runtime = NS(database=self.db, registry=self.registry, application=self.application,
                           policy=self.policy, resolver=self.resolver, require_authority=lambda: None,
@@ -316,6 +322,57 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DomainError) as refused:
             self.caller.authenticate(self.bearer)
         self.assertEqual(refused.exception.code, "forbidden")
+
+    async def test_skill_rules_list_is_omitted_and_forbidden_on_both_grant_routes(self):
+        async with self.session() as post:
+            for class_def in (class_of(operational="read"),
+                              NS(id=CLASS, tools=NS(operational="none", context="none", add=("skill_rules_list",),
+                                                    remove=(), groups=()))):
+                self.class_def = class_def
+                listed = await post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+                self.assertEqual(200, listed.status_code, listed.text)
+                self.assertNotIn("skill_rules_list", [item["name"] for item in listed.json()["result"]["tools"]])
+                called = await post(self.call("skill_rules_list", {}))
+                self.assertTrue(called.json()["result"]["isError"], called.text)
+                self.assertEqual(self.wire(called)["error"]["code"], "forbidden")
+
+    async def test_http_skill_rules_list_requires_installation_owner(self):
+        other = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository("principals").insert(dict(id=other, kind="human", display_name="Other", active=1,
+                                                     created_at=STAMP, updated_at=STAMP))
+        selection = NS(error_statuses={}, operation_guards=lambda: {}, routes=lambda: ({}, {}, {}))
+        http_runtime = NS(database=self.db, application=self.application, registry=self.registry, policy=self.policy,
+                          require_authority=lambda: None, selection=selection)
+        origins = NS(validate=lambda request, mutation=False: None)
+        api = HTTPAPI(http_runtime, self.authentication, origins)
+
+        async def handle(request):
+            return await api(request)
+
+        app = Starlette(routes=[Route("/api/{path:path}", handle, methods=["POST"])])
+        agent = self.agent_bearer()
+        payload = {"rules": [], "skills": []}
+        with mock.patch("qorqut.domains.skill_rules.rules_status", return_value=payload):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                ok = await client.post("/api/root/operations/skill_rules_list", json={})
+                self.assertEqual(ok.status_code, 200, ok.text)
+                self.assertEqual(ok.json()["data"], payload)
+
+                bad_scope = await client.post("/api/root/operations/skill_rules_list", json={"scope": "project"})
+                self.assertEqual(bad_scope.status_code, 403, bad_scope.text)
+                self.assertEqual(bad_scope.json()["error"]["code"], "forbidden")
+
+                for headers in ({"authorization": ""}, {"authorization": agent}, {"authorization": self.bearer}):
+                    denied = await client.post("/api/root/operations/skill_rules_list", json={}, headers=headers)
+                    self.assertEqual(denied.status_code, 403, denied.text)
+                    self.assertEqual(denied.json()["error"]["code"], "forbidden")
+
+                with mock.patch.object(self.authentication, "installation_owner",
+                                       return_value=(NS(id=other, kind="human", display_name="Other"), None, None)):
+                    wrong_owner = await client.post("/api/root/operations/skill_rules_list", json={})
+                    self.assertEqual(wrong_owner.status_code, 403, wrong_owner.text)
+                    self.assertEqual(wrong_owner.json()["error"]["code"], "forbidden")
 
 
 if __name__ == "__main__":

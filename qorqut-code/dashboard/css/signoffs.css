@@ -181,6 +181,13 @@
 .sg-recipient-name { font-weight: 600; overflow-wrap: anywhere; }
 .sg-text { max-height: 18em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 14px/1.6 var(--sans); padding: 6px 10px; border-left: 2px solid var(--line-2); background: var(--wash); color: var(--fg); }
 .sg-text:focus-visible, .sg-content summary:focus-visible { outline: 2px solid var(--fg-2); outline-offset: 2px; }
+.sg-diff { padding: 6px 0; }
+.sg-diff-line { display: flex; gap: 8px; min-height: 1.6em; padding: 0 10px; }
+.sg-diff-line.add { background: color-mix(in srgb, var(--ok) 18%, transparent); }
+.sg-diff-line.del { background: color-mix(in srgb, var(--danger) 18%, transparent); }
+.sg-diff-mark { flex: 0 0 1ch; user-select: none; }
+.sg-diff-line.add .sg-diff-mark { color: var(--ok); } .sg-diff-line.del .sg-diff-mark { color: var(--danger); }
+.sg-rule-effect { margin: 8px 0 0; color: var(--fg-2); }
 .filings-bar { margin: 0 0 12px; }
 .filing-card { margin: 0 0 16px; padding-top: 12px; border-top: 1px solid var(--line-2); }
 .filing-card h3 { margin: 0 0 8px; font-size: 13px; }

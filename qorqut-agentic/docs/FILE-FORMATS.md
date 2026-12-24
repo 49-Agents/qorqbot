@@ -60,6 +60,20 @@ Text instructions/preferences are UTF-8. Templates may contain binary data.
 Resource files are copied byte-for-byte. Native YAML stays native; its additional
 agentic wrapper is not a new permission or executable declaration.
 
+## Per-skill owner rules
+
+Universal preferences remain in `user-preferences/SKILL.md`. A per-skill rule is
+one plain UTF-8 file without front matter at `user-preferences/scoped/skills/<key>.md`.
+The key is `role/<canonical-package-id>/<native-skill-id>` or
+`plugin/<canonical-package-id>/<native-skill-id>` for native bindings,
+`extension/<extension-id>/<entry-id>` for extensions, or
+`core/cleanup-workflow/qorqut-cleanup` for cleanup. Files are limited to 2048 bytes
+each and 320 KB of valid rule files globally, applied in sorted key order. Invalid,
+oversized, unknown-skill and over-limit files are skipped and reported by
+`skill_rules_list`, which also lists known skill keys. Applied
+text appears in an `Owner preferences` section at the end of the skill; agents
+receive startup and changed-rule notices directing them to open the relevant skill.
+
 ## Tool definition
 
 ```yaml

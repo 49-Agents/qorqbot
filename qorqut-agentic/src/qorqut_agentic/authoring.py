@@ -52,6 +52,7 @@ class FileOp:
     content: bytes | None
     expected_sha256: str | None
     executable: bool | None = None
+    restore_mode: int | None = None
 
 
 @dataclass
@@ -187,6 +188,12 @@ class Authoring:
         """Apply creates/edits/deletes as one validated, journaled, evented batch."""
         ops = parse_changes(changes)
         return self._run("apply", attribution, lambda _ctx: Batch("apply", ops), dry_run=dry_run)
+
+    def _restore(self, attribution: dict[str, Any], change: dict[str, Any], mode: int | None) -> dict[str, Any]:
+        """Restore a file with its original mode as part of a rollback."""
+        ops = parse_changes([change])
+        ops[0].restore_mode = mode
+        return self._run("apply", attribution, lambda _ctx: Batch("apply", ops), restore=True)
 
     # ----------------------------------------------------------------- import
     def import_package(
@@ -472,6 +479,7 @@ class Authoring:
         build: Callable[["BuildContext"], Batch],
         *,
         dry_run: bool = False,
+        restore: bool = False,
     ) -> dict[str, Any]:
         ctx = self.ctx
         attr = normalize_attribution(attribution, trust=ctx.attribution_source)
@@ -496,7 +504,7 @@ class Authoring:
             projected = load_catalog(overlay)
             known = {issue.key() for issue in before_catalog.errors()}
             introduced = [issue for issue in projected.errors() if issue.key() not in known]
-            if introduced:
+            if introduced and not restore:
                 raise ValidationFailedError(
                     "the change would make the catalog invalid; nothing was written",
                     details={"issues": [issue.to_dict() for issue in introduced], "changed": False},
@@ -558,7 +566,8 @@ class Authoring:
                     if current is not None:
                         conflicts.append({"path": op.path, "reason": "already_exists", "current_sha256": current_sha})
                         continue
-                    planned.append(Planned(op.path, "create", None, op.content, 0o755 if op.executable else 0o644))
+                    mode = op.restore_mode if op.restore_mode is not None else (0o755 if op.executable else 0o644)
+                    planned.append(Planned(op.path, "create", None, op.content, mode))
                 else:
                     if current is None:
                         conflicts.append({"path": op.path, "reason": "missing", "expected_sha256": op.expected_sha256})
@@ -570,8 +579,8 @@ class Authoring:
                     if op.action == "delete":
                         planned.append(Planned(op.path, "delete", current, None, None))
                     else:
-                        mode = None
-                        if op.executable is not None:
+                        mode = op.restore_mode
+                        if mode is None and op.executable is not None:
                             mode = 0o755 if op.executable else 0o644
                         current_mode = tree.mode(op.path)
                         if op.content == current and (mode is None or mode == current_mode):

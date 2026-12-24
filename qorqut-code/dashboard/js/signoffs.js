@@ -508,8 +508,8 @@ function sgRowHtml(r) {
   }
   if (r.hidden) return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd><span class="sg-none">Changed · value hidden</span></dd></div>`;
   if (r.text) {
-    const body = r.after == null ? '<span class="sg-none">Removed</span>' : sgTextBlock(r.after, `Proposed text for ${r.target}`);
-    return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd>${body}<details class="sg-fulltext"><summary>Show before and after</summary><h4>Before</h4>${r.before == null ? '<span class="sg-none">None</span>' : sgTextBlock(r.before, 'Text before')}<h4>After</h4>${r.after == null ? '<span class="sg-none">Removed</span>' : sgTextBlock(r.after, 'Text after')}</details></dd></div>`;
+    const body = !r.after ? '<span class="sg-none">Removed</span>' : sgTextBlock(r.after, `Proposed text for ${r.target}`);
+    return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd>${body}<details class="sg-fulltext"><summary>Show before and after</summary><h4>Before</h4>${!r.before ? '<span class="sg-none">None</span>' : sgTextBlock(r.before, 'Text before')}<h4>After</h4>${!r.after ? '<span class="sg-none">Removed</span>' : sgTextBlock(r.after, 'Text after')}</details></dd></div>`;
   }
   return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd><span class="sg-from">${sgValue(r.before)}</span><span class="sg-arrow" role="img" aria-label="changed to">→</span><span class="sg-to">${r.after == null ? '<span class="sg-none">Removed</span>' : sgValue(r.after)}</span></dd></div>`;
 }
@@ -704,6 +704,25 @@ registerSignoffRenderer('expert_message_send', {
     return {ok: true, hiddenResources: ['expert_message'], html: '<section class="sg-content sg-expert-message">'
       + targetFields + '<span class="sg-content-label">Message</span>'
       + sgTextBlock(message, 'Message') + '</section>'};
+  },
+  values() { return null; },
+  fieldError() { return 'This field cannot be edited.'; }
+});
+
+// One skill's rule: its whole text with the changed lines marked. The marked lines must be exactly the text that will be written.
+registerSignoffRenderer('skill_rule_set', {
+  preview(preview, effects) {
+    const changes = (preview && Array.isArray(preview.changes) ? preview.changes : []).filter(c => c && c.kind === 'text' && c.resource && c.resource.resource_type === 'skill_rule');
+    const change = changes.length === 1 ? changes[0] : null;
+    if (!change || typeof change.diff !== 'string' || typeof change.before !== 'string' || typeof change.after !== 'string') return sgUnavailable('rule change');
+    const lines = change.diff.split('\n').slice(3), text = value => value.replace(/\n+$/, '');  // after the two names and the one position line
+    const side = other => lines.filter(line => line[0] !== other).map(line => line.slice(1)).join('\n');
+    if (!lines.length || side('-') !== text(change.after) || side('+') !== text(change.before)) return sgUnavailable('rule change');
+    const row = line => { const kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : '';
+      return `<div class="sg-diff-line${kind ? ' ' + kind : ''}"><span class="sg-diff-mark"${kind ? ` role="img" aria-label="${kind === 'add' ? 'Added' : 'Removed'}"` : ''}>${kind ? (kind === 'add' ? '+' : '−') : ''}</span><span>${esc(line.slice(1))}</span></div>`; };
+    return { ok: true, hiddenResources: ['skill_rule'], html: `<section class="sg-content sg-rule-change"><span class="sg-content-label">Your rule for this skill</span>`
+      + `<div class="sg-text sg-diff" tabindex="0" role="region" aria-label="Rule change">${lines.map(row).join('')}</div>`
+      + (effects || []).map(effect => `<p class="sg-rule-effect">${esc(effect)}</p>`).join('') + `</section>` };
   },
   values() { return null; },
   fieldError() { return 'This field cannot be edited.'; }

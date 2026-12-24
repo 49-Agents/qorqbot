@@ -35,7 +35,7 @@ def skill_metadata_problem(metadata, name, path, *, also=()) -> str | None:
     """Why a skill's front matter is refused, or None. ``name`` is the name it must have (``also``: older names accepted)."""
     if not isinstance(metadata, dict) or set(metadata) - SKILL_FRONTMATTER_KEYS:
         return f"Procedure-only skill has unsupported frontmatter: {path}"
-    if (metadata.get("name") not in {name, *also} or not isinstance(metadata.get("description"), str)
+    if (metadata.get("name") not in (name, *also) or not isinstance(metadata.get("description"), str)
             or not 1 <= len(metadata["description"]) <= 600):
         return f"Skill metadata must name {name} and contain a bounded description"
     if "read_for" in metadata:
@@ -81,6 +81,27 @@ def extension_skill(entry, files) -> tuple[str, dict | None, str | None]:
     problem = skill_metadata_problem(frontmatter, name, entry["path"]) or next(
         filter(None, (skill_file_problem(path, data) for path, data in sorted(files.items()))), None)
     return name, frontmatter, problem
+
+
+def native_skill_frontmatter(kind, name, files) -> dict:
+    """The front matter of the skill ``name`` of a role, a plugin or the core, read as ``files`` by path below the
+    skill's folder as an agent would receive them. Raises ``invalid_agentic_skill`` for a skill no agent can be given:
+    the resolver composes with it, and a publication that writes an owner's rule for a skill is checked with it."""
+    try:
+        match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", files["SKILL.md"].decode("utf-8"), re.S)
+        frontmatter = parse_yaml(match[1]) if match else {}
+    except (UnicodeDecodeError, DomainError) as exc:
+        raise DomainError("invalid_agentic_skill", "Managed native skill has invalid frontmatter") from exc
+    if kind == "plugin":
+        problem = skill_metadata_problem(frontmatter, name, "SKILL.md") or next(
+            filter(None, (skill_file_problem(path, data, in_skill=path) for path, data in sorted(files.items()))), None)
+        if problem:
+            raise DomainError("invalid_agentic_skill", problem)
+    if (not isinstance(frontmatter, dict) or frontmatter.get("name") != name
+            or not isinstance(frontmatter.get("description"), str)):
+        raise DomainError("invalid_agentic_skill", "Managed native skill must retain its registered name and description")
+    return frontmatter
+
 
 def content_hash(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()

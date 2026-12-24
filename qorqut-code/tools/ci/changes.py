@@ -30,11 +30,11 @@ BUNDLED = ("qorqut-code/extensions/treg/", "qorqut-code/extensions/openrouter/",
            "qorqut-code/extensions/telegram/")
 BACKEND = ("qorqut-code/app/", "qorqut-code/qorqut-operations/", "qorqut-code/qorqut-context/",
            "qorqut-agentic/", "dependencies/", "qorqut-code/tools/")
-# Application code the dashboard tests load or check, and the runner that runs both.
+# Application code and the example package the dashboard tests load or check, and the runner that runs both.
 DASHBOARD_INPUTS = ("qorqut-code/app/qorqut/transport/", "qorqut-code/app/qorqut/service/",
                     "qorqut-code/app/qorqut/browser/", "qorqut-code/app/qorqut/extension_connections.py",
                     "qorqut-code/tools/run_tests.py", "qorqut-code/tools/test_env.py",
-                    "qorqut-code/tools/remote_tests.py")
+                    "qorqut-code/tools/remote_tests.py", "qorqut-agentic/examples/packages/email-composition/")
 # The system layer ships in the package and is imported by every first-party package: its tests and the packaging
 # checks both depend on it.
 LAYER = ("qorqut-system/",)

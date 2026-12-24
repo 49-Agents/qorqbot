@@ -2,12 +2,14 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import shutil
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from qorqut.bootstrap import preparation
+from qorqut_agentic.behavior import workspace as behavior_workspace
 from qorqut.catalog.packages import content_hash, files_digest
 from qorqut.instance_paths import InstancePaths
 from qorqut.native_chat.chat import NativeChat
@@ -16,6 +18,8 @@ from qorqut_operations.contracts import DomainError, Principal
 from test_preparation_modes import Fixture as PreparationFixture
 
 AGENT_ID = "11111111-1111-4111-8111-111111111111"
+REAL_SKILL_PROJECTION = preparation.skill_projection
+REAL_DOCUMENTS = behavior_workspace.documents
 
 
 class _FakeRepo:
@@ -215,6 +219,149 @@ class PreparationBusyRetryTests(PreparationFixture):
     def test_mapped_busy_open_failure_is_retryable_with_busy_original_code(self):
         mapped = NativeChat._open_failure(DomainError("busy", "Operational storage is busy; retry with the same idempotency key", retryable=True))
         self.assertEqual((mapped.code, mapped.retryable, mapped.original_code), ("driver_unavailable", True, "busy"))
+
+    def test_owner_rule_edits_refresh_skill_files_without_repreparation(self):
+        from qorqut.agents.resolver import AgentConfigResolver
+        name = 'qorqut-calendar'
+        old = b'---\nname: qorqut-calendar\n---\nOriginal.\n'
+        self._prepare({name: old})
+        registration_id = self.registrations[0]['id']
+        for runtime in ('claude-code', 'codex'):
+            body = old + ('Owner rule for ' + runtime).encode()
+            files = {f'{root}/skills/{name}/SKILL.md': body for root in ('.claude', '.agents')}
+            selected = {name: content_hash(body)}
+            data = {**self.data, 'skills': [{'name': name, 'owner_rules': {'key': 'role/test/calendar',
+                                                                           'hash': content_hash(body)}}],
+                    'context_refresh_required': False, 'mandatory_context': {'rendered': 'Context.'}}
+
+            def resolve(*args, **kwargs):
+                projection = self.registrations[0]['projection_json']
+                drift = [] if projection['selected_skills'] == selected else ['selected_skills_changed']
+                status = {'ready': not drift, 'projection_drift': drift, 'compatibility': {'supported': True}}
+                data['preparation'] = {'ready': not drift, 'runtimes': {runtime: status}}
+                return SimpleNamespace(effective_config_id='config', to_dict=lambda: data)
+
+            self.resolver.resolve_agent_config = resolve
+            with (mock.patch.object(preparation, 'skill_projection', return_value=(files, selected)),
+                  mock.patch('qorqut.bootstrap.tool_permissions.refresh', return_value=False),
+                  mock.patch('qorqut.agents.resolver.start_briefing', return_value={})):
+                result = AgentConfigResolver._bootstrap(self.resolver, Principal(AGENT_ID, 'agent'),
+                    registration_id=registration_id, session_id='one', event='prompt',
+                    last_effective_config_id='config', runtime=runtime)
+            self.assertTrue(result['ready'], result)
+            self.assertEqual(result['owner_rules'], {name: content_hash(body)})
+            for path in files:
+                self.assertEqual((self.workspace / path).read_bytes(), body)
+            self.assertEqual(self.registrations[0]['projection_json']['selected_skills'], selected)
+
+    def test_always_loaded_originals_survive_rule_changes_in_both_runtimes(self):
+        from qorqut.agentic import skill_rules
+        from qorqut.agentic.view import HostAgenticView
+        from qorqut.agents import cleanup_workflow
+        from qorqut.agents.resolver import AgentConfigResolver
+        from qorqut.bootstrap.claude_session import owner_rules_context
+        from qorqut_agentic.behavior.instructions import ALWAYS_SKILLS
+        from qorqut_agentic.layer import AgenticLayer
+
+        tree = self.root / 'authored'
+        layer = AgenticLayer.initialize(tree, self.root / 'state')
+        pref = tree / 'user-preferences'
+        pref.mkdir(parents=True)
+        (pref / 'agentic.yaml').write_text('schema_version: 1\nid: user-preferences\nname: Preferences\ndescription: Preferences.\nentries:\n  - id: preferences\n    kind: skill\n    description: Preferences.\n    when_to_use: Always.\n    path: SKILL.md\n')
+        (pref / 'SKILL.md').write_text('---\nname: preferences\ndescription: Preferences.\n---\nPreferences.\n')
+        rule = pref / 'scoped/skills/role/imported-role-skills/owner-input.md'
+        rule.parent.mkdir(parents=True)
+        rule.write_text('Initial unique rule.')
+        instructions = self.resolver.require_agentic_view().runtime_instructions()
+        view = HostAgenticView.__new__(HostAgenticView)
+        view._layer = layer
+        ids = [name.removeprefix('qorqut-role-') for name in ALWAYS_SKILLS]
+        view._bindings = {('role', 'ordubashy'): {'skills': [
+            {'native_skill_id': item, 'canonical_entry': 'imported-role-skills/' + item} for item in ids]}}
+        originals = {name: ('---\nname: ' + name + '\ndescription: Test.\n---\n'
+                            '## Owner preferences\nOriginal body of ' + name + '.\n').encode() for name in ALWAYS_SKILLS}
+        view.skill_files = lambda kind, package, skill_id, **kw: {'SKILL.md': originals['qorqut-role-' + skill_id]}
+        view.runtime_instructions = lambda: instructions
+        role = SimpleNamespace(kind='role', id='ordubashy', version='1', digest='role',
+                               skills=[{'id': item, 'name': 'qorqut-role-' + item} for item in ids])
+        profile = SimpleNamespace(data={}, scope=SimpleNamespace(global_capabilities=()))
+        self.resolver.require_agentic_view = lambda: view
+        self.resolver.packages_for_profile = lambda profile: [role]
+        self.resolver._extension_skills = lambda *args, **kwargs: []
+        self.resolver.managed_skills = lambda *args, **kwargs: AgentConfigResolver.managed_skills(self.resolver, *args, **kwargs)
+        self.data.update(role={'id': 'ordubashy'}, context_refresh_required=False,
+                         mandatory_context={'rendered': 'Context.', 'instructions': '', 'context': 'Context.'})
+
+        def resolve(*args, **kwargs):
+            metadata, _ = self.resolver.managed_skills(profile, selection={})
+            self.data['skills'] = metadata
+            self.data['agentic_catalog_revision'] = view.catalog_revision
+            selected = {item['name']: item['materialization_hash'] for item in metadata}
+            saved = self.registrations[0]['projection_json']['selected_skills'] if self.registrations else selected
+            drift = [] if selected == saved else ['selected_skills_changed']
+            status = {'ready': not drift, 'projection_drift': drift, 'compatibility': {'supported': True}}
+            self.data['preparation'] = {'ready': not drift, 'runtimes': {name: dict(status) for name in ('claude-code', 'codex')}}
+            return SimpleNamespace(effective_config_id='config', to_dict=lambda: self.data)
+
+        self.resolver.resolve_agent_config = resolve
+        cleanup = {'SKILL.md': b'---\nname: cleanup\ndescription: Test.\n---\nCleanup.\n'}
+        principal = Principal(AGENT_ID, 'agent')
+        with (mock.patch.object(preparation, 'skill_projection', REAL_SKILL_PROJECTION),
+              mock.patch('qorqut_agentic.behavior.workspace.documents', REAL_DOCUMENTS),
+              mock.patch('qorqut.management.identity.configured_ordubashy', return_value=AGENT_ID),
+              mock.patch('qorqut.agents.resolver.AgentProfile', return_value=profile),
+              mock.patch.object(cleanup_workflow, 'skill_metadata', return_value={'name': 'cleanup'}),
+              mock.patch.object(cleanup_workflow, 'skill_files', return_value=cleanup),
+              mock.patch('qorqut.bootstrap.qorqbot_guide.skill_files', return_value={}),
+              mock.patch('qorqut.bootstrap.tool_permissions.refresh', return_value=False),
+              mock.patch('qorqut.agents.resolver.start_briefing', return_value={})):
+            preparation.prepare_agent(self.resolver, principal, endpoint='http://127.0.0.1:1096',
+                                      versions={'claude-code': '2.1.0'}, interpreter=sys.executable)
+            registration_id = self.registrations[0]['id']
+            name = 'qorqut-role-owner-input'
+            for index, body in enumerate(('Initial unique rule.', 'Edited unique rule.', None, 'Added unique rule.')):
+                if body is None:
+                    rule.unlink()
+                else:
+                    rule.write_text(body)
+                for runtime in ('claude-code', 'codex'):
+                    session = f'{runtime}-{index}'
+                    result = AgentConfigResolver._bootstrap(self.resolver, principal, registration_id=registration_id,
+                        session_id=session, event='startup', last_effective_config_id='config', runtime=runtime)
+                    self.assertTrue(result['ready'], result)
+                    agents = (self.workspace / 'AGENTS.md').read_text()
+                    self.assertEqual(agents.count(originals[name].decode().strip()), 1)
+                    for marker in ('Initial unique rule.', 'Edited unique rule.', 'Added unique rule.'):
+                        self.assertNotIn(marker, agents)
+                    for root in ('.claude', '.agents'):
+                        text = (self.workspace / root / 'skills' / name / 'SKILL.md').read_text()
+                        for marker in ('Initial unique rule.', 'Edited unique rule.', 'Added unique rule.'):
+                            self.assertEqual(marker in text, marker == body)
+                    notice = owner_rules_context(result, self.workspace, session, False, runtime, SimpleNamespace(), 400)
+                    self.assertEqual(name in notice, body is not None)
+
+            # A workspace prepared without a rule also receives one added later.
+            rule.unlink()
+            shutil.rmtree(self.workspace)
+            self.workspace.mkdir(parents=True)
+            self.registrations.clear()
+            self.credentials.clear()
+            preparation.prepare_agent(self.resolver, principal, endpoint='http://127.0.0.1:1096',
+                                      versions={'claude-code': '2.1.0'}, interpreter=sys.executable)
+            agents = (self.workspace / 'AGENTS.md').read_bytes()
+            rule.write_text('Rule added after preparation.')
+            for runtime in ('claude-code', 'codex'):
+                session = 'rule-free-' + runtime
+                result = AgentConfigResolver._bootstrap(self.resolver, principal,
+                    registration_id=self.registrations[0]['id'], session_id=session, event='startup',
+                    last_effective_config_id='config', runtime=runtime)
+                self.assertTrue(result['ready'], result)
+                self.assertEqual((self.workspace / 'AGENTS.md').read_bytes(), agents)
+                for root in ('.claude', '.agents'):
+                    self.assertIn('Rule added after preparation.',
+                                  (self.workspace / root / 'skills' / name / 'SKILL.md').read_text())
+                self.assertIn(name, owner_rules_context(result, self.workspace, session, False, runtime,
+                                                       SimpleNamespace(), 400))
 
 
 if __name__ == "__main__":

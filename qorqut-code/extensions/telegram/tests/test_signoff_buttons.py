@@ -190,6 +190,15 @@ class PostTextTests(unittest.TestCase):
         self.assertIn(HELP["action"], text)
         self.assertNotIn(CARD_HELP["action"], text)
 
+    def test_an_edited_text_shows_what_goes_and_what_comes(self):
+        change = {"kind": "text", "resource": {"label": "Calendar"}, "before": "Keep.\nOne line.\n", "after": "Keep.\nTwo lines.\n",
+                  "diff": "--- a\n+++ a\n@@ -1,2 +1,2 @@\n Keep.\n-One line.\n+Two lines."}
+        text, buttons = self.bridge.compose(approval_dto(preview={"changes": [change]}), "action", "https://example.test/signoffs")
+        self.assertTrue(buttons)
+        self.assertIn("- Calendar:\n    Keep.\n  - One line.\n  + Two lines.", text)
+        change["diff"] += "\n+more" * 12
+        self.assertFalse(self.bridge.compose(approval_dto(preview={"changes": [change]}), "action", "https://example.test/signoffs")[1])
+
     def test_a_browser_action_post_has_no_buttons_and_points_to_the_app(self):
         form = validate_form({"kind": "browser_action", "title": "Sign in to the portal", "explanation": "Sign in there.",
                               "tab": TAB, "selection_mode": "none"})

@@ -90,7 +90,7 @@ CORE_DEFAULT_ALLOWED = DIRECTIVE_OPERATIONS | frozenset({"extensions_list", "ext
                                   "records_health", "records_reconcile", "conversation_history_search",
                                   "conversation_history_get",
                                   "work_review_get", "timeline_get",
-                                  "settings_get", "settings_set", "documents_health"})
+                                  "settings_get", "settings_set", "documents_health", "skill_rules_list"})
 # What the owner and the agents wrote to each other, across every chat and thread.
 ORDUBASHY_READS = DIRECTIVE_OPERATIONS | frozenset({"conversation_history_search", "conversation_history_get"})
 # Of those, what a worker may call for the owner's messages to itself.
@@ -111,7 +111,7 @@ EXPERIENCE_WORK = TRACE_READS | frozenset({"experience_run_finish", "experience_
 EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "experience_clusters_list",
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
 EXPERIENCE_WORK = EXPERIENCE_WORK | frozenset({"flare_close"})
-EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get"})
+EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get", "skill_rules_list"})
 # The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own three operations and nobody
 # else's, and the one read it must not have even though Ordubashy may, because it would put a question to the owner.
 WATCHER_WORK = frozenset({"watcher_run_get", "watcher_promises_list", "watcher_report_send"})
@@ -120,7 +120,7 @@ WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
 # does not see them, and its access stays as it is.
 WATCHER_HANDLER_REFUSED = frozenset({
     # The owner or the configured Ordubashy only.
-    "conversation_history_get", "conversation_history_search", "documents_health", "records_health", "work_review_get",
+    "conversation_history_get", "conversation_history_search", "documents_health", "skill_rules_list", "records_health", "work_review_get",
     "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
     "tasks_move_targets", "tasks_move_to_project_preview", "tables_move_to_project_preview",
     "notes_move_to_project_preview", "owner_conversation_get", "tasks_records_list",
@@ -538,13 +538,21 @@ def _expert_send(name, defaults, overrides, registry, *, role_id, scope, resolve
         return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'expert_message_owner_approval')
 
 
+def _skill_rule_set(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    # A standing rule for a skill is the owner's decision: Ordubashy proposes it, nobody else, and no role file or override
+    # can take the Signoff away.
+    if name == 'skill_rule_set':
+        return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'skill_rule_owner_approval')
+
+
 HOST_POLICY_RULES = PolicyRules(
     # The session restrictions precede approval so a session cannot raise an owner card.
     # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
     # reuses the coordinator's route, which those rules would otherwise refuse it).
+    # ``_skill_rule_set`` comes before ``_expert``, which would take a mode from an Expert class's map.
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
     # ``_worker_note_tools`` holds the owner's note-tool grant above every worker's own override.
-    before_override=(_sessions, spend_approval.policy_rule, _watcher, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
+    before_override=(_sessions, spend_approval.policy_rule, _watcher, _skill_rule_set, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _schedules, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _worker_note_tools, _context_questions, _personal_record),
     after_override=(_standing_defaults,),

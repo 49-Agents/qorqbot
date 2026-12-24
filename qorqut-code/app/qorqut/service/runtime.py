@@ -394,6 +394,14 @@ class Runtime:
             from qorqut.storage.project_folders import ensure_work_folders
             ensure_work_folders(self.database, self.paths)
 
+        def recover_editor():
+            if self.agentic_layer is not None:
+                try:
+                    from qorqut.agentic.editor_recovery import recover
+                    recover(self.agentic_layer)
+                except Exception:
+                    logging.getLogger(__name__).exception('Editor recovery failed at startup')
+
         def sync_extensions():
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
@@ -507,7 +515,7 @@ class Runtime:
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
             (finish_retired_moves, prepare_browser_turns, lambda: self.application.file_executor.recover_at_start(self.application),
-             self.signoffs.recover_at_start, sync_extensions,
+             self.signoffs.recover_at_start, recover_editor, sync_extensions,
              register_nightly_worker, register_public_ids, ensure_project_work_folders),
             steps, stop_order, self.lifetime_state, before=undo_cut_off_backup)
 

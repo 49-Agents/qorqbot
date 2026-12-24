@@ -6,6 +6,7 @@ calls.
 """
 import isolated_cli_environment  # noqa: F401 - keeps the real client homes out of the launch environment
 
+import io
 import json
 import shutil
 import tempfile
@@ -17,7 +18,10 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.expert_agents import hook as hook_module
 from qorqut.expert_agents import prepare as prepare_module
+from qorqut.expert_agents.access import GroupSkills
+from qorqut.expert_agents.store import SessionStore
 from qorqut.expert_agents import runtime as runtime_module
 
 SESSION = "abc234"
@@ -43,6 +47,9 @@ class FakeStore:
 
     def list(self):
         return [] if self.row.get("archived") else [dict(self.row)]
+
+    def own_rows(self):
+        return self.list()
 
     def work_folder(self, session_id):
         self.calls.append(("work_folder", session_id))
@@ -206,6 +213,184 @@ class Fixture(unittest.TestCase):
         self.runtime.send(SESSION, "second", "message-2")
         self.assertEqual((len(built), len(self.launcher.specs)), (1, 1))
         self.assertEqual(self.launcher.hosts[UUID].held.sent, [("first", "message-1", True), ("second", "message-2", True)])
+
+    def group_source(self):
+        """Group skills a test can change: ``marker`` is the signal, ``reads`` counts the reads."""
+        source = {"body": "one", "digit": "a", "marker": 1, "fail": False, "reads": 0}
+
+        def skills(class_object):
+            source["reads"] += 1
+            if source["fail"]:
+                raise DomainError("agentic_unavailable", "The layer cannot be read")
+            if source["body"] is None:
+                return GroupSkills(signal=source["marker"])
+            text = "---\nname: send\ndescription: Send.\n---\n" + source["body"]
+            rules = {"send": "sha256:" + source["digit"] * 64} if source["digit"] else {}
+            return GroupSkills({"send": {"SKILL.md": text.encode()}}, rules, source["marker"])
+
+        self.runtime.skills, self.runtime.skills_signal = skills, lambda class_object: source["marker"]
+        return source
+
+    def held_skill(self):
+        """What both client folders and the snapshot hold of the group skill."""
+        bodies = {path.read_text().rsplit("\n", 1)[1] if path.is_file() else None for path in
+                  (self.work / directory / "send/SKILL.md" for directory in prepare_module.SKILL_FOLDERS)}
+        rules = json.loads((self.work / prepare_module.RULES_SNAPSHOT).read_text())["rules"]
+        self.assertEqual(len(bodies), 1)
+        return bodies.pop(), rules.get("send", "")[-1:]
+
+    def test_a_running_host_has_the_changed_group_skills_before_a_message_and_after_a_tick(self):
+        source = self.group_source()
+        self.runtime.send(SESSION, "first", "message-1")
+        self.runtime.send(SESSION, "second", "message-2")
+        self.runtime.tick()
+        self.assertEqual((source["reads"], self.held_skill()), (1, ("one", "a")))
+        source.update(body="two", digit="b", marker=2)
+        self.runtime.send(SESSION, "third", "message-3")
+        self.assertEqual(self.held_skill(), ("two", "b"))
+        source.update(body="three", digit="c", marker=3, fail=True)
+        self.runtime.send(SESSION, "fourth", "message-4")
+        self.assertEqual(self.held_skill(), ("two", "b"), "a failed read changes neither files nor snapshot")
+        source["fail"] = False
+        self.runtime.tick()
+        self.assertEqual(self.held_skill(), ("three", "c"))
+        source.update(body=None, marker=4)
+        self.runtime.tick()
+        self.assertEqual(self.held_skill(), (None, ""))
+        self.assertEqual(len(self.launcher.specs), 1, "no host was started again")
+        self.assertEqual(len(self.launcher.hosts[UUID].held.sent), 4)
+
+    def test_without_a_signal_a_tick_reads_the_skills_again_only_after_a_while(self):
+        now = [100.0]
+        self.runtime._clock = lambda: now[0]
+        source = self.group_source()
+        source["marker"] = None
+        self.runtime.open(SESSION)
+        source.update(body="two", digit="b")
+        now[0] += runtime_module.SKILLS_REFRESH_SECONDS - 1
+        self.runtime.tick()
+        self.assertEqual((source["reads"], self.held_skill()), (1, ("one", "a")))
+        now[0] += 1
+        self.runtime.tick()
+        self.assertEqual((source["reads"], self.held_skill()), (2, ("two", "b")))
+        self.runtime.send(SESSION, "first", "message-1")
+        self.assertEqual(source["reads"], 3, "a message does not wait")
+
+    # -- class folders no host reads
+
+    def real_store(self):
+        store = SessionStore(self.operations / "expert-agents")
+        self.runtime.store = store
+        return store
+
+    def prepared_folder(self, store, class_id=CLASS):
+        """A new session's work folder as an open leaves it, holding no group skill yet."""
+        session_id = store.create(class_id, "claude")["id"]
+        prepare_module.prepare(Path(store.work_folder(session_id)), self.class_def, endpoint=ENDPOINT,
+                               session_id=session_id, instance_root=self.base, extension_skills=GroupSkills())
+        return Path(store.work_folder(session_id))
+
+    def prompt(self, session_id, event="UserPromptSubmit"):
+        """What a terminal conversation in the session's folder is told: the folder's own hook, run on its files."""
+        given = {"hook_event_name": event, "session_id": CONVERSATION, "source": "startup"}
+        out = io.StringIO()
+        hook_module.run(io.StringIO(json.dumps(given)), session_id=session_id, instance_root=self.base, out=out)
+        found = json.loads(out.getvalue())
+        return found["hookSpecificOutput"]["additionalContext"] if found else ""
+
+    def test_a_folder_no_host_reads_follows_an_edited_and_a_deleted_rule(self):
+        store, source = self.real_store(), self.group_source()
+        session_id = store.create(CLASS, "claude")["id"]
+        self.runtime.open(session_id)
+        self.runtime.close(session_id)
+        self.launcher.hosts.clear()
+        self.assertNotIn(session_id, self.runtime._sessions, "no ready host is left")
+        self.work = Path(store.work_folder(session_id))
+        credential = (self.work / ".expert/credential").read_bytes()
+        (self.work / "AGENTS.md").write_text("the owner's edit")
+        self.assertIn("Owner rules apply in these skills: send.", self.prompt(session_id, "SessionStart"))
+        source.update(body="two", digit="b", marker=2)
+        self.runtime.tick()
+        self.assertEqual(self.held_skill(), ("two", "b"))
+        self.assertIn("Owner rules changed in: send.", self.prompt(session_id))
+        source.update(body="three", digit="", marker=3)
+        self.runtime.tick()
+        self.assertEqual(self.held_skill(), ("three", ""))
+        self.assertIn("Owner rules changed in: send.", self.prompt(session_id))
+        self.assertNotIn("Owner rules", self.prompt(session_id))
+        self.assertEqual(len(self.launcher.specs), 1, "no host was started")
+        self.assertEqual((self.work / "AGENTS.md").read_text(), "the owner's edit")
+        self.assertEqual((self.work / ".expert/credential").read_bytes(), credential)
+
+    def test_many_folders_are_written_over_several_ticks_from_one_read_per_class(self):
+        store, source = self.real_store(), self.group_source()
+        folders = []
+        for class_id, count in ((CLASS, 23), ("designer", 4)):
+            for _ in range(count):
+                folders.append(self.prepared_folder(store, class_id))
+        bare = Path(store.work_folder(store.create(CLASS, "claude")["id"]))
+
+        def written():
+            return sum((folder / ".claude/skills/send/SKILL.md").is_file()
+                       and (folder / ".claude/skills/send/SKILL.md").read_text().endswith(source["body"])
+                       for folder in folders)
+
+        self.runtime.tick()                                 # the first tick of a service run
+        self.assertLessEqual(written(), runtime_module.SKILLS_FOLDERS_PER_TICK)
+        self.assertGreaterEqual(written(), runtime_module.SKILLS_FOLDERS_PER_TICK - 1)      # the bare one is looked at too
+        self.runtime.tick()
+        self.assertEqual((written(), source["reads"]), (27, 2))
+        self.runtime.tick()
+        self.assertEqual(source["reads"], 2)
+        source.update(body="two", digit="b", marker=2)
+        self.runtime.tick()
+        self.runtime.tick()
+        self.assertEqual((written(), source["reads"]), (27, 4))
+        self.assertFalse((bare / ".claude").exists(), "a folder never prepared is left as it is")
+        self.assertEqual(self.launcher.specs, [])
+
+    def test_a_folder_whose_first_read_failed_is_written_over_a_later_tick(self):
+        store, source = self.real_store(), self.group_source()
+        session_id = store.create(CLASS, "claude")["id"]
+        self.runtime.tick()                                 # looks at the folder before it was ever opened
+        source["fail"] = True
+        self.runtime.open(session_id)
+        self.runtime.close(session_id)
+        self.launcher.hosts.clear()
+        source["fail"] = False
+        self.runtime.tick()
+        self.work = Path(store.work_folder(session_id))
+        self.assertEqual(self.held_skill(), ("one", "a"))
+
+    def test_a_folder_that_cannot_be_written_costs_only_itself_and_waits_a_while(self):
+        now = [100.0]
+        self.runtime._clock = lambda: now[0]
+        store, source = self.real_store(), self.group_source()
+        for _ in range(2):
+            self.prepared_folder(store)
+        broken, whole = (Path(store.work_folder(row["id"])) for row in store.own_rows())
+        in_the_way = broken / ".claude/skills"
+        in_the_way.write_text("a file where the skill folders go")
+
+        def body(folder):
+            path = folder / ".claude/skills/send/SKILL.md"
+            return path.read_text().rsplit("\n", 1)[1] if path.is_file() else None
+
+        self.runtime.tick()
+        self.assertEqual(body(whole), "one")
+        in_the_way.unlink()
+        now[0] += runtime_module.SKILLS_REFRESH_SECONDS - 1
+        source.update(body="two", digit="b", marker=2)
+        self.runtime.tick()
+        self.assertEqual((body(broken), body(whole)), (None, "two"), "not tried again this soon")
+        now[0] += 1
+        self.runtime.tick()
+        self.assertEqual((body(broken), source["reads"]), ("two", 2))
+        # A message does not wait: it retries a folder whose last write failed a moment ago.
+        self.runtime._skills_failed[broken.name] = now[0]
+        source.update(body="three", digit="c", marker=3)
+        self.runtime._refresh_skills(broken.name, before_prompt=True)
+        self.assertEqual(body(broken), "three")
 
     def test_a_host_that_is_not_ready_is_waited_for_and_the_folder_prepared(self):
         self.runtime.open(SESSION)

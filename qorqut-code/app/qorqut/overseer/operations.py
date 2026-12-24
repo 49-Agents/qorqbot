@@ -368,6 +368,8 @@ class OverseerOperations:
             options = dict(args); application_id = options.pop('application_id')
             from .executor import acting_as, satisfy_input_need
             with acting_as(context):
+                if name == 'overseer_application_publish':
+                    self.runtime.experience.instructions.require_publishable(application)
                 result = method(application_id, **options)
                 if name in ('overseer_application_publish', 'overseer_application_recover', 'overseer_application_record_checks'):
                     self.runtime.experience.instructions.published(ctx.principal_id, result.get('application', {}))

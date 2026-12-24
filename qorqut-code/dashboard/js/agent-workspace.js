@@ -31,12 +31,13 @@ const agentWorkspaceSectionIcon = key => ({overview: GLOBAL_ICONS.globe, costs: 
 // navigation or editor state. The child still uses native authenticated reads.
 function agentWorkspaceSnapshot() { return structuredClone({projects: state.projects, session: state.session}); }
 
-Object.assign(T_VIEW_LABEL, {project: 'Project management', global_context: 'Context', journal: 'Journal', calendar: 'Calendar', context_graph: 'Context graph'});
+Object.assign(T_VIEW_LABEL, {project: 'Project management', global_context: 'Context', journal: 'Journal', calendar: 'Calendar', context_graph: 'Context graph', agentic_layer: 'Agentic layer'});
 Object.assign(T_VIEW_ICON, {
   project: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12a24 24 0 0 0 18 0M10 13h4"/></svg>',
   global_context: SVG_BRAIN,
   context_graph: SVG_BRAIN,
   journal: T_VIEW_ICON.notes,
+  agentic_layer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/></svg>',
 });
 
 // The old standalone Context page is a view of one registered agent, selected by stable role id (Tables is a
@@ -153,7 +154,7 @@ async function agentWorkspaceEscape({agent, project, table, signoffs}) {
 function agentWorkspaceViews(scope, role) {
   if (scope !== 'global') return [];
   if (role === 'learning-applier') return ['global_context', 'context_graph'];
-  if (role === 'ordubashy') return ['calendar', 'context_graph', 'journal'];
+  if (role === 'ordubashy') return ['calendar', 'context_graph', 'journal', 'agentic_layer'];
   return [];
 }
 // Ordubashy opens Focus and Learning Applier Context.
@@ -318,6 +319,15 @@ function agentWorkspaceMount(p, view) {
     p.workspaceDispose = () => { dispose(); host.remove(); };
     return true;
   }
+  if (view === 'agentic_layer') {
+    const host = document.createElement('div');
+    host.className = 'agent-layer-host';
+    body.replaceChildren(host);
+    const mount = agenticLayerMount(host, {isCurrent: () => _agpad === p && p.view === 'agentic_layer' && host.isConnected});
+    p.agenticLayerMount = mount;
+    p.workspaceDispose = () => { mount.dispose(); p.agenticLayerMount = null; host.remove(); };
+    return true;
+  }
   if (view === 'journal') {
     // The Global Journal mounts natively in this pane: the same editor and API in this document, so opening it
     // fetches no second app shell and none of the dashboard's assets, and its own leave guard still runs.
@@ -406,6 +416,7 @@ async function agentWorkspaceCanLeave(p) {
   if (p?.view === 'explorer' && p.explorerCanLeave && !await p.explorerCanLeave()) return false;
   if (p?.view === 'work' && p.workCanLeave && !await p.workCanLeave()) return false;
   if (p?.journalMount) return p.journalMount.flush();
+  if (p?.agenticLayerMount) return p.agenticLayerMount.canLeave();
   const child = p?.workspaceFrame?.contentWindow;
   if (child?.agentWorkspaceLeaveEmbedded) return child.agentWorkspaceLeaveEmbedded();
   return true;
@@ -528,7 +539,7 @@ function agentWorkspaceShellStart() {
   window.addEventListener('beforeunload', event => {
     // A native editor cannot finish a save while the page is leaving, so warn instead of promising one.
     // The mount reports false once its edit is saved and once it is disposed.
-    if (_agpad?.journalMount?.dirty()) { event.preventDefault(); event.returnValue = ''; return; }
+    if (_agpad?.journalMount?.dirty() || _agpad?.agenticLayerMount?.dirty()) { event.preventDefault(); event.returnValue = ''; return; }
     const child = _agpad?.workspaceFrame?.contentWindow;
     if (!child) return;
     const pending = new Event('beforeunload', {cancelable: true});
