@@ -1,5 +1,6 @@
 """The research/spec handoff is an owner-only request for evidence, never approval of work."""
 from dataclasses import replace
+import json
 import unittest
 
 from qorqut_operations.contracts import new_id, plain
@@ -24,11 +25,11 @@ class ResearchSpecRequestTests(unittest.TestCase):
                 'title': 'Requirements from the client calls',
                 'owner_ask': 'Find the original quotes and compare the two sheds separately.',
                 'summary': 'Two sheds were offered; the second quote has not been read.',
-                'prompt': 'Distinguish client requirements from open questions.\nDo not invent decisions.',
-                'sources': [{'label': 'First quote', 'reference': 'project:research/notes/quote.md',
+                'prompt': 'Start with the first quote, then check the Task.',
+                'sources': [{'layer': 'context', 'label': 'First quote', 'reference': 'project:research/notes/quote.md',
                              'purpose': 'Find the sizes and prices', 'location': 'lines 7-15',
                              'status': 'inspected'}],
-                'missing_sources': ['The second call recording has not been provided.'], **changes}
+                'missing_sources': ['Operations: Task thread not accessible.', 'Context: Second quote unavailable.'], **changes}
 
     def submit(self, payload=None, ctx=None, *, transport_key=None):
         # Each submission is a separate MCP request: durable identity must not depend on a transport nonce.
@@ -50,6 +51,11 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertEqual(s['category'], 'input_request')
         self.assertEqual(s['input']['response_policy'], 'owner_only')
         explanation = s['input']['explanation']
+        sections = ["## Owner's request", '## Background and developments', '## Where to start',
+                    '## Context', '## Gaps and access limits']
+        offsets = [explanation.index(section) for section in sections]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertNotIn('No original inspected', explanation)
         for text in (args['prompt'], args['sources'][0]['label'], args['sources'][0]['reference'],
                      args['owner_ask'], args['summary'], args['sources'][0]['purpose'],
                      args['sources'][0]['location'], args['missing_sources'][0]):
@@ -81,9 +87,47 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertEqual(self.count('signoffs'), 1)
         self.assertEqual(self.count('signoff_source_links'), 1)
         self.assertFalse(self.task()['input_needed'])
-        changed = self.submit(self.payload(prompt='A different objective with the old key'))
+        changed = self.submit(self.payload(prompt=self.payload()['prompt'] + ' A different objective with the old key'))
         self.assertEqual(changed.status, 'error')
         self.assertEqual(self.count('signoffs'), 1)
+
+    def test_old_card_replays_without_reissuing_or_bypassing_new_validation(self):
+        from unittest.mock import patch
+        from qorqut_operations.signoffs import owner_brief
+        render = owner_brief.form_for
+        args = self.payload(prompt="Separate the products.")
+        del args["sources"][0]["layer"]
+        with patch.object(owner_brief, "form_for", lambda payload, **kw: render(payload, legacy=True)):
+            original = self.ok(self.submit(args))['signoff']
+        replayed = self.ok(self.submit(args))['signoff']
+        self.assertEqual(replayed['id'], original['id'])
+        self.assertEqual(replayed['input']['explanation'], original['input']['explanation'])
+        self.assertEqual(self.submit({**args, 'request_key': 'new'}).status, 'error')
+        self.assertEqual(self.count('signoffs'), 1)
+
+    def test_task_pointers_are_executable_in_their_original_scope(self):
+        for source in (self.source, {"type": "task", "id": "project-work", "project_id": self.project}):
+            scope = "project" if source["project_id"] else "global"
+            card = self.ok(self.submit(self.payload(scope=scope, source=source)))["signoff"]
+            guide = card["input"]["explanation"]
+            lookup = json.loads(guide.split("Source Task · `tasks_get` `", 1)[1].split("`", 1)[0])
+            self.assertEqual(lookup.pop("response_detail"), "full")
+            self.assertEqual(lookup.pop("project_id", None), source["project_id"])
+            self.assertEqual(lookup.get("scope"), None if self.project == source["project_id"] else "global")
+            task = self.invoke("tasks_get", lookup, project=source["project_id"])["task"]
+            self.assertEqual(task["id"], source["id"])
+
+    def test_retry_of_layered_guide_without_task_pointer_keeps_exact_body(self):
+        from unittest.mock import patch
+        from qorqut_operations.signoffs import owner_brief
+        args = self.payload()
+        render = owner_brief.form_for
+        old = render(args)["explanation"].replace(owner_brief._task_pointer(self.source) + "\n\n", "")
+        with patch.object(owner_brief, "form_for", lambda payload, **kw: render(payload, previous_text=old)):
+            original = self.ok(self.submit(args))["signoff"]
+        replay = self.ok(self.submit(args))["signoff"]
+        self.assertEqual((replay["id"], replay["input"]["explanation"]), (original["id"], old))
+        self.assertEqual(self.submit({**args, "summary": "Changed text"}).error["code"], "request_conflict")
 
     def test_worker_owner_and_delegated_coordinator_are_not_issuers(self):
         delegated = replace(self.coordinator, delegation_assignment_id=new_id(), delegation_binding_id=new_id(),
@@ -121,6 +165,25 @@ class ResearchSpecRequestTests(unittest.TestCase):
         s = self.ok(self.submit(args))['signoff']
         self.assertIn(args['missing_sources'][0], s['input']['explanation'])
 
+    def test_each_layer_needs_pointers_or_a_specific_gap(self):
+        for gaps in ([], ["Operations: "], ["Context: other call missing."]):
+            with self.subTest(gaps=gaps):
+                result = self.submit(self.payload(missing_sources=gaps))
+                self.assertEqual(result.error['code'], 'validation_error')
+        self.assertEqual(self.count('signoffs'), 0)
+
+    def test_large_reading_list_groups_sources_and_keeps_reading_order(self):
+        source = self.payload()['sources'][0]
+        sources = [dict(source, label=f"Interview {i}") for i in range(15)]
+        sources.append(dict(source, layer="operations", label="Review thread", reference="Task 7"))
+        for kind in ("general", "research", "spec"):
+            args = self.payload(kind=kind, request_key=kind, sources=sources, missing_sources=[])
+            guide = self.ok(self.submit(args))["signoff"]["input"]["explanation"]
+            labels = ["## Operations", "Review thread", "## Context", "Interview 0", "Interview 14"]
+            offsets = [guide.index(label) for label in labels]
+            self.assertEqual(offsets, sorted(offsets))
+            self.assertNotIn("Done when:", guide)
+
     def test_general_brief_displays_located_only_sources_without_claiming_inspection(self):
         args = self.payload(kind='general')
         source = args['sources'][0]
@@ -129,12 +192,25 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertIn(source['label'], s['input']['explanation'])
         self.assertIn(source['reference'], s['input']['explanation'])
         self.assertRegex(s['input']['explanation'].lower(), r'located.only|not inspected|not read')
+        self.assertIn('No original inspected', s['input']['explanation'])
         self.assertFalse(s['input']['choices'])
 
-    def test_excess_evidence_is_rejected_instead_of_truncated(self):
-        args = self.payload(summary='A' * 2750, prompt='B' * 5700)
-        self.assertEqual(self.submit(args).status, 'error')
+    def test_rendered_limit_includes_headings_and_access_notes(self):
+        from qorqut_operations.signoffs.owner_brief import form_for
+        args = self.payload()
+        original = args['sources'][0]
+        args['sources'] = [dict(original, label=f'Interview {i}', access='excerpt_in_brief',
+                                excerpt='A' * 4200) for i in range(4)]
+        args['summary'] += 'é' * (20_000 - len(form_for(args)['explanation']))
+        text = form_for(args)['explanation']
+        self.assertEqual(len(text), 20_000)
+        rejected = self.submit({**args, 'summary': args['summary'] + 'x'})
+        self.assertEqual(rejected.error['code'], 'validation_error')
+        self.assertIn('20001', rejected.error['message'])
         self.assertEqual(self.count('signoffs'), 0)
+        card = self.ok(self.submit(args))['signoff']
+        result = self.ok(self.app.invoke(self.ctx, 'signoffs_get', {'scope': 'global', 'signoff_id': card['id']}))
+        self.assertEqual(result['signoff']['input']['explanation'], text)
 
     def test_transport_replay_cannot_bypass_revoked_coordinator_identity(self):
         nonce = new_id()
@@ -158,6 +234,18 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertIn('\n````\n' + excerpt + '\n````\n', explanation)
         self.assertIn('Owner must include the original before handing off.', explanation)
         self.assertIn('Recipient can open this reference.', explanation)
+
+    def test_reader_access_unverified_is_explicit_and_omitted_access_keeps_its_default(self):
+        args = self.payload(kind='general')
+        source = args['sources'][0]
+        default = self.ok(self.submit(args))['signoff']['input']['explanation']
+        self.assertIn('Inspected. Owner must include the original before handing off.', default)
+        self.assertNotIn('Reader access unconfirmed.', default)
+
+        args = self.payload(kind='general', request_key='reader-access-unverified')
+        args['sources'][0]['access'] = 'unverified'
+        explanation = self.ok(self.submit(args))['signoff']['input']['explanation']
+        self.assertIn('Inspected. Reader access unconfirmed. Try the cited source.', explanation)
 
     def test_uninspected_sources_cannot_claim_verbatim_evidence(self):
         args = self.payload()

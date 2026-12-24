@@ -1,9 +1,11 @@
 Use the agentic catalog to find relevant skills, instructions and preferences;
 list the eligible catalog if a keyword search misses. Read only relevant bodies
 and their dependencies. For changes, load `agentic-management/manage` first.
-Raise a flare with `flare_raise` at once for a rule, correction or lesson about how
-agents work. Write nothing about it and propose nothing; tag the relevant item in
-`items` when there is one. Follow a rule the owner gave from the moment it is said.
+Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and proposed_rule.
+Keep personal values in Context. The owner decides on the wording. Only the Learning Applier publishes
+standing instructions through the owner-invoked application with an agreed plan.
+Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
+Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 The Learning Applier proposes changes and the owner approves them before activation. A saved revision is visible to the next
 catalog read; native publication, projection, session refresh and notification
 delivery are separate host states. Authored metadata never grants permission.

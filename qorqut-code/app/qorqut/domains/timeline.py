@@ -51,7 +51,7 @@ GET_DESCRIPTION = (
     "every timeline entry shows its date. Changes nothing.")
 FILE_DESCRIPTION = (
     "Coordinator write. Changes the timeline of a Task or a Project, which every agent that opens the item is then told. "
-    "item names it as in timeline_get. Global has no timeline: raise a flare with flare_raise for a rule about how agents work. changes is 1 to 10 of: {action: add, kind: goal|decision|fact|progress, text, refs?} "
+    "item names it as in timeline_get. Global has no timeline. Refer standing instructions to Ordubashy for owner_directive_capture. changes is 1 to 10 of: {action: add, kind: goal|decision|fact|progress, text, refs?} "
     "(text 1 to 400 characters, one or two sentences; a goal and a progress note replace the previous one, a decision and a fact "
     "hold until removed; an add that repeats what already stands is skipped and listed under filed.skipped); {action: remove, "
     "entry_id, reason?} (takes out an entry that no longer holds, and removing the current goal or progress note leaves none; read the ids with "

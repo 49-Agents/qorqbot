@@ -15,7 +15,7 @@ from qorqut.experience.schema import SEED_CLASSES
 from qorqut.migration import (action_digest, context_step_aside, delta_proposal_targets, extension_deliveries, installed_extensions,
                               observation_classes, project_hierarchy, rule_checks, upgrade, workflow_runs, flares, calendar_event_tasks, public_ids,
                               watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
-                              signoff_recipients)
+                              signoff_recipients, instruction_receipts)
 from qorqut.service.changes import ChangeFeed
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
@@ -26,7 +26,7 @@ from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 (BASE, RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
  RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS,
- RECIPIENTS) = upgrade.STATES
+ RECIPIENTS, INSTRUCTIONS) = upgrade.STATES
 # The composition, with no extension selected, of the last build before the first transform of the chain (dev at 24 November
 # 2026).
 RELEASED_BASE_DIGEST = '6b63091fac1eb65975ae566b61abc66a90145cce931317fcda1262972d602988'
@@ -62,13 +62,13 @@ class ChainTests(unittest.TestCase):
                                           'installed_extensions', 'extension_deliveries', 'delta_proposal_targets',
                                           'observation_classes', 'workflow_runs', 'attention_state', 'flares', 'calendar_event_tasks', 'public_ids',
                                           'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks',
-                                          'signoff_recipients'))
+                                          'signoff_recipients', 'instruction_receipts'))
         released = upgrade.chain(ExtensionSet(()), tables=())
         self.assertEqual(released[0][0].target.digest, RELEASED_BASE_DIGEST)
         predecessor = released[upgrade.STATES.index(WATCHER_RUNS)]
         self.assertEqual(predecessor[0].target.digest, RELEASED_PREDECESSOR_DIGEST)
         added = (signoff_submissions.OBJECTS | ordubashy_authority.OBJECTS | task_outcomes.OBJECTS
-                 | signoff_submission_tasks.OBJECTS | signoff_recipients.OBJECTS)
+                 | signoff_submission_tasks.OBJECTS | signoff_recipients.OBJECTS | instruction_receipts.OBJECTS)
         self.assertFalse(added & set(predecessor[1]))
         self.assertEqual(set(released[-1][1]) - set(predecessor[1]), added)
         self.assertEqual({key: released[-1][1][key] for key in predecessor[1]}, predecessor[1])
@@ -148,14 +148,14 @@ class UpgradeTests(unittest.TestCase):
         install_sql_functions(connection)
         connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) VALUES('owner','human','Owner','now','now')")
         result = upgrade.apply(connection, self.extensions)
-        self.assertEqual((result['from'], result['added']), (FLARES, [CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS]))
+        self.assertEqual((result['from'], result['added']), (FLARES, [CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]))
         self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='owner'").fetchone(), ('Owner',))
         connection.execute("INSERT INTO calendar_event_tasks VALUES('main','primary','event','task','owner','now')")
         with self.assertRaises(DomainError):
             upgrade.revert(connection, self.extensions, to=FLARES)
         self.assertEqual(connection.execute('SELECT count(*) FROM calendar_event_tasks').fetchone()[0], 1)
         self.assertEqual(upgrade.revert(connection, self.extensions, to=FLARES, discard_rows=True)['dropped_rows'],
-                         {PUBLIC_IDS: 0, CALENDAR_TASKS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0})
+                         {PUBLIC_IDS: 0, CALENDAR_TASKS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0})
         self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='owner'").fetchone(), ('Owner',))
 
     def test_public_ids_upgrade_and_revert_preserve_existing_data(self):
@@ -172,7 +172,7 @@ class UpgradeTests(unittest.TestCase):
                            "VALUES('p1','abcde','Legacy','open','owner','now','now')")
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['held_rows'][PUBLIC_IDS]),
-                         (CALENDAR_TASKS, [PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], 0))
+                         (CALENDAR_TASKS, [PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], 0))
         # The table starts empty: an existing Task keeps its id and is named by the backfill, not by this step.
         self.assertEqual(connection.execute('SELECT project_id,id,title FROM tasks').fetchall(), [('p1', 'abcde', 'Legacy')])
         self.assertEqual(connection.execute('SELECT count(*) FROM public_ids').fetchone()[0], 0)
@@ -192,7 +192,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {PUBLIC_IDS: 1}})
         self.assertEqual(connection.execute('SELECT count(*) FROM public_ids').fetchone()[0], 1)
         self.assertEqual(upgrade.revert(connection, self.extensions, to=CALENDAR_TASKS, discard_rows=True)['dropped_rows'],
-                         {PUBLIC_IDS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0})
+                         {PUBLIC_IDS: 1, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0})
         self.assertEqual(connection.execute('SELECT project_id,id,title FROM tasks').fetchall(), [('p1', 'abcde', 'Legacy')])
         upgrade.apply(connection, self.extensions)
         self.assertEqual((connection.execute('SELECT count(*) FROM public_ids').fetchone()[0],
@@ -215,11 +215,11 @@ class UpgradeTests(unittest.TestCase):
         before = connection.execute('SELECT agent_id,revision,updated_at FROM agent_attention').fetchall()
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual(result['from'], RUNS)
-        self.assertEqual(result['added'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients'])
+        self.assertEqual(result['added'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts'])
         self.assertEqual(connection.execute('SELECT agent_id,revision,updated_at FROM agent_attention').fetchall(), before)
         self.assertEqual(connection.execute('SELECT focus_revision,board_reminded_key FROM agent_attention').fetchall(), [(0, None)])
         self.assertEqual(connection.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
-        self.assertEqual(upgrade.revert(connection, self.extensions, to=RUNS)['removed'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients'])
+        self.assertEqual(upgrade.revert(connection, self.extensions, to=RUNS)['removed'], ['attention_state', 'flares', 'calendar_event_tasks', 'public_ids', 'watcher_runs', 'signoff_submissions', 'ordubashy_authority', 'task_outcomes', 'signoff_submission_tasks', 'signoff_recipients', 'instruction_receipts'])
         upgrade.apply(connection, self.extensions)
         self.assertEqual(connection.execute('SELECT focus_revision,board_reminded_key FROM agent_attention').fetchall(), [(0, None)])
 
@@ -227,15 +227,15 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(self.connection)
         self.assertEqual(upgrade.inspect(self.connection, self.extensions), {
             'store': BASE, 'applied': [], 'pending': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
-                                                      RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
+                                                      RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
             'held_rows': {},
             'digest': self.states[0][0].target.digest, 'target_digest': self.states[-1][0].target.digest})
         result = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store'], result['held_rows']),
                          (BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          RECIPIENTS, {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0, DELIVERIES: 0,
-                                      TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0}))
+                                ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          INSTRUCTIONS, {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0, DELIVERIES: 0,
+                                      TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0}))
         after = read_objects(self.connection)
         # The observations, projects, delta proposals and attention tables changed and the queue's open-input index was replaced,
         # each exactly as the compiled target defines it. The observation classes' and the workflow runs' own objects are the
@@ -246,7 +246,7 @@ class UpgradeTests(unittest.TestCase):
                                                          *extension_deliveries.OBJECTS, *observation_classes.OBJECTS,
                                                          *workflow_runs.OBJECTS, *flares.OBJECTS, *calendar_event_tasks.OBJECTS, *public_ids.OBJECTS,
                                                          *watcher_runs.OBJECTS, *signoff_submissions.OBJECTS, *ordubashy_authority.OBJECTS,
-                                                         *task_outcomes.OBJECTS, *signoff_submission_tasks.OBJECTS, *signoff_recipients.OBJECTS})
+                                                         *task_outcomes.OBJECTS, *signoff_submission_tasks.OBJECTS, *signoff_recipients.OBJECTS, *instruction_receipts.OBJECTS})
         self.assertEqual(after, dict(self.states[-1][1]) | {key: value for key, value in after.items() if key[1] == 'synthetic_records'})
         self.assertEqual(self.observation(), {'id': 'rule', 'run_id': None, 'cluster_id': 'filed-by-agents', 'kind': 'owner_complaint',
             'subject': 'all agents', 'text': 'Never send mail unasked.', 'evidence_json': '[]', 'occurred_at': None, 'created_by': 'agent',
@@ -275,8 +275,8 @@ class UpgradeTests(unittest.TestCase):
                       "VALUES('p2','beta','/w/alpha/subprojects/beta','Beta','now','now','p1','alpha/subprojects/beta')")
         again = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((again['from'], again['added'], again['held_rows']),
-                         (RECIPIENTS, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
-                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0}))
+                         (INSTRUCTIONS, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
+                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0}))
         # A store opened by this build's database at its own target.
         database = Database(self.path, assembly=self.states[-1][0])
         database.open_existing()
@@ -293,9 +293,9 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_objects(self.connection), target)
         result = upgrade.revert(self.connection, self.extensions, to=BASE, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (RECIPIENTS, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (INSTRUCTIONS, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 0, RULE_CHECKS: 1}, BASE))
         self.assertEqual(read_objects(self.connection), objects)
         # The rule itself stays; only the mark went with its columns. Forward again, it has none.
@@ -318,14 +318,14 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {PROJECT_HIERARCHY: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=RULE_CHECKS, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (RECIPIENTS, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (INSTRUCTIONS, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 1}, RULE_CHECKS))
         self.assertNotIn('parent_id', self.project())
         # Both projects remain, now as an earlier build sees them.
         self.assertEqual(self.connection.execute('SELECT count(*) FROM projects').fetchone()[0], 2)
         self.assertEqual(upgrade.inspect(self.connection, self.extensions)['pending'],
-                         [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS])
+                         [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS])
         upgrade.apply(self.connection, self.extensions)
         self.assertIsNone(self.project()['parent_id'])
 
@@ -348,7 +348,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_objects(self.connection), target)
         result = upgrade.revert(self.connection, self.extensions, to=DELIVERIES, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 1}, DELIVERIES))
+                         ([TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 1}, DELIVERIES))
         # The table is exactly the one the step before has, and the proposal itself stays; only its target went with the columns.
         self.assertEqual(read_objects(self.connection), dict(self.states[upgrade.STATES.index(DELIVERIES)][1]) | {
             key: value for key, value in read_objects(self.connection).items() if key[1] == 'synthetic_records'})
@@ -404,7 +404,7 @@ class UpgradeTests(unittest.TestCase):
         target = read_objects(self.connection)
         result = upgrade.revert(self.connection, self.extensions, to=TARGETS)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0}, TARGETS))
+                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0}, TARGETS))
         self.assertEqual(read_objects(self.connection), dict(self.states[upgrade.STATES.index(TARGETS)][1]) | {
             key: value for key, value in read_objects(self.connection).items() if key[1] == 'synthetic_records'})
         self.assertNotIn(('table', 'experience_classes'), read_objects(self.connection))
@@ -426,7 +426,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.classed()['misc'], 'wasted_effort')
         result = upgrade.revert(self.connection, self.extensions, to=TARGETS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 4}, TARGETS))
+                         ([CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 4}, TARGETS))
         self.assertEqual(self.connection.execute('SELECT count(*) FROM experience_observations').fetchone()[0], 5)
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(self.classed(), {'rule': 'owner_complaint', 'failure': 'agent_failure', 'problem': 'tool_problem',
@@ -453,8 +453,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {ACTION_DIGEST: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=STEP_ASIDE, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 1}, STEP_ASIDE))
+                         ([ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 1}, STEP_ASIDE))
         self.assertNotIn(('table', 'context_action_backlog'), read_objects(self.connection))
         self.assertNotIn(('trigger', 'context_action_digest_inputs'), read_objects(self.connection))
         upgrade.apply(self.connection, self.extensions)
@@ -471,8 +471,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {EXTENSIONS: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=ACTION_DIGEST, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 1}, ACTION_DIGEST))
+                         ([EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 1}, ACTION_DIGEST))
         self.assertNotIn(('table', 'extensions'), read_objects(self.connection))
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(installed_extensions.held_rows(self.connection), 0)
@@ -490,7 +490,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {DELIVERIES: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=EXTENSIONS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 1},
+                         ([DELIVERIES, TARGETS, CLASSES, RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 1},
                           EXTENSIONS))
         self.assertFalse(extension_deliveries.OBJECTS & set(read_objects(self.connection)))
         upgrade.apply(self.connection, self.extensions)
@@ -520,7 +520,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {RUNS: 3}})
         result = upgrade.revert(self.connection, self.extensions, to=CLASSES, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 3}, CLASSES))
+                         ([RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 3}, CLASSES))
         self.assertFalse(workflow_runs.OBJECTS & set(read_objects(self.connection)))
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(workflow_runs.held_rows(self.connection), 0)
@@ -549,8 +549,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {WATCHER_RUNS: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=PUBLIC_IDS, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {WATCHER_RUNS: 1, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0}, PUBLIC_IDS))
+                         ([WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {WATCHER_RUNS: 1, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0}, PUBLIC_IDS))
         self.assertFalse(watcher_runs.OBJECTS & set(read_objects(self.connection)))
         self.assertEqual(self.connection.execute("SELECT display_name FROM principals WHERE id='watcher'").fetchone(), ('Watcher',))
         upgrade.apply(self.connection, self.extensions)
@@ -562,20 +562,20 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(connection)
         digest = self.states[-1][0].target.digest
         self.assertEqual(upgrade.inspect(connection, self.extensions), {
-            'store': RECIPIENTS, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                            ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
+            'store': INSTRUCTIONS, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                            ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
             'pending': [], 'held_rows': {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, EXTENSIONS: 0,
-                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0}, 'digest': digest,
+                                         DELIVERIES: 0, TARGETS: 0, CLASSES: 0, RUNS: 0, ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0}, 'digest': digest,
             'target_digest': digest})
         result = upgrade.apply(connection, self.extensions)
-        self.assertEqual((result['from'], result['added'], result['store']), (RECIPIENTS, [], RECIPIENTS))
+        self.assertEqual((result['from'], result['added'], result['store']), (INSTRUCTIONS, [], INSTRUCTIONS))
         self.assertEqual(read_objects(connection), objects)
         # Walked back, the base it reaches is exactly the one an earlier build creates.
         result = upgrade.revert(connection, self.extensions, to=BASE)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows']),
-                         (RECIPIENTS, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
-                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS],
-                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
+                         (INSTRUCTIONS, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES, RUNS,
+                                      ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS],
+                          {ATTENTION: 0, FLARES: 0, CALENDAR_TASKS: 0, PUBLIC_IDS: 0, WATCHER_RUNS: 0, SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0, RUNS: 0, CLASSES: 0, TARGETS: 0, DELIVERIES: 0, EXTENSIONS: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0,
                            PROJECT_HIERARCHY: 0, RULE_CHECKS: 0}))
         self.assertEqual(read_objects(connection), read_objects(self.connection))
         self.assertEqual(connection.execute('SELECT value FROM synthetic_records').fetchall(), [('kept',)])
@@ -642,12 +642,12 @@ class UpgradeTests(unittest.TestCase):
         status, response, owner = self.command('inspect')
         self.assertEqual((status, response['ok'], response['result']['store'], response['result']['pending']),
                          (0, True, BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, EXTENSIONS, DELIVERIES, TARGETS, CLASSES,
-                                          RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS]))
+                                          RUNS, ATTENTION, FLARES, CALENDAR_TASKS, PUBLIC_IDS, WATCHER_RUNS, SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]))
         owner.assert_not_called()
         self.assertEqual(read_objects(self.connection), objects)
 
     def test_cli_apply_and_revert_hold_exclusive_ownership_and_release_it(self):
-        for arguments, store in ((('apply',), RECIPIENTS), (('revert', '--to', BASE), BASE)):
+        for arguments, store in ((('apply',), INSTRUCTIONS), (('revert', '--to', BASE), BASE)):
             status, response, owner = self.command(*arguments)
             self.assertEqual((status, response['ok'], response['result']['store']), (0, True, store))
             owner.return_value.acquire.assert_called_once_with()
@@ -723,21 +723,21 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         old_objects = read_objects(connection)
         result = upgrade.apply(connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store']),
-                         (WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], RECIPIENTS))
+                         (WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], INSTRUCTIONS))
         self.assertEqual(self.history(connection), before)
         self.assert_empty_ledgers(connection)
         objects = read_objects(connection)
         self.assertEqual({key: objects[key] for key in old_objects}, old_objects)
         self.assertEqual(set(objects) - set(old_objects),
                          signoff_submissions.OBJECTS | ordubashy_authority.OBJECTS | task_outcomes.OBJECTS
-                         | signoff_submission_tasks.OBJECTS | signoff_recipients.OBJECTS)
+                         | signoff_submission_tasks.OBJECTS | signoff_recipients.OBJECTS | instruction_receipts.OBJECTS)
         self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
         self.assertEqual(connection.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
         # A restart sees the committed target and does not replay the old approval.
         restarted = sqlite3.connect(path, isolation_level=None)
         self.addCleanup(restarted.close)
         result = upgrade.apply(restarted, self.extensions)
-        self.assertEqual((result['from'], result['added'], result['store']), (RECIPIENTS, [], RECIPIENTS))
+        self.assertEqual((result['from'], result['added'], result['store']), (INSTRUCTIONS, [], INSTRUCTIONS))
         self.assertEqual(self.history(restarted), before)
         self.assert_empty_ledgers(restarted)
         database = Database(path, assembly=self.states[-1][0])
@@ -745,8 +745,8 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         database.open_existing()
 
     def test_each_additive_intermediate_state_is_recognised_and_reaches_the_exact_target(self):
-        cases = ((WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS]),
-                 (SUBMISSIONS, [AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS]), (AUTHORITY, [OUTCOMES, FOLLOWUPS, RECIPIENTS]), (OUTCOMES, [FOLLOWUPS, RECIPIENTS]), (FOLLOWUPS, [RECIPIENTS]), (RECIPIENTS, []))
+        cases = ((WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]),
+                 (SUBMISSIONS, [AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]), (AUTHORITY, [OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]), (OUTCOMES, [FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]), (FOLLOWUPS, [RECIPIENTS, INSTRUCTIONS]), (RECIPIENTS, [INSTRUCTIONS]), (INSTRUCTIONS, []))
         for state, pending in cases:
             with self.subTest(state=state):
                 _, connection = self.store(state, name=state)
@@ -754,20 +754,20 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 before = self.history(connection)
                 self.assertEqual(upgrade.inspect(connection, self.extensions)['pending'], pending)
                 result = upgrade.apply(connection, self.extensions)
-                self.assertEqual((result['from'], result['added'], result['store']), (state, pending, RECIPIENTS))
+                self.assertEqual((result['from'], result['added'], result['store']), (state, pending, INSTRUCTIONS))
                 self.assertEqual(read_objects(connection), self.states[-1][1])
                 self.assertEqual(self.history(connection), before)
                 self.assert_empty_ledgers(connection)
                 # An empty ledger may be rolled back without altering any legacy data.
                 result = upgrade.revert(connection, self.extensions, to=WATCHER_RUNS)
                 self.assertEqual((result['removed'], result['store'], result['dropped_rows']),
-                                 ([SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS], WATCHER_RUNS,
-                                  {SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0}))
+                                 ([SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS], WATCHER_RUNS,
+                                  {SUBMISSIONS: 0, AUTHORITY: 0, OUTCOMES: 0, FOLLOWUPS: 0, RECIPIENTS: 0, INSTRUCTIONS: 0}))
                 self.assertEqual(read_objects(connection), self.states[upgrade.STATES.index(WATCHER_RUNS)][1])
                 self.assertEqual(self.history(connection), before)
 
     def test_a_failure_after_any_additive_transform_rolls_back_objects_and_identity(self):
-        for transform in (signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients):
+        for transform in (signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients, instruction_receipts):
             with self.subTest(transform=transform.NAME):
                 _, connection = self.store(WATCHER_RUNS, name=transform.NAME)
                 self.seed_history(connection)
@@ -785,10 +785,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 self.assertFalse(connection.in_transaction)
                 self.assertEqual(list(connection.iterdump()), before)
                 self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], WATCHER_RUNS)
-                self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS])
+                self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS])
 
     def test_revert_failure_restores_all_later_ledgers_and_target_identity(self):
-        _, connection = self.store(RECIPIENTS)
+        _, connection = self.store(INSTRUCTIONS)
         self.seed_history(connection)
         before = list(connection.iterdump())
         backward = ordubashy_authority.backward
@@ -803,10 +803,27 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.code, 'simulated_interruption')
         self.assertFalse(connection.in_transaction)
         self.assertEqual(list(connection.iterdump()), before)
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], RECIPIENTS)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INSTRUCTIONS)
+
+    def test_private_instruction_history_is_immutable_even_during_forced_rollback(self):
+        _, connection = self.store(RECIPIENTS)
+        self.seed_history(connection)
+        self.assertEqual(upgrade.apply(connection, self.extensions)['added'], [INSTRUCTIONS])
+        connection.execute("INSERT INTO owner_directives VALUES('d','owner','owner','now','chat:i','h',0,1,'mail')")
+        connection.execute("INSERT INTO instruction_receipts VALUES('r','directive','d','h',1,'approved','owner','now','{}')")
+        for table in ('owner_directives', 'instruction_receipts'):
+            for operation in (f'DELETE FROM {table}', f"UPDATE {table} SET id='changed'"):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'immutable'):
+                    connection.execute(operation)
+        before = list(connection.iterdump())
+        with self.assertRaises(DomainError) as refusal:
+            upgrade.revert(connection, self.extensions, to=RECIPIENTS, discard_rows=True)
+        self.assertEqual(refusal.exception.code, 'invalid_transition')
+        self.assertEqual(list(connection.iterdump()), before)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INSTRUCTIONS)
 
     def test_rollback_refuses_canonical_submissions_and_retains_full_payload_and_processing(self):
-        _, connection = self.store(RECIPIENTS)
+        _, connection = self.store(INSTRUCTIONS)
         self.seed_history(connection)
         payload = json.dumps({'selected': ['go-live'], 'notes': 'Never on the homepage. ' * 400})
         connection.execute('INSERT INTO signoff_submissions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -821,10 +838,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {SUBMISSIONS: 1}})
         self.assertEqual(list(connection.iterdump()), before)
         self.assertEqual(connection.execute('SELECT payload_json FROM signoff_submissions').fetchone()[0], payload)
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], RECIPIENTS)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INSTRUCTIONS)
 
     def test_rollback_refuses_outcome_and_evidence_rows_without_erasing_legacy_work(self):
-        _, connection = self.store(RECIPIENTS)
+        _, connection = self.store(INSTRUCTIONS)
         self.seed_history(connection)
         connection.execute("INSERT INTO task_outcomes(id,task_id,outcome_key,description,source_ref,evidence_key,"
                            "evidence_requirement,next_actor_id,next_check_at,created_by,created_at,updated_at) "
@@ -879,10 +896,10 @@ class OrdubashyUpgradeTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             connection.execute("UPDATE signoff_submission_tasks SET task_id='another-task'")
         self.assertEqual(connection.execute('SELECT * FROM signoff_submission_tasks').fetchall(), [binding])
-        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], RECIPIENTS)
+        self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INSTRUCTIONS)
 
     def test_authority_rollback_cannot_erase_a_hold_even_with_discard_rows(self):
-        _, connection = self.store(RECIPIENTS)
+        _, connection = self.store(INSTRUCTIONS)
         self.seed_history(connection)
         connection.execute("INSERT INTO owner_authority_rollout(id,mode,epoch,owner_principal_id,created_at) "
                            "VALUES('service','hold',1,'owner','now')")
@@ -895,11 +912,11 @@ class OrdubashyUpgradeTests(unittest.TestCase):
                 with self.assertRaises(DomainError):
                     upgrade.revert(connection, self.extensions, to=WATCHER_RUNS, discard_rows=discard_rows)
                 self.assertEqual(list(connection.iterdump()), before)
-                self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], RECIPIENTS)
+                self.assertEqual(upgrade.inspect(connection, self.extensions)['store'], INSTRUCTIONS)
 
     def test_startup_refuses_a_mismatched_target_in_both_directions_without_implicit_migration(self):
         predecessor = self.states[upgrade.STATES.index(WATCHER_RUNS)][0]
-        for state, reader in ((WATCHER_RUNS, self.states[-1][0]), (RECIPIENTS, predecessor)):
+        for state, reader in ((WATCHER_RUNS, self.states[-1][0]), (INSTRUCTIONS, predecessor)):
             with self.subTest(store=state):
                 path, connection = self.store(state, name=state)
                 self.seed_history(connection)
@@ -921,7 +938,7 @@ class OrdubashyUpgradeTests(unittest.TestCase):
             status = upgrade.main(['inspect', '--instance-root', str(path.parent)])
         response = json.loads(output.getvalue())
         self.assertEqual((status, response['ok'], response['result']['store'], response['result']['pending']),
-                         (0, True, WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS]))
+                         (0, True, WATCHER_RUNS, [SUBMISSIONS, AUTHORITY, OUTCOMES, FOLLOWUPS, RECIPIENTS, INSTRUCTIONS]))
         owner.assert_not_called()
         self.assertEqual(list(connection.iterdump()), before)
 

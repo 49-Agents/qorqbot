@@ -111,7 +111,8 @@ class Prepared(unittest.TestCase):
         self.assertIn("Your work folder is %s." % self.work, agents)
         self.assertNotIn("missing tools note", agents)
         self.assertNotIn("This class names tools", agents)
-        self.assertEqual(agents, "# Who you are\n\nYour work folder is %s.\n\n%s\n" % (self.work, prepare.FILE_LINKS))
+        self.assertEqual(agents, "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n" %
+                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
         self.prepare(missing=("tools_later", "another_tool"))
         agents = (self.work / "AGENTS.md").read_text()
         self.assertNotIn("missing tools note", agents)
@@ -127,8 +128,9 @@ class Prepared(unittest.TestCase):
     def test_a_startup_context_follows_the_instructions_one_blank_line_below(self):
         self.prepare(startup="# Startup context (as of 2026-12-11T09:30:00Z)\n\n## Projects\nAlpha.")
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "# Who you are\n\nYour work folder is %s.\n\n%s\n\n"
-                         "# Startup context (as of 2026-12-11T09:30:00Z)\n\n## Projects\nAlpha.\n" % (self.work, prepare.FILE_LINKS))
+                         "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n\n"
+                         "# Startup context (as of 2026-12-11T09:30:00Z)\n\n## Projects\nAlpha.\n" %
+                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
 
     def test_a_dropped_placeholder_leaves_no_gap_and_other_braces_stay(self):
         text = ("# See\n\nA first paragraph.\n\n"
@@ -136,7 +138,7 @@ class Prepared(unittest.TestCase):
                 "# Work folder\n\nUse {work folder} and keep {some other brace} as it is.\n")
         filled = prepare.fill_instructions(text, "/w")
         self.assertEqual(filled, "# See\n\nA first paragraph.\n\n# Work folder\n\nUse /w and keep {some other brace} as it is.\n\n"
-                         + prepare.FILE_LINKS + "\n")
+                         + prepare.FILE_LINKS + "\n\n" + prepare.EXPERT_MESSAGING + "\n")
         self.assertNotIn("\n\n\n", filled)
 
     def test_a_changed_class_changes_the_instructions(self):
@@ -145,11 +147,20 @@ class Prepared(unittest.TestCase):
         self.prepare(class_def(instructions="A different class text for {work folder}.\n"))
         self.assertNotEqual(first, (self.work / "AGENTS.md").read_text())
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "A different class text for %s.\n\n%s\n" % (self.work, prepare.FILE_LINKS))
+                         "A different class text for %s.\n\n%s\n\n%s\n" %
+                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
 
     def test_every_class_is_told_how_to_link_a_file_for_the_owner(self):
         self.assertIn("[short name](</absolute/path/to/the/file>)", prepare.FILE_LINKS)
-        self.assertEqual(prepare.fill_instructions("", "/w"), prepare.FILE_LINKS + "\n")
+        self.assertEqual(prepare.fill_instructions("", "/w"), prepare.FILE_LINKS + "\n\n" + prepare.EXPERT_MESSAGING + "\n")
+
+    def test_every_class_is_told_when_it_may_message_ordubashy(self):
+        for instructions in ("", "Legal instructions", "Design instructions"):
+            filled = prepare.fill_instructions(instructions, "/w")
+            self.assertIn("only when the owner asks you to in this conversation", filled)
+            self.assertIn("never on your own initiative", filled)
+            self.assertIn("only after the owner approves them", filled)
+            self.assertIn("with a later owner message", filled)
 
     def test_every_other_file_in_the_folder_is_left_alone(self):
         session_md = self.work / "SESSION.md"

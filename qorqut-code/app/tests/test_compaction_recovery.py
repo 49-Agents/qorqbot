@@ -13,7 +13,7 @@ from unittest import mock
 from qorqut_agentic.behavior.instructions import from_catalog
 from qorqut.bootstrap import handoff, recovery
 from qorqut.bootstrap.claude_session import run
-from qorqut.bootstrap.supervisor import Supervisor
+from qorqut.bootstrap.handoff_worker import HandoffWork
 
 SESSION = '00000000-0000-4000-8000-000000000001'
 MANDATORY = 'Mandatory instructions.'
@@ -50,7 +50,7 @@ class CompactionRecoveryTests(unittest.TestCase):
             ('qorqut.bootstrap.catalog_revision.open_observer', observer),
             ('qorqut.bootstrap.native_binding.attest', mock.Mock(side_effect=lambda *_args: dict(self.native))),
             ('qorqut.bootstrap.claude_session.snapshot_transcript', mock.Mock()),
-            ('qorqut.bootstrap.supervisor.BootstrapClient', self.service),
+            ('qorqut.bootstrap.handoff_worker.BootstrapClient', self.service),
         ):
             mock.patch(target, value).start()
 
@@ -80,9 +80,10 @@ class CompactionRecoveryTests(unittest.TestCase):
         (delivery / ('skills-' + name)).write_text(json.dumps({
             'registration_id': 'synthetic', 'digest': hashlib.sha256(SKILLS.encode()).hexdigest()}))
         self.posts.clear()
-        self.supervisor = Supervisor({'root': str(self.root)}, alive=lambda _owner: True)
+        self.supervisor = HandoffWork({'root': str(self.root)}, alive=lambda _owner: True)
         self.addCleanup(self.supervisor.pool.shutdown)
         self.supervisor.context_check_at = float('inf')
+        self.supervisor.SLOW = 0  # the follow-ups run on every pass of the test
         self.supervisor.reference_future = Future()
 
     def hook(self, event, **fields):

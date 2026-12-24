@@ -169,6 +169,13 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     runtime.managed_launch = launch
     from qorqut.inbox.broadcasts import BroadcastDispatcher
     runtime.broadcast_dispatcher = BroadcastDispatcher(runtime, runtime.broadcasts, launch)
+    # A server installation (one with an installation configuration) has the host worker inside the service; a folder or desktop
+    # installation has none, and its hooks bootstrap synchronously.
+    from qorqut.installation import installation_config
+    installation = installation_config()
+    if installation is not None:
+        from qorqut.bootstrap.handoff_worker import AgentWorker
+        runtime.agent_worker = AgentWorker(installation)
     if model_client_factory is None:
         service_provider = {key: os.environ[key] for key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "QORQUT_BACKGROUND_MODEL") if key in os.environ}
         model_client_factory = background_model_factory(local, service_provider)

@@ -25,10 +25,11 @@ def at(minutes):
 
 
 class FlareTextTests(unittest.TestCase):
-    def test_handoff_requests_flares_for_unraised_rules_and_preferences(self):
+    def test_handoff_separates_explicit_preferences_from_flares(self):
         from qorqut.domains.compaction_handoff import ASK, FILE_DESCRIPTION
         for text in (ASK, FILE_DESCRIPTION):
             self.assertIn('rule or preference', text)
+            self.assertIn('owner_directive_capture', text)
             self.assertIn('flare_raise', text)
             self.assertNotIn('experience_observation_file', text)
 
@@ -634,60 +635,20 @@ class CompactionHandoffTests(HandoffCase):
         compact(closed='other', session='third')
         self.assertEqual(continued('third'), {'conversation_id': 'other', 'at': self.rows()[-1]['opened_at'], 'reason': 'context'})
 
-    def test_rules_merge_flare_observations_with_older_filings(self):
+    def test_opening_never_elevates_complaints_or_clipped_text_to_owner_rules(self):
+        self.say("Check the invoice.", 10)
+        self.filed([{"id": "m1", "status": "done", "note": "Checked."}])
         with self.db.transaction() as uow:
             run = uow.connection.execute
-            run('PRAGMA defer_foreign_keys=ON')
             run("INSERT INTO experience_clusters(id,label,created_by,created_at) VALUES('cluster','Cluster',?,'x')", (self.lead,))
-            def observation(identity, kind, text, time, author, run_id=None, class_id=None):
-                run('INSERT INTO experience_observations(id,run_id,cluster_id,kind,subject,text,created_by,created_at,class_id) '
-                    'VALUES(?,?,?,?,?,?,?,?,?)', (identity, run_id, 'cluster', kind, 'all', text, author, time, class_id))
-            observation('old', 'owner_complaint', 'Old rule', '01', self.lead)
-            observation('class', 'other', 'Class rule', '02', self.worker, 'r', 'owner_complaint')
-            observation('kind', 'owner_complaint', 'Kind rule', '03', self.worker, 'r')
-            observation('other', 'owner_complaint', 'Other agent', '04', self.worker, 'r')
-            observation('excluded', 'owner_complaint', 'Approved rule', '05', self.worker, 'r')
-            observation('failure', 'agent_failure', 'Failure', '06', self.worker, 'r')
             run("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('mine',?,'x','closed')", (self.lead,))
-            run("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('theirs',?,'x','closed')", (self.worker,))
-            for identity in ('class', 'kind', 'excluded', 'failure'):
-                run("INSERT INTO flare_observations(flare_id,observation_id) VALUES('mine',?)", (identity,))
-            run("INSERT INTO flare_observations(flare_id,observation_id) VALUES('theirs','other')")
-            run("INSERT INTO agentic_delta_proposals(id,number,title,problem,change,state,created_by,created_at,updated_at,decided_at) "
-                "VALUES('approved',1,'Title','Problem','Change','approved',?,'x','x','x')", (self.lead,))
-            run("INSERT INTO agentic_delta_proposal_links(proposal_id,target_type,target_id) VALUES('approved','observation','excluded')")
-            self.assertEqual(self.tool.rules(uow, self.lead), ['Old rule', 'Class rule', 'Kind rule'])
-            for table in ('agentic_delta_proposal_links', 'agentic_delta_proposals', 'flare_observations', 'flares',
-                          'experience_observations', 'experience_clusters'):
-                run(f'DELETE FROM {table}')
-
-    def test_the_opening_names_the_owner_rules_the_agent_filed_until_an_approved_proposal_names_them(self):
-        with self.db.transaction() as uow:
-            run = uow.connection.execute
-            run('PRAGMA defer_foreign_keys=ON')
-            run("INSERT INTO experience_clusters(id,label,created_by,created_at) VALUES('filed-by-agents','Filed by agents',?,'x')", (self.lead,))
-
-            def filed(identity, who, kind, text, at, in_run=None):
-                run('INSERT INTO experience_observations(id,run_id,cluster_id,kind,subject,text,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                    (identity, in_run, 'filed-by-agents', kind, 'all agents', text, who, at))
-            filed('a', self.lead, 'owner_complaint', 'Ask every question  in a Signoff,\nnever in chat.', '2026-11-23T10:00:00Z')
-            filed('b', self.lead, 'agent_failure', 'I guessed an identifier.', '2026-11-23T10:01:00Z')
-            filed('c', self.worker, 'owner_complaint', 'Never send a LinkedIn note.', '2026-11-23T10:02:00Z')
-            filed('d', self.lead, 'owner_complaint', 'x' * 500, '2026-11-23T10:03:00Z')
-            filed('e', self.lead, 'owner_complaint', 'Seen by the extraction, not filed by the agent.', '2026-11-23T10:04:00Z', in_run='r1')
-            self.assertEqual(self.tool.rules(uow, self.lead), ['Ask every question in a Signoff, never in chat.', 'x' * 399 + '…'])
-            self.assertEqual(self.tool.rules(uow, self.worker), ['Never send a LinkedIn note.'])
-            # A rule the owner rejected on its card is not listed; one approved or not yet checked is.
-            run("UPDATE experience_observations SET owner_check='rejected' WHERE id='c'")
-            self.assertEqual(self.tool.rules(uow, self.worker), [])
-            run("UPDATE experience_observations SET owner_check='approved' WHERE id='c'")
-            self.assertEqual(self.tool.rules(uow, self.worker), ['Never send a LinkedIn note.'])
-            # A proposal that only waits leaves the rule listed; an approved one that names it takes it off the list.
-            run("INSERT INTO agentic_delta_proposals(id,number,title,problem,change,state,created_by,created_at,updated_at) "
-                "VALUES('p',1,'Questions as Signoffs','Asked in chat.','Ask in a Signoff.','waiting_for_approval',?,'x','x')", (self.lead,))
-            run("INSERT INTO agentic_delta_proposal_links(proposal_id,target_type,target_id) VALUES('p','observation','a')")
-            self.assertEqual(len(self.tool.rules(uow, self.lead)), 2)
-            run("UPDATE agentic_delta_proposals SET state='approved', decided_at='x' WHERE id='p'")
-            self.assertEqual(self.tool.rules(uow, self.lead), ['x' * 399 + '…'])
-            for table in ('agentic_delta_proposal_links', 'agentic_delta_proposals', 'experience_observations', 'experience_clusters'):
-                run(f'DELETE FROM {table}')
+            for identity, check in (("a", "approved"), ("b", "rejected"), ("c", None)):
+                run("INSERT INTO experience_observations(id,cluster_id,kind,subject,text,created_by,created_at,owner_check) "
+                    "VALUES(?,'cluster','owner_complaint','all',?,?,'x',?)",
+                    (identity, "DO NOT REPLAY " + identity * 500, self.lead, check))
+                run("INSERT INTO flare_observations VALUES('mine',?)", (identity,))
+        text = self.opening()["text"]
+        self.assertIn("Check the invoice.", text)
+        self.assertIn("owner_directives_list", text)
+        self.assertNotIn("DO NOT REPLAY", text)
+        self.assertNotIn("RULES THE OWNER STATED", text)

@@ -50,7 +50,6 @@ learnings_review_list learnings_review_get learnings_legacy_pending
 context_list context_get context_search
 jobs_get project_config_get
 roles_list roles_get plugins_list agents_icons_list
-delegated_assignment_get delegated_assignments_list
 """.split()
 _MUTATIONS = """
 owner_action_propose project_archive
@@ -65,7 +64,6 @@ assets_delete learnings_extract
 agents_create
 agents_update agents_deactivate permissions_set plugins_enable plugins_disable
 project_config_update project_config_patch roles_publish plugins_publish shared_instructions_update
-delegated_assignments_create delegated_assignments_control delegated_assignments_revise delegated_assignment_checkpoint delegated_assignment_events_claim delegated_assignment_event_settle
 """.split()
 _CONTEXT_READS = """
 context_people_list context_people_get context_maps_get
@@ -154,6 +152,7 @@ BUILTIN_CATALOG = (
     *(CatalogEntry(name, False, "compound", frozenset({"mcp", "dashboard"})) for name in
       ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")),
     CatalogEntry("calendar_event_invite", True, "compound", frozenset({"mcp"})),
+    CatalogEntry("expert_message_send", True, "records", frozenset({"mcp"})),
     # Legacy reminder alias remains available independently of an owner delivery connector.
     CatalogEntry("owner_reminder", False, "records", frozenset({"mcp", "dashboard"})),
     # Shared reminders for the owner, Ordubashy and other registered agents; owner_reminder and owner_reminders_list are thin wrappers.

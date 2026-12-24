@@ -3,10 +3,12 @@
 Every value here is invented. ``detail="full"`` stays the canonical result, so the tests compare the compact
 result against it rather than restating it.
 """
+import asyncio
 import copy
 import unittest
 
-from qorqut.transport.mcp_presentation import present, serialize
+from qorqut.transport import batches
+from qorqut.transport.mcp_presentation import present, serialize, split_detail
 
 HASH = "a" * 64
 
@@ -169,6 +171,79 @@ class GetTest(unittest.TestCase):
         shown = present("signoffs_get", envelope(signoff(), submission=submission), "compact")["data"]["submission"]
         self.assertEqual(shown["payload"], submission["payload"])
         self.assertEqual(shown["processing"], submission["processing"])
+
+
+class SubmissionReceipts(unittest.TestCase):
+    def setUp(self):
+        explanation = "background " * 700
+        self.full = envelope(submission={
+            "id": "s1", "signoff_id": "card1", "proposal": {"preview_json": {"explanation": explanation}},
+            "payload": {"notes": "Please call.", "answers": [{"notes": "", "selected_choices": []}]},
+            "processing": {"status": "processing", "generation": 3, "lease_until": "tomorrow",
+                           "clauses": [{"id": "c1", "kind": "request", "followup_key": "c1", "text": "Call"}]}})
+        self.submission = self.full["data"]["submission"]
+
+    def compact(self, suffix):
+        name = "signoffs_submission_" + suffix
+        saved = copy.deepcopy(self.full)
+        args, detail = split_detail(name, {"response_detail": "full", "idempotency_key": "original"})
+        self.assertEqual(args, {"idempotency_key": "original"})
+        shown = present(name, self.full)
+        self.assertEqual(present(name, self.full, detail), saved)
+        self.assertLess(len(serialize(shown)), 700)
+        self.assertNotIn("proposal", shown["data"]["submission"])
+        self.assertEqual(shown["data"]["submission"]["id"], "s1")
+        return shown["data"]
+
+    def test_claim_takeover_and_resolution_keep_the_followup_keys(self):
+        claim = self.compact("claim")["submission"]
+        self.assertEqual(claim["payload"], self.submission["payload"])
+        self.assertEqual(claim["processing"], self.submission["processing"])
+        result = self.compact("resolve")["submission"]["processing"]
+        self.assertEqual(result["generation"], 3)
+        self.assertEqual(result["clauses"], [{"id": "c1", "kind": "request", "followup_key": "c1"}])
+
+    def test_tracking_handling_and_blocking(self):
+        self.full["data"].update(task={"id": "t1", "revision": 2, "notes": ["long" * 900]}, followup={"task_id": "t1"})
+        tracked = self.compact("track")
+        self.assertEqual(tracked["task"], {"id": "t1", "revision": 2})
+        self.assertEqual(tracked["followup"]["task_id"], "t1")
+        del self.full["data"]["task"]
+        state = self.submission["processing"]
+        state.update(status="blocked", blocker="missing reply", lease_until=None)
+        self.assertEqual(self.compact("block")["submission"]["processing"]["blocker"], "missing reply")
+        state.update(status="handled", blocker=None, dispositions=[{"clause_id": "c1", "kind": "tracked",
+                                                                   "ref": {"type": "task", "id": "t1"}}])
+        self.assertEqual(self.compact("handle")["submission"]["processing"]["dispositions"], state["dispositions"])
+
+    def test_get_preserves_owner_input_and_points_to_the_full_frozen_preview(self):
+        card = signoff(input={"kind": "question", "explanation": "x" * 4000})
+        saved = envelope(card, submission=self.submission)
+        shown = present("signoffs_get", saved)["data"]
+        self.assertEqual(shown["submission"]["payload"], self.submission["payload"])
+        self.assertNotIn("preview_json", shown["submission"]["proposal"])
+        self.assertEqual(shown["signoff"]["input"]["explanation_cut"]["characters"], 4000)
+        self.assertEqual(len(present("signoffs_get", saved, "full")["data"]["signoff"]["input"]["explanation"]), 4000)
+        self.assertIn("preview_json", self.submission["proposal"])
+
+    def test_batch_detail_is_per_entry_and_errors_keep_their_evidence(self):
+        error = {"status": "error", "error": {"code": "stale_submission_claim", "message": "Expired"}}
+
+        async def authorize():
+            return "worker"
+
+        async def invoke(name, args, actor):
+            params, detail = split_detail(name, args)
+            return present(name, error if params.get("stale") else self.full, detail)
+
+        entries = [{"id": str(i), "operation": "signoffs_submission_claim", "arguments": args}
+                   for i, args in enumerate(({}, {"response_detail": "full"}, {"stale": True}, {}))]
+        result = asyncio.run(batches.execute({"operations": entries}, invoke=invoke, authorize=authorize))
+        rows = result["data"]["results"]
+        self.assertNotIn("proposal", rows[0]["result"]["data"]["submission"])
+        self.assertEqual(rows[1]["result"], self.full)
+        self.assertEqual(rows[2]["result"], error)
+        self.assertEqual(rows[3]["state"], "not_executed")
 
 
 class ListTest(unittest.TestCase):

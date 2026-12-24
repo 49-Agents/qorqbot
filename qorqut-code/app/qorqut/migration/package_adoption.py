@@ -16,8 +16,10 @@ ownership, so a running service refuses them. ``apply`` does exactly what the ow
 1. publish every package of the release's ``package-sources.json`` that the installation does not hold yet (a published version
    whose bytes differ is reported as a conflict and left alone);
 2. move each active agent's role pin and each plugin pin to the release's version when that is newer (a plugin's config is kept);
-3. give Ordubashy the plugins in ``ENSURED`` (the agent-control tools) when his profile has none, with an empty config;
-4. create the Watcher when the installation has no active holder of the ``watcher`` role (``qorqut.watcher.seed.ensure_watcher``,
+3. take a retired capability (``DROPPED_CAPABILITIES``) out of each stored profile's scope, so that the profile is again valid
+   for a strict write; the capability granted nothing since it was retired;
+4. give Ordubashy the plugins in ``ENSURED`` (the agent-control tools) when his profile has none, with an empty config;
+5. create the Watcher when the installation has no active holder of the ``watcher`` role (``qorqut.watcher.seed.ensure_watcher``,
    the function the fresh installation seeds it with);
 
 Every step is idempotent: a second run changes nothing, and an installation that is already current is not touched. Pins only
@@ -39,6 +41,8 @@ from qorqut.watcher.seed import ensure_watcher, holder
 # Plugin id -> the role whose profiles must hold it. A fresh installation gives these to Ordubashy at seed
 # (``bootstrap/initialize.py: ORDUBASHY_PLUGINS``); a profile without them is given them here.
 ENSURED = {"agent-terminal-control": "ordubashy"}
+# Capabilities that were retired (``agents.models.RETIRED_GLOBAL_CAPABILITIES``) and that this release takes out of stored profiles.
+DROPPED_CAPABILITIES = ("manage_delegated_assignments",)
 
 
 def _key(version):
@@ -79,6 +83,13 @@ def profile_changes(profile, refs):
             moved = True
     if moved:
         changes["plugins"] = plugins
+    scope = profile.get("scope")
+    if isinstance(scope, dict):
+        held = [name for name in scope.get("global_capabilities", ()) if name in DROPPED_CAPABILITIES]
+        if held:
+            changes["scope"] = {**scope, "global_capabilities": [name for name in scope["global_capabilities"]
+                                                                  if name not in DROPPED_CAPABILITIES]}
+            notes.extend(f"capability {name} removed" for name in held)
     return changes, notes
 
 

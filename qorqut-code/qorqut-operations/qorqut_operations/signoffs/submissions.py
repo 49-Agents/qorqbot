@@ -6,7 +6,7 @@ The existing inbox is the only publication/wake path.
 from datetime import datetime, timedelta, timezone
 import json
 
-from qorqut_operations.application.plans import PlanBuilder, schema
+from qorqut_operations.application.plans import PlanBuilder, UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
 from qorqut_operations.storage.specs import TableSpec
@@ -119,7 +119,7 @@ class Submissions:
             locate_scope=self.service.lookup, global_capability='read_global_context',
             resolve_namespace=lambda c,a:'global' if a.get('scope')=='global' else 'project:'+(c.project_id or ''))
         fields = {'scope': {'enum': ['project','global']}, 'signoff_id': SIGNOFF_ID,
-                  'submission_id': {'type':'string', 'minLength':1, 'maxLength':200}}
+                  'submission_id': UUID}
         clause = schema({'kind': {'enum':['request','question','informational']},
                          'text': {'type':'string','minLength':1,'maxLength':8000}}, ('kind','text'))
         ref = schema({'type': {'enum':list(self.service.ports.references.targets)},

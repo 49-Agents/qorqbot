@@ -888,11 +888,15 @@ def git_executable() -> str | None:
     return native_paths.executable('git') if native_paths.root() else native_paths.shipped('git') or programs.find('git')
 
 
-def find_agent(connection, reference: str) -> dict:
+def find_agent(connection, reference: str, *, expert_root=None) -> dict:
     """An agent by id, or by name (its display name or profile name, any letter case). A name several agents share names the
     active agent when there is exactly one; otherwise the answer lists the ids."""
     rows = connection.execute('SELECT pr.id, pr.display_name, p.name, p.status, p.profile_json FROM principals pr '
                               'LEFT JOIN agent_profiles p ON p.agent_id=pr.id WHERE pr.kind=\'agent\'').fetchall()
+    if expert_root is not None:
+        from qorqut.expert_agents.identity import principal_ids
+        experts = principal_ids(expert_root)
+        rows = [row for row in rows if row['id'] not in experts]
 
     def profile(row):
         try:
@@ -958,7 +962,8 @@ class InstructionAt:
         try:
             path = self.clean(args['path']) if args.get('path') else None
             t = parse_time(args['time'], zone, now)
-            agent = find_agent(connection, args['agent']) if args.get('agent') and not path else None
+            paths = getattr(self.runtime, 'paths', None)
+            agent = find_agent(connection, args['agent'], expert_root=getattr(paths, 'expert_agents', None)) if args.get('agent') and not path else None
             return Lookup(self.sources(connection), zone=zone, now=now).at(t, agent, path, int(args.get('cursor') or 0))
         except Refusal as refusal:
             raise DomainError(refusal.code, refusal.message) from None

@@ -1,4 +1,4 @@
-"""The coordinator's reminder is an oversight pass: who is free, which delegated work went quiet, what he could hand over."""
+"""The coordinator's reminder is an oversight pass: team capacity, stalled work and research."""
 import json
 from pathlib import Path
 import sqlite3
@@ -35,7 +35,9 @@ class OversightTextTests(unittest.TestCase):
         for kind, focus in (('focus', FOCUS), ('board_normal', None), ('board_reassess', None)):
             text = attention.render(kind, self.snapshot(team, focus), instructions=self.instructions)
             self.assertTrue(text.startswith('Oversight pass.'), kind)
-            self.assertIn('create more agents', text)
+            self.assertNotIn('create more agents', text)
+            self.assertIn('existing permanent workers for read-only checks', text)
+            self.assertIn('in parallel for independent questions', text)
             self.assertNotIn('Continue the Task your todo_focus points at', text)
             self.assertNotIn('signoff', text.lower())
             self.assertIn('Available agents (active workers with no open or working Task): ["Harbor","Cedar"]', text)
@@ -45,7 +47,8 @@ class OversightTextTests(unittest.TestCase):
             self.assertIn('Delegated Tasks that are blocked', text)
             self.assertIn('"title":"Stuck task"', text)
             self.assertNotIn('- more blocked Tasks exist', text)
-            self.assertIn('Tasks on your own Todo that you could hand over', text)
+            self.assertIn('Tasks to review', text)
+            self.assertNotIn('that you could hand over', text)
             self.assertLess(text.index('Oversight pass.'), text.index('Todo snapshot'))
 
     def test_an_idle_team_and_no_stalled_work_are_stated(self):
@@ -61,7 +64,8 @@ class OversightTextTests(unittest.TestCase):
         self.assertIn('Your todo_focus must point only at the Task you are acting on right now.', text)
         self.assertIn('attention_focus_set', text)
         self.assertIn('attention_focus_clear', text)
-        self.assertIn('that clears your todo_focus', text)
+        self.assertIn('when you are only monitoring or between Tasks, clear it with attention_focus_clear.', text)
+        self.assertIn('Use waiting for an external party and blocked for a technical obstacle or dependency.', text)
         self.assertNotIn('Keep your todo_focus on the Task you are coordinating', text)
 
     def test_a_focus_held_for_hours_is_named_in_the_coordinators_reminder(self):

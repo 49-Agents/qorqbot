@@ -80,7 +80,8 @@ WORKSPACE_OPERATIONS = frozenset({"workspace_types", "workspace_get", "workspace
 # person and changes a setting through the function behind the owner's own route, so that function's checks still apply.
 # extensions_list, extensions_setup and extensions_switch, the installed extensions: Ordubashy's, and the list also the
 # Learning Applier's; ``_ordubashy_reads`` refuses every other role and each handler proves the caller in person.
-CORE_DEFAULT_ALLOWED = frozenset({"extensions_list", "extensions_setup", "extensions_switch", "environment_list", "operations_batch", "operations_describe", "agent_runtime_get",
+DIRECTIVE_OPERATIONS = frozenset({"owner_directive_capture", "owner_directives_list", "instruction_progress_get"})
+CORE_DEFAULT_ALLOWED = DIRECTIVE_OPERATIONS | frozenset({"extensions_list", "extensions_setup", "extensions_switch", "environment_list", "operations_batch", "operations_describe", "agent_runtime_get",
                                   "agent_context_get",
                                   "agents_activity_list", "agent_work_update", "project_briefing", "files_link", "agentic_access",
                                   "records_health", "records_reconcile", "conversation_history_search",
@@ -88,7 +89,7 @@ CORE_DEFAULT_ALLOWED = frozenset({"extensions_list", "extensions_setup", "extens
                                   "work_review_get", "timeline_get",
                                   "settings_get", "settings_set", "documents_health"})
 # What the owner and the agents wrote to each other, across every chat and thread.
-ORDUBASHY_READS = frozenset({"conversation_history_search", "conversation_history_get"})
+ORDUBASHY_READS = DIRECTIVE_OPERATIONS | frozenset({"conversation_history_search", "conversation_history_get"})
 # The owner's Settings page as tools, Ordubashy's alone in the same way: no other role sees or calls them.
 ORDUBASHY_SETTINGS = frozenset({"settings_get", "settings_set"})
 # The installed extensions: setting one up and switching it are Ordubashy's alone; the list is also the Learning Applier's.
@@ -423,13 +424,24 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
     return PolicyDecision("deny", "watcher_not_allowed")
 
 
+def _expert(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    if role_id == 'expert':
+        return PolicyDecision('allow' if name == 'agents_message_send' and scope == 'global' else 'deny',
+                              'expert_message_only')
+
+
+def _expert_send(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    if name == 'expert_message_send':
+        return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'expert_message_owner_approval')
+
+
 HOST_POLICY_RULES = PolicyRules(
     # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
     # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
     # reuses the coordinator's route, which those rules would otherwise refuse it).
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
     # ``_worker_note_tools`` holds the owner's note-tool grant above every worker's own override.
-    before_override=(spend_approval.policy_rule, _watcher, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
+    before_override=(spend_approval.policy_rule, _watcher, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _worker_note_tools, _context_questions, _personal_record),
     after_override=(_standing_defaults,),

@@ -340,6 +340,60 @@ class PersonalSetBehindTheQueueTests(unittest.TestCase):
         self.assertEqual(head.support[("node", head.personal_context_node)],
                          [*middle.support[("node", head.personal_context_node)], head.event_commits[event["id"]]])
 
+    def test_successive_partial_removals_survive_recovery_and_type_changes(self):
+        personal(self.one, {"field": "Phone", "values": ["A", "B"]},
+                 {"field": "flag", "values": [True]}, {"field": "amount", "values": [1]})
+        self.assertEqual(self.one.drive()["status"], "published")
+        personal(self.one, {"field": "flag", "values": [1], "mode": "replace"},
+                 {"field": "amount", "values": [1.0], "mode": "replace"},
+                 {"field": "aliases", "values": ["a", "b", "c"]})
+        for phone, alias in (("A", "a"), ("B", "b")):
+            personal(self.one, {"field": "phone", "mode": "remove", "values": [phone]},
+                     {"field": "Aliases", "mode": "remove", "values": [alias]})
+        personal(self.one, {"field": "flag", "mode": "remove", "values": [1]},
+                 {"field": "amount", "mode": "remove", "values": [1.0]})
+        for _ in range(3):
+            self.assertEqual(self.one.drive()["status"], "published")
+        driver, real = self.one.driver, self.one.driver._write
+
+        def interrupted(function, **arguments):
+            if function is transitions.record_published:
+                raise OSError("interrupted after publication")
+            return real(function, **arguments)
+
+        driver._write = interrupted
+        try:
+            self.assertEqual(driver.process_next()["status"], "unrecorded")
+        finally:
+            driver._write = real
+        self.assertEqual(driver.recover()["status"], "published")
+        attrs = owner(self.one.head())["attributes"]
+        self.assertEqual(attrs["aliases"], ["c"])
+        self.assertFalse({"flag", "amount", "Phone"} & attrs.keys())
+
+    def test_removing_a_queued_first_add_preserves_other_fields(self):
+        personal(self.one, {"field": "Phone", "values": ["123"]}, {"field": "language", "values": ["en"]})
+        personal(self.one, {"field": "phone", "mode": "remove"})
+        self.assertEqual(self.one.drive()["status"], "published")
+        self.assertEqual(self.one.drive()["status"], "published")
+        attrs = owner(self.one.head())["attributes"]
+        self.assertNotIn("Phone", attrs)
+        self.assertEqual(attrs["language"], ["en"])
+
+    def test_removal_of_one_queued_value_preserves_other_values(self):
+        personal(self.one, {"field": "Phone", "values": ["123", "456"]})
+        personal(self.one, {"field": "phone", "mode": "remove", "values": ["456"]})
+        self.assertEqual(self.one.drive()["status"], "published")
+        self.assertEqual(self.one.drive()["status"], "published")
+        self.assertEqual(owner(self.one.head())["attributes"]["Phone"], ["123"])
+
+    def test_concurrent_case_variants_cannot_create_two_fields(self):
+        personal(self.one, {"field": "Phone", "values": ["123"]})
+        personal(self.one, {"field": "phone", "values": ["456"]})
+        self.assertEqual(self.one.drive()["status"], "published")
+        self.assertEqual(self.one.drive()["status"], "discarded")
+        self.assertNotIn("phone", owner(self.one.head())["attributes"])
+
     def test_the_same_fact_changed_twice_refuses_the_second(self):
         personal(self.one, {"field": "phone", "values": ["+1 555 0199"]})
         personal(self.one, {"field": "phone", "values": ["+1 555 0142"], "mode": "replace"})

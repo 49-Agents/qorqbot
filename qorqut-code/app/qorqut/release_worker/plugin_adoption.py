@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -22,6 +23,10 @@ PROJECTIONS = (".qorqut/registration.json", ".claude/settings.json", ".mcp.json"
                "CLAUDE.md", "AGENTS.md", ".codex/config.toml")
 
 
+def supported_cli_version(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"codex-cli \d+\.\d+\.\d+", value.strip()) is not None
+
+
 def plugin_changes(profile, artifact):
     matches = [p for p in profile.get("plugins", []) if p["id"] == artifact["id"]]
     if len(matches) != 1:
@@ -32,7 +37,6 @@ def plugin_changes(profile, artifact):
 
 def adopt(plan_path, component_id, artifact_path, runtime_path, receipt_path):
     from qorqut.bootstrap.preparation import installed_versions, prepare_agent
-    from qorqut.bootstrap.delegated_runtime import supported_cli_version
     from qorqut.catalog.packages import load_package
     from qorqut.catalog.sources import load_sources
     from qorqut_operations.contracts import InvocationOptions, Principal

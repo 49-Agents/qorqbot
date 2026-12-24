@@ -1,3 +1,12 @@
+# Ordubashy durable delegation (RETIRED)
+
+> **Retired.** Durable delegation has been
+> removed: the `manage_delegated_assignments` capability is a retired grant (it authorizes nothing and a stored profile that still
+> holds it parses), the role skill `qorqut-role-operations-delegation` and the eight `delegated_assignment*` tools are gone, there is no
+> dispatcher, no `/api/agent/delegation/*` route and no `--watch` host process (`bootstrap/delegated_runtime.py` is deleted), and a
+> registration no longer carries `durable_delegation_enabled`. The database tables and their history are untouched. The text below
+> is kept as a record of the retired design only.
+
 # Ordubashy durable delegation
 
 This document tracks source implementation of durable, opt-in operational

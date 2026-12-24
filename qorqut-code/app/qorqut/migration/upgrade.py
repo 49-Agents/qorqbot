@@ -62,10 +62,11 @@ from qorqut_operations.storage.sqlfunctions import install_sql_functions
 from qorqut.composition.assembly import HostComposition, host_contributions
 from qorqut.composition.extension_tables import recorded
 from qorqut.extensions import NO_EXTENSIONS
+from qorqut.migration import delegation_handover
 from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
                               public_ids, watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
-                              signoff_recipients)
+                              signoff_recipients, instruction_receipts)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -75,7 +76,7 @@ from qorqut.service.ownership import InstanceOwnership
 # the definition of an existing object also names it in CHANGED.
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
               delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids,
-              watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients)
+              watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients, instruction_receipts)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 
@@ -161,6 +162,9 @@ def apply(connection, extensions=NO_EXTENSIONS):
         states = chain(extensions, tables=recorded(connection))
         start = recognise(connection, states)
         for position in range(start + 1, len(states)):
+            if TRANSFORMS[position - 1] is instruction_receipts:
+                # A store before this state may hold open delegated assignments, which nothing runs any more.
+                delegation_handover.run(connection)
             TRANSFORMS[position - 1].forward(connection, states[position][1])
             _settle(connection, states, position)
         if connection.execute('PRAGMA foreign_key_check').fetchone():

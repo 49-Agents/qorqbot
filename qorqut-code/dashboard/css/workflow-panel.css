@@ -33,6 +33,7 @@
 .wfpanel-context-row:has(~ .wfpanel-expanded:not([hidden]) > :not([hidden])), .wfpanel-context-row:has(+ .mchat-activity:not([hidden])) { padding-bottom:2px; }
 /* The chat's activity line (what the agent is doing, Stop) takes the intent's place: its dots sit under the avatar, its text under the focus text. */
 .wfpanel > .mchat-activity { flex:none; gap:8px; padding:0 16px 8px; cursor:default; }
+.wfpanel-usage { flex:none; white-space:nowrap; font-size:12px; font-variant-numeric:tabular-nums; line-height:21px; color:var(--fg-2); }
 .wfpanel > .mchat-activity .mchat-dots { flex:none; width:20px; justify-content:center; }
 .wfpanel > .mchat-activity .mchat-stop { height:20px; min-height:0; padding:0 9px; font-weight:400; }
 .wfpanel .gchat-focus-intent { margin:0; padding:0 0 8px 28px; color:var(--fg-2); font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -50,6 +51,7 @@
   .wfpanel-context-row { padding:calc(12px + (21px - 1cap) / 2) 16px calc(10px + (21px - 1cap) / 2); }
   .wfpanel-context-row:has(~ .wfpanel-expanded:not([hidden]) > :not([hidden])), .wfpanel-context-row:has(+ .mchat-activity:not([hidden])) { padding-bottom:calc(2px + (21px - 1cap) / 2); }
   .wfpanel .wfpanel-focus-icon { height:1cap; }
+  .wfpanel-context-row > .wfpanel-usage { margin-top:calc((1cap - 21px) / 2); }
   .wfpanel-context-row > .gchat-working-tag, .wfpanel button.wfpanel-head { margin-top:calc((1cap - 24px) / 2); }
   .wfpanel-agent { min-height:calc(28px - (1lh - 1cap)); padding:calc(3px + (1lh - 1cap) / 2) 0; }
   .wfpanel-agent-mark { height:1cap; }

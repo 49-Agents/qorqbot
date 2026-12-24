@@ -35,15 +35,14 @@ No model writes a summary of the conversation.
 ## When
 
 `native_chat/compaction.py` asks for the handoff when the context holds
-`limit()` tokens: 300,000 (`LIMIT_TOKENS`). A model whose own window is small
+`limit()` tokens: 400,000 (`LIMIT_TOKENS`). A model whose own window is small
 gets less: 70% of that window, or 45,000 tokens before its end, whichever
 comes first.
 
-An earlier wrap-up notice goes out 50,000 tokens before that limit, provided
-that point is at least half the limit. With no reported window, or a window of
-1,000,000, the notice is at 250,000 tokens; with a 200,000-token window it is
-at 90,000. A 100,000-token window gets no earlier notice. The agent is asked to
-finish an almost-ready owner answer and avoid starting long work.
+Nothing is sent before that limit. A "wrap up, start no new long work" notice
+would do harm: agents read one as a reason to put off owner requests until the
+handoff, and an agent that stops working stops filling its context, so the
+handoff itself comes much later.
 
 The context size comes from the client. The Claude driver reads the `usage` of
 every model request of the session itself (not of a subagent) and reports it in
@@ -63,10 +62,6 @@ An agent with a flow is read on every pass. The agents with a running session an
 no flow are looked at once every 5 seconds (`CHECK_SECONDS`): the state folders
 list the running sessions, and each one is asked for its state. A session that is
 not running is never read, started or woken.
-
-Before the handoff limit, the wrap-up notice is sent once per conversation. It
-creates no flow or `compactions` row. A refused send is retried, and its fixed
-message id lets the host discard a repeat after a service restart.
 
 1. **Ask.** `CompactionHandoff.ask` creates the row and fixes the list of owner
    messages the handoff answers for. The request goes to the host as a plain
@@ -225,8 +220,15 @@ neither id.
 | Value | What runs |
 |---|---|
 | `0` | Nothing here. The client compacts as before. |
-| `1` | This compaction, with the client's own left in place behind it. The client's own compaction has come at about 330,000 tokens, only about 30,000 after this one asks, so a slow filing can be overtaken by it; the handoff is then filed from the client's summary. |
+| `1` | This compaction, with the client's own left in place behind it. The client can still compact before a slow handoff finishes. |
 | unset or `only` (the default) | This compaction, and every agent's Claude session is started with `DISABLE_AUTO_COMPACT=1`, so the client never compacts on its own, neither at its limit nor while idle (checked in Claude Code 2.1.328). The client's own `/compact` remains available in Terminals mode; managed Chat's `/compact` asks Qorqbot for a handoff. |
+
+For every agent, preparation writes `autoCompactWindow: 460000` to the Claude
+launch settings in both Chat and Terminals modes. This gives Claude Code a
+60,000-token margin above Qorqbot's handoff limit when Claude's own automatic
+compaction is enabled. The client can reserve tokens within that window.
+This setting neither enables automatic compaction nor changes the model's
+actual capacity. It applies only to Qorqbot launches.
 
 The variable for `only` comes from the client table
 (`managed_runtime/clients.py`, `launch_environment`). The managed runtime asks
@@ -238,8 +240,8 @@ is started with `-c model_context_window=2000000` instead
 (`own_compaction_arguments`). Codex cuts the number back to the model's own
 maximum and compacts when the context reaches the lower of 90% of the window and
 the usable window it reports, so on OpenAI's models the reported window becomes
-828,400 and `limit()` stays 300,000. Checked on Codex 0.170.0 inside a Qorqbot
-installation with one of OpenAI's models (window 272,000): the flow ran twice
+828,400 and `limit()` stays 400,000. An earlier check on Codex 0.170.0
+with the old 300,000-token limit and a 272,000-token model window ran twice
 (asked at 306,031 at the end of a turn and at 312,373 in the middle of one,
 filed, replaced, the cut job finished in the fresh conversation), the context
 went up to 322,660 and Codex never compacted by itself, where the same model
@@ -251,7 +253,7 @@ still compacts by itself; the driver sees the `contextCompaction` item, the host
 counts it in `status.client_compacted`, and the service logs one warning line
 naming the agent and the conversation. A compaction asked for with `/compact` is
 not counted. A model file that names no maximum gets the whole number, so
-`limit()` is 300,000 for it whatever the model can really hold. With `1` the
+`limit()` is 400,000 for it whatever the model can really hold. With `1` the
 window is left as it is.
 
 The Codex driver reports the context size while a turn runs, each time it has

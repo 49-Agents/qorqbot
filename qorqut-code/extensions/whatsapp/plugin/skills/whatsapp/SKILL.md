@@ -10,6 +10,15 @@ read_for: "Catching up on the owner's WhatsApp chats and proposing a reply: `wha
 `changes`. The receiver runs on its own, apart from this conversation: it records incoming messages and synced copies of the
 owner's outgoing messages.
 
+For a specific lookup, find the chat with `chats` and use `messages` with its `chat_id` and a literal `query`.
+Omit the chat to search across chats. Narrow by `sent_from` (inclusive) and `sent_until` (exclusive) using Unix
+seconds or ISO times with offsets. Keep these filters when paging with `next_before` as `before`.
+Long texts in `messages` and `changes` are previews. For `text_truncated`, open the current message with
+`action=messages`, `chat_id`, `message_id` (the returned `id`) and `sent_at` alone. Read the full text before
+quoting or acting on it. Use `full_text=true` to read a whole page in full. If the shared transport reports
+`result_cut` on an individual message, continue the exact read with `text_offset` set to the previous offset
+(initially zero) plus `returned_characters`.
+
 - Reading does not mark chats read and sends no read receipt.
 - History is partial. Check `status` before you make a claim about coverage. Image, audio, video and document messages
   show with their `kind` and caption; nothing is downloaded until you open one (below).

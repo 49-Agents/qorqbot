@@ -54,9 +54,6 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [completion-unavailable-work](messages/completion-unavailable-work.md) | checkpoints | conditional |
 | [completion-wrapper](messages/completion-wrapper.md) | activity hook | conditional |
 | [connection-uncertain-write](messages/connection-uncertain-write.md) | bootstrap/mcp_reconnect.py | conditional |
-| [delegated-worker-continue](messages/delegated-worker-continue.md) | bootstrap/delegated_runtime.py | conditional |
-| [delegated-worker-rules](messages/delegated-worker-rules.md) | bootstrap/delegated_runtime.py | conditional |
-| [delegated-worker-start](messages/delegated-worker-start.md) | bootstrap/delegated_runtime.py | conditional |
 | [environment-guidance](messages/environment-guidance.md) | environment | conditional |
 | [environment-legacy](messages/environment-legacy.md) | environment | legacy |
 | [environment-legacy-omitted](messages/environment-legacy-omitted.md) | environment | legacy |
@@ -94,7 +91,6 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [workspace-claude](messages/workspace-claude.md) | trusted workspace preparation | conditional |
 | [workspace-code-roots](messages/workspace-code-roots.md) | trusted workspace preparation | conditional |
 | [workspace-agents](messages/workspace-agents.md) | trusted workspace preparation | conditional |
-| [workspace-completion](messages/workspace-completion.md) | trusted workspace preparation | conditional |
 | [workspace-delegation-summary](messages/workspace-delegation-summary.md) | trusted workspace preparation | conditional |
 | [workspace-global-coordination](messages/workspace-global-coordination.md) | trusted workspace preparation | conditional |
 | [workspace-identity](messages/workspace-identity.md) | trusted workspace preparation | conditional |
@@ -103,7 +99,6 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [workspace-no-substitutes](messages/workspace-no-substitutes.md) | trusted workspace preparation | conditional |
 | [workspace-team-browser](messages/workspace-team-browser.md) | trusted workspace preparation | conditional |
 | [workspace-team-delegation](messages/workspace-team-delegation.md) | trusted workspace preparation | conditional |
-| [workspace-team-queue](messages/workspace-team-queue.md) | trusted workspace preparation | conditional |
 | [workspace-team-unavailable](messages/workspace-team-unavailable.md) | trusted workspace preparation | conditional |
 | [workspace-worker-browser](messages/workspace-worker-browser.md) | trusted workspace preparation | conditional |
 | [workspace-worker-delegation](messages/workspace-worker-delegation.md) | trusted workspace preparation | conditional |

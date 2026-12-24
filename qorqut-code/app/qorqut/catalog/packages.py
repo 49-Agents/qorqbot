@@ -19,6 +19,7 @@ from jsonschema import Draft202012Validator
 from qorqut_operations.contracts import DomainError, freeze
 from qorqut_operations.storage.database import unit_memo
 from qorqut_operations.storage.structured import parse_yaml
+from qorqut import retired_operations
 from qorqut_system import platform, private_files
 
 
@@ -174,6 +175,8 @@ def validate_policy(policy: Mapping[str, str], registry: Any) -> None:
     for name, mode in policy.items():
         if mode not in {"allow", "signoff", "deny"}:
             _error(f"Invalid policy mode for {name}: {mode}")
+        if name in retired_operations.REMOVED:
+            continue  # a role published before a tool was removed still lists it; the tool no longer exists, so nothing is granted
         # Denying a tool that this installation does not have (an extension's tool, e.g. Paper's, where that extension
         # is not installed) grants nothing and changes nothing, so it is accepted; allowing or staging one is refused.
         if mode == "deny" and not _known(registry, name):
@@ -283,6 +286,11 @@ def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> 
                        "materialization_hash": files_digest(selected)})
     if len(files) > 200 or sum(map(len, files.values())) > 5_000_000:
         _error("Artifact exceeds the bounded file count or total size")
+    if kind == "role":
+        # A role published before a tool was removed still lists it; its bytes and digest stay as published, but the policy
+        # that the resolver reads has no entry for a tool that does not exist (the operation policy refuses an unknown allow).
+        manifest = {**manifest, "default_tool_policy":
+                    retired_operations.without_removed(manifest["default_tool_policy"], registry)}
     return ArtifactPackage(kind, freeze(manifest), manifest_path,
                            MappingProxyType(files), files_digest(files), tuple(freeze(skill) for skill in skills))
 

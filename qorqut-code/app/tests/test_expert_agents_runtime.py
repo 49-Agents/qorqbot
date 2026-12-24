@@ -178,7 +178,8 @@ class Fixture(unittest.TestCase):
         for name in ("AGENTS.md", "CLAUDE.md", ".mcp.json", ".claude/settings.local.json", ".codex/config.toml",
                      ".codex/hooks.json", ".expert/credential", ".expert/launch-settings.json"):
             self.assertTrue((self.work / name).is_file(), name)
-        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n" % (self.work, prepare_module.FILE_LINKS))
+        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n" %
+                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
         self.assertEqual((self.work / ".expert/credential").read_text(), "token-1")
         # The bearer the open issued is the one both client entries carry, so the first request is authorized.
         self.assertEqual(json.loads((self.work / ".mcp.json").read_text())["mcpServers"]["qorqbot"]["headers"],
@@ -296,7 +297,8 @@ class Fixture(unittest.TestCase):
         self.runtime.startup_context = lambda class_object: "# Startup context\n\n## Projects\nAlpha."
         self.runtime.open(SESSION)
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "Plan your work in %s.\n\n%s\n\n# Startup context\n\n## Projects\nAlpha.\n" % (self.work, prepare_module.FILE_LINKS))
+                         "Plan your work in %s.\n\n%s\n\n%s\n\n# Startup context\n\n## Projects\nAlpha.\n" %
+                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
 
     def test_a_startup_context_that_raises_still_opens(self):
         def explode(class_object):
@@ -304,7 +306,8 @@ class Fixture(unittest.TestCase):
 
         self.runtime.startup_context = explode
         self.assertTrue(self.runtime.open(SESSION)["open"])
-        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n" % (self.work, prepare_module.FILE_LINKS))
+        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n" %
+                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
 
     def test_tick_ignores_sessions_that_were_never_opened(self):
         self.runtime.tick()

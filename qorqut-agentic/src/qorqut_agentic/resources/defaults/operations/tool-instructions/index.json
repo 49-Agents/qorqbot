@@ -32,16 +32,6 @@
       "line": 36
     },
     {
-      "id": "operational-delegation-read-compact-durable-delegated-assignment-status",
-      "source": "qorqut-code/app/qorqut/agents/operational_delegation.py",
-      "line": 1188
-    },
-    {
-      "id": "operational-delegation-manage-or-checkpoint-a-durable-bounded-assignment",
-      "source": "qorqut-code/app/qorqut/agents/operational_delegation.py",
-      "line": 1519
-    },
-    {
       "id": "operations-read-your-current-identity-role-grants-and-project",
       "source": "qorqut-code/app/qorqut/agents/operations.py",
       "line": 189

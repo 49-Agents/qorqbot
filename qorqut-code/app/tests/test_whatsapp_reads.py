@@ -6,6 +6,7 @@ import http.server
 import json
 from pathlib import Path
 import socketserver
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -119,6 +120,84 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(answer, ANSWERS["/changes"])
         self.assertEqual(seen, [("GET", "/changes", {"chat_id": "", "query": "", "before": "", "after_chat": "", "after": "7",
                                                      "limit": "1"})])
+
+
+class TargetedReads(unittest.TestCase):
+    def setUp(self):
+        self.row = {"chat_id": "chat", "id": "M1", "sent_at": 10, "text": "x" * 23000 + " Apartment " + "y" * 320}
+        self.page = {"messages": [self.row], "next_before": "older"}
+        self.target = {"action": "messages", "chat_id": "chat", "message_id": "M1", "sent_at": 10}
+
+    def test_search_shows_the_literal_hit_and_preserves_the_whole_page_on_demand(self):
+        args = {"action": "messages", "query": "aPARTment", "chat_id": "chat", "limit": 100}
+        self.assertEqual(reader.message_request(args), args)
+        shown = reader.message_view(args, self.page)
+        msg, = shown["messages"]
+        self.assertTrue(msg["text_truncated"])
+        self.assertIn("Apartment", msg["text"])
+        self.assertEqual(len(msg["text"]), 180)
+        self.assertEqual(msg["text_length"], len(self.row["text"]))
+        self.assertEqual(shown["next_before"], "older")
+        args["full_text"] = True
+        self.assertEqual(reader.message_view(args, self.page), self.page)
+        self.assertNotIn("full_text", reader.message_request(args))
+        self.assertEqual(len(self.row["text"]), 23331)
+
+    def test_open_is_exact_with_tied_timestamps_and_never_returns_a_neighbour(self):
+        request = check_arguments(reader.message_request(self.target))
+        self.assertEqual(request["limit"], 1)
+        key = json.loads(base64.urlsafe_b64decode(request["before"] + "=="))
+        # Use the native index ordering with both a prefix and a longer message id.
+        with sqlite3.connect(":memory:") as db:
+            db.execute("create table messages(sent_at integer, chat_id text, id text)")
+            db.executemany("insert into messages values(10, 'chat', ?)", [(i,) for i in ("M0", "M1", "M10", "M2")])
+            match = db.execute("select id from messages where (sent_at,chat_id,id)<(?,?,?) order by id desc limit 1",
+                               (key["Time"], key["Chat"], key["ID"])).fetchone()
+        self.assertEqual(match, ("M1",))
+        self.assertEqual(reader.message_view(self.target, self.page), {"messages": [self.row]})
+        for mismatch in ({"id": "M0"}, {"chat_id": "other"}, {"sent_at": 9}):
+            self.assertEqual(reader.message_view(self.target, {"messages": [{**self.row, **mismatch}]}), {"messages": []})
+
+    def test_exact_read_can_resume_after_the_shared_transport_clips_large_text(self):
+        from qorqut.transport.mcp_presentation import bound
+        row = dict(self.row, text="a" * 69000)
+        page = {"messages": [row]}
+        first = reader.message_view(self.target, page)
+        clipped, notice = bound({"status": "ok", "data": first})
+        count = notice["texts"][0]["returned_characters"]
+        more = dict(self.target, text_offset=count)
+        self.assertEqual(reader.message_request(more), reader.message_request(self.target))
+        last, = reader.message_view(more, page)["messages"]
+        self.assertEqual(clipped["data"]["messages"][0]["text"][:count] + last["text"], row["text"])
+        with self.assertRaises(DomainError):
+            reader.message_request({"action": "messages", "chat_id": "chat", "text_offset": 42})
+
+    def test_date_search_keeps_inclusive_start_exclusive_end_and_stops_at_older_rows(self):
+        args = {"action": "messages", "query": "rent", "sent_from": 10, "sent_until": "1970-01-01T01:00:12+01:00"}
+        req = check_arguments(reader.message_request(args))
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(req["before"] + "=="))["Time"], 12)
+        page = {"messages": [{"sent_at": s} for s in (12, 11, 10, 9)], "next_before": "older"}
+        self.assertEqual(reader.message_view(args, page), {"messages": [{"sent_at": 11}, {"sent_at": 10}]})
+        before = cursor(Time=10, Chat="chat", ID="M1")
+        self.assertEqual(reader.message_request(dict(args, before=before))["before"], before)
+        self.assertEqual(reader.message_view(args, self.page)["next_before"], "older")
+
+    def test_changes_keep_the_cursor_and_preview_long_text_only(self):
+        args = {"action": "changes", "after": 1}
+        result = {"changes": [{"message": self.row}, {"cursor": 2}], "next_after": 2}
+        shown = reader.message_view(args, result)
+        self.assertEqual(shown["next_after"], 2)
+        self.assertTrue(shown["changes"][0]["message"]["text_truncated"])
+        self.assertEqual(shown["changes"][1], {"cursor": 2})
+        self.assertEqual(reader.message_view(dict(args, full_text=True), result), result)
+
+    def test_invalid_filters_are_rejected_before_io(self):
+        for args in (dict(self.target, chat_id=""), dict(self.target, sent_at=True), dict(self.target, query="x"),
+                     {"action": "messages", "chat_id": "chat", "message_id": "M1"},
+                     {"action": "messages", "sent_from": 10, "sent_until": 9},
+                     {"action": "changes", "sent_until": 4}, {"action": "status", "full_text": True}):
+            with self.assertRaises(DomainError):
+                reader.message_request(args)
 
 
 class CheckTest(unittest.TestCase):

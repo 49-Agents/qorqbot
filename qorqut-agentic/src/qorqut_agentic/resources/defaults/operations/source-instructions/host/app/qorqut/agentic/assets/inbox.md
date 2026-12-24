@@ -124,10 +124,8 @@ automatic rule. Do not try to unsubscribe id=null entries. Subscriptions and inb
 updates do not assign the owner's work to you or authorize completion/approval.
 Following or being assigned a task does not grant authority to build software,
 scripts, tests, CI, IaC, UI, landing pages, design or visual assets. That
-implementation belongs to the owner by default; only a direct owner instruction
-assigning specific execution to you, or an assignment from Ordubashy for work the owner
-authorized (no further direct message to you needed), makes it yours, under the
-software ownership boundary in your orientation.
+implementation goes to the owner through Ordubashy's Task brief. Permanent workers may
+gather evidence and run established routines within their scope.
 
 Global agents work across every active project.
 Permanent workers take assignments from Ordubashy, send him their questions and

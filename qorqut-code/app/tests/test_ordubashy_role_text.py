@@ -11,7 +11,8 @@ from qorqut.agentic import text
 from qorqut.agents import cleanup_workflow, role_workflow
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.bootstrap import preparation
-from qorqut_agentic.behavior import composition, workspace
+from qorqut_agentic.behavior import composition, instructions as instruction_policy, workspace
+from qorqut_agentic.behavior.seeds import runtime_defaults
 
 SOURCE = "app/qorqut/agentic/assets/role-workflow.md"
 TEXT = text.bundled("host", SOURCE)
@@ -27,6 +28,34 @@ def paragraphs(text):
 
 
 class RoleTextForOrdubashy(unittest.TestCase):
+    def test_oversight_and_roles_preserve_owner_selection_and_local_edits(self):
+        root = Path(__file__).resolve().parents[3] / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
+        messages = root / "operations/runtime-instructions/messages"
+        def message(name):
+            return (messages / (name + ".md")).read_text(encoding="utf-8")
+        core = message("ordubashy-core")
+        worker = (root / "roles/imported-roles/native/roles/global-worker/BRIEF.md").read_text(encoding="utf-8")
+        self.assertNotIn("writing_style", core + worker)
+        self.assertIn("owner_directive_capture", core)
+        self.assertIn("proposed_rule", core)
+        self.assertIn("Only the Learning Applier publishes", core)
+        application = (root / "overseer/overseer-role-skills/native/skills/learning-application/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("instruction_behavior", application)
+        self.assertIn("instruction_control", application)
+        email = root / "operations/source-instructions/email/skills/email-management"
+        for file in ("SKILL.md", "instance-template/SKILL.md", "instance-template/instructions.md"):
+            guidance = (email / file).read_text(encoding="utf-8")
+            self.assertIn("owner_directive_capture", guidance)
+            self.assertNotIn("as a flare", guidance.lower())
+        review = (root / "overseer/overseer/instructions/record-direct-instruction.md").read_text(encoding="utf-8")
+        self.assertIn("agentic_delta_proposal_get", review)
+        self.assertIn("Needs your input is derived", message("attention-oversight"))
+        self.assertIn("Assign to <worker>", message("workspace-team-delegation"))
+        for name in ("initial-ordubashy-assignment", "attention-board", "attention-continue", "attention-oversight"):
+            for old in ("delegate independent execution", "create more agents", "delegate useful work",
+                        "set its status to waiting or blocked"):
+                self.assertNotIn(old, message(name).lower())
+
     def test_paragraphs_for_the_other_agents_are_left_out_and_nothing_else_changes(self):
         his = role_workflow.for_ordubashy(TEXT)
         dropped = [block for block in paragraphs(TEXT) if block not in paragraphs(his)]
@@ -69,6 +98,31 @@ class RoleTextForOrdubashy(unittest.TestCase):
         self.assertEqual(worker.count("# Work loop"), 1)
 
 
+class DelegationRules(unittest.TestCase):
+    def test_parallel_reads_keep_existing_assignments_and_production_briefs(self):
+        resources = Path(__file__).resolve().parents[3] / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
+        messages = resources / "operations/runtime-instructions/messages"
+        core = " ".join((messages / "ordubashy-core.md").read_text(encoding="utf8").split())
+        self.assertIn("Choose freely among existing workers", core)
+        self.assertIn("Run independent questions in parallel", core)
+        self.assertIn("keep the parent and existing assignments intact", core)
+        self.assertIn("Avoid repeating the worker's investigation yourself unless the evidence is insufficient or contradictory.", core)
+        self.assertIn("submit the existing owner brief", core)
+        self.assertIn("PDF, IP document, specification, website, codebase", core)
+        self.assertIn("brief_submit", core)
+        worker = (resources / "roles/imported-roles/native/roles/global-worker/BRIEF.md").read_text(encoding="utf8")
+        self.assertIn("read-only information gathering", worker)
+        self.assertIn("established routines", worker)
+        self.assertIn("original source references", worker)
+        self.assertIn("Do not change source", worker)
+        self.assertNotIn("crm_entries_add", worker)
+        for name in ("attention-board", "attention-continue", "attention-oversight", "operational-intake",
+                     "initial-ordubashy-assignment", "workspace-team-delegation", "ordubashy-core"):
+            reminder = (messages / (name + ".md")).read_text(encoding="utf8")
+            self.assertNotRegex(reminder.lower(), "delegate independent execution|delegate useful work|create more (agents|workers)|give no worker new work")
+        self.assertNotIn("He gives no worker new work", TEXT)
+
+
 class OneCopy(unittest.TestCase):
     def test_the_managed_rules_have_no_section_for_the_work_loop(self):
         self.assertNotIn("Role Work Loop", composition.SECTION_ORDER)
@@ -79,6 +133,31 @@ class OneCopy(unittest.TestCase):
         # The sections that were rules before are still rules; the identity and what follows are still the context.
         self.assertIn("Engineering workspace and authority", composition.INSTRUCTION_SECTIONS)
         self.assertNotIn("Identity And Assignment", composition.INSTRUCTION_SECTIONS)
+
+    def test_owner_brief_skill_and_ordubashy_rules_render_through_the_production_paths(self):
+        root = Path(__file__).resolve().parents[3]
+        source = root / "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/imported-role-skills/native/skills/owner-brief/SKILL.md"
+        runtime = runtime_defaults()
+        for provider, folder in (("codex", ".agents"), ("claude-code", ".claude")):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                directory = str(Path(directory).resolve())
+                skill = Path(directory) / folder / "skills/qorqut-role-owner-brief/SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(source.read_bytes())
+                discovery = instruction_policy.render_skill_discovery(runtime, directory, provider)
+                rendered = instruction_policy.render_skills(runtime, directory, provider,
+                                                            names=("qorqut-role-owner-brief",))
+                self.assertIn("owner-brief", discovery)
+                self.assertIn("owner request for a brief or handoff", discovery)
+                self.assertIn('<skill name="qorqut-role-owner-brief"', rendered)
+                for guidance in ("chat, on a Task and in a review reply", "tasks_thread_get", "context_find",
+                                 "context_search", "refresh_cursor", "brief_cursor", "next_cursor",
+                                 "Reader access unconfirmed. Try the cited source.", "Independent briefs can share a Task",
+                                 "the source Task ID and scope automatically", "within the limits of that reply"):
+                    self.assertIn(guidance, rendered)
+        core = runtime.render("ordubashy-core")
+        self.assertIn("revise a work brief or handoff", core)
+        self.assertIn("Never select a replacement by recency alone.", core)
 
     def test_no_skill_named_role_is_managed_or_installed(self):
         self.assertFalse(hasattr(role_workflow, "skill_files"))
@@ -92,35 +171,36 @@ class OneCopy(unittest.TestCase):
         self.assertFalse(any(preparation.managed_skill_file(name) for name in preparation.RETIRED_SKILL_FILES))
 
 
-class LegacySkillVisibility(unittest.TestCase):
-    def test_discovery_requires_legacy_capability_and_an_available_operation(self):
+class RetiredSkillVisibility(unittest.TestCase):
+    def test_a_role_version_that_still_lists_the_delegation_skill_gets_no_text_for_it(self):
         name = "qorqut-role-operations-delegation"
         delegation = {"SKILL.md": f"---\nname: {name}\ndescription: Legacy procedure.\n---\n".encode()}
-        role = SimpleNamespace(kind="role", id="ordubashy", version="1.96.0", digest="role",
+        role = SimpleNamespace(kind="role", id="ordubashy", version="1.109.0", digest="role",
                                skills=[{"id": "operations-delegation", "name": name}])
         view = SimpleNamespace(consistent=lambda read: read(), skill_files=lambda *args, **kwargs: delegation)
         resolver = SimpleNamespace(require_agentic_view=lambda: view, packages_for_profile=lambda profile: [role],
                                    _extension_skills=lambda *args, **kwargs: ())
         with (mock.patch.object(cleanup_workflow, "skill_metadata", return_value={"name": "cleanup"}),
               mock.patch.object(cleanup_workflow, "skill_files", return_value={"SKILL.md": b"cleanup"})):
-            for capabilities, operations, expected in (
-                ((), ("delegated_assignments_create",), False),
-                (("manage_delegated_assignments",), (), False),
-                (("manage_delegated_assignments",), ("delegated_assignments_list",), True),
-            ):
+            for capabilities in ((), ("manage_delegated_assignments",)):
                 profile = SimpleNamespace(data={"role": {"id": role.id, "version": role.version}},
                                           scope=SimpleNamespace(global_capabilities=capabilities))
                 _, files = AgentConfigResolver.managed_skills(resolver, profile, selection={},
-                                                               available_operations=operations)
-                self.assertEqual(name in files, expected)
-                self.assertEqual(sorted(files), sorted(["cleanup", *([name] if expected else [])]))
+                                                               available_operations=("delegated_assignments_list",))
+                self.assertEqual(sorted(files), ["cleanup"])
 
 
 class WorkspaceFiles(unittest.TestCase):
-    def documents(self, ordubashy, *, native_subagents=False, legacy_delegation=False):
+    def test_software_policy_appears_once_when_already_in_orientation(self):
+        files = workspace.documents(Instructions(), display_name="A", agent_id="a", software_boundary="Boundary.\n",
+                                    extension_orientations=(), ordubashy=True, code_roots=(), delegate_operations=False,
+                                    inbox_available=False, rules="## Work Orientation\n\nBoundary.\n")
+        self.assertEqual(files["AGENTS.md"].count(b"Boundary."), 1)
+
+    def documents(self, ordubashy, *, native_subagents=False):
         return workspace.documents(Instructions(), display_name="A", agent_id="a", software_boundary="", extension_orientations=(),
                                    ordubashy=ordubashy, code_roots=(), delegate_operations=native_subagents,
-                                   inbox_available=False, durable_delegation=legacy_delegation)
+                                   inbox_available=False)
 
     def test_workspace_files_leave_ordubashys_core_rules_to_bootstrap(self):
         files = self.documents(True)
@@ -149,15 +229,11 @@ class WorkspaceFiles(unittest.TestCase):
         self.assertTrue(agents.endswith("WORKLOOP"), "the work loop is the last thing in the file")
         self.assertNotIn("RULES", files["CLAUDE.md"].decode())
 
-    def test_permanent_workers_and_native_subagents_do_not_require_legacy_delegation(self):
+    def test_permanent_workers_and_native_subagents_need_no_legacy_delegation(self):
         files = self.documents(True, native_subagents=True)
         self.assertIn(b"<workspace-team-delegation>", files["AGENTS.md"])
         self.assertIn(b"<workspace-native-subagents>", files["AGENTS.md"])
         self.assertNotIn(b"<workspace-team-queue>", files["AGENTS.md"])
-
-    def test_enabled_legacy_delegation_keeps_its_workspace_guidance(self):
-        files = self.documents(True, native_subagents=True, legacy_delegation=True)
-        self.assertIn(b"<workspace-team-queue>", files["AGENTS.md"])
 
     def test_a_worker_never_had_them(self):
         files = self.documents(False)

@@ -12,6 +12,7 @@ import isolated_cli_environment  # noqa: F401 - keeps the real client homes out 
 
 import json
 from pathlib import Path
+import shlex
 from types import SimpleNamespace
 import tempfile
 import tomllib
@@ -284,8 +285,11 @@ class JoinTest(Fixture):
         self.assertNotIn("http_headers_helper", codex)
         self.assertFalse((work / ".expert/headers").exists())
         hook = json.loads((work / ".claude/settings.local.json").read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]
-        self.assertIn("qorqut.expert_agents.hook --session %s --instance-root %s"
-                      % (session_id, self.paths.instance_root), hook["command"])
+        # Claude's hook uses a POSIX shell (Git Bash on Windows). Check the
+        # actual arguments even when the instance path needs shell quoting.
+        self.assertEqual(shlex.split(hook["command"])[-5:],
+                         ["qorqut.expert_agents.hook", "--session", session_id,
+                          "--instance-root", str(self.paths.instance_root)])
         resolved = self.authentication.expert_session("Bearer " + token)
         self.assertEqual((resolved.expert_session_id, resolved.expert_class_id), (session_id, CLASS))
 

@@ -128,9 +128,6 @@ def effective_tool_policy(profile: AgentProfile, role: Any, registry: Any, *, pa
             # Central defaults never grant alone: private account tools (calendar, an optional mail provider) need
             # the explicit Global capability on the profile, whatever role default or provider default names them.
             mode = "deny"
-        if (descriptor and descriptor.global_capability == "manage_delegated_assignments"
-                and "manage_delegated_assignments" not in profile.scope.global_capabilities):
-            denial = "capability_not_granted"
         denial = None
         if metadata.owner_only:
             mode, denial = "deny", "owner_only"
@@ -419,6 +416,12 @@ class AgentConfigResolver:
 
     def policy_basis(self, context: InvocationContext, uow) -> AgentPolicyBasis:
         """The agent's current profile overrides and pinned role defaults, read in the caller's transaction."""
+        from qorqut.expert_agents.identity import class_for
+        root = getattr(getattr(self, 'paths', None), 'expert_agents', None)
+        if root is not None and class_for(root, getattr(context, 'principal_id', None)) is not None:
+            defaults = {entry.name: 'deny' for entry in self.registry.entries()}
+            defaults['agents_message_send'] = 'allow'
+            return AgentPolicyBasis(defaults=defaults, overrides={}, role={'id': 'expert'}, revision=1)
         profile, _ = self.profile(context.principal, connection=uow.connection)
         role = self.catalog.get("role", plain(profile.data["role"]), connection=uow.connection)
         defaults, overrides = role.manifest["default_tool_policy"], profile.data["tool_policy"]["overrides"]
@@ -498,6 +501,13 @@ class AgentConfigResolver:
         """Application CAS-time identity refresh using its existing transaction."""
         if ctx.agent_id is None:
             return ctx
+        from qorqut.expert_agents.identity import class_for
+        if class_for(self.paths.expert_agents, ctx.principal_id) is not None:
+            if (ctx.source != 'mcp' or ctx.project_id is not None or ctx.review_project_id is not None
+                    or ctx.delegation_assignment_id is not None):
+                raise DomainError('forbidden', 'Expert messages are limited to the global expert session')
+            return replace(ctx, allowed_project_ids=frozenset(), global_capabilities=frozenset({'read_global_context'}),
+                           profile_revision=1, policy_revision=1, role_artifact_ref=None, enabled_plugin_refs=())
         profile, _ = self.profile(ctx.principal, connection=uow.connection)
         from qorqut_operations.project_lifecycle import require_active_project
         require_active_project(uow.connection, ctx.project_id)
@@ -508,6 +518,15 @@ class AgentConfigResolver:
             profile_revision=profile.revision, policy_revision=profile.revision, role_artifact_ref=profile.role,
             enabled_plugin_refs=tuple(ArtifactRef(id=item["id"], version=item["version"], digest=item["digest"], kind="plugin") for item in profile.data["plugins"]),
             context_refresh_required=ctx.profile_revision != profile.revision)
+
+    def validate_profileless_agent(self, ctx: InvocationContext, uow) -> bool:
+        """Only a loaded Expert identity may act without a registered agent profile."""
+        from qorqut.expert_agents.identity import class_for
+        return (class_for(self.paths.expert_agents, ctx.principal_id) is not None and ctx.source == 'mcp'
+                and ctx.project_id is None and ctx.review_project_id is None and not ctx.allowed_project_ids
+                and ctx.global_capabilities == frozenset({'read_global_context'}) and ctx.profile_revision == 1
+                and ctx.role_artifact_ref is None and not ctx.enabled_plugin_refs
+                and ctx.delegation_assignment_id is None)
 
     def _snapshot(self, principal: Principal, project_id: str | None, *, proposed: tuple[AgentProfile, dict] | None = None,
                   agentic_revision: str | None = None) -> dict:
@@ -772,14 +791,6 @@ class AgentConfigResolver:
         if isinstance(profile, Mapping):
             profile = AgentProfile(profile)
 
-        from .operational_delegation import supports_durable_delegation_version
-        role_pin = profile.data["role"]
-        legacy_delegation = (
-            supports_durable_delegation_version(role_pin["version"], role_pin["id"])
-            and "manage_delegated_assignments" in profile.scope.global_capabilities
-            and bool({"delegated_assignments_create", "delegated_assignments_list"} & set(available_operations))
-        )
-
         def read():
             metadata, bodies = [], {}
             item = cleanup_workflow.skill_metadata(agentic_view=view)
@@ -791,9 +802,8 @@ class AgentConfigResolver:
                 for skill in package.skills:
                     if legacy_inbox_skill(package.kind, skill):
                         continue
-                    if (package.kind == "role" and skill["id"] == "operations-delegation"
-                            and not legacy_delegation):
-                        continue
+                    if package.kind == "role" and skill["id"] == "operations-delegation":
+                        continue  # durable delegation is retired; a role version that still lists its skill gets no text for it
                     if email_guidance.is_package(package):
                         content = email_guidance.skill_files(package, self.paths, agentic_view=view)
                     else:

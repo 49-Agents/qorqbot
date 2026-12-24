@@ -1,8 +1,9 @@
 """Required results, separate from approval, a job's acceptance or a worker report.
 
-Only authenticated owner decisions can settle items through these public tools.
-``record_verified`` is a trusted host adapter port, not an operation or an agent
-assertion. No provider is automatically upgraded to that port by this change.
+Authenticated owner decisions settle items through ``tasks_outcome_decide``. The
+agent that recorded an item may also settle it with a ``verified`` report naming
+what it checked; another agent (a worker) can only report progress.
+``record_verified`` is a trusted host adapter port for provider readback.
 """
 from __future__ import annotations
 
@@ -67,7 +68,11 @@ def guard_plan(ctx, plan, uow):
     for change in changes:
         values = plain(change.values)
         if change.resource.resource_type == 'task_outcome_evidence':
-            allowed = {'owner_confirmed', 'owner_waived', 'owner_reopened'} if plan.operation_name == 'tasks_outcome_decide' else {'worker_reported', 'unverified'}
+            allowed = {'owner_confirmed', 'owner_waived', 'owner_reopened'} if plan.operation_name == 'tasks_outcome_decide' else {'worker_reported', 'unverified', 'verified'}
+            if values.get('label') == 'verified' and plan.operation_name == 'tasks_outcome_report':
+                found = uow.repository('task_outcomes').get(values.get('outcome_id'))
+                if not found or found['created_by'] != ctx.principal_id:
+                    raise DomainError('forbidden', 'Only the agent that recorded this outcome can mark it verified')
             if change.action != 'insert' or values.get('label') not in allowed or values.get('recorded_by') != ctx.principal_id:
                 raise DomainError('forbidden', 'An agent report cannot mint verified or owner evidence')
 
@@ -114,7 +119,9 @@ class OutcomeOperations:
         common = dict(scope_kinds=frozenset({'project', 'global'}), global_capability='read_global_context',
                       resolve_namespace=task_namespace, locate_scope=self.tasks.lookup, supports_signoff=False,
                       description='Track each required outcome independently. A worker report or job acceptance is not completion. '
-                                  'Use the stable outcome_key on retry. Confirm/waive/reopen requires the authenticated owner.')
+                                  'Use the stable outcome_key on retry. The agent that recorded an outcome settles it with '
+                                  'tasks_outcome_report label="verified" once it has checked the result itself; confirm/waive/reopen '
+                                  'requires the authenticated owner.')
         followup = {'next_actor_id': IDENTITY, 'next_check_at': WHEN}
         properties = {
             NAMES[0]: ({'task_id': IDENTITY, 'outcome_key': {'type': 'string', 'minLength': 1, 'maxLength': 200},
@@ -122,9 +129,9 @@ class OutcomeOperations:
                        'due': DATE, **followup},
                       ('task_id', 'outcome_key', 'description', 'source_ref', 'evidence_key', 'evidence_requirement', 'next_actor_id', 'next_check_at')),
             NAMES[1]: ({'task_id': IDENTITY, 'outcome_id': IDENTITY, 'expected_outcome_revision': REVISION,
-                       'evidence_key': TEXT, 'reference': TEXT, 'label': {'enum': ['worker_reported', 'unverified']},
+                       'evidence_key': TEXT, 'reference': TEXT, 'label': {'enum': ['verified', 'worker_reported', 'unverified']},
                        'blocker': TEXT, **followup},
-                      ('task_id', 'outcome_id', 'expected_outcome_revision', 'evidence_key', 'reference', 'label', 'next_actor_id', 'next_check_at')),
+                      ('task_id', 'outcome_id', 'expected_outcome_revision', 'evidence_key', 'reference', 'label')),
             NAMES[2]: ({'task_id': IDENTITY, 'outcome_id': IDENTITY, 'expected_outcome_revision': REVISION,
                        'decision': {'enum': ['confirm', 'waive', 'reopen']}, 'reason': TEXT, **followup},
                       ('task_id', 'outcome_id', 'expected_outcome_revision', 'decision', 'reason')),
@@ -186,8 +193,13 @@ class OutcomeOperations:
             if args['evidence_key'] != outcome['evidence_key']:
                 raise DomainError('validation_error', 'Evidence is for a different effect or artifact')
             label, reference = args['label'], args['reference']
-            changes = dict(state='blocked' if args.get('blocker') else 'open', blocker=args.get('blocker'),
-                           **self.next_check(ctx, args, uow, builder))
+            if label == 'verified':
+                if outcome['created_by'] != ctx.principal_id:
+                    raise DomainError('forbidden', 'Only the agent that recorded this outcome can mark it verified; report it as worker_reported')
+                changes = dict(state='satisfied', blocker=None, next_check_at=None)
+            else:
+                changes = dict(state='blocked' if args.get('blocker') else 'open', blocker=args.get('blocker'),
+                               **self.next_check(ctx, args, uow, builder))
         evidence_id = str(uuid4())
         builder.record('task_outcome_evidence', evidence_id, None, dict(id=evidence_id, outcome_id=outcome['id'],
                        outcome_revision=outcome['revision'], evidence_key=outcome['evidence_key'], label=label,
@@ -271,11 +283,12 @@ def outcome_targets(uow, routing, task, outcome):
 
 
 def reconcile_outcomes(uow, routing, *, now=None, limit=500):
-    """Durable bounded checkpoint wakes on the existing Task inbox, not provider retries.
+    """Durable checkpoint wakes on the existing Task inbox, not provider retries.
 
-    No eligible delivery is never treated as publication. A restart re-reads the
-    persisted next_check_at. After five wakes/delivery failures the item remains a
-    visible blocker with its next actor; only an explicit report reschedules it.
+    One delivered wake per check time: the agent then records proof or a new check
+    time. Without that the item waits, with a visible note, and is not re-sent.
+    No eligible delivery is never treated as publication; those retry with back-off
+    up to five times. A restart re-reads the persisted next_check_at.
     """
     uow.require_write()
     if type(limit) is not int or not 1 <= limit <= 5000:
@@ -294,11 +307,14 @@ def reconcile_outcomes(uow, routing, *, now=None, limit=500):
         event_id = emit_event(uow, project_id=task['project_id'], source_type=events.SOURCE_TYPE, source_id=task['id'],
             source_revision=task['revision'], actor_id=None, event_type='outcome_verification_due',
             summary='Required outcome needs verification: ' + outcome['description'], required=targets)
-        attempt = outcome['check_attempts'] + 1
+        attempt = min(outcome['check_attempts'] + 1, 5)
         exhausted = attempt >= 5
-        next_check = None if exhausted else timestamp(lambda: datetime.fromisoformat(at.replace('Z', '+00:00')) + timedelta(minutes=5 * 2 ** (attempt - 1)))
-        blocker = ('Verification needs attention: retry limit reached' if exhausted else outcome['blocker'])
-        if event_id is None:
+        if event_id is not None:
+            # Delivered: wake once. The agent answers with proof or a new check time.
+            next_check, exhausted = None, False
+            blocker = outcome['blocker'] or 'Check time passed: record proof or set a new check time'
+        else:
+            next_check = None if exhausted else timestamp(lambda: datetime.fromisoformat(at.replace('Z', '+00:00')) + timedelta(minutes=5 * 2 ** (attempt - 1)))
             blocker = 'Verification delivery blocked: no eligible responsible agent' + ('; retry limit reached' if exhausted else '')
         uow.repository('task_outcomes').update(outcome['id'], dict(next_check_at=next_check, check_attempts=attempt,
             last_event_id=event_id, state='blocked' if exhausted or event_id is None else outcome['state'],

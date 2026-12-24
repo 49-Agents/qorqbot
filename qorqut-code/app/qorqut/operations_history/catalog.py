@@ -456,6 +456,8 @@ def catalog(extensions=()):
             TableClassification('calendar_event_tasks', PRIVATE_EXCLUDED, 'Calendar event to Task links are private calendar metadata.'),
             TableClassification('timeline_deliveries', PRIVATE_EXCLUDED, 'Delivery bookkeeping: which revision of a timeline each agent conversation was last told; no content.'),
             TableClassification('compactions', PRIVATE_EXCLUDED, 'The log of each agent conversation handoff: what the agent filed about private owner messages; excluded from general history.'),
+            TableClassification('owner_directives', PRIVATE_EXCLUDED, 'Private references to owner conversations.'),
+            TableClassification('instruction_receipts', PRIVATE_EXCLUDED, 'Private decisions and application evidence.'),
             TableClassification('experience_runs', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
             TableClassification('experience_clusters', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
             TableClassification('experience_observations', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),

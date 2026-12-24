@@ -35,8 +35,7 @@ owner what changed and in which file. The change applies the next time a file is
 publication or restart is needed.
 
 A rule or preference about how mail is handled ("always copy my assistant", "never send from this
-alias") is an instruction, not a fact. Raise a flare with `flare_raise` and follow the rule from the
-moment it is said; the Learning Applier proposes the lasting change for the owner to approve. Do not
+alias") is an instruction, not a fact. Relay the original reference to Ordubashy for owner_directive_capture. Do not
 write it into `instructions.md` or any other file here, generated skill files, package source or
 Tasks. Never write a password, app password, API key, token or verification code here;
 write where sign-in lives instead (for example "signed in in the managed browser").

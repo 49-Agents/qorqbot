@@ -14,6 +14,7 @@ from time import monotonic
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
+from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
                                          OperationResult, Principal, canonical_bytes, canonical_hash, new_id, plain, utc_now)
@@ -38,6 +39,10 @@ from .submissions import Submissions, TABLES as SUBMISSION_TABLES, SCHEMA as SUB
 from .task_followups import SubmissionTaskFollowups, TABLES as FOLLOWUP_TABLES, SCHEMA as FOLLOWUP_SCHEMA
 
 CATEGORIES = ("internal_change", "platform_action", "input_request")
+
+# Even a page made entirely of JSON surrogate pairs (12 characters each) leaves
+# room for the envelope and cursor within the MCP result budget.
+BRIEF_PAGE_CHARACTERS = 2000
 
 STATES = ("pending", "approved", "applied", "rejected", "conflicted", "failed", "answered", "cancelled")
 CONFLICTS = frozenset({"revision_conflict", "forbidden", "policy_denied", "inactive_agent",
@@ -152,6 +157,10 @@ class SignoffService:
             OperationDescriptor("signoffs_get", {"type": "object",
                 "required": ["signoff_id"], "properties": {**common, "signoff_id": SIGNOFF_ID,
                     "submission_id": UUID_SCHEMA,
+                    "brief_cursor": {"type": "string", "minLength": 1, "maxLength": 512,
+                        "description": "For a cut brief_submit result, discard the partial body and use 'start'. "
+                                       "Append brief_page.brief_text in offset order, passing next_cursor as "
+                                       "brief_cursor on this same Signoff until there is no next_cursor."},
                     "draft_history_before": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}}},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._get_operation, locate_scope=self.lookup,
                 complete_references=complete_signoff_id('signoffs_get'),
@@ -194,6 +203,21 @@ class SignoffService:
             raise DomainError("forbidden", "Owner decisions are unavailable through agent MCP")
         return context
 
+    def _brief_readable(self, context, uow):
+        """Whether this caller may read the owner-only ``brief_submit`` input.
+
+        The brief is stored as an ordinary input Signoff so its write and replay paths keep their normal
+        authorization.  Its read projection is narrower: only the installation owner or the configured,
+        non-delegated coordinator may see the submitted owner words and source evidence.
+        """
+        if context.delegation_assignment_id is not None:
+            return False
+        installation = uow.connection.execute(
+            "SELECT owner_principal_id FROM installation WHERE id='service'"
+        ).fetchone()
+        return bool((installation and installation["owner_principal_id"] == context.principal_id)
+                    or is_coordinator(uow.connection, context.principal_id))
+
     def _visibility(self, context, uow):
         # All fragments are fixed SQL. Caller values are exclusively parameters.
         caps = sorted(context.global_capabilities)
@@ -225,10 +249,13 @@ class SignoffService:
             # Opt-in host narrowing: one checked predicate appended last, so it can only remove rows from every reader.
             extra, values = checked_narrowing(*narrowing.narrow(context, uow))
             clause += extra; params.extend(values)
+        if not self._brief_readable(context, uow):
+            clause += " AND s.operation_name <> ?"
+            params.append("brief_submit")
         return clause, params
 
     def _row(self, context, signoff_id, uow):
-        clause, params = self._visibility(context,uow)
+        clause, params = self._visibility(context, uow)
         row = decode_row(uow.connection.execute(
             f"SELECT s.* FROM signoffs s WHERE {clause} AND s.id = ?", [*params, signoff_id]).fetchone())
         if row is None:
@@ -347,11 +374,34 @@ class SignoffService:
         context = self._context(context, uow)
         self._review_selector(context, arguments)
         row = self._row(context, arguments["signoff_id"], uow)
+        if "brief_cursor" in arguments:
+            if "submission_id" in arguments or "draft_history_before" in arguments:
+                raise DomainError("validation_error", "Read a brief separately from submissions or draft history")
+            return {"brief_page": self._brief_page(context, row, arguments["brief_cursor"])}
         result = {"signoff": self._dto(row, uow, draft_history_before=arguments.get('draft_history_before'), ctx=context)}
         submission = self.submissions.view(row, uow, arguments['submission_id']) if arguments.get('submission_id') else None
         if submission is not None:
             result['submission'] = submission
         return result
+
+    def _brief_page(self, context, row, cursor):
+        """Page only the submitted Markdown, after the normal visibility check on every read."""
+        if row["operation_name"] != "brief_submit" or row["category"] != "input_request":
+            raise DomainError("validation_error", "Use the Signoff ID of the submitted brief")
+        body = row["preview_json"]["input"]["explanation"]
+        # A later answer may change the card state without changing the submitted body.
+        binding = canonical_hash([context.principal_id, row["review_project_id"], row["id"], body])
+        offset = 0
+        if cursor != "start":
+            offset = self._position(cursor, "brief", binding)
+            if (type(offset) is not int or not 0 < offset < len(body) or offset % BRIEF_PAGE_CHARACTERS
+                    or cursor != self._cursor("brief", binding, offset)):
+                raise DomainError("validation_error", "Invalid brief cursor position")
+        part = body[offset:offset + BRIEF_PAGE_CHARACTERS]
+        following = offset + len(part)
+        return {"signoff_id": row["id"], "operation_name": row["operation_name"], "state": row["state"],
+                "offset": offset, "total_characters": len(body), "brief_text": part,
+                "next_cursor": self._cursor("brief", binding, following) if following < len(body) else None}
 
     @staticmethod
     def _review_selector(context, arguments):

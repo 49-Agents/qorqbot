@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import time
@@ -18,7 +19,8 @@ from qorqut.installation import installation_config
 from .client import path_has_symlink, write_json_private
 from .recovery import locked
 
-HOOK_WAIT = 4.0
+HOOK_WAIT = 15.0  # as client.BOOTSTRAP_TIMEOUT: the bootstrap usually takes a few seconds, a slow one ten or so
+CONTEXT_MAX_AGE = 24 * 3600  # a result slot older than this is never kept, unless a live owner still has not consumed it
 IDENTITY = ('registration_id', 'session_id', 'owner', 'runtime')
 
 
@@ -154,7 +156,7 @@ def publish(root, registration, item, *, response=None, error=None):
             return False
         write_json_private(result_path(root, item), {**{k: item[k] for k in IDENTITY},
             'registration_path': item['registration_path'], 'request_id': item['request_id'],
-            'catalog_revision': item.get('catalog_revision'), 'response': response, 'error': error, 'consumed': False, 'published_at': time.time()})
+            'catalog_revision': item.get('catalog_revision'), 'event': (item.get('bootstrap_body') or {}).get('event'), 'response': response, 'error': error, 'consumed': False, 'published_at': time.time()})
         return True
 
 
@@ -204,3 +206,120 @@ def observation(registration):
         return {}
     return {**legacy, 'registration_id': registration['registration_id'],
             'owner': f"{legacy['pid']}:{legacy['started']}", 'legacy_observation': True}
+
+
+def current_slots(root, limit=1000):
+    """Result slots a pass has reason to look at: the slot of each current binding and of each pending request.
+
+    The folder itself is never scanned: it holds one slot per session ever seen, and its size is not bounded by the live agents."""
+    paths = {}
+    for folder in ('state/agent-supervisor', 'state/agent-recovery'):
+        for source in sorted((root / folder).glob('*.json'))[:limit]:
+            try:
+                item = json.loads(source.read_text())
+                paths[result_path(root, item)] = None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return list(paths)
+
+
+class ContextSweep:
+    """Keep ``state/agent-context`` bounded: delete a slot that was consumed by an owner that is gone, or that is older than a day.
+
+    An unconsumed slot of a live owner is never deleted. A slot is read again only when its (mtime, size) changed, so a
+    repeated pass costs one directory listing and one liveness check per remembered slot."""
+
+    def __init__(self, root, alive, *, max_age=CONTEXT_MAX_AGE, clock=time.time):
+        self.root, self.alive, self.max_age, self.clock = Path(root), alive, max_age, clock
+        self.known = {}
+
+    def _summary(self, path):
+        try:
+            value = read(path)
+        except (OSError, ValueError):
+            value = {}
+        return {'consumed': bool(value.get('consumed')), 'owner': value.get('owner'),
+                'registration_path': value.get('registration_path'), 'session_id': value.get('session_id'),
+                'request_id': value.get('request_id')}
+
+    def run(self):
+        """One pass; returns the number of slots deleted."""
+        from .client import load_registration
+        from . import recovery
+        directory = self.root / 'state/agent-context'
+        removed, now, seen = 0, self.clock(), set()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return 0
+        registrations = {}
+        for entry in entries:
+            if not entry.name.endswith('.json') or entry.is_symlink():
+                continue
+            seen.add(entry.name)
+            try:
+                status = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            signature = (status.st_mtime_ns, status.st_size)
+            known = self.known.get(entry.name)
+            if known is None or known[0] != signature:
+                known = self.known[entry.name] = (signature, self._summary(Path(entry.path)))
+            summary = known[1]
+            owner = summary['owner']
+            live = isinstance(owner, str) and bool(self.alive(owner))
+            consumed = summary['consumed']
+            if not ((consumed and not live) or now - status.st_mtime > self.max_age) or (live and not consumed):
+                continue
+            if self._delete(Path(entry.path), signature, summary):
+                removed += 1
+                seen.discard(entry.name)
+                self.known.pop(entry.name, None)
+                if not live and isinstance(summary['registration_path'], str) and isinstance(summary['session_id'], str):
+                    try:
+                        registration = registrations.get(summary['registration_path'])
+                        if registration is None:
+                            registration = registrations[summary['registration_path']] = load_registration(
+                                Path(summary['registration_path']))
+                        recovery.close_dead(registration, self.alive)
+                    except (OSError, ValueError, KeyError, DomainError):
+                        pass
+        for name in set(self.known) - seen:
+            del self.known[name]
+        self.close_dead_episodes(registrations)
+        return removed
+
+    def close_dead_episodes(self, registrations):
+        """Close the recovery episodes of every registration with a current binding whose native process is gone."""
+        from .client import load_registration
+        from . import recovery
+        for source in sorted((self.root / 'state/agent-supervisor').glob('*.json'))[:1000]:
+            try:
+                path = json.loads(source.read_text())['registration_path']
+                registration = registrations.get(path) or load_registration(Path(path))
+                registrations[path] = registration
+                recovery.close_dead(registration, self.alive)
+            except (OSError, ValueError, KeyError, TypeError, DomainError):
+                continue
+
+    def _delete(self, path, signature, summary):
+        """Delete under the session's recovery lock, and only if the slot is still the one that was judged."""
+        from .client import load_registration
+        from contextlib import nullcontext
+        guard = nullcontext()
+        try:
+            if isinstance(summary['registration_path'], str) and isinstance(summary['session_id'], str):
+                registration = load_registration(Path(summary['registration_path']))
+                if Path(registration['workspace']).is_dir():  # a lock must not recreate a removed workspace
+                    guard = locked(registration, summary['session_id'])
+        except (OSError, ValueError, KeyError, DomainError):
+            pass
+        try:
+            with guard:
+                status = path.stat()
+                if (status.st_mtime_ns, status.st_size) != signature:
+                    return False
+                path.unlink()
+                return True
+        except OSError:
+            return False

@@ -8,7 +8,6 @@ from qorqut_operations.actions.operations import ActionOperations
 from qorqut_operations.contracts import ArtifactRef, DomainError, InvocationContext, Principal, new_id
 from qorqut_operations.storage.database import Database
 
-from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations
 from qorqut.background.integration import reads_whole_job
 from qorqut.composition.assembly import host_assembly
 from qorqut.domains.agent_context import AgentContext
@@ -185,35 +184,6 @@ class CoordinatorReach(unittest.TestCase):
             self.assertEqual(found['id'], assignment['id'])
             self.assertEqual(self.refused(lambda: ActionOperations.delegation(
                 actions, self.context('peer'), uow, arguments, 'global-operational', [])), 'not_found')
-
-    # -- a blocked assignment of another parent --------------------------------------------------------------------------
-
-    def test_the_coordinator_is_told_when_another_parents_assignment_blocks_and_can_read_the_notice(self):
-        store = OperationalDelegation(clock=lambda: STAMP)
-        operations = OperationalDelegationOperations(store)
-        with self.database.transaction() as uow:
-            assignment = store.create(uow, parent_principal_id=self.ids['worker'], project_id=None,
-                scope={'kind': 'global', 'allowed_project_ids': [], 'record_ids': {}, 'source_ids': {}},
-                objective='Stale work', plan={'steps': ['wait']}, allowed_operations=[])
-            operations._notify_parent(uow, assignment, 'blocked', 'waiting for a file')
-            told = {row[0] for row in uow.connection.execute(
-                "SELECT d.agent_id FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id WHERE e.source_id=?",
-                (assignment['id'],))}
-            self.assertEqual(told, {self.ids['worker'], self.ids['coordinator']})
-            event = dict(uow.connection.execute("SELECT * FROM inbox_events WHERE source_id=?", (assignment['id'],)).fetchone())
-            inbox = HostInbox(NS(app=NS(authorize=lambda *a, **k: None, registry=NS(get=lambda name: name))))
-            self.assertTrue(inbox.event_visible(self.context('coordinator'), event, uow))
-            self.assertTrue(inbox.event_visible(self.context('worker'), event, uow))
-            self.assertFalse(inbox.event_visible(self.context('peer'), event, uow))
-            item = {}
-            inbox.decorate_after_extensions(self.context('coordinator'), event, item, uow)
-            self.assertEqual(item['assignment']['id'], assignment['id'])
-            # A decision is the parent's own news: the coordinator that made it is not told about itself.
-            operations._notify_parent(uow, assignment, 'cancelled', 'decided by the coordinator')
-            decided = [row[0] for row in uow.connection.execute(
-                "SELECT d.agent_id FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id "
-                "WHERE e.source_id=? AND e.event_type='cancelled'", (assignment['id'],))]
-            self.assertEqual(decided, [self.ids['worker']])
 
 
 if __name__ == '__main__':

@@ -75,6 +75,34 @@ class Hook(unittest.TestCase):
         self.write_index([self.row(**{"class": "gone"})])
         self.assertEqual(hook.answer(PROMPT, SESSION, self.base), {})
 
+    def test_approved_messages_are_delivered_once_to_the_next_session_of_the_class(self):
+        self.write_index([self.row(), self.row(id="xyz456"), self.row(id="other1", **{"class": "legal"})])
+        pending = self.expert / "messages" / CLASS
+        pending.mkdir(parents=True)
+        for name, message in (("one.json", "First message"), ("two.json", "Second message")):
+            path = pending / name
+            path.write_text(json.dumps({"message": message}))
+            os.chmod(path, 0o600)
+        self.assertNotIn("First message", hook.text(PROMPT, "other1", self.base))
+        self.assertTrue((pending / "one.json").exists())
+        first = hook.answer(PROMPT, "xyz456", self.base)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Message from Ordubashy, approved by the owner:\nFirst message", first)
+        self.assertIn("Message from Ordubashy, approved by the owner:\nSecond message", first)
+        self.assertNotIn("First message", hook.text(PROMPT, SESSION, self.base))
+        kept = sorted((pending / "delivered").glob("*.json"))
+        self.assertEqual(len(kept), 2)
+        self.assertTrue(all(".xyz456." in path.name for path in kept))
+
+    def test_delivery_does_not_depend_on_the_class_message_hook(self):
+        self.write_index([self.row()])
+        (self.classes / "message-hook.md").unlink()
+        pending = self.expert / "messages" / CLASS
+        pending.mkdir(parents=True)
+        path = pending / "one.json"
+        path.write_text(json.dumps({"message": "Approved reply"}))
+        os.chmod(path, 0o600)
+        self.assertIn("Approved reply", hook.text(PROMPT, SESSION, self.base))
+
     def test_run_answers_one_json_object_and_never_fails(self):
         self.write_index([self.row()])
         out = io.StringIO()

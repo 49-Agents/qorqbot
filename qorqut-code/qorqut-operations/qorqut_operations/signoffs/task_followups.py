@@ -8,7 +8,7 @@ commit together under the submission's current fenced claim.
 from dataclasses import replace
 import json
 
-from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, schema
+from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, plain
 from qorqut_operations.global_agents import is_coordinator
@@ -43,7 +43,7 @@ class SubmissionTaskFollowups:
 
     def descriptor(self):
         fields = {'scope': {'enum': ['project', 'global']}, 'signoff_id': SIGNOFF_ID,
-                  'submission_id': IDENTITY, 'generation': {'type': 'integer', 'minimum': 1},
+                  'submission_id': UUID, 'generation': {'type': 'integer', 'minimum': 1},
                   'clause_id': IDENTITY, 'title': {'type': 'string', 'minLength': 1, 'maxLength': 1000},
                   'task_id': IDENTITY, 'due': DATE,
                   'evidence_key': {'type': 'string', 'minLength': 1, 'maxLength': 2000},

@@ -1,11 +1,11 @@
 """The hook of one expert session: the class's message text with each owner message, and a copy of the conversation.
 
 The client runs this with the hook JSON on stdin. For ``UserPromptSubmit`` the answer is the class's ``message-hook.md`` as
-``additionalContext``, plus the line that asks the model to name the session while the session has no name. For ``Stop`` and
+``additionalContext``, plus approved messages for its class and the line that asks the model to name the session while the session has no name. For ``Stop`` and
 ``SessionEnd`` the client's own transcript file is copied into the session's work folder as ``transcripts/<its file name>``,
 so every conversation held in that folder is kept there, whichever client ran it and however it was started (the Expert
 chat or a terminal). Nothing else is read: the session's row from ``index.json``, the class folder and the transcript the
-client names; no network, no credential. Any fault answers with nothing, so a hook that cannot work never holds or blocks
+client names, and the class's approved message files; no network, no credential. Any fault answers with nothing, so a hook that cannot work never holds or blocks
 the owner's message or the end of a turn.
 """
 
@@ -18,10 +18,11 @@ import re
 import shutil
 import stat
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from qorqut.managed_runtime import state as layout
-from qorqut_system import private_files
+from qorqut_system import locks, private_files
 
 from . import prepare as prepare_module
 
@@ -40,6 +41,7 @@ CLASSES_DIRECTORY = "loaded-classes"
 MESSAGE_HOOK = "message-hook.md"
 INDEX_LIMIT = 8 * 1024 * 1024
 MESSAGE_HOOK_LIMIT = 256 * 1024
+APPROVED_MESSAGE_LIMIT = 128 * 1024
 MAX_INPUT = 4 * 1024 * 1024
 
 
@@ -52,10 +54,43 @@ def text(hook, session_id: str, instance_root) -> str:
     if row is None:
         return ""
     message_hook = _message_hook(root, row.get("class"))
-    if not message_hook.strip():
-        return ""
     named = bool(str(row.get("name") or "").strip())
-    return prepare_module.fill_message_hook(message_hook, named=named).strip()
+    base = prepare_module.fill_message_hook(message_hook, named=named).strip() if message_hook.strip() else ""
+    messages = _deliver_messages(root, row.get("class"), session_id)
+    return "\n\n".join(part for part in (base, *messages) if part)
+
+
+def _deliver_messages(root: Path, class_id, session_id: str) -> list[str]:
+    """Move each private pending message once before including it in this owner's prompt."""
+    if (not isinstance(class_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", class_id)
+            or not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", session_id)):
+        return []
+    pending = root / "messages" / class_id
+    if not pending.is_dir() or pending.is_symlink():
+        return []
+    try:
+        delivered = layout.private_directory(pending / "delivered")
+        with locks.lock(pending, "delivery.lock"):
+            return _move_messages(pending, delivered, session_id)
+    except (OSError, ValueError):
+        return []
+
+
+def _move_messages(pending, delivered, session_id):
+    found = []
+    for path in sorted(pending.glob("*.json")):
+        try:
+            data = json.loads(layout.read_private(path, APPROVED_MESSAGE_LIMIT))
+            message = data.get("message") if isinstance(data, dict) else None
+            if not isinstance(message, str) or not message.strip():
+                continue
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            destination = delivered / f"{path.stem}.{session_id}.{stamp}.json"
+            os.rename(path, destination)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        found.append("Message from Ordubashy, approved by the owner:\n" + message)
+    return found
 
 
 def answer(hook, session_id: str, instance_root) -> dict:

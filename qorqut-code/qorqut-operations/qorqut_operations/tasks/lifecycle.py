@@ -50,8 +50,9 @@ DELEGATE = ("Hand a Task to the agent who will do it, in one write: that agent b
             "brief is posted on the Task. handoff.state=queued confirms a required inbox delivery was saved for the worker; "
             "it does not say the worker saw it or started. handoff.state=recorded confirms the assignment without a new "
             "required delivery. Use this instead of a separate message plus a board entry; the Task stays yours to answer "
-            "for. For work of more than a couple of steps add plan, the "
-            "ordered steps the worker follows without coming back to you, or template, a saved plan to copy; position "
+            "for. After the owner's assignment decision, put the permitted Operations and Context reading guide or "
+            "a verified accessible index in brief. This is a shared Task comment. Keep private material out. "
+            "Use plan or template for an existing authorized procedure when applicable. Position "
             "places the Task in the worker's queue.")
 
 

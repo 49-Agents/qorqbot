@@ -41,7 +41,7 @@ def listed(task):
 
 def render(kind, snapshot, *, instructions):
     key = 'attention-board' if kind.startswith('board_') else 'attention-detach' if kind == 'workflow_detach' else 'attention-focus'
-    # The coordinator oversees rather than executes: his board and focus reminders are one oversight pass over the team.
+    # The coordinator reviews existing assignments and their own board in a single pass.
     team = snapshot.get('team') if snapshot is not None and key != 'attention-detach' else None
     # The step in hand of the focused Task's plan, when the Task has one.
     step = snapshot.get('plan_step') if snapshot is not None and snapshot.get('work') else None

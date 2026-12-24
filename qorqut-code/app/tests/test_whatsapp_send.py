@@ -72,6 +72,28 @@ class ReadTest(unittest.TestCase):
         self.assertNotEqual(env.code(READ, {"action": "status"}, env.owner), "ok")
         self.assertEqual(len(env.world["reads"]), 1)
 
+    def test_search_preview_and_full_read_recheck_current_visibility(self):
+        from unittest.mock import Mock
+        from qorqut_whatsapp import privacy
+
+        env = Env(self)
+        msg = {"id": "M1", "chat_id": CHAT, "sent_at": 10, "text": "x" * 900 + " address"}
+        client = Mock()
+        client.read.return_value = {"messages": [msg], "next_before": "older"}
+        env.operations.reader_factory = lambda socket: client
+        found = env.ok(READ, {"action": "messages", "chat_id": CHAT, "query": "address", "sent_from": 5, "sent_until": 11})
+        preview, = found["messages"]
+        self.assertIn("address", preview["text"])
+        self.assertTrue(preview["text_truncated"])
+        self.assertNotIn("sent_until", client.read.call_args.args[0])
+        exact = {"action": "messages", "chat_id": CHAT, "message_id": preview["id"], "sent_at": preview["sent_at"]}
+        self.assertEqual(env.ok(READ, exact), {"messages": [msg]})
+        self.assertEqual(client.read.call_args.args[0]["limit"], 1)
+        self.assertEqual(env.code(READ, exact, env.worker), "policy_denied")
+        for mode in ("hidden", "send_only"):
+            privacy.write(env.root, [{"chat_id": CHAT, "aliases": [], "mode": mode, "name": "Test"}])
+            self.assertEqual(env.ok(READ, exact), {"messages": []})
+
     def test_a_read_only_binding_reads_and_does_not_send(self):
         env = Env(self, version=1)
         self.assertEqual(env.ok(READ, {"action": "status"})["echo"], {"action": "status"})
@@ -83,7 +105,8 @@ class ReadTest(unittest.TestCase):
         self.assertEqual((descriptor.effect_kind, descriptor.supports_signoff, set(descriptor.exposure), set(descriptor.scope_kinds)),
                          ("read", False, {"mcp"}, {"global"}))
         self.assertEqual(sorted(plain(descriptor.input_schema)["properties"]),
-                         ["action", "after", "after_chat", "before", "chat_id", "limit", "query", "since"])
+                         ["action", "after", "after_chat", "before", "chat_id", "full_text", "limit",
+                          "message_id", "query", "sent_at", "sent_from", "sent_until", "since", "text_offset"])
         self.assertEqual(plain(descriptor.input_schema)["required"], ["action"])
         self.assertIn("This tool never sends", descriptor.description)
 

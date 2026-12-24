@@ -479,6 +479,11 @@
 .sg-cal-about{font-size:13.5px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
 .sg-cal .sg-gate-rows{padding-top:12px;border-top:1px solid var(--line);font-size:13px}
 
+.sg-expert-copy:empty { display: none; }
+.sg-expert-copy:not(:empty) { margin: 0 0 12px; }
+.sg-expert-copy-status { margin-left: 8px; font-size: 12px; color: var(--fg-2); }
+.sg-expert-copy-text:not([hidden]) { display: block; box-sizing: border-box; width: 100%; min-height: 6em; margin-top: 8px; }
+
 /* Focus reports use the same Markdown and footer as other acknowledgments. */
 .sg-focus .sg-report.sg-brief { container-type:inline-size; max-width:980px; margin:0 auto 20px; }
 .sg-brief .sg-brief-group { display:grid; grid-template-columns:22% minmax(0,1fr); border-top:1px solid var(--line-2); padding:6px 0 12px; }

@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.110.0
+version: 1.113.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md
@@ -10,8 +10,6 @@ skills:
   path: operations/imported-role-skills/native/skills/reminders/SKILL.md
 - id: owner-journal
   path: operations/imported-role-skills/native/skills/owner-journal/SKILL.md
-- id: operations-delegation
-  path: operations/imported-role-skills/native/skills/operations-delegation/SKILL.md
 - id: project-operations
   path: operations/imported-role-skills/native/skills/project-operations/SKILL.md
 - id: browser-control
@@ -59,14 +57,6 @@ default_tool_policy:
   browser_turn: allow
   agent_browser_manage: allow
   request_user_input: allow
-  delegated_assignments_create: allow
-  delegated_assignment_get: allow
-  delegated_assignments_list: allow
-  delegated_assignments_control: allow
-  delegated_assignments_revise: allow
-  delegated_assignment_checkpoint: allow
-  delegated_assignment_events_claim: allow
-  delegated_assignment_event_settle: allow
   environment_set: allow
   environment_get: allow
   project_archive: signoff

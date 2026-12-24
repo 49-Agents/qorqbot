@@ -36,7 +36,7 @@ EDITABLE = {key: value for key, value in PROFILE_SCHEMA["properties"].items()
 WORKER_DEFAULT_SCOPE = {"kind": "ecosystem", "global_capabilities": ["read_global_context"]}
 # Agent, role and shared-instruction administration and the old peer authority never pass to a worker; every other
 # capability may be delegated up to what the manager holds.
-WORKER_BARRED_CAPABILITIES = frozenset({"manage_ecosystem_agents", "coordinate_projects", "manage_delegated_assignments",
+WORKER_BARRED_CAPABILITIES = frozenset({"manage_ecosystem_agents", "coordinate_projects",
                                         "publish_roles", "publish_plugins", "manage_shared_instructions", "manage_agentic_layer"})
 MODE_RANK = {"deny": 0, "signoff": 1, "allow": 2}
 

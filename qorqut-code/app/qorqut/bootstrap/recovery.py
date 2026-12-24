@@ -20,6 +20,13 @@ def locked(registration, session):
     if path is None:
         yield
         return
+    with locked_path(path):
+        yield
+
+
+@contextmanager
+def locked_path(path):
+    """The same lock for one episode file, named by its path instead of its session."""
     path = path.with_suffix('.lock')
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with locks.lock(path.parent, path.name, mode=0o600):
@@ -75,3 +82,25 @@ def clear(registration, session, *, failure_id=None):
             current = read(registration, session)
             if failure_id is None or current and current.get('failure_id') == failure_id:
                 path.unlink(missing_ok=True)
+
+
+def close_dead(registration, alive):
+    """Close the episodes of this agent whose native process is gone; an episode of a live or unknown owner is never touched.
+
+    Returns the number closed. A workspace that no longer exists has nothing to close and is not recreated."""
+    directory = Path(registration['workspace']) / '.qorqut/preparation-recovery'
+    if not directory.is_dir() or path_has_symlink(directory):
+        return 0
+    closed = 0
+    for path in directory.glob('*.json'):
+        try:
+            with locked_path(path):
+                value = json.loads(path.read_text())
+                owner = value.get('owner') if isinstance(value, dict) else None
+                if (isinstance(value, dict) and value.get('registration_id') == registration['registration_id']
+                        and isinstance(owner, str) and not alive(owner)):
+                    path.unlink(missing_ok=True)
+                    closed += 1
+        except (OSError, ValueError):
+            continue
+    return closed

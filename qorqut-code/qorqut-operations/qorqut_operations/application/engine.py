@@ -95,6 +95,12 @@ class Application:
         if current.principal_kind == "agent":
             profile = uow.connection.execute("SELECT status, revision FROM agent_profiles WHERE agent_id = ?",
                                              (current.principal_id,)).fetchone()
+            # A host may recognize a narrowly scoped principal which deliberately has no agent registration.
+            agent_resolver = getattr(self.policy, 'agent_resolver', None)
+            profileless = getattr(agent_resolver, 'validate_profileless_agent', None)
+            if profile is None and callable(profileless) and profileless(current, uow):
+                uow.actor_id = current.principal_id
+                return current.select_project(current.project_id)
             if profile is None or profile["status"] != "active":
                 raise DomainError("inactive_agent", "Agent profile is missing or inactive")
             found = global_profile(uow.connection, current.principal_id)

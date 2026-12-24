@@ -198,7 +198,8 @@ class FlareUpgradeTests(__import__('unittest').TestCase):
             database = Database(path, assembly=states[position - 1][0])
             database.initialize_target()
             database.close()
-            with sqlite3.connect(path, isolation_level=None) as conn:
+            from contextlib import closing
+            with closing(sqlite3.connect(path, isolation_level=None)) as conn:
                 self.assertEqual(upgrade.apply(conn)['added'], later)
                 self.assertEqual(upgrade.apply(conn)['added'], [])
                 self.assertEqual(upgrade.apply(conn)['added'], [])

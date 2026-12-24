@@ -53,12 +53,12 @@ from typing import Any, Callable, Protocol
 
 from qorqut_context import Conflict, ContextError, graph_edits as library
 from qorqut_context.git_store import CONFIG_PATH
-from qorqut_context.schema import encode, record_path
+from qorqut_context.schema import encode, record_path, value_key
 from qorqut_context.integration import graph_edits as bindings
 from qorqut_operations.application.plans import PlanBuilder, apply_records, schema
 from qorqut_context.integration.queue import queue as queue_module
 from qorqut_context.integration.queue.operations import EXECUTION_FACTS, INPUT_OUTPUT
-from qorqut_operations.contracts import DomainError, ExpectedTarget, plain
+from qorqut_operations.contracts import DomainError, ExpectedTarget, canonical_hash, plain
 
 EXECUTION_KIND = library.EXECUTION
 _ALPHABET = string.ascii_lowercase + string.digits
@@ -377,6 +377,10 @@ def merged_put(operation: dict, base: tuple, head: tuple) -> dict:
         mine, theirs, was = (planned["attributes"].get(name), after["attributes"].get(name), before["attributes"].get(name))
         if same(mine, was):
             continue
+        # Attribute identity follows personal_set, including concurrent first writes.
+        if any(other != name and " ".join(other.split()).casefold() == name.casefold()
+               for other in after["attributes"]):
+            raise MergeConflict("field_changed")
         if not same(theirs, was):
             raise MergeConflict("field_changed")
         if mine is None:
@@ -393,6 +397,42 @@ def merged_put(operation: dict, base: tuple, head: tuple) -> dict:
     return {**operation, "record": record, "support_after": support}
 
 
+def _with_removals(operation, base, events, key, snapshot, removals):
+    """Rebase the requested fields only if every intervening change to them was already queued."""
+
+    def field(record, name):
+        matches = [(k, v) for k, v in record["attributes"].items() if " ".join(k.split()).casefold() == name]
+        if len(matches) > 1:
+            raise MergeConflict("field_changed")
+        return matches[0] if matches else (None, None)
+
+    original = dict(base[0]["attributes"])
+    planned = dict(operation["record"]["attributes"])
+    records = [(event["id"], _state(snapshot, commit, key)[0]) for event, commit in events]
+    for name, request in removals.items():
+        start = current = field(base[0], name)
+        for event_id, record in records:
+            if record is None:
+                raise MergeConflict("record_changed")
+            updated = field(record, name)
+            if encode(updated) != encode(current) and event_id not in request["events"]:
+                raise MergeConflict("field_changed")
+            current = updated
+        if encode(start) == encode(current):
+            continue
+        original.pop(start[0], None)
+        planned.pop(start[0], None)
+        actual, values = current
+        if actual is not None:
+            original[actual] = values
+            selected = request["values"]
+            keep = [v for v in values if selected and canonical_hash(value_key(v)) not in selected]
+            if keep:
+                planned[actual] = keep
+    return ({**operation, "record": {**operation["record"], "attributes": planned}},
+            ({**base[0], "attributes": original}, base[1]))
+
+
 def plan_on(plan: dict, attribution: dict, revision: str, snapshot) -> dict:
     """The plan a queued edit runs on ``revision`` (its base or a later published revision): a deterministic function of
     the stored ``plan``, its base and ``revision``, so the driver's gate, a recovery and the check of a published event all
@@ -407,9 +447,13 @@ def plan_on(plan: dict, attribution: dict, revision: str, snapshot) -> dict:
     operations, operation = plan["operations"], mergeable(plan, attribution)
     if operation is not None:
         key = ("node", operation["record"]["id"])
-        if any((change["kind"], change["id"]) == key for event, _ in _between(snapshot, plan["expected_revision"], revision)
-               for change in event["changes"]):
-            operations = [merged_put(operation, _state(snapshot, plan["expected_revision"], key), _state(snapshot, revision, key))]
+        events = [(event, commit) for event, commit in _between(snapshot, plan["expected_revision"], revision)
+                  if any((change["kind"], change["id"]) == key for change in event["changes"])]
+        if events:
+            base = _state(snapshot, plan["expected_revision"], key)
+            if attribution.get("pending_removals"):
+                operation, base = _with_removals(operation, base, events, key, snapshot, attribution["pending_removals"])
+            operations = [merged_put(operation, base, _state(snapshot, revision, key))]
     return library.normalize({**plan, "expected_revision": revision, "operations": operations})
 
 
@@ -553,6 +597,9 @@ class GraphEditAuthority:
         try:
             caller = self.caller(uow, binding["attribution"], binding["project_id"])
             self.check_personal(uow, caller, snapshot, plan)
+            if binding["attribution"].get("operation") == PERSONAL_OPERATION:
+                self.application.authorize(caller, self.application.registry.get(PERSONAL_OPERATION), (), uow,
+                                           namespace=namespace_name(caller.project_id))
             self.check(uow, caller, namespaces(fresh, binding["project_id"]), {"edit": binding["plan"]})
         except DomainError as error:
             raise GraphEditRefused("authority_revoked", "The original caller no longer holds the authority this edit needs: "
@@ -618,7 +665,7 @@ class GraphEdits:
             raise DomainError("forbidden", "Only an owner or an authorized context role may edit the context base")
 
     def prepare(self, ctx, arguments: dict, options, uow, clock, *, operation: str = "context_edit", edit: dict | None = None,
-                title: str = "Context Graph Edit"):
+                title: str = "Context Graph Edit", pending_removals=None):
         """``edit`` is the plan of an operation that derives it from its own arguments (``personal_set``) instead of taking it
         as ``arguments['edit']``. The prepared change then belongs to ``operation`` and carries that operation's arguments; the
         plan, its checks, the binding and the queue input are the same as for ``context_edit``."""
@@ -632,8 +679,11 @@ class GraphEdits:
         namespace = namespace_name(admission)
         builder = PlanBuilder(ctx, operation, arguments, title, clock=clock, namespace=namespace,
                               affected_scope=scope_of(admission))
+        attribution = self.attribution(ctx, uow, admission, operation)
+        if pending_removals:
+            attribution["pending_removals"] = pending_removals
         bindings.admit(builder, uow, plan=plan, content=content, plan_digest=digest, reserved_event_id=self._reserve(uow, snapshot, plan),
-                       attribution=self.attribution(ctx, uow, admission, operation),
+                       attribution=attribution,
                        targets=targets, project_id=admission, max_content_bytes=self.ports.source_bytes)
         builder.effects.append("The published Context is not changed now. In queue order the driver rechecks your current authority "
                                "and that nothing this plan depends on changed since its base, then publishes exactly this plan as "

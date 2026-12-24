@@ -369,27 +369,6 @@
       "when_to_use": "bootstrap/mcp_reconnect.py"
     },
     {
-      "id": "delegated-worker-continue",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-continue.md",
-      "description": "delegated worker continue",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
-      "id": "delegated-worker-rules",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-rules.md",
-      "description": "delegated worker rules",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
-      "id": "delegated-worker-start",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-start.md",
-      "description": "delegated worker start",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
       "id": "environment-guidance",
       "kind": "instruction",
       "path": "messages/environment-guidance.md",
@@ -656,13 +635,6 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
-      "id": "workspace-completion",
-      "kind": "instruction",
-      "path": "messages/workspace-completion.md",
-      "description": "workspace completion",
-      "when_to_use": "trusted workspace preparation"
-    },
-    {
       "id": "workspace-delegation-summary",
       "kind": "instruction",
       "path": "messages/workspace-delegation-summary.md",
@@ -716,13 +688,6 @@
       "kind": "instruction",
       "path": "messages/workspace-team-delegation.md",
       "description": "workspace team delegation",
-      "when_to_use": "trusted workspace preparation"
-    },
-    {
-      "id": "workspace-team-queue",
-      "kind": "instruction",
-      "path": "messages/workspace-team-queue.md",
-      "description": "workspace team queue",
       "when_to_use": "trusted workspace preparation"
     },
     {

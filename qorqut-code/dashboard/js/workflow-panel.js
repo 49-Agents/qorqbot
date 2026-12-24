@@ -53,6 +53,24 @@ function chatFocusPanelMount(composer, agentId, {agent, visible, onChange, worki
     if (here && activityLine.parentNode !== panel) panel.insertBefore(activityLine, expanded);
     else if (!here && activityLine.parentNode !== activityHome) activityHome.append(activityLine);
   };
+  // Keep the last model reading beside the active dots, or on the focus row between turns.
+  const meter = document.createElement('span');
+  meter.className = 'wfpanel-usage';
+  const thousands = count => Math.round(count / 1000).toLocaleString('en-US') + 'k';
+  const paintUsage = usage => {
+    if (primary?.agent_id !== agentId || !Number.isSafeInteger(usage?.tokens) || usage.tokens <= 0
+        || !Number.isSafeInteger(usage.window) || usage.window <= 0) {
+      meter.remove();
+      return;
+    }
+    const dots = activityLine && !activityLine.hidden && activityLine.querySelector('.mchat-dots');
+    const anchor = dots || (!mobile.matches && workingTag);
+    if (!anchor) { meter.remove(); return; }
+    const value = thousands(usage.tokens) + ' / ' + thousands(usage.window);
+    if (meter.textContent !== value) meter.textContent = value;
+    meter.title = 'Context used / model window (tokens)';
+    if (anchor.nextElementSibling !== meter) anchor.after(meter);
+  };
   const activityShown = () => !!activityLine && activityLine.parentNode === panel && !activityLine.hidden;
   const paintIntent = () => { intent.hidden = !intent.textContent || activityShown(); };
   const show = () => { panel.hidden = false; };
@@ -183,7 +201,7 @@ function chatFocusPanelMount(composer, agentId, {agent, visible, onChange, worki
   return {
     refresh, show,
     hostActivity(line) { if (disposed || activityLine === line) return; activityLine = line; activityHome = line.parentNode; placeActivity(); },
-    paintActivity() { if (!disposed) paintIntent(); },
-    dispose() { disposed = true; if (activityLine && activityLine.parentNode === panel) activityHome.append(activityLine);peerVersion++; unsubscribe(); clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize); workingHost.prepend(workingTag); panel.remove(); },
+    paintActivity(usage) { if (!disposed) { paintIntent(); paintUsage(usage); } },
+    dispose() { disposed = true; meter.remove(); if (activityLine && activityLine.parentNode === panel) activityHome.append(activityLine);peerVersion++; unsubscribe(); clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize); workingHost.prepend(workingTag); panel.remove(); },
   };
 }

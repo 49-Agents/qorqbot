@@ -192,7 +192,7 @@ def _pending(items):
 CLOSED_VIEW = {"open": False, "state": "closed", "phase": None, "activity": None, "turn_started_at": None, "can_stop": False,
                "pending": [], "last_turn_status": None, "turn_error": None, "turn_error_kind": None, "turn_error_resets_at": None,
                "turn_error_resets_text": None, "turn_finished_at": None, "provider": None, "session_id": None, "closed_reason": None,
-               "closed_text": None}
+               "closed_text": None, "usage": None}
 
 # Why a host that is gone stopped, in plain words. A host that ended because it was asked to, or sat idle, has no entry: nothing
 # went wrong. Any other reason still says that the session ended unexpectedly.
@@ -226,6 +226,14 @@ def _turn_label(status, provider):
     return account_errors.label_of(last, provider)
 
 
+def _context_usage(status):
+    """Keep the host's most recent context count and limit, without its reporting timestamp."""
+    usage = status.get("usage")
+    if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] > 0 for k in ("tokens", "window")):
+        return {"tokens": usage["tokens"], "window": usage["window"]}
+    return None
+
+
 def _view(record, status):
     status = status if isinstance(status, dict) else {}
     record = {**record, **{key: value for key, value in status.items() if key in ("state", "session_id")}}
@@ -239,13 +247,13 @@ def _view(record, status):
             "turn_error": _turn_error(status), "turn_error_kind": label.get("kind"), "turn_error_resets_at": label.get("resets_at"),
             "turn_error_resets_text": label.get("resets_text"),
             "turn_finished_at": last.get("finished_at") if isinstance(last.get("finished_at"), str) else None, "provider": provider,
-            "session_id": record.get("session_id"), "closed_reason": None, "closed_text": None}
+            "session_id": record.get("session_id"), "closed_reason": None, "closed_text": None, "usage": _context_usage(status)}
 
 
 def _shown(view):
     """What Chat shows: a change here is worth telling the browser about."""
     return (view["open"], view["phase"], tuple(item["request_id"] for item in view["pending"]), view["activity"],
-            view.get("closed_reason"), view.get("turn_error"), view.get("turn_error_kind"))
+            view.get("closed_reason"), view.get("turn_error"), view.get("turn_error_kind"), view.get("usage"))
 
 
 def _events_of(reply):
@@ -391,7 +399,7 @@ class ManagedRuntime:
         return dict(view or CLOSED_VIEW)
 
     def refresh(self, agent_id) -> bool:
-        """Read this agent's host (state and new events). True when ``(open, phase, pending request ids, activity)`` changed;
+        """Read this agent's host (state and new events). True when the visible session state or context reading changes;
         activity-only changes count at most once a second. A host that cannot be read this time leaves the last state."""
         proven_absent = True
         try:

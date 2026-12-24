@@ -97,8 +97,9 @@ Do not propose again what the owner rejected, under a new title or new wording,
 unless the owner asked for it or new observations show the reason for the
 rejection no longer holds; say so in the proposal and name `replaces_id`.
 
-Approval is where this workflow ends. You do not apply an approved delta proposal,
-and you do not edit instructions, roles, skills, tools or plugins because of one.
+Stop here in the scheduled workflow. An unconditional approval puts a plugin change
+in the accepted queue. Only publish through a separate owner-invoked Overseer application
+with an agreed plan. Core and extension changes need their own release.
 
 ## The proposal's thread, and revising
 

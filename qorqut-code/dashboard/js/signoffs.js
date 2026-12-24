@@ -74,6 +74,12 @@ function sgItemStatus(s, labels) {
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
 // A report or document to read: one Acknowledge button and no answer. Its conversation is the thread of the Task it belongs to.
 function sgIsAcknowledge(s) { return s.category === 'input_request' && s.input?.kind === 'acknowledge'; }
+// Only a simple record identifier can be inserted into an instruction as data.
+function sgExpertBriefLine(s) {
+  if (s.category !== 'input_request' || s.operation_name !== 'brief_submit' || s.input?.response_policy !== 'owner_only'
+      || typeof s.input.explanation !== 'string' || typeof s.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(s.id)) return '';
+  return `Read brief Signoff \`${s.id}\` with \`signoffs_get\` using \`response_detail="text"\`. If the result is cut, restart with \`brief_cursor="start"\` and read all pages. Follow the Operations and Context originals, related work and later changes. Explain what I want and why, what exists, what changed and what remains unclear. Cite the originals and flag anything you couldn’t open. Stop there for this turn.`;
+}
 // Agent-written text (explanations, rationale, purpose, question notes) in the chat's markdown: bold, lists, headings,
 // links. Without the chat renderer it falls back to plain text with links.
 function sgRichText(text) {
@@ -538,6 +544,21 @@ registerSignoffRenderer('experience_rule_check', {
     if (!value.trim() || value.trim().length > 2000) return 'Enter a rule of 1 to 2,000 characters.';
     return '';
   }
+});
+
+registerSignoffRenderer('expert_message_send', {
+  message: true,
+  recipient(preview) { return sgFrozenFields(preview, 'expert_message')?.get('class_title') || ''; },
+  preview(preview) {
+    const fields = sgFrozenFields(preview, 'expert_message');
+    if (!fields || !sgNonblank(fields.get('class_title')) || !sgNonblank(fields.get('class_id')) || !sgNonblank(fields.get('message')))
+      return sgUnavailable('Expert and message');
+    return {ok: true, hiddenResources: ['expert_message'], html: '<section class="sg-content sg-expert-message">'
+      + sgField('To', esc(fields.get('class_title'))) + '<span class="sg-content-label">Message</span>'
+      + sgTextBlock(fields.get('message'), 'Message') + '</section>'};
+  },
+  values() { return null; },
+  fieldError() { return 'This field cannot be edited.'; }
 });
 
 // A proposal may name its Approve button, and offer one more button that makes the owner's edit of its editable fields
@@ -1108,6 +1129,29 @@ function sgCreateView(options) {
     if (toggle) { toggle.setAttribute('aria-expanded', 'true'); toggle.textContent = 'Hide details'; }
     row.querySelector('.sg-feedback')?.focus({ preventScroll: true });
   }
+  function paintExpertCopy(copyHost, expertLine) {
+    if (!expertLine) copyHost.replaceChildren();
+    else if (copyHost.dataset.line !== expertLine || !copyHost.firstChild) {
+      copyHost.replaceChildren(); copyHost.dataset.line = expertLine;
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'sg-command';
+      button.textContent = 'Copy for Expert';
+      const status = document.createElement('span'); status.className = 'sg-expert-copy-status'; status.setAttribute('role', 'status');
+      const fallback = document.createElement('textarea'); fallback.className = 'sg-expert-copy-text'; fallback.readOnly = true;
+      fallback.setAttribute('aria-label', 'Instruction for Expert'); fallback.value = expertLine; fallback.hidden = true;
+      button.onclick = async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+          await navigator.clipboard.writeText(expertLine);
+          fallback.hidden = true; status.textContent = 'Copied for Expert.';
+        } catch (_) {
+          fallback.hidden = false; status.textContent = 'Clipboard unavailable. Select and copy the instruction below.';
+          fallback.focus(); fallback.select();
+        }
+      };
+      copyHost.append(button, status, fallback);
+    }
+  }
+
   function detailPaint(row, s) {
     const detail = row.querySelector(".sg-detail");
     detail.hidden = s.id !== sg.selected;
@@ -1120,7 +1164,7 @@ function sgCreateView(options) {
     const canReview = expected(s) && verified && completePreview(s) && owner() && !sg.error && !error && !s.superseded_by_id;
     if (verified && !messageEdits.has(s.id) && !reviewEdits.has(s.id)) options.onSelectedItem?.(s);
     if (!detail.querySelector(".sg-preview")) {
-      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-changed-host"></div><div class="sg-email-context"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
+      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-changed-host"></div><div class="sg-email-context"></div><div class="sg-expert-copy"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
       if (!options.global && !options.inline) workRelatedChips(detail.querySelector('.sg-work'),sg.slug,'signoffs',s.id);
     }
     // A question once tied to an email conversation keeps a historical note; the conversation itself is never fetched.
@@ -1137,6 +1181,7 @@ function sgCreateView(options) {
       attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}` : '',
       attention.snoozed_until && Date.parse(attention.snoozed_until) > Date.now() ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
     html(detail.querySelector('.sg-attention-meta'), attentionText ? `<p class="sg-notice">${esc(attentionText)}</p>` : '');
+    paintExpertCopy(detail.querySelector('.sg-expert-copy'), verified && owner() && !sg.error && !error ? sgExpertBriefLine(s) : '');
     // A card shown from the chip's row while its detail is read: the header and the reason, and decision buttons that do nothing yet.
     if (sg.provisional.has(s.id) && !verified) {
       html(detail.querySelector(".sg-preview"), "");
@@ -1294,7 +1339,7 @@ function sgCreateView(options) {
         row.dataset.kind = sgIsAcknowledge(s) ? "acknowledge" : "";
         if (options.inline) {
           row.classList.add('sg-open');
-          const icon = sgIsEmail(s) ? aicon('mail','currentColor',17)
+          const icon = s.operation_name === 'expert_message_send' ? aicon('zap','currentColor',17) : sgIsEmail(s) ? aicon('mail','currentColor',17)
             : (SG_MESSAGE_RENDERERS.get(s.operation_name)?.message || /message/.test(s.operation_name)) ? RW_CHAT_ICON : T_VIEW_ICON.signoffs;
           row.querySelector('.sg-rowtitle').innerHTML = `<span class="sg-reference-icon" aria-hidden="true">${icon}</span><span>${esc(s.title || s.preview?.title || s.operation_name)}</span>`;
         }
@@ -1798,6 +1843,7 @@ function sgCreateView(options) {
     body.classList.toggle("sg-single", !!options.item);
     body.innerHTML = `<div class="sg"><div class="sg-listnotice"></div><section class="sg-urgent"><h2>Urgent / blocking · All projects</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div><div class="sg-foreign"></div></section><section class="sg-waiting"><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-toread" hidden><h2>For your attention</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>${options.execution ? '<section class="sg-execution"><h2>Execution and history</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>' : ""}<button type="button" class="sg-command sg-more" data-sg="more" hidden>Load more</button></div>`;
     body.onclick = event => {
+      if (event.target.closest('.sg-expert-copy')) return;
       if (event.target.matches('.sg-draft-editor')) return;
       if(event.target.matches('.sg-message-editor'))return;
       const toggle = event.target.closest('.sg-inline-toggle');

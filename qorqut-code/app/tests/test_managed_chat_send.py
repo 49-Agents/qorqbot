@@ -604,11 +604,14 @@ class SessionViewTests(ChatCase):
     def test_the_change_event_carries_the_managed_summary(self):
         with self.db.transaction() as uow:
             store.bump(uow.connection, AGENT)
-        self.managed.view = {**OPEN_VIEW, "phase": "working", "can_stop": True, "activity": "Reading a file"}
+        usage = {"tokens": 136643, "window": 1_000_000}
+        self.managed.view = {**OPEN_VIEW, "phase": "working", "can_stop": True, "activity": "Reading a file", "usage": usage}
+        self.assertEqual(self.view()["managed"]["usage"], usage)
         events, latest = self.chat.events(OWNER, AGENT, 0)
         self.assertEqual([event["kind"] for event in events], ["changed"])
         data = events[0]["data"]
         self.assertEqual(set(data), {"revision", "newest_sequence", "waiting", "managed"})
+        self.assertEqual(data["managed"]["usage"], usage)
         self.assertEqual((data["managed"]["phase"], data["managed"]["activity"], data["managed"]["can_stop"]),
                          ("working", "Reading a file", True))
         self.assertEqual(self.chat.events(OWNER, AGENT, latest), ([], latest))

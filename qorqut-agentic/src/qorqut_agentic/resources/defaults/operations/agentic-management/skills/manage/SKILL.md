@@ -15,12 +15,11 @@ boundary is not an OS sandbox.
 
 ## Raise a flare for review
 
-Any agent raises a flare at once with `flare_raise` for a rule or correction the
-owner gave, a lesson from a mistake, or a tool that failed or misled. Write nothing
-about the problem and propose nothing. Tag the Signoff, Task or other item the owner
-reacted to or that the problem is about in `items`, when there is one. Follow a rule
-the owner gave from the moment it is said. The Learning Applier reviews flares,
-then proposes agentic layer changes for the owner to approve or reject.
+Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and proposed_rule.
+Keep personal values in Context. The owner decides on the wording. Only the Learning Applier publishes
+standing instructions through the owner-invoked application with an agreed plan.
+Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
+Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 
 ## Decide what a change needs
 
