@@ -23,6 +23,7 @@ import uuid
 from qorqut_operations.contracts import DomainError, Principal
 from qorqut import account_state
 from qorqut.bootstrap.client import path_has_symlink
+from qorqut.composition.compactions import BLOCKED_TEXT, block_of
 from qorqut.management.identity import installation_owner, require_protected_control
 from qorqut.native_archive import CaptureError
 
@@ -377,7 +378,18 @@ class NativeChat:
         # ``off``: the owner ended this agent's session (or Ordubashy killed the worker) and nothing but the owner's own input
         # starts it again. A closed session that is not off is asleep: anything that reaches the agent opens it.
         summary["off"] = self._is_off(profile["agent_id"])
+        if self._is_blocked(profile["agent_id"]):
+            # Said where a failed turn is said. The failed session is closed, so the line is the closed session's too.
+            summary.update(last_turn_status="error", turn_error=BLOCKED_TEXT, turn_error_kind=None, account_problem=None,
+                           closed_text=BLOCKED_TEXT)
         return summary
+
+    def _is_blocked(self, agent_id: str) -> bool:
+        try:
+            return self.opener.blocked(agent_id)
+        except Exception:  # noqa: BLE001 - a read of the view never fails because of this flag
+            LOG.debug("The blocked state of %s is unavailable", agent_id, exc_info=True)
+            return False
 
     @staticmethod
     def _account_problem(found: dict):
@@ -510,6 +522,9 @@ class NativeChat:
         waiting, _ = handoff.rows(uow, agent_id)
         if waiting is None or waiting["reason"] not in ("context", "owner"):
             return None
+        controller = getattr(self.runtime, "compaction", None)
+        if block_of(uow.connection, agent_id) is not None and not (controller and controller.replacing(agent_id)):
+            return None             # what an attempt that never started left behind: nothing is compacting
         return self._compaction_view_for_row(waiting)
 
     def _compaction_view_for_row(self, waiting: dict) -> dict:
@@ -575,11 +590,11 @@ class NativeChat:
         with self.database.read() as uow:
             profile = self._target(uow, principal_id, agent_id)
             counters = store.counters(uow.connection, agent_id)
-            pending = store.waiting_inputs(uow.connection, agent_id)
-        latest = counters["revision"]
-        if cursor >= latest:
-            return [], latest
-        data = {"revision": latest, "newest_sequence": counters["completion_sequence"], "waiting": len(pending)}
+            latest = counters["revision"]
+            if cursor >= latest:
+                return [], latest
+            waiting = store.waiting_input_count(uow.connection, agent_id)
+        data = {"revision": latest, "newest_sequence": counters["completion_sequence"], "waiting": waiting}
         # The managed summary rides on the event, so Stop, the activity line and the request cards follow a turn without waiting for
         # the page read that every event also triggers. A terminal agent's event carries none.
         if not self._terminals():

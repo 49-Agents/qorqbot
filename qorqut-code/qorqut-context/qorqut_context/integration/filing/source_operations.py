@@ -50,7 +50,7 @@ ENTRIES = (
     CatalogEntry("context_instruct", False, "compound", frozenset({"mcp", "dashboard", "worker"})),
     CatalogEntry("context_edit", False, "compound", frozenset({"mcp", "dashboard", "worker"})),
     # Agent-only: the record is maintained by the configured Ordubashy, never from an owner or dashboard session.
-    CatalogEntry(personal_edit.NAME, False, "compound", frozenset({"mcp", "worker"})),
+    CatalogEntry(personal_edit.NAME, False, "compound", frozenset({"mcp", "worker"}), proof=True),
 )
 
 

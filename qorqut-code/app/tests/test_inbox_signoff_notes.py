@@ -10,6 +10,7 @@ from qorqut.transport.mcp_presentation import present, serialize
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import new_id, plain
 from qorqut_operations.inbox.service import ENTRY_TEXT
+from qorqut_operations.records import public_ids, public_inputs
 from qorqut_operations.records.resources import READ_OPERATIONS, RelatedResources
 
 import test_signoff_acknowledge as acknowledge
@@ -46,7 +47,8 @@ class SignoffInboxNotesTests(unittest.TestCase):
 
     def stored(self, event_id):
         with self.db.read() as uow:
-            return dict(uow.connection.execute('SELECT * FROM inbox_events WHERE id=?', (event_id,)).fetchone())
+            return dict(uow.connection.execute('SELECT * FROM inbox_events WHERE id=?',
+                (public_inputs.inbox_event_id(uow.connection, str(event_id)),)).fetchone())
 
     def insert_event(self, signoff, note_ids=None):
         metadata = {} if note_ids is None else {'note_ids': note_ids}
@@ -57,7 +59,7 @@ class SignoffInboxNotesTests(unittest.TestCase):
                 (signoff['id'], self.owner, signoff['title'], json.dumps(metadata), '2026-11-01T00:00:00Z'))
             uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)',
                                    (self.worker.principal_id, cursor.lastrowid))
-            return cursor.lastrowid
+            return public_ids.public_id(uow.connection, public_inputs.INBOX_EVENT_KIND, str(cursor.lastrowid))
 
     def test_owner_acknowledgement_with_note_reaches_inbox_and_text_rendering(self):
         signoff = self.posted(self.worker)
@@ -199,6 +201,54 @@ class SignoffInboxNotesTests(unittest.TestCase):
         self.assertEqual(json.loads(self.stored(note_event['id'])['visibility_json'])['note_ids'], [note['id']])
         self.assertNotIn('note_ids', json.loads(self.stored(presentation['id'])['visibility_json']))
         self.assertNotIn('entries', presentation)
+
+    def test_acknowledgement_takes_the_public_id_of_its_own_note_only(self):
+        signoff = self.posted(self.worker)
+        self.assertEqual(self.respond(signoff, notes='Owner note.').status, 'ok')
+        other = self.posted(self.worker, key='other-report', form={'title': 'Other report'})
+        self.assertEqual(self.respond(other, notes='A different card.').status, 'ok')
+        event = self.item(signoff['id'])
+        short = {}
+        for key, identity in (('own', signoff['id']), ('other', other['id'])):
+            read = self.app.invoke(self.worker, 'signoffs_get', {'scope': 'global', 'signoff_id': identity})
+            self.assertEqual(read.status, 'ok', read.error)
+            with self.db.transaction() as uow:
+                short[key] = public_ids.public_id(uow.connection, 'record',
+                                                  plain(read.data)['signoff']['decision']['message_id'])
+
+        def acknowledge_with(message_id):
+            return self.app.invoke(self.worker, 'inbox_acknowledge', {'scope': 'global', 'event_ids': [event['id']],
+                'note_refs': [{'event_id': event['id'], 'message_id': message_id}]}, {'idempotency_key': new_id()})
+
+        self.assertEqual(acknowledge_with(short['other']).error['code'], 'owner_note_unread')
+        accepted = acknowledge_with(short['own'])
+        self.assertEqual(accepted.status, 'ok', accepted.error)
+
+    def test_a_received_submission_event_still_refuses_a_wrong_note(self):
+        signoff = self.posted(self.worker)
+        answer = self.respond(signoff, notes='Owner note.')
+        self.assertEqual(answer.status, 'ok', answer.error)
+        other = self.posted(self.worker, key='other-report', form={'title': 'Other report'})
+        other_answer = self.respond(other, notes='A different card.')
+        self.assertEqual(other_answer.status, 'ok', other_answer.error)
+        event = self.item(signoff['id'])
+
+        def acknowledge_with(**refs):
+            return self.app.invoke(self.worker, 'inbox_acknowledge',
+                {'scope': 'global', 'event_ids': [event['id']], **refs}, {'idempotency_key': new_id()})
+
+        def naming(result):
+            return {'note_refs': [{'event_id': event['id'],
+                                   'message_id': plain(result.data)['signoff']['decision']['message_id']}]}
+
+        first = acknowledge_with(**naming(answer))
+        self.assertEqual(first.status, 'ok', first.error)
+        self.assertEqual(acknowledge_with(**naming(other_answer)).error['code'], 'owner_note_unread')
+        for refs in ({}, naming(answer)):
+            again = acknowledge_with(**refs)
+            self.assertEqual(again.status, 'ok', again.error)
+            self.assertEqual([entry['event_id'] for entry in plain(again.data)['still_pending']],
+                             [self.stored(event['id'])['id']])
 
     def test_inbox_tool_descriptions_explain_signoff_notes_and_handling(self):
         self.assertIn("A Signoff event's entries list notes written with it in the author's own words, often a new request; "

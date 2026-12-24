@@ -121,7 +121,7 @@ class ShortTaskIdTests(unittest.TestCase):
 
     def test_a_generated_id_used_in_any_scope_is_drawn_again(self):
         # Taken in the other project, in Global (archived) and (ignoring case) by the other project's Task again.
-        draws = iter(['q7k2mp', 'vwxyzk', 'Q7K2MP', 'stuvwx'])
+        draws = iter(['q7k2mp', 'vwxyzk', 'Q7K2MP', 'stuvwx', 'rcptqz'])  # the last one is the receipt's
         with mock.patch.object(public_ids, 'generate', side_effect=lambda: next(draws)):
             task = self.create(self.first)
         self.assertEqual(task['id'], 'stuvwx')

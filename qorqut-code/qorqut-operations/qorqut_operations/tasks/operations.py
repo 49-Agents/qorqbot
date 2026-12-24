@@ -34,7 +34,7 @@ from qorqut_operations.records.references import _bound
 from qorqut_operations.records.locate import named_record_scope
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.tags.catalog import LABELS_SCHEMA, distinct_labels, label_key, plan_item_tags
-from qorqut_operations.tasks import customers, events, lifecycle, links
+from qorqut_operations.tasks import customers, events, lifecycle, links, progress
 from qorqut_operations.tasks.kinds import KIND_INPUT, normalize_arguments, project_result, public_task
 from qorqut_operations.tasks.associated import TaskAssociatedRecords
 from qorqut_operations.tasks.detail import task_views
@@ -65,7 +65,8 @@ TASK_FOLLOW = "tasks_follow"
 TASK_ENTRIES = (
     *OUTCOME_ENTRIES,
     *(CatalogEntry(name, False, "read") for name in TASK_READS),
-    *(CatalogEntry(name, True, "records") for name in TASK_MUTATIONS),
+    *(CatalogEntry(name, True, "records", proof=name not in {"tasks_comment", "tasks_config_update"})
+      for name in TASK_MUTATIONS),
     CatalogEntry(TASK_FOLLOW, False, "records"),
 )
 
@@ -217,7 +218,7 @@ class TaskOperations:
                               "note": TEXT, **comment,
                               "allow_duplicate": lifecycle.ALLOW_DUPLICATE, "owner_requested": lifecycle.OWNER_REQUESTED}, ("title",)),
             "tasks_update": ({"task_id": IDENTITY, "changes": {**schema({**TASK_FIELDS, "related_task": links.EDIT}), "minProperties": 1}, "note": TEXT, **comment,
-                              "owner_requested": lifecycle.OWNER_REQUESTED}, ("task_id", "changes")),
+                              "evidence": progress.EVIDENCE, "owner_requested": lifecycle.OWNER_REQUESTED}, ("task_id",)),
             "tasks_assign": ({"task_id": IDENTITY, "assignee_ids": ASSIGNEES}, ("task_id", "assignee_ids")),
             "tasks_comment": ({"task_id": IDENTITY, "text": BODY, **comment}, ("task_id", "text")),
             "tasks_complete": ({"task_id": IDENTITY, "status": {"enum": list(CLOSED_STATES)}, "note": TEXT, **comment,
@@ -575,6 +576,11 @@ class TaskOperations:
     def prepare(self, operation, ctx, arguments, options, uow, *, team_note=True):
         """``team_note=False`` marks a caller whose ``note`` is the action's own generated record (such as a host handoff
         message) rather than an ordinary comment, so the owner's private-channel guard does not apply to it."""
+        if operation == "tasks_update":
+            if "evidence" in arguments:
+                progress.require_proof_check(self)
+            elif "changes" not in arguments:
+                raise DomainError("validation_error", "Give changes, evidence, or both", field_errors={"changes": "required"})
         ctx = task_context(ctx, arguments, uow)
         builder = PlanBuilder(ctx, operation, arguments, operation.replace("_", " ").title(), clock=self.clock,
                               namespace=task_namespace(ctx, arguments),
@@ -867,6 +873,9 @@ class TaskOperations:
             events.record_change(uow, ctx.project_id, earlier, later, ctx.principal_id)
             if self.on_change is not None:
                 self.on_change(ctx, uow, earlier, later, carried=True)
+        if plan.operation_name == "tasks_update" and "evidence" in plan.arguments:
+            # After the changes and in their transaction: a refused change raised above, so nothing was saved.
+            return progress.record(self, ctx, identity, plain(plan.arguments["evidence"]), uow)
         result = self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
         if plan.operation_name == "tasks_delegate":
             worker_id = plan.arguments["worker_id"]

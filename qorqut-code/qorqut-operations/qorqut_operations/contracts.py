@@ -442,6 +442,8 @@ class OperationResult:
     warnings: tuple[str, ...] = ()
     configuration_revision: str | None = None
     context_refresh_required: bool | None = None
+    # The public receipt ID of a proof write (``records/receipt_ids.py``); attached to the answer, never saved with it.
+    receipt_id: str | None = None
 
     def __post_init__(self):
         if self.status not in ("ok", "signoff_required", "accepted", "error"):
@@ -456,7 +458,8 @@ class OperationResult:
 
     def to_dict(self) -> dict[str, Any]:
         result = {"request_id": self.request_id, "status": self.status}
-        for name in ("data", "signoff", "job", "error", "configuration_revision", "context_refresh_required"):
+        for name in ("data", "signoff", "job", "error", "configuration_revision", "context_refresh_required",
+                     "receipt_id"):
             value = getattr(self, name)
             if value is not None:
                 result[name] = plain(value)

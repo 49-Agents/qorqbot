@@ -390,6 +390,13 @@ class FinishedRunTests(DriverCase):
         self.passes(3)
         self.assertEqual((self.hosts.opened[-1]['text'], self.state('r3')[0]), (TAKE_UP, 'waiting'))
 
+    def test_a_source_that_does_not_ask_for_a_close_alone_keeps_its_close_and_replace(self):
+        # The Learning Applier's source is one of these: nothing is closed without a fresh conversation in its place.
+        self.hosts.close = lambda *a: self.fail('closed without a replacement')
+        self.source.closes = False
+        self.passes(3)
+        self.assertEqual((len(self.hosts.opened), self.hosts.conversations['agent-a']), (1, 'conversation-1'))
+
     def test_nothing_is_asked_about_an_agent_with_a_running_run(self):
         self.source.add('r2', 'agent-a')
         self.source.runs['r2'].update(state='running', agent_id='agent-a', attempts=1, conversation_id='conversation-1',
@@ -489,6 +496,18 @@ class HeldTests(DriverCase):
             self.pass_()
         self.assertIn('r1', logged.output[0])
         self.assertEqual(self.state('r1'), ('running', 1, 'yesterday'))
+
+
+class FullConversationTests(DriverCase):
+    def test_a_source_that_did_not_ask_for_it_keeps_a_run_whose_conversation_is_full(self):
+        self.source.add('r1', 'agent-a')
+        self.passes()
+        status = {'status': 'ok', 'state': 'ready', 'phase': 'working', 'session_id': 'conversation-1',
+                  'usage': {'tokens': 2_000_000, 'window': 1_000_000}}
+        self.hosts.handle = lambda agent_id: NS(client=NS(status=lambda: status))
+        self.hosts.close = lambda agent_id, mode: self.fail('the conversation was closed')
+        self.passes()
+        self.assertEqual(self.state('r1'), ('running', 1, 'conversation-1'))
 
 
 if __name__ == '__main__':

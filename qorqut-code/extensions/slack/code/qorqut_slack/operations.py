@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 
+from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.contracts import DomainError, FieldChange, PolicyDecision, PreviewResource, StructuredPreview, plain
@@ -145,7 +146,9 @@ class SlackSendOperations:
         builder = PlanBuilder(ctx, OPERATION, plain(args), TITLE, namespace="global", affected_scope={"kind": "global"})
         label = PreviewResource("slack_account", "personal", "Slack")
         builder.resources.append(label)
-        fields = [FieldChange("workspace", None, workspace or "(not available)"),
+        job = {"scope": "global", **frozen, "text": text, **({"thread_ts": thread_ts} if thread_ts else {})}
+        fields = [*unconfirmed_send_fields(uow, PROGRAM, job),
+                  FieldChange("workspace", None, workspace or "(not available)"),
                   FieldChange("conversation_id", None, frozen["conversation_id"]),
                   FieldChange("conversation_name", None, conversation_name or "(not available)")]
         if thread_ts:
@@ -154,7 +157,6 @@ class SlackSendOperations:
         builder.previews.append(StructuredPreview(label, tuple(fields)))
         builder.effects.append("After approval, posts exactly this text to exactly this conversation from the owner's "
                                "Slack account. Delivery and reading are not confirmed.")
-        job = {"scope": "global", **frozen, "text": text, **({"thread_ts": thread_ts} if thread_ts else {})}
         shown = (len(builder.resources), len(builder.previews), len(builder.effects))
         prepare_job(builder, uow, PROGRAM, job, programs=self.programs,
                     definition_extra={"slack_send": {"operation": OPERATION, "agent_id": ctx.principal_id}})

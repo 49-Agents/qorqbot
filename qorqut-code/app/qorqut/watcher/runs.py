@@ -12,8 +12,10 @@ it does not depend on any earlier run.
 (``native_chat/fresh_runs.py``), which starts the waiting run when no Watcher run is running and the agent is not in the
 middle of a turn. Every run starts in a fresh conversation whose first message names the run. A run ends when the Watcher
 calls ``watcher_report_send``; one whose conversation ended without that is started once more in another fresh
-conversation, then given up as ``abandoned``. The driver is the Watcher's own, so its runs neither wait for nor hold back
-the Learning Applier's.
+conversation, then given up as ``abandoned``. The conversation of a finished (``done``) run is closed once the Watcher is
+idle in it, with nothing opened after it. The compaction controller leaves the Watcher alone: a running run whose
+conversation reaches the context limit is started again in a fresh one by the driver, within the same two conversations.
+The driver is the Watcher's own, so its runs neither wait for nor hold back the Learning Applier's.
 """
 from __future__ import annotations
 
@@ -22,15 +24,19 @@ import logging
 import os
 import time
 
+from qorqut_operations.application.plans import timestamp
 from qorqut_operations.background.schedule import RoutineError, parse_cron, prev_slot
-from qorqut_operations.contracts import new_id
+from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.records import public_ids
 
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.experience.runs import zone_name as owner_zone
+from qorqut.intake_contracts import WatcherOpening
+from qorqut.management.identity import configured_ordubashy
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, moment, stamp
 
-from .schema import RUNS
+from .schema import ITEM_KINDS, RUNS
 
 LOG = logging.getLogger(__name__)
 
@@ -63,12 +69,28 @@ def cron(environ=None) -> str | None:
     return value
 
 
-def kickoff(run) -> str:
+def ordubashy(uow) -> dict:
+    """The configured Ordubashy, the recipient of the report: its agent id and name, both None while there is none."""
+    identity = configured_ordubashy(uow)
+    if identity is None:
+        return {'agent_id': None, 'name': None}
+    found = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (identity,)).fetchone()
+    return {'agent_id': identity, 'name': found['display_name'] if found else None}
+
+
+def kickoff(opening: WatcherOpening) -> str:
     """The first message of a run's fresh conversation. It starts with a tag, so Chat never shows or indexes it as something
     the owner wrote."""
-    lines = [f'Scheduled workflow: {TITLE}.', f'Run: {run["id"]}',
-             'This is a fresh conversation started for this run alone. Call watcher_run_get, then do the work in your brief, '
-             'then call watcher_report_send once. Nobody is waiting for a reply.']
+    lines = [f'Scheduled workflow: {TITLE}.',
+             'This is a fresh conversation started for this run alone. Nobody is waiting for a reply.',
+             'The opening below already holds this run, its window, the reads, the time now and Ordubashy.',
+             'run_id is for logs only: the report takes none.',
+             opening.model_dump_json(),
+             'Do the work in your brief over this window, then call watcher_report_send once, in this shape:',
+             '{"items": [{"kind": "...", "text": "...", "evidence": "..."}], "summary": "...", "idempotency_key": "..."}',
+             'Use a new idempotency_key for this report, never one from an earlier watch.',
+             f'summary is always needed (1 to 4000 characters), also when items is []. items holds 0 to 12 entries; kind is '
+             f'{", ".join(ITEM_KINDS)}; text and evidence are at most 600 characters each.']
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
 
 
@@ -106,6 +128,44 @@ class Runs:
     def window_start(uow, end: str, current: str | None = None) -> str:
         """Where a run reads from: 8 hours before its slot, whatever ran before."""
         return stamp(moment(end) - WINDOW)
+
+    # ----- the opening ------------------------------------------------------------------------------------------------
+
+    def opening(self, run) -> WatcherOpening:
+        """What a running run starts with. The run's public id is drawn here, in a short write of its own, the first time."""
+        with self.database.transaction(operation='watcher.opening') as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            run_id = public_ids.public_id(uow.connection, 'record', run['id'])
+        with self.database.read() as uow:
+            recipient = ordubashy(uow)
+            if recipient['agent_id'] is not None:
+                # Named as ``watcher_run_get`` names it: by its public id, when it has one.
+                recipient['agent_id'] = (public_ids.registered(uow.connection, recipient['agent_id'], 'record')
+                                         or recipient['agent_id'])
+            return WatcherOpening(run_id=run_id, window={'start': run['window_start'], 'end': run['window_end']},
+                                  reads=self.reads(uow, run['agent_id']), now=timestamp(self._clock), ordubashy=recipient)
+
+    def reads(self, uow, agent_id) -> list[str]:
+        """The names of the reads the live policy allows this agent at Global."""
+        application = self.runtime.application
+        ctx = application.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
+        allowed = []
+        for descriptor in application.registry.installed():
+            if descriptor.effect_kind != 'read' or 'mcp' not in descriptor.exposure:
+                continue
+            try:
+                decision = application.policy.resolve(ctx, descriptor, (), uow)
+            except DomainError:
+                continue                  # a global capability the agent does not hold
+            if decision.mode == 'allow':
+                allowed.append(descriptor.name)
+        return allowed
+
+    @staticmethod
+    def finished_conversation(conn, agent_id: str, conversation_id: str) -> bool:
+        """Whether this conversation of this agent is the one a ``done`` run was carried out in."""
+        return conn.execute(f"SELECT 1 FROM {RUNS} WHERE state='done' AND agent_id=? AND conversation_id=? LIMIT 1",
+                            (agent_id, conversation_id)).fetchone() is not None
 
     # ----- what is due ------------------------------------------------------------------------------------------------
 
@@ -156,6 +216,8 @@ class WatcherSource(RunSource):
     name = 'watcher'
     label = 'Watcher run'
     operation = 'watcher.run'
+    replaces_at_limit = True
+    closes_finished = True
 
     def __init__(self, runs: Runs):
         self.runs = runs
@@ -171,7 +233,13 @@ class WatcherSource(RunSource):
             holder = active_role_holder(conn, WATCHER_ROLE)
             if holder and holder not in found:
                 found.append(holder)
+        found += [row[0] for row in conn.execute(
+            f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='done' AND agent_id IS NOT NULL "
+            "AND conversation_id IS NOT NULL ORDER BY agent_id") if row[0] not in found]
         return found
+
+    def finished_conversation(self, conn, agent_id, conversation_id):
+        return self.runs.finished_conversation(conn, agent_id, conversation_id)
 
     def running(self, conn, agent_id):
         return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='running' AND agent_id=? ORDER BY started_at, id LIMIT 1",
@@ -193,6 +261,11 @@ class WatcherSource(RunSource):
         return {**current, **values}
 
     def mark_opened(self, uow, run, conversation_id, now):
+        current = uow.repository(RUNS).get(run['id'])
+        if current is not None and current['state'] == 'done' and not current['conversation_id']:
+            # The Watcher reported before its conversation was recorded: it is still the one to close.
+            uow.repository(RUNS).update(run['id'], {'conversation_id': conversation_id, 'seen_at': now})
+            return True
         return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
 
     def mark_seen(self, uow, run, now):
@@ -206,7 +279,7 @@ class WatcherSource(RunSource):
                                        'result_json': {'reason': reason, **({'code': code} if code else {})}})
 
     def kickoff(self, run):
-        return kickoff(run)
+        return kickoff(self.runs.opening(run))
 
     def key(self, run):
         return f'watcher:{run["id"]}:{run["attempts"]}'
@@ -221,4 +294,4 @@ class WatcherSource(RunSource):
         return True
 
 
-__all__ = ['DEFAULT', 'ENVIRONMENT', 'Runs', 'TAG', 'TITLE', 'WatcherSource', 'cron', 'kickoff', 'moment', 'stamp', 'zone_name']
+__all__ = ['DEFAULT', 'ENVIRONMENT', 'Runs', 'TAG', 'TITLE', 'WatcherSource', 'cron', 'kickoff', 'moment', 'ordubashy', 'stamp', 'zone_name']

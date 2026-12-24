@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import tempfile
 import threading
 import unittest
+from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError
 
@@ -62,11 +63,12 @@ class Chat:
         self.arbiter = NS(locks=AgentLocks())
         self.opener, self.backend = Opener(), Backend()
         self.terminal = False
+        self.managed_agent = case.lead
         self.binding = 'binding-0001'
         self.session_commands = SessionCommands(self)
 
     def _managed_session(self, principal_id, agent_id, expected_binding, *, pinned):
-        if principal_id != self.case.owner or agent_id != self.case.lead:
+        if principal_id != self.case.owner or agent_id != self.managed_agent:
             raise DomainError('forbidden', 'Agent chat is for the installation owner')
         if self.terminal:
             raise DomainError('not_managed', 'This agent runs in its terminal')
@@ -110,9 +112,43 @@ class SessionCommandTests(HandoffCase):
         self.assertTrue(result['waits_for_session'])
         self.assertEqual(result['compaction']['reason'], 'owner')
         self.assertEqual((row['reason'], row['request_json']),
-                         ('owner', {'session_id': OLD, 'asks': 1, 'note': 'Keep the launch decision.'}))
+                         ('owner', {'session_id': OLD, 'asks': 1, 'note': 'Keep the launch decision.',
+                                    'first_asked_at': row['requested_at']}))
         self.assertEqual((self.chat.opener.turned_on, self.chat.opener.wakes, self.chat.backend.wakes),
                          ([self.lead], [(self.lead, 'compact')], 1))
+
+    def watcher(self):
+        """A registered Watcher with a selected conversation, as the agent the owner is controlling."""
+        identity = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': 'Watcher'})
+            uow.repository('agent_profiles', project_id=None).insert({
+                'agent_id': identity, 'principal_id': identity, 'name': 'watcher', 'workspace': '/watcher', 'status': 'active',
+                'profile_json': {'name': 'watcher', 'status': 'active', 'role': {'id': 'watcher'}, 'runtime': 'claude-code',
+                                 'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
+            uow.connection.execute(
+                'INSERT INTO native_session_owners(agent_id,consumer_id,binding_json,generation,desired_state) VALUES(?,?,?,?,?)',
+                (identity, NEW, '{"runtime":"claude-code"}', 1, 'running'))
+        return identity
+
+    def test_compact_of_the_watcher_is_refused_for_a_finished_and_a_running_watch_and_writes_no_row(self):
+        watcher = self.watcher()
+        self.chat.managed_agent, self.chat.profile = watcher, {'agent_id': watcher, 'workspace': str(self.workspace)}
+        for watch, running in (('finished', None), ('running', NEW)):
+            with self.subTest(watch=watch):
+                self.chat.opener.running = running
+                with self.assertRaises(DomainError) as refused:
+                    self.chat.session_commands.compact(self.owner, watcher)
+                self.assertEqual((refused.exception.code, refused.exception.message), (
+                    'compaction_not_kept',
+                    'The Watcher keeps no handoff; each run starts fresh. Use New conversation to start over.'))
+        self.assertEqual(self.rows(), [])
+        self.assertEqual((self.chat.opener.turned_on, self.chat.opener.wakes, self.chat.backend.wakes), ([], [], 0))
+
+    def test_compact_of_another_agent_still_works_while_a_watcher_is_registered(self):
+        self.watcher()
+        self.assertTrue(self.compact()['started'])
+        self.assertEqual(self.waiting()['reason'], 'owner')
 
     def test_compact_note_validation_and_off_setting_refusals(self):
         for note in (12, 'x' * 2001):

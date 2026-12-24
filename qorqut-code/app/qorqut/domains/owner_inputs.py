@@ -1,4 +1,5 @@
-"""The conversation between the owner and Ordubashy: a read for the owner and Ordubashy.
+"""The conversation between the owner and Ordubashy: a read for the owner and Ordubashy. A worker reads by ID, with
+``conversation_history_get``, only the owner's messages in its own chat.
 
 ``conversation_history_search`` reads it in two ways. Without ``query`` it lists, oldest first, what the owner wrote in a
 time window or the owner's last N messages:
@@ -33,6 +34,8 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import UUID, schema, utc_clock
 from qorqut_operations.contracts import DomainError
 
+from qorqut.agents.global_scope import active_global
+from qorqut.agents.roles import WORKER_ROLES
 from qorqut.inbox.private_conversations import UNAVAILABLE
 from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.native_archive import CaptureError
@@ -95,9 +98,10 @@ SEARCH_DESCRIPTION = (
     "In both: chat_covered_from is when indexing of the owner's chat messages began; the owner's chat messages before it are "
     "not read. gaps names what could not be read. Changes nothing and marks nothing read.")
 GET_DESCRIPTION = (
-    "Only the owner and Ordubashy may call it. One message by the id conversation_history_search returned, "
-    "with its full text (up to 200000 characters). An owner message comes with followed_by. A chat reply comes with after: "
-    "the owner message it came after in that chat. Changes nothing.")
+    "One message by its id, with its full text (up to 200000 characters). The owner and Ordubashy read any message "
+    "conversation_history_search returned: an owner message comes with followed_by, and a chat reply with after, the owner "
+    "message it came after in that chat. A worker reads only what the owner wrote in that worker's own chat, by the id its "
+    "handoff opening gives, and gets the message alone. Changes nothing.")
 
 TIME = {"type": "string", "minLength": 1, "maxLength": 40}
 LIST_SCHEMA = schema({
@@ -117,6 +121,13 @@ LIST_SCHEMA = schema({
     "cursor": {"type": "string", "maxLength": 2000},
 })
 GET_SCHEMA = schema({"scope": {"const": "global"}, "id": {"type": "string", "minLength": 6, "maxLength": 200}}, ("id",))
+
+
+def reads_own_messages(connection, agent_id) -> bool:
+    """Whether this agent is a worker, which may read by ID the owner's messages in its own chat (and nothing else here)."""
+    profile = active_global(connection, agent_id)
+    return profile is not None and profile["role"]["id"] in WORKER_ROLES
+
 
 # The owner wrote these personally: a relay recorded by an agent is the agent's account of what the owner said elsewhere.
 NOTE_ROWS = """
@@ -152,6 +163,15 @@ SIDE_ROWS = {
     "owner": {"chat": "", "thread": " AND author_role='owner'", "note": ""},
     "ordubashy": {"reply": "", "thread": " AND author_role<>'owner'"},
 }
+# The channel an item id was written in, from its prefix: a note says on what it was written, and a ``reply:`` is a chat
+# reply (a search hit; the list of the owner's messages holds the owner's side only).
+CHANNEL_OF = {"chat": "chat", "reply": "reply", "thread": "thread", "task-note": "note", "signoff-note": "note",
+              "focus-note": "note"}
+
+
+def channel_of(identity):
+    """The channel an item id names, from its prefix, or ``None`` when the id is not one of the reads'."""
+    return CHANNEL_OF.get(identity.split(":", 1)[0])
 
 
 def stamp(moment: datetime) -> str:
@@ -318,11 +338,25 @@ class OwnerInputs:
                 "until": window["until"], "channels": channels, "order": "newest_first", "items": items, "more": more,
                 "searched_from": rows[0]["at"] if capped else window["since"], "chat_covered_from": covered, "gaps": gaps}
 
+    def own(self, reading, identity):
+        """One owner message in the calling worker's own chat, alone. Every other id gets one refusal, whether it exists or not."""
+        rows = reading.connection.execute(f"SELECT * FROM ({ROWS['chat']}) WHERE item=:item AND agent_id=:agent",
+                                          {"owner": reading.owner, "item": identity, "agent": reading.ctx.principal_id}).fetchall()
+        if len(rows) != 1:
+            raise DomainError("forbidden", "You may read here only the owner's messages in your own chat")
+        item = reading.item({**dict(rows[0]), "channel": "chat"}, FULL_TEXT_LIMIT)
+        if item is None:
+            raise DomainError("operation_unavailable", "The text of this message cannot be read from the archive now",
+                              details={"gaps": list(reading.gaps.values())})
+        return {key: item[key] for key in ("id", "at", "channel", "text", "chars", "truncated", "redacted")}
+
     def get(self, ctx, args, options, uow):
+        if ctx.principal_kind == "agent" and reads_own_messages(uow.connection, ctx.principal_id):
+            reading = self.caller(ctx, uow, any_agent=True)
+            if reading.ctx.principal_id != reading.coordinator:
+                return {"item": self.own(reading, args["id"])}
         reading = self.caller(ctx, uow)
-        kind = args["id"].split(":", 1)[0]
-        channel = {"chat": "chat", "reply": "reply", "thread": "thread", "task-note": "note", "signoff-note": "note",
-                   "focus-note": "note"}.get(kind)
+        channel = channel_of(args["id"])
         if channel is None:
             raise DomainError("validation_error", "id must be an item id that conversation_history_search returned")
         # A thread message of either side has an id; the other channels are read as the list reads them.
@@ -342,20 +376,34 @@ class OwnerInputs:
             item.pop("_row", None)
         return {"item": item}
 
+    def named(self, ctx, kind, source_id, uow):
+        """Where and when the owner wrote the message ``source_id``, for the coordinator's own record of it:
+        ``{at, owner, project_id, agent_id, conversation_id}``, never its text. A withdrawn message and one whose place may
+        not be read answer like one that does not exist."""
+        reading = self.caller(ctx, uow)
+        channel = {"owner_chat": "chat", "owner_thread": "thread", "owner_note": "note"}[kind]
+        rows = reading.connection.execute(f"SELECT * FROM ({ROWS[channel]}) WHERE item=:item",
+                                          {"owner": reading.owner, "item": source_id}).fetchall()
+        row = dict(rows[0]) if len(rows) == 1 else None
+        if row is None or (row["redacted"] if channel == "chat"
+                           else reading.source(row["source_type"], row["source_id"], row["project_id"]) is None):
+            raise DomainError("not_found", "This message does not exist or is not readable now")
+        return {"at": row["at"], "owner": reading.owner, "project_id": row.get("project_id"), "agent_id": row.get("agent_id"),
+                "conversation_id": row.get("conversation_id")}
+
     def addressed(self, ctx, uow, *, since, until, ids=(), limit=PAGE_LIMIT):
         """The owner's messages to the calling agent itself, oldest first: its own chat and, for the coordinator, the private
-        owner threads. The newest ``limit`` of each written in ``[since, until)``, and the ones named by ``ids`` whenever
-        they were written. Each is ``{id, at, channel, place, text, redacted}``; ``text`` is None for a possibly private
-        input and for a message that cannot be read now, so a message never drops out of the list for that. For any agent in
-        person, and for the owner, whose messages are the coordinator's. A compaction handoff answers for exactly these."""
-        reading = self.caller(ctx, uow, any_agent=True)
-        agent = reading.ctx.principal_id if reading.ctx.principal_kind == "agent" else reading.coordinator
+        owner threads and the owner's notes on cards, Tasks and focus cards. The newest ``limit`` of each written in
+        ``[since, until)``, and the ones named by ``ids`` whenever they were written. Each is
+        ``{id, at, channel, place, text, redacted}``; ``text`` is None for a possibly private input and for a message that
+        cannot be read now, so a message never drops out of the list for that. For any agent in person, and for the owner,
+        whose messages are the coordinator's. A compaction handoff answers for exactly these."""
+        reading, agent, sources = self._addressee(ctx, uow)
         window = {"since": since, "until": until, "after": (FIRST, FIRST)}
-        sources = (("chat", agent), ("thread", None)) if agent == reading.coordinator else (("chat", agent),)
         rows = {row["item"]: row for channel, owner_of in sources
                 for row in reading.rows([channel], window, limit, owner_of, newest=True)}
         for identity in ids:
-            channel = identity.split(":", 1)[0]
+            channel = channel_of(identity)
             if identity in rows or channel not in dict(sources):
                 continue
             own = " AND agent_id=:agent" if channel == "chat" and agent != reading.coordinator else ""
@@ -364,6 +412,31 @@ class OwnerInputs:
             if len(found) == 1:
                 rows[identity] = {**dict(found[0]), "channel": channel}
         return [reading.message(row) for row in sorted(rows.values(), key=lambda row: (row["at"], row["item"]))]
+
+    def unlisted(self, ctx, uow, *, since, until, listed):
+        """The owner's messages to the calling agent written in ``[since, until)`` that are not among the ids ``listed``:
+        ``{channel, count, first, last}`` for each channel of ``addressed`` that has any, ``first`` and ``last`` being their
+        times. Counted in the database; no text is read."""
+        reading, agent, sources = self._addressee(ctx, uow)
+        found = []
+        for channel, owner_of in sources:
+            own = " AND agent_id=:agent" if owner_of else ""
+            row = reading.connection.execute(
+                f"SELECT count(*) AS count, min(at) AS first, max(at) AS last FROM ({ROWS[channel]}) "
+                f"WHERE at>=:since AND at<:until AND item NOT IN (SELECT value FROM json_each(:listed)){own}",
+                {"owner": reading.owner, "since": since, "until": until, "listed": json.dumps(list(listed)), "agent": owner_of}).fetchone()
+            if row["count"]:
+                found.append({"channel": channel, **dict(row)})
+        return found
+
+    def _addressee(self, ctx, uow):
+        """``(reading, agent, sources)``: whose messages are the caller's own, and each channel they are written in with the
+        agent whose chat it is."""
+        reading = self.caller(ctx, uow, any_agent=True)
+        agent = reading.ctx.principal_id if reading.ctx.principal_kind == "agent" else reading.coordinator
+        sources = ((("chat", agent), ("thread", None), ("note", None)) if agent == reading.coordinator
+                   else (("chat", agent),))
+        return reading, agent, sources
 
     # ----- the period ------------------------------------------------------------------------------------------------
 

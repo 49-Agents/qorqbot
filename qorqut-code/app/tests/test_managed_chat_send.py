@@ -32,8 +32,8 @@ from qorqut.native_archive import CaptureError
 from qorqut.native_chat import arbiter as arbiter_module, chat as chat_module, commands, nudges, schema, store
 from qorqut.native_chat.arbiter import AgentLocks, InputArbiter
 from qorqut.native_chat.chat import MANAGED_FIELDS, NativeChat
-from qorqut.native_chat.contracts import InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS
-from qorqut.native_chat.probe import SessionProbe
+from qorqut.native_chat.contracts import InputRequest, InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS, TYPE_CHAT
+from qorqut.native_chat.probe import Observation, SessionProbe
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
 from qorqut.storage.host_writers import ManagedHostWriters
@@ -615,6 +615,68 @@ class SessionViewTests(ChatCase):
         self.assertEqual((data["managed"]["phase"], data["managed"]["activity"], data["managed"]["can_stop"]),
                          ("working", "Reading a file", True))
         self.assertEqual(self.chat.events(OWNER, AGENT, latest), ([], latest))
+
+    def test_current_and_ahead_cursors_still_check_the_owner_but_never_read_the_queue(self):
+        self.open()
+        latest = store.revision(self.db.connection, AGENT)
+        statements = []
+        self.db.connection.set_trace_callback(statements.append)
+        self.addCleanup(self.db.connection.set_trace_callback, None)
+        with mock.patch.object(self.managed, "snapshot") as snapshot:
+            for cursor in (latest, latest + 1):
+                with self.assertRaises(DomainError) as refused:
+                    self.chat.events("not-owner", AGENT, cursor)
+                self.assertEqual(refused.exception.code, "forbidden")
+                self.assertEqual(self.chat.events(OWNER, AGENT, cursor), ([], latest))
+            snapshot.assert_not_called()
+        self.assertEqual([sql for sql in statements if "native_inputs" in sql], [])
+
+    def queue_for_another_agent(self):
+        other = Observation("agent-2", "claude-code", "claude", "other", None, 42, "99", "managed", "host:1:1")
+        request = InputRequest(other.agent_id, TYPE_CHAT, "other-key", "hello", wait=True, principal_id=OWNER)
+        with self.db.transaction() as uow:
+            session = store.create_session(uow.connection, other, "2026-11-20T10:00:00.000000Z")
+            store.insert_input(uow.connection, session, request, store.request_hash(request), state=STATE_WAITING)
+
+    def test_a_changed_event_counts_only_this_agents_waiting_inputs_in_the_revision_read(self):
+        pin = self.open()
+        conn = self.db.connection
+        self.assertTrue(store.claim_input(conn, store.waiting_inputs(conn, AGENT)[0]))
+        for key in ("key-next-1", "key-next-2"):
+            self.chat.send(OWNER, AGENT, "next", key, pin)
+        self.queue_for_another_agent()
+        latest = store.revision(conn, AGENT)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        self.addCleanup(conn.set_trace_callback, None)
+        with mock.patch.object(self.chat, "_terminals", return_value=True), mock.patch.object(self.db, "read", wraps=self.db.read) as read:
+            events, cursor = self.chat.events(OWNER, AGENT, latest - 1)
+            read.assert_called_once()
+        self.assertEqual(cursor, latest)
+        self.assertEqual(events, [{"cursor": latest, "kind": "changed", "data": {
+            "revision": latest, "newest_sequence": 0, "waiting": 2}}])
+        queue_reads = [sql for sql in statements if "native_inputs" in sql]
+        self.assertEqual(len(queue_reads), 1)
+        self.assertIn("COUNT(*)", queue_reads[0].upper())
+
+    def test_the_observer_only_needs_to_know_whether_this_agent_has_waiting_inputs(self):
+        self.open()
+        self.queue_for_another_agent()
+        conn = self.db.connection
+        first, = store.waiting_inputs(conn, AGENT)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        self.addCleanup(conn.set_trace_callback, None)
+        with mock.patch.object(self.arbiter, "dispatch") as dispatch:
+            self.backend.observe(self.profile())
+            dispatch.assert_called_once_with(AGENT)
+            self.assertTrue(store.claim_input(conn, first))
+            self.backend.observe(self.profile())
+            dispatch.assert_called_once_with(AGENT)
+        queue_reads = [sql for sql in statements if "FROM native_inputs" in sql and "state='waiting'" in sql]
+        self.assertEqual(len(queue_reads), 2)
+        for sql in queue_reads:
+            self.assertIn("EXISTS", sql.upper())
 
 # ===== the conversation before a compaction ======================================================================================
 

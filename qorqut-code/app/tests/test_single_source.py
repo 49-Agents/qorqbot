@@ -85,7 +85,7 @@ class Fixture(unittest.TestCase):
         self.tasks.on_change = TaskClosure(self.attention, self.cards, reminders)
         RecordsHealth(clock=lambda: NOW).register(self.registry).bind(self.attention, self.cards)
         # Tables and the CRM; a table write queues the job that publishes its version, which never runs here.
-        programs = ProgramRegistry()
+        programs = self.programs = ProgramRegistry()
         programs.register(Program('tables.global-version', 1, schema({'version_id': UUID}, ('version_id',)), noop,
                                   scope_kinds=('global',)))
         programs.bind_authority(NS(worker_id=lambda kind, uow: self.lead, require_worker=noop))

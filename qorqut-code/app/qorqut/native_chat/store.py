@@ -400,6 +400,20 @@ def waiting_inputs(conn, agent_id: str) -> list[dict]:
     return rows(conn.execute("SELECT * FROM native_inputs WHERE agent_id=? AND state='waiting' ORDER BY sequence", (agent_id,)))
 
 
+def waiting_input_count(conn, agent_id: str) -> int:
+    return conn.execute("SELECT COUNT(*) FROM native_inputs WHERE agent_id=? AND state='waiting'", (agent_id,)).fetchone()[0]
+
+
+def has_waiting_inputs(conn, agent_id: str) -> bool:
+    return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM native_inputs WHERE agent_id=? AND state='waiting')", (agent_id,)).fetchone()[0])
+
+
+def owner_input_pending(conn, agent_id: str) -> bool:
+    """Whether a message of the owner to this agent may still get its turn: waiting to be typed, or being typed now."""
+    return conn.execute("SELECT 1 FROM native_inputs WHERE agent_id=? AND origin=? AND state IN (?,?) LIMIT 1",
+                        (agent_id, ORIGIN_OWNER, STATE_WAITING, STATE_SUBMITTING)).fetchone() is not None
+
+
 def waiting_agents(conn) -> list[str]:
     """Every agent with a waiting input, whether or not the backend observes it."""
     return [row[0] for row in conn.execute("SELECT DISTINCT agent_id FROM native_inputs WHERE state='waiting' ORDER BY agent_id")]

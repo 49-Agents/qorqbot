@@ -49,6 +49,36 @@ remain in `data`. If all entries returned but some need approval or async work,
 the outer status is `ok` with a warning and `all_ok: false`. Always inspect child
 statuses: outer `ok` alone does not mean all requested effects have been applied.
 
+The MCP text begins with an ordered `operation_statuses` index. Match each `id`
+to the submitted operation. `succeeded`, `failed`, and `not_run` distinguish
+returned calls from skipped calls. An `error_code` names a refusal or stop
+reason where available. `signoff_required` and `accepted` remain distinct from
+success. A failed or unsettled browser command also exposes `browser_outcome`
+before its output. This reports the action, not the transport: a successful
+envelope can carry a failed or uncertain command. Inspect `stopped` and
+completed commands before continuing. Dispatch and stop/continue behavior
+are unchanged.
+
+`uncertain` means the action may already have happened, including if dispatch
+returned no trustworthy receipt. Inspect the page before repeating a browser
+command. For durable writes, verify the effect before any same-key retry.
+An ordinary validation or authorization refusal is not uncertain.
+
+An `inbox_acknowledge` row includes the counts of acknowledged, still-pending
+and unavailable events. `incomplete` in this index does not change the API
+status. A still-pending owner response needs its submission handled, not
+another acknowledgment.
+
+When an incomplete batch would exceed 9,500 characters of MCP error text,
+the text includes `result_cut` and marks shortened entries `detail_omitted`.
+The full per-operation results, subject to their usual individual limits,
+are in MCP `structuredContent`. The text keeps the full status index and
+prioritizes receipts over verbose data. If details are unavailable in a
+text-only client, verify the record or use a narrower read. Do not repeat
+a successful write to recover missing details.
+If a shortened Task read has `timeline_omitted`, use `timeline_get` on the
+affected Task and its ancestors; another Task read may report unchanged.
+
 For example, known independent work can be submitted as:
 
 ```json

@@ -217,6 +217,7 @@ def apply_records(ctx, plan, uow):
     The engine's own ``append_context_review`` effect (a review decision, its commit time allocated here) is written
     directly. Every other effect is first offered to the domain's ``apply_effect`` hook (a returned sequence means the
     domain wrote it); otherwise it is the generic insert/update/delete with revision CAS against the prepared target."""
+    from qorqut_operations.signoffs.dependencies import note_write
     from qorqut_operations.tasks.outcomes import check_task_write, guard_plan
     guard_plan(ctx, plan, uow)
     hooks = uow.database.assembly.record_hooks
@@ -239,6 +240,9 @@ def apply_records(ctx, plan, uow):
             result.append(repository.insert(values))
             continue
         check_task_write(uow, change)
+        # Clauses may wait on a Task or an outcome: read it around the write to see whether this write ends it.
+        waited = {"tasks": "task", "task_outcomes": "outcome"}.get(table) if change.action != "insert" else None
+        previous = repository.get(key) if waited else None
         applied = hooks.apply_effect(ctx, plan, change, uow, repository, key, values)
         if applied is not None:
             result.extend(applied)
@@ -255,6 +259,8 @@ def apply_records(ctx, plan, uow):
             hooks.record_applied(uow, plan, table, result[-1], None)
         else:
             raise DomainError("invalid_plan", "Unrecognized prepared record action")
+        if previous is not None:
+            note_write(uow, waited, change.resource.resource_id, previous, repository.get(key))
     return result
 
 

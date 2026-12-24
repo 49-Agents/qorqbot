@@ -92,7 +92,7 @@ class ExtensionTools:
         common = dict(effect_kind="compound", supports_signoff=True, signoff_category="internal_change",
                       scope_kinds=frozenset({"global"}), exposure=frozenset({"mcp"}),
                       resolve_namespace=lambda ctx, args: "global", global_capability="read_global_context",
-                      apply=self.apply, validate_targets=self.validate_targets, takes_revision=False)
+                      apply=self.apply, validate_targets=self.validate_targets, takes_revision=False, proof=True)
         self.app.registry.register(OperationDescriptor(INSTALL_TOOL, ARGUMENTS, description=INSTALL_DESCRIPTION,
                                                        prepare=self.prepare_install, **common))
         self.app.registry.register(OperationDescriptor(REMOVE_TOOL, ARGUMENTS, description=REMOVE_DESCRIPTION,

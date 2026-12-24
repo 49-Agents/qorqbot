@@ -14,9 +14,12 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, utc_clock
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import DomainError, OperationResult, plain
 from qorqut_operations.documents.materials import FILTERS as MATERIAL_FILTERS, MATERIAL_TYPES, RAW_KINDS, TAGS, classification, matches
 from qorqut_operations.relationships import ReviewEdit
+from qorqut_operations.relationships.edges import endpoints, related_rows
+from qorqut_operations.relationships.relocation import current_place
+from qorqut_operations.tasks.outcomes import open_outcome_warnings
 
 ROLES = {
     "manages": ("Manages", "Managed by"),
@@ -137,8 +140,19 @@ class RecordArchive:
         return builder.build()
 
     def apply(self, ctx, plan, uow):
+        item = plain(plan.arguments["item"])
+        # Only an archive that changes something closes the record; a Task item keeps its own refusal instead.
+        closing = (plan.arguments["archived"] and item["type"] != "task"
+                   and not self.items.resolve(ctx, item, uow)["archived"])
         if plan.arguments["item"]["type"] == "table":
             self.items.application.registry.get("tables_update").apply(ctx, plan, uow)
         else:
             apply_records(ctx, plan, uow)
-        return {"item": self.items.resolve(ctx, plain(plan.arguments["item"]), uow)}
+        data = {"item": self.items.resolve(ctx, item, uow)}
+        related = []
+        if closing:
+            for end in ("source", "target"):
+                for edge in related_rows(uow, ctx.project_id, **{end: item}):
+                    related.extend((current_place(uow, "task", ctx.project_id, other["id"]), other["id"])
+                                   for other in endpoints(edge) if other["type"] == "task")
+        return OperationResult.ok(data, warnings=open_outcome_warnings(self.items.application, ctx, related, uow))

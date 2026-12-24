@@ -211,7 +211,7 @@ class NativeBackend:
                 if step.more:
                     self.wake()
             with labelled(self.database, 'native_chat.service.observe'), self.database.read() as uow:
-                waiting = bool(store.waiting_inputs(uow.connection, profile["agent_id"]))
+                waiting = store.has_waiting_inputs(uow.connection, agent_id)
             if waiting:
                 self.arbiter.dispatch(profile["agent_id"])
 

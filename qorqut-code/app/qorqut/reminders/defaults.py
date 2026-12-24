@@ -19,6 +19,7 @@ from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
+from qorqut.agents.roles import is_watcher
 from qorqut.management.identity import is_active_installation_owner
 from . import timing
 from .service import CREATE, savepoint
@@ -84,6 +85,8 @@ class BrowserCleanupDefaults:
             role = (profile.get("role") or {}).get("id")
             if role == LEARNING_APPLIER_ROLE:
                 continue      # the Overseer has no browser and no reminder tools: a cleanup reminder would only pile up
+            if is_watcher(uow.connection, row["agent_id"]):
+                continue      # the Watcher receives nothing: a reminder for it is refused
             coordinator = role == ORDUBASHY_ROLE
             try:
                 with savepoint(uow, "browser_cleanup_default"):

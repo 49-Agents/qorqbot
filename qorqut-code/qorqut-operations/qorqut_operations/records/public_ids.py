@@ -97,7 +97,9 @@ def registered(connection, value, kind_hint=None):
         row = connection.execute("SELECT id FROM public_ids WHERE kind=? AND target=?", (kind_hint, value)).fetchone()
         if row is not None:
             return row[0]
-    row = connection.execute("SELECT id FROM public_ids WHERE target=? ORDER BY created_at, id LIMIT 1", (value,)).fetchone()
+    # A ``receipt`` ID names a receipt, not the record that shares its target (an applied Signoff's).
+    row = connection.execute("SELECT id FROM public_ids WHERE target=? AND kind<>'receipt' ORDER BY created_at, id LIMIT 1",
+                             (value,)).fetchone()
     return None if row is None else row[0]
 
 
@@ -148,7 +150,7 @@ def resolve(connection, value):
     row = connection.execute("SELECT id FROM tasks WHERE id = ? COLLATE NOCASE", (value,)).fetchone()
     if row is not None:
         return "task", row[0]
-    row = connection.execute("SELECT kind,target FROM public_ids WHERE target = ?", (value,)).fetchone()
+    row = connection.execute("SELECT kind,target FROM public_ids WHERE target = ? AND kind<>'receipt'", (value,)).fetchone()
     return None if row is None else (row[0], row[1])
 
 

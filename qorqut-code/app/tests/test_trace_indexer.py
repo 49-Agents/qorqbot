@@ -280,6 +280,53 @@ class IncrementalTests(IndexerCase):
         self.assertEqual((reply["full"], json.loads(reply["refs_json"])["final"]), (1, True))
         self.assertEqual(len(self.instance.events(f"conversation_id='{CONV}'")), 3)
 
+    def made_with(self, where):
+        keys = ("model", "effort", "provider", "account")
+        return [tuple(json.loads(event["refs_json"]).get(key) for key in keys) for event in self.instance.events(where)]
+
+    def test_claude_events_say_what_made_them_through_a_change_of_account_and_effort(self):
+        records = Records(self.instance.workspace)
+
+        def client(account, provider="anthropic"):
+            return [{"type": "session-owner", "sessionId": CONV, "accountUuid": account, "via": "login"},
+                    {"type": "api-request-route", "sessionId": CONV, "provider": provider, "credential": "login"}]
+
+        self.instance.write(CONV, [*client("account-1"), records.user("Run it", 2), {**records.use("c1", 3), "effort": "high"}])
+        self.instance.capture(CONV)
+        self.instance.indexer.step()
+        first = ("claude", "high", "anthropic", "account-1")
+        self.assertEqual(self.made_with("kind='tool_call'"), [first])
+        # the result arrives in a later step, and the account changes after it
+        self.instance.write(CONV, [records.result("c1", 5), {**records.use("c2", 6), "effort": "high"}, records.result("c2", 7),
+                                   *client("account-2"), {**records.use("c3", 8), "effort": "medium"}, records.result("c3", 9),
+                                   *client("account-2", "unrecorded"),
+                                   {**records.assistant([{"type": "text", "text": "Done"}], 10), "effort": "medium"}])
+        self.instance.capture(CONV)
+        self.instance.indexer.step()
+        self.assertEqual(self.made_with("kind='tool_call'"), [first, first, ("claude", "medium", "anthropic", "account-2")])
+        self.assertEqual(self.made_with("kind='assistant_text'"), [("claude", "medium", None, "account-2")])
+        self.assertEqual(self.made_with("kind='owner_message'"), [(None,) * 4])
+
+    def test_codex_events_take_model_and_effort_from_their_turn(self):
+        def command(second, turn):
+            return {"type": "event_msg", "timestamp": stamp(second), "payload": {
+                "type": "item_completed", "turn_id": turn, "started_at_ms": 1796299200000 + second * 1000,
+                "completed_at_ms": 1796299200000 + second * 1000,
+                "item": {"type": "CommandExecution", "id": f"call-{second}", "command": "ls", "exit_code": 0}}}
+
+        def turn(second, name, effort):
+            return {"type": "turn_context", "timestamp": stamp(second), "payload": {"turn_id": name, "model": "gpt", "effort": effort}}
+
+        self.instance.write(CODEX, [{"type": "session_meta", "timestamp": stamp(1), "payload": {
+            "id": CODEX, "cwd": str(self.instance.workspace), "model_provider": "openai"}}, turn(2, "t1", "low"), command(3, "t1")])
+        self.instance.capture(CODEX, "codex")
+        self.instance.drain()
+        self.instance.write(CODEX, [command(4, "t1"), turn(5, "t2", "high"), command(6, "t2")])
+        self.instance.capture(CODEX, "codex")
+        self.instance.drain()
+        self.assertEqual(self.made_with("kind='tool_call'"),
+                         [("gpt", "low", "openai", None), ("gpt", "low", "openai", None), ("gpt", "high", "openai", None)])
+
     def test_every_event_can_be_read_back_from_its_source(self):
         self.basic()
         self.instance.indexer.step()

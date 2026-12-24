@@ -7,6 +7,8 @@ import logging
 import threading
 
 from qorqut_operations.contracts import DomainError
+from qorqut.agents.global_scope import active_role_holders
+from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import TABLE
 
@@ -20,6 +22,8 @@ CLEAR_NOTICE = ("<qorqut-clear-notice>\nThe owner cleared your conversation. Thi
 COMPACTION_OFF = ("compaction_off", "Qorqbot’s compaction is turned off on this installation.")
 COMPACTION_RUNNING = ("compaction_running", "A compaction is under way. Try again when it finishes.")
 REASONS = ("context", "owner")
+WATCHER_NOT_KEPT = ("compaction_not_kept",
+                    "The Watcher keeps no handoff; each run starts fresh. Use New conversation to start over.")
 
 
 class SessionCommands:
@@ -34,11 +38,22 @@ class SessionCommands:
         chat = self.chat
         with chat.arbiter.locks(agent_id):
             profile, _ = chat._managed_session(principal_id, agent_id, expected_binding, pinned=False)
+            with chat.database.read() as uow:
+                if agent_id in active_role_holders(uow.connection, WATCHER_ROLE):
+                    raise DomainError(*WATCHER_NOT_KEPT)
             controller = getattr(chat.runtime, "compaction", None)
             handoff = getattr(chat.runtime, "compaction_handoff", None)
             if controller is None or not getattr(controller, "enabled", False) or handoff is None:
                 raise DomainError(*COMPACTION_OFF)
             note = self._note(note)
+            if self._blocked(agent_id):
+                # No handoff is asked for: the request ends the block, with the owner's note in the opening.
+                chat.opener.turn_on(agent_id)
+                started = controller.exit_block(profile, note=note, wait=False)
+                with chat.database.read() as uow:
+                    waiting, _ = handoff.rows(uow, agent_id)
+                chat.backend.wake()
+                return {"compaction": waiting and self._compaction_view(waiting), "started": started, "waits_for_session": False}
             with chat.database.read() as uow:
                 waiting, _ = handoff.rows(uow, agent_id)
                 if waiting is not None and waiting["reason"] in REASONS:
@@ -75,6 +90,10 @@ class SessionCommands:
         return {"compaction": self._compaction_view(row), "started": True,
                 "waits_for_session": waits_for_session}
 
+    def _blocked(self, agent_id) -> bool:
+        blocked = getattr(getattr(self.chat.runtime, "compaction", None), "blocked", None)
+        return blocked is not None and blocked(agent_id)
+
     def clear(self, principal_id, agent_id, key, expected_binding=None) -> dict:
         with self._clear_guard(agent_id):
             return self._clear_once(principal_id, agent_id, key, expected_binding)
@@ -105,8 +124,12 @@ class SessionCommands:
             profile, _ = chat._managed_session(principal_id, agent_id, expected_binding, pinned=False)
             with chat.database.read() as uow:
                 waiting, _ = handoff.rows(uow, agent_id)
-                if (waiting is not None and waiting["reason"] in REASONS) or compaction_opening.waiting(profile["workspace"], None):
-                    raise DomainError(*COMPACTION_RUNNING)
+            # A blocked agent may hold what an attempt that never started left behind; /clear ends the block over it.
+            stuck = self._blocked(agent_id) and not chat.runtime.compaction.replacing(agent_id)
+            if stuck and waiting is not None:
+                compaction_opening.abandon(profile["workspace"], waiting["id"])
+            elif (waiting is not None and waiting["reason"] in REASONS) or compaction_opening.waiting(profile["workspace"], None):
+                raise DomainError(*COMPACTION_RUNNING)
 
             with chat.database.read() as uow:
                 chosen = selection.selected(uow.connection, agent_id)
@@ -122,6 +145,8 @@ class SessionCommands:
         with chat.database.transaction(operation="native_chat.session_command.clear") as uow:
             chat.runtime.application.ensure_writes_open(uow)
             row = handoff.cleared(uow, agent_id, key, closed, fresh)
+            if handoff.release(uow, agent_id):
+                handoff.mark(uow, row["id"], attempt={"session": fresh})
             store.bump(uow.connection, agent_id)
         chat.backend.wake()
         return {"cleared": {"id": row["id"], "closed": closed, "session": fresh}}

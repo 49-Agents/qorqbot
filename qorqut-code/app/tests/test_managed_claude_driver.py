@@ -794,7 +794,7 @@ class InterruptTests(DriverCase):
 
 
 class AccountLabelTests(DriverCase):
-    """A failed run is labelled ``usage_limit`` or ``sign_in`` from what the CLI reports. The first record is what Claude Code
+    """A failed run is labelled ``usage_limit``, ``sign_in`` or ``context_full`` from what the CLI reports. The first record is what Claude Code
     2.1.329 really wrote with no sign-in (run in an empty configuration folder); the usage-limit ones have the fields the CLI's own
     schema names and that past agent transcripts hold (``error: rate_limit``, ``apiErrorParams.rate_limit_info``)."""
 
@@ -818,6 +818,14 @@ class AccountLabelTests(DriverCase):
         finished = self.failed_run(session, recorder, {"error": "authentication_failed"})
         self.assertEqual((finished["status"], finished["error_kind"]), ("error", "sign_in"))
         self.assertNotIn("resets_at", finished)
+        session.close()
+
+    def test_a_prompt_that_is_too_long_is_a_full_context(self):
+        session, recorder = self.make()
+        session.start()
+        finished = self.failed_run(session, recorder, {"error": "invalid_request"}, result="API Error: 400",
+                                   terminal_reason="prompt_too_long")
+        self.assertEqual((finished["status"], finished["error_kind"]), ("error", "context_full"))
         session.close()
 
     def test_a_usage_limit_carries_the_reset_time_from_the_clients_own_record(self):

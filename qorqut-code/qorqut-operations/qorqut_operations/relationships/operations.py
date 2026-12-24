@@ -19,7 +19,7 @@ from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.plans import (PAGE, UUID, PlanBuilder, apply_records, page, require_revision, rows, schema,
                                                  utc_clock)
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import DomainError, OperationResult, new_id, plain
 from qorqut_operations.items import UNAVAILABLE, ItemResolver
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 from qorqut_operations.relationships.edges import (CONTEXT, ROLE, edge_values, edge_view, endpoints, related_rows)
@@ -27,6 +27,7 @@ from qorqut_operations.relationships.ports import RelationshipPorts
 from qorqut_operations.relationships.reviews import ContextReviews
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.relationships.relocation import DOCUMENT_ENDS, current_place
+from qorqut_operations.tasks.outcomes import open_outcome_warnings
 from qorqut_operations.tasks.relocation import proven_journey
 from qorqut_operations.tasks.scope import task_context, task_namespace
 
@@ -52,7 +53,8 @@ RELATIONSHIP_MUTATIONS = ("relationships_create", "relationships_update", "relat
 # The deployed v1 catalog lines of the operations installed here, review operations included (unchanged).
 RELATIONSHIP_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in (*RELATIONSHIP_READS, "context_reviews_list", "context_reviews_history")),
-    *(CatalogEntry(name, True, "records") for name in (*RELATIONSHIP_MUTATIONS, "context_review", "context_review_reopen")),
+    *(CatalogEntry(name, True, "records", proof=True) for name in RELATIONSHIP_MUTATIONS),
+    *(CatalogEntry(name, True, "records") for name in ("context_review", "context_review_reopen")),
 )
 
 
@@ -322,7 +324,15 @@ class RelationshipOperations:
 
     def apply(self, ctx, plan, uow):
         ctx = task_context(ctx, plan.arguments, uow)
-        apply_records(ctx, plan, uow)
         identity = next(change.resource.resource_id for change in plan.changes if change.resource.resource_type == "relationships")
-        row = uow.repository("relationships", project_id=ctx.project_id).get(identity)
-        return {"relationship": self.visible_edge(ctx, row, uow)} if row else {"removed_id": identity}
+        edges = uow.repository("relationships", project_id=ctx.project_id)
+        before = edges.get(identity)
+        apply_records(ctx, plan, uow)
+        row = edges.get(identity)
+        data = {"relationship": self.visible_edge(ctx, row, uow)} if row else {"removed_id": identity}
+        closed = []
+        if before:  # a removal closes both ends; an update closes only the ends it replaced
+            kept = endpoints(row) if row else (None, None)
+            closed = [(current_place(uow, "task", ctx.project_id, old["id"]), old["id"])
+                      for old, new in zip(endpoints(before), kept) if old["type"] == "task" and old != new]
+        return OperationResult.ok(data, warnings=open_outcome_warnings(self.items.application, ctx, closed, uow))

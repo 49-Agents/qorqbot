@@ -3,7 +3,9 @@ import copy
 import json
 import unittest
 
-from qorqut.transport.mcp_presentation import present, serialize
+import yaml
+
+from qorqut.transport.mcp_presentation import bound, internal_ids, named, present, serialize
 
 
 BODY = 'b' * 900
@@ -47,9 +49,100 @@ class InboxCompactRowTests(unittest.TestCase):
         self.assertNotIn('project_slug', shown)
         self.assertNotIn('visibility_json', shown)
 
+    def test_submission_state_and_note_flag_are_only_the_authorized_fields(self):
+        for status in ('pending', 'processing', 'blocked', 'handled', 'unavailable'):
+            with self.subTest(status=status):
+                row = event(source_type='signoffs', submission_id='submission-1', submission_status=status,
+                            response_note_id='not-a-receipt', submission_schema_version=1)
+                compact = self.rows(row)['data']['items'][0]
+                self.assertEqual((compact['submission_id'], compact['submission_status']), ('submission-1', status))
+                self.assertNotIn('has_owner_note', compact)
+                self.assertNotIn('response_note_id', compact)
+                self.assertNotIn('submission_schema_version', compact)
+
+    def test_new_mail_in_compact_and_text_is_a_header_index_not_a_payload(self):
+        mailbox = {'address': 'me@example.org', 'count': 2, 'messages': [
+            {'sender': 'Sender', 'subject': '', 'body': 'not in the index'}]}
+        mail = {'count': 3, 'shown': 1, 'more': 2, 'mailboxes': [mailbox,
+                {'address': 'other@example.org', 'count': 1, 'messages': []}], 'payload': 'not in the index'}
+        item = event(source_type='mail_arrivals', event_type='new_mail', mail=mail)
+        value = {'status': 'ok', 'data': {'items': [item]}}
+        before = copy.deepcopy(value)
+        for detail in ('compact', 'text'):
+            wire = serialize(present('inbox_list', value, detail))
+            shown = yaml.safe_load(wire)['data']['items'][0]
+            self.assertEqual(shown['mail'], {'count': 3, 'shown': 1, 'more': 2, 'mailboxes': [
+                {'address': 'me@example.org', 'count': 2, 'messages': [{'sender': 'Sender', 'subject': ''}]},
+                {'address': 'other@example.org', 'count': 1, 'messages': []}]})
+            self.assertNotIn('not in the index', wire)
+        self.assertEqual(present('inbox_list', value, 'full'), before)
+        self.assertNotIn('mail', self.rows(event(mail=mail))['data']['items'][0])
+
+    def test_submission_facts_are_kept_and_never_added(self):
+        facts = {'submission_id': 'submission-1', 'submission_status': 'pending', 'has_owner_note': True, 'outcome_decision': {'outcome_id': 'outcome-1'}}
+        submitted, ordinary = self.rows(event(source_type='signoffs', **facts), event())['data']['items']
+        self.assertEqual({key: submitted[key] for key in facts}, facts)
+        self.assertFalse(set(facts) & set(ordinary))
+
     def test_page_cursor_survives_the_compact_row(self):
         value = {'status': 'ok', 'data': {'items': [event()], 'next_cursor': 20}}
         self.assertEqual(present('inbox_list', value)['data']['next_cursor'], 20)
+
+    def test_the_cut_cursor_never_skips_the_unseen_tail(self):
+        data = [event(id=i, message=message(is_owner=True, body='x' * 6800)) for i in range(1, 21)]
+        for domain_cursor in (None, 20):
+            for detail in ('compact', 'text'):
+                raw = {'status': 'ok', 'data': {'items': data, 'next_cursor': domain_cursor}}
+                page = present('inbox_list', raw, detail)
+                view, notice = bound(page, operation='inbox_list', narrowing=('limit',))
+                ids = [row['id'] for row in view['data']['items']]
+                self.assertLess(len(ids), len(data))
+                self.assertEqual(view['data']['next_cursor'], ids[-1])
+                self.assertEqual(notice['retry'], {'limit': len(ids)})
+                continued = [row['id'] for row in data if row['id'] > view['data']['next_cursor']]
+                self.assertEqual(ids + continued, list(range(1, 21)))
+                self.assertEqual(raw['data']['next_cursor'], domain_cursor)
+
+    def test_truncated_headers_keep_accurate_counts_and_addressable_recovery(self):
+        # The JSON-encoded non-ASCII samples hit the wire limit in one event.
+        boxes = [{'address': str(i), 'count': 10, 'messages': [
+            {'sender': '名' * 120, 'subject': '題' * 200} for _ in range(10)]} for i in (1, 2)]
+        mail = {'count': 20, 'shown': 20, 'more': 0, 'mailboxes': boxes}
+        raw = {'status': 'ok', 'data': {'items': [event(id=25, source_type='mail_arrivals',
+            event_type='new_mail', mail=mail)], 'next_cursor': 25}}
+        page = present('inbox_list', raw)
+        view, notice = bound(page, operation='inbox_list', narrowing=('limit',), budget=10000)
+        index = view['data']['items'][0]['mail']
+        visible = sum(len(box['messages']) for box in index['mailboxes'])
+        self.assertLess(visible, 20)
+        self.assertEqual((index['shown'], index['more']), (visible, 20 - visible))
+        self.assertEqual(index['read'], {'operation': 'inbox_list',
+                                        'arguments': {'after': 24, 'limit': 1, 'response_detail': 'text'}})
+        self.assertEqual(view['data']['next_cursor'], 25)
+        self.assertNotIn('retry', notice)
+        self.assertIn('authorized mailbox', notice['note'])
+        self.assertIn('standalone', notice['note'])
+        reread = present('inbox_list', raw, index['read']['arguments']['response_detail'])
+        text, cut = bound(reread, operation='inbox_list', narrowing=('limit',), budget=10000)
+        self.assertIsNone(cut)
+        self.assertEqual(yaml.safe_load(serialize(text))['data']['items'][0]['mail'], mail)
+        self.assertEqual(page['data']['items'][0]['mail']['shown'], 20)
+
+    def test_uuid_like_mail_header_is_not_a_record_id(self):
+        uuid_text = '3b4c5d6e-0000-4000-8000-000000000012'
+        source_id = '4c5d6e7f-0000-4000-8000-000000000013'
+        mail = {'count': 1, 'mailboxes': [{'address': 'owner@example.test', 'count': 1,
+            'messages': [{'sender': 'Sender', 'subject': uuid_text}]}]}
+        row = event(source_type='mail_arrivals', event_type='new_mail', source_id=source_id, mail=mail)
+        value = {'status': 'ok', 'data': {'items': [row]}}
+        for detail in ('compact', 'text', 'full'):
+            index = present('inbox_list', value, detail)
+            self.assertIn(('record', source_id), internal_ids(index, 'inbox_list'))
+            self.assertNotIn(('record', uuid_text), internal_ids(index, 'inbox_list'))
+            renamed = named(index, {source_id: 'actual', uuid_text: 'not-a-header'}, 'inbox_list')
+            shown = renamed['data']['items'][0]
+            self.assertEqual(shown['source_id'], 'actual')
+            self.assertEqual(shown['mail']['mailboxes'][0]['messages'][0]['subject'], uuid_text)
 
     def test_pending_event_keeps_the_latest_three_entries_bounded(self):
         shown = self.rows(event(source_type='tasks', source_id='task-1', entries=entries(5)))['data']['items'][0]

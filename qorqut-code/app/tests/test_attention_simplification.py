@@ -1,5 +1,6 @@
 """Attention work stays scoped; membership mutations return durable small receipts."""
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -14,7 +15,9 @@ from qorqut.agents.attention import Attention
 from qorqut.agents.attention_delivery import AttentionRuntime, HookClaims, clock_advice
 from qorqut.composition.attention import SCHEMA
 from qorqut.instance_paths import InstancePaths
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.application.registry import OperationRegistry
+from qorqut_operations.contracts import DomainError, Principal, new_id
+import test_signoff_sources as sources
 
 NOW = '2026-11-09T12:00:00.000000Z'
 EARLIER = '2026-11-09T11:00:00.000000Z'
@@ -583,6 +586,83 @@ class AttentionTests(unittest.TestCase):
         self.assertFalse(eligible())                                     # held until the snooze ends
         work['snoozed_until'] = '2026-11-09T11:59:00.000000Z'
         self.assertTrue(eligible())                                      # an expired snooze no longer holds it
+
+
+class TodoSummaryTests(unittest.TestCase):
+    invoke = sources.SignoffSourceTests.invoke
+
+    def setUp(self):
+        sources.SignoffSourceTests.setUp(self)
+        registry = OperationRegistry(self.registry.entries())
+        for descriptor in self.registry.installed():
+            registry.register(descriptor)
+        self.app.registry = registry
+        self.board = Attention(NS(application=self.app, focus=NS(inbox=NS()))).register()
+        registry.freeze()
+        coordinator, self.worker = new_id(), new_id()
+        agent = replace(self.ctx, principal=Principal(coordinator, 'agent'), source='mcp', profile_revision=1)
+        self.policy.context_for = lambda identity, **_: agent if identity == coordinator else self.ctx
+        with self.db.transaction() as uow:
+            for identity, role in ((coordinator, 'ordubashy'), (self.worker, 'global-worker')):
+                uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': role})
+                uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
+                    'name': role, 'workspace': role, 'profile_json': {'status': 'active', 'role': {'id': role},
+                        'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
+            uow.connection.execute("UPDATE installation SET management_coordinator_id=?", (coordinator,))
+            uow.repository('principals').insert({'id': 'retained', 'kind': 'agent', 'display_name': 'Former worker'})
+            workers = [self.worker, self.owner, 'missing']
+            uow.connection.execute("UPDATE tasks SET worker_ids_json=? WHERE project_id IS NULL", (json.dumps(workers),))
+            uow.connection.execute("UPDATE tasks SET worker_ids_json=? WHERE project_id=?", (json.dumps([*workers, 'retained']), self.project))
+            uow.repository('tasks', project_id=None).insert({'id': 'later', 'title': 'Later', 'status': 'waiting',
+                'worker_ids_json': ['off-page'], 'created_by': self.owner})
+            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,created_at) '
+                                   'SELECT id,?,project_id,id,created_at,created_at FROM tasks', (coordinator,))
+
+    def test_worker_lookups_are_shared_only_on_the_selected_summary_page(self):
+        request = sources.SignoffSourceTests.create(self)['signoff']
+        args = {'scope': 'global', 'projection': 'summary', 'limit': 2}
+        with self.db.read() as uow:
+            statements = []
+            uow.connection.set_trace_callback(statements.append)
+            try:
+                first = self.board.read(self.ctx, args, uow)
+            finally:
+                uow.connection.set_trace_callback(None)
+        tasks = [item['task'] for item in first['items']]
+        self.assertEqual([task['id'] for task in tasks], ['work', 'project-work'])
+        self.assertEqual(tasks[0]['status'], 'needs_input')
+        self.assertEqual(tasks[0]['input_requests'][0]['id'], request['id'])
+        self.assertTrue(all(task['user_needed'] for task in tasks))
+        self.assertEqual([worker['id'] for worker in tasks[0]['workers']], [self.worker, self.owner])
+        self.assertEqual(tasks[1]['workers'], [*tasks[0]['workers'],
+            {'id': 'retained', 'kind': 'agent', 'display_name': 'Former worker', 'is_owner': False}])
+        for table, identity, count in (('principals', self.worker, 1), ('agent_profiles', self.worker, 1),
+                                       ('principals', 'missing', 1), ('agent_profiles', 'retained', 1),
+                                       ('principals', 'off-page', 0)):
+            self.assertEqual(sum(f'FROM "{table}"' in sql and identity in sql for sql in statements), count)
+        # Compare the whole result, including the cursor, with projecting each row independently.
+        with patch.object(self.board, 'task_summary', lambda task, uow, *_: Attention.task_summary(task, uow)):
+            self.assertEqual(self.invoke('todo_get', args), first)
+        second = self.invoke('attention_get', {**args, 'cursor': first['next_cursor']})
+        self.assertEqual([item['task']['id'] for item in second['items']], ['later'])
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE principals SET display_name='Renamed' WHERE id=?", (self.worker,))
+        fresh = self.invoke('todo_get', args)
+        self.assertEqual(fresh['items'][0]['task']['workers'][0]['display_name'], 'Renamed')
+
+    def test_unassigned_tasks_do_not_inherit_workers(self):
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE tasks SET worker_ids_json='[]' WHERE id='later'")
+        last = self.invoke('todo_get', {'projection': 'summary'})['items'][-1]['task']
+        self.assertEqual((last['worker_ids'], last['workers'], last['user_needed']), ([], [], False))
+
+    def test_no_summary_lookups_for_focus_detail_or_unreadable_tasks(self):
+        with patch('qorqut.agents.attention.People') as people:
+            self.assertEqual(self.invoke('attention_get', {'projection': 'focus'})['items'], [])
+            self.assertEqual(len(self.invoke('todo_get', {})['items']), 3)
+            self.policy.modes['tasks_get'] = 'deny'
+            self.assertEqual(self.invoke('todo_get', {'projection': 'summary'})['items'], [])
+            people.assert_not_called()
 
 
 class TodoReceiptTests(unittest.TestCase):

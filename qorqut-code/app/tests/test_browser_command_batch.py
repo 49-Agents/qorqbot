@@ -307,11 +307,13 @@ class BatchOutputTest(BatchCase):
 
     def test_an_unexpected_failure_after_the_first_command_keeps_the_earlier_results(self):
         self.script = [step(stdout="done"), step(raises=OSError("pipe"))]
-        reply = self.batch([["fill", "e1", "a"], ["click", "e2"], ["click", "e3"]])
+        reply = self.batch([["fill", "e1", "a"], ["click", "e2"], ["click", "e3"]], action_id="attempt")
         self.assertEqual([entry["stdout"] for entry in reply["results"]], ["done"])
         self.assertEqual((reply["stopped"]["index"], reply["stopped"]["reason"], reply["stopped"]["not_run"]),
                          (1, "browser_failed", 1))
         self.assertIn("may not have reached the page", reply["stopped"]["message"])
+        self.assertTrue(reply["stopped"]["effect_uncertain"])
+        self.assertEqual(reply["action"]["state"], "uncertain")
 
     def test_captcha_is_refused_in_a_batch_before_anything_runs(self):
         with self.assertRaises(DomainError) as refused:

@@ -151,6 +151,21 @@ class MapTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_ordubashy_can_pair_discovery_with_a_known_skill_but_must_still_read_it(self):
+        space = Workspace(self, intake=True).install(REMINDERS)
+        rules = policy.from_prepared(space.registration).render("ordubashy-core")
+        self.assertIn("need a tool lookup and already know the required skill is not yet loaded", rules)
+        self.assertIn("call `Skill` and `ToolSearch` together", rules)
+        self.assertIn("Read the skill and check the schema before using the tool", rules)
+        for name in ("ToolSearch", "Skill"):
+            self.assertIsNone(hook.skill_gate(call(name), space.registration, now=1))
+        operation = Q + "reminders_create"
+        hook.skill_gate_read({**read("qorqut-role-reminders"), "tool_name": "ToolSearch",
+                              "tool_input": {"query": "select:" + operation}}, space.registration)
+        self.assertIn("qorqut-role-reminders", reason(hook.skill_gate(call(operation), space.registration, now=2)))
+        hook.skill_gate_read(read("qorqut-role-reminders"), space.registration)
+        self.assertIsNone(hook.skill_gate(call(operation), space.registration, now=3))
+
     def test_lookups_pass_without_a_skill_read_but_writes_still_refuse(self):
         space = Workspace(self).install(CONTEXT, PERSONAL)
         lookups = ("context_find", "context_object", "context_expand", "context_home", "personal_get")
@@ -334,6 +349,46 @@ class FailOpenTests(unittest.TestCase):
                 mock.patch.object(sys, "stdout", new_callable=__import__("io").StringIO) as out:
             hook.skill_gate_main(registration)
         return out.getvalue()
+
+    def test_only_single_ungated_lookups_skip_skill_discovery(self):
+        space = Workspace(self, intake=True).install(CONTEXT, PERSONAL)
+        prepared = hook.agentic_policy(space.registration)
+        lookup = call(Q + "context_find")
+        batch = call(Q + "operations_batch")
+        batch["tool_input"] = {"operations": [{"id": "1", "operation": "context_find", "arguments": {}}]}
+        with mock.patch.object(hook, "agentic_policy", return_value=prepared) as load, \
+                mock.patch.object(prepared, "installed_skills", wraps=prepared.installed_skills) as scan:
+            for operation in prepared.SKILL_GATE_UNGATED:
+                self.assertEqual(self.run_main(call(Q + operation), space.registration), "")
+            self.assertEqual(load.call_count, len(prepared.SKILL_GATE_UNGATED))
+            scan.assert_not_called()
+            self.assertEqual(space.record(), {})
+
+            # Even if a future policy exempts the wrapper, its inner operations still matter.
+            prepared.SKILL_GATE_UNGATED |= {"operations_batch"}
+            for event in ({**lookup, "tool_input": None}, batch):
+                self.assertEqual(self.run_main(event, space.registration), "")
+                scan.assert_called_once()
+                scan.reset_mock()
+            batch["tool_input"]["operations"].append({"id": "2", "operation": "context_edit", "arguments": {}})
+            for event in (call(Q + "context_find_more"), batch):
+                output = self.run_main(event, space.registration)
+                self.assertIn("qorqut-role-context-relationships", reason(json.loads(output)))
+                scan.assert_called_once()
+                scan.reset_mock()
+
+    def test_a_helper_without_an_exemption_set_still_applies_its_own_gate(self):
+        space = Workspace(self).install(CONTEXT)
+        prepared = hook.agentic_policy(space.registration)
+        prepared.skill_gate_covers = lambda pattern, name: pattern == "context_*" and name.startswith("context_")
+        with mock.patch.object(hook, "agentic_policy", return_value=prepared):
+            for exemption in (None, "context_find", frozenset()):
+                if exemption is None:
+                    del prepared.SKILL_GATE_UNGATED
+                else:
+                    prepared.SKILL_GATE_UNGATED = exemption
+                output = self.run_main(call(Q + "context_find"), space.registration)
+                self.assertIn("qorqut-role-context-relationships", reason(json.loads(output)))
 
     def test_a_skill_folder_change_is_seen_at_the_next_call(self):
         space = Workspace(self).install(BROWSER)

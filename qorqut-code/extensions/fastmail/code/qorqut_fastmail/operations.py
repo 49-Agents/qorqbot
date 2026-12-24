@@ -19,6 +19,7 @@ import binascii
 import hashlib
 import json
 
+from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.application.registry import CatalogEntry
@@ -136,7 +137,8 @@ OUTSIDE_READS = frozenset({"fastmail_capabilities_get", "fastmail_identities_lis
 def catalog_entries() -> tuple[CatalogEntry, ...]:
     """Operation metadata, declared before the registry opens (the descriptors themselves are built at install)."""
     return (*(CatalogEntry(name, False, "read", EXPOSURE, False) for name in READS),
-            *(CatalogEntry(name, name in SENDING, "compound", EXPOSURE, False) for name in MUTATIONS))
+            *(CatalogEntry(name, name in SENDING, "compound", EXPOSURE, False, proof=name in SENDING)
+              for name in MUTATIONS))
 
 
 def native_payload(operation: str, payload: dict) -> dict:
@@ -387,8 +389,9 @@ class FastmailOperations:
         shown = {key: value for key, value in plain(args).items() if key not in {"attachments", "vacation", "masked_email"} and (op in SENDING or key != "body")}
         if "attachments" in args:
             shown["attachments"] = [{key: item[key] for key in ("filename", "content_type", "sha256")} for item in args["attachments"]]
-        builder.previews.append(StructuredPreview(label, tuple(FieldChange(key, None, value) for key, value in shown.items())))
         job = {"scope": "global", "account_id": args["account_id"], "operation": op, "arguments": plain(args)}
+        warning = unconfirmed_send_fields(uow, PROGRAM, job, account=client.engine_account) if op in SENDING else ()
+        builder.previews.append(StructuredPreview(label, (*warning, *(FieldChange(key, None, value) for key, value in shown.items()))))
         if op == 'fastmail_forward':
             source = forward_source(client, args['forward_message_id'])
             job['source_digest'] = canonical_hash(source)

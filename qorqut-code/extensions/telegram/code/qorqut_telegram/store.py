@@ -382,6 +382,29 @@ def set_outbox(uow, row, **changes):
     return uow.repository("telegram_outbox").update(row["id"], changes, expected_revision=row["revision"])
 
 
+def refuse_uncertain_repeat(uow, chat, *, body, reply_to_id=None, sha256=None):
+    """Refuse an agent's send while an identical one to this chat and topic is ``uncertain`` (it may have arrived).
+
+    A text is identical by its body and reply target. A file (``sha256`` given) is identical by its bytes and caption, the
+    ``body``. Only the owner's ``telegram_delivery_resolve`` moves the earlier send out of ``uncertain``.
+    """
+    sql = ("SELECT m.id FROM telegram_messages m JOIN telegram_outbox o ON o.id=m.outbox_id "
+           "WHERE m.direction='outbound' AND m.chat_id=? AND m.message_thread_id IS ? AND m.body=? "
+           "AND o.state='uncertain' AND o.source_kind=?")
+    args = [chat.chat_id, chat.message_thread_id, body]
+    if sha256 is None:
+        sql += " AND m.reply_to_id IS ?"
+        args += ["agent", reply_to_id]
+    else:
+        sql += f" AND EXISTS (SELECT 1 FROM {PAYLOAD_TABLE} p WHERE p.message_id=m.id AND p.sha256=?)"
+        args += [AGENT_FILE_SOURCE, sha256]
+    earlier = uow.connection.execute(sql + " ORDER BY m.created_at, m.rowid LIMIT 1", args).fetchone()
+    if earlier is not None:
+        raise DomainError("outcome_unknown", f"The same message is already recorded as message_id {earlier['id']} and its "
+                          "delivery is uncertain: it may already have arrived. Nothing was sent. The owner settles it with "
+                          "telegram_delivery_resolve.")
+
+
 def due_outbox(uow, now, limit=20, *, uploads=None):
     """Due queued entries, oldest first. ``uploads`` False leaves out agent attachment uploads, True keeps only them, and the
     default ``None`` is every kind in one queue. The dispatcher asks for everything else first so that a backlog of large

@@ -2,6 +2,7 @@
 which messages the handoff after it answers for. Over the real Task engine; the owner's messages are a list in the test."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import re
 from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
@@ -13,6 +14,7 @@ from qorqut.composition.delegation import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.policy import resolve_operation_policy
 from qorqut.domains.compaction_handoff import CompactionHandoff, NAME
 
+import test_owner_inputs as inputs
 from test_single_source import Fixture
 
 START = datetime(2026, 11, 18, 9, tzinfo=timezone.utc)
@@ -34,6 +36,28 @@ class FlareTextTests(unittest.TestCase):
             self.assertNotIn('experience_observation_file', text)
 
 
+class NoteWordingTests(unittest.TestCase):
+    def test_where_names_the_record_a_note_was_written_on(self):
+        from qorqut.domains.compaction_handoff import where
+        for kind, title, said in (('signoff', 'Renew the domain', 'note on card "Renew the domain"'),
+                                 ('task', 'Linden contract', 'note on Task "Linden contract"'),
+                                 ('table', 'Suppliers', 'note on table "Suppliers"'),
+                                 ('focus_card', 'Cash flow', 'note on focus card "Cash flow"')):
+            with self.subTest(kind=kind):
+                self.assertEqual(where({'channel': 'note', 'place': {'type': kind, 'id': 'record-1', 'project_id': None,
+                                                                    'title': title}}), said)
+        # A note whose record has no title, or cannot be read now, is named for what it is.
+        self.assertEqual(where({'channel': 'note', 'place': {'type': 'signoff', 'id': 'x', 'project_id': None, 'title': None}}),
+                         'note')
+        self.assertEqual(where({'channel': 'note', 'place': None}), 'note')
+        # Chat and thread keep their words.
+        self.assertEqual(where({'channel': 'chat', 'place': None}), 'chat')
+        self.assertEqual(where({'channel': 'thread', 'place': {'type': 'task', 'id': 'x', 'project_id': None,
+                                                               'title': 'Pay creators'}}), 'thread on task "Pay creators"')
+        self.assertEqual(where({'channel': 'thread', 'place': {'type': 'task', 'id': 'x', 'project_id': None, 'title': None}}),
+                         'thread')
+
+
 class HandoffCase(Fixture):
     """The filing tool over the real Task engine, with the owner's messages as a list. Holds no test of its own."""
 
@@ -46,7 +70,7 @@ class HandoffCase(Fixture):
             uow.repository('projects').insert({'id': self.project, 'name': 'Example project', 'slug': 'example',
                                                  'workspace': 'example'})
         runtime = NS(application=self.app, registry=self.registry, domains=NS(tasks=self.tasks),
-                     owner_inputs=NS(addressed=self.addressed))
+                     owner_inputs=NS(addressed=self.addressed, unlisted=lambda ctx, uow, **period: []))
         self.tool = CompactionHandoff(runtime, clock=lambda: self.now).register()
         self.app.review_exceptions = HOST_REVIEW_EXCEPTIONS      # as the service composes the engine
         self.pay = self.task(self.lead, 'Pay creators')['id']
@@ -62,11 +86,15 @@ class HandoffCase(Fixture):
     def addressed(self, ctx, uow, *, since, until, ids=(), limit=100):
         return [message for message in self.said if since <= message['at'] < until or message['id'] in ids]
 
-    def say(self, text, minutes, *, thread=None):
-        identity = ('thread:' if thread else 'chat:') + str(uuid4())
-        place = {'type': 'task', 'id': thread, 'project_id': None, 'title': 'Pay creators'} if thread else None
-        self.said.append({'id': identity, 'at': at(minutes), 'channel': 'thread' if thread else 'chat', 'place': place,
-                          'text': text, 'redacted': False})
+    def say(self, text, minutes, *, thread=None, note=None):
+        """One owner message: a chat turn, a private thread message, or the owner's note on a card, a Task, a table or a
+        focus card."""
+        prefix = {'signoff': 'signoff-note', 'task': 'task-note', 'table': 'task-note', 'focus_card': 'focus-note'}
+        identity = (prefix[note['type']] if note else 'thread' if thread else 'chat') + ':' + str(uuid4())
+        place = ({'type': note['type'], 'id': note.get('id', str(uuid4())), 'project_id': None, 'title': note.get('title')}
+                 if note else {'type': 'task', 'id': thread, 'project_id': None, 'title': 'Pay creators'} if thread else None)
+        self.said.append({'id': identity, 'at': at(minutes), 'channel': 'note' if note else 'thread' if thread else 'chat',
+                          'place': place, 'text': text, 'redacted': False})
         return identity
 
     def file(self, messages, who=None, **more):
@@ -373,16 +401,108 @@ class CompactionHandoffTests(HandoffCase):
         with self.db.read() as uow:
             self.assertEqual((self.tool.rows(uow, self.lead)[0]['id'], self.tool.rows(uow, self.worker)[0]['id']), (mine['id'], worker['id']))
 
-    def test_a_long_owner_message_is_cut_for_the_coordinator_only_and_a_worker_gets_it_whole(self):
+    def role(self, role):
+        """Give the fixture's worker another role."""
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id',?) WHERE agent_id=?",
+                                   (role, self.worker))
+
+    def test_a_long_owner_message_is_cut_for_an_agent_that_can_read_it_by_id_and_whole_for_any_other(self):
         long = 'Pay everyone. ' + 'x' * 4986
-        self.say(long, 10)
-        for who, whole in ((self.lead, False), (self.worker, True)):
+        said = self.say(long, 10)
+        for who, role, whole in ((self.lead, None, False), (self.worker, None, False), (self.worker, 'learning-applier', False),
+                                 (self.worker, 'watcher', True)):
+            if role:
+                self.role(role)
             with self.db.transaction() as uow:
                 self.tool.ask(self.ctx(who), uow)
             with self.db.read() as uow:
                 text = self.tool.opening(self.ctx(who), uow)['text']
-            self.assertEqual((long in text, 'owner_input_get' in text), (whole, not whole))
-            self.assertIn('…[cut: read all of it with owner_input_get ' if not whole else long, text)
+            self.assertEqual((long in text, 'conversation_history_get' in text), (whole, not whole))
+            self.assertIn(f'…[cut: read all of it with conversation_history_get {said}]' if not whole else long, text)
+
+    def test_a_workers_opening_over_the_section_cap_names_the_open_folded_messages_by_id(self):
+        said = [self.say(f'Request {number}. '.ljust(300, 'x'), number) for number in range(90)]
+        entries = [{'id': f'm{number}', 'status': 'done', 'note': 'Done.'} for number in range(1, 91)]
+        entries[1] = {'id': 'm2', 'status': 'partly', 'note': 'Half done.'}
+        with self.db.transaction() as uow:
+            self.tool.ask(self.ctx(self.worker), uow)
+        self.ok(self.file(entries, who=self.worker))
+        with mock.patch.multiple('qorqut.domains.compaction_handoff', OWNER_SECTION_CAP=6000, OWNER_WHOLE_ROOM=3000), \
+                self.db.read() as uow:
+            text = self.tool.opening(self.ctx(self.worker), uow)['text']
+        section = text[text.index("THE OWNER'S MESSAGES TO YOU"):text.index('\n\nWHERE YOU STOPPED')]
+        self.assertLessEqual(len(section), 6000)
+        line, = [line for line in section.split('\n') if 'older messages are not listed' in line]
+        self.assertTrue(line.endswith(f'; 1 of them still open: read each with conversation_history_get by its ID: {said[1]}.'), line)
+        self.assertNotIn(said[0], text)                    # a closed one is only counted
+        self.assertNotIn('conversation_history_search', text)
+
+    def test_an_opening_under_the_section_cap_quotes_every_message_whole(self):
+        words = [f'Request {number}. '.ljust(3000, 'x') for number in range(38)]
+        for number, text in enumerate(words):
+            self.say(text, number)
+        self.filed([{'id': f'm{number}', 'status': 'done', 'note': 'Done.'} for number in range(1, 39)])
+        self.say('Find me a dentist.', 100)
+        listed = ''.join(f'\n[2026-11-18 09:{number:02d} UTC, chat] {text}\n    DONE: Done.' for number, text in enumerate(words))
+        section = ("THE OWNER'S MESSAGES TO YOU, IN THEIR EXACT WORDS, AND WHERE EACH STANDS BY YOUR HANDOFF" + listed
+                   + "\n\nTHE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them.\n"
+                   '[2026-11-18 10:40 UTC, chat] Find me a dentist.')
+        self.assertTrue(110_000 < len(section) <= 120_000)
+        self.assertIn(f'\n\n{section}\n\nWHERE YOU STOPPED\n', self.opening()['text'])
+
+    def owner_section(self):
+        text = self.opening()['text']
+        return text[text.index("THE OWNER'S MESSAGES TO YOU"):text.index('\n\nWHERE YOU STOPPED')]
+
+    def test_an_opening_over_the_section_cap_shortens_the_older_messages_to_a_line_each(self):
+        words = [f'Request {number}. '.ljust(3000, 'x') for number in range(60)]
+        said = [self.say(text, number) for number, text in enumerate(words)]
+        entries = [{'id': f'm{number}', 'status': 'done', 'note': 'Done.'} for number in range(1, 61)]
+        entries[0] = {'id': 'm1', 'status': 'partly', 'note': 'Half paid.', 'task_id': self.pay, 'next_step': 'n' * 100}
+        entries[1] = {'id': 'm2', 'status': 'on_tasks', 'note': 'Split.', 'parts': [
+            {'task_id': self.pay, 'part': 'Pay.', 'next_step': 'Pay'}, {'task_id': self.car, 'part': 'Book.', 'next_step': 'Book'}]}
+        self.filed(entries)
+        late = self.say('Find me a dentist. '.ljust(3000, 'y'), 100)
+        section = self.owner_section()
+        self.assertLessEqual(len(section), 120_000)
+        # Every message once, oldest first.
+        times = re.findall(r'^\[2026-11-18 (\d\d:\d\d) UTC', section, re.M)
+        self.assertEqual(times, [f'09:{number:02d}' for number in range(60)] + ['10:40'])
+        # One point in time: whole from there on, a line before it.
+        whole = [text in section for text in (*words, 'Find me a dentist. '.ljust(3000, 'y'))]
+        first = whole.index(True)
+        self.assertEqual(whole, [False] * first + [True] * (61 - first))
+        self.assertTrue(20 < first < 30, first)
+        self.assertIn(f'BY YOUR HANDOFF\nOlder messages are shown as a line only: read one in full with conversation_history_get '
+                      f'by the ID on its line.\n[2026-11-18 09:00 UTC] {said[0]} PARTLY: Task {self.pay}. Next step: {"n" * 80}…\n'
+                      f'[2026-11-18 09:01 UTC] {said[1]} ON TASKS: Tasks {self.pay}, {self.car}.\n'
+                      f'[2026-11-18 09:02 UTC] {said[2]} DONE\n', section)
+        self.assertEqual(section.count('shown as a line only'), 1)
+        self.assertTrue(late)
+
+    def test_when_the_lines_alone_pass_the_section_cap_the_oldest_are_folded_into_one_counted_line(self):
+        said = [self.say(f'Request {number}. '.ljust(200, 'x'), number / 100) for number in range(2000)]
+        entries = [{'id': f'm{number}', 'status': 'done', 'note': 'Done.'} for number in range(1, 101)]
+        entries[0] = {'id': 'm1', 'status': 'partly', 'note': 'Half paid.', 'task_id': self.pay}
+        self.filed(entries)             # the other 1900 arrived while filing, so they count as open
+        section = self.owner_section()
+        self.assertLessEqual(len(section), 120_000)
+        line, = [line for line in section.split('\n') if 'older messages are not listed' in line]
+        count, unsettled = map(int, re.match(r'(\d+) older messages.*; (\d+) of them still open', line).groups())
+        self.assertGreater(count, 100)
+        self.assertEqual(count + len(re.findall(r'^\[2026', section, re.M)), 2000)
+        self.assertEqual(unsettled, 1 + count - 100)
+        since, until = re.search(r'since=(\S+) until=([^\s)]+)', line).groups()
+        self.assertEqual([message['id'] for message in self.addressed(None, None, since=since, until=until)], said[:count])
+        self.assertNotIn(said[0], section)
+        # Half of the cap is the newest messages in their exact words.
+        whole = [number for number in range(2000) if f'Request {number}. '.ljust(200, 'x') in section]
+        self.assertEqual(whole, list(range(whole[0], 2000)))
+        self.assertTrue(59_000 < len(section[section.index(f'Request {whole[0]}. '):]) <= 60_000)
+        self.open()
+        carried = self.form()[0]
+        self.assertEqual((carried['text'][:11], carried['open']['status']), ('Request 0. ', 'partly'))
 
     def test_a_non_coordinator_files_an_open_message_without_a_task_and_the_coordinator_may_not(self):
         self.say('Pay the creators today.', 10)
@@ -471,6 +591,46 @@ class CompactionHandoffTests(HandoffCase):
         self.assertEqual([(message['id'], message['text'], message['open']) for message in self.form()], [('m1', 'Find me a dentist.', None)])
         self.assertTrue(late)
 
+    # -- the owner's notes on cards and Tasks ----------------------------------------------------------
+
+    def test_a_note_on_a_card_is_listed_where_it_was_written_and_quoted_whole_in_the_opening(self):
+        self.say('Ask for prices on both. Somebody in Oslo can collect it.', 10,
+                 note={'type': 'signoff', 'id': 'card-1', 'title': 'Crate to Oslo'})
+        self.assertEqual([(message['id'], message['where'], message['text']) for message in self.form()], [
+            ('m1', 'note on card "Crate to Oslo"', 'Ask for prices on both. Somebody in Oslo can collect it.')])
+        self.refused(self.file([]), 'No entry for: m1 (2026-11-18 09:10 UTC, note on card "Crate to Oslo": '
+                                    'Ask for prices on both. Somebody in Oslo can collect it.).')
+        self.assertEqual(self.rows(), [])
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'Both asked for prices.'}])
+        self.assertIn('[2026-11-18 09:10 UTC, note on card "Crate to Oslo"] Ask for prices on both. Somebody in Oslo can collect it.\n'
+                      '    DONE: Both asked for prices.', self.opening()['text'])
+
+    def test_a_note_left_open_is_listed_again_by_its_id_when_it_is_older_than_the_new_period(self):
+        self.say('Ask for prices on all three.', 10, note={'type': 'signoff', 'title': 'Crate to Oslo'})
+        self.say('Book the van.', 20, note={'type': 'task', 'id': self.car, 'title': 'Fix the car'})
+        self.filed([{'id': 'm1', 'status': 'partly', 'note': 'Two asked.', 'task_id': self.pay, 'next_step': 'Ask the third'},
+                    {'id': 'm2', 'status': 'done', 'note': 'Booked.'}])
+        self.open()
+        self.now += timedelta(hours=5)
+        # The note is older than the new period; the id the last handoff was left open with carries it, and the done one stays out.
+        self.assertEqual([(message['id'], message['text'], message['open']['status'], message['open']['note'])
+                          for message in self.form()], [('m1', 'Ask for prices on all three.', 'partly', 'Two asked.')])
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'All three asked.'}])
+        self.open()
+        self.now += timedelta(hours=5)
+        # The one marked done is not carried: only what the new period holds is listed.
+        self.assertNotIn('Ask for prices on all three.', [message['text'] for message in self.form()])
+
+    def test_a_note_written_while_the_agent_was_filing_is_listed_as_having_arrived_then(self):
+        self.say('Pay the creators today.', 10)
+        with self.db.transaction() as uow:
+            self.tool.ask(self.ctx(self.lead), uow)
+        self.say('Stop all sends.', 150, note={'type': 'focus_card', 'title': 'Cash flow'})
+        self.now += timedelta(minutes=40)
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'Paid.'}])
+        self.assertIn("THE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them.\n"
+                      '[2026-11-18 11:30 UTC, note on focus card "Cash flow"] Stop all sends.', self.open())
+
     # -- the next conversation --------------------------------------------------------------------------------------
 
     def test_the_opening_quotes_the_owner_and_points_at_the_tasks_the_filing_wrote(self):
@@ -535,7 +695,8 @@ class CompactionHandoffTests(HandoffCase):
         result = self.filed([{'id': 'm1', 'status': 'done', 'note': 'Paid.'}])
         self.assertEqual(result['compaction_id'], identity)
         row, = self.rows()
-        self.assertEqual((row['reason'], row['request_json']), ('context', {'used_tokens': 231000, 'window_tokens': 330000}))
+        self.assertEqual((row['reason'], row['request_json']),
+                         ('context', {'used_tokens': 231000, 'window_tokens': 330000, 'first_asked_at': row['requested_at']}))
         self.assertIn('ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them.\n[2026-11-18 11:30 UTC, chat] Find me a dentist.',
                       self.open())
         self.assertEqual([message['text'] for message in self.form()], ['Find me a dentist.'])
@@ -652,3 +813,40 @@ class CompactionHandoffTests(HandoffCase):
         self.assertIn("owner_directives_list", text)
         self.assertNotIn("DO NOT REPLAY", text)
         self.assertNotIn("RULES THE OWNER STATED", text)
+
+
+class UnlistedMessagesTests(unittest.TestCase):
+    """The messages the opening leaves out, over the real read of the owner's messages."""
+    write, turn, read = (getattr(inputs.OwnerInputsTests, name) for name in ('write', 'turn', 'read'))
+    session = staticmethod(inputs.OwnerInputsTests.session)
+
+    def setUp(self):
+        inputs.OwnerInputsTests.setUp(self)
+        self.tool = CompactionHandoff(self.runtime, clock=lambda: inputs.NOW)
+
+    def opening_after(self, agent, ctx, count):
+        """``agent``'s opening after ``count`` owner messages, one a minute from 09:00, and their ids."""
+        said = [self.turn(agent, f'Request {number}.', inputs.at(9 + number // 60, number % 60))[0] for number in range(count)]
+        with self.runtime.database.transaction() as uow:
+            self.tool.ask(ctx, uow)
+        with self.runtime.database.read() as uow:
+            return self.tool.opening(ctx, uow)['text'], said
+
+    def test_the_opening_counts_the_messages_it_leaves_out_and_names_the_read_that_returns_them(self):
+        text, said = self.opening_after(self.lead, self.runtime.coordinator, 103)
+        self.assertEqual(text.count('] Request '), 100)
+        line, = [line for line in text.split('\n') if line.startswith('OWNER MESSAGES NOT LISTED')]
+        self.assertIn('3 in chat, from 2026-11-12 09:00 UTC to 2026-11-12 09:02 UTC', line)
+        since, until = re.search(r'since=(\S+) until=([^\s)]+)', line).groups()
+        found = self.read({'since': since, 'until': until})
+        self.assertEqual([item['id'] for item in found['items']], said[:3])
+
+    def test_a_workers_opening_gives_the_count_and_names_no_tool_it_cannot_call(self):
+        text, _ = self.opening_after(self.worker, self.runtime.worker, 103)
+        self.assertIn('3 in chat, from 2026-11-12 09:00 UTC to 2026-11-12 09:02 UTC.', text)
+        self.assertNotIn('conversation_history', text)
+
+    def test_nothing_left_out_gives_no_line(self):
+        text, _ = self.opening_after(self.lead, self.runtime.coordinator, 100)
+        self.assertEqual(text.count('] Request '), 100)
+        self.assertNotIn('NOT LISTED', text)

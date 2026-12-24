@@ -20,6 +20,7 @@ from qorqut_operations.discussion import emit_event
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.tasks.events import STEP_EVENTS
+from qorqut_operations.tasks.workers import People, project_workers
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
 ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
@@ -652,18 +653,17 @@ class Attention:
         except Exception: return unavailable
 
     @staticmethod
-    def task_summary(task, uow):
+    def task_summary(task, uow, people=None):
         # Share the Task's type/worker projections; opening the row still reads
         # its full record. Histories, relationship graphs and long authored
         # fields are not needed to render or change a board row's state.
         from qorqut_operations.tasks.types import attributes
-        from qorqut_operations.tasks.workers import project_workers
         typed = attributes(task)
         return {**{key: task[key] for key in ('id', 'project_id', 'title', 'status', 'revision', 'created_at', 'parent_id')},
             'archived': bool(task.get('archived')),
             **{key: task[key] for key in ('work_status', 'input_requests', 'input_needed', 'input_version', 'input_request_missing') if key in task},
             **{key: typed[key] for key in ('task_type', 'customer_kind', 'customer_state')},
-            **project_workers(uow, task)}
+            **project_workers(uow, task, people)}
 
     def read(self, ctx, args, uow, *, notes=True):
         ctx, agent = self.context(ctx, args, uow)
@@ -700,8 +700,9 @@ class Attention:
         selected, next_cursor = page(items, args, None, 'attention_get:'+agent, key=ordering, reverse=False)
         # Existing callers retain full Tasks. The board opts into compact rows,
         # and the workflow header opts into focus only instead of reading a board.
+        people = People(uow) if projection == 'summary' and selected else None
         for item in selected:
-            item['task'] = (self.task_summary(item['task'], uow) if projection == 'summary'
+            item['task'] = (self.task_summary(item['task'], uow, people) if projection == 'summary'
                             else self.board_task(ctx, agent, item['task_ref'], uow, notes=notes))
         focus = state['focus_json']
         intent, task_ref, next_step = state['intent'], state['work_task_json'], ''

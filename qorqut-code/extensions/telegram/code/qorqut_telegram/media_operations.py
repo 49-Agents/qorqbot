@@ -256,6 +256,7 @@ class TelegramFiles:
         if payload["state"] == "attached":
             # Already queued by this very request: never enqueue it twice.
             return self.operations.view(uow, store.message(uow, payload["message_id"]), reused=True)
+        store.refuse_uncertain_repeat(uow, chat, body=manifest["caption"], sha256=payload["sha256"])
         reply = manifest["reply"]
         message, outbox, _ = enqueue_file(
             self.bridge, uow, chat, caption=manifest["caption"], purpose=args["purpose"], send_as=args["send_as"],

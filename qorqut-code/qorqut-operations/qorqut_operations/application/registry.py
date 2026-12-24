@@ -73,6 +73,10 @@ class CatalogEntry:
     effect_kind: str
     exposure: frozenset[str] = field(default_factory=lambda: frozenset({"mcp", "dashboard", "worker"}))
     owner_only: bool = False
+    # A successful result of this operation proves that the thing it is about was changed, so its receipt gets a public ID
+    # (``records/receipt_ids.py``). This flag is the only place that says so; an operation that records what its caller
+    # says (a comment, a note on what was done) is never proof.
+    proof: bool = False
 
     def __post_init__(self):
         if not OPERATION_NAME.fullmatch(self.name):
@@ -151,6 +155,9 @@ class OperationDescriptor:
     # unchanged for the callers that read inside a unit of their own.
     read_outside: Callable | None = None
     transport_only: bool = False
+    # How many times the server itself runs the call again when storage was busy or a stored revision moved under it. The
+    # failed attempt rolled back whole. Never set on an operation with a provider call.
+    server_retries: int = 0
     # False for a write that never reads ``expected_revision``: the tool schema then does not offer that option.
     takes_revision: bool = True
     # Read-only widening of the Global gate. A caller in the global namespace is admitted when it holds
@@ -166,6 +173,12 @@ class OperationDescriptor:
     normalize_arguments: Callable | None = None
     # Public vocabulary only: called after execution/replay, never on durable receipts or plans.
     project_result: Callable | None = None
+    # Optional, for a staged operation: ``(context, plan, error, uow)``, called in the unit that records a failed
+    # application, after the applying transaction rolled back. It writes what must survive that rollback and returns True
+    # when the effect may exist; if it raises, its own writes are undone and the failure is still recorded.
+    apply_failed: Callable | None = None
+    # The catalog flag of an operation that no ``CatalogEntry`` declares beforehand (``CatalogEntry.proof``).
+    proof: bool = False
 
     def __post_init__(self):
         CatalogEntry(self.name, self.supports_signoff, self.effect_kind, self.exposure, self.owner_only)
@@ -231,7 +244,7 @@ class OperationDescriptor:
 
     @property
     def metadata(self) -> CatalogEntry:
-        return CatalogEntry(self.name, self.supports_signoff, self.effect_kind, self.exposure, self.owner_only)
+        return CatalogEntry(self.name, self.supports_signoff, self.effect_kind, self.exposure, self.owner_only, self.proof)
 
     def global_capability_selected(self, granted) -> str | None:
         """The one declared capability that admits a caller holding ``granted``: the primary when held, otherwise the
@@ -342,7 +355,7 @@ class OperationRegistry:
         for alias in descriptor.aliases:
             if not OPERATION_NAME.fullmatch(alias) or alias in self._aliases or alias in self._entries:
                 raise ValueError(f"Invalid or duplicate operation alias: {alias}")
-        self._entries[descriptor.name] = descriptor.metadata
+        self._entries[descriptor.name] = replace(descriptor.metadata, proof=descriptor.proof or bool(old and old.proof))
         self._descriptors[descriptor.name] = descriptor
         self._aliases.update({alias: descriptor.name for alias in descriptor.aliases})
 

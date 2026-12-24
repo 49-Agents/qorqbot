@@ -182,6 +182,7 @@ class TelegramOperations:
                     raise DomainError("revision_conflict", "One secret request may be outstanding in a chat")
             request = {**request, "expires_at": store.plus(now, request["lifetime"])}
         text = render_request(args["text"], request, request["expires_at"]) if request is not None else args["text"]
+        store.refuse_uncertain_repeat(uow, chat, body=text, reply_to_id=reply["id"] if reply else None)
         message, outbox, _ = enqueue_text(bridge, uow, chat, text=text, purpose=args["purpose"], source_kind="agent",
                                           source_key=store.new_id(), agent_id=ctx.principal_id, reply_to=reply, request=request)
         bridge.wake()

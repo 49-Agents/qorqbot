@@ -140,6 +140,7 @@ class Runtime:
     managed_runtime: object = None
     inbox_nudges: object = None
     reminders: object = None  # the shared host reminder service (also application.reminders)
+    calendar_alerts: object = None  # time-critical owner reminders before calendar events (calendar/alerts.py)
     selection: ExtensionSet = NO_EXTENSIONS  # the owner's startup selection; fixed for the process
     extensions: object = MappingProxyType({})  # extension id -> installed Extension instance (one generic mapping)
     context_services: object = None  # the one Context lifecycle owner: inert until the host lifetime starts it
@@ -866,6 +867,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # others on every pass.
         if tasks:
             isolated(uow, "Task snooze reconcile", lambda: tasks.reconcile_snoozes(uow))
+        # Time-critical owner reminders before each calendar event, from the latest background calendar read (never a
+        # provider call in this unit); made before the reminder pass so one already due fires in the same pass.
+        if runtime.calendar_alerts is not None:
+            isolated(uow, "Calendar alerts", lambda: calendar_alerts(uow))
         isolated(uow, "Reminder reconcile", lambda: runtime.reminders.reconcile(uow))
         isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
         isolated(uow, "Unreachable worker reconcile", lambda: unreachable_workers(uow))
@@ -886,6 +891,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         isolated(uow, "Context action digest", lambda: action_digests(uow))
 
     action_digests = paced(60.0, composed.action_digests.run)
+    calendar_alerts = paced(20.0, lambda uow: runtime.calendar_alerts.apply(uow))
     settle_proposals = paced(60.0, lambda uow: runtime.experience.settle(uow))
     retire_checks = once(lambda uow: runtime.experience.retire_checks(uow))
     runtime.inbox_nudges = NudgeBackend.build(runtime, inbox, reconcile=reconcile_inbox)
@@ -896,6 +902,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     runtime.calendar = CalendarOperations(
         runtime, providers=selection.calendar_providers, connections=selection.calendar_connections,
         sends_invitations=selection.calendar_sends_invitations).register()
+    from qorqut.calendar.alerts import CalendarAlerts
+    runtime.calendar_alerts = CalendarAlerts(runtime)
 
     from .local import LocalFiles
     from qorqut.inbox.focus import FocusService
@@ -910,7 +918,11 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     runtime.private_conversations = PrivateConversations(inbox, references=signoffs.notes).register()
     # The owner's own messages across every agent's chat and the private threads, for the owner and the coordinator.
     from qorqut.domains.owner_inputs import OwnerInputs
-    OwnerInputs(runtime).register()
+    owner_inputs = OwnerInputs(runtime).register()
+    from qorqut.inbox.resolve import InboxResolve
+    InboxResolve(inbox, signoffs, owner_inputs).register()
+    from qorqut.inbox.pending_replies import PendingReplies
+    runtime.pending_replies = PendingReplies()
     # The owner's Settings page as two tools for the coordinator: the same reads and changes as the owner's own routes.
     from qorqut.domains.settings_tools import SettingsTools
     SettingsTools(runtime).register()

@@ -200,11 +200,29 @@ class HostRouting:
         return sorted(required)
 
 
+class HostProof:
+    """The proof check (``clause_rules.check_evidence``), which reads through the Signoff service."""
+
+    def __init__(self, application):
+        self.application = application
+
+    def lacking(self, ctx, kind, identity, uow, *, task_id, not_before):
+        # Imported at the call: the clause rules read through the domains this package is composed into.
+        from qorqut.domains.clause_rules import check_evidence
+        from qorqut.intake_contracts import Evidence
+        from qorqut_operations.signoffs.task_links import linked_task
+        service = getattr(self.application, "signoffs", None)
+        if service is None:
+            raise DomainError("operation_unavailable", "This installation has no proof check, so evidence cannot be recorded")
+        return check_evidence(service, ctx, Evidence(kind=kind, id=identity), uow, task=task_id,
+                              not_before=not_before, link_task=linked_task).reasons
+
+
 def task_ports(application, derivations=()) -> TaskPorts:
     return TaskPorts(assignees=HostAssignees(),
                      references=HostNoteReferences(application, derivations), routing=HostRouting(),
-                     boards=HostBoards(application))
+                     boards=HostBoards(application), proof=HostProof(application))
 
 
-__all__ = ["HostAssignees", "HostBoards", "HostNoteReferences", "HostRouting", "NOTE_REFS",
+__all__ = ["HostAssignees", "HostBoards", "HostNoteReferences", "HostProof", "HostRouting", "NOTE_REFS",
            "NOTE_REF_TYPES", "email_reference", "task_ports"]

@@ -51,6 +51,7 @@ TG_REPLY_RE = re.compile(r'^Qorqut owner reply via Telegram on your Signoff "(.*
 TG_LEAD_RE = re.compile(r"^(\[(?:In reply to|Request )[^\n]*\])\n")
 STATUS_RE = re.compile(r'^\{\s*(?:"request_id"\s*:\s*"[^"]*"\s*,\s*)?"status"\s*:\s*"([A-Za-z_]+)"')
 ERROR_CODE_RE = re.compile(r'"error"\s*:\s*\{\s*"code"\s*:\s*"([A-Za-z_]+)"')
+OUTCOME_PREFIX_RE = re.compile(r'^\{\s*"(operation_statuses|browser_outcome)"\s*:\s*')
 
 # Delivered text that is not an event: slash commands and their output, hook and system reminders, compaction summaries.
 SKIP_PREFIXES = ("<command-", "<local-command", "<system-reminder>", "This session is being continued", "[Image")
@@ -489,15 +490,38 @@ def _loads_list(text):
 
 # ----- tool call events (Claude and Codex) ----------------------------------------------------------------------------------
 
-def result_status(text, is_error):
+def result_status(text, is_error, *, operation=None, parsed=None):
     status = None
     if isinstance(text, str):
-        found = STATUS_RE.match(text.lstrip()[:300])
+        head = text.lstrip()
+        if operation in {"operations_batch", "browser_turn"}:
+            lead = OUTCOME_PREFIX_RE.match(head[:100])
+            if lead:
+                # A harness can retain the lead but cut the rest mid-JSON. Decode only the bounded first field
+                # and let the existing short status parser inspect the envelope that follows it.
+                try:
+                    outcomes, end = json.JSONDecoder().raw_decode(head[:6000], lead.end())
+                except (ValueError, RecursionError):
+                    outcomes = None
+                if outcomes is not None:
+                    head = "{" + head[end:].lstrip().removeprefix(",")
+                    if lead[1] == "browser_outcome" and isinstance(outcomes, dict):
+                        status = outcomes.get("status") if outcomes.get("status") in ("failed", "uncertain") else None
+                    elif isinstance(outcomes, list):
+                        states = [row.get("status") for row in outcomes if isinstance(row, dict)]
+                        status = next((state for state in ("uncertain", "failed", "incomplete") if state in states), None)
+        found = STATUS_RE.match(head[:300])
         if found:
-            status = found.group(1)
-            if status == "error":
-                code = ERROR_CODE_RE.search(text[:800])
-                status = f"error: {code.group(1)}" if code else "error"
+            envelope = found.group(1)
+            if envelope == "error":
+                error = parsed.get("error") if isinstance(parsed, dict) else None
+                code = error.get("code") if isinstance(error, dict) else None
+                if not isinstance(code, str):
+                    match = ERROR_CODE_RE.search(head[:800])
+                    code = match[1] if match else None
+                status = f"error: {code}" if isinstance(code, str) and re.fullmatch(r"[A-Za-z_]+", code) else "error"
+            elif envelope != "ok" or status is None:
+                status = envelope
     if status is None and is_error:
         status = "error"
     return status
@@ -593,19 +617,20 @@ def _recipient(inp, payload, joins):
 
 
 def tool_event(use, result_text, is_error, ts_end, ctx, *, resolved=True, extra_refs=None, status_override=None):
-    """The event fields of one tool call. ``use`` = ``{id, name, input, ts, off, len, turn}``; ``ctx`` is the parser."""
+    """The event fields of one tool call. ``use`` = ``{id, name, input, ts, off, len, turn, made_with}``; ``ctx`` is the parser."""
     server, tool = split_tool_name(use["name"])
     kind = special_kind(server, tool)
     inp = use["input"] if isinstance(use["input"], dict) else {"value": use["input"]}
-    status = (status_override or use.get("status") or result_status(result_text, is_error)) if resolved else None
     seconds = seconds_between(use["ts"], ts_end) if resolved else None
     duration = fmt_duration(seconds)
     data = None
     if resolved and server in ("qorqut", "whatsapp-personal", GMAIL_SERVER):
         data = parse_json(result_text)
+    status = (status_override or use.get("status") or result_status(result_text, is_error,
+              operation=tool if server == "qorqut" else None, parsed=data)) if resolved else None
     payload = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
 
-    refs = {"tool": tool, "tool_use_id": use["id"]}
+    refs = {"tool": tool, "tool_use_id": use["id"], **use["made_with"]}
     if server:
         refs["server"] = server
     refs["status"] = (status or ("ok" if not is_error else "error")).split(":")[0] if resolved else "pending"
@@ -758,11 +783,12 @@ class State:
     the last complete record read; ``turn`` = the turn in progress; ``pending`` = tool calls still waiting for a result
     (tool_use id -> [offset, length of the record, turn id]); ``start`` = while the "conversation started" decision is open,
     [offset, length, time, record count] of the first record; ``last_agent`` = Codex turn id -> [offset, length] of the last
-    agent message of the turn; ``seen`` = the length of the capture last examined (nothing to do until it grows)."""
+    agent message of the turn; ``seen`` = the length of the capture last examined (nothing to do until it grows); ``run`` = what
+    the client's own records last said the model runs with (see ``Parser.made_with``)."""
 
-    def __init__(self, off=0, turn=None, pending=None, start=None, last_agent=None, seen=0):
+    def __init__(self, off=0, turn=None, pending=None, start=None, last_agent=None, seen=0, run=None):
         self.off, self.turn, self.pending, self.start = off, turn, pending or {}, start
-        self.last_agent, self.seen = last_agent or {}, seen
+        self.last_agent, self.seen, self.run = last_agent or {}, seen, run or {}
 
     def dumps(self):
         data = {"v": STATE_VERSION, "off": self.off, "turn": self.turn, "pending": self.pending, "seen": self.seen}
@@ -770,6 +796,8 @@ class State:
             data["start"] = self.start
         if self.last_agent:
             data["last_agent"] = self.last_agent
+        if self.run:
+            data["run"] = self.run
         return json.dumps(data, separators=(",", ":"))
 
     @classmethod
@@ -780,7 +808,7 @@ class State:
             raw = json.loads(text)
             if isinstance(raw, dict) and raw.get("v") == STATE_VERSION:
                 return cls(int(raw["off"]), raw.get("turn"), raw.get("pending") or {}, raw.get("start"),
-                           raw.get("last_agent") or {}, int(raw.get("seen") or 0))
+                           raw.get("last_agent") or {}, int(raw.get("seen") or 0), raw.get("run"))
         except (ValueError, TypeError, KeyError):
             pass
         return None
@@ -798,11 +826,17 @@ class Parser:
         self.fetch, self.persisted = fetch, persisted
         self.now = now or store.now_ts()
         self.turn = state.turn
+        self.run = dict(state.run)
         self.rows: list[dict] = []
         self.stats = Counter()
 
     def source(self, at) -> str:
         return store.archive_source(self.provider, self.conv, at[0], at[1])
+
+    def made_with(self, **found) -> dict:
+        """The refs that say what made a model's own event: ``model``, ``effort``, ``provider``, ``account``. ``found`` is what
+        the event's own record says; the rest comes from the client's records before it (``run``). What no record says is left out."""
+        return {key: value for key, value in {**self.run, **found}.items() if value}
 
     def add(self, **fields):
         """One event row. ``at`` = (offset, length) of the record the event is read from."""
@@ -965,15 +999,27 @@ class ClaudeParser(Parser):
         for block in ((value or {}).get("message") or {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == tid:
                 return {"id": tid, "name": block.get("name") or "?", "input": block.get("input"),
-                        "ts": value.get("timestamp"), "off": off, "len": length, "turn": turn}
+                        "ts": value.get("timestamp"), "off": off, "len": length, "turn": turn,
+                        "made_with": self.model_of(value)}
         return None
+
+    def model_of(self, value) -> dict:
+        return self.made_with(model=value["message"].get("model"), effort=value.get("effort"))
+
+    def client_record(self, kind, value):
+        """Claude Code writes the signed-in account and the request route before the requests they hold for."""
+        if kind == "session-owner":
+            self.run["account"] = value.get("accountUuid")
+        else:
+            provider = value.get("provider")
+            self.run["provider"] = None if provider == "unrecorded" else provider
 
     def feed(self, record):
         value = record.value
         if not isinstance(value, dict) or is_compaction(value):
             return
         kind = value.get("type")
-        if kind not in ("user", "assistant", "attachment"):
+        if kind not in ("user", "assistant", "attachment", "session-owner", "api-request-route"):
             return
         session = value.get("sessionId")
         if (session and session != self.conv) or value.get("isSidechain"):
@@ -984,6 +1030,8 @@ class ClaudeParser(Parser):
             self.user(at, value)
         elif kind == "assistant":
             self.assistant(at, value)
+        elif kind != "attachment":
+            self.client_record(kind, value)
         else:
             attachment = value.get("attachment")
             if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
@@ -1082,7 +1130,8 @@ class ClaudeParser(Parser):
                 self.thinking(at, value, message, index, block, ts)
             elif kind == "tool_use" and block.get("id"):
                 self.pending[block["id"]] = {"id": block["id"], "name": block.get("name") or "?", "input": block.get("input"),
-                                             "ts": ts, "off": at[0], "len": at[1], "turn": self.turn}
+                                             "ts": ts, "off": at[0], "len": at[1], "turn": self.turn,
+                                             "made_with": self.model_of(value)}
 
     def assistant_text(self, at, value, message, index, block, ts):
         text = block.get("text") or ""
@@ -1091,7 +1140,7 @@ class ClaudeParser(Parser):
         message_id = message.get("id")
         reply = self.joins.replies.get(message_id) if message_id else None
         final = message.get("stop_reason") in ("end_turn", "stop_sequence") or reply is not None
-        refs = {"message_id": message_id, "stop_reason": message.get("stop_reason"), "final": final, "model": message.get("model")}
+        refs = {"message_id": message_id, "stop_reason": message.get("stop_reason"), "final": final, **self.model_of(value)}
         if value.get("requestId"):
             refs["request_id"] = value["requestId"]
         if reply:
@@ -1107,7 +1156,7 @@ class ClaudeParser(Parser):
             bits.append(f"{ms / 1000:.1f} s" if ms < 10000 else f"{round(ms / 1000)} s")
         if isinstance(tokens, int):
             bits.append(f"{tokens} tokens")
-        refs = {"message_id": message.get("id"), "thinking_ms": ms, "thinking_tokens": tokens, "model": message.get("model")}
+        refs = {"message_id": message.get("id"), "thinking_ms": ms, "thinking_tokens": tokens, **self.model_of(value)}
         text = block.get("thinking") or ""
         self.add(at=at, ts=ts, kind="thinking", summary=" · ".join(bits), refs=refs, text=text or " · ".join(bits),
                  sub=f"b{index}")
@@ -1161,7 +1210,7 @@ class ClaudeParser(Parser):
 
     def state_after(self, off, seen):
         return State(off, self.turn, {tid: [u["off"], u["len"], u.get("turn")] for tid, u in self.pending.items()},
-                     self.next_start, None, seen)
+                     self.next_start, None, seen, self.run)
 
 
 class CodexParser(Parser):
@@ -1177,7 +1226,7 @@ class CodexParser(Parser):
         return {}
 
     def state_after(self, off, seen):
-        return State(off, self.turn, {}, None, self.last_agent, seen)
+        return State(off, self.turn, {}, None, self.last_agent, seen, self.run)
 
     def feed(self, record):
         value = record.value
@@ -1187,7 +1236,11 @@ class CodexParser(Parser):
         if not isinstance(payload, dict):
             return
         at = (record.offset, record.length)
+        if kind == "turn_context":
+            self.run.update(model=payload.get("model"), effort=payload.get("effort"))
+            return
         if kind == "session_meta":
+            self.run["provider"] = payload.get("model_provider")
             stamp = payload.get("timestamp") or value.get("timestamp")
             if _ts(stamp):
                 self.add(at=at, ts=stamp, actor="system", target=self.me, kind="session_start", sub="first",
@@ -1231,7 +1284,8 @@ class CodexParser(Parser):
                     payload2 = found["payload"]
                     self.add(at=(position[0], position[1]), ts=self.item_ts(payload2, found, "completed_at_ms"),
                              kind="assistant_text", summary=store.one_line(text), text=text, sub=item.get("id") or "m",
-                             refs={"message_id": item.get("id"), "final": True}, turn_id=payload2.get("turn_id") or turn)
+                             refs={"message_id": item.get("id"), "final": True, **self.made_with()},
+                             turn_id=payload2.get("turn_id") or turn)
 
     def item(self, at, value, payload, item):
         kind = item.get("type")
@@ -1246,7 +1300,7 @@ class CodexParser(Parser):
             if not text.strip() or _ts(end) is None:
                 return
             self.add(at=at, ts=end, kind="assistant_text", summary=store.one_line(text), text=text, sub=item.get("id") or "m",
-                     refs={"message_id": item.get("id"), "final": False}, turn_id=turn)
+                     refs={"message_id": item.get("id"), "final": False, **self.made_with()}, turn_id=turn)
             self.fresh_rows[turn] = self.rows[-1]
             self.last_agent[turn] = [at[0], at[1]]
         elif kind == "McpToolCall":
@@ -1279,14 +1333,14 @@ class CodexParser(Parser):
             text = "\n".join(str(x) for x in (item.get("summary_text") or []) + (item.get("raw_content") or []))
             if text.strip() and _ts(end):
                 self.add(at=at, ts=end, kind="thinking", summary="thinking", text=text, sub=item.get("id") or "r",
-                         refs={"message_id": item.get("id")}, turn_id=turn)
+                         refs={"message_id": item.get("id"), **self.made_with()}, turn_id=turn)
         else:
             self.skip(f"codex:{kind}")
 
     def _tool(self, use, text, is_error, end):
         if not use["id"] or _ts(use["ts"] or end) is None:
             return
-        use = {**use, "ts": use["ts"] or end}
+        use = {**use, "ts": use["ts"] or end, "made_with": self.made_with()}
         self.add_tool(tool_event(use, text, is_error, end, self))
 
     def user_message(self, at, item, text, ts, turn):

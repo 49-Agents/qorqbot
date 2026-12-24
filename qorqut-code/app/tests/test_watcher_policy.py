@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.application import OperationDescriptor
@@ -18,10 +19,11 @@ from qorqut_operations.contracts import InvocationContext, InvocationOptions, Pr
 from qorqut_operations.policy.resolver import AgentPolicyBasis, PolicyResolver
 
 from qorqut import spend_approval
+from qorqut.composition import policy
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.composition.catalog import builtin_registry
-from qorqut.composition.policy import (HOST_POLICY_RULES, ORDUBASHY_WITHHELD, TRACE_READS, WATCHER_WORK,
-                                       resolve_operation_policy)
+from qorqut.composition.policy import (HOST_POLICY_RULES, ORDUBASHY_WITHHELD, TRACE_READS, WATCHER_HANDLER_REFUSED,
+                                       WATCHER_WORK, resolve_operation_policy)
 
 from private_thread_runtime import build_runtime
 
@@ -29,9 +31,10 @@ MCP = frozenset({'mcp'})
 # The operations the built-in catalog does not declare here: the watcher's own, the Trace reads (the service
 # runtime) and Ordubashy's role-keyed reads (their services).
 DECLARED = {name: 'read' for name in TRACE_READS}
-DECLARED.update({'watcher_run_get': 'read', 'watcher_report_send': 'records',
+DECLARED.update({'watcher_run_get': 'read', 'watcher_promises_list': 'read', 'watcher_report_send': 'records',
                  'conversation_history_search': 'read', 'conversation_history_get': 'read',
                  'settings_get': 'read', 'extensions_list': 'read'})
+DECLARED.update({name: 'read' for name in WATCHER_HANDLER_REFUSED})
 
 
 def registry(*, spend=False, plugin=None):
@@ -57,7 +60,7 @@ class WatcherPolicy(unittest.TestCase):
                                         role_id=role, scope=scope)
 
     def test_its_two_own_operations_are_allowed_and_nobody_elses(self):
-        self.assertEqual(WATCHER_WORK, frozenset({'watcher_run_get', 'watcher_report_send'}))
+        self.assertEqual(WATCHER_WORK, frozenset({'watcher_run_get', 'watcher_promises_list', 'watcher_report_send'}))
         for name in sorted(WATCHER_WORK):
             self.assertEqual(self.decision(name).mode, 'allow', name)
             for role in ('ordubashy', 'learning-applier', 'global-worker', None):
@@ -89,10 +92,20 @@ class WatcherPolicy(unittest.TestCase):
             self.assertEqual(self.decision('trace_read', role).mode, 'deny', role)
 
     def test_a_read_ordubashy_may_read_is_allowed(self):
-        for name in ('tasks_list', 'crm_entries_list', 'agents_list', 'owner_conversation_get',
-                     'conversation_history_search', 'conversation_history_get', 'settings_get', 'extensions_list'):
+        for name in ('tasks_list', 'crm_entries_list', 'agents_list'):
             self.assertEqual(self.decision(name).mode, 'allow', name)
             self.assertEqual(self.decision(name, scope='project').mode, 'allow', name)
+
+    def test_a_read_whose_handler_refuses_it_is_denied_and_unchanged_for_ordubashy(self):
+        for name in sorted(WATCHER_HANDLER_REFUSED):
+            for scope in ('global', 'project'):
+                decision = self.decision(name, scope=scope)
+                self.assertEqual((decision.mode, decision.provenance), ('deny', 'watcher_handler_refused'), (name, scope))
+                listed = self.decision(name, 'ordubashy', scope=scope)
+                with mock.patch.object(policy, 'WATCHER_HANDLER_REFUSED', frozenset()):
+                    self.assertEqual(self.decision(name, 'ordubashy', scope=scope), listed, (name, scope))
+                    # Taking a name off the list is all it takes to give the Watcher the read.
+                    self.assertEqual(self.decision(name, scope=scope).mode, 'allow', (name, scope))
 
     def test_a_withheld_or_owner_only_or_dashboard_read_is_denied(self):
         for name in sorted(ORDUBASHY_WITHHELD):
@@ -114,7 +127,6 @@ class WatcherPolicy(unittest.TestCase):
     def test_its_rule_decides_before_the_role_keyed_rules(self):
         # Its point 5 reuses the coordinator's route, which these rules would otherwise refuse it: the rule must come
         # first, straight after the spend-approval rule that is first of all.
-        from qorqut.composition import policy
         rules = HOST_POLICY_RULES.before_override
         self.assertEqual((rules[0], rules[1]), (spend_approval.policy_rule, policy._watcher))
         for later in (policy._owner_sends, policy._extension_policy, policy._user_input, policy._ordubashy_reads,
@@ -126,7 +138,6 @@ class WatcherPolicy(unittest.TestCase):
         decision = self.decision(spend_approval.OPERATION, catalog=catalog)
         self.assertEqual((decision.mode, decision.provenance), ('signoff', 'spend_approval_owner'))
         # The Watcher rule passes the name through, so the spend-approval rule stays the only one that decides it.
-        from qorqut.composition import policy
         self.assertIsNone(policy._watcher(spend_approval.OPERATION, {}, {}, catalog, role_id='watcher', scope='global',
                                           resolve=None))
         self.assertLess(HOST_POLICY_RULES.before_override.index(spend_approval.policy_rule),

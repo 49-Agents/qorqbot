@@ -304,7 +304,7 @@ class Indexer:
         projector = Projector(session["provider"], session["conversation_id"],
                               ProjectorState.load(saved), self._resolver(session))
         hidden_from, hidden_until = saved.get("hidden_from"), saved.get("hidden_until")
-        completions, turns, consumed, count = [], [], start, 0
+        completions, turns, silent, consumed, count = [], [], [], start, 0
         if start < receipt.record_boundary:
             with archive.iter_records(receipt, offset=start) as records:
                 for record in records:
@@ -317,6 +317,8 @@ class Indexer:
                         hidden_until = record.offset
                     if outcome.completion:
                         completions.append(outcome.completion)
+                    if outcome.silent_end:
+                        silent.append(outcome.silent_at)
                     turns.extend(_user_turns(outcome.entries))
                     consumed = record.end
                     count += 1
@@ -331,7 +333,7 @@ class Indexer:
         # A conversation resumed by a later binding is already finalized on its capture row; the binding's own end still has to be
         # recorded once.
         unmarked = finalized and session.get("final_captured_at") is None
-        if not completions and not turns and not unmarked and not store.capture_changes(
+        if not completions and not turns and not silent and not unmarked and not store.capture_changes(
                 capture, **self._proposal(capture, session, receipt, consumed, state, finalized)):
             # Nothing to record: the row already holds exactly the state this step would write.
             result.finalized = finalized
@@ -366,6 +368,7 @@ class Indexer:
                                                   + completion.key).encode()).hexdigest()
                             record_attention_activity(uow, session['agent_id'], 'agent_activity', stamp.isoformat(),
                                 'native-reply:' + key, attention=self.runtime.application.ordubashy_attention)
+            self._settle_replies(uow, lineage, completions, silent, session if finalized else None, now)
             for turn in turns:
                 # A pointer and a time only. It notifies nobody and moves no counter: the turn is the owner's own text.
                 store.insert_owner_turn(conn, lineage=lineage, kind=turn.identity_kind, key=turn.key, session_id=session["id"],
@@ -380,6 +383,19 @@ class Indexer:
             if grew and (changes or result.completions):
                 store.bump(conn, session["agent_id"])
             result.finalized = finalized
+
+    def _settle_replies(self, uow, lineage, completions, silent, ended, now):
+        """Give the owner messages whose recorded answer is this turn's reply that reply, or reopen them when the turn or the
+        whole session (``ended``) gave none."""
+        pending = getattr(self.runtime, "pending_replies", None)
+        if pending is None:
+            return
+        ends = [(_turn_time(completion.timestamp, now), lineage.reply_id(completion.identity_kind, completion.key))
+                for completion in completions]
+        ends += [(_turn_time(at, now), None) for at in silent]
+        if ended is not None:
+            ends.append((_turn_time(ended.get("ended_at"), now), None))
+        pending.settle(uow, lineage.agent_id, ends)
 
     def _refresh_provenance(self, archive, capture, session, receipt, saved, result):
         """Bounded, resumable replay of an old cursor's state, without replaying effects.
@@ -443,6 +459,10 @@ class Indexer:
             store.update_capture(conn, capture, error_code=f"final_unavailable:{code}"[:120])
             store.mark_final_captured(conn, session["id"], utc_now())
             store.bump(conn, session["agent_id"])
+            pending = getattr(self.runtime, "pending_replies", None)
+            if pending is not None:
+                # What the rest of the session said is not known here; the answer is asked for again.
+                pending.settle(uow, session["agent_id"], [(_turn_time(session.get("ended_at"), utc_now()), None)])
         self._attempts.pop((session["id"],), None)
 
     def final_failed(self, session: dict, result: StepResult) -> bool:

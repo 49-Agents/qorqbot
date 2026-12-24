@@ -4,6 +4,7 @@
 binding and attribution, and forwarding of an owner message to Ordubashy.
 ``Messages`` is that flow with this adapter bound, so ``InboxService`` constructs it from the inbox alone."""
 from qorqut.agents.contact import owner_directed_target
+from qorqut.agents.roles import WATCHER_REFUSAL, is_watcher
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.inbox import Messages as OperationsMessages
 from .owner_forwarding import forward_owner_message
@@ -96,3 +97,10 @@ class MessageHost:
 class Messages(OperationsMessages):
     def __init__(self, inbox):
         super().__init__(inbox, host=MessageHost(inbox))
+
+    def peer(self, ctx, identity, uow, *, allow_owner=False):
+        """The Watcher is nobody's peer. A message, the recipient list and every broadcast (selecting, saving and delivering
+        one) come through here."""
+        if is_watcher(uow.connection, identity):
+            raise DomainError('validation_error', WATCHER_REFUSAL)
+        return super().peer(ctx, identity, uow, allow_owner=allow_owner)

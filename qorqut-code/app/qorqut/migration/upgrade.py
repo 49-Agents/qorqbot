@@ -20,8 +20,12 @@ and the last reminded board key), ``flares`` (the flare queue and its item and o
 public name of each record, kept for good), ``watcher_runs`` (the Watcher's hourly runs and the items of their reports),
 ``signoff_submissions`` (canonical owner submissions and handling state), ``ordubashy_authority`` (the scoped owner-authority
 ledger), ``task_outcomes`` (per-outcome acceptance and evidence), and ``signoff_submission_tasks`` (stable source-to-Task
-follow-up bindings). These additive Ordubashy transforms start empty:
-old cards, approvals and Tasks are never replayed or upgraded into fresh input, authority or evidence.
+follow-up bindings), ``signoff_recipients`` (the index behind the Signoff recipient lookup), ``instruction_receipts``
+(private owner directives and their append-only receipts), ``outbound_attempts``
+(the host-only record of outbound provider calls whose result must not be lost), and ``intake_ledger`` (clause labels,
+completeness and refusal counts per owner input, and the go-live time from which owner messages count). These additive
+Ordubashy transforms start empty: old cards, approvals and Tasks are never replayed or upgraded into fresh input,
+authority or evidence.
 
 Run ``python -m qorqut.migration.upgrade COMMAND --instance-root ROOT`` with the
 target component selection and optional --extensions-config.
@@ -66,7 +70,7 @@ from qorqut.migration import delegation_handover
 from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
                               public_ids, watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
-                              signoff_recipients, instruction_receipts)
+                              signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -76,7 +80,8 @@ from qorqut.service.ownership import InstanceOwnership
 # the definition of an existing object also names it in CHANGED.
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
               delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids,
-              watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients, instruction_receipts)
+              watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients,
+              instruction_receipts, outbound_attempts, intake_ledger)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 

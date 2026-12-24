@@ -13,6 +13,8 @@ source handlers are an explicit required argument: this module neither imports n
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import json
+import logging
+import sqlite3
 from dataclasses import replace
 from typing import Protocol
 
@@ -25,7 +27,12 @@ from qorqut_operations.discussion import ThreadItem, set_follow
 from qorqut_operations.tasks.relocation import moved_location
 from qorqut_operations.tasks.scope import task_context
 
+from . import intake
+from .event_ids import EVENT_ID
+from .intake_ledger import LEDGER_EVENT
 from .events import acknowledgement_note, row_for, source_summary
+
+LOG = logging.getLogger(__name__)
 
 # The thread entries a Task event carries on the pending page: how many, and how much of each.
 ENTRY_LIMIT, ENTRY_TEXT = 5, 600
@@ -70,15 +77,26 @@ class InboxHost(Protocol):
     def decorate_after_extensions(self, ctx, row, item, uow) -> None:
         """Add the host's pointer fields to the event ``item`` after the selected extensions decorated it."""
 
+    def owner_thread_message(self, row, uow):
+        """The owner message of a private-thread event as ``{id, text, record}``, or None when it is not the owner's
+        message in a thread with no peer agent."""
+
     def active_event_claim(self, agent_id, event_id, uow) -> bool:
         """Whether a live delegated assignment of ``agent_id`` currently owns ``event_id``."""
 
     def augment_subscriptions(self, service, ctx, result, uow):
         """``result`` (the listed subscriptions) with the host's automatic follows merged in."""
 
+    def named_tasks(self, ctx, refs, text, uow):
+        """``{"tasks": [...], "tasks_total": N}`` for the readable Tasks the input names by ``refs`` and in ``text``, or ``{}``."""
+
+    def status_counts(self, ctx, last_read, uow):
+        """The ``status`` counts of a list read; ``last_read`` is when the agent's last one began, or None."""
+
 
 HOST_METHODS = ('managed_subject', 'reaches_project', 'private_visible', 'integration_visible', 'event_visible',
-                'decorate_before_extensions', 'decorate_after_extensions', 'active_event_claim', 'augment_subscriptions')
+                'decorate_before_extensions', 'decorate_after_extensions', 'owner_thread_message', 'active_event_claim',
+                'augment_subscriptions', 'named_tasks', 'status_counts')
 
 
 class InboxService:
@@ -107,11 +125,11 @@ class InboxService:
         TARGET = {'source_type': {'enum': list(self.subscribable)}, 'source_id': SOURCE_ID}
         operations = {
             'inbox_list': ({'consumer_id': CONSUMER, 'after': {'type': 'integer', 'minimum': 0},
-                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, (),
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'event_id': EVENT_ID}, (),
                 instruction_text('service-read-a-batch-of-your-pending-updates-for')),
             'inbox_subscriptions_list': (WORKER, (), instruction_text('service-list-authorized-subscriptions-including-automatic-owner-task-follows')),
             'inbox_acknowledge': ({'consumer_id': CONSUMER, 'event_ids': {'type': 'array', 'minItems': 1, 'maxItems': 100,
-                'uniqueItems': True, 'items': {'type': 'integer', 'minimum': 1}}, 'outcome': {'type': 'string', 'maxLength': 2000}, 'note_refs': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'properties': {'event_id': {'type': 'integer', 'minimum': 1}, 'message_id': {'type': 'string', 'minLength': 1, 'maxLength': 200}, 'reviewed_history': {'type': 'boolean'}}, 'required': ['event_id'], 'additionalProperties': False}}},
+                'uniqueItems': True, 'items': EVENT_ID}, 'outcome': {'type': 'string', 'maxLength': 2000}, 'note_refs': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'properties': {'event_id': EVENT_ID, 'message_id': {'type': 'string', 'minLength': 1, 'maxLength': 200}, 'reviewed_history': {'type': 'boolean'}}, 'required': ['event_id'], 'additionalProperties': False}}},
                 ('event_ids',), instruction_text('service-acknowledge-exact-handled-events-a-read-or-a')),
             'inbox_subscribe': ({**TARGET, **WORKER, 'include_related': {'type': 'boolean'}}, ('source_type', 'source_id'),
                 instruction_text('service-follow-an-authorized-item-a-task-action-or')),
@@ -123,7 +141,8 @@ class InboxService:
             args = schema({**SCOPE, **fields}, required)
             if name in {'inbox_list', 'inbox_subscriptions_list'}:
                 descriptor = OperationDescriptor(name, args, **common, effect_kind='read', description=description,
-                    read=lambda ctx, a, opt, uow, op=name: self.read(op, ctx, a, uow))
+                    read=lambda ctx, a, opt, uow, op=name: self.read(op, ctx, a, uow),
+                    read_outside=self.read_list if name == 'inbox_list' else None)
             else:
                 descriptor = OperationDescriptor(name, args, **common, description=description,
                     prepare=lambda ctx, a, opt, uow, op=name: self.prepare(op, ctx, a, uow), apply=self.apply)
@@ -188,6 +207,8 @@ class InboxService:
         handler = self.sources.get(row['source_type'])
         if handler is not None and handler.event_visible is not None:
             return bool(handler.event_visible(self, ctx, row, uow))
+        if row['source_type'] == LEDGER_EVENT:
+            return intake.keeps_ledger(ctx, uow)
         owned = self.host.event_visible(ctx, row, uow)
         if owned is not None:
             return owned
@@ -242,20 +263,24 @@ class InboxService:
             for row in rows:
                 cursor = row['id']
                 if self.event_visible(ctx, row, uow):
-                    item = self.event_item(ctx, row, uow)
-                    entries = self.task_entries(row, uow)
-                    if row['source_type'] == 'signoffs':
-                        entries, entries_more = self.signoff_entries(ctx, row, uow)
-                        if entries_more:
-                            item['entries_more'] = entries_more
-                    if entries:
-                        item['entries'] = entries
-                    found.append(item)
+                    found.append(self.page_item(ctx, row, uow))
                     if len(found) > limit: break
         more = len(found) > limit
         return {'items': found[:limit], 'next_cursor': found[limit - 1]['id'] if more else None}
 
-    def task_entries(self, row, uow):
+    def page_item(self, ctx, row, uow, *, whole=False):
+        """One event as a page shows it: its view and the latest entries of its source, or every entry uncut."""
+        item = self.event_item(ctx, row, uow)
+        entries = self.task_entries(row, uow, whole=whole)
+        if row['source_type'] == 'signoffs':
+            entries, entries_more = self.signoff_entries(ctx, row, uow, whole=whole)
+            if entries_more:
+                item['entries_more'] = entries_more
+        if entries:
+            item['entries'] = entries
+        return item
+
+    def task_entries(self, row, uow, *, whole=False):
         """What a Task event recorded in the Task's thread: the system line naming the change, then any note written
         with it, so the pending page says what happened without a read of every Task it mentions.
 
@@ -264,12 +289,13 @@ class InboxService:
         if row['source_type'] != 'tasks':
             return []
         found = []
+        count, size = (-1, None) if whole else (ENTRY_LIMIT, ENTRY_TEXT)
         for message in uow.connection.execute(
                 "SELECT kind,body,author_id,recorder_id FROM thread_messages WHERE project_id IS ? AND item_type='task' "
                 "AND item_id=? AND event_id=? ORDER BY CASE kind WHEN 'system' THEN 0 ELSE 1 END,created_at,id LIMIT ?",
-                (row['project_id'], row['source_id'], row['id'], ENTRY_LIMIT)):
-            entry = {'kind': 'note' if message['kind'] == 'comment' else 'system', 'text': message['body'][:ENTRY_TEXT]}
-            if len(message['body']) > ENTRY_TEXT:
+                (row['project_id'], row['source_id'], row['id'], count)):
+            entry = {'kind': 'note' if message['kind'] == 'comment' else 'system', 'text': message['body'][:size]}
+            if size and len(message['body']) > size:
                 entry['truncated'] = True
             if message['kind'] == 'comment':
                 author = uow.repository('principals').get(message['author_id'] or message['recorder_id'])
@@ -277,16 +303,17 @@ class InboxService:
             found.append(entry)
         return found
 
-    def signoff_entries(self, ctx, row, uow):
+    def signoff_entries(self, ctx, row, uow, *, whole=False):
         found, total = [], 0
+        count, size = (-1, None) if whole else (SIGNOFF_ENTRY_LIMIT, ENTRY_TEXT)
         for note in uow.connection.execute(
                 "SELECT n.body,n.created_by,COUNT(*) OVER () AS total FROM json_each(?,'$.note_ids') ids "
                 "JOIN signoff_notes n ON n.id=ids.value "
                 "WHERE n.signoff_id=? AND n.created_by<>? ORDER BY CAST(ids.key AS INTEGER) LIMIT ?",
-                (row['visibility_json'], row['source_id'], ctx.principal_id, SIGNOFF_ENTRY_LIMIT)):
+                (row['visibility_json'], row['source_id'], ctx.principal_id, count)):
             total = note['total']
-            entry = {'kind': 'note', 'text': note['body'][:ENTRY_TEXT]}
-            if len(note['body']) > ENTRY_TEXT:
+            entry = {'kind': 'note', 'text': note['body'][:size]}
+            if size and len(note['body']) > size:
                 entry['truncated'] = True
             author = uow.repository('principals').get(note['created_by'])
             entry['by'] = author['display_name'] if author else 'Unknown'
@@ -363,7 +390,26 @@ class InboxService:
     def read(self, operation, ctx, args, uow):
         ctx = self.subject(ctx, args, uow)
         if operation == 'inbox_subscriptions_list': return {'items': self.subscriptions(ctx, uow)}
-        return self.pending(ctx, uow, after=args.get('after', 0), limit=args.get('limit', 20))
+        if 'event_id' in args: return intake.detail(self, ctx, uow, args['event_id'])
+        mark = uow.repository('inbox_reads').get(ctx.principal_id)
+        return {**intake.listed(self, ctx, uow, after=args.get('after', 0), limit=args.get('limit', 20)),
+                'status': self.host.status_counts(ctx, mark and mark['last_read_at'], uow)}
+
+    def read_list(self, ctx, args, options):
+        """The read, then the mark that it happened, in a unit of its own: what arrives during the read is new next time. The
+        mark claims and acknowledges nothing, and a read whose mark cannot be written still answers."""
+        began = timestamp(self.clock)
+        with self.app.database.read() as uow:
+            result = self.read('inbox_list', ctx, args, uow)
+        if 'event_id' not in args and ctx.delegation_assignment_id is None:
+            try:
+                with self.app.database.transaction() as uow:
+                    self.app.ensure_writes_open(uow)
+                    uow.connection.execute('INSERT INTO inbox_reads(agent_id,last_read_at) VALUES(?,?) ON CONFLICT(agent_id) '
+                        'DO UPDATE SET last_read_at=max(last_read_at,excluded.last_read_at)', (ctx.principal_id, began))
+            except (DomainError, sqlite3.Error) as error:
+                LOG.warning('The inbox read mark was not saved: %s', error)
+        return result
 
     def validate_mutation(self, operation, ctx, args, uow):
         ctx = self.subject(ctx, args, uow)
@@ -439,12 +485,15 @@ class InboxService:
         for row in events:
             if row['delivery_acknowledged_at'] is not None:
                 continue
-            if (json.loads(row['visibility_json'] or '{}').get('submission_id') and
-                    'delivery_received_outcome' in row.keys() and row['delivery_received_outcome'] is not None):
-                continue  # The canonical input was already received/read, but may still be unhandled.
-            expected, ambiguous = self.expected_note(row, uow)
             ref = by_event.get(row['id'])
-            if ambiguous:
+            # The canonical input was already received/read, but may still be unhandled: it needs no note again, and a
+            # note the caller does name must still be the right one.
+            received = bool(json.loads(row['visibility_json'] or '{}').get('submission_id') and
+                            'delivery_received_outcome' in row.keys() and row['delivery_received_outcome'] is not None)
+            if received and not (ref and ref.get('message_id')):
+                continue
+            expected, ambiguous = self.expected_note(row, uow)
+            if ambiguous and not received:
                 if not (ref and ref.get('reviewed_history')):
                     raise DomainError('owner_note_unread', f"Event {row['id']} predates note tracking and a later response replaced "
                         f"its decision. Read the notes of signoff {row['source_id']} with signoffs_notes_list, handle the owner "

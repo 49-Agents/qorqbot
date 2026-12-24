@@ -47,7 +47,7 @@ class Registry:
             raise DomainError('operation_unavailable', 'Operation is not installed')
         self.clock.advance(self.delays[canonical].get('lookup', 0))
         return SimpleNamespace(name=canonical, transport_only=False, input_schema={'properties': {}},
-            scope_kinds={'project'}, version=1)
+            scope_kinds={'project'}, version=1, effect_kind=self.delays[canonical].get('effect_kind', 'read'))
 
 
 class Caller:

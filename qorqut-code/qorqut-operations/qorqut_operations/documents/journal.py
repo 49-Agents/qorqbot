@@ -46,7 +46,7 @@ class JournalOperations:
                 ('journal_entry_archive', edit, ('document_id','expected_revision','expected_content_hash')),
             ):
                 registry.register(OperationDescriptor(name, schema({**fields,'relay':RELAY}, (*required,'relay')),
-                    effect_kind='compound', supports_signoff=False,
+                    effect_kind='compound', supports_signoff=False, proof=True,
                     description=instruction_text(name.replace('_','-')),
                     prepare=lambda c,a,o,u,op=name:self.prepare(op,c,a,u),
                     apply=self.sources.apply, validate_targets=self.validate, **shared))

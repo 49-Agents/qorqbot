@@ -10,6 +10,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, utc_now, plain
 from qorqut_operations.application.plans import PlanBuilder, UUID, TEXT, schema, apply_records, ref
 from qorqut.management.identity import require_protected_control
+from qorqut.composition.compactions import BLOCKED_TEXT
 from qorqut.managed_runtime import mode
 from qorqut_operations.storage.database import labelled
 from . import terminal_actions
@@ -160,7 +161,9 @@ class TerminalControl:
         working = is_open and found.get('phase') in ('working', 'blocked')
         return {'state': 'off' if off else ('open' if is_open else 'asleep'), 'turn': 'working' if working else 'idle',
                 'client': self._client(row), 'on': not off, 'off': off, 'open': is_open, 'asleep': not is_open and not off,
-                'working': working, 'phase': found.get('phase'), 'activity': found.get('activity')}
+                'working': working, 'phase': found.get('phase'), 'activity': found.get('activity'),
+                # Read from the stored row: the failed session is closed, so no host can say it.
+                **({'stopped_reason': BLOCKED_TEXT} if opener.blocked(row['agent_id']) else {})}
 
     def _client(self, row):
         """The client the agent's session runs: the stored choice, else the one its profile names."""

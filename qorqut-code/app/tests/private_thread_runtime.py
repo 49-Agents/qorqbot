@@ -30,7 +30,10 @@ class Policy:
     def resolve(self, ctx, descriptor, targets, uow):
         return PolicyDecision('allow', 'test', {'global_capability': descriptor.global_capability})
 
-    def context_for(self, *args, **kwargs):
+    def context_for(self, principal_id, *args, uow=None, **kwargs):
+        # The owner's own view, which the inbox counts read; no agent has attention work here.
+        if uow is not None and uow.repository('principals').get(principal_id)['kind'] == 'human':
+            return InvocationContext(Principal(principal_id, 'human'), global_capabilities={'read_global_context'})
         raise DomainError('not_found', 'No active attention work in this fixture')
 
 
@@ -49,6 +52,8 @@ def build_runtime(tmp_path):
     runtime = SimpleNamespace(database=database, application=app, signoffs=signoffs, inbox=inbox,
         focus=SimpleNamespace(inbox=inbox), paths=SimpleNamespace(runtime=tmp_path / 'runtime'), selection=NO_EXTENSIONS)
     app.ordubashy_attention = Attention(runtime)
+    app.attention = SimpleNamespace(legacy=SimpleNamespace(
+        resolve=lambda ctx, source, uow: {**source, 'label': 'Example', 'project_slug': None}))
     runtime.private_conversations = PrivateConversations(inbox, references=signoffs.notes).register()
     runtime.reminders = ReminderService(runtime).register()
     owner, coordinator, worker = new_id(), new_id(), new_id()

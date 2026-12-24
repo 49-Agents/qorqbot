@@ -30,8 +30,9 @@ from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.tasks.schema import CLOSED_STATES
 from qorqut_operations.tasks.types import LINE_LIMIT
 
-from qorqut.composition.compactions import TABLE
+from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
 from qorqut.composition import public_ids as host_public_ids
+from qorqut.domains.owner_inputs import reads_own_messages
 from qorqut.management.identity import configured_ordubashy
 
 NAME = "compaction_handoff_file"
@@ -40,10 +41,16 @@ OPEN = ("partly", "remaining")
 STOPPED = (("doing", "Step in progress"), ("last_action", "Last action and its result"), ("next_action", "Next action"),
            ("waiting_on", "Waiting on"))
 FIRST_PERIOD = timedelta(hours=24)      # what a first handoff, with none before it, answers for
-MAX_MESSAGES = 100                      # per channel and period; older ones of a longer period are not listed
+MAX_MESSAGES = 100                      # per channel and period; the opening counts the older ones it leaves out
 MESSAGE_CAP = 3000                      # characters of one owner message in the opening; the rest is read by its id
+OWNER_SECTION_CAP = 120_000             # characters of both owner-message sections of an opening, headings and all
+OWNER_WHOLE_ROOM = OWNER_SECTION_CAP // 2      # of those, kept for the newest messages in their exact words
+FOLDED_IDS = 4 * MAX_MESSAGES           # ids of open folded messages a worker's counted line names; a filing has no more
+STEP_PREVIEW = 80                       # characters of the next step on a shortened message's line
 PREVIEW = 200
 WORKER_LINES = 40
+# Where the owner writes a note, as the opening names the record: a Signoff is the owner's card.
+NOTE_PLACES = {"signoff": "card", "task": "Task", "table": "table", "focus_card": "focus card"}
 
 
 HANDLE = {"type": "string", "pattern": "^m[1-9][0-9]{0,3}$"}
@@ -117,6 +124,10 @@ HOLDS_AGENT = "; an open message that no Task holds is filed without one"
 OPENING = ("This conversation continues your work. Your previous conversation was closed because its context was nearly full, "
            "and nothing of it is carried over except what follows. You filed this handoff yourself before it closed, and every "
            "note in it is also on the Task it names: read a Task before you act on it.")
+LISTED_HEADING = "THE OWNER'S MESSAGES TO YOU, IN THEIR EXACT WORDS, AND WHERE EACH STANDS BY YOUR HANDOFF"
+ARRIVED_HEADING = "THE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them."
+SHORTENED = "Older messages are shown as a line only: read one in full with conversation_history_get by the ID on its line."
+SHORTENED_NO_TOOL = "Older messages are shown as a line only, each with its ID."
 
 
 def stamp(moment: datetime) -> str:
@@ -131,7 +142,12 @@ def where(message):
     place = message["place"]
     if message["channel"] == "chat" or not place:
         return message["channel"]
-    return f"thread on {place['type'].replace('_', ' ')} \"{place['title']}\"" if place.get("title") else "thread"
+    title = place.get("title")
+    if message["channel"] == "note":
+        # A note says which record the owner wrote it on, in the words the owner reads there.
+        on = NOTE_PLACES.get(place["type"])
+        return f"note on {on} \"{title}\"" if on and title else "note"
+    return f"thread on {place['type'].replace('_', ' ')} \"{title}\"" if title else "thread"
 
 
 def cut(text, limit=PREVIEW):
@@ -139,6 +155,11 @@ def cut(text, limit=PREVIEW):
         return "(text not readable now)"
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def after(at):
+    """The ``until`` that takes in a message written ``at``: the end of a period is not part of it."""
+    return stamp(datetime.fromisoformat(at.replace("Z", "+00:00")) + timedelta(microseconds=1))
 
 
 def named(task, public=None):
@@ -499,18 +520,25 @@ class CompactionHandoff:
     def ask(self, ctx, uow, *, reason="context", context=None):
         """Ask for a handoff for context or at the owner's request: fix the period it answers for and return
         ``(row id, the request to send the agent)``. The row waiting to be opened is reused, so asking again asks for the same
-        handoff. The caller owns the write transaction."""
+        handoff. ``request_json`` keeps the time of the first ask in this conversation (``first_asked_at``); ``requested_at`` is
+        the latest one. The caller owns the write transaction."""
         ctx = self.agent(ctx, uow)
         waiting, _ = self.rows(uow, ctx.principal_id)
         now = stamp(self.clock())
+        first = now
+        held = (waiting["request_json"] or {}) if waiting else {}
+        # A row left over from another conversation, or one the agent filed unasked, starts a new recovery.
+        if waiting and waiting["reason"] != "agent" and held.get("session_id") == (context or {}).get("session_id"):
+            first = held.get("first_asked_at") or waiting["requested_at"]
+        context = {**(context or {}), "first_asked_at": first}
         if waiting:
-            uow.repository(TABLE).update(waiting["id"], {"reason": reason, "requested_at": now, "request_json": context or {},
+            uow.repository(TABLE).update(waiting["id"], {"reason": reason, "requested_at": now, "request_json": context,
                                                          "listed_until": now})
             identity = waiting["id"]
         else:
             identity = new_id()
             uow.repository(TABLE).insert({"id": identity, "agent_id": ctx.principal_id, "reason": reason, "requested_at": now,
-                                          "request_json": context or {}, "listed_from": self.form(ctx, uow)["since"],
+                                          "request_json": context, "listed_from": self.form(ctx, uow)["since"],
                                           "listed_until": now, "filed_at": None, "filing_json": None, "opened_at": None,
                                           "opened_json": None})
         listed = self.form(ctx, uow)["messages"]
@@ -521,7 +549,7 @@ class CompactionHandoff:
         if reason == "owner":
             first = "The owner asked to compact this conversation now (/compact)."
             request = request.replace("Your context is nearly full.", first, 1)
-            note = (context or {}).get("note")
+            note = context.get("note")
             if note:
                 request = request.replace(first, first + f"\nThe owner's note for this handoff: «{note}»", 1)
         return identity, request.format(messages="\n".join(self.line(message, public) for message in listed) or none,
@@ -539,10 +567,17 @@ class CompactionHandoff:
         filing = waiting["filing_json"] or {}
         entries = {entry["message_id"]: entry for entry in filing.get("messages", ())}
         listed = [message for message in form["messages"] if message["at"] < waiting["listed_until"] or message["id"] in entries]
-        later = self.runtime.owner_inputs.addressed(ctx, uow, since=waiting["listed_until"], until=stamp(self.clock()),
+        now = stamp(self.clock())
+        later = self.runtime.owner_inputs.addressed(ctx, uow, since=waiting["listed_until"], until=now,
                                                     limit=MAX_MESSAGES)
         known = {message["id"] for message in listed}
         coordinator = self.is_coordinator(uow, ctx.principal_id)
+        request = waiting["request_json"] or {}
+        # An agent that can read a message by its id gets the bounded sections. The opening that ends a block is bounded for
+        # every agent: its input was too large once already.
+        ends_block = request.get("cause") == BLOCK_EXIT
+        readable = coordinator or reads_own_messages(uow.connection, ctx.principal_id)
+        cap = readable or ends_block
         # The public ids the opening reads out: every Task the filed handoff names, and every owner message it quotes or
         # cuts (the cut names the id the rest is read by).
         public = host_public_ids.names(uow, task_ids(filing) + [("record", message["id"]) for message in (*listed, *later)])
@@ -556,15 +591,31 @@ class CompactionHandoff:
         if coordinator:
             parts[0] += ("\nUse owner_directives_list to reconcile pending preferences with their original sources. "
                          "Pending review is not standing approval.")
-        if listed:
-            parts.append("THE OWNER'S MESSAGES TO YOU, IN THEIR EXACT WORDS, AND WHERE EACH STANDS BY YOUR HANDOFF\n"
-                         + "\n".join(self.quoted(message, entries.get(message["id"]), cap=coordinator, public=public)
-                                     for message in listed))
+        if ends_block and request.get("note"):
+            # No ask was sent, so the agent has not seen the note of the owner's /compact.
+            parts.append("THE OWNER'S NOTE WITH /compact, IN THEIR EXACT WORDS\n" + request["note"])
         arrived = [message for message in later if message["id"] not in known]
-        if arrived:
-            parts.append("THE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them.\n"
-                         + "\n".join(self.quoted(message, None, pending=False, cap=coordinator, public=public)
-                                     for message in arrived))
+        # Both sections as one list, oldest first: ``(message, its filed entry, whether it needs one, its exact words)``.
+        quotes = [(message, entries.get(message["id"]), pending,
+                   self.quoted(message, entries.get(message["id"]), pending=pending, cap=cap, readable=readable, public=public))
+                  for group, pending in ((listed, True), (arrived, False)) for message in group]
+        sections = [(heading, len(group)) for heading, group in ((LISTED_HEADING, listed), (ARRIVED_HEADING, arrived)) if group]
+        top, folded, texts = [], 0, [quote[-1] for quote in quotes]
+        if cap and sections:
+            framing = sum(len(heading) for heading, _ in sections) + 2 * (len(sections) - 1)   # and the blank line between two
+            top, folded, texts = self.within(quotes, OWNER_SECTION_CAP - framing, public, readable=readable, searchable=coordinator)
+        start = 0
+        for heading, size in sections:
+            # What stands for the older messages is said once, at the top of the first section.
+            parts.append("\n".join((heading, *top, *texts[max(start - folded, 0):max(start + size - folded, 0)])))
+            top, start = [], start + size
+        shown = [message["id"] for message in (*listed, *arrived)]
+        left_out = [(label, group) for label, since, until in (
+            ("", waiting["listed_from"], waiting["listed_until"]),
+            (" that arrived while you were filing", waiting["listed_until"], now))
+            for group in self.runtime.owner_inputs.unlisted(ctx, uow, since=since, until=until, listed=shown)]
+        if left_out:
+            parts.append(self.not_listed(left_out, searchable=coordinator))
         stopped = filing.get("stopped")
         if stopped:
             lines = [f"Task: {named(stopped['task'], public) if stopped['task'] else 'none'}",
@@ -596,19 +647,44 @@ class CompactionHandoff:
         return {"id": waiting["id"], "text": "\n\n".join(parts),
                 "unanswered": [message["id"] for message in listed if message["id"] not in entries]}
 
-    def opened(self, uow, identity, unanswered=(), *, closed=None, session=None):
+    def opened(self, uow, identity, unanswered=(), *, closed=None, session=None, expired=False):
         """Record that the fresh conversation was started from this row: ``closed`` is the id of the conversation that was
-        closed and ``session`` the id of the fresh one, which is what ``continued`` reads. The caller owns the write
-        transaction."""
+        closed and ``session`` the id of the fresh one, which is what ``continued`` reads. ``expired`` marks a row closed
+        because no conversation was started from it in time. The caller owns the write transaction."""
         uow.repository(TABLE).update(identity, {"opened_at": stamp(self.clock()), "opened_json": {
-            "unanswered": list(unanswered), "closed": closed, "session": session}})
+            "unanswered": list(unanswered), "closed": closed, "session": session, **({"expired": True} if expired else {})}})
+
+    @staticmethod
+    def mark(uow, identity, **values):
+        """Set ``values`` in a row's ``opened_json``; a None removes its key. The caller owns the write transaction."""
+        opened = {**(uow.repository(TABLE).get(identity)["opened_json"] or {}), **values}
+        uow.repository(TABLE).update(identity, {"opened_json": {key: value for key, value in opened.items() if value is not None}})
+
+    def release(self, uow, agent_id):
+        """End the agent's block, if it has one; returns the id of the row that held it."""
+        block = block_of(uow.connection, agent_id)
+        if block is None:
+            return None
+        self.mark(uow, block["row"], released=stamp(self.clock()))
+        return block["row"]
+
+    @staticmethod
+    def attempt_of(connection, agent_id, session):
+        """The id of the row whose one attempt ``session`` is, while no turn of it has completed: the fresh conversation of a
+        recovery from a full context or of an exit from a block. None for any other conversation."""
+        found = connection.execute(
+            f"SELECT id FROM {TABLE} WHERE agent_id=:agent AND COALESCE(json_extract(opened_json,'$.completed'),'')<>:session "
+            "AND (json_extract(opened_json,'$.attempt.session')=:session OR (json_extract(opened_json,'$.session')=:session "
+            "AND json_extract(request_json,'$.cause') IN ('context_full',:exit))) ORDER BY opened_at DESC LIMIT 1",
+            {"agent": agent_id, "session": session, "exit": BLOCK_EXIT}).fetchone()
+        return found["id"] if found else None
 
     def cleared(self, uow, agent_id, key, closed, session):
         """Record an owner-cleared conversation as an already-opened lineage row. An unasked filing still waiting to open is
         superseded without a link, so the next form starts at the clear. The caller owns the write transaction."""
         now = stamp(self.clock())
         waiting, _ = self.rows(uow, agent_id)
-        if waiting is not None and waiting["reason"] == "agent":
+        if waiting is not None and (waiting["reason"] == "agent" or (waiting["request_json"] or {}).get("cause") == BLOCK_EXIT):
             self.opened(uow, waiting["id"], (), closed=None, session=None)
         identity = new_id()
         row = {"id": identity, "agent_id": agent_id, "reason": "clear", "requested_at": now,
@@ -631,14 +707,17 @@ class CompactionHandoff:
         return {"conversation_id": found["closed"], "at": found["opened_at"], "reason": found["reason"]} if found else None
 
     @staticmethod
-    def quoted(message, entry, *, pending=True, cap=True, public=None):
-        """One owner message in its exact words with where it stands. ``cap`` cuts one over ``MESSAGE_CAP`` and names the tool
-        that reads the rest by its public id; an agent that cannot call it gets the whole message."""
+    def quoted(message, entry, *, pending=True, cap=True, readable=True, public=None):
+        """One owner message in its exact words with where it stands. ``cap`` cuts one over ``MESSAGE_CAP``; the cut names the
+        message's public id and, for an agent that can call it (``readable``), the tool that reads the rest."""
         text = message["text"]
         if text is None:
             text = "(text withheld: possibly a private input)" if message["redacted"] else "(text not readable now)"
         elif cap and len(text) > MESSAGE_CAP:
-            text = text[:MESSAGE_CAP] + f" …[cut: read all of it with owner_input_get {(public or {}).get(message['id'], message['id'])}]"
+            identity = (public or {}).get(message["id"], message["id"])
+            rest = (f"read all of it with conversation_history_get {identity}" if readable
+                    else f"{len(text)} characters in all, id {identity}")
+            text = text[:MESSAGE_CAP] + f" …[cut: {rest}]"
         lines = [f"[{when(message['at'])}, {where(message)}] {text}"]
         if entry and entry["status"] == "on_tasks":
             lines.append(f"    ON TASKS: {entry['note']}")
@@ -652,6 +731,84 @@ class CompactionHandoff:
         elif pending:
             lines.append("    NO STATUS: your handoff did not say where this stands.")
         return "\n".join(lines)
+
+    @classmethod
+    def within(cls, quotes, room, public, *, readable=True, searchable=True):
+        """``quotes`` (oldest first) in ``room`` characters, counting the newline before each text: ``(top, folded, texts)``,
+        where ``top`` is what goes above them, ``folded`` how many of the oldest are only counted there and ``texts`` the
+        rest. When they do not all fit whole, the newest stay whole back to one point in time and every older one is a
+        line. ``OWNER_WHOLE_ROOM`` is kept for the whole ones: when the lines do not fit beside them, the oldest are folded;
+        when the lines leave room, more messages are whole. An agent is told only of the history tools it can call:
+        ``readable`` the one that reads a message by its id, ``searchable`` the one that lists a period."""
+        texts = [quote[-1] for quote in quotes]
+        if sum(len(text) + 1 for text in texts) <= room:
+            return [], 0, texts
+        header = SHORTENED if readable else SHORTENED_NO_TOOL
+        room -= len(header) + 1
+        lines = [cls.shortened(message, entry, pending=pending, public=public) for message, entry, pending, _ in quotes]
+        whole, used = len(texts), 0         # the first one shown whole, and the characters taken
+        while whole and used + len(texts[whole - 1]) + 1 <= OWNER_WHOLE_ROOM:
+            whole -= 1
+            used += len(texts[whole]) + 1
+        used += sum(len(line) + 1 for line in lines[:whole])
+        folded, fold = 0, []
+        while folded < whole and used + sum(len(line) + 1 for line in fold) > room:
+            used -= len(lines[folded]) + 1
+            folded += 1
+            fold = [cls.fold(quotes[:folded], public, readable=readable, searchable=searchable)]
+        used += sum(len(line) + 1 for line in fold)
+        while whole > folded and used + len(texts[whole - 1]) - len(lines[whole - 1]) <= room:
+            whole -= 1
+            used += len(texts[whole]) - len(lines[whole])
+        return [header, *fold], folded, lines[folded:whole] + texts[whole:]
+
+    @staticmethod
+    def shortened(message, entry, *, pending=True, public=None):
+        """The one line an owner message beyond ``OWNER_SECTION_CAP`` is shortened to: its time and id, its status, its
+        Tasks by id and, where it has no more than one, the next step. ``pending`` is as for ``quoted``."""
+        public = public or {}
+        line = f"[{when(message['at'])}] {public.get(message['id'], message['id'])}"
+        if not entry:
+            return line + (" NO STATUS: your handoff did not say where this stands." if pending else "")
+        held = entry.get("parts", ()) if entry["status"] == "on_tasks" else (entry,)
+        tasks = [public.get(item["task"]["id"], item["task"]["id"]) for item in held if item["task"]]
+        line += f" {entry['status'].upper().replace('_', ' ')}"
+        if tasks:
+            line += f": Task{'s' if len(tasks) > 1 else ''} {', '.join(tasks)}."
+        if len(held) == 1 and held[0]["next_step"]:
+            line += f" Next step: {cut(held[0]['next_step'], STEP_PREVIEW)}"
+        return line
+
+    @staticmethod
+    def fold(quotes, public=None, *, readable=True, searchable=True):
+        """The one line for the oldest messages, which have no line of their own: how many, from when, how many are still
+        open (a message with no status is) and how to read them: the search of their period (``searchable``), or else, for an
+        agent that reads by id (``readable``), the ids of the open ones."""
+        public = public or {}
+        first, last = quotes[0][0]["at"], quotes[-1][0]["at"]
+        unsettled = [message["id"] for message, entry, _, _ in quotes if not entry or entry["status"] in OPEN]
+        line = f"{len(quotes)} older messages are not listed, from {when(first)} to {when(last)}; {len(unsettled)} of them still open"
+        if searchable:
+            return line + f" (read with conversation_history_search since={first} until={after(last)})."
+        if not readable or not unsettled:
+            return line + "."
+        named, more = unsettled[-FOLDED_IDS:], len(unsettled) - FOLDED_IDS
+        return (line + ": read each with conversation_history_get by its ID: " + ", ".join(public.get(item, item) for item in named)
+                + (f", and {more} older ones" if more > 0 else "") + ".")
+
+    @staticmethod
+    def not_listed(left_out, *, searchable):
+        """The one line on the owner's messages the opening leaves out: how many and from when, per channel and period.
+        ``searchable`` (the agent may call conversation_history_search) adds the arguments that read them."""
+        found = []
+        for label, group in left_out:
+            text = f"{group['count']} in {group['channel']}{label}, from {when(group['first'])} to {when(group['last'])}"
+            if searchable:
+                # ``until`` is not part of the period that tool reads, so it is just after the last message.
+                text += f" (read with conversation_history_search since={group['first']} until={after(group['last'])})"
+            found.append(text)
+        return (f"OWNER MESSAGES NOT LISTED ABOVE, older than the newest {MAX_MESSAGES} of their channel and period: "
+                + "; ".join(found) + ".")
 
     @staticmethod
     def held(uow, agent_id):

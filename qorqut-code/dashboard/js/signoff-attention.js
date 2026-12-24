@@ -176,10 +176,25 @@ function sgAttentionPaint() {
   const heading=reading?'For your attention':browser?'Browser action needed':'Approval needed';
   const icon=browser && typeof CHAT_VIEW_ICONS==='object' && CHAT_VIEW_ICONS.browser ? CHAT_VIEW_ICONS.browser : SG_CLIPBOARD;
   const title=individual ? row.title : `${delivery.items.length} signoffs need your response`;
-  if(typeof desktopNotify!=='undefined')desktopNotify.send({kind:'signoffs',title:individual?row.title:'Waiting on you',
-    body:reading?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id});
+  const notice={title:individual?row.title:'Waiting on you',
+    body:reading?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id};
+  if(!sgUrgentRing(delivery) && typeof desktopNotify!=='undefined')desktopNotify.send({kind:'signoffs',...notice});
   // Share the reply notification card styling; signoff delivery and decision behavior stay independent.
   host.innerHTML=`<div class="toast reply-toast sg-toast has-x" role="button" tabindex="0" aria-keyshortcuts="Shift+F10" aria-label="${heading}: ${esc(title)}. Press Shift+F10 for dismiss and snooze options."><span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name">${heading}</span><span class="reply-preview">${esc(title)}</span></span><button type="button" class="toast-x" aria-label="Dismiss notification">${SVG_X}</button></div>`;
+}
+// An urgent Signoff sounds and notifies the desktop once in this browser (js/urgent-alert.js), never as an ordinary notice too.
+// True for an urgent one, whether or not this call sounded it.
+function sgUrgentRing(delivery) {
+  const row=delivery?.kind==='individual' ? delivery.items?.[0] : null;
+  if (!row?.attention?.urgent || typeof urgentAlert==='undefined') return false;
+  urgentAlert.ring({key:'signoff:'+delivery.id, title:'Urgent: '+row.title, body:row.attention?.reason||row.project_name||'', tag:'signoff:'+delivery.id});
+  return true;
+}
+// A hidden tab with Signoffs off for desktop notifications reads only the deliveries, for an urgent one to sound; the strip and
+// its notice wait for the return to the tab.
+async function sgUrgentCheck() {
+  try { for (const delivery of coreData(await api('/me/attention/deliveries')).items || []) sgUrgentRing(delivery); }
+  catch (_) { /* The next minute reads again. */ }
 }
 window.sgAttentionRefresh = async () => {
   if (sgAttention.loading) return;
@@ -187,6 +202,8 @@ window.sgAttentionRefresh = async () => {
   try {
     const [overview, deliveries] = await Promise.all([api('/me/attention'), api('/me/attention/deliveries')]);
     Object.assign(sgAttention,coreData(overview),{deliveries:coreData(deliveries).items,error:null});
+    // Every urgent delivery sounds, not only the one the notice shows.
+    for (const delivery of sgAttention.deliveries || []) sgUrgentRing(delivery);
     sgAttentionPaint();
     window.sgAttentionViewsPaint?.();
   } catch (error) { sgAttention.error=error; }
@@ -197,9 +214,9 @@ window.sgAttentionRefresh = async () => {
 // unfocused), and the 60s safety poll bounds staleness if an event is missed.
 if (typeof embeddedAgentPane === 'undefined' || !embeddedAgentPane) {
   // Coming back to the tab (focus, visibility, the events held back while hidden) reads once; a hidden tab reads on the timer
-  // only while signoffs are on for desktop notifications.
+  // only while signoffs are on for desktop notifications, and otherwise reads the deliveries alone, for urgent ones.
   onChange(['signoffs'], null, sgAttentionRefresh);
-  visibleInterval(sgAttentionRefresh,60000,'signoffs');
+  setInterval(() => { if (!tabHiddenFor('signoffs')) sgAttentionRefresh(); else void sgUrgentCheck(); }, 60000);
   onTabBack(sgAttentionRefresh);
   window.addEventListener('hashchange',sgAttentionPaint);
   sgAttentionRefresh();

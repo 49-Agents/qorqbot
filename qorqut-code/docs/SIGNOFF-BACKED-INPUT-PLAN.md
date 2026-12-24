@@ -19,11 +19,17 @@ Mutations check Signoff visibility and proposer/owner authority, plus the source
 authority. Linking an approval does not require permission to execute its prepared change.
 
 The new `signoff_source_links` table stores dependencies separately from Tasks and immutable Signoff proposals.
-Neither linking nor answering changes Task revisions or work status. Task reads return `work_status`, `input_needed`,
-`input_requests` and `input_version`; `status` projects `needs_input` while any linked Signoff is pending and not
-superseded. Answering, rejecting, cancelling or superseding the last pending request restores the work-status display.
-Agents must reassess what the response means for the work. Task list filters, Todo summaries, compact MCP reads and
-thread context use this projection. The independent Signoff clock prevents stale client reads from undoing a response.
+Linking never changes a Task's revision or work status. Real owner input on the card — a response (note, choice,
+answers, draft), a comment or a decision, but not an acknowledgement with nothing written — brings every Task the card
+is linked to back in the same transaction: a `waiting` Task becomes `open`, and an `open`, `working` or `waiting` Task
+gives up its snooze. It is one `tasks_update` write in the Task's own project, attributed to the owner, with the usual
+thread entry and event plus a line saying why. A blocked, needing-input, closed or archived Task is left exactly as it
+is, and a Task already open or working and not snoozed is not written at all. Task reads return `work_status`,
+`input_needed`, `input_requests` and `input_version`; `status` projects `needs_input` while any linked Signoff is
+pending and not superseded. Answering, rejecting, cancelling or superseding the last pending request restores the
+work-status display. Agents must reassess what the response means for the work. Task list filters, Todo summaries,
+compact MCP reads and thread context use this projection. The independent Signoff clock prevents stale client reads
+from undoing a response.
 
 Pending Signoffs have their own visible section above the chat history, using the existing response cards. This section
 does not depend on message pagination, progress-note expansion or Focus membership. Each Signoff's own read policy still

@@ -4,6 +4,7 @@ Every operation name, alias, exposure, owner restriction and scope is the deploy
 engine ships no operation names. ``builtin_registry`` returns the one open ``OperationRegistry`` that trusted assembly
 then registers every domain, transport and program handler on; the assembly freezes it before it serves traffic."""
 
+from dataclasses import replace
 from types import MappingProxyType
 
 from qorqut_context.integration.registration import CONTEXT_ENTRIES
@@ -162,6 +163,22 @@ BUILTIN_CATALOG = (
     *(CatalogEntry(name, True, "records", frozenset({"worker"})) for name in _WORKERS),
 )
 
+
+# The host's own operations whose successful result proves the change was made (``CatalogEntry.proof``).
+_PROOF = frozenset("""
+calendar_event_create calendar_event_update calendar_event_delete calendar_event_respond calendar_event_invite
+tasks_move_to_project
+project_create project_config_update project_config_patch project_move project_archive
+notes_create notes_update notes_delete notes_move_to_project
+tables_create tables_update tables_rows_write tables_archive tables_move_to_project
+assets_upload assets_update assets_delete
+reminders_create reminders_update reminders_cancel
+agents_create agents_update agents_deactivate
+permissions_set environment_set
+roles_publish shared_instructions_update
+plugins_enable plugins_disable plugins_publish
+""".split())
+BUILTIN_CATALOG = tuple(replace(entry, proof=True) if entry.name in _PROOF else entry for entry in BUILTIN_CATALOG)
 
 
 def add_extension_hooks(registry, *, capabilities=(), policy_rules=None, operation_guidance=None, global_discovery=()):

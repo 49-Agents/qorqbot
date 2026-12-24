@@ -315,6 +315,23 @@ class ClaudeAgentRecordTests(unittest.TestCase):
         self.assertEqual(row["refs"]["status"], "error")
         self.assertIn("→ error: forbidden", row["summary"])
 
+    def test_batch_and_browser_outcome_leads_keep_the_effect_status(self):
+        lead = [{"id": str(i) * 30, "status": "succeeded"} for i in range(20)]
+        lead[-1]["status"] = "failed"
+        batch = json.dumps({"operation_statuses": lead, "request_id": "correlation", "status": "error",
+                            "data": {"long": "x" * 900}, "error": {"code": "batch_incomplete"}})
+        tool = use("c1", "mcp__qorqut__operations_batch", {})
+        row = one(Feed().feed(assistant([tool], 2), result("c1", batch, 3, error=True)).rows(), "tool_call")
+        self.assertEqual(row["refs"]["status"], "error")
+        self.assertIn("→ error: batch_incomplete", row["summary"])
+        for operation, lead, tool_kind in (
+                ("operations_batch", {"operation_statuses": [{"id": "b", "status": "failed"}]}, "tool_call"),
+                ("browser_turn", {"browser_outcome": {"status": "failed", "reason": "exit_code"}}, "browser_action")):
+            tool = use("c1", "mcp__qorqut__" + operation, {})
+            reply = json.dumps({**lead, "status": "ok", "data": {"stdout": "x" * 800}})[:-500]
+            row = one(Feed().feed(assistant([tool], 2), result("c1", reply, 3)).rows(), tool_kind)
+            self.assertEqual(row["refs"]["status"], "failed")
+
     def test_parallel_calls_in_one_record_each_get_an_event_and_a_result(self):
         rows = Feed().feed(assistant([use("c1", "Read", {"file_path": "/a"}), use("c2", "Read", {"file_path": "/b"})], 2),
                            result("c2", "B", 3), result("c1", "A", 4)).rows()

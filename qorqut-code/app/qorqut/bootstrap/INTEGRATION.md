@@ -317,11 +317,13 @@ for `Skill`). A Qorqut tool named in backticks in a listed skill's `read_for`
 (`name_*` is a prefix) is refused, naming the skill, until that skill is read with
 the Skill tool in this conversation (a per-session record under
 `.qorqut/skill-reads/`). An `operations_batch` call is checked by the calls
-inside it. The gate reads the installed skill folders at each call
-through the prepared `.qorqut/agentic-instructions.py`, so a skill refresh at
-bootstrap is seen at once. At most three refusal rounds per skill and
-conversation (refusals within 10 seconds of a round's first are that round), then
-the calls go through and the record says so. Any fault lets the call continue.
+inside it. A single lookup with object input skips skill discovery only when its
+exact name is exempt in the prepared `.qorqut/agentic-instructions.py`. The gate
+still reads the installed skill folders on all other applicable calls, including
+batches, so those checks see a skill refresh at once. At most three refusal rounds
+per skill and conversation (refusals within 10 seconds of a round's first are
+that round), then the calls go through and the record says so. Any fault lets
+the call continue.
 UserPromptSubmit blocks when unready and never delivers rules, context or skills,
 whether the configuration changed, a refresh was required or a missed start is
 being recovered. It carries the first-conversation line (without the skill) while the owner is new, the

@@ -16,7 +16,9 @@ from uuid import uuid4
 
 from qorqut.agents.operations import AgentOperations
 from qorqut.composition import public_ids as host_public_ids
+from qorqut.domains.owner_inputs import OwnerInputs
 from qorqut.domains.timeline import Timeline
+from qorqut.inbox.private_conversations import PrivateConversations, source_key
 from qorqut.inbox.service import InboxService
 from qorqut.reminders.service import ReminderService
 from qorqut.transport import mcp, mcp_presentation
@@ -27,6 +29,7 @@ from qorqut_operations.records.resources import READ_OPERATIONS, RelatedResource
 from qorqut_operations.timeline import filing
 
 import test_compaction_handoff as handoff_fixture
+import test_owner_inputs as owner_inputs_fixture
 import test_signoff_sources as signoff_fixture
 import test_single_source as fixture
 
@@ -398,8 +401,17 @@ class MessageSurfaceTests(TransportCase, unittest.TestCase):
 
         inbox = self.call('inbox_list', {'scope': 'global'})
 
-        public = self.names([('record', signoff), ('record', self.coordinator.principal_id)])
-        self.assert_public_only(inbox, [signoff, self.coordinator.principal_id], shown=[public[signoff]])
+        submission, = self.stored('SELECT id FROM signoff_submissions WHERE signoff_id=?', signoff)[0]
+        public = self.names([('record', identity) for identity in (signoff, self.coordinator.principal_id, submission)])
+        self.assert_public_only(inbox, [signoff, self.coordinator.principal_id, submission],
+                                shown=[public[signoff], public[submission]])
+        item = next(row for row in inbox['data']['items'] if row['source_id'] == public[signoff])
+        self.assertEqual(item['submission_id'], public[submission])
+        self.assertEqual(item['submission_status'], 'pending')
+        self.assertTrue(item['has_owner_note'])
+        reply = self.accepted_back('signoffs_get', {'scope': 'global', 'signoff_id': item['source_id']},
+                                   'submission_id', item['submission_id'])
+        self.assertEqual(reply['data']['submission']['id'], item['submission_id'])
 
     def test_the_message_list_shows_public_ids_only(self):
         peer = self.agent('global-worker')
@@ -432,7 +444,8 @@ class MessageSurfaceTests(TransportCase, unittest.TestCase):
 
 
 class OpeningTests(handoff_fixture.HandoffCase, TransportCase):
-    """The compaction opening: the text a fresh conversation starts from names Tasks and owner messages publicly."""
+    """The compaction opening: the text a fresh conversation starts from names Tasks publicly and owner messages by the id
+    they are read by."""
 
     def setUp(self):
         super().setUp()
@@ -442,6 +455,8 @@ class OpeningTests(handoff_fixture.HandoffCase, TransportCase):
             uow.connection.execute(
                 "INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) VALUES(NULL,?,?,?,?,?,?)",
                 (self.legacy, 'Imported work', 'open', self.lead, fixture.STAMP, fixture.STAMP))
+
+    session = staticmethod(owner_inputs_fixture.OwnerInputsTests.session)
 
     def message(self, text, minutes):
         """One owner message with a real owner-message id, as the host's own message store issues it."""
@@ -461,17 +476,50 @@ class OpeningTests(handoff_fixture.HandoffCase, TransportCase):
         self.assertIn(f'"Imported work" ({public[self.legacy]})', text)
         self.assertNotIn(self.legacy, text)
 
-    def test_a_cut_owner_message_names_the_id_the_rest_is_read_by_publicly(self):
-        identity = self.message('A long letter from the owner. ' * 200, 5)
-        handle = self.form()[0]['id']
-        self.filed([{'id': handle, 'status': 'remaining', 'note': 'Not done. Honorary.', 'task_id': self.legacy}])
+    def stored_messages(self, text):
+        """One chat turn and one private Task thread message of the owner's, kept as the message store keeps them, under
+        the ids ``conversation_history_search`` returns."""
+        self.archives, self.runtime = {}, NS(database=self.db)
+        archive = lambda profile: self.archives[profile['agent_id']]
+        runtime = NS(application=self.app, database=self.db, registry=self.registry,
+                     native_chat=NS(indexer=NS(archive=archive)))
+        OwnerInputs(runtime, clock=lambda: self.now).register()
+        # The thread's source is authorized by the real read of its Task; only its label is the Focus board's projection.
+        runtime.private_conversations = PrivateConversations(NS(app=self.app, domains=NS(tasks=self.tasks)))
+        self.app.attention = NS(legacy=NS(resolve=lambda ctx, found, uow: {**found, 'label': 'Pay creators'}))
+        chat, _ = owner_inputs_fixture.OwnerInputsTests.turn(self, self.lead, text, handoff_fixture.at(5))
+        conversation, message, written = new_id(), new_id(), handoff_fixture.at(6)
+        with self.db.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO owner_conversations(id,source_key,source_type,source_id,audience,created_at,updated_at) "
+                "VALUES(?,?,'task',?,'owner_ordubashy',?,?)",
+                (conversation, source_key('task', None, self.pay), self.pay, written, written))
+            uow.connection.execute(
+                "INSERT INTO owner_conversation_messages(id,conversation_id,created_by,author_role,body,created_at) "
+                "VALUES(?,?,?,'owner',?,?)", (message, conversation, self.owner, text, written))
+        thread = 'thread:' + message
+        for identity, channel, minutes in ((chat, 'chat', 5), (thread, 'thread', 6)):
+            self.said.append({'id': identity, 'at': handoff_fixture.at(minutes), 'channel': channel, 'place': None,
+                              'text': text, 'redacted': False})
+        return chat, thread
+
+    def test_a_cut_owner_message_names_the_id_the_whole_text_is_read_by(self):
+        long = ('A long letter from the owner. ' * 200).strip()
+        stored = self.stored_messages(long)
+        self.filed([{'id': entry['id'], 'status': 'remaining', 'note': 'Not done. Honorary.', 'task_id': self.legacy}
+                    for entry in self.form()])
 
         text = self.opening()['text']
 
-        public = self.names([('record', identity)])
-        self.assertIn(f'owner_input_get {public[identity]}', text)
-        self.assertNotIn(identity, text)
-
+        printed = re.findall(r'conversation_history_get ([^\]]+)\]', text)
+        self.assertEqual(printed, list(stored))
+        self.client = transport(self.db, self.registry, self.app, self.ctx(self.lead))
+        self.actor = NS(principal=NS(id=self.lead, kind='agent'))
+        for identity in printed:
+            with self.subTest(identity=identity.split(':')[0]):
+                back = self.call('conversation_history_get', {'scope': 'global', 'id': identity})
+                self.assertEqual((back['status'], back.get('error')), ('ok', None), back)
+                self.assertEqual(back['data']['item']['text'], long)
 
 if __name__ == '__main__':
     unittest.main()

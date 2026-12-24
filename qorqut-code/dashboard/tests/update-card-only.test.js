@@ -1,9 +1,10 @@
 'use strict';
 // node --test qorqut-code/dashboard/tests/update-card-only.test.js
-// The corner shows one kind of notification card, the update card. Every other note is dropped, and the update callers mark theirs.
+// The corner shows two kinds of notification card: the update card and an urgent note (a time-critical reminder). Every other note
+// is dropped, and the update callers mark theirs.
 const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
 const source=name=>fs.readFileSync(path.join(__dirname,'../js',name),'utf8');
-test('notify shows a note only when it is marked as an update card',()=>{
+test('notify shows a note only when it is marked as an update card or as urgent',()=>{
   class Node {constructor(){this.listeners={};this.style={setProperty(){}};this.classList={add(){},remove(){}};} addEventListener(n,f){this.listeners[n]=f} setAttribute(){} remove(){} }
   const box={children:[],appendChild(n){this.children.push(n)}};
   const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:()=>0,clearTimeout(){},Date,Promise};
@@ -12,6 +13,8 @@ test('notify shows a note only when it is marked as an update card',()=>{
   assert.equal(box.children.length,0,'nothing but an update card is shown');
   ctx.notify({text:'Qorqbot 2.0 is ready',update:true,sub:'New version',actions:[{label:'Later',run(){}}]});
   assert.equal(box.children.length,1);assert.match(box.children[0].innerHTML,/Qorqbot 2\.0 is ready/);assert.match(box.children[0].className,/has-actions/);
+  ctx.notify({text:'In 5 min: Client call at 3:00 PM',sub:'Time-critical · due now',reminder:true,urgent:true,actions:[{label:'Done',run(){}}]});
+  assert.equal(box.children.length,2);assert.match(box.children[1].innerHTML,/In 5 min: Client call/);assert.match(box.children[1].className,/reminder-toast/);
 });
 test('both update callers mark their note as an update card',()=>{
   assert.match(source('account-gate.js'),/notify\(\{update: true, text: notice\.text, sub: 'New version'/);

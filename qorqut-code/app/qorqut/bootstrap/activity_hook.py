@@ -67,7 +67,7 @@ def agentic_policy(registration_path):
 ACTIONS = frozenset({'PreToolUse', 'PostToolUse', 'PostToolUseFailure'})
 # Record saves that answer a completion reminder never make the turn dirty again,
 # including action recording, correction and withdrawal.
-BOOKKEEPING = frozenset({'agent_work_update', 'inbox_acknowledge', 'tasks_comment', 'tasks_update',
+BOOKKEEPING = frozenset({'agent_work_update', 'inbox_acknowledge', 'inbox_resolve', 'tasks_comment', 'tasks_update',
     'notes_create', 'notes_update', 'operations_describe', 'agents_message_recipients',
     'actions_record', 'actions_correct', 'actions_withdraw'})
 # Claude native tools that neither edit files nor run commands; subagent tools report their own hooks.
@@ -1212,6 +1212,11 @@ def skill_gate(hook, registration_path, *, now=None):
         return None
     registration, workspace, path = skill_gate_setup(hook, registration_path)
     policy = agentic_policy(registration_path)
+    # Only the prepared policy can exempt a lookup from every skill pattern. Batches still check their inner calls.
+    ungated = getattr(policy, 'SKILL_GATE_UNGATED', None)
+    if (operation != 'operations_batch' and isinstance(hook.get('tool_input'), dict)
+            and isinstance(ungated, frozenset) and operation in ungated):
+        return None
     # Every installed skill that is not loaded in full counts. The first-conversation skills always count as loaded for
     # the configured Ordubashy: whether this start carried them is not known here, and a wrong refusal costs more than a
     # missed one.

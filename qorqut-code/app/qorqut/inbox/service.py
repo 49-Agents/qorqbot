@@ -12,6 +12,7 @@ from qorqut_operations.contracts import DomainError, Principal, new_id
 from qorqut_operations.application.plans import timestamp, utc_clock
 from qorqut_operations.inbox import InboxService as OperationsInboxService
 from qorqut_operations.inbox.events import source_summary
+from qorqut.agents.roles import is_watcher
 from qorqut.agents.worker_access import require_worker_manager
 from qorqut.management.identity import configured_ordubashy
 from qorqut.extensions import NO_SOURCES
@@ -125,6 +126,18 @@ class HostInbox:
                 item['assignment'] = {key: assignment[key] for key in (
                     'id', 'state', 'dispatch_reason', 'next_step', 'wake_at', 'result_json', 'updated_at')}
 
+    def owner_thread_message(self, row, uow):
+        if row['event_type'] != 'private_message':
+            return None
+        # The event and its message are written together, under one time.
+        message = uow.connection.execute(
+            "SELECT m.id,m.body,c.source_type,c.source_id FROM owner_conversations c "
+            "JOIN owner_conversation_messages m ON m.conversation_id=c.id "
+            "WHERE c.id=? AND c.peer_agent_id IS NULL AND m.author_role='owner' AND m.created_by=? AND m.created_at=? "
+            "ORDER BY m.sequence DESC LIMIT 1", (row['source_id'], row['actor_id'], row['created_at'])).fetchone()
+        return None if message is None else {'id': 'thread:' + message['id'], 'text': message['body'],
+            'record': {'type': message['source_type'], 'id': message['source_id']}}
+
     def active_event_claim(self, agent_id, event_id, uow):
         row = uow.connection.execute(
             "SELECT c.assignment_id,c.execution_generation,c.lease_until,a.state,a.execution_generation current_generation,"
@@ -178,6 +191,14 @@ class HostInbox:
                 manual[key] = item
         return result
 
+    def named_tasks(self, ctx, refs, text, uow):
+        from .named_tasks import named_tasks
+        return named_tasks(self.inbox.app, ctx, uow, refs=refs, text=text)
+
+    def status_counts(self, ctx, last_read, uow):
+        from .status import counts
+        return counts(self.inbox, ctx, uow, last_read)
+
 
 class InboxService(OperationsInboxService):
     def __init__(self, application, domains, *, resolver=None, clock=utc_clock, sources=NO_SOURCES):
@@ -188,6 +209,12 @@ class InboxService(OperationsInboxService):
                          message_factory=Messages, clock=clock)
         # Where an agent's inbox notice stands (the nudge backend's read-only status); the host replaces this when it wires the backend.
         self.delivery = lambda agent_id: {'state': 'unknown', 'reason': 'nudge_backend_not_running', 'last_attempt_at': None}
+
+    def pending(self, ctx, uow, *, after=0, limit=20):
+        # The agent's own read: its ``inbox_list`` and the briefing that opens a run. The Watcher is shown nothing.
+        if is_watcher(uow.connection, ctx.principal_id):
+            return {'items': [], 'next_cursor': None}
+        return super().pending(ctx, uow, after=after, limit=limit)
 
     def owner_agent_context(self, owner, agent_id):
         with self.app.database.read() as uow:
@@ -223,7 +250,8 @@ class InboxService(OperationsInboxService):
         ctx = self.owner_agent_context(owner, agent_id)
         with self.app.database.read() as uow:
             ctx = self.context(ctx, uow)
-            batch = self.pending(ctx, uow, after=after)
+            # The owner's read, in the agent's context: it shows what is pending, the Watcher's included.
+            batch = super().pending(ctx, uow, after=after)
             snapshot = {**batch, 'subscriptions': self.subscriptions(ctx, uow)}
         return {**snapshot, 'delivery': self.delivery(agent_id)}
 

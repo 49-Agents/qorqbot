@@ -574,6 +574,20 @@ function sgAmendAndApprove(s) {
   return keys.length && keys.every(key => Array.isArray(s.editable_fields) && s.editable_fields.includes(key)) ? offer : null;
 }
 
+// A send proposal's frozen warning that an identical earlier send was never confirmed. The message renderers draw only the
+// fields they know, so the card shows it here, above any of them, and leaves it out of the change rows.
+function sgSendWarning(preview) {
+  let text = '';
+  const changes = preview.changes.map(c => {
+    const found = c?.kind === 'structured' && /_account$/.test(c.resource?.resource_type || '') && Array.isArray(c.fields)
+      && c.fields.find(f => f?.path === 'send_warning' && sgNonblank(f.after));
+    if (!found) return c;
+    text = found.after;
+    return { ...c, fields: c.fields.filter(f => f !== found) };
+  });
+  return { html: text ? `<p class="sg-notice sg-changed" role="alert">${esc(text)}</p>` : '', preview: text ? { ...preview, changes } : preview };
+}
+
 // Returns {ok, html} for operations with an exact-content renderer, or null for generic changes.
 function sgProposal(s, effects) {
   const custom=SG_MESSAGE_RENDERERS.get(s.operation_name);
@@ -1055,7 +1069,8 @@ function sgCreateView(options) {
     if (!preview || !Array.isArray(preview.changes)) return "";
     const effects = (preview.effects || []).map(effect => typeof effect === "string" ? effect : effect && effect.description).filter(effect => typeof effect === "string");
     const proposal = sgProposal(s, effects);
-    const content = proposal ? proposal.html + (proposal.ok ? sgChangesHtml({ ...preview, changes: preview.changes.filter(c => !(c && c.resource && (proposal.hiddenResources || []).includes(c.resource.resource_type))) }) : "") : sgChangesHtml(preview);
+    const warning = sgSendWarning(preview), rest = warning.preview;
+    const content = warning.html + (proposal ? proposal.html + (proposal.ok ? sgChangesHtml({ ...rest, changes: rest.changes.filter(c => !(c && c.resource && (proposal.hiddenResources || []).includes(c.resource.resource_type))) }) : "") : sgChangesHtml(rest));
     return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${preview.rationale ? `<div class="sg-rationale${proposal ? " sg-message-rationale" : ""}"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3>${sgRichText(preview.rationale)}</div>` : ""}${content}`;
   }
   function completePreview(s) {

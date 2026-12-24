@@ -30,7 +30,7 @@ from qorqut_operations.projects.archive import archive_approval_rule
 from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
 from qorqut import spend_approval
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
+from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE, WORKER_ROLES
 from qorqut.extensions import owner_sends_decision
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
@@ -72,7 +72,8 @@ WORKSPACE_OPERATIONS = frozenset({"workspace_types", "workspace_get", "workspace
 # So does documents_health, the note folders' own drift read.
 # So does work_review_get, what was done. conversation_history_search and conversation_history_get, the read of the
 # conversation with the owner, are allowed here for Ordubashy only: ``_ordubashy_reads`` refuses every other role
-# before a role file or an override is looked at, and the handler still proves the exact configured Ordubashy.
+# before a role file or an override is looked at, and the handler still proves the exact configured Ordubashy. The one
+# exception is conversation_history_get for a worker: the handler returns only the owner's messages in its own chat.
 # So does timeline_get, the timelines of Tasks and Projects: the reader needs the ordinary read of the item. timeline_file
 # is not here: it declares its own standing mode (allow: filed at once) and the handler admits only the coordinator in person.
 # Nor is timeline_file_answer: it declares allow (the owner's own answer to a question Signoff) and admits only the coordinator.
@@ -90,6 +91,8 @@ CORE_DEFAULT_ALLOWED = DIRECTIVE_OPERATIONS | frozenset({"extensions_list", "ext
                                   "settings_get", "settings_set", "documents_health"})
 # What the owner and the agents wrote to each other, across every chat and thread.
 ORDUBASHY_READS = DIRECTIVE_OPERATIONS | frozenset({"conversation_history_search", "conversation_history_get"})
+# Of those, what a worker may call for the owner's messages to itself.
+WORKER_OWN_READS = frozenset({"conversation_history_get"})
 # The owner's Settings page as tools, Ordubashy's alone in the same way: no other role sees or calls them.
 ORDUBASHY_SETTINGS = frozenset({"settings_get", "settings_set"})
 # The installed extensions: setting one up and switching it are Ordubashy's alone; the list is also the Learning Applier's.
@@ -107,16 +110,40 @@ EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "e
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
 EXPERIENCE_WORK = EXPERIENCE_WORK | frozenset({"flare_close"})
 EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get"})
-# The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own two operations and nobody
+# The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own three operations and nobody
 # else's, and the one read it must not have even though Ordubashy may, because it would put a question to the owner.
-WATCHER_WORK = frozenset({"watcher_run_get", "watcher_report_send"})
+WATCHER_WORK = frozenset({"watcher_run_get", "watcher_promises_list", "watcher_report_send"})
 WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
+# Reads the Watcher would get by Ordubashy's route while their handlers refuse it for its role whatever the arguments: it
+# does not see them, and its access stays as it is.
+WATCHER_HANDLER_REFUSED = frozenset({
+    # The sender, the owner or Ordubashy only, and the Watcher can never send a broadcast.
+    "broadcasts_get",
+    # The owner or the configured Ordubashy only.
+    "conversation_history_get", "conversation_history_search", "documents_health", "records_health", "work_review_get",
+    "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
+    "tasks_move_targets", "tasks_move_to_project_preview", "tables_move_to_project_preview",
+    "notes_move_to_project_preview", "owner_conversation_get", "tasks_records_list",
+    # The configured Ordubashy only.
+    "settings_get", "tasks_overview", "journal_entries_list", "journal_entry_get", "attention_workflow_context",
+    # The Todo board of Ordubashy and the permanent workers.
+    "attention_get", "todo_get",
+    # The owner, Ordubashy and the Learning Applier only.
+    "extensions_list", "experience_run_get", "experience_clusters_list", "experience_cluster_get",
+    "agentic_delta_proposals_list", "agentic_delta_proposal_get", "flares_list", "flare_get",
+    # Workflow runs: the owner, Ordubashy and the agents that can be given a run.
+    "workflow_run_get", "workflow_runs_list", "workflow_schedules_list",
+    # The Learning Applier only.
+    "overseer_application_get", "overseer_application_recovery_status", "overseer_delta_get", "overseer_deltas_list",
+    "overseer_due_get", "overseer_due_list", "overseer_episode_get", "overseer_evidence_list",
+    "overseer_outside_delta_get", "overseer_outside_deltas_list", "overseer_owner_request_get",
+    "overseer_owner_requests_list", "overseer_proposals_list",
+})
 # Every worker always has the note tools in the projects it works in: the worker roles grant these
 # five operations in their role files, and an agent-profile override may neither deny one nor hold it for signoff. Only
 # the worker roles are protected: the coordinator keeps its own owner lever (an override may still narrow it), and the
 # Watcher is read-only by its own rule set, which decides every operation for that role before this one.
 WORKER_NOTE_OPERATIONS = frozenset({"notes_get", "notes_list", "notes_create", "notes_update", "notes_register"})
-WORKER_ROLES = frozenset({GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE})
 # Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
 # a run reads, works and finishes it.
 WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
@@ -174,8 +201,9 @@ def _user_input(name, defaults, overrides, registry, *, role_id, scope, resolve)
 
 def _ordubashy_reads(name, defaults, overrides, registry, *, role_id, scope, resolve):
     # Among agents the conversation with the owner is Ordubashy's alone: no role file and no override gives it to
-    # another role. Ordubashy's own decision follows below, so an explicit deny on it is still respected.
-    if name in ORDUBASHY_READS and role_id != ORDUBASHY_ROLE:
+    # another role. Ordubashy's own decision follows below, so an explicit deny on it is still respected. A worker may call
+    # the read by ID, which its handler limits to the owner's messages in that worker's own chat.
+    if name in ORDUBASHY_READS and role_id != ORDUBASHY_ROLE and not (name in WORKER_OWN_READS and role_id in WORKER_ROLES):
         return PolicyDecision("deny", "conversation_history_ordubashy_only")
     if name in ORDUBASHY_SETTINGS and role_id != ORDUBASHY_ROLE:
         return PolicyDecision("deny", "owner_settings_ordubashy_only")
@@ -392,11 +420,12 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
     """The Watcher, the read-only hourly agent (docs/WATCHER.md §2): its whole rule set, decided before any role file or
     override is consulted.
 
-    For role ``watcher``: its two own operations are allowed; every operation whose catalog effect kind is not ``read`` is
-    refused; so is a plugin's tool (a contract extension's tool is refused by the engine's own not-in-effect gate); the
-    Trace reads are allowed; and every other ``read`` with ``mcp`` exposure that Ordubashy is allowed is allowed by his own
+    For role ``watcher``: its three own operations are allowed; every operation whose catalog effect kind is not ``read`` is
+    refused; so is a plugin's tool (a contract extension's tool is refused by the engine's own not-in-effect gate) and a
+    read whose handler refuses the Watcher (``WATCHER_HANDLER_REFUSED``); the Trace reads are allowed; and every other
+    ``read`` with ``mcp`` exposure that Ordubashy is allowed is allowed by his own
     route (his role-keyed reads and his owner parity), minus what the owner withholds from him and minus the one read that
-    would put a question to the owner. Everything else is refused. Every other role is refused the Watcher's own two
+    would put a question to the owner. Everything else is refused. Every other role is refused the Watcher's own three
     operations and left to the rest of the rules."""
     if name in WATCHER_WORK:
         return (PolicyDecision("allow", "watcher_work") if role_id == WATCHER_ROLE
@@ -405,6 +434,8 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
         return None
     if name in WATCHER_OWNER_CONTACT:
         return PolicyDecision("deny", "watcher_no_owner_contact")
+    if name in WATCHER_HANDLER_REFUSED:
+        return PolicyDecision("deny", "watcher_handler_refused")
     if name == spend_approval.OPERATION:
         # The owner's approval of a paid lookup has one deciding rule, and it is placed before this one.
         return None

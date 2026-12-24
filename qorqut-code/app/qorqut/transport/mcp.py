@@ -32,7 +32,7 @@ from qorqut.errors import domain_error_from_agentic
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
-from . import batches, mcp_presentation, mcp_reads
+from . import batches, mcp_outcomes, mcp_presentation, mcp_reads
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +266,13 @@ def written_task(context, arguments, result):
             {**arguments, "task_id": task["id"]})
 
 
+def written_outcome(database, arguments):
+    """Match the public outcome id against the same stored id the engine used, before naming the receipt."""
+    with database.read() as uow:
+        found = public_ids.resolve(uow.connection, arguments["outcome_id"])
+    return {**arguments, "outcome_id": found[1]} if found is not None else arguments
+
+
 async def validation_hint(value, operation, *, read_instructions):
     """Tell the caller of a rejected known operation how to recover; never replaces an existing hint."""
     error = value.get("error")
@@ -392,7 +399,14 @@ def bounded_result(registry, name, value, request_id):
                 return tuple(tool_schema(registry, name).get("properties", {}))
             except Exception:
                 return ()
-        bounded, notice = mcp_presentation.bound(value, narrowing=_Lazy(narrowing))
+        # The input of a one-event inbox read is exact: it is set aside, never measured or cut.
+        data = value.get("data")
+        exact = {"input": data["input"]} if name == "inbox_list" and isinstance(data, dict) and "input" in data else {}
+        if exact:
+            value = {**value, "data": {key: item for key, item in data.items() if key not in exact}}
+        bounded, notice = mcp_presentation.bound(value, narrowing=_Lazy(narrowing), operation=name)
+        if exact:
+            bounded = {**bounded, "data": {**bounded["data"], **exact}}
     except Exception:
         logger.exception("MCP result bounding failed: %s", request_id)
         return value
@@ -619,8 +633,16 @@ class MCPTransport:
             else:
                 value = await self._single_result(name, arguments)
             wire = mcp_presentation.finalize(value)
-            return types.CallToolResult(content=self._content_blocks(wire),
-                isError=value["status"] == "error")
+            if name == BATCH_NAME:
+                wire = mcp_outcomes.batch_index(wire)
+            blocks = self._content_blocks(wire)
+            structured = None
+            if (name == BATCH_NAME and value["status"] == "error" and "operation_statuses" in wire
+                    and len(blocks[0].text) > mcp_outcomes.BATCH_ERROR_BUDGET):
+                # The text (not the raw wire object) has already stripped private image data.
+                structured = json.loads(blocks[0].text)
+                blocks[0].text = mcp_outcomes.compact_error(structured)
+            return types.CallToolResult(content=blocks, structuredContent=structured, isError=value["status"] == "error")
 
         # The SDK resolves every called tool in one definition cache shared by all callers of this server and, on a
         # miss, runs the whole tools/list handler inside the tools/call, then replaces the cache with that caller's
@@ -739,7 +761,13 @@ class MCPTransport:
         try:
             value = await self._single_result_timed(name, arguments, actor, request_id, timing)
             value = self._public_names(name, value, request_id)
+            if (timing["operation"] == BROWSER_OPERATION and isinstance(arguments, dict)
+                    and (arguments.get("action") == "command"
+                         or (arguments.get("action") == "reconcile" and value.get("status") == "error"))):
+                value = mcp_outcomes.browser_command(value)
             value = self._bounded(name, value, request_id)
+            if "browser_outcome" in value:
+                value = {"browser_outcome": value["browser_outcome"], **value}
             if isinstance(self.caller, RegisteredAgentCaller) and isinstance(value, dict) and value.get("status") == "ok":
                 value = await self._extension_notes(name, timing["operation"], value, actor, request_id)
             return value
@@ -810,6 +838,8 @@ class MCPTransport:
         known_operation = None
         context = None
         renamed = []
+        result = None
+        effect_dispatched = False
         try:
             # A batch entry arrives with the actor its batch authorization already admitted; a single call binds
             # the request's actor here and passes the per-use authority gate on its worker thread below.
@@ -852,7 +882,7 @@ class MCPTransport:
                 # context that the caller explicitly requested.
                 options = replace(options, omit_work_briefing=True)
             def invoke():
-                nonlocal context
+                nonlocal context, effect_dispatched
                 # The per-use authority gate reads the database; it runs here, on the worker thread that is about
                 # to use that authority, instead of blocking the event loop that serves every other request.
                 if gate_authority:
@@ -876,6 +906,7 @@ class MCPTransport:
                             current = self.runtime.application.current_context(context, uow)
                             self.runtime.application.authorize(current, descriptor, (), uow, namespace='global')
                         try:
+                            effect_dispatched = True
                             value = self.runtime.overseer.mutate(canonical_name, context, args)
                         except AgenticError as error:
                             raise domain_error_from_agentic(error) from error
@@ -886,6 +917,7 @@ class MCPTransport:
                         with self.runtime.database.read() as uow:
                             self.runtime.application.authorize(context, descriptor, (), uow, namespace=namespace, arguments=args)
                         from qorqut.browser import sign_in
+                        effect_dispatched = args["action"] != "status"
                         return OperationResult.ok(sign_in.agent_call(self.runtime, actor.principal.id, args), request_id=request_id)
                     if canonical_name == AGENT_BROWSER_MANAGE:
                         self.runtime.registry.bind_arguments(canonical_name, args)
@@ -895,6 +927,7 @@ class MCPTransport:
                         # The manager rechecks who is calling under the browser's lock; host effects run here, outside
                         # every database transaction, under the instance's writer admission.
                         from qorqut.browser import setup as browser_setup
+                        effect_dispatched = args["action"] != "status"
                         value = browser_setup.agent_manage(self.runtime, actor.principal.id, args, options.idempotency_key)
                         return OperationResult.ok(value, request_id=request_id)
                     if canonical_name == BROWSER_OPERATION:
@@ -906,12 +939,22 @@ class MCPTransport:
                         # Projects have no browsers: a call's project context never selects one.
                         body = dict(args)
                         body["idempotency_key"] = options.idempotency_key
+                        effect_dispatched = body["action"] not in {"list", "status", "artifact"}
                         value = self.runtime.browser_access.tool(actor, body["action"], body)
                         return OperationResult.ok(value, request_id=request_id)
+                    effect_dispatched = descriptor.effect_kind != "read"
                     return self.runtime.application.invoke(context, name, args, options)
             result = await anyio.to_thread.run_sync(invoke)
+            presentation_args = args
+            if (canonical_name == "tasks_outcome_report" and result.status == "ok" and detail != "full"
+                    and not public_ids.is_internal(args.get("outcome_id"))):
+                # An optional lookup cannot turn an already committed report into a failed write.
+                try:
+                    presentation_args = await anyio.to_thread.run_sync(written_outcome, self.runtime.database, args)
+                except Exception:
+                    logger.exception("Outcome receipt lookup failed for %s", request_id)
             presented = mcp_presentation.present(canonical_name, result.to_dict(), detail,
-                tool_names=tool_names, sections=sections, arguments=args)
+                tool_names=tool_names, sections=sections, arguments=presentation_args)
             if canonical_name in {"tasks_update", "tasks_complete", "attention_add", "todo_add",
                                   "attention_focus_set"} and result.status == "ok":
                 # Guidance is optional presentation after commit, outside the
@@ -966,11 +1009,26 @@ class MCPTransport:
                 presented = await self._closure_action_hint(presented, context, result, request_id)
             return await self._recoverable(presented, known_operation, name, renamed)
         except DomainError as exc:
-            result = OperationResult.failure(exc, request_id=request_id)
+            if result is None:
+                refusal = OperationResult.failure(exc, request_id=request_id)
+                return await self._recoverable(refusal.to_dict(), known_operation, name, renamed)
+            logger.exception("MCP could not present a returned result: %s", request_id)
         except Exception:
-            logger.exception("MCP operation failed: %s", request_id)
-            result = OperationResult.failure(DomainError("internal_error", "The operation failed; use its correlation ID for diagnosis"), request_id=request_id)
-        return await self._recoverable(result.to_dict(), known_operation, name, renamed)
+            logger.exception("MCP operation or result presentation failed: %s", request_id)
+        if isinstance(result, OperationResult):
+            # Full detail is already available to this caller. Rebuild from the frozen, authorized result rather
+            # than show a partially rendered receipt or ask the caller to repeat an operation that already returned.
+            try:
+                original = result.to_dict()
+                if result.status != "error":
+                    original["warnings"] = [*original.get("warnings", []),
+                        "Could not format the receipt; the original result is shown."]
+                return original
+            except Exception:
+                logger.exception("MCP original result could not be formatted: %s", request_id)
+        failure = (mcp_outcomes.uncertain_effect() if effect_dispatched else
+                   DomainError("internal_error", "The operation failed; use its correlation ID for diagnosis"))
+        return OperationResult.failure(failure, request_id=request_id).to_dict()
 
     async def _closure_action_hint(self, presented, context, result, request_id):
         """Tell the coordinator whether a done Task he read or wrote has its Action, after any hint already given.

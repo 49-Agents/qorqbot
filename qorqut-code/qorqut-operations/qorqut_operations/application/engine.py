@@ -10,9 +10,9 @@ from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationConte
     OperationResult, PolicyDecision, canonical_hash, plain)
 from qorqut_operations.global_agents import effective_project_ids, global_profile
 from qorqut_operations.project_lifecycle import owner_may_act
-from qorqut_operations.records import public_inputs
+from qorqut_operations.records import public_inputs, receipt_ids
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
-from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts
+from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts, file_application_id
 from qorqut_operations.authority import AuthorityGate, AuthorityLedger, worker_claim
 from .delegation import authorize_delegation, creation_groups
 from .registry import OperationRegistry
@@ -55,6 +55,21 @@ class Application:
         if isinstance(value, OperationResult):
             return replace(value, **metadata)
         return OperationResult(status="ok", data=value, **metadata)
+
+    def _with_receipt_id(self, connection, context, namespace, descriptor, key, result):
+        """The ``ok`` answer of a proof write with its receipt ID, once it has one to show."""
+        if result.status != "ok" or not receipt_ids.is_proof(self.registry, descriptor.name):
+            return result
+        applied = file_application_id(context.principal_id, namespace, descriptor.name, key)
+        if connection.execute("SELECT 1 FROM apply_receipts WHERE id=?", (applied,)).fetchone() is None:
+            applied = receipt_ids.direct_target(context.principal_id, namespace, descriptor.name, key)
+        return replace(result, receipt_id=receipt_ids.shown_receipt_id(connection, self.registry, applied))
+
+    def _file_answer(self, context, namespace, descriptor, key, result):
+        if not receipt_ids.is_proof(self.registry, descriptor.name):
+            return self.result(context, result)
+        with self.database.read() as uow:
+            return self._with_receipt_id(uow.connection, context, namespace, descriptor, key, self.result(context, result))
 
     def invoke(self, context: InvocationContext, operation_name: str, arguments=None, options=None):
         """Return the same typed envelope on success, denial, validation, or conflict."""
@@ -533,7 +548,16 @@ class Application:
                      if descriptor.effect_kind != "read" and self.writer_admission is not None
                      else nullcontext())
         with admission:
-            result = self._invoke_or_raise(context, operation_name, arguments, options)
+            for left in range(descriptor.server_retries, -1, -1):
+                try:
+                    result = self._invoke_or_raise(context, operation_name, arguments, options)
+                    break
+                except DomainError as error:
+                    if not descriptor.server_retries or error.code not in {"busy", "revision_conflict"}:
+                        raise
+                    if not left:
+                        error.retryable = True
+                        raise
             return descriptor.project_result(result) if descriptor.project_result else result
 
     def _invoke_or_raise(self, context, operation_name, arguments=None, options=None):
@@ -581,7 +605,8 @@ class Application:
                                                          options.idempotency_key, input_hash)
                 if replay:
                     self._validate_replay(context, descriptor, arguments, replay, uow)
-                    return self.result(context, replay)
+                    return self._with_receipt_id(uow.connection, context, namespace, descriptor,
+                                                 options.idempotency_key, self.result(context, replay))
                 pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
                            if self.file_executor and hasattr(self.file_executor, "pending") else None)
                 if context.delegation_assignment_id is not None and pending is not None:
@@ -621,11 +646,13 @@ class Application:
             # provider call that follows.
             return descriptor.validate_output(self.result(context, outside(context, arguments, options)))
         if pending is not None:
-            return self.result(context, self.file_executor.execute(self, context, descriptor, pending, options, input_hash))
+            return self._file_answer(context, namespace, descriptor, options.idempotency_key,
+                                     self.file_executor.execute(self, context, descriptor, pending, options, input_hash))
         if not needs_signoff and any(change.kind == "file" for change in plan.changes):
             if self.file_executor is None:
                 raise DomainError("operation_unavailable", "Durable file execution is not installed")
-            return self.result(context, self.file_executor.execute(self, context, descriptor, plan, options, input_hash))
+            return self._file_answer(context, namespace, descriptor, options.idempotency_key,
+                                     self.file_executor.execute(self, context, descriptor, plan, options, input_hash))
         if descriptor.external is not None and not needs_signoff:
             descriptor.external(context, plan)  # Slow provider calls never hold SQLite's write lock.
         with self.database.transaction() as uow:
@@ -638,7 +665,8 @@ class Application:
             if replay:
                 self.authorize(context, descriptor, (), uow, namespace=namespace)
                 self._validate_replay(context, descriptor, arguments, replay, uow)
-                return self.result(context, replay)
+                return self._with_receipt_id(uow.connection, context, namespace, descriptor, options.idempotency_key,
+                                             self.result(context, replay))
             if needs_signoff:
                 current = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
                 if not self._binding_matches(self._binding(context, current), plan.policy_binding):
@@ -653,6 +681,8 @@ class Application:
                 # The maintenance state was read at this unit's start and nothing has been written since.
                 result = self.apply_prepared(context, plan, uow, _writes_checked=True)
             receipts.save(context.principal_id, namespace, descriptor.name, options.idempotency_key, input_hash, result)
+            receipt_ids.register_receipt_id(uow.connection, self.registry, descriptor.name, result, receipt_ids.direct_target(
+                context.principal_id, namespace, descriptor.name, options.idempotency_key))
             if context.delegation_assignment_id is not None:
                 if self.delegation is None:
                     raise DomainError("forbidden", "Delegated execution is not installed")
@@ -670,4 +700,4 @@ class Application:
                         plan_revision=assignment["plan_revision"],
                         effect_ref={"target_namespace": namespace, "operation_name": descriptor.name,
                                     "input_hash": input_hash})
-            return result
+            return self._with_receipt_id(uow.connection, context, namespace, descriptor, options.idempotency_key, result)
