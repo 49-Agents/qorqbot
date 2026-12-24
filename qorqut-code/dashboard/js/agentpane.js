@@ -136,8 +136,8 @@ const AGPAD_RETIRED_PANE_VIEWS = new Set(["project", "campaign_review", "status"
 function agentPaneViewAllowed(roleId, view) {
   // The Context graph is for Ordubashy and the Learning Applier in every mode.
   if (view === "context_graph") return roleId === "ordubashy" || roleId === "learning-applier";
-  // Testing mode only: Timeline, Journal and Files.
-  if (view === "files" || view === "timeline" || view === "journal") return roleId === "ordubashy" && typeof testingModeEnabled === "function" && testingModeEnabled();
+  // Testing mode only: Timeline, Journal, Files and Expert agents.
+  if (view === "files" || view === "timeline" || view === "journal" || view === "expert_agents") return roleId === "ordubashy" && typeof testingModeEnabled === "function" && testingModeEnabled();
   if (view === "explorer" || view === "work") return roleId === "ordubashy";
   // Calendar only while a calendar is known to be connected (js/global-calendar.js); unknown or none hides it.
   if (view === "calendar" && !(typeof calendarConnection === "object" && calendarConnection.connected())) return false;
@@ -154,7 +154,7 @@ function agentPaneViews(scope, roleId, base = [], browser = false, agentId = nul
   if (roleId === "learning-applier") leading.push("changes");
   if (browser || roleId === "ordubashy") leading.push("browser");
   if (roleId === "ordubashy") leading.push("desktop");
-  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files"] : []), ...(agentId ? ["viewbox"] : []), ...trailing])]
+  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files", "expert_agents"] : []), ...(agentId ? ["viewbox"] : []), ...trailing])]
     .filter(view => agentPaneViewAllowed(roleId, view));
 }
 // The agent workspace app's compact header keeps Viewbox beside Focus; an embedded page has no header to arrange.
@@ -243,6 +243,7 @@ function agpadWorkspaceMount(p, view) {
   if (view === "files") { agentFilesMount(p); return; }
   if (view === "work") { agentWorkMount(p); return; }
   if (view === "explorer") { agentExplorerMount(p); return; }
+  if (view === "expert_agents") { expertAgentsMount(p); return; }
   if (view === "timeline" && p.workspaceRole === "ordubashy") { agentTimelineMount(p); return; }
   if (view === "changes" && p.workspaceRole === "learning-applier") { overseerMount(p); return; }
   if (typeof agentWorkspaceMount === 'function' && agentWorkspaceMount(p, view)) return;

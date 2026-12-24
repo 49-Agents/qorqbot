@@ -35,6 +35,8 @@ def remove_tree(path):
     gc.collect()
 
     def clear(function, name, error):
+        if os.name != "nt":      # elsewhere this mark does not prevent a removal, and the new mode would lock a folder
+            raise error
         os.chmod(name, stat.S_IWRITE)
         function(name)
     shutil.rmtree(path, onexc=clear)

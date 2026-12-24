@@ -429,12 +429,7 @@ class Inventory:
                 # The owner may read the private journal directly, but it is never promoted into generic Project
                 # inventory or an explicit link. Genuine agent notes and project_owned_note stay available.
                 raise DomainError("not_found", "Item does not exist in this scope")
-            view = self.items.resolve(owned_ctx, {"type": kind, "id": identity}, uow, allow_busy=True)
-            canonical = view.get("project_id", scope)
-            if canonical != scope:
-                raise DomainError("not_found", "Item does not exist in this scope")
-            return self.from_neutral(owned_ctx, {"type": kind, "id": identity}, view, uow)
-        # An installed extension's typed item: its own authorized neutral read is the canonical reader.
+        # Built-in and extension items share the same authorized neutral read and scope check.
         view = self.items.resolve(owned_ctx, {"type": kind, "id": identity}, uow, allow_busy=True)
         canonical = view.get("project_id", scope)
         if canonical != scope:

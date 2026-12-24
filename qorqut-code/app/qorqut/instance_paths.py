@@ -200,6 +200,16 @@ class InstancePaths:
         return self._checked(self._operations / "files")
 
     @property
+    def expert_agents(self) -> Path:
+        """The installation's expert agent classes and session work folders."""
+        return self._checked(self._operations / "expert-agents")
+
+    @property
+    def expert_agents_runtime(self) -> Path:
+        """Host state of the expert agent sessions, beside the other runtime directories."""
+        return self._checked(self._operations / ".runtime" / "expert-agents")
+
+    @property
     def installed_extensions(self) -> Path:
         """The folder of downloaded extensions, one ``<id>/`` folder each; resolving the path creates nothing."""
         return self._checked(self._root / "extensions")

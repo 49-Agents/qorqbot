@@ -128,6 +128,11 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     # The service's own origins, in the order it was given them (the dashboard's address is the first). A set-up that has
     # no request of its own reads it here, for a link the owner opens in a browser (``Runtime.service_origins``).
     runtime.service_origins = tuple(origins)
+    # The expert sessions beside the agents: their store, their runtime and their owner surface, composed once here
+    # (``expert_agents/service.py`` is the one module that imports their parts). Inert until a session opens. Their
+    # clients reach the service at the same advertised endpoint the managed sessions are given.
+    from qorqut.expert_agents.service import build as build_expert_agents
+    runtime.expert_agents = build_expert_agents(runtime, endpoint=endpoint)
     if nightly_maintenance is _DEFAULT_MAINTENANCE:
         from qorqut.storage.versioning import NightlyMaintenance
         nightly_maintenance = NightlyMaintenance(runtime.database, runtime.paths, locks=runtime.locks,
