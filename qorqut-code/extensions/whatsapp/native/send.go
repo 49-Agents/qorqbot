@@ -97,16 +97,21 @@ func (s *index) sendRecord(ctx context.Context, requestID string) (sendRecord, e
 // exact recipient and text; only the ordinary message index stores the content.
 func (s *textSender) result(ctx context.Context, rec sendRecord, text string) sendResult {
 	if rec.State == "accepted" {
-		err := s.index.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=? AND id=?)", rec.ChatID, rec.MessageID).Scan(&rec.Indexed)
-		if err == nil && !rec.Indexed {
-			m := message{ChatID: rec.ChatID, ID: rec.MessageID, Sender: rec.sender, FromMe: true,
-				SentAt: rec.SentAt, Kind: "text", Text: text, State: "active", Source: "live", version: rec.SentAt * 1000}
-			// Repair only a missing index entry; never replace later edits or
-			// resurrect text that was deleted/omitted after the original send.
-			rec.Indexed = s.index.put(ctx, m) == nil
+		// Only a visible chat is indexed. A hidden chat stores nothing at all, and a send-only chat keeps just its
+		// receipt, so a repaired index entry would be content no reader may ever see.
+		indexed := s.index.privacy.lookup(rec.ChatID) == modeVisible
+		if indexed {
+			err := s.index.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=? AND id=?)", rec.ChatID, rec.MessageID).Scan(&rec.Indexed)
+			if err == nil && !rec.Indexed {
+				m := message{ChatID: rec.ChatID, ID: rec.MessageID, Sender: rec.sender, FromMe: true,
+					SentAt: rec.SentAt, Kind: "text", Text: text, State: "active", Source: "live", version: rec.SentAt * 1000}
+				// Repair only a missing index entry; never replace later edits or
+				// resurrect text that was deleted/omitted after the original send.
+				rec.Indexed = s.index.put(ctx, m) == nil
+			}
 		}
 		rec.Detail = "Accepted by WhatsApp or observed in a synced outgoing message; this does not confirm recipient delivery or reading."
-		if !rec.Indexed {
+		if !rec.Indexed && indexed {
 			rec.Detail += " Local indexing failed; retry the identical request to repair it without sending again."
 		}
 	} else {
@@ -217,5 +222,17 @@ func (s *index) confirmSentMessage(ctx context.Context, m message) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE send_requests SET state='accepted',sent_at=
  (SELECT sent_at FROM messages WHERE chat_id=? AND id=?),sender=?
  WHERE message_id=? AND chat_id=? AND state='unknown'`, m.ChatID, m.ID, m.Sender, m.ID, m.ChatID)
+	return err
+}
+
+// confirmSentMessageAt is the receipt of an observed outgoing message in a send-only chat. That chat keeps no message
+// row, so the receipt takes the event's own time instead of the messages.sent_at subquery (which would be NULL and
+// refused by the NOT NULL column).
+func (s *index) confirmSentMessageAt(ctx context.Context, m message) error {
+	if !m.FromMe {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE send_requests SET state='accepted',sent_at=?,sender=?
+	WHERE message_id=? AND chat_id=? AND state='unknown'`, m.SentAt, m.Sender, m.ID, m.ChatID)
 	return err
 }

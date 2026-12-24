@@ -116,7 +116,7 @@ class Declaration(Case):
         super().setUp()
         folder_first(self, FOLDER / "code")
 
-    def test_the_factory_reads_nothing_and_the_declaration_gives_the_three_tools_and_no_tool_server_or_route_of_its_own(self):
+    def test_the_factory_reads_nothing_and_the_declaration_gives_the_three_tools_and_only_the_owner_privacy_route(self):
         from qorqut.extensions import Extension
         from qorqut_whatsapp.extension import create
         with mock.patch("builtins.open", side_effect=AssertionError("a file was opened")), \
@@ -127,7 +127,9 @@ class Declaration(Case):
             names = {entry.name for item in extension.catalog() for entry in item.entries}
             self.assertEqual(names, set(TOOLS))
             self.assertEqual(extension.native_connections(), ())
-            self.assertEqual(extension.owner_routes(), ())
+            # The owner's chat privacy page is a route of its own, never a tool: no catalog entry and no policy rule.
+            self.assertEqual([(route.method, route.path) for route in extension.owner_routes()],
+                             [("POST", ("root", "extensions", "whatsapp", "privacy"))])
             self.assertEqual(extension.services(), ())
             self.assertIsNone(extension.setup_handler())
             self.assertEqual(set(extension.policy_rules()), set(TOOLS))
@@ -182,11 +184,12 @@ class WhatsAppCase(Case):
         super().setUp()
         shutil.copytree(FOLDER, self.built_in / "whatsapp", ignore=shutil.ignore_patterns("__pycache__", "native", "tools"))
         folder_first(self, self.built_in / "whatsapp" / "code")
-        # The release's preparation puts the compiled helper into the folder's code; a program that exits stands in for it.
+        # The release's preparation puts the compiled helper into the folder's code; the stand-in program takes its place.
         helper = self.built_in / "whatsapp" / "code" / "qorqut_whatsapp" / "bin" / "whatsapp-personal"
         helper.parent.mkdir()
-        helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+        helper.write_bytes(standin_helper())
         helper.chmod(0o755)
+        self.bundled = helper
         self.instance = self.paths.instance_root
         self.files = Instance(self, self.instance)
         self.processes = []
@@ -456,12 +459,12 @@ class SwitchTest(WhatsAppCase):
 class UpgradeTest(WhatsAppCase):
     """An installation made before the contract, with a stand-in helper program (a real process that serves the connector's
     sockets over the carried index): carried over and started, it is linked and reads one message once, and a send approved
-    before is made exactly once."""
+    before is made exactly once. The helper it was linked with is one from before the chat privacy rules."""
 
     def setUp(self):
         super().setUp()
         self.real_processes = True
-        self.files.helper_payload = standin_helper()
+        self.files.helper_payload = standin_helper(privacy=False)
 
     def old_installation(self, base):
         """The files an installation made before the contract has, for the Ordubashy this store has, carried over by the real
@@ -504,6 +507,45 @@ class UpgradeTest(WhatsAppCase):
         gate._stop("whatsapp_receiver", self.extension.setup, 5)
         gate._stop("whatsapp_receiver", self.extension.setup, 5)
         self.assertFalse(self.extension.receiver.running())
+
+    def test_the_first_start_renews_the_helper_and_the_old_copy_stays(self):
+        self.carry_and_start()
+        old = json.loads((self.folder() / "binding.json").read_text())
+        gate = GatedService("whatsapp", self.extension.services()[0], self.found, schedule=lambda work: work())
+        self.addCleanup(gate._stop, "whatsapp_receiver", self.extension.setup, 5)
+        gate.start()
+        wait_until(lambda: (self.instance / "run" / "wa" / "read.sock").exists())
+        renewed = json.loads((self.folder() / "binding.json").read_text())
+        self.assertEqual({key for key in old if old[key] != renewed[key]}, {"binary", "sha256"})
+        self.assertEqual(Path(renewed["binary"]).read_bytes(), self.bundled.read_bytes())
+        self.assertEqual(Path(old["binary"]).read_bytes(), standin_helper(privacy=False))
+        [start] = [json.loads(line)["args"] for line in self.log.read_text().splitlines()]
+        self.assertIn("--privacy-file", start)
+
+    def test_with_no_helper_it_can_start_the_card_needs_attention_until_there_is_one(self):
+        from qorqut_whatsapp import binding
+        from qorqut_whatsapp.setup import RuntimeHost
+        self.carry_and_start()
+        self.host.attention = RuntimeHost(NS(database=self.base.database, extension_registry=self.found)).attention
+        new = self.bundled.read_bytes()
+        self.bundled.unlink()                                          # this version has none for this computer
+        gate = GatedService("whatsapp", self.extension.services()[0], self.found, schedule=lambda work: work())
+        self.addCleanup(gate._stop, "whatsapp_receiver", self.extension.setup, 5)
+        with self.assertLogs("qorqut_whatsapp", "WARNING") as logged:
+            gate.start()
+        self.assertEqual(len(logged.records), 1)
+        note = binding.HELPER_TOO_OLD + binding.STILL_LINKED
+        self.assertEqual((self.status(), self.found.get("whatsapp").note), ("needs_attention", note))
+        refused = self.card({"action": "start"})
+        self.assertIn(note, refused.text)
+        self.assertEqual(self.status(), "needs_attention")
+        self.assertFalse(self.log.exists())                            # no helper was started, with or without the rules
+        self.bundled.write_bytes(new)
+        self.bundled.chmod(0o755)
+        self.assertEqual(self.card({"action": "start"}).json()["data"]["status"], "ready")
+        wait_until(lambda: (self.instance / "run" / "wa" / "read.sock").exists())
+        [start] = [json.loads(line)["args"] for line in self.log.read_text().splitlines()]
+        self.assertIn("--privacy-file", start)
 
     def approved(self):
         from whatsapp_runtime import Env

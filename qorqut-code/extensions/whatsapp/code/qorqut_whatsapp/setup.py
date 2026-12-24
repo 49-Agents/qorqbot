@@ -20,8 +20,9 @@ process, no ``whatsapp_read`` and nothing that contacts WhatsApp. ``Setup`` is t
   helper has no logout of its own, so the owner also removes the linked device on the phone.
 
 The receiver (``Setup.start``) runs only while the extension is ready and in effect for an agent: the host's gate starts
-and stops it. State lives on disk (binding, marker, session store); only a running pairing and the last failure are held in
-memory.
+and stops it. Its start, and ``begin``, first renew the installation's copy of the helper when this version brings another one
+(``renew_helper``); when that fails the card needs attention and says why, and Try again tries it again. State lives on disk
+(binding, marker, session store); only a running pairing and the last failure are held in memory.
 """
 from __future__ import annotations
 
@@ -99,10 +100,14 @@ class Setup:
     # -- service lifecycle ---------------------------------------------------------------------------------------------
     def start(self):
         self.stopping.clear()
-        with self.lock:
-            self.receiver.start()       # dormant, unlinked and unbound installations start nothing
-            if binding.setup_marker_path(self.root).is_file() and binding.linked(self.root):
-                self._kick()
+        try:
+            with self.lock:
+                self.receiver.start()       # dormant, unlinked and unbound installations start nothing
+                if binding.setup_marker_path(self.root).is_file() and binding.linked(self.root):
+                    self._kick()
+        except binding.HelperUnusable as problem:
+            LOG.warning("WhatsApp was not started: its helper could not be renewed (%s)", problem.reason)
+            self.host.attention(problem.message)
 
     def stop(self, timeout=5):
         """End a pairing, the finisher and the receiver. The host calls this when the extension stops being ready or in
@@ -163,6 +168,7 @@ class Setup:
     def begin(self, agent_id: str) -> dict:
         """Start linking for ``agent_id`` (the active Global Ordubashy), or finish sending for a linked read-only binding.
         Idempotent while linking or finishing. Returns the status."""
+        from .__main__ import install_reader, renew_helper
         with self.lock:
             if self.stopping.is_set():
                 raise DomainError("operation_unavailable", "Qorqbot is stopping. Try again in a moment.", retryable=True)
@@ -173,6 +179,7 @@ class Setup:
             if value is not None and binding.linked(root):
                 if value["agent_id"] != agent_id:
                     raise DomainError("forbidden", "WhatsApp is linked for another Ordubashy")
+                renew_helper(root, value)       # refuses with the owner's sentence while no helper can be started
                 if value["version"] == 2 and not binding.setup_marker_path(root).is_file():
                     return self._status()        # set up earlier: left exactly as it is
                 self.failure = None
@@ -186,11 +193,12 @@ class Setup:
                 self._unlink(binding.root_binding(root))
                 value = None
             if value is None:
-                from .__main__ import install_reader
                 try:
                     value = install_reader(root, agent_id)
                 except ValueError as problem:
                     raise DomainError("operation_unavailable", str(problem)) from None
+            else:
+                value = renew_helper(root, value)
             if not all(binding.socket_fits(Path(value["socket"]).parent / name) for name in ("read.sock", "send.sock")):
                 raise DomainError("invalid_configuration", "This installation path is too long for WhatsApp; use a shorter Qorqbot folder path")
             self._mark(agent_id)
@@ -386,6 +394,7 @@ class Setup:
             if not (self.receiver.running() and self.receiver.managed):
                 self.receiver.stop()
                 self.receiver.start()
+            value = binding.load_binding(root)      # the start may have renewed the helper in it
         send = value.get("managed_send") or binding.pending_send(value, root)
         if send is None:
             raise DomainError("operation_unavailable", "The WhatsApp send transport is not ready")
@@ -481,6 +490,15 @@ class RuntimeHost:
         if result.status != "ok":
             raise DomainError("operation_unavailable", "The WhatsApp send grant was not saved")
         return True
+
+    def attention(self, note):
+        """Show WhatsApp as needing attention, with ``note``, on its card and to Ordubashy. The host's gate then stops its
+        service, and the owner's Try again makes it ready again."""
+        registry = getattr(self.runtime, "extension_registry", None)
+        if registry is None:
+            return
+        with self.runtime.database.transaction() as uow:
+            registry.set_status(binding.EXTENSION_ID, "needs_attention", note, uow=uow)
 
     def send_ready(self, agent_id) -> bool:
         from .operations import PROGRAM

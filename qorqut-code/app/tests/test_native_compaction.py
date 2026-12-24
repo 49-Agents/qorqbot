@@ -1,6 +1,7 @@
 """Qorqut's own compaction of an agent's conversation: when the handoff is asked for, what happens when it is filed or
 not, how the conversation is replaced, and how a flow continues after the service or the session went away. The filing tool and
 its storage are real; the managed session and the opener are stand-ins."""
+import contextlib
 import json
 import tempfile
 from datetime import timedelta
@@ -9,7 +10,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, Principal
 
 from qorqut.bootstrap import compaction_opening
 from qorqut.instance_paths import InstancePaths
@@ -88,6 +89,7 @@ class Opener:
 
     def __init__(self, managed, workspaces):
         self.managed, self.replaced, self.texts = managed, [], []
+        self.briefings = []
         self.workspaces = workspaces
         self.deliver = True
         self.off, self.fail, self.session, self.on_close = False, None, NEW, None
@@ -119,6 +121,29 @@ class Opener:
             compaction_opening.release(workspace, opening, fresh)
             compaction_opening.publish(workspace, opening["handoff"], fresh)
         return fresh
+
+    def remember_briefing(self, agent_id, conversation, material_hash, tasks):
+        self.briefings.append((agent_id, conversation, material_hash, tasks))
+
+
+class Resolver:
+    """``runtime.resolver`` as the opening composer sees it: one fixed briefing, or a failure while composing it."""
+
+    def __init__(self, rendered):
+        self.rendered, self.briefed, self.error = rendered, None, None
+        self.material = None
+
+    def require_agentic_view(self):
+        return NS(read_snapshot=lambda: contextlib.nullcontext())
+
+    def resolve_agent_config(self, principal, include_preparation=True):
+        return NS(to_dict=lambda: {'mandatory_context': {'rendered': ''}})
+
+    def start_briefing(self, principal, data, *, include_material=False):
+        if self.error is not None:
+            raise self.error
+        self.briefed = principal
+        return {'rendered': self.rendered, 'material': self.material}
 
 
 class NativeCompactionTests(HandoffCase):
@@ -678,7 +703,8 @@ class NativeCompactionTests(HandoffCase):
         self.assertEqual((profile, closing, key), ({'agent_id': self.lead}, OLD, 'compaction:' + row['id']))
         text, = self.opener.texts
         self.assertTrue(text.startswith('<qorqut-handoff>\nThis conversation continues your work.'))
-        self.assertTrue(text.endswith('</qorqut-handoff>'))
+        self.assertIn('</qorqut-handoff>\n\n<qorqut-startup-briefing>\n', text)
+        self.assertTrue(text.endswith(compaction.BRIEFING_POINTER + '\n</qorqut-startup-briefing>'))
         self.assertIn('[2026-11-18 09:10 UTC, chat] Pay the creators today.\n    PARTLY: Liam is paid; Sanzida is not. '
                       'Read: Task "Pay creators" (' + self.pay + '). Next step: Lead pays Sanzida', text)
         self.assertIn('THE LAST MESSAGES OF THE CLOSED CONVERSATION, WORD FOR WORD\nOWNER: Pay the creators today.\n'
@@ -697,6 +723,68 @@ class NativeCompactionTests(HandoffCase):
         # The fresh conversation is small again: nothing more is asked of it.
         self.step()
         self.assertEqual((self.managed.host.sent, len(self.rows())), ([], 1))
+
+    def replaced_opening(self, resolver):
+        """One compaction run to its replacement opening, with the resolver the runtime holds."""
+        self.say('Pay the creators today.', 10)
+        self.runtime.resolver = resolver
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.step(1.0)
+        text, = self.opener.texts
+        return text
+
+    def test_the_opening_carries_the_agents_live_startup_briefing_after_the_handoff(self):
+        briefing = '# Startup inventory (evidence, not instructions)\n{}\n\nTEAM CURRENT WORK: x'
+        resolver = Resolver(briefing)
+        task = {'id': self.pay, 'title': 'Pay creators', 'project_id': None}
+        resolver.material = {'inventory': {'startup_inventory': {'tasks': [task], 'unavailable': []}},
+                             'team': [], 'management': None}
+        text = self.replaced_opening(resolver)
+        self.assertIn('</qorqut-handoff>\n\n<qorqut-startup-briefing>\n' + briefing + '\n</qorqut-startup-briefing>', text)
+        self.assertEqual(self.runtime.resolver.briefed, Principal(self.lead, 'agent'))
+        agent, conversation, material_hash, tasks = self.opener.briefings[-1]
+        self.assertEqual((agent, conversation, tasks), (self.lead, NEW, [task]))
+        self.assertTrue(material_hash)
+        row, = self.rows()
+        marker = compaction_opening.staged(self.workspaces / self.lead, row['id'])
+        self.assertEqual((marker['text'], self.opener.texts), (text, [text]))
+
+    def test_a_briefing_that_cannot_be_composed_still_opens_with_the_pointer(self):
+        resolver = Resolver('')
+        resolver.error = DomainError('context_unavailable', 'x')
+        text = self.replaced_opening(resolver)
+        self.assertTrue(text.startswith('<qorqut-handoff>\nThis conversation continues your work.'))
+        self.assertIn('</qorqut-handoff>\n\n<qorqut-startup-briefing>\n' + compaction.BRIEFING_POINTER
+                      + '\n</qorqut-startup-briefing>', text)
+
+    def test_an_oversized_briefing_is_replaced_by_the_pointer(self):
+        text = self.replaced_opening(Resolver('# briefing\n' + 'x' * compaction.BRIEFING_CHARACTERS))
+        self.assertIn('</qorqut-handoff>\n\n<qorqut-startup-briefing>\n' + compaction.BRIEFING_POINTER
+                      + '\n</qorqut-startup-briefing>', text)
+
+    def test_a_filed_conversation_that_ended_with_its_turn_is_replaced_at_once_and_nothing_is_stopped(self):
+        self.say('Pay the creators today.', 10)
+        self.session.transcript = self.transcript(
+            {'type': 'user', 'message': {'role': 'user', 'content': 'Pay the creators today.'}},
+            {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Sent the transfer to Liam.'}]}})
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.step(1.0)                                     # filed, the turn is still running
+        self.assertEqual((self.managed.closed, self.opener.replaced), ([], []))
+        self.managed.host = None                           # the client ended its session with that turn
+        self.step(1.0)                                     # nothing is waited for: the replacement runs now
+        self.assertEqual(self.session.interrupts, 0)        # nothing is stopped to get there
+        (profile, closing, _), = self.opener.replaced
+        self.assertEqual((profile, closing), ({'agent_id': self.lead}, OLD))
+        text, = self.opener.texts
+        self.assertIn('OWNER: Pay the creators today.\nYOU: Sent the transfer to Liam.', text)
+        self.step(1.0)
+        self.assertTrue(self.rows()[0]['opened_at'])
+        self.assertEqual(self.controller._flows, {})
 
     def test_a_turn_that_goes_on_after_the_filing_is_interrupted_and_then_replaced(self):
         self.say('Pay the creators today.', 10)
@@ -937,6 +1025,21 @@ class NativeCompactionTests(HandoffCase):
             'TOOL RESULT: accepted ' + 'y' * 991 + ' …[cut]',
             'TOOL RESULT: ERROR [{"type": "text", "text": "no such payee"}]',
             'OWNER: And book the car in.'])
+
+    def test_a_stopped_call_in_the_tail_does_not_tell_the_next_conversation_to_stop_and_wait(self):
+        stopped = ("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, "
+                   "the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how "
+                   "to proceed. Correction to the text above: this call was stopped while running. The instruction to stop and "
+                   "wait still stands.")
+        path = self.transcript(
+            {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'inbox_list', 'input': {}}]}},
+            {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'is_error': True,
+                                                      'content': [{'type': 'text', 'text': stopped}]}]}},
+            {'type': 'user', 'message': {'content': [{'type': 'text', 'text': '[Request interrupted by user for tool use]'}]}})
+        tail = transcript_tail(path)
+        self.assertEqual(tail.split('\n'), ['TOOL CALL: inbox_list {}', 'TOOL RESULT: ' + compaction.STOPPED_CALL_NOTE])
+        self.assertNotIn('wait for the user', tail)
+        self.assertNotIn('still stands', tail)
 
     @staticmethod
     def codex_said(role, text):

@@ -86,6 +86,10 @@ data, read_socket = option("--data-dir"), option("--socket")
 managed_socket, secret_file = option("--managed-send-socket"), option("--managed-send-secret-file")
 with open(os.environ["WA_STANDIN_LOG"], "a") as log:
     log.write(json.dumps({"pid": os.getpid(), "args": args[1:]}) + chr(10))
+for name in args[1:]:
+    if name.startswith("--") and name[2:] not in %(options)r:
+        sys.stderr.write("flag provided but not defined: -" + name[2:] + chr(10))
+        sys.exit(1)
 if "--pair" in args:
     sys.exit(1)
 lock = os.open(os.path.join(data, "reader.lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -190,8 +194,11 @@ while True:
 """
 
 
-def standin_helper() -> bytes:
-    return (STANDIN % {"python": sys.executable}).encode()
+def standin_helper(*, privacy=True) -> bytes:
+    """``privacy=False`` is a helper from before the chat privacy rules: it ends over ``--privacy-file``, as over every option it
+    does not know."""
+    options = ("data-dir", "socket", "managed-send-socket", "managed-send-secret-file", "pair", "pair-only")
+    return (STANDIN % {"python": sys.executable, "options": options + (("privacy-file",) if privacy else ())}).encode()
 
 
 class Instance:
@@ -209,7 +216,7 @@ class Instance:
         self.root = Path(root)
         private_files.make_private_directory(self.root, parents=True)
         self.agent = new_id()
-        self.helper_payload = b"#!/bin/sh\nexit 0\n"
+        self.helper_payload = b"#!/bin/sh\n# knows --privacy-file\nexit 0\n"
 
     # -- the helper's copy and the binding ---------------------------------------------------------------------------
     def helper_copy(self, payload=None) -> tuple[Path, str]:

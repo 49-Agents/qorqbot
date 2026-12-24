@@ -83,6 +83,11 @@ class DriverRetryTests(unittest.TestCase):
         self.pipeline = Pipeline(self.context, runner=self.runner, config=self.runner.config)
         self.driver = self.make_driver()
 
+
+    def test_one_commit_is_read_into_a_snapshot_once(self):
+        first = self.context.snapshot()
+        self.assertIs(self.context.snapshot(), first)
+        self.assertIs(self.context.snapshot(first.revision), first)
     def make_driver(self, delays=(60, 300, 900)):
         return ContextQueueDriver(self.db, self.context, self.pipeline, driver_id=self.driver_id, outcomes=FilingOutcomes(),
                                   programs=NS(get=lambda _: None), coordinator=lambda uow: self.coordinator,

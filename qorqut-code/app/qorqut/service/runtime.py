@@ -300,6 +300,13 @@ class Runtime:
             from qorqut.storage.public_ids import backfill
             backfill(self.database)
 
+        def ensure_project_work_folders():
+            # The work folder of every registered project: creation makes it for a new project, and this step gives it
+            # to the projects a store already held. It is idempotent: a second start makes nothing, and a folder that
+            # already exists is left exactly as it is.
+            from qorqut.storage.project_folders import ensure_work_folders
+            ensure_work_folders(self.database, self.paths)
+
         def sync_extensions():
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
@@ -392,7 +399,7 @@ class Runtime:
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
             (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions,
-             register_public_ids),
+             register_public_ids, ensure_project_work_folders),
             steps, stop_order, self.lifetime_state)
 
     def start(self):

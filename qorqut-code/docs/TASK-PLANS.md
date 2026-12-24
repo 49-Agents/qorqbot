@@ -15,8 +15,8 @@ host starts on the first step action, under a key made from the Task and its pla
 | `tasks_step_confirm(task_id, step_id, approved, feedback?)` | the coordinator, the owner | Decides a step that waits for confirmation. |
 
 Each answers `{task_id, plan_steps, next_step, plan_finished, hint?}`. `plan_steps` lists every step with its state, the
-current one marked; `next_step` names the step in hand (`null` while it waits for confirmation). `tasks_get` shows the same
-`plan_steps`.
+current one marked; `next_step` names the step in hand (`null` while it waits for confirmation). `tasks_get` shows the step
+in hand with counts of the rest (`plan`); `response_detail="full"` returns the same `plan_steps`.
 
 ## A step
 
@@ -37,7 +37,8 @@ is checked when it is written: the entries must resolve under the catalog select
 recorded worker, or the coordinator when the Task has no worker. A reference that does not resolve refuses the hand-over with
 the engine's message (`Workflows.check_plan`).
 
-What the worker sees: the step in hand (`next_step` and its `plan_steps` entry, also in `tasks_get`) carries `context`, the
+What the worker sees: the step in hand (`next_step` and its `plan_steps` entry; the compact `tasks_get` keeps it as
+`plan.current`) carries `context`, the
 engine's resolved sources, each text or value cut at 8000 characters and marked `cut`, and `notes`, the texts its `started`
 and `returned` hooks handed over. An answer also carries a top-level `notes` list, `{step_id, event, text}` for each text
 the call's own hooks handed to the caller, also for a step that is no longer in hand. When the caller is not on the worker's

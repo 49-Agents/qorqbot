@@ -312,14 +312,18 @@ func sendMediaMessage(in sendMediaInput, upload whatsmeow.UploadResponse) *waE2E
 // and caption when the ordinary message index has no entry yet; a missing entry is repaired, never replaced.
 func (s *mediaSender) result(ctx context.Context, rec sendRecord, in sendMediaInput) sendResult {
 	if rec.State == "accepted" {
-		err := s.text.index.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=? AND id=?)", rec.ChatID, rec.MessageID).Scan(&rec.Indexed)
-		if err == nil && !rec.Indexed {
-			m := message{ChatID: rec.ChatID, ID: rec.MessageID, Sender: rec.sender, FromMe: true,
-				SentAt: rec.SentAt, Kind: mediaIndexKind(in.Kind), Text: in.Caption, State: "active", Source: "live", version: rec.SentAt * 1000}
-			rec.Indexed = s.text.index.put(ctx, m) == nil
+		// A hidden chat stores nothing and a send-only chat keeps only its receipt: neither gets a repaired entry.
+		indexed := s.text.index.privacy.lookup(rec.ChatID) == modeVisible
+		if indexed {
+			err := s.text.index.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=? AND id=?)", rec.ChatID, rec.MessageID).Scan(&rec.Indexed)
+			if err == nil && !rec.Indexed {
+				m := message{ChatID: rec.ChatID, ID: rec.MessageID, Sender: rec.sender, FromMe: true,
+					SentAt: rec.SentAt, Kind: mediaIndexKind(in.Kind), Text: in.Caption, State: "active", Source: "live", version: rec.SentAt * 1000}
+				rec.Indexed = s.text.index.put(ctx, m) == nil
+			}
 		}
 		rec.Detail = "Accepted by WhatsApp or observed in a synced outgoing message; this does not confirm recipient delivery or reading."
-		if !rec.Indexed {
+		if !rec.Indexed && indexed {
 			rec.Detail += " Local indexing failed; retry the identical request to repair it without sending again."
 		}
 	} else {

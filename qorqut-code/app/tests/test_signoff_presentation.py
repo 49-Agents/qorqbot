@@ -1,0 +1,227 @@
+"""The compact MCP Signoff results: decision bindings, the owner's answer and the question it answers, once.
+
+Every value here is invented. ``detail="full"`` stays the canonical result, so the tests compare the compact
+result against it rather than restating it.
+"""
+import copy
+import unittest
+
+from qorqut.transport.mcp_presentation import present, serialize
+
+HASH = "a" * 64
+
+
+def envelope(signoff=None, **data):
+    body = dict(data)
+    if signoff is not None:
+        body["signoff"] = signoff
+    return {"status": "ok", "data": body}
+
+
+def attention(**values):
+    """One stored ``signoff_attention`` record, as ``_dto`` answers it."""
+    return {"signoff_id": "s1", "notify": 1, "urgent": 0, "blocking": 0, "reason": "", "deadline": None,
+            "next_notify_at": "2026-12-11T09:00:00.000000Z", "snoozed_until": None, "revision": 3,
+            "updated_at": "2026-12-11T08:00:00.000000Z", "priority_updated_by": "a1",
+            "priority_updated_at": "2026-12-11T08:00:00.000000Z", "priority_updated_by_name": "Ordubashy",
+            **values}
+
+
+def answers():
+    return [{"question_id": "location", "selected_choices": ["yes"], "notes": "", "status": "answered",
+             "message_id": "n1"},
+            {"question_id": "details", "selected_choices": [], "notes": "", "status": "skipped"}]
+
+
+def question_form():
+    return {"schema_version": 2, "kind": "question", "title": "Plan the workshop",
+            "explanation": "Confirm the location and materials together.",
+            "response_policy": "owner_only",
+            "questions": [
+                {"id": "location", "prompt": "Use the main room?", "explanation": "The other room is booked.",
+                 "selection_mode": "single", "required": True, "notes_required": False,
+                 "choices": [{"id": "yes", "label": "Main room", "explanation": "It seats everyone."},
+                             {"id": "no", "label": "Small room", "explanation": "It is quieter."}]},
+                {"id": "details", "prompt": "Anything else?", "selection_mode": "none", "required": False,
+                 "notes_required": False, "choices": []}]}
+
+
+def signoff(**values):
+    """One answered question Signoff, as ``_dto`` answers it."""
+    form = question_form()
+    base = {"id": "s1", "review_project_id": "p1", "proposal_revision": 2, "payload_hash": HASH, "status_revision": 3,
+            "state": "answered", "operation_name": "signoffs_input_create", "operation_version": 1,
+            "proposer_principal_id": "a1", "proposer_agent_id": "a1", "initiated_by_principal_id": "h1",
+            "created_at": "2026-12-10T08:00:00.000000Z", "updated_at": "2026-12-11T08:00:00.000000Z",
+            "updated_sequence": 9, "supersedes_id": None, "superseded_by_id": None,
+            "rejection_requires_message": False, "note_count": 2, "email_context": None,
+            "category": "input_request", "request_key": "workshop-plan", "input": form, "input_kind": "question",
+            "attention": attention(blocking=1, reason="The workshop waits on this."),
+            "decision_state": "answered", "actionable": False, "execution_state": "not_applicable",
+            "review_scope": {"kind": "project", "project_id": "p1"},
+            "legacy_review_routing": False, "title": "Plan the workshop",
+            "affected_scope": {"kind": "project", "project_id": "p1"},
+            "decision": {"schema_version": 2, "kind": "respond", "by": "h1", "at": "2026-12-11T07:00:00.000000Z",
+                         "message_id": "n1", "answers": answers()},
+            "proposer_display_name": "Ordubashy", "initiated_by_display_name": "The owner", "job_id": None,
+            "preview": {"title": "Plan the workshop", "explanation": form["explanation"], "input": form},
+            "expected_targets": [{"exists": False, "resource": {"resource_id": "t1", "resource_type": "task"}}],
+            "applied_at": None, "apply_result": None, "error": None, "execution": None}
+    base.update(values)
+    return base
+
+
+class GetTest(unittest.TestCase):
+    def compact(self, value):
+        return present("signoffs_get", envelope(value), "compact")["data"]["signoff"]
+
+    def test_the_decision_bindings_and_the_owners_answer_stay_whole(self):
+        shown = self.compact(signoff())
+        for key in ("id", "proposal_revision", "payload_hash", "status_revision", "state", "decision_state",
+                    "execution_state", "title", "category", "input_kind", "request_key", "actionable",
+                    "note_count", "proposer_agent_id", "proposer_display_name", "initiated_by_display_name"):
+            self.assertIn(key, shown)
+        self.assertEqual((shown["proposal_revision"], shown["payload_hash"], shown["status_revision"]), (2, HASH, 3))
+        self.assertEqual(shown["decision"], signoff()["decision"])
+
+    def test_repeated_identity_spellings_and_the_whole_record_are_left_to_full_detail(self):
+        value = signoff()
+        shown = self.compact(value)
+        for key in ("proposer_principal_id", "initiated_by_principal_id", "review_project_id",
+                    "updated_sequence", "operation_version", "affected_scope", "expected_targets"):
+            self.assertNotIn(key, shown)
+        self.assertEqual(shown["review_scope"], value["review_scope"])
+        self.assertEqual((shown["created_at"], shown["updated_at"]), (value["created_at"], value["updated_at"]))
+        self.assertEqual(present("signoffs_get", envelope(value), "full")["data"]["signoff"], value)
+
+    def test_the_question_text_and_choice_labels_are_kept_and_schema_detail_is_not(self):
+        shown = self.compact(signoff())["input"]
+        self.assertEqual(shown["kind"], "question")
+        self.assertEqual(shown["explanation"], question_form()["explanation"])
+        self.assertEqual([question["prompt"] for question in shown["questions"]],
+                         ["Use the main room?", "Anything else?"])
+        self.assertEqual([[choice["label"] for choice in question["choices"]] for question in shown["questions"]],
+                         [["Main room", "Small room"], []])
+        for key in ("schema_version", "response_policy"):
+            self.assertNotIn(key, shown)
+        self.assertNotIn("selection_mode", shown["questions"][0])
+        self.assertIn("response_detail=full", shown["read"])
+
+    def test_a_request_preview_is_the_form_already_shown_once(self):
+        shown = self.compact(signoff())
+        self.assertNotIn("preview", shown)
+
+    def test_the_attention_record_is_the_settings_attention_set_takes_back(self):
+        shown = self.compact(signoff())["attention"]
+        self.assertEqual(shown, {"notify": 1, "urgent": 0, "blocking": 1, "reason": "The workshop waits on this."})
+        snoozed = self.compact(signoff(attention=attention(notify=0, snoozed_until="2026-12-20T00:00:00.000000Z")))
+        self.assertEqual(snoozed["attention"],
+                         {"notify": 0, "urgent": 0, "blocking": 0, "snoozed_until": "2026-12-20T00:00:00.000000Z"})
+
+    def test_a_prepared_proposal_is_a_count_with_one_line_per_change(self):
+        changes = [{"kind": "structured", "resource": {"label": "Task", "resource_type": "task", "resource_id": "t1"},
+                    "fields": [{"path": "title", "before": "Old", "after": "New"},
+                               {"path": "status", "before": "open", "after": "done"}]},
+                   {"kind": "text", "resource": {"label": "Draft", "resource_type": "file", "resource_id": "f1"},
+                    "before": "one\ntwo", "after": "one\nthree",
+                    "diff": "--- a\n+++ b\n-one\n+two\n-one\n+three"}]
+        proposal = signoff(category="internal_change", input_kind=None, input=None, decision=None,
+                           decision_state="pending", state="pending", actionable=True, request_key=None,
+                           attention=attention(), preview={"title": "Change the task", "changes": changes,
+                                                           "effects": ["Marks the task done."],
+                                                           "resources": [{"label": "Task"}],
+                                                           "affected_scope": {"kind": "project", "project_id": "p1"}})
+        shown = self.compact(proposal)
+        self.assertNotIn("input", shown)
+        preview = shown["preview"]
+        self.assertEqual(preview["change_count"], 2)
+        self.assertEqual(preview["changes"][0]["fields"], ["title", "status"])
+        self.assertEqual(preview["changes"][0]["resource_type"], "task")
+        self.assertEqual(preview["changes"][1]["changed_lines"], 4)
+        self.assertEqual(preview["effects"], ["Marks the task done."])
+        self.assertIn("response_detail=full", preview["read"])
+
+    def test_more_than_five_changes_are_counted_not_shown(self):
+        changes = [{"kind": "structured", "resource": {"label": "Row", "resource_type": "row"},
+                    "fields": [{"path": f"cell{index}", "before": "a", "after": "b"}]} for index in range(9)]
+        preview = self.compact(signoff(category="internal_change", input_kind=None, input=None,
+                                       preview={"title": "Rows", "changes": changes}))["preview"]
+        self.assertEqual((preview["change_count"], len(preview["changes"])), (9, 5))
+
+    def test_saved_draft_versions_are_a_count_with_the_next_cursor(self):
+        draft = {"revision": 2, "values": {"body": "the owner's text"}, "created_by": "h1",
+                 "created_at": "2026-12-11T06:00:00.000000Z"}
+        history = {"items": [draft, {"revision": 1, "values": {"body": "first"}}], "next_before": 1}
+        shown = self.compact(signoff(input={"kind": "draft_review", "title": "Reply", "explanation": "Return it",
+                                            "draft_fields": [{"id": "body", "label": "Reply", "value": "mine"}]},
+                                     draft_review=draft, draft_history=history))
+        self.assertEqual(shown["draft_review"], draft)
+        self.assertEqual(shown["draft_history"], {"count": 2, "next_before": 1,
+                                                  "read": "response_detail=full for the saved versions"})
+        self.assertEqual([[field["id"] for field in shown["input"]["draft_fields"]]], [["body"]])
+        self.assertNotIn("value", shown["input"]["draft_fields"][0])
+
+    def test_an_owner_submission_is_read_with_every_answer_field(self):
+        submission = {"schema_version": 1, "id": "u1", "input_kind": "response",
+                      "payload": {"answers": [{"question_id": "details", "selected_choices": [], "notes": "",
+                                               "status": "skipped"}]},
+                      "decision": {}, "processing": {"status": "handled", "clauses": []}}
+        shown = present("signoffs_get", envelope(signoff(), submission=submission), "compact")["data"]["submission"]
+        self.assertEqual(shown["payload"], submission["payload"])
+        self.assertEqual(shown["processing"], submission["processing"])
+
+
+class ListTest(unittest.TestCase):
+    def rows(self, *items, **data):
+        value = {"status": "ok", "data": {"review_scope": {"kind": "project", "project_id": "p1"},
+                                          "review_project_id": "p1", "items": list(items), "counts": {"pending": 1},
+                                          "to_read": 0, "next_cursor": None, "updated_cursor": "c", "has_more": False,
+                                          **data}}
+        return present("signoffs_list", value, "compact")["data"]["items"]
+
+    def test_a_row_keeps_the_flags_and_both_of_its_timestamps(self):
+        row = {"id": "s1", "review_scope": {"kind": "project", "project_id": "p1"}, "proposal_revision": 2,
+               "status_revision": 3, "state": "pending", "actionable": True, "category": "input_request",
+               "input_kind": "question", "title": "Plan the workshop", "proposer_agent_id": "a1",
+               "proposer_display_name": "Ordubashy", "attention": attention(urgent=1, reason="Before Thursday."),
+               "created_at": "2026-12-10T08:00:00.000000Z", "updated_at": "2026-12-11T08:00:00.000000Z"}
+        shown, = self.rows(row)
+        self.assertEqual(shown["attention"], {"notify": 1, "urgent": 1, "blocking": 0, "reason": "Before Thursday."})
+        self.assertEqual((shown["created_at"], shown["updated_at"]),
+                         ("2026-12-10T08:00:00.000000Z", "2026-12-11T08:00:00.000000Z"))
+        for key in ("id", "proposal_revision", "status_revision", "state", "title", "review_scope", "input_kind"):
+            self.assertIn(key, shown)
+        full = present("signoffs_list", {"status": "ok", "data": {"items": [copy.deepcopy(row)]}}, "full")
+        self.assertEqual(full["data"]["items"], [row])
+
+
+class ReceiptTest(unittest.TestCase):
+    def receipt(self, name):
+        created = signoff()
+        return present(name, envelope(created, link={"id": "l1", "revision": 1, "signoff_id": "s1",
+                                                     "source": {"type": "task", "id": "t1", "project_id": "p1"}}),
+                       "compact")["data"]
+
+    def test_a_created_request_answers_its_identity_state_scope_and_report_task(self):
+        for name in ("signoffs_input_create", "brief_submit"):
+            data = self.receipt(name)
+            self.assertEqual(set(data["signoff"]), {"id", "title", "state", "review_scope"})
+            self.assertEqual(data["signoff"]["state"], "answered")
+            self.assertEqual(data["link"]["id"], "l1")
+            full = present(name, envelope(signoff()), "full")["data"]["signoff"]
+            self.assertEqual(full["proposal_revision"], 2)
+
+    def test_a_completion_write_is_already_a_receipt(self):
+        # The documented receipt: identity, binding revisions, decision/execution states, the decision message and
+        # the execution evidence that may exceed it. Nothing here is redundant with a second read.
+        decided = signoff(state="rejected", decision_state="rejected", decision={"kind": "reject", "message_id": "n9"},
+                          apply_result={"status": "error"}, error={"code": "x", "message": "m"})
+        shown = present("signoffs_reject", envelope(decided), "compact")["data"]["signoff"]
+        self.assertEqual(shown, {"id": "s1", "proposal_revision": 2, "status_revision": 3, "state": "rejected",
+                                 "decision_state": "rejected", "execution_state": "not_applicable",
+                                 "decision_message_id": "n9", "apply_result": {"status": "error"},
+                                 "error": {"code": "x", "message": "m"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

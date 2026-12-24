@@ -1,10 +1,10 @@
-"""Exact local project creation: one registered row and a project folder holding an empty ``code`` folder, and nothing else.
+"""Exact local project creation: one registered row and a project folder holding an empty ``code`` folder and an empty ``work`` folder, and nothing else.
 
 With ``parent_project_id`` the new project is a subproject: its row names the parent and its folder sits inside the parent's
 folder (``<parent folder>/subprojects/<slug>``). The parent must exist and not be archived.
 
 Creation is a global aggregate: the new project does not exist at preparation time. Its frozen change holds the selected
-identity, slug, metadata, owner and the project folder with its empty ``code`` folder. The folders are
+identity, slug, metadata, owner and the project folder with its empty ``code`` and ``work`` folders. The folders are
 made by the Operations ``create_directory_tree`` file effect (a receipt-bound private staging area published with no-replace
 semantics, and recognized afterwards only by its recorded inode identity), then the row commits in the normal final
 transaction. Creation writes no document, Task, routine, checklist, agent, Context input or external registration, starts no
@@ -24,7 +24,7 @@ from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTIO
 ACTION = "create_project"
 DIRECTORIES = "project_creation_directories"
 NAMES = "project_creation_names"
-LAYOUT = ("code",)
+LAYOUT = ("code", "work")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,63}")
 FALLBACK_SLUG = "project"
 SUGGESTION_LIMIT = 1000
@@ -188,10 +188,10 @@ class Creation:
         projects = self.operations.projects_directory
         shown = PreviewResource(DIRECTORIES, relative, f"{projects}/{relative}")
         builder.resources.append(shown)
-        builder.previews.append(StructuredPreview(shown, (FieldChange("folders", None, [f"{projects}/{relative}", f"{projects}/{relative}/code"]),)))
+        builder.previews.append(StructuredPreview(shown, (FieldChange("folders", None, [f"{projects}/{relative}", f"{projects}/{relative}/code", f"{projects}/{relative}/work"]),)))
         builder.effects.append(("Creates only this new project, a subproject of " + parent["name"] + ", " if parent is not None
                                 else "Creates only this new project ") + "and the folder "
-                               f"{projects}/{relative} with an empty code folder in it. "
+                               f"{projects}/{relative} with an empty code folder and an empty work folder in it. "
                                "It creates no agents, documents, Tasks, routines, Context inputs, external accounts, domains, "
                                "repositories or sessions. Every active global agent reaches the new project at once.")
         return builder.build()

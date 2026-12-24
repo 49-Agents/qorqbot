@@ -71,4 +71,4 @@ class Rejection:
         message_id = self.service.notes.decision_message(ctx, row, feedback, uow, rejecting=True, summary=args.get('summary'))
         row = self.service._update(row, {'state': 'rejected', 'decision_json': {
             'kind': 'reject', 'by': ctx.principal_id, 'at': self.service.clock(), 'message_id': message_id}}, uow)
-        return {'signoff': self.service._dto(row, uow)}
+        return {'signoff': self.service._dto(row, uow, ctx=ctx)}

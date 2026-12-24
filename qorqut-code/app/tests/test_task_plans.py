@@ -475,17 +475,20 @@ class StepShapeTests(PlanFixture):
     def test_tagged_steps_are_stored_normalized_and_shown(self):
         task = self.planned(plan=['Draft', {'text': ' Agree the price ', 'notify': 'both', 'check': {'kind': 'review'}},
                                   {'check': {'signoff_id': ' abc ', 'kind': 'signoff'}, 'text': 'Get the approval'},
-                                  {'text': 'Write it up', 'check': {'kind': 'file'}}])
+                                  {'text': 'Write it up', 'check': {'kind': 'file'}},
+                                  {'text': 'Register the note', 'check': {'kind': 'file', 'document_id': ' note-1 '}}])
         self.assertEqual(attributes(self.stored(task))['plan'], [
             'Draft', {'text': 'Agree the price', 'notify': 'both', 'check': {'kind': 'review'}},
             {'text': 'Get the approval', 'check': {'kind': 'signoff', 'signoff_id': 'abc'}},
-            {'text': 'Write it up', 'check': {'kind': 'file'}}])
+            {'text': 'Write it up', 'check': {'kind': 'file'}},
+            {'text': 'Register the note', 'check': {'kind': 'file', 'document_id': 'note-1'}}])
         before = plain(self.read(self.worker, task)['plan_steps'])
         self.assertEqual(before, [
             {'id': 's1', 'text': 'Draft', 'state': 'pending', 'current': True},
             {'id': 's2', 'text': 'Agree the price', 'state': 'pending', 'notify': 'both', 'check': 'review'},
             {'id': 's3', 'text': 'Get the approval', 'state': 'pending', 'check': 'signoff'},
-            {'id': 's4', 'text': 'Write it up', 'state': 'pending', 'check': 'file'}])
+            {'id': 's4', 'text': 'Write it up', 'state': 'pending', 'check': 'file'},
+            {'id': 's5', 'text': 'Register the note', 'state': 'pending', 'check': 'file'}])
         # The same fields once the run exists.
         after = plain(self.ok(self.step(self.worker, 'done', task, step_id='s1'))['plan_steps'])
         self.assertEqual(after[1], {**before[1], 'current': True})
@@ -495,6 +498,9 @@ class StepShapeTests(PlanFixture):
         task = self.task(self.lead, 'Badly planned')
         for step in ({'text': 'x', 'notify': 'later'}, {'text': 'x', 'check': {'kind': 'vote'}}, {'text': 'x', 'check': {}},
                      {'text': 'x', 'check': {'kind': 'review', 'task_id': 't'}}, {'text': 'x', 'check': {'kind': 'task', 'path': 'a'}},
+                     {'text': 'x', 'check': {'kind': 'file', 'path': 'a', 'document_id': 'd'}},
+                     {'text': 'x', 'check': {'kind': 'file', 'document_id': ''}},
+                     {'text': 'x', 'check': {'kind': 'file', 'document_id': 'd' * 101}},
                      {'text': 'x', 'why': 'because'}, {'notify': 'done'}, {'text': ''}, 7):
             result = self.invoke(self.lead, 'tasks_delegate', {'task_id': task['id'], 'worker_id': self.worker, 'plan': [step]})
             self.assertEqual((result.status, (result.error or {}).get('code')), ('error', 'validation_error'), (step, result.to_dict()))
@@ -1042,6 +1048,47 @@ class CheckTests(PlanFixture):
         done = lambda path: call(self.worker, alpha, 'tasks_step_done', {'step_id': 's1', 'evidence': {'path': path}}, task)
         self.refused(done('projects/beta/offer.md'), 'is not in either')
         self.ok(done('projects/alpha/offer.md'))
+
+    def test_a_registered_note_of_the_tasks_project_counts_as_file_evidence(self):
+        alpha, beta, call = self.projects()
+
+        def note(project, kind='project_owned_note', archived=0):
+            identity = str(uuid4())
+            with self.db.transaction() as uow:
+                uow.connection.execute(
+                    'INSERT INTO documents(id,project_id,namespace,kind,path,metadata_json,created_at,updated_at,archived) '
+                    'VALUES(?,?,?,?,?,?,?,?,?)',
+                    (identity, project, project, kind, f'notes/{identity}.md', '{}', STAMP, STAMP, archived))
+            return identity
+
+        def planned(title, check=None):
+            task = plain(self.ok(call(self.lead, alpha, 'tasks_create', {'title': title})))['task']
+            self.ok(call(self.lead, alpha, 'tasks_delegate', {'worker_id': self.worker, 'plan': [
+                {'text': 'Write the note', 'check': check or {'kind': 'file'}}]}, task))
+            return task
+
+        def output(task):
+            with self.db.read() as uow:
+                record = uow.repository('tasks', project_id=alpha).get(task['id'])
+            return self.plans.run(record)['steps'][0]['output']
+
+        task = planned('Register note')
+        finish = lambda identity: call(self.worker, alpha, 'tasks_step_done', {
+            'step_id': 's1', 'evidence': {'document_id': identity}}, task)
+        self.refused(call(self.worker, alpha, 'tasks_step_done', {'step_id': 's1'}, task),
+                     'evidence.path or evidence.document_id')
+        self.refused(finish('missing'), 'registered, unarchived project note')
+        self.refused(finish(note(alpha, archived=1)), 'registered, unarchived project note')
+        self.refused(finish(note(alpha, kind='context_upload')), 'registered, unarchived project note')
+        self.refused(finish(note(beta)), 'registered, unarchived project note')
+        owned_note = note(alpha, kind='project_owned_note')
+        self.ok(finish(owned_note))
+        self.assertEqual(output(task), {'check': 'file', 'document_id': owned_note})
+
+        legacy_note = note(alpha, kind='project_note')
+        named = planned('Use named note', {'kind': 'file', 'document_id': legacy_note})
+        self.ok(call(self.worker, alpha, 'tasks_step_done', {'step_id': 's1'}, named))
+        self.assertEqual(output(named), {'check': 'file', 'document_id': legacy_note})
 
     def test_a_checked_step_keeps_the_order_and_can_be_skipped(self):
         asked = self.question()

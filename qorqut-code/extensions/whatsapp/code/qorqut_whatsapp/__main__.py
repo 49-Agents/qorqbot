@@ -7,8 +7,12 @@ from pathlib import Path
 import subprocess
 from uuid import UUID
 
-from qorqut.private_files import require_private_directory, write_private_file
+from qorqut.private_files import fsync_directory, require_private_directory, write_private_file
+from qorqut_operations.contracts import DomainError
 from . import binding
+
+
+PRIVACY_OPTION = b"privacy-file"      # the option's name is in the bytes of every helper that knows it
 
 
 def install_reader(instance, agent_id, *, binary=None):
@@ -24,24 +28,74 @@ def install_reader(instance, agent_id, *, binary=None):
     binary = Path(binary) if binary else binding.bundled_helper()
     payload = binary.read_bytes()
     sha = hashlib.sha256(payload).hexdigest()
-    installed = instance / "runtime" / "connectors" / binding.NAME / sha[:40] / binding.NAME
-    require_private_directory(installed.parent, create=True)
-    if installed.exists() and installed.read_bytes() != payload:
-        raise ValueError("Installed helper identity does not match its payload")
-    if not installed.exists():
-        # The exclusive create already refuses a name that is taken, which is what an existing link would be; the
-        # no-follow flag a system offers is added where it has one.
-        # The bytes must be written as they are: a descriptor without the binary flag translates line breaks.
-        descriptor = os.open(installed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_BINARY", 0), 0o700)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
+    installed = _place_helper(instance, payload, sha)
     binding.make_private(instance)
     value = {"version": 1, "agent_id": agent_id, "binary": str(installed), "sha256": sha,
              "socket": str(binding.socket_path(instance))}
     binding.validate_binding(value, instance)
     write_private_file(target.parent, target.name, (json.dumps(value, indent=2) + "\n").encode())
     return value
+
+
+def _place_helper(instance, payload, sha):
+    """The installation's own copy of a helper, under its digest; copies of other versions stay beside it. The copy gets its
+    name only when it is whole, so an interrupted one is made again."""
+    installed = instance / "runtime" / "connectors" / binding.NAME / sha[:40] / binding.NAME
+    require_private_directory(installed.parent, create=True)
+    if (binding.regular_path(installed) and installed.is_file() and os.access(installed, os.X_OK)
+            and installed.read_bytes() == payload):
+        return installed
+    partial = installed.with_name("." + binding.NAME + ".partial")
+    try:
+        # The bytes must be written as they are: a descriptor without the binary flag translates line breaks.
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_BINARY", 0), 0o700)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(partial, installed)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+    fsync_directory(installed.parent)
+    return installed
+
+
+def renew_helper(instance, settings):
+    """The binding ``settings``, first given the helper this version brings when it still names an older copy.
+
+    A linked installation runs the copy made when the phone was linked, and an update does not touch it. So the bundled helper
+    is copied beside the old one and the binding names the new copy, by one rename; the agent, the sockets, the account and
+    the linked phone stay as they are, and nothing contacts WhatsApp. The old copy stays for the way back to the version
+    before. An interruption leaves the old binding or the new one, both whole, and the next call does what is left.
+
+    A helper from before the chat privacy rules ends at once over ``--privacy-file``, and none is started without that option:
+    ``HelperUnusable`` when neither this package nor, with none bundled, the copy in use knows it, or when the copy or the
+    binding cannot be written."""
+    stays = binding.STILL_LINKED if binding.linked(instance) else ""
+    bundled, current = binding.supported(), Path(settings["binary"])
+    try:
+        payload = (binding.bundled_helper() if bundled else current).read_bytes()
+    except OSError:
+        payload = b""
+    if PRIVACY_OPTION not in payload:
+        raise binding.HelperUnusable(binding.HELPER_TOO_OLD + stays, "it is too old or missing, and no newer one is bundled")
+    if not bundled:
+        return settings
+    sha = hashlib.sha256(payload).hexdigest()
+    if sha == settings["sha256"] and current.is_file() and os.access(current, os.X_OK):
+        return settings
+    from .setup import _replace_private
+    try:
+        renewed = {**settings, "binary": str(_place_helper(instance, payload, sha)), "sha256": sha}
+        binding.validate_binding(renewed, instance)
+        _replace_private(binding.make_private(instance), binding.root_binding(instance).name,
+                         (json.dumps(renewed, indent=2) + "\n").encode())
+    except (OSError, DomainError) as problem:
+        reason = getattr(problem, "strerror", None) or str(problem)
+        raise binding.HelperUnusable(binding.HELPER_NOT_PLACED + stays, reason) from problem
+    return renewed
 
 
 def pair_command(instance, settings):
@@ -74,6 +128,10 @@ def main(argv=None):
     settings = binding.load_binding(instance)
     if settings is None:
         parser.error("Install the reader binding first")
+    try:
+        settings = renew_helper(instance, settings)
+    except binding.HelperUnusable as problem:
+        parser.error(problem.message)
     args, data, environment = pair_command(instance, settings)
     return subprocess.call(args, cwd=data, env=environment)
 

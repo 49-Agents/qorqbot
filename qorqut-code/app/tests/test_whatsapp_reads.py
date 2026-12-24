@@ -14,8 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from qorqut_operations.contracts import DomainError
 
-from whatsapp_runtime import READ  # noqa: F401  (puts the extension's package first on the import path)
-from qorqut_whatsapp import reader
+from whatsapp_runtime import FOLDER, READ  # noqa: F401  (puts the extension's package first on the import path)
+from qorqut_whatsapp import operations, reader
 from qorqut_whatsapp.reader import ReadClient, check_arguments
 
 ANSWERS = {
@@ -90,6 +90,22 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(seen, [("GET", "/chats", {"chat_id": "", "query": "dan", "before": "",
                                                    "after_chat": "15551230001@s.whatsapp.net", "after": "0", "limit": "20"})])
 
+    def test_chats_since_is_unix_seconds_or_an_iso_time_with_an_offset(self):
+        answer, seen = self.read({"action": "chats", "since": 1797044400})
+        self.assertEqual(answer, ANSWERS["/chats"])
+        self.assertEqual(seen[0][2]["since"], "1797044400")
+        for value in ("2026-12-12T03:00:00Z", "2026-12-12T05:00:00+02:00", "2026-12-11T22:00:00-05:00",
+                      "2026-12-12T03:00:00.250Z"):
+            with self.subTest(value):
+                answer, seen = self.read({"action": "chats", "since": value})
+                self.assertEqual(answer, ANSWERS["/chats"])
+                self.assertEqual(seen[0][2]["since"], "1797044400")
+                self.assertEqual(seen[0][2]["query"], "")
+
+    def test_chats_carry_no_since_when_none_was_given(self):
+        self.assertNotIn("since", check_arguments({"action": "chats"}))
+        self.assertEqual(check_arguments({"action": "chats", "since": 0})["since"], 0)
+
     def test_messages_of_a_chat_and_of_a_search_and_with_the_connectors_own_page_key(self):
         before = cursor(Time=1800000000, Chat="15551230001@s.whatsapp.net", ID="M1")
         answer, seen = self.read({"action": "messages", "chat_id": "15551230001@s.whatsapp.net", "before": before, "limit": 100})
@@ -123,10 +139,22 @@ class CheckTest(unittest.TestCase):
         bounds = "invalid query or page bounds"
         for args in ({"action": "chats", "limit": 101}, {"action": "chats", "limit": -1}, {"action": "chats", "after": -1},
                      {"action": "chats", "query": "x" * 257}, {"action": "messages", "chat_id": "c" * 257},
-                     {"action": "chats", "after_chat": "x" * 257}, {"action": "chats", "limit": "5"},
+                     {"action": "chats", "after_chat": "x" * 1025}, {"action": "chats", "limit": "5"},
                      {"action": "changes", "after": 1.5}, {"action": "chats", "query": 5},
                      {"action": "messages", "chat_id": "c", "before": "x" * 1025}):
             self.refused(args, bounds)
+
+    def test_since_is_a_chats_bound_of_unix_seconds_or_an_offset_time(self):
+        bounds = "invalid query or page bounds"
+        for args in ({"action": "chats", "since": True}, {"action": "chats", "since": False},
+                     {"action": "chats", "since": -1}, {"action": "chats", "since": 1.5},
+                     {"action": "chats", "since": "2026-12-12T03:00:00"}, {"action": "chats", "since": "2026-12-12"},
+                     {"action": "chats", "since": "yesterday"}, {"action": "chats", "since": ["2026-12-12T03:00:00Z"]},
+                     {"action": "chats", "since": {"at": 1}},
+                     {"action": "status", "since": 1797044400}, {"action": "messages", "chat_id": "c", "since": 1},
+                     {"action": "changes", "since": "2026-12-12T03:00:00Z"}):
+            with self.subTest(args):
+                self.refused(args, bounds)
 
     def test_messages_need_a_chat_or_a_query(self):
         self.refused({"action": "messages"}, "messages requires chat_id or query")
@@ -141,6 +169,8 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(check_arguments({"action": "chats", "limit": 0})["limit"], 50)
         self.assertEqual(check_arguments({"action": "chats", "limit": 100, "after": 0, "query": "x" * 256})["limit"], 100)
         self.assertEqual(check_arguments({"action": "messages", "query": "q"})["query"], "q")
+        self.assertEqual(check_arguments({"action": "chats", "after_chat": "x" * 1024})["after_chat"], "x" * 1024)
+        self.assertEqual(check_arguments({"action": "chats", "since": "2026-12-12T03:00:00Z"})["since"], 1797044400)
         self.assertEqual(reader.ACTIONS, ("status", "chats", "messages", "changes"))
 
 
@@ -173,6 +203,40 @@ class FailureTest(unittest.TestCase):
         with self.assertRaises(DomainError) as raised:
             ReadClient(path).read({"action": "messages", "query": "secret-search-words"})
         self.assertNotIn("secret-search-words", str(raised.exception))
+
+
+class TextsTest(unittest.TestCase):
+    """The description and the two changed argument texts are word for word what the connector's Go tool says."""
+
+    def test_the_description_carries_the_connectors_exact_chats_sentence(self):
+        sentence = (" Chats are listed newest activity first; since (Unix seconds, or an ISO-8601 time with offset) "
+                    "keeps only chats whose last message is at or after it.")
+        self.assertIn("acknowledge WhatsApp messages." + sentence + " This tool never sends", operations.READ_DESCRIPTION)
+        properties = operations.READ_ARGUMENTS["properties"]
+        self.assertEqual(properties["since"]["description"],
+                         "For chats: only chats whose last message is at or after this time, as Unix seconds or an "
+                         "ISO-8601 time with offset.")
+        self.assertEqual(properties["after_chat"]["description"],
+                         "next_after from chats, keeping the same query and since.")
+
+
+class GuidanceTest(unittest.TestCase):
+    GUIDANCE = (Path(__file__).resolve().parents[3] / "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations"
+                / "source-instructions/whatsapp/qorqut_whatsapp/guidance.md")
+
+    def texts(self):
+        return (self.GUIDANCE, FOLDER / "plugin" / "skills" / "whatsapp" / "SKILL.md")
+
+    def test_both_texts_say_how_chats_are_listed_and_a_review_is_finished(self):
+        for path in self.texts():
+            with self.subTest(path.name):
+                text = " ".join(path.read_text().split())
+                for fragment in ("`chats` lists newest activity first", "`Group: `", "`is_group: true`",
+                                 "`since` set to the time of your last finished review", "`next_after` to the end",
+                                 "read every returned chat with `messages`",
+                                 "the new review time is saved in your private working notes only then"):
+                    self.assertIn(fragment, text)
+                self.assertNotIn("privacy", text.lower())
 
 
 if __name__ == "__main__":

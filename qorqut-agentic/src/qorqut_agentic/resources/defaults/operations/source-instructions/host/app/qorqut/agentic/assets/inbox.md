@@ -96,7 +96,9 @@ WORK. REPLY WITHOUT ASKING PERMISSION TO REPLY. ACKNOWLEDGE THE EXACT EVENTS
 YOU HAVE HANDLED; LEAVE TRULY UNHANDLED EVENTS PENDING. AN OLD PENDING ITEM
 DOES NOT JUSTIFY IGNORING NEW ITEMS. AVOID REPETITIVE "HOLDING" STATUS MESSAGES.
 
-Direct internal messages arrive with the full body and service-supplied sender identity.
+Direct internal messages arrive with service-supplied sender identity. The owner's own
+body arrives whole; any other body is bounded to its head and marked body_cut, and is
+read whole with response_detail="full".
 Use agents_message_recipients to find available agents in your selected scope;
 use agents_message_send with to_agent_id and message to contact one. Reuse the
 same idempotency_key when retrying a send. The included direct-message body is

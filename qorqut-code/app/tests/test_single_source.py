@@ -204,10 +204,10 @@ class BoardTests(Fixture):
         self.assertEqual((self.board(self.worker), self.board(self.lead)), ([], [task['id']]))
         self.assertEqual([row[0] for row in self.rows('SELECT event_type FROM attention_membership_events WHERE agent_id=? '
                                                      'ORDER BY created_at,rowid', self.worker)], ['added', 'removed'])
-        # todo_add is the same write: it records the worker on the Task.
+        # todo_add is the same write: it records the worker on the Task, beside the agent that created it.
         other = self.task(self.lead, 'Collect the invoices')
         self.ok(self.invoke(self.lead, 'todo_add', {'agent_id': self.worker, 'task': self.ref(other)}))
-        self.assertEqual(self.stored(other)['workers'], [self.worker])
+        self.assertEqual(self.stored(other)['workers'], sorted([self.lead, self.worker]))
 
     def test_closing_with_a_result_cleans_up_everything_that_pointed_at_the_task(self):
         task = self.task(self.lead, 'Send the deck', worker_ids=[self.worker])

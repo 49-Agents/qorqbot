@@ -18,6 +18,7 @@ Layout under ``instance_root``::
       extensions/{name}/                  owner-editable guidance of an optional instruction package (seeded once)
       projects/{folder}/                  the project's notes, documents, tables, context and assets
       projects/{folder}/code/             project source code (empty when the project is created)
+      projects/{folder}/work/             the project's working files (empty when the project is created)
       .runtime/operations.sqlite3         the one operational database
       .runtime/locks/                     application claims, apply locks and the recovery lock
       .runtime/context/                   Context-owned execution and index state

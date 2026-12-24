@@ -92,35 +92,63 @@ func TestChatListedIgnoresAddressBookNames(t *testing.T) {
 	}
 }
 
-func TestManagedChatKnown(t *testing.T) {
-	idx := testIndex(t)
+// managedChat asks the managed send socket what it knows about one chat, the way the host's Signoff preview does.
+func managedChat(t *testing.T, idx *index, chatID string) map[string]any {
+	t.Helper()
 	secret := bytes.Repeat([]byte("s"), 32)
 	handler := managedHandler(newManagedSender(secret, &textSender{index: idx, client: &fakeTransport{}}, t.TempDir()))
-	ask := func(chatID string) map[string]any {
-		body, _ := json.Marshal(map[string]string{"chat_id": chatID})
-		stamp := strconv.FormatInt(time.Now().Unix(), 10)
-		req := httptest.NewRequest(http.MethodPost, "/managed/chat", bytes.NewReader(body))
-		req.Header.Set(managedTimeHeader, stamp)
-		req.Header.Set(managedSigHeader, hex.EncodeToString(managedSignature(secret, http.MethodPost, "/managed/chat", stamp, body)))
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return out
+	body, _ := json.Marshal(map[string]string{"chat_id": chatID})
+	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	req := httptest.NewRequest(http.MethodPost, "/managed/chat", bytes.NewReader(body))
+	req.Header.Set(managedTimeHeader, stamp)
+	req.Header.Set(managedSigHeader, hex.EncodeToString(managedSignature(secret, http.MethodPost, "/managed/chat", stamp, body)))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("managed chat %s: %d %s", chatID, rec.Code, rec.Body.String())
 	}
-	if out := ask(chatNoMessages); out["known"] != true || out["name"] != "Test group" {
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestManagedChatKnown(t *testing.T) {
+	idx := testIndex(t)
+	if out := managedChat(t, idx, chatNoMessages); out["known"] != true || out["name"] != "Test group" {
 		t.Errorf("listed chat without messages: %v", out)
 	}
-	if out := ask(chatWithMessage); out["known"] != true {
+	if out := managedChat(t, idx, chatWithMessage); out["known"] != true {
 		t.Errorf("chat with a message: %v", out)
 	}
-	if out := ask(chatAbsent); out["known"] != false {
+	if out := managedChat(t, idx, chatAbsent); out["known"] != false || out["name"] != "" {
 		t.Errorf("absent chat: %v", out)
+	}
+}
+
+func TestChatListedRules(t *testing.T) {
+	idx := testIndex(t)
+	ctx := context.Background()
+	// The rows are still there; only the rule keeps a hidden chat out.
+	idx.privacy.set(nil, map[string]string{chatWithMessage: modeHidden, chatNoMessages: modeSendOnly})
+	if listed, err := idx.chatListed(ctx, chatWithMessage); err != nil || listed {
+		t.Errorf("a hidden chat must not be listed for sending: %v, %v", listed, err)
+	}
+	if listed, err := idx.chatListed(ctx, chatNoMessages); err != nil || !listed {
+		t.Errorf("a send-only chat with a row stays listed: %v, %v", listed, err)
+	}
+	if listed, err := idx.chatListed(ctx, chatAbsent); err != nil || listed {
+		t.Errorf("an unknown chat stays unlisted: %v, %v", listed, err)
+	}
+}
+
+func TestManagedChatHiddenLooksUnknown(t *testing.T) {
+	idx := testIndex(t)
+	// A hidden chat keeps no row once the rules are purged; the same answer must come even while one is still there.
+	idx.privacy.set(nil, map[string]string{chatNoMessages: modeHidden})
+	if out := managedChat(t, idx, chatNoMessages); out["known"] != false || out["name"] != "" {
+		t.Errorf("a hidden chat must look unknown: %v", out)
 	}
 }
 

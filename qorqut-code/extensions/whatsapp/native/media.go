@@ -175,8 +175,12 @@ func refuseMedia(w http.ResponseWriter, reason string) {
 }
 
 // mediaTarget makes every check that needs only the index: the message exists, is an ordinary and active media message,
-// has stored details and is not over the limit. It returns the details, or the reason the file cannot be opened.
+// has stored details and is not over the limit. A chat the owner hid or made send-only answers exactly like an unknown
+// chat. It returns the details, or the reason the file cannot be opened.
 func (r *receiver) mediaTarget(ctx context.Context, chat, id string) (*mediaDetails, string) {
+	if r.mode(ctx, chat) != modeVisible {
+		return nil, "not_found"
+	}
 	found, kind, state, d, err := r.index.mediaOf(ctx, chat, id)
 	switch {
 	case err != nil:

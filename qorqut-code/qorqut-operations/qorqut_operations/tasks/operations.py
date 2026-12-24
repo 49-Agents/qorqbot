@@ -423,19 +423,21 @@ class TaskOperations:
         repository = uow.repository("tasks", project_id=ctx.project_id)
         now = timestamp(self.clock)
         if operation in {"tasks_thread_get", "tasks_notes_list"}:
-            self.require(ctx, uow, arguments["task_id"])
-            item = ThreadItem(ctx.project_id, "task", arguments["task_id"])
-            if operation == "tasks_notes_list":
-                history = read_messages(uow, item, arguments, operation, ctx.principal_id, resolve_refs=self.message_refs(ctx, uow),
-                                        kinds=("comment",), audience=arguments.get("audience"))
-                return {"thread_id": history["thread_id"], "notes": history["messages"], "next_cursor": history["next_cursor"],
-                        **({"hidden": history["hidden"]} if "hidden" in history else {})}
-            history = read_messages(uow, item, arguments, operation, ctx.principal_id, resolve_refs=self.message_refs(ctx, uow),
-                                    audience=arguments.get("audience"))
             task = self.require(ctx, uow, arguments["task_id"])
-            people = {task["created_by"], *(note["created_by"] for note in history["messages"]), *events.assigned(uow, ctx.project_id, task["id"])}
-            return {"thread_id": history["thread_id"], "participants": participants(uow, people), "notes": history["messages"],
-                    "next_cursor": history["next_cursor"], **({"hidden": history["hidden"]} if "hidden" in history else {})}
+            item = ThreadItem(ctx.project_id, "task", arguments["task_id"])
+            thread = operation == "tasks_thread_get"
+            history = read_messages(uow, item, arguments, operation, ctx.principal_id,
+                                    resolve_refs=self.message_refs(ctx, uow), audience=arguments.get("audience"),
+                                    kinds=("comment", "system") if thread else ("comment",))
+            result = {"thread_id": history["thread_id"]}
+            if thread:
+                people = {task["created_by"], *(note["created_by"] for note in history["messages"]),
+                          *events.assigned(uow, ctx.project_id, task["id"])}
+                result["participants"] = participants(uow, people)
+            result.update(notes=history["messages"], next_cursor=history["next_cursor"])
+            if "hidden" in history:
+                result["hidden"] = history["hidden"]
+            return result
         if operation == "tasks_get":
             task = self.require(ctx, uow, arguments["task_id"])
             detail = self.detail(ctx, task, uow, configuration["fields"], now, notes_page=arguments)
@@ -638,6 +640,7 @@ class TaskOperations:
             "snoozed_until": None, "snooze_generation": 0, "worker_ids_json": [], "latest_completed_at": None}
         link_edit = edits.pop("related_task", None)
         blockers = edits.pop("blocked_by", None)
+        stated = "assignee_ids" in edits or "worker_ids" in edits
         assignees = edits.pop("assignee_ids", [ctx.agent_id] if creating and ctx.agent_id else [] if creating else None)
         workers = edits.pop("worker_ids", None)
         if workers is not None:
@@ -646,6 +649,13 @@ class TaskOperations:
             for identity_worker in workers:
                 self.assignee(ctx, identity_worker, uow, builder, worker=True)
             current["worker_ids_json"] = sorted(workers)
+        elif creating and not stated and ctx.agent_id and not self.ports.assignees.worker_excluded(ctx, ctx.agent_id, uow):
+            # Work an agent creates for itself is its own: the Assignee recorded by default is also recorded as its
+            # Worker, so the Task reaches that agent's Todo board, which follows recorded Workers, and the attention
+            # clock can bring the agent back to it. A call that names its own assignees or workers, including an empty
+            # list, states the responsibility itself; an owner's Task names no Worker.
+            self.assignee(ctx, ctx.agent_id, uow, builder, worker=True)
+            current["worker_ids_json"] = [ctx.agent_id]
         labels = edits.pop("tags", None)
         if "snoozed_until" in edits:
             requested = normalize_snooze(edits.pop("snoozed_until"), builder.at, current["snoozed_until"])

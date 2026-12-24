@@ -15,6 +15,7 @@ from qorqut_operations.contracts import (ChangePreview, ChangeSet, DomainError, 
                                          PreparedChange, PreviewResource, Principal, ResourceRef, StructuredPreview,
                                          TextPreview, canonical_bytes, new_id, plain, utc_now)
 from qorqut.composition.locations import agent_workspace, document_root
+from qorqut.composition.policy import WORKER_NOTE_OPERATIONS, WORKER_ROLES
 from qorqut_operations.project_lifecycle import active_project_ids
 from . import plugin_defaults, roles
 from .models import AgentProfile, PLUGIN_GRANT_SCHEMA, PROFILE_SCHEMA, REFERENCE_SCHEMA, GLOBAL_CAPABILITIES, scope_schema
@@ -101,6 +102,25 @@ class AgentOperations:
         if others:
             raise DomainError("roster_conflict", f"An active {role_id} agent is already registered",
                               details={"agent_ids": others})
+
+    @staticmethod
+    def _validate_worker_note_overrides(profile, before, packages):
+        """Every worker always has the note tools in its projects: once the profile's role grants one
+        of the five note operations, an agent-profile override may not deny it or hold it for signoff (an ``allow``
+        override is the grant itself and stays valid). One saved before this rule is ignored at policy resolution
+        rather than refused here, so a profile that still carries one can be edited for everything else; only setting
+        or changing such an entry is refused."""
+        role = packages[0] if packages else None
+        if role is None or role.id not in WORKER_ROLES:
+            return
+        overrides = profile.data["tool_policy"]["overrides"]
+        previous = before.data["tool_policy"]["overrides"] if before is not None else {}
+        for name in sorted(WORKER_NOTE_OPERATIONS):
+            if (role.manifest["default_tool_policy"].get(name) == "allow"
+                    and overrides.get(name) in ("deny", "signoff") and previous.get(name) != overrides.get(name)):
+                raise DomainError("invalid_profile",
+                                  f"A worker always has the note tools: {name} cannot be denied or held for signoff",
+                                  details={"operation": name, "mode": overrides[name]})
 
     @staticmethod
     def _validate_icon(profile, before):
@@ -387,7 +407,8 @@ class AgentOperations:
         profile = AgentProfile.from_dict(values, self.resolver.registry)
         self._validate_role_lifecycle(operation, profile)
         self._validate_roster(operation, profile, before, uow)
-        self.resolver.packages_for_profile(profile, connection=uow.connection)
+        packages = self.resolver.packages_for_profile(profile, connection=uow.connection)
+        self._validate_worker_note_overrides(profile, before, packages)
         self._require_manager_authority(ctx, operation, profile, before, uow)
         self._validate_icon(profile, before)
         if before and before.scope.to_dict() != profile.scope.to_dict():

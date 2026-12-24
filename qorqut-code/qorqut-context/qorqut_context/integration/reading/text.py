@@ -8,7 +8,12 @@ that record's facts, within their own bound, so every agent starts with what the
 and does not ask for it again. It states plainly the states that are not a graph (``not_initialized``,
 ``unavailable``) or an empty one. The published graph is shared by every registered agent, so the text never depends
 on who asks or on a project; the project argument exists only to satisfy the host's text-provider call shape and is
-ignored. Rendering never raises: a failed read is reported as ``unavailable`` text, never as an empty graph."""
+ignored. Rendering never raises: a failed read is reported as ``unavailable`` text, never as an empty graph.
+
+``render_home(..., stable=True)`` is the variant AGENTS.md carries: it drops the published revision, the totals and
+the per-type counts, so a graph that only grows leaves the prepared file byte-identical, and an unavailable read is
+one fixed line that sends the reader to ``context_home``. The default output keeps them for the owner bootstrap and
+diagnostics, and the ``context_home`` operation itself is unchanged."""
 
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ PERSONAL_CHARACTERS = 3000
 PERSONAL_MEMBERS = 8
 PERSONAL_MEMBER_CHARS = 220
 TRUNCATED = "\n[truncated; read the rest with context_home, context_find, context_object and context_expand]"
+STABLE_UNAVAILABLE = "The published Context cannot be read now; call context_home for its current state."
 HOLDS = ("One published graph shared by every registered agent; drafts are never shown. It records the people, companies, "
          "projects, terms and other things that have been filed, how they relate, and the notes and sources about them.")
 READS = ("None of its nodes are listed here. When a message names someone or something you cannot place, look it up "
@@ -45,6 +51,12 @@ def _types(types):
     if not shown:
         return None
     return "Nodes by type: " + ", ".join(shown) + ("; other types fewer." if len(types) > TYPES else ".")
+
+
+def _type_names(types):
+    """The type list without counts: every name, sorted, so growth that keeps the same types leaves it unchanged."""
+    names = sorted({_clip(item["type"], TYPE_CHARS) for item in (types or []) if item.get("type")})
+    return "Node types: " + ", ".join(names) + "." if names else None
 
 
 def _personal_lines(ref, record, characters=PERSONAL_CHARACTERS):
@@ -83,16 +95,20 @@ def _personal_lines(ref, record, characters=PERSONAL_CHARACTERS):
     return lines
 
 
-def render_home(dto, *, characters=MAX_CHARACTERS, types=None) -> str:
+def render_home(dto, *, characters=MAX_CHARACTERS, types=None, stable=False) -> str:
     """The bounded text for one ``context_home`` DTO (or a not-ready status DTO) and, when known, the node counts by
     type; it opens with a plain title line so it nests under a host section heading. The owner's record takes its own
-    bound, on top of ``characters``."""
+    bound, on top of ``characters``. ``stable`` drops the published revision, the totals and the per-type counts (the
+    names stay) and renders an unavailable read as one fixed line pointing at ``context_home``: AGENTS.md carries that
+    form so a graph that only grows does not change the prepared file."""
     state = dto.get("status")
     head = "Shared Context (published graph)"
     if state == "not_initialized":
         return (f"{head}\nNot initialized: no published Context revision exists yet, so there is nothing to read. "
                 "This is not an empty graph; context reads report the same state until the first revision is published.")
     if state != "ready":
+        if stable:
+            return f"{head}\n{STABLE_UNAVAILABLE}"
         reason = dto.get("reason") or {}
         return (f"{head}\nUnavailable ({reason.get('code') or 'unknown'}): the published Context cannot be read now. "
                 "This is not an empty graph; do not conclude that nothing is known. Retry later or report it to the owner.")
@@ -100,11 +116,15 @@ def render_home(dto, *, characters=MAX_CHARACTERS, types=None) -> str:
     summary = (f"Revision {dto['revision']}: {totals['nodes']} nodes, {totals['edges']} relationships, "
                f"{totals['sources']} sources, {totals['events']} events.")
     if dto["empty"]:
+        if stable:
+            return (f"{head}\nInitialized and empty: no nodes or relationships are published yet. "
+                    "The same published graph is shared by every registered agent.")
         return (f"{head}\n{summary}\nInitialized and empty: no nodes or relationships are published yet. "
                 "The same published graph is shared by every registered agent.")
     pointer = dto.get("personal_context")
     personal_ref = pointer["ref"] if pointer else None
-    text = "\n".join(filter(None, (head, summary, HOLDS, _types(types), READS)))
+    listed = _type_names(types) if stable else _types(types)
+    text = "\n".join(filter(None, (head, None if stable else summary, HOLDS, listed, READS)))
     text = text if len(text) <= characters else text[:characters - len(TRUNCATED)].rstrip() + TRUNCATED
     if personal_ref:
         head_line, _, rest = text.partition("\n")
@@ -125,6 +145,16 @@ class PublishedContextText:
         return self.reader.status()
 
     def home_text(self, project_id=None) -> str:
+        """The current home text, with the published revision and totals (owner bootstrap and diagnostics)."""
+        return self._text(project_id, stable=False)
+
+    def stable_home_text(self, project_id=None) -> str:
+        """The AGENTS.md variant: no revision, totals or per-type counts, and a fixed line whenever the graph cannot be
+        read, so ordinary graph growth leaves the prepared file byte-identical. Only the agent-configuration path uses
+        it; the ``context_home`` operation and ``home_text`` are unchanged."""
+        return self._text(project_id, stable=True)
+
+    def _text(self, project_id, *, stable) -> str:
         types = None
         try:
             dto = self.reader.home(limit=1)
@@ -133,4 +163,4 @@ class PublishedContextText:
                 types = counted["types"] if counted.get("status") == "ready" else None
         except (DomainError, OSError):
             dto = {"status": "unavailable", "revision": None, "reason": {"code": "read_failed", "message": ""}}
-        return render_home(dto, characters=self.characters, types=types)
+        return render_home(dto, characters=self.characters, types=types, stable=stable)

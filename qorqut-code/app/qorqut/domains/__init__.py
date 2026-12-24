@@ -36,6 +36,7 @@ from .owner_actions import OwnerActions
 from .project_progress import ProjectProgress
 from .project_briefing import ProjectBriefing
 from .records_health import RecordsHealth
+from .documents_health import DocumentsHealth
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
 from qorqut.shared_context.service import INSTRUCT_ROLES
 
@@ -64,6 +65,7 @@ class ProjectDomains:
     queue: ContextQueueOperations = None
     crm: CRMOperations = None
     records_health: RecordsHealth = None
+    documents_health: DocumentsHealth = None
 
     def resolve_file_target(self, resource):
         if resource.resource_type == "project_creation_directories":
@@ -92,6 +94,7 @@ def register_project_domains(registry, application, paths, *, agent_resolver, qu
     ProjectProgress(clock=clock).register(registry)
     ProjectBriefing(application, clock=clock).register(registry)
     records_health = RecordsHealth(clock=clock).register(registry)
+    documents_health = DocumentsHealth(paths, clock=clock).register(registry)
     tables.register(registry)
     context_sources = ContextSourceOperations(filing=documents.filing, clock=documents.clock, graph_edits=graph_edits,
                                               instruct_roles=INSTRUCT_ROLES).register(registry)
@@ -140,4 +143,4 @@ def register_project_domains(registry, application, paths, *, agent_resolver, qu
     if agent_resolver is not None:
         agent_resolver.startup_context = agent_context
     documents.register(registry, application, shared_context=shared_context)
-    return ProjectDomains(tasks, activity, documents, assets, tables, data_uploads, neutral.relationships, neutral.items, neutral.related, neutral.reviews, project_creation, agent_context, archive, context_sources=context_sources, context_questions=context_questions, shared_context=shared_context, viewbox=viewbox, actions=actions, tags=tags, queue=queue, crm=crm, records_health=records_health)
+    return ProjectDomains(tasks, activity, documents, assets, tables, data_uploads, neutral.relationships, neutral.items, neutral.related, neutral.reviews, project_creation, agent_context, archive, context_sources=context_sources, context_questions=context_questions, shared_context=shared_context, viewbox=viewbox, actions=actions, tags=tags, queue=queue, crm=crm, records_health=records_health, documents_health=documents_health)

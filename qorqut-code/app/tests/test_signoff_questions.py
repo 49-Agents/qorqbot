@@ -266,8 +266,19 @@ class QuestionSubmissionTests(unittest.TestCase):
         self.assertIn('Not answered (optional)', notes[2]['body'])
         for detail in ('compact', 'text', 'full'):
             compact = present('signoffs_get', {'status': 'ok', 'data': {'signoff': final}}, detail)
+            # The answer stays whole; the frozen form keeps every question, its choices and the question text.
             self.assertEqual(compact['data']['signoff']['decision'], final['decision'])
-            self.assertEqual(compact['data']['signoff']['input'], final['input'])
+            shown = compact['data']['signoff']['input']
+            self.assertEqual(shown['kind'], final['input']['kind'])
+            self.assertEqual(shown['explanation'], final['input']['explanation'])
+            self.assertEqual([question['id'] for question in shown['questions']],
+                             [question['id'] for question in final['input']['questions']])
+            self.assertEqual([question['prompt'] for question in shown['questions']],
+                             [question['prompt'] for question in final['input']['questions']])
+            self.assertEqual([[choice['label'] for choice in question['choices']] for question in shown['questions']],
+                             [[choice['label'] for choice in question['choices']] for question in final['input']['questions']])
+            if detail == 'full':
+                self.assertEqual(shown, final['input'])
 
     def test_a_general_comment_is_kept_beside_the_answers(self):
         s = self.create()['signoff']

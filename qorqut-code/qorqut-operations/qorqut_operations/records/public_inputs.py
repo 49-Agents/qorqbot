@@ -16,7 +16,9 @@ Which positions are ids is read from the argument names and from the schema:
 * every field whose schema accepts a ``format: uuid`` (all of them accept a public id too, see ``plans.UUID``), except a
   bare ``id``: that names a record the caller is about to create (a new table row, a new Task) as often as one it read, and
   a chosen id must never be rewritten;
-* the ``id`` of a reference object that states its own ``type`` (a note reference, a timeline item, a viewbox item).
+* the ``id`` of a reference object that states its own ``type`` (a note reference, a timeline item, a viewbox item), and
+  the ``id`` of every reference the operation declares with a fixed kind (``Ref(('report_task',), kind='task')``: a
+  report's Task, which carries no ``type`` because the declaration already says what it names).
 
 Nothing else is touched: an opaque payload (a cell, a JSON field) is not walked, so a cell whose text happens to read like
 a public id keeps its text."""
@@ -39,12 +41,13 @@ ID_FIELDS = TASK_ID_FIELDS | TIMELINE_ID_FIELDS | SIGNOFF_ID_FIELDS | PROJECT_ID
 REFERENCE_FIELDS = ("type", "id")
 
 
-def translate(connection, schema, arguments):
+def translate(connection, schema, arguments, references=None):
     """``arguments`` with every public name replaced by the internal id it resolves to; a value that resolves to nothing
-    is left exactly as given."""
+    is left exactly as given. ``references`` is the operation's declared ``complete_references``: the ``id`` of a
+    reference it declares with a fixed kind names that kind of record, wherever the declaration puts it."""
     if not isinstance(arguments, Mapping):
         return arguments
-    return _value(connection, schema, arguments, None)
+    return _declared(connection, _value(connection, schema, arguments, None), references)
 
 
 def _value(connection, schema, value, name):
@@ -98,9 +101,37 @@ def _takes_uuid(schema) -> bool:
     return any(_takes_uuid(branch) for keyword in ("oneOf", "anyOf", "allOf") for branch in schema.get(keyword) or ())
 
 
-def _resolved(connection, value):
+def _resolved(connection, value, kind=None):
+    """The stored id ``value`` names, when it names a record of ``kind`` (any kind when none is declared)."""
     found = public_ids.resolve(connection, value)
-    return value if found is None else found[1]
+    return value if found is None or (kind is not None and found[0] != kind) else found[1]
+
+
+def _declared(connection, arguments, references):
+    """``arguments`` with the id at each reference the operation declares with a fixed kind translated to the stored id
+    of that kind. A declaration whose kind is not fixed (a reference that states its own ``type``) is left to the walk."""
+    for ref in getattr(references, "refs", ()):
+        if ref.kind is not None:
+            arguments = _holding(connection, arguments, ref.path, ref.kind, ref.id_key)
+    return arguments
+
+
+def _holding(connection, value, path, kind, id_key):
+    """``value`` with every reference at ``path`` holding the id of a record of ``kind``."""
+    if not path:
+        if not isinstance(value, Mapping):
+            return value
+        identity = value.get(id_key)
+        if not isinstance(identity, str):
+            return value
+        stored = _resolved(connection, identity, kind)
+        return value if stored == identity else {**value, id_key: stored}
+    head, rest = path[0], path[1:]
+    if head == "*" and isinstance(value, list):
+        return [_holding(connection, item, rest, kind, id_key) for item in value]
+    if isinstance(value, Mapping) and head in value:
+        return {**value, head: _holding(connection, value[head], rest, kind, id_key)}
+    return value
 
 
 __all__ = ["ID_FIELDS", "PROJECT_ID_FIELDS", "SIGNOFF_ID_FIELDS", "TASK_ID_FIELDS", "TIMELINE_ID_FIELDS", "translate"]

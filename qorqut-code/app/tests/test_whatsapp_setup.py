@@ -2,11 +2,14 @@
 card and Ordubashy's ``extensions_setup`` run, and disconnecting. A fake helper process and a fake connector client stand in
 for WhatsApp; nothing contacts it."""
 from contextlib import closing
+import errno
+import hashlib
 import json
 import logging
 import os
 import traceback
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -24,7 +27,7 @@ from qorqut_system import private_files
 # The extension is a built-in folder beside the host (qorqut-code/extensions/whatsapp/code); it is not installed in the test environment.
 from whatsapp_runtime import put_package  # noqa: E402,F401  (puts the folder's code first on the import path)
 from qorqut.extensions import SetupStart  # noqa: E402
-from qorqut_whatsapp import binding, setup  # noqa: E402
+from qorqut_whatsapp import binding, privacy, setup  # noqa: E402
 from qorqut_whatsapp.extension import create  # noqa: E402
 from qorqut_whatsapp.operations import NOT_SET_UP, WhatsAppSendOperations  # noqa: E402
 from qorqut_whatsapp.receiver import Receiver  # noqa: E402
@@ -72,7 +75,7 @@ class FakeClient:
 
 class FakeHost:
     def __init__(self):
-        self.workers, self.grants, self.restarts, self.ready = 0, [], [], True
+        self.workers, self.grants, self.restarts, self.ready, self.notes = 0, [], [], True, []
 
     def coordinator(self):
         return AGENT
@@ -89,6 +92,9 @@ class FakeHost:
 
     def restart(self, agent_id, text, key):
         self.restarts.append((agent_id, text, key))
+
+    def attention(self, note):
+        self.notes.append(note)
 
 
 def wait_until(check, seconds=5.0):
@@ -108,7 +114,7 @@ class Base(unittest.TestCase):
         private_files.make_private_directory(self.root)
         helper = Path(folder.name).resolve() / "helper" / binding.NAME
         helper.parent.mkdir()
-        helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+        helper.write_bytes(b"#!/bin/sh\n# knows --privacy-file\nexit 0\n")
         helper.chmod(0o755)
         self.helper = helper
         # Temporary folders can be deeper than a Unix socket path allows; the limit itself is tested on its own.
@@ -433,6 +439,157 @@ class FinishingTest(Base):
         with self.assertRaises(DomainError) as caught:
             self.setup.begin(OTHER)
         self.assertEqual(caught.exception.code, "forbidden")
+
+
+class PowerCut(BaseException):
+    pass
+
+
+class RenewedHelperTest(Base):
+    """A phone linked under an earlier version, whose helper does not know the chat privacy rules."""
+    OLD = b"#!/bin/sh\nexit 2\n"
+
+    def linked_before(self, version=2):
+        new = self.helper.read_bytes()
+        self.helper.write_bytes(self.OLD)
+        value = self.hand_binding(version)
+        self.helper.write_bytes(new)
+        self.link_phone()
+        self.assertEqual(Path(value["binary"]).read_bytes(), self.OLD)
+        return value
+
+    def renewed(self, value):
+        digest = hashlib.sha256(self.helper.read_bytes()).hexdigest()
+        copy = self.root / "runtime" / "connectors" / binding.NAME / digest[:40] / binding.NAME
+        return {**value, "binary": str(copy), "sha256": digest}
+
+    def assert_renewed(self, value):
+        now = self.binding_value()
+        self.assertEqual(now, self.renewed(value))
+        copy = Path(now["binary"])
+        self.assertEqual(copy.read_bytes(), self.helper.read_bytes())
+        self.assertEqual([path.name for path in copy.parent.iterdir()], [binding.NAME])     # no half-written copy is left
+        self.assertEqual(Path(value["binary"]).read_bytes(), self.OLD)                       # the way back
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(binding.root_binding(self.root).stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o700)
+
+    def test_the_start_gives_it_the_new_helper_and_changes_nothing_else(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                shutil.rmtree(self.root / "private", ignore_errors=True)
+                self.processes.clear()
+                value = self.linked_before(version)
+                self.setup.start()
+                self.assert_renewed(value)
+                [child] = self.processes                         # the receiver alone: nothing is paired again
+                self.assertEqual(child.args[0], self.binding_value()["binary"])
+                self.assertEqual(child.args[child.args.index("--privacy-file") + 1], str(privacy.path(self.root)))
+                written = binding.root_binding(self.root).stat()
+                self.setup.stop(1)
+                self.setup.start()
+                again = binding.root_binding(self.root).stat()
+                self.assertEqual((again.st_ino, again.st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+                self.setup.stop(1)
+                self.assertEqual(self.host.notes, [])
+
+    def test_a_cut_at_any_rename_leaves_a_valid_binding_and_the_next_start_finishes(self):
+        value = self.linked_before()
+        replace = os.replace
+        for good in (0, 1):                                      # the copy's rename, then the binding's
+            left = [good]
+
+            def cut(source, target):
+                if not left[0]:
+                    raise PowerCut()
+                left[0] -= 1
+                replace(source, target)
+            with mock.patch("os.replace", cut), self.assertRaises(PowerCut):
+                self.setup.start()
+            self.assertEqual(binding.load_binding(self.root), value)
+            self.assertEqual(self.processes, [])
+        self.setup.start()
+        self.assert_renewed(value)
+        self.assertEqual(len(self.processes), 1)
+
+    def test_a_half_written_copy_is_made_again(self):
+        value = self.linked_before()
+        copy = Path(self.renewed(value)["binary"])
+        private_files.make_private_directory(copy.parent, parents=True)
+        for name in (binding.NAME, "." + binding.NAME + ".partial"):
+            (copy.parent / name).write_bytes(self.helper.read_bytes()[:9])
+            (copy.parent / name).chmod(0o700)
+        self.setup.start()
+        self.assert_renewed(value)
+        self.assertEqual(len(self.processes), 1)
+
+    def test_without_a_usable_helper_nothing_starts_and_the_owner_is_told_why(self):
+        def full(source, target):
+            raise OSError(errno.ENOSPC, "No space left on device", str(target))
+        missing, outdated = self.root / "missing", self.root / "outdated"
+        outdated.write_bytes(b"#!/bin/sh\nexit 3\n")
+        outdated.chmod(0o755)
+        value = self.linked_before()
+        for name, patch, note, reason in (
+                ("none is bundled", mock.patch.object(binding, "bundled_helper", lambda: missing), binding.HELPER_TOO_OLD, "too old"),
+                ("the bundled one is old", mock.patch.object(binding, "bundled_helper", lambda: outdated), binding.HELPER_TOO_OLD, "too old"),
+                ("the disk is full", mock.patch("os.replace", full), binding.HELPER_NOT_PLACED, "No space left on device")):
+            with self.subTest(name):
+                note += binding.STILL_LINKED
+                self.host.notes.clear()
+                with patch:
+                    with self.assertLogs("qorqut_whatsapp", "WARNING") as logged:
+                        self.setup.start()
+                    [record] = logged.records
+                    self.assertIn(reason, record.getMessage())
+                    self.assertNotIn(str(self.root), record.getMessage())
+                    self.assertEqual(self.host.notes, [note])
+                    with self.assertRaises(DomainError) as refused:      # Try again says it too
+                        self.setup.begin(AGENT)
+                    self.assertEqual(refused.exception.message, note)
+                self.assertEqual(self.processes, [])
+                self.assertEqual(self.binding_value(), value)
+        self.assertEqual(self.setup.begin(AGENT)["state"], "connected")
+        self.setup.start()
+        self.assert_renewed(value)
+        self.assertEqual(len(self.processes), 1)
+
+    def test_with_none_bundled_a_copy_that_knows_the_rules_goes_on(self):
+        value = self.hand_binding(2)
+        self.link_phone()
+        with mock.patch.object(binding, "bundled_helper", lambda: self.root / "missing"):
+            self.setup.start()
+        [child] = self.processes
+        self.assertEqual(child.args[0], value["binary"])
+        self.assertIn("--privacy-file", child.args)
+        self.assertEqual(self.binding_value(), value)
+
+    def test_a_setup_finished_after_the_update_keeps_the_new_helper(self):
+        value = self.linked_before(1)
+        self.setup._mark(AGENT)
+        self.setup.status()                                      # finishes it before the service itself starts
+        self.wait_finished()
+        now = self.binding_value()
+        self.assertEqual((now["version"], now["managed_send"]["account_ref"]), (2, REF))
+        self.assertEqual({key: now[key] for key in value if key != "version"},
+                         {key: item for key, item in self.renewed(value).items() if key != "version"})
+        self.assertEqual({child.args[0] for child in self.processes}, {now["binary"]})
+
+    def test_a_phone_not_linked_yet_is_paired_with_the_new_helper(self):
+        value = self.linked_before(1)
+        (binding.data_path(self.root) / "session.sqlite3").unlink()
+        self.assertEqual(self.setup.begin(AGENT)["state"], "linking")
+        self.assert_renewed(value)
+        self.assertEqual(self.pairings()[0].args[0], self.binding_value()["binary"])
+
+    def test_the_terminal_pairs_with_the_new_helper_too(self):
+        from qorqut_whatsapp import __main__ as terminal
+        value = self.linked_before(1)
+        (binding.data_path(self.root) / "session.sqlite3").unlink()
+        with mock.patch.object(terminal.subprocess, "call", return_value=0) as call:
+            self.assertEqual(terminal.main(["pair", "--instance", str(self.root)]), 0)
+        self.assert_renewed(value)
+        self.assertEqual(call.call_args.args[0][0], self.binding_value()["binary"])
 
 
 class _Unit:

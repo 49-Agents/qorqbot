@@ -62,4 +62,4 @@ class PlatformApproval(Rejection):
             'decision_json': {'kind': 'approve', 'by': ctx.principal_id,
                               'at': self.service.clock(), 'feedback': None}}, uow)
         self.service._wake.set()
-        return {'signoff': self.service._dto(row, uow)}
+        return {'signoff': self.service._dto(row, uow, ctx=ctx)}

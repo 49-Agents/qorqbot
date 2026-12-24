@@ -322,8 +322,16 @@ class _Briefing:
         return {"items": [view(row) for row in rows[:CAPS["agents"]]], "more": "agents_activity_list"}
 
     def notes(self):
+        """The most recent notes by their own note date, not by registration or edit time.
+
+        ``notes_list`` already pages by the note date, so the 50 rows fetched are the 50 most recent by date; this sort
+        applies the same order before the section's own cap, so a late edit of an old note cannot displace a newer one."""
         rows = self.call("notes_list", {"target_project_id": self.ctx.project_id, "limit": 50})["items"]
-        rows = sorted(rows, key=lambda row: row.get("updated_at") or "", reverse=True)
+
+        def recency(row):
+            date = (row.get("metadata") or {}).get("date")
+            return (date if isinstance(date, str) and date else str(row.get("created_at") or ""), row["id"])
+        rows = sorted(rows, key=recency, reverse=True)
         return {"items": [{"id": row["id"], "title": clip((row.get("metadata") or {}).get("title"), 80),
                            "updated": when(row.get("updated_at"))} for row in rows[:CAPS["notes"]]],
                 "more": "notes_list(target_project_id=..., tag=...); notes_get(document_id)"}

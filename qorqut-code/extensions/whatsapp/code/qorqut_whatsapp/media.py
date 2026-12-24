@@ -34,6 +34,7 @@ from qorqut_system import private_files
 from qorqut_system.errors import LayerError
 
 from . import binding as installation
+from . import privacy
 from .client import _UnixConnection
 from .operations import NOT_SET_UP, require_bound_ordubashy
 
@@ -218,6 +219,32 @@ class Downloads:
             if folder is not None:
                 folder.close()
 
+    def purge(self, agent_id, chat_ids):
+        """Remove ``downloads/whatsapp/<part(id)>/`` with everything it holds for each id (a transcript saved beside a
+        file goes with it). A missing folder is fine and nothing is created; every step is relative to an open folder,
+        so a link is never followed."""
+        try:
+            _, parts = self.location(agent_id)
+        except DomainError:
+            return
+        folder = None
+        try:
+            folder = private_files.open_folder(self.paths.operations)
+            for name in (*parts, "downloads", "whatsapp"):
+                child = private_files.open_child_folder(folder, name, create=False, sync=False)
+                folder.close()
+                folder = child
+        except (OSError, LayerError):
+            if folder is not None:
+                folder.close()
+            return              # this agent never downloaded a WhatsApp file
+        try:
+            for chat_id in chat_ids:
+                private_files.remove_tree(folder, part(chat_id), ignore_errors=True)
+            private_files.sync_folder(folder)
+        finally:
+            folder.close()
+
     @staticmethod
     def size(folder, name):
         """The size of a saved regular file, or None when there is none."""
@@ -293,6 +320,10 @@ class WhatsAppMediaOperations:
             raise DomainError("validation_error", INVALID_IDS)
         if not installation.linked(self.paths.instance_root):
             raise DomainError("operation_unavailable", NOT_SET_UP)
+        if chat_id in privacy.rule_ids(privacy.read(self.paths.instance_root), privacy.PRIVATE_MODES):
+            # A hidden or send-only chat is as good as an unknown one here: the same sentence the helper answers when it
+            # lists no such message, and nothing is downloaded or made for it.
+            raise DomainError(*REFUSALS["not_found"])
         reader = self.reader_factory(value["socket"])
         probe = reader.probe(chat_id, message_id)
         name = file_name_for(part(message_id), probe)

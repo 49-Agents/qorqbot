@@ -365,29 +365,25 @@ def start_parts(resolver, data: dict, instructions, skill_files: dict, *, always
     startup context, the always-loaded skills and, last, the ``work_loop`` it is given (``agents/role_workflow.py``).
 
     All of it is composed here, from the configuration being prepared and the skill files about to be written, so a client
-    that loads the file has its start text before any hook runs. The startup context is the mandatory context's own, the
-    inbox session note and the live briefing (startup inventory, team current work, management intake); the briefing is as
-    old as this preparation. The first-conversation line and the get-set-up skill are not in the file: the start hook
-    delivers them while the owner is new. The skills that are not loaded in full are not listed here: each client lists
-    the skills in the agent's skill folders itself."""
-    from qorqut_agentic.behavior.instructions import BOOTSTRAP_BUDGET, render_skills_from_files
+    that loads the file has its start text before any hook runs. The startup context is the inbox session note, the
+    mandatory context's own text and the fixed briefing pointer; the live briefing (startup inventory, team current work,
+    management intake) is not in the file because AGENTS.md must stay byte-identical between preparations (a changed file
+    is re-sent in full by the client on resume); it reaches the agent in Qorqut's opening or wake notice
+    (``native_chat/compaction.py``, ``native_chat/opener.py``) and through its tools. The first-conversation line and the get-set-up skill are not
+    in the file: the start hook delivers them while the owner is new. The skills that are not loaded in full are not
+    listed here: each client lists the skills in the agent's skill folders itself."""
+    from qorqut_agentic.behavior.instructions import render_skills_from_files
     mandatory = data.get("mandatory_context") or {}
     rules, facts = (mandatory[key] if isinstance(mandatory.get(key), str) else "" for key in ("instructions", "context"))
     skills = render_skills_from_files(instructions, skill_files) if always_skills else ""
     note = data.get("inbox_session_note") if inbox_available else ""
     note = note if isinstance(note, str) else ""
-    briefing, briefing_of = "", getattr(resolver, "start_briefing", None)
-    if callable(briefing_of):
-        try:
-            work = briefing_of(Principal(data["agent_id"], "agent"), data)
-        except DomainError:
-            work = {}
-        briefing = work.get("rendered") if isinstance(work, dict) and isinstance(work.get("rendered"), str) else ""
-        size = sum(len(part) + 2 for part in (rules, skills, work_loop, note, facts))
-        if isinstance(work, dict) and work.get("compact") and size + len(briefing) > BOOTSTRAP_BUDGET:
-            briefing = ""  # An optional projection: it stays available through its scoped tool.
+    try:
+        pointer = instructions.render("startup-briefing-pointer").strip()
+    except KeyError:  # A runtime-instructions snapshot from before this message existed has none.
+        pointer = ""
     return {"rules": rules, "skills": skills, "work_loop": work_loop,
-            "context": "\n\n".join(filter(None, (note, facts, briefing)))}
+            "context": "\n\n".join(filter(None, (note, facts, pointer)))}
 
 
 def build_projection(resolver, config, *, registration_id: str, endpoint: str, interpreter: str,
@@ -462,6 +458,9 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
                  resolver.paths.runtime, resolver.paths.context, resolver.paths.operations / "CLAUDE.md"]
     read_roots = []
     code_roots = []
+    # Each active project's work/ folder: where working files (builds, images, data, scripts) live, since a project's
+    # notes/ holds registered notes only. Codex's sandbox writes only to the roots it is given.
+    work_roots = []
     ordubashy = data["role"]["id"] == "ordubashy"
     legacy_delegation_skill = ordubashy and any(
         skill["name"] == "qorqut-role-operations-delegation"
@@ -479,6 +478,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             if code_root is not None:
                 code_roots.append(code_root)
             folder = project_root(resolver.paths, project)
+            work_roots.append(folder / "work")
             protected += [folder / part for part in ("CLAUDE.md", "context", "tasks", "log")]
             read_roots += [folder / part for part in ("context", "analytics", "assets")]
     local = {"hooks": {
@@ -499,10 +499,10 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         local["permissions"]["allow"] += ["mcp__" + server + "__" + tool for tool in tools]
     # Claude refuses project-local bypass defaults. The prepared terminal
     # passes a trusted --settings file; local dontAsk also prevents popups
-    # when starting outside the prepared terminal.
+    # when starting outside the prepared terminal. The deny rules above stay:
+    # every agent is global now, and the protected paths are service-written.
     local["permissions"]["allow"] += ["Bash", "Edit", "Write", "Agent"]
-    local["permissions"]["deny"] = []
-    local["permissions"]["deny"] = [*local["permissions"]["deny"], *connector_gate_guard(workspace)]
+    local["permissions"]["deny"] += connector_gate_guard(workspace)
     if capture_transcripts:
         snapshot_command = _programs.hook_command(
             'claude-code', helper('qorqut.bootstrap.transcript_snapshot', '--registration', str(registration_path)))
@@ -525,7 +525,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     codex_config, codex_hooks = configuration(workspace=workspace, endpoint=endpoint,
         header_command=header_command, command=codex_command, snapshot_command=codex_lifecycle, mcp_command=mcp_command,
         protected=protected, read_denied=[resolver.paths.runtime, workspace / ".qorqut/credential"],
-        write_roots=code_roots, delegate_operations=ordubashy,
+        write_roots=[*code_roots, *work_roots], delegate_operations=ordubashy,
         external_servers=codex_servers, preserved_servers=preserved_codex, permission_mode=codex_permission_mode or "scoped",
         model_default=model_default)
     # A standalone stdlib hook avoids loading the full application on every action.

@@ -8,7 +8,9 @@ phases of ``PolicyRules`` exactly where v1 evaluated them:
   refuse it (selected extension roles, the restricted user-input presentation, the CRM and Table-discussion operations that
   may never exceed the existing operation they build on, Global table archive, Project archive, terminal control, owner-action
   proposals, ``learning-applier`` only operations, the Learning Applier-only Context question tools and the coordinator-only
-  ``personal_set``, which both follow the caller's current ``context_edit`` decision, and the Watcher's read-only rule set);
+  ``personal_set``, which both follow the caller's current ``context_edit`` decision, the Watcher's read-only rule set, and
+  the worker note tools, which a worker always holds, so an override cannot deny them or hold them for
+  signoff);
 * ``after_override``: standing core defaults that sit between the explicit override and the role default;
 * ``after_default``: core defaults that apply only when neither an override nor a role default names the operation, then
   the coordinator's owner parity: what is still undecided is allowed to ``ordubashy`` unless ``ORDUBASHY_WITHHELD`` names it.
@@ -67,6 +69,7 @@ WORKSPACE_OPERATIONS = frozenset({"workspace_types", "workspace_get", "workspace
 # files_link only builds a link: a path is checked lexically and a document ID through the caller's own
 # document read rules. Content is read solely by the owner's viewer, never through this grant.
 # records_health and records_reconcile answer only the owner and the configured coordinator; each refuses everyone else.
+# So does documents_health, the note folders' own drift read.
 # So does work_review_get, what was done. conversation_history_search and conversation_history_get, the read of the
 # conversation with the owner, are allowed here for Ordubashy only: ``_ordubashy_reads`` refuses every other role
 # before a role file or an override is looked at, and the handler still proves the exact configured Ordubashy.
@@ -83,7 +86,7 @@ CORE_DEFAULT_ALLOWED = frozenset({"extensions_list", "extensions_setup", "extens
                                   "records_health", "records_reconcile", "conversation_history_search",
                                   "conversation_history_get",
                                   "work_review_get", "timeline_get",
-                                  "settings_get", "settings_set"})
+                                  "settings_get", "settings_set", "documents_health"})
 # What the owner and the agents wrote to each other, across every chat and thread.
 ORDUBASHY_READS = frozenset({"conversation_history_search", "conversation_history_get"})
 # The owner's Settings page as tools, Ordubashy's alone in the same way: no other role sees or calls them.
@@ -107,6 +110,12 @@ EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get"})
 # else's, and the one read it must not have even though Ordubashy may, because it would put a question to the owner.
 WATCHER_WORK = frozenset({"watcher_run_get", "watcher_report_send"})
 WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
+# Every worker always has the note tools in the projects it works in: the worker roles grant these
+# five operations in their role files, and an agent-profile override may neither deny one nor hold it for signoff. Only
+# the worker roles are protected: the coordinator keeps its own owner lever (an override may still narrow it), and the
+# Watcher is read-only by its own rule set, which decides every operation for that role before this one.
+WORKER_NOTE_OPERATIONS = frozenset({"notes_get", "notes_list", "notes_create", "notes_update", "notes_register"})
+WORKER_ROLES = frozenset({GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE})
 # Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
 # a run reads, works and finishes it.
 WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
@@ -260,6 +269,17 @@ def _learning_applier(name, defaults, overrides, registry, *, role_id, scope, re
         return PolicyDecision("deny", "learning_applier_only")
 
 
+def _worker_note_tools(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """The owner's standing grant of the note tools to every worker, decided before the agent's own override: a role that
+    grants one of the five operations keeps it ``allow`` whatever a profile override says, so one saved before this rule
+    (or set through a path that does not validate it) no longer takes the tool away. An ``allow`` override is the grant
+    itself and is untouched; a role that stops granting an operation is no longer protected here, and the ordinary
+    precedence decides it again."""
+    if (name in WORKER_NOTE_OPERATIONS and role_id in WORKER_ROLES
+            and overrides.get(name) in ("deny", "signoff") and defaults.get(name) == "allow"):
+        return PolicyDecision("allow", "worker_note_tools")
+
+
 def _context_questions(name, defaults, overrides, registry, *, role_id, scope, resolve):
     # The rule is Context's; the host supplies the Learning Applier role.
     return question_rule(name, defaults, overrides, registry, role_id=role_id, scope=scope, resolve=resolve,
@@ -408,9 +428,10 @@ HOST_POLICY_RULES = PolicyRules(
     # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
     # reuses the coordinator's route, which those rules would otherwise refuse it).
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
+    # ``_worker_note_tools`` holds the owner's note-tool grant above every worker's own override.
     before_override=(spend_approval.policy_rule, _watcher, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
-                     _owner_approvals, _learning_applier, _context_questions, _personal_record),
+                     _owner_approvals, _learning_applier, _worker_note_tools, _context_questions, _personal_record),
     after_override=(_standing_defaults,),
     after_default=(_fallback_defaults, _ordubashy_parity),
 )

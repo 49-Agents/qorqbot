@@ -238,27 +238,33 @@ test('the card script is loaded before the Connections panel', () => {
 });
 
 // The Connections panel drawn in a small stand-in for the page: every element a selector asks for is kept, so what the
-// panel writes into it can be read back. Timers never fire and only the extensions list answers.
-function drawPanel(source, connectors, options) {
+// panel writes into it can be read back. Timers never fire and only the extensions list answers. `wire` runs in the same
+// page just before the panel is mounted, so a test can register an extension's own panel first.
+function drawPanel(source, connectors, options, wire) {
   class Element {
-    constructor() { this.parts = new Map(); this.innerHTML = ''; this.hidden = false; this.dataset = {}; this.isConnected = true; this.disabled = false; }
+    constructor() { this.parts = new Map(); this.handlers = new Map(); this.innerHTML = ''; this.hidden = false; this.dataset = {};
+      this.isConnected = true; this.disabled = false; }
     querySelector(selector) {
       if (selector.includes(':not([hidden])')) return null;
       if (!this.parts.has(selector)) this.parts.set(selector, new Element());
       return this.parts.get(selector);
     }
     querySelectorAll() { return []; }
-    addEventListener() {}
+    addEventListener(type, handler) { this.handlers.set(type, handler); }
     dispatchEvent() {}
     appendChild(child) { this.child = child; }
+    replaceChildren(...nodes) { this.replaced = nodes; }
+    setAttribute(name, value) { (this.attributes ||= {})[name] = value; }
   }
-  const document = {createElement: () => new Element(), activeElement: null, visibilityState: 'visible', addEventListener() {}, body: new Element()};
+  const document = {createElement: () => new Element(), activeElement: null, visibilityState: 'visible', addEventListener() {},
+    dispatchEvent() {}, body: new Element()};
   const container = Object.assign(new Element(), {ownerDocument: document});
   const context = vm.createContext({
     document,
     window: {addEventListener() {}},
     MutationObserver: class { observe() {} disconnect() {} },
     CustomEvent: class {},
+    CSS: {escape: value => value},
     setTimeout: () => 0, clearTimeout() {},
     coreData: result => result,
     api: async route => route === '/root/connectors' ? {connectors: structuredClone(connectors), platform: 'linux'} : new Promise(() => {}),
@@ -267,8 +273,22 @@ function drawPanel(source, connectors, options) {
   vm.runInContext(`const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));`, context);
   vm.runInContext(read('js/extension-cards.js'), context);
   vm.runInContext(`${source}\n;globalThis.panel = connectorsPanel;`, context);
-  context.panel.mount(container, options);
-  return container.child;
+  wire?.(context);
+  const panel = context.panel.mount(container, options);
+  // The page keeps the panel's own controller (`reload`, `view`), which a test repaints the list through.
+  const root = container.child;
+  root.panel = panel;
+  return root;
+}
+// A press on one of the panel's own buttons: the target answers the selectors connectors.js asks it about, and remembers
+// the attributes it is given (`aria-expanded`).
+function pressPanel(root, action, id) {
+  const handler = root.handlers.get('click');
+  assert.equal(typeof handler, 'function', 'the Connections panel listens for clicks');
+  const button = {dataset: {extAction: action, cxId: id}, attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    closest: selector => selector === '[data-ext-action]' ? button : null};
+  return handler({target: button});
 }
 
 test('an entry that is not a contract entry draws no card on the Connections panel', async () => {
@@ -350,4 +370,104 @@ test('a pairing that links shows one "Open in Telegram" link while it is setting
   }
   // A card of another kind never draws it.
   assert.doesNotMatch(cards.render(entry('setting_up', {setup: {kind: 'key', fields: [], link: address}}), {rows: true, esc}), /cx-pair-link/);
+});
+
+// An extension may draw a panel of its own on its card (WhatsApp's "Chat privacy"): one more button with the panel's
+// label on a ready card, and the box the panel opens in. Every other card is drawn as before.
+test('a ready card offers its extension\'s own panel, and only a card that is ready', () => {
+  const before = cards.render(entry('ready'), {rows: true, esc});
+  assert.doesNotMatch(before, /data-ext-action="panel"|data-ext-panel/, 'no extension registered a panel yet');
+  const mount = () => {};
+  cards.registerConnectionPanel('whatsapp', {label: 'Chat privacy', mount});
+  const ready = {...entry('ready'), id: 'whatsapp', name: 'WhatsApp'};
+  const html = cards.render(ready, {rows: true, esc});
+  assert.match(html, /<button type="button" class="" data-ext-action="panel" data-cx-id="whatsapp" aria-expanded="false">Chat privacy<\/button>/);
+  assert.match(html, /<div class="cx-ext-panel" data-ext-panel="whatsapp" hidden><\/div>/);
+  assert.equal(cards.connectionPanel('whatsapp').mount, mount);
+  assert.deepEqual(cards.panelStep(ready), {kind: 'panel', label: 'Chat privacy'});
+  assert.equal(cards.connectionPanel('keyed'), null);
+  // Another extension's ready card, and every card of an extension that is not ready, are drawn exactly as before.
+  assert.equal(cards.render(entry('ready'), {rows: true, esc}), before);
+  for (const status of ['not_set_up', 'setting_up', 'needs_attention', 'unsupported', 'not_installed']) {
+    const item = {...entry(status), id: 'whatsapp'};
+    assert.equal(cards.panelStep(item), null, status);
+    assert.doesNotMatch(cards.render(item, {rows: true, esc}), /data-ext-action="panel"|data-ext-panel/, status);
+  }
+  // The label is the extension's text and is escaped like everything else the card shows.
+  cards.registerConnectionPanel('quoted', {label: '"x" & <b>', mount});
+  assert.match(cards.render({...entry('ready'), id: 'quoted'}, {rows: true, esc}), /&quot;x&quot; &amp; &lt;b>/);
+  // One panel per extension, and only a usable shape.
+  assert.throws(() => cards.registerConnectionPanel('whatsapp', {label: 'Again', mount}), /Invalid or duplicate/);
+  for (const bad of [[undefined, {label: 'x', mount}], ['Bad Id', {label: 'x', mount}], ['good', {label: '', mount}],
+    ['good', {label: 'x'}], ['good', null]])
+    assert.throws(() => cards.registerConnectionPanel(...bad), /Invalid or duplicate/, bad[0]);
+});
+
+test('the panel button mounts the extension\'s panel inside the card, and closes and opens it again', async () => {
+  const whatsapp = {id: 'whatsapp', kind: 'contract', name: 'WhatsApp', summary: 'Ordubashy reads your chats.', status: 'ready',
+    note: null, can_set_up: true, restarting: false, setup: {kind: 'pairing', fields: []}, agents: [], offers: []};
+  // The extension's own asset registers the panel in the page before the card is drawn.
+  let page;
+  const drawn = drawPanel(read('js/connectors.js'), [whatsapp], {rows: true}, context => {
+    page = context;
+    vm.runInContext(`window.registerConnectionPanel('whatsapp', {label: 'Chat privacy',
+      mount: (container, helpers) => { globalThis.mounted = {container, helpers}; }});`, context);
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(drawn.querySelector('[data-cx-list]').innerHTML,
+    /data-ext-action="panel" data-cx-id="whatsapp" aria-expanded="false">Chat privacy</);
+  const box = drawn.querySelector('[data-ext-panel="whatsapp"]');
+  // The card drew the panel's box hidden (above); this stand-in does not read markup, so its state is set here.
+  box.hidden = true;
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  await new Promise(resolve => setImmediate(resolve));
+  // The mount gets the card's own box and the dashboard's requests: the panel is drawn there.
+  const mounted = vm.runInContext('globalThis.mounted', page);
+  assert.equal(mounted.container, box);
+  assert.equal(mounted.helpers.post, page.post);
+  assert.equal(mounted.helpers.coreData, page.coreData);
+  assert.equal(mounted.helpers.esc, vm.runInContext('esc', page));
+  assert.equal(box.hidden, false);
+  assert.deepEqual(box.replaced, [], 'the box is emptied before the panel is drawn');
+  // Pressing the button again closes it; pressing it once more opens it freshly.
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  assert.equal(box.hidden, true);
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  assert.equal(box.hidden, false);
+  assert.deepEqual(box.replaced, []);
+  // A card whose extension registered no panel has none of it.
+  const plain = drawPanel(read('js/connectors.js'), [entry('ready')], {rows: true});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.doesNotMatch(plain.querySelector('[data-cx-list]').innerHTML, /data-ext-action="panel"|data-ext-panel/);
+});
+
+test('an open panel survives a repaint of the card, and its mount runs only when it is opened', async () => {
+  const whatsapp = {id: 'whatsapp', kind: 'contract', name: 'WhatsApp', summary: 'Ordubashy reads your chats.', status: 'ready',
+    note: null, can_set_up: true, restarting: false, setup: {kind: 'pairing', fields: []}, agents: [], offers: []};
+  let page;
+  const drawn = drawPanel(read('js/connectors.js'), [whatsapp], {rows: true}, context => {
+    page = context;
+    // The extension's panel counts its mounts and writes something into its box to be found again.
+    vm.runInContext(`window.registerConnectionPanel('whatsapp', {label: 'Chat privacy', mount: container => {
+      globalThis.mounts = (globalThis.mounts || 0) + 1; container.innerHTML = '<p>kept</p>'; }});`, context);
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const box = drawn.querySelector('[data-ext-panel="whatsapp"]');
+  // The card drew the panel's box hidden (the Connections panel is opened first below); the stand-in does not read markup.
+  box.hidden = true;
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('globalThis.mounts', page), 1);
+  assert.equal(box.innerHTML, '<p>kept</p>');
+  // The list is painted again (the Connections panel reads it again on focus): the open panel keeps its node and content.
+  await drawn.panel.reload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext('globalThis.mounts', page), 1, 'the open panel is not mounted again');
+  assert.equal(box.hidden, false);
+  assert.equal(box.innerHTML, '<p>kept</p>');
+  // Closing it and opening it again is a new open: the panel is mounted once more, from scratch.
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  assert.equal(box.hidden, true);
+  await pressPanel(drawn, 'panel', 'whatsapp');
+  assert.equal(vm.runInContext('globalThis.mounts', page), 2);
 });

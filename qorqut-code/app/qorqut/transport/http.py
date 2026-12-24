@@ -865,6 +865,8 @@ class HTTPAPI:
                     "management_coordinator_set", "management_list", "management_get", "management_resolve",
                     "dashboard_summary_get", "global_progress_get", "records_health", "records_reconcile",
                     "conversation_history_search", "conversation_history_get", "work_review_get",
+                    # The note folders' own drift read, in the same owner-and-coordinator shape as records_health.
+                    "documents_health",
                     "actions_record", "actions_list", "actions_get", "actions_correct", "actions_withdraw", "actions_config_get", "agent_context_get",
                     "costs_overview",
                     "calendar_calendars_list", "calendar_events_list", "calendar_event_get",
@@ -909,6 +911,9 @@ class HTTPAPI:
                     # The record panel's Global note reader: the existing owner-only READ, which declares only ``document_id`` (the
                     # route supplies the scope). No note write and no scope input is added here.
                     "notes_get",
+                    # The one note write the owner's backlog scripts run here: notes_register names its project itself
+                    # through target_project_id, so the root route stays in Global scope (tools/notes_backlog/register.py).
+                    "notes_register",
                     # The Learning Applier's workflows as the owner sees them: the runs (and queueing one now), the ranked
                     # clusters of observations, and the agentic layer delta proposals. Reads, and one queueing write; a
                     # proposal is approved or rejected through its Signoff, never here.
@@ -1732,12 +1737,23 @@ class HTTPAPI:
             await anyio.to_thread.run_sync(self.runtime.require_authority)
             actor = await anyio.to_thread.run_sync(lambda: self.authentication.agent(request.headers.get("authorization")))
             request.scope["qorqut.auth"] = actor
-            body = await read_json(request, limit=8192)
-            checked_fields(body, {'registration_id', 'session_id', 'action', 'claim'},
+            # A notes report carries up to twenty paths (``qorqut.notes_hook``); every other action stays small.
+            body = await read_json(request, limit=128 * 1024)
+            checked_fields(body, {'registration_id', 'session_id', 'action', 'claim', 'project_folder', 'paths'},
                            {'registration_id', 'session_id', 'action'})
             if body['registration_id'] != actor.registration_id:
                 raise DomainError('forbidden', 'Attention hook registration does not match credential')
             action = body['action']
+            if action == 'notes-written':
+                checked_fields(body, {'registration_id', 'session_id', 'action', 'project_folder', 'paths'},
+                               {'registration_id', 'session_id', 'action', 'project_folder', 'paths'})
+                from qorqut import notes_hook
+                context = await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal))
+                value = await anyio.to_thread.run_sync(partial(notes_hook.report, self.runtime, context,
+                    body['session_id'], body['project_folder'], body['paths']))
+                return response(OperationResult.ok({'result': value}, request_id=new_id()))
+            checked_fields(body, {'registration_id', 'session_id', 'action', 'claim'},
+                           {'registration_id', 'session_id', 'action'})
             attention = self.runtime.attention_runtime
             if action == 'claim':
                 call = partial(attention.hook_claim, actor.principal.id, actor.registration_id, body['session_id'])

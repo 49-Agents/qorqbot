@@ -1,7 +1,7 @@
 """Revisioned retrieval boundary shared by text and future embedding indexes."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -61,47 +61,44 @@ class SearchBackend(Protocol):
 
 
 def project(snapshot) -> tuple[SearchRecord, ...]:
-    result = []
-    for kind, objects in (("node", snapshot.nodes), ("edge", snapshot.edges)):
-        for record in objects.values():
-            text = record["summary"] + "\n" + " ".join(
-                str(v) for values in record["attributes"].values() for v in values)
-            attrs = record["attributes"]
-            result.append(SearchRecord(kind, record["id"], text, attrs,
-                                       digest({"text": text, "attributes": attrs})))
+    records = []
+
+    def add(kind, key, text, **metadata):
+        records.append(SearchRecord(kind, key, text, metadata.get("attributes", {}),
+                                    digest({"text": text, **metadata})))
+
+    for kind, items in (("node", snapshot.nodes), ("edge", snapshot.edges)):
+        for item in items.values():
+            attrs = item["attributes"]
+            values = (str(v) for group in attrs.values() for v in group)
+            add(kind, item["id"], item["summary"] + "\n" + " ".join(values), attributes=attrs)
     for note in snapshot.notes.values():
-        result.append(SearchRecord("note", note["id"], note["text"], {},
-                                   digest({"text": note["text"], "objects": note["objects"]})))
-    for source_id, event in snapshot.sources.items():
-        if event["operation"] == "remove":
-            continue
-        source = event["source"]
-        body = snapshot.files[source["path"]].decode("utf-8", errors="replace")
-        text = source["title"] + "\n" + body
-        result.append(SearchRecord("source", source_id, text, {}, digest({"text": text})))
-    return tuple(sorted(result, key=lambda r: r.key))
+        add("note", note["id"], note["text"], objects=note["objects"])
+    for key, event in snapshot.sources.items():
+        if event["operation"] != "remove":
+            source = event["source"]
+            body = snapshot.files[source["path"]].decode(errors="replace")
+            add("source", key, source["title"] + "\n" + body)
+    return tuple(sorted(records, key=lambda r: r.key))
 
 
 def changes_between(before, after) -> IndexChanges:
-    old, new = ({r.key: r for r in project(s)} for s in (before, after))
-    return IndexChanges(before.revision, after.revision,
-                        tuple(record for key, record in new.items()
-                              if key not in old or record.content_digest != old[key].content_digest),
-                        tuple(sorted(set(old) - set(new))))
+    old = {r.key: r.content_digest for r in project(before)}
+    new = {r.key: r for r in project(after)}
+    changed = tuple(r for k, r in new.items() if old.get(k) != r.content_digest)
+    return IndexChanges(before.revision, after.revision, changed, tuple(sorted(old.keys() - new)))
 
 
 @contextmanager
 def _connection(path):
-    """A connection that is closed when its work ends, committed or rolled back as the ``with`` statement does.
+    # Close before replacing the index on Windows.
+    with closing(sqlite3.connect(path)) as db, db:
+        yield db
 
-    Windows refuses to replace or remove a file another handle still holds, so a connection to the index is closed
-    before the file is swapped in, not left to the garbage collector to close later."""
-    db = sqlite3.connect(path)
-    try:
-        with db:
-            yield db
-    finally:
-        db.close()
+
+def _revision(db):
+    row = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()
+    return row[0] if row else None
 
 
 class SQLiteIndex:
@@ -113,10 +110,9 @@ class SQLiteIndex:
             return None
         try:
             with _connection(self.path) as db:
-                row = db.execute("SELECT revision FROM state WHERE singleton = 1").fetchone()
-                return row[0] if row else None
+                return _revision(db)
         except sqlite3.DatabaseError:
-            return None  # Disposable corruption is repaired by a complete rebuild.
+            return None
 
     @staticmethod
     def _schema(db):
@@ -148,74 +144,66 @@ class SQLiteIndex:
     def apply(self, changes):
         with _connection(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()
-            if row is None or row[0] != changes.base_revision:
+            if (base := _revision(db)) is None or base != changes.base_revision:
                 raise StaleIndex("Index delta does not match its base revision")
-            for key in (*changes.removed, *(record.key for record in changes.changed)):
-                db.execute("DELETE FROM words WHERE key = ?", (key,))
-                db.execute("DELETE FROM records WHERE key = ?", (key,))
+            keys = [(key,) for key in changes.removed] + [(r.key,) for r in changes.changed]
+            db.executemany("DELETE FROM words WHERE key=?", keys)
+            db.executemany("DELETE FROM records WHERE key=?", keys)
             for record in changes.changed:
                 self._insert(db, record)
-            db.execute("UPDATE state SET revision = ? WHERE singleton=1", (changes.revision,))
+            db.execute("UPDATE state SET revision=? WHERE singleton=1", (changes.revision,))
 
     def search(self, revision, query="", *, kind=None, attributes=None, limit=20):
         return self.matched(revision, query, kind=kind, attributes=attributes, limit=limit)[0]
 
     def matched(self, revision, query="", *, kind=None, attributes=None, limit=20):
-        """The hits and how the query matched: ``all``, ``any`` or ``browse`` (an empty query, in key order).
+        """Return ranked hits and a limit-independent mode.
 
-        Every word is a literal word or prefix. Records holding every word come first, most relevant first (bm25,
-        then key); records holding only some of the words follow, ranked the same way. ``all`` says at least one
-        record holds every word, ``any`` that none does. The order depends on the revision, query and filters alone,
-        never on ``limit``, so paging through one query stays stable."""
+        Full prefix matches precede partial ones, each ordered by BM25 then key.
+        Multiword queries with no full match report "any" instead of "all".
+        Empty queries return "browse" in key order.
+        """
         if not isinstance(query, str) or kind not in (None, "node", "edge", "note", "source"):
             raise ContextError("Invalid search text or record kind")
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ContextError("limit must be an integer between 1 and 1000")
-        filters = normalize_attributes(attributes or {})
-        tokens = list(dict.fromkeys(re.findall(r"\w+", query, re.UNICODE)))
+        filters = {k: set(map(value_key, v)) for k, v in normalize_attributes(attributes or {}).items()}
+        tokens = list(dict.fromkeys(re.findall(r"\w+", query)))
         if not tokens and query.strip():
             return [], "all"
+
+        hits = {}
+
+        def collect(db, words, operator):
+            sql = "SELECT r.* FROM records r"
+            params = []
+            if words:
+                sql += " JOIN words ON r.key=words.key WHERE words MATCH ?"
+                params.append(operator.join(f'"{w}"*' for w in words))
+            if kind:
+                sql += " AND r.kind=?" if words else " WHERE r.kind=?"
+                params.append(kind)
+            sql += " ORDER BY bm25(words), r.key" if words else " ORDER BY r.key"
+            for key, record_kind, ident, text, raw, content_hash in db.execute(sql, params):
+                if key in hits:
+                    continue
+                attrs = json.loads(raw)
+                if filters and any(not values.issubset(map(value_key, attrs.get(k, [])))
+                                   for k, values in filters.items()):
+                    continue
+                hits[key] = SearchHit(record_kind, ident, revision, content_hash, text)
+                if len(hits) == limit:
+                    break
+
         with _connection(self.path) as db:
             db.execute("BEGIN")
-            row = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()
-            if row is None or row[0] != revision:
+            if (current := _revision(db)) is None or current != revision:
                 raise StaleIndex("Search index does not represent the requested revision")
-            if not tokens:
-                return self._select(db, revision, None, kind, filters, limit), "browse"
-            hits = self._select(db, revision, " AND ".join('"' + word + '"*' for word in tokens), kind, filters, limit)
-            mode = "all" if hits or len(tokens) == 1 else "any"
+            collect(db, tokens, " AND ")
+            mode = "all" if tokens else "browse"
             if len(tokens) > 1 and len(hits) < limit:
-                # One- and two-letter words carry no meaning as prefixes ("is" would match "issue"), so the partial
-                # matches leave them out whenever the query has longer words.
-                words = [word for word in tokens if len(word) >= 3] or tokens
-                seen = {(hit.kind, hit.id) for hit in hits}
-                partial = self._select(db, revision, " OR ".join('"' + word + '"*' for word in words), kind, filters,
-                                       limit + len(hits))
-                hits += [hit for hit in partial if (hit.kind, hit.id) not in seen][:limit - len(hits)]
-            return hits, mode
-
-    @staticmethod
-    def _select(db, revision, match, kind, filters, limit):
-        sql, parameters, predicates = "SELECT r.* FROM records r", [], []
-        if match:
-            sql += " JOIN words ON r.key=words.key"
-            predicates.append("words MATCH ?")
-            parameters.append(match)
-        if kind:
-            predicates.append("r.kind = ?")
-            parameters.append(kind)
-        if predicates:
-            sql += " WHERE " + " AND ".join(predicates)
-        sql += " ORDER BY bm25(words), r.key" if match else " ORDER BY r.key"
-        result = []
-        for _, record_kind, record_id, body, attrs_json, content_hash in db.execute(sql, parameters):
-            attrs = json.loads(attrs_json)
-            if any(not {value_key(v) for v in values} <=
-                   {value_key(v) for v in attrs.get(name, [])}
-                   for name, values in filters.items()):
-                continue
-            result.append(SearchHit(record_kind, record_id, revision, content_hash, body))
-            if len(result) == limit:
-                break
-        return result
+                if not hits:
+                    mode = "any"
+                # Avoid noisy short prefixes in partial results when longer words exist.
+                collect(db, [w for w in tokens if len(w) >= 3] or tokens, " OR ")
+            return list(hits.values()), mode

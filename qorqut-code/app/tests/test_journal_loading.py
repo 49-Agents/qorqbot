@@ -171,6 +171,19 @@ class JournalLoadingTests(unittest.TestCase):
             self.assertEqual(self.sources.read('notes_get', agent, {'document_id': existing}, uow)['document']['id'], existing)
             self.assertEqual([row['id'] for row in self.sources.read('notes_list', agent, {}, uow)['items']], [existing])
 
+        project = InvocationContext(agent.principal, source='mcp', project_id=self.project_id,
+                                    allowed_project_ids={self.project_id})
+        with self.database.transaction() as uow:
+            metadata = {'related_project_id': self.project_id, 'tags': ['work']}
+            related = self.add_document(uow, 'agent_note', metadata, owning_agent_id=agent_id)
+            self.add_document(uow, 'agent_note', metadata, owning_agent_id=agent_id, archived=True)
+        with self.database.read() as uow:
+            for context, filters, expected in ((agent, {}, {existing, related}), (project, {}, {related}),
+                                               (project, {'tag': 'work'}, {related}), (project, {'tag': 'other'}, set())):
+                with self.subTest(project=context.project_id, filters=filters):
+                    listed = self.sources.read('notes_list', context, filters, uow)
+                    self.assertEqual({row['id'] for row in listed['items']}, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

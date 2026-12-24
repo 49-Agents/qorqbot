@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+from datetime import date
 from pathlib import PurePosixPath
 
 from qorqut_operations.application.plans import UNSET, ref, require_revision, rows
@@ -235,6 +236,56 @@ class DocumentStore:
             values.update(id=identity, project_id=project_id, namespace=project_id or "global",
                           owning_agent_id=agent_id, availability="ready", created_at=builder.at)
         builder.record("documents", identity, before, values, project_id=project_id, namespace=namespace, operation_name=operation_name)
+        return identity
+
+    def resolve_unregistered(self, uow, project_id, path):
+        """The resolved target of a path no row holds yet, under the same symlink and escape refusal as a registered one."""
+        return self._file_target(self.file_ref("new", path, project_id), uow).resolve()
+
+    def adopt(self, builder, uow, *, kind, path, project_id, metadata, body_bytes_observed):
+        """Register an existing file in place: the file's current bytes are framed (its own front matter merged, never
+        losing a key; the body unchanged) and the write is recorded against them, so the ordinary apply-time
+        compare-and-swap refuses a concurrent edit instead of overwriting it.
+
+        ``body_bytes_observed`` are the bytes the caller read and derived its metadata from; the file is read again
+        here and a difference refuses the call, so a prepared row never describes content the file no longer holds.
+        The row's ``created_at`` comes from the merged metadata's ``date`` at the start of that day, UTC, so lists
+        order a registered note by its own date; without a date it is the preparation time."""
+        if kind in JOURNAL_KINDS:
+            require_writer(builder.ctx, uow, builder.operation)
+        project_notes.require_project_access(builder.ctx, None, kind, project_id)
+        identity = new_id()
+        target = self._file_target(self.file_ref(identity, path, project_id), uow).resolve()
+        if not target.is_file():
+            raise DomainError("not_found", "No note file exists at that path")
+        try:
+            current = read_file_bytes(target, limit=None if kind in BINARY_KINDS else MAX_TEXT_BYTES)
+        except FileNotFoundError:
+            raise DomainError("not_found", "No note file exists at that path") from None
+        except DomainError as exc:
+            if exc.code == "invalid_configuration":
+                raise DomainError("invalid_document", "Registered text exceeds size limit") from None
+            raise
+        if current != body_bytes_observed:
+            raise DomainError("revision_conflict", "Managed document file changed during preparation")
+        frontmatter, body = split_document(current)
+        metadata = {**frontmatter, **plain(metadata)}
+        metadata.update(classification({"kind": kind, "project_id": project_id, "owning_agent_id": None,
+            "namespace": project_id or "global", "metadata_json": metadata, "source_refs_json": []}))
+        metadata = {key: value for key, value in metadata.items() if key not in LEGACY_FIELDS | {"topic_ids", "parent_ids"}}
+        framed = document_bytes(metadata, body)
+        self._file(builder, uow, identity, path, project_id, current, framed)
+        created = builder.at
+        if isinstance(metadata.get("date"), str):
+            try:
+                created = date.fromisoformat(metadata["date"]).isoformat() + "T00:00:00Z"
+            except ValueError:
+                pass
+        values = {"kind": kind, "path": path, "content_hash": hashlib.sha256(framed).hexdigest(),
+                  "metadata_json": metadata, "source_refs_json": [], "updated_at": builder.at,
+                  "id": identity, "project_id": project_id, "namespace": project_id or "global",
+                  "owning_agent_id": None, "availability": "ready", "created_at": created}
+        builder.record("documents", identity, None, values, project_id=project_id)
         return identity
 
     def archive(self, builder, uow, row, *, expected_revision, expected_content_hash=None, namespace=None, operation_name=None, archived=True):

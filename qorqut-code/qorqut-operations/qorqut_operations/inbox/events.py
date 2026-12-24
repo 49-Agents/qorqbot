@@ -73,6 +73,39 @@ def source_summary(record, table):
                or record.get('path') or table.replace('_', ' ').rstrip('s'))[:500]
 
 
+def reference_namespace(project):
+    """The reference namespace a note written in ``project`` names (``None`` is Global)."""
+    return 'global' if project is None else 'project:' + project
+
+
+def signoff_recipients(uow, pairs):
+    """The assignees of every Task whose own note cites one of these Signoffs in that Signoff's review scope.
+
+    ``pairs`` are ``(reference_namespace, signoff_id)``. A note names the Signoff in the scope it was written in, so a
+    note may cite a Signoff of another scope; only the pairs asked for are returned, and a moved Task keeps its note's
+    scope beside the note. One statement serves every pair of a unit: a commit revisits each pending owner submission
+    as well as its own changes, and the lookup used to run once for each of them."""
+    pairs = set(pairs)
+    if not pairs:
+        return {}
+    identities = sorted({identity for _, identity in pairs})
+    rows = uow.connection.execute(
+        "SELECT COALESCE(n.reference_namespace, CASE WHEN n.project_id IS NULL THEN 'global' "
+        "ELSE 'project:' || n.project_id END) AS reference_namespace, json_extract(j.value,'$.id') AS signoff_id, a.to_id "
+        "FROM thread_messages n JOIN json_each(n.refs_json) j "
+        "JOIN relationships a ON a.project_id IS n.project_id AND a.from_type='task' "
+        "AND a.from_id=n.item_id AND a.role='assigned_to' AND a.to_type='agent' "
+        "WHERE n.item_type='task' AND n.kind='comment' AND n.refs_json<>'[]' "
+        "AND json_extract(j.value,'$.type')='signoff' "
+        f"AND json_extract(j.value,'$.id') IN ({','.join('?' * len(identities))})",
+        identities).fetchall()
+    found = {}
+    for namespace, identity, agent in rows:
+        if (namespace, identity) in pairs:
+            found.setdefault((namespace, identity), set()).add(agent)
+    return found
+
+
 class EventRouting(Protocol):
     """What the host supplies to ``EventFinalizer``; each method runs inside the finalizing unit of work."""
 
@@ -298,20 +331,17 @@ class EventFinalizer:
                 'presentation': False, 'types': ['note_added' if submission['input_kind']=='comment' else 'response_submitted'],
                 'note_ids': note_ids, 'submission_id': submission['id'], 'published_event_id': submission['published_event_id']}
         now = utc_now()
+        # One lookup serves every Signoff change and every pending submission of the unit. A note names the Signoff in
+        # the scope it was written in; a moved Task keeps that scope beside the note.
+        noted_recipients = signoff_recipients(uow, {
+            (reference_namespace(project), identity) for (project, table, identity, _capture_id), change in grouped.items()
+            if table == 'signoffs' and {'response_submitted', 'action_outcome'} & set(change['types'])})
         for (project, table, identity, _capture_id), change in grouped.items():
             record, actor = change['record'], change['actor']
             recipients = change['direct']
             guard = self.host.augment_recipients(uow, project, table, identity, change, recipients, batch)
             if table == 'signoffs' and {'response_submitted', 'action_outcome'} & set(change['types']):
-                recipients.update(r[0] for r in uow.connection.execute(
-                    "SELECT DISTINCT a.to_id FROM thread_messages n JOIN json_each(n.refs_json) j "
-                    "JOIN relationships a ON a.project_id IS n.project_id AND a.from_type='task' "
-                    "AND a.from_id=n.item_id AND a.role='assigned_to' AND a.to_type='agent' "
-                    # A note names the Signoff in the scope it was written in; a moved Task keeps that scope beside the note.
-                    "WHERE COALESCE(n.reference_namespace, CASE WHEN n.project_id IS NULL THEN 'global' ELSE 'project:' || n.project_id END)=? "
-                    "AND n.item_type='task' AND n.kind='comment' AND n.refs_json<>'[]' "
-                    "AND json_extract(j.value,'$.type')='signoff' AND json_extract(j.value,'$.id')=?",
-                    ('global' if project is None else 'project:' + project, identity)))
+                recipients.update(noted_recipients.get((reference_namespace(project), identity), ()))
             item_type = self.item_type_for(table)
             if table == 'documents':
                 item_type = {'context_topic': 'topic', 'context_person': 'person'}.get(record.get('kind'), 'material')

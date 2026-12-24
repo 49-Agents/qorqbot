@@ -558,6 +558,13 @@
       "when_to_use": "Every successful user prompt, respecting explicit preferences and requested detail."
     },
     {
+      "id": "startup-briefing-pointer",
+      "kind": "instruction",
+      "path": "messages/startup-briefing-pointer.md",
+      "description": "startup briefing pointer",
+      "when_to_use": "AGENTS.md startup context; every agent."
+    },
+    {
       "id": "startup-denied",
       "kind": "instruction",
       "path": "messages/startup-denied.md",

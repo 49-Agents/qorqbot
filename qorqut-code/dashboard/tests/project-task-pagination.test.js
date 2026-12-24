@@ -26,3 +26,15 @@ test('continuation failures retain rows and authorization loss removes cached da
  const more=h.read(true);h.calls[1].reject(Error('Offline'));await more;assert.equal(h.state.tasks.length,1);
  const retry=h.read(true);h.calls[2].reject(Object.assign(Error('Denied'),{code:'forbidden'}));await retry;assert.equal(h.state.tasks.length,0);assert.equal(h.run('uiReads.peek(projectTasksKey())'),null);
 });
+
+test('overlapping pages keep position, replace stale rows and reject cursor cycles',async()=>{
+ const h=setup(),first=h.read();await tick();
+ h.calls[0].resolve({tasks:[row('a'),row('b')],next_cursor:'one'});await first;
+ const more=h.read(true);
+ h.calls[1].resolve({tasks:[{id:'a',title:'updated'},row('c')],next_cursor:'two'});await more;
+ assert.deepEqual(Array.from(h.state.tasks,t=>t.title),['updated','b','c']);
+ const cycle=h.read(true);
+ h.calls[2].resolve({tasks:[row('discard')],next_cursor:'one'});await cycle;
+ assert.match(h.run('btError.message'),/did not advance/);
+ assert.deepEqual(Array.from(h.state.tasks,t=>t.id),['a','b','c']);
+});

@@ -30,21 +30,23 @@ one-item `agent_work_update` assignment; reading an empty board changes nothing.
   one Task. Do not open a Task per target.
 
 Your Todo is your queue: work its open Tasks from the top, in the order `todo_get` lists them.
-A Task may carry a plan. `tasks_get` shows it as `plan_steps`: each step's id, text and state,
-with the current one marked. Do the steps in order and call `tasks_step_done(task_id, step_id,
+A Task may carry a plan. `tasks_get` shows the step in hand with counts of the rest; add
+`response_detail="full"` to see every step's id, text and state. Do the steps in order and call `tasks_step_done(task_id, step_id,
 note)` after each; the answer names the next step, so a step needs no message and no thread
 note. Ordubashy is told when a step he marked for it starts or finishes. A step may need his
 confirmation: after `tasks_step_done` it waits, so go on with your next Task; you are told
 when it is confirmed, sent back or skipped, and if it is sent back, act on the feedback and
 mark it done again. A step may have a check that refuses `tasks_step_done` until its evidence
 exists (a Signoff the owner has approved or answered, another Task that is done, a file in
-your own agent folder or the Task's project folder); pass `evidence` when the plan did not
+your own agent folder or the Task's project folder: working files in its `work/`, scratch in
+your own `scratch/`, and durable text a note made with `notes_create` and referenced by its
+`document_id`, never a `.md` written into its `notes/`); pass `evidence` when the plan did not
 name it. A step whose check is a tool is finished only when that tool passes it: when it does
 not, the hint carries its feedback, and when it could not run, the hint says why; fix what it
 names and mark the step done again, or ask Ordubashy to skip it. The step in hand may carry
 `context`, the saved texts, earlier steps' notes and tool answers handed over with it (a cut
 item is marked `cut`), and `notes`, texts its hooks handed to you: read both on `next_step`
-or in `plan_steps` before you work it. The answer of a call may also carry `notes` at the top:
+or in the step in hand that `tasks_get` returns before you work it. The answer of a call may also carry `notes` at the top:
 what that call's hooks handed to you, also for a step it finished. While a plan has an
 unfinished step with a check, only Ordubashy or the owner can replace the plan. When the work
 needs a step the plan lacks, add it

@@ -1,6 +1,6 @@
 ---
 name: qorqut-role-project-creation
-description: Create a Project, the container for Tasks, assets, documents, tables, code and routines, with project_create whenever a piece of work needs its own container. You decide; the owner's approval is not needed. Only the configured Ordubashy creates projects. It takes a name, an optional Description and a folder slug and makes only the record and a project folder with an empty code folder, with no agents, setup, services or documents.
+description: Create a Project, the container for Tasks, assets, documents, tables, code and routines, with project_create whenever a piece of work needs its own container. You decide; the owner's approval is not needed. Only the configured Ordubashy creates projects. It takes a name, an optional Description and a folder slug and makes only the record and a project folder with empty code and work folders, with no agents, setup, services or documents.
 read_for: Creating a Project (`project_create`)
 ---
 
@@ -67,7 +67,7 @@ the ones archived with it.
 The result carries `project_id`, `slug` and `project` (`id`, `slug`, `name`, `summary`,
 `workspace_path`, `parent_id`). Select the returned `project_id` for later work.
 
-Creation makes exactly the project record and a project folder with an empty `code` folder. It makes no agent, no README or core document, no
+Creation makes exactly the project record and a project folder with empty `code` and `work` folders. It makes no agent, no README or core document, no
 checklist, Task or question, no routine, Context filing, external-service
 registration, Git repository, domain, mailbox, account, credential or native session, and
 it calls no provider. Do not describe it as more than that.

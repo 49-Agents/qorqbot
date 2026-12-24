@@ -67,12 +67,12 @@ from urllib.parse import quote
 
 import httpx
 
+from ._message_shape import REQUEST_HEADER, internet_message_id, normalize_message as _normalize_message
 from .fastmail import ProviderError
 from .google_token import GMAIL_SCOPE, GoogleToken
 from .models import MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
-REQUEST_HEADER = "header:X-Qorqut-Request:asText"
 ACCOUNT_READ_BODY_BYTES = 128 * 1024
 ACCOUNT_MAX_RESULTS = 100
 LIST_PAGE = 500
@@ -104,15 +104,6 @@ REASON = re.compile(r"^[A-Za-z_]{1,60}$")
 ARCHIVE_QUERY = "-in:inbox -in:sent -in:drafts -in:trash -in:spam -in:chats"  # ASSUMED: these are Gmail search operators.
 RATE_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "RATE_LIMIT_EXCEEDED",
     "RESOURCE_EXHAUSTED", "quotaExceeded"})
-
-
-def internet_message_id(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if value.startswith("<") and value.endswith(">"):
-        value = value[1:-1]
-    return "<" + value + ">" if re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", value) else None
 
 
 def _msgid_query(message_id):
@@ -544,28 +535,7 @@ class Gmail:
     @staticmethod
     def normalize(raw):
         """The Graph-like message the Qorqbot tools read; identical in shape to ``Fastmail.normalize``."""
-        address = lambda item: {"emailAddress": {"address": item.get("email", ""), "name": item.get("name") or ""}}
-        text = raw.get("textBody") or raw.get("htmlBody") or []
-        values = raw.get("bodyValues", {})
-        body = "\n".join(values.get(part["partId"], {}).get("value", "") for part in text)
-        attachments = [{"id": part["blobId"], "name": part.get("name") or "attachment",
-            "contentType": part.get("type") or "application/octet-stream", "size": part.get("size", 0),
-            "isInline": part.get("disposition") == "inline"} for part in raw.get("attachments") or []]
-        message_ids = raw.get("messageId") or []
-        return {"id": raw["id"], "conversationId": raw["threadId"], "mailboxIds": raw["mailboxIds"],
-            "subject": raw.get("subject") or "", "from": address((raw.get("from") or [{}])[0]),
-            **{key: [address(item) for item in raw.get(source) or []] for key, source in
-                (("toRecipients", "to"), ("ccRecipients", "cc"), ("bccRecipients", "bcc"), ("replyTo", "replyTo"))},
-            "body": {"contentType": "Text" if raw.get("textBody") else "HTML", "content": body},
-            "bodyTruncated": any(not values.get(part["partId"])
-                or values[part["partId"]].get("isTruncated")
-                or values[part["partId"]].get("isEncodingProblem") for part in text),
-            "keywords": raw.get("keywords", {}), "requestId": raw.get(REQUEST_HEADER),
-            "isDraft": bool(raw.get("keywords", {}).get("$draft")),
-            "isRead": bool(raw.get("keywords", {}).get("$seen")), "hasAttachments": bool(attachments),
-            "attachments": attachments, "internetMessageId": "<" + message_ids[0].strip("<>") + ">" if message_ids else None,
-            "references": raw.get("references") or [], "inReplyTo": raw.get("inReplyTo") or [],
-            "receivedDateTime": raw.get("receivedAt"), "sentDateTime": raw.get("sentAt"), "webLink": None}
+        return _normalize_message(raw, REQUEST_HEADER)
 
     def account_message(self, identity, *, body=True):
         raw = self._jmap_like(self._get_message(identity, "full"), bodies=body)

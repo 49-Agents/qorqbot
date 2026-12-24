@@ -16,7 +16,7 @@ from qorqut_operations.contracts import DomainError
 
 from qorqut.agents import activity as activity_module
 from qorqut.bootstrap import compaction_opening
-from qorqut.native_chat import liveness, nudges, store
+from qorqut.native_chat import briefing, liveness, nudges, store
 from qorqut.native_chat.arbiter import SESSION_STARTING
 from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_BROADCAST, TYPE_DIRECT, TYPE_NUDGE, TYPE_TELEGRAM)
 from qorqut.managed_runtime import clients
@@ -109,13 +109,13 @@ class OpenerUnitTests(WakeCase):
         self.assertEqual(self.managed.opened, [AGENT])
         self.assertTrue(WAKE_TEXT.startswith("<qorqut-wake>"))
         for agent, text, uuid in self.managed.first:
-            self.assertEqual(text, WAKE_TEXT)
+            self.assertEqual(text, WAKE_TEXT + '\n\n' + briefing.wrap(briefing.POINTER))
 
     def test_ordubashys_start_of_an_agent_opens_it_with_the_fixed_line_inside_the_notice_tag(self):
         self.owner_row()
         self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
         self.assertEqual(self.opener.wake(self.profile(), "ordubashy", wait=True, force=True), "live")
-        self.assertEqual([text for _, text, _ in self.managed.first], [START_TEXT])
+        self.assertEqual([text for _, text, _ in self.managed.first], [START_TEXT + '\n\n' + briefing.wrap(briefing.POINTER)])
         self.assertTrue(START_TEXT.startswith("<qorqut-wake>"), "Chat shows it as an internal notice, not as the owner's words")
         self.assertIn(clients.TAKE_UP_WORK, START_TEXT)
         self.assertEqual(clients.TAKE_UP_WORK, "Take up your work: read your Todo and inbox and continue.")
@@ -124,7 +124,7 @@ class OpenerUnitTests(WakeCase):
         self.owner_row()
         self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
         self.opener.wake(self.profile(), "inbox", wait=True)
-        self.assertEqual([text for _, text, _ in self.managed.first], [WAKE_TEXT])
+        self.assertEqual([text for _, text, _ in self.managed.first], [WAKE_TEXT + '\n\n' + briefing.wrap(briefing.POINTER)])
         self.assertNotIn("role", WAKE_TEXT.lower())
         self.assertEqual(len(self.managed.first), 1)
 
@@ -134,12 +134,26 @@ class OpenerUnitTests(WakeCase):
         self.opener.wake(self.profile(), "attention", wait=True)
         self.assertEqual([text for _, text, _ in self.managed.first], [
             '<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
-            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'])
+            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'
+            + '\n\n' + briefing.wrap(briefing.POINTER)])
 
     def test_a_wake_of_an_open_agent_opens_nothing(self):
         self.open()
         self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")
         self.assertEqual(self.managed.opened, [])
+
+    def test_a_wake_does_not_open_the_conversation_a_filed_handoff_is_replacing(self):
+        """That conversation is about to be closed: a wake would resume it and the close would then stop the turn it started.
+        The input waits for the fresh conversation, which delivers it by its own claim."""
+        self.owner_row()
+        self.runtime.compaction = SimpleNamespace(replacing=lambda agent_id: True)
+        with self.assertRaises(DomainError) as refused:
+            self.opener.wake(self.profile(), "inbox", wait=True)
+        # The opener's ``session_starting`` reaches a wake's caller as ``binding_not_ready``, as an opening that waits for its
+        # successor already does (``chat._OPEN_REFUSALS``).
+        self.assertEqual(refused.exception.code, "binding_not_ready")
+        self.assertTrue(refused.exception.retryable)             # the source comes back; it is no alarm
+        self.assertEqual((self.managed.opened, self.managed.first), ([], []))
 
     def test_a_failed_open_is_refused_with_its_code_recorded_and_paced(self):
         self.owner_row()
@@ -235,8 +249,9 @@ class ReplaceTests(WakeCase):
         self.assertEqual(during, [(True, "waking", [])])
         self.assertEqual(self.order, [("close", "graceful"), "compose", "open"])   # the text is written once nothing more can reach
         self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
-        expected = self.managed.first_message_uuid(AGENT, "compaction:row-1", HANDOFF)
-        self.assertEqual(self.managed.first, [(AGENT, HANDOFF, expected)])
+        opening = HANDOFF + '\n\n' + briefing.wrap(briefing.POINTER)
+        expected = self.managed.first_message_uuid(AGENT, "compaction:row-1", opening)
+        self.assertEqual(self.managed.first, [(AGENT, opening, expected)])
         self.assertFalse(self.opener._lock(AGENT).locked())
         self.assertEqual(self.desired(), "running")
         self.assertTrue(self.untouched())
@@ -247,7 +262,7 @@ class ReplaceTests(WakeCase):
         self.assertEqual(result, CONVERSATION)
         self.assertEqual(self.order, ["compose", "open"])
         self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
-        self.assertEqual(self.managed.first[0][1], HANDOFF)
+        self.assertEqual(self.managed.first[0][1], HANDOFF + '\n\n' + briefing.wrap(briefing.POINTER))
 
     def test_an_agent_that_is_off_is_refused_and_is_neither_closed_nor_turned_on(self):
         self.owner_row("stopped")

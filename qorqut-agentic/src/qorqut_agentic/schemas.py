@@ -24,9 +24,10 @@ ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 SESSION_MODES = ("current", "fresh")
 RUN_ADD_LIMIT = 8000
 # What finishes a step besides the worker's word, and the one field that names the check's target. The host kinds and
-# their limits are the Task plans' own; ``tool`` is the verifier of a saved workflow.
+# their limits are the Task plans' own; ``tool`` is the verifier of a saved workflow. A ``file`` check names its target
+# as a path or as a registered note's ``document_id``, never both.
 CHECK_KINDS = {"tool": "tool", "review": None, "signoff": "signoff_id", "task": "task_id", "file": "path"}
-CHECK_TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000}
+CHECK_TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000, "document_id": 100}
 NOTIFY_TAGS = ("start", "done", "both")
 CONTEXT_LIMIT = 8
 # The moments of a step's life a hook may name, and what a hook may do.
@@ -44,6 +45,9 @@ _JSON_SCHEMA = {"type": ["object", "boolean"]}
 _CHECK_TARGETS = {"tool": _REF,
                   **{name: {"type": "string", "minLength": 1, "maxLength": limit}
                      for name, limit in CHECK_TARGET_LIMITS.items()}}
+# A ``file`` check names its target as a path or as a registered note's document_id, never both; every other kind
+# allows exactly its own target field.
+_FILE_TARGETS = ("path", "document_id")
 STEP_CHECK_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -51,8 +55,10 @@ STEP_CHECK_SCHEMA: dict[str, Any] = {
     "properties": {"kind": {"enum": list(CHECK_KINDS)}, **_CHECK_TARGETS},
     # A kind takes its own target field and no other; a tool check must name its tool.
     "allOf": [{"if": {"required": ["kind"], "properties": {"kind": {"const": kind}}},
-               "then": {"properties": {name: False for name in _CHECK_TARGETS if name != own},
-                        **({"required": [own]} if kind == "tool" else {})}}
+               "then": ({"properties": {name: False for name in _CHECK_TARGETS if name not in _FILE_TARGETS},
+                         "anyOf": [{"not": {"required": ["path"]}}, {"not": {"required": ["document_id"]}}]} if kind == "file" else
+                        {"properties": {name: False for name in _CHECK_TARGETS if name != own},
+                         **({"required": [own]} if kind == "tool" else {})})}
               for kind, own in CHECK_KINDS.items()],
 }
 STEP_NOTIFY_SCHEMA: dict[str, Any] = {"enum": list(NOTIFY_TAGS)}

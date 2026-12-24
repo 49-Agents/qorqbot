@@ -85,7 +85,7 @@ func (r *receiver) refreshContactNames(ctx context.Context) {
 	// Read and close each page before writing: the index has one connection.
 	// This also repairs names in an existing index without re-pairing/history.
 	for after := ""; ; {
-		page, err := r.index.chats(ctx, "", after, 100)
+		page, err := r.index.chats(ctx, "", after, 0, 100)
 		if err != nil {
 			r.failed(chatStore)
 			return

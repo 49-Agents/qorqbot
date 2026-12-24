@@ -97,8 +97,11 @@ itself, so remove nothing by hand; for a Task that is no longer yours to move, s
 Workers to who must act next. Reconcile a stale todo_focus and each listed Task's next_step.
 Preserve unfinished commitments and unanswered questions.
 
-Then all open work. Read tasks_overview(view="holders"): it lists every open Task, subtask
-and Story by who must act next. Check, longest untouched first, every Task marked stale,
+Then all open work. Read tasks_overview(view="holders"): it groups every open Task, subtask
+and Story by who must act next, with each holder's counts over all matches. The compact view
+lists each holder's first Tasks; when a holder's count is larger than its list, read the same
+view with response_detail="full" or follow next_cursor before deciding what needs a check.
+Check, longest untouched first, every Task marked stale,
 every unassigned Task and every Task changed since your last reconcile (updated_since); an
 open Task that is none of these needs no check. Leave alone a Task whose only pending item is
 your unanswered brief to the owner (it shows Needs your input): do not chase him about it,
@@ -129,7 +132,9 @@ anything was dropped, answer from the owner's own words and the records, never f
    or since/until), every page. Without a query it lists the owner's exact messages in every
    agent's chat, in the private threads and in the owner's own notes.
 2. Read work_review_get for the same period: Tasks created, closed, reopened and handed
-   over, Actions recorded, Signoffs proposed and decided, and what stands open now.
+   over, Actions recorded, Signoffs proposed and decided, and what stands open now. Its
+   lists are compact (newest items and counts); read response_detail="full" or raise limit
+   where a count is larger, before claiming anything was dropped.
 3. List every ask, instruction and question in the owner's words. Quote; do not paraphrase.
 4. Match each one to a Task, Action, Signoff or reply, and read that record. followed_by on
    a message only says what was written next; it does not show that the ask was met.

@@ -225,7 +225,7 @@ class AttentionBoard:
                         self.resolve(ctx,source,uow)
                         selected=replace(ctx,project_id=source['project_id'],review_project_id=source['project_id'])
                         proposal=self.legacy.signoffs._row(selected,source['id'],uow)
-                        value['action_signoffs'].append(self.legacy.signoffs._dto(proposal,uow))
+                        value['action_signoffs'].append(self.legacy.signoffs._dto(proposal,uow,ctx=ctx))
                     except DomainError:
                         value['action_signoffs'].append({'unavailable':True})
             if args.get('conversation') and not value.get('unavailable'): value['thread']=self.thread(ctx,row,args,uow)

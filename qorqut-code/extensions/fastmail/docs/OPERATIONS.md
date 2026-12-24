@@ -29,7 +29,7 @@ and do not support Signoff. Reading, organizing mail and saving provider drafts 
 
 | operation | arguments | result |
 | --- | --- | --- |
-| `fastmail_capabilities_get` | none | the configured account: `account_id`, supported `actions`, folders and identities |
+| `fastmail_capabilities_get` | none | the configured account: `account_id`, supported `actions`, capabilities, folders (id, name, role) and identities (id, email, name); `response_detail="full"` adds folder rights, parents and ordering and identity reply-to and bcc |
 | `fastmail_identities_list` | none | sending identities (id, name, email); an alias is an identity |
 | `fastmail_folders_list` | none | folders with ids and state |
 | `fastmail_messages_search` | `q`, `from`, `to`, `subject`, `in_mailbox`, `has_keyword`, `before`, `after`, `limit` (≤100), `position` | one page of messages |

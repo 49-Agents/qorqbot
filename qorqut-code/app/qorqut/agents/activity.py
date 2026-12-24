@@ -754,29 +754,36 @@ class AgentActivity:
         from qorqut.native_chat.nudges import delivery_view
         return delivery_view(getattr(self.runtime, 'inbox_nudges', None), agent_id)
 
-    def startup(self, principal, config):
+    def startup(self, principal, config, *, include_material=False):
+        def result(text, material):
+            return (text, material) if include_material else text
+
         # Only Ordubashy starts with the team summary: the other current global agents, never itself.
         if config['role']['id'] != roles.ORDUBASHY_ROLE:
-            return ''
+            return result('', [])
         ctx=self.runtime.resolver.invocation_context(principal)
         with self.app.database.read() as u:
             try:
                 self.allowed(ctx,ctx.project_id,'agents_activity_list',u)
                 data=self.list(ctx,{'limit':20,'scope':'global'},u)
             except DomainError:
-                return 'Team activity unavailable; use agents_activity_list when authorized.'
+                return result('Team activity unavailable; use agents_activity_list when authorized.', None)
         team=[agent for agent in data['agents'] if agent['agent_id']!=principal.id]
         if not team and not data['next_cursor']:
-            return ''
+            return result('', [])
         lines=['TEAM CURRENT WORK (observed sessions; descriptions are agent-reported):']
+        material = []
         for agent in team:
             if 'current_work' in agent:  # A worker's one assignment; its old session list is not shown.
                 item = agent['current_work']['item']
+                items = [item] if item else []
                 work = [(item['summary'] or item['title'] or item['blocked_reason'] or 'Task in progress') + (' (blocked)' if item['blocked'] else '')] if item else []
                 stale = agent['current_work']['stale']
             else:
+                items = [item for session in agent['sessions'] for item in session['items']]
                 work=[i['summary'] + (' (blocked)' if i['blocked'] else '') for s in agent['sessions'] for i in s['items']]
                 stale = any(s['work_stale'] for s in agent['sessions'])
+            material.append({'agent_id': agent['agent_id'], 'items': items})
             lines.append(f"{agent['project_name']} / {agent['name']} [{agent['agent_id']}]: {agent['state']}; "
                 + ('; '.join(work)[:220] or 'no current work declared') + f"; inbox {agent['inbox']['state']}; last seen {agent['last_seen_at'] or 'never'}"
                 + ('; work declaration stale' if stale else ''))
@@ -785,4 +792,4 @@ class AgentActivity:
                 lines[-1] += f'; {outstanding} unresolved completion checks (inspect agents_activity_list)'
         if data['next_cursor']:
             lines.append('More agents: call agents_activity_list and follow next_cursor for the full team.')
-        return '\n'.join(lines)
+        return result('\n'.join(lines), material)

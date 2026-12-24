@@ -19,6 +19,13 @@ from .schema import (Conflict, ContextError, RECORD_KINDS, change_details, diges
 from .search import SQLiteIndex, changes_between, project
 from . import controlled, graph_edits, input_modes as modes, personal, questions, supervised_edits
 
+# A Snapshot is the immutable view of one published commit, and building one parses and checks every record of the context.
+# A filing run asks for it on every tool call (search, draft, linked notes), so on a large context the service spent its time
+# re-reading the same commit (chat and Signoffs can wait behind it). The last few are kept by
+# (repository, commit); callers that change records already work on deep copies (tools.py).
+import threading as _threading
+_SNAPSHOTS, _SNAPSHOTS_LOCK, _SNAPSHOTS_KEPT = {}, _threading.Lock(), 4
+
 
 def atomic_write(path: Path, content: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +137,18 @@ class Context:
                 yield
 
     def snapshot(self, revision=None) -> Snapshot:
-        return Snapshot(self.git, self.git.resolve(revision))
+        resolved = self.git.resolve(revision)
+        key = (str(getattr(self.git, "root", self.root)), resolved)
+        with _SNAPSHOTS_LOCK:
+            found = _SNAPSHOTS.get(key)
+        if found is not None:
+            return found
+        built = Snapshot(self.git, resolved)
+        with _SNAPSHOTS_LOCK:
+            _SNAPSHOTS[key] = built
+            while len(_SNAPSHOTS) > _SNAPSHOTS_KEPT:
+                _SNAPSHOTS.pop(next(iter(_SNAPSHOTS)))
+        return built
 
     def _job(self):
         """The pending job, validated as current-format before any reader or writer sees it."""

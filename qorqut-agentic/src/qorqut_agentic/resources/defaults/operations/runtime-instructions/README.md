@@ -80,6 +80,7 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [skill-gate-refusal-several](messages/skill-gate-refusal-several.md) | bootstrap/activity_hook.py | conditional |
 | [skills-header](messages/skills-header.md) | always skills | conditional |
 | [skills-omitted](messages/skills-omitted.md) | always skills | conditional |
+| [startup-briefing-pointer](messages/startup-briefing-pointer.md) | bootstrap/preparation.py | conditional |
 | [startup-denied](messages/startup-denied.md) | claude session | conditional |
 | [startup-fault](messages/startup-fault.md) | claude session | conditional |
 | [startup-pending](messages/startup-pending.md) | claude session | conditional |

@@ -1,7 +1,8 @@
 """Standalone observation hook. Record locally; never invoke a model.
 
 The installed helper runs this module without importing project preparation.
-Linux uses the standard library; macOS uses the installed process helper and psutil.
+Linux uses the standard library; macOS uses the installed process helper and psutil. The report about files that a
+command wrote is started through the installed system layer on every system.
 Windows reads a file's privacy, its boot identity and its locks through the installed system layer, because a plain
 stat there says nothing about who may read the file and it keeps no /proc.
 The shared service samples these small files once per minute.
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -609,6 +611,363 @@ def continuing_claude_session(previous, registration, session_id, runtime, owner
         and owner_alive(owner))
 
 
+# The note tools own every file under a project's own `notes` folder: the folder holds registered `.md` notes
+# only, and every other file belongs in the project's `work` folder. A raw write there is refused naming the
+# note tool or the work folder to use instead, and a finished shell command is scanned for the files it wrote
+# and reported to the service, which raises the flare. A notes root is the fixed folder layout below operations,
+# `<projects>/<slug>(/subprojects/<slug>)*/notes` (an archived project's too); a code repository's own `notes`
+# folder is not one.
+NOTE_EDIT_TOOLS = frozenset({'Write', 'Edit', 'MultiEdit', 'NotebookEdit'})
+NOTE_PATH_KEYS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path'}
+APPLY_PATCH = 'apply_patch'
+PATCH_HEADERS = ('*** Add File: ', '*** Update File: ', '*** Delete File: ', '*** Move to: ')
+# Claude's Bash and the shell-exec tools Codex reports; a command's result is scanned when it finishes.
+SHELL_TOOLS = frozenset({'Bash', 'shell', 'local_shell', 'exec', 'exec_command', 'unified_exec', 'write_stdin'})
+NOTES_SCAN_ENTRIES = 2000  # A scan stops after this many entries, so it stays cheap; health reads cover the rest.
+NOTES_PROJECT_ENTRIES = 2000  # Project folders one discovery visits; the instance's own projects are far fewer.
+NOTES_SCAN_PENDING = 8  # Shell commands whose start time is kept for their PostToolUse.
+NOTES_REPORT_PATHS = 20  # The most paths one report carries, as the service accepts.
+NOTES_FLARE_TIMEOUT = 1  # The detached reporter bounds its own network wait.
+NOTES_PATH_LIMIT = 4096  # The service's per-path bound.
+NOTES_REPORT_BYTES = 100 * 1024  # Keep the detached helper's single argument below OS limits.
+# The map of files moved out of the projects' notes folders, and its bound: one hop, never outside operations.
+MOVED_FILES = '.runtime/moved-files.json'
+MOVED_FILES_BYTES = 512 * 1024
+
+
+def notes_operations(registration):
+    """Prepared agent workspaces are under ``operations/agents``."""
+    workspace = Path(registration['workspace'])
+    if not workspace.is_absolute() or workspace.parent.name != 'agents':
+        raise ValueError('invalid agent workspace')
+    return workspace.parent.parent.resolve()
+
+
+def notes_root_for(target, operations):
+    """Match only projects/<slug>(/subprojects/<slug>)*/notes/<file>."""
+    try:
+        parts = target.relative_to(operations / 'projects').parts
+    except ValueError:
+        return None
+    if len(parts) < 3:
+        return None
+    index = 1
+    while index + 1 < len(parts) and parts[index] == 'subprojects':
+        index += 2
+    if index + 1 >= len(parts) or parts[index] != 'notes':
+        return None
+    return operations.joinpath('projects', *parts[:index + 1])
+
+
+def notes_projects(operations):
+    """Discover only project-layout notes roots, without descending into code or following symlinks."""
+    roots, pending, checked = [], [operations / 'projects'], 0
+    while pending:
+        parent = pending.pop()
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        checked += 1  # One project folder, so the bound counts projects, not their files.
+                        if checked > NOTES_PROJECT_ENTRIES:
+                            return roots
+                        folder = Path(entry.path)
+                        notes = folder / 'notes'
+                        if notes.is_dir() and not notes.is_symlink():
+                            roots.append(notes)
+                        subprojects = folder / 'subprojects'
+                        if subprojects.is_dir() and not subprojects.is_symlink():
+                            pending.append(subprojects)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return sorted(roots)
+
+
+def patch_paths(text):
+    """The file paths an apply_patch patch names, as written: absolute, or relative to the session cwd."""
+    paths = []
+    for line in text.splitlines():
+        for header in PATCH_HEADERS:
+            if line.startswith(header):
+                name = line[len(header):].strip()
+                if name:
+                    paths.append(name)
+    return paths
+
+
+def notes_writes(hook, operations):
+    """The ``(target, notes root)`` pairs this one tool call writes inside one of the notes roots."""
+    tool, tool_input = hook.get('tool_name'), hook.get('tool_input')
+    if tool in NOTE_EDIT_TOOLS:
+        if not isinstance(tool_input, dict):
+            return ()
+        value = tool_input.get(NOTE_PATH_KEYS[tool])
+        if not isinstance(value, str) or not value:
+            value = tool_input.get('path')
+        names = [value] if isinstance(value, str) and value else []
+    elif tool == APPLY_PATCH:
+        text = tool_input if isinstance(tool_input, str) else None
+        if text is None and isinstance(tool_input, dict):
+            for key in ('input', 'patch', 'command'):
+                value = tool_input.get(key)
+                if isinstance(value, str):
+                    text = value
+                    break
+                if (isinstance(value, list) and len(value) >= 2 and value[0] == APPLY_PATCH
+                        and isinstance(value[-1], str)):
+                    text = value[-1]  # {"command": ["apply_patch", "*** Begin Patch..."]}
+                    break
+        names = patch_paths(text) if isinstance(text, str) else []
+    else:
+        return ()
+    cwd = hook.get('cwd')
+    base = Path(cwd) if isinstance(cwd, str) and cwd else None
+    found = []
+    for name in names:
+        try:
+            target = Path(name)
+            if not target.is_absolute():
+                if base is None:
+                    continue
+                target = base / target
+            target = Path(os.path.abspath(target))
+            physical = target.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        root = notes_root_for(target, operations)
+        if root is None:
+            target = physical
+            root = notes_root_for(target, operations)
+        if root is not None:
+            found.append((target, root))
+    return found
+
+
+def notes_denial(writes):
+    """The deny decision for a refused raw write, naming the note tool or the work folder instead."""
+    lines = []
+    for target, root in writes[:5]:
+        if target.suffix == '.md':
+            guide = ("`notes_create` (with `folder`) for a new note" if not target.exists() else
+                     "`notes_update` (edits or append) if it is a registered note, `notes_register` if it is an "
+                     "unregistered file")
+        else:
+            moved = root.parent / 'work' / target.relative_to(root)
+            guide = f"the project's `work/` folder holds it, same layout: `{moved}`"
+        lines.append(f"`{target}`: {guide}.")
+    if len(writes) > 5:
+        lines.append(f"and {len(writes) - 5} more files")
+    reason = ("Not written. A project's notes folder holds registered `.md` notes only, managed with the note "
+              "tools, never Write, Edit, MultiEdit, NotebookEdit or apply_patch; every other file belongs in the "
+              "project's `work/` folder. " + ' '.join(lines))
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                   'permissionDecisionReason': reason}}
+
+
+def notes_scan(roots, started):
+    """The files under the notes roots that are new or changed since a shell command started.
+
+    A file's own change time (mtime, or ctime for one moved in with its times preserved) after the start
+    covers both; the walk never follows a symlink and stops at a bounded number of entries."""
+    found, checked = [], 0
+    for root in roots:
+        pending = [root]
+        while pending:
+            folder = pending.pop()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        checked += 1
+                        if checked > NOTES_SCAN_ENTRIES:
+                            return found
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                                info = entry.stat(follow_symlinks=False)
+                                if max(info.st_mtime, info.st_ctime) > started:
+                                    found.append(Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return found
+
+
+def notes_report(found, event='PostToolUse'):
+    """The feedback after a shell command, naming the notes it wrote and what to do with each."""
+    names = ', '.join(f'`{path}`' for path in found[:NOTES_REPORT_PATHS])
+    if len(found) > NOTES_REPORT_PATHS:
+        names += f', and {len(found) - NOTES_REPORT_PATHS} more'
+    parts = [f"A project's notes folder holds registered `.md` notes only, managed with the note tools, never "
+             f"the shell; every other file belongs in the project's `work/` folder. Since this command started, "
+             f"these files in one are new or changed: {names}."]
+    if any(path.suffix == '.md' for path in found):
+        parts.append("Register an existing `.md` with notes_register, edit a registered note with notes_update "
+                     "(edits or append), and create one with notes_create (folder for a subfolder).")
+    if any(path.suffix != '.md' for path in found):
+        parts.append("Move the other files under the project's `work/` folder, same layout.")
+    parts.append("Qorqbot reports this for the Learning Applier's review.")
+    return {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': ' '.join(parts)}}
+
+
+def notes_reports(registration, session_id, operations, roots, found):
+    """One service report per project: the shell-written files as paths relative to the project workspace."""
+    reports = []
+    for root in roots:
+        candidates = sorted(f'notes/{path.relative_to(root).as_posix()}'
+                            for path in found if root in path.parents)
+        paths = []
+        for value in candidates:
+            if len(paths) >= NOTES_REPORT_PATHS:
+                break
+            if len(value) > NOTES_PATH_LIMIT:
+                continue  # The service refuses a path it cannot hold, so it is not sent.
+            body = json.dumps([*paths, value], ensure_ascii=False).encode('utf-8', 'surrogateescape')
+            if len(body) <= NOTES_REPORT_BYTES:
+                paths.append(value)
+        if paths:
+            reports.append({'registration_id': registration.get('registration_id'), 'session_id': session_id,
+                            'action': 'notes-written',
+                            'project_folder': root.parent.relative_to(operations).as_posix(), 'paths': paths})
+    return reports
+
+
+def notes_enforcement(hook, registration, previous, value, session_id, tool_id, *, now=None):
+    """The enforcement of this event as ``(output, reports)``; ``value`` keeps the commands awaiting a scan.
+
+    ``output`` is the hook's answer, a refusal or the report of shell-written files; ``reports`` are the
+    payloads the service turns into flares. Best effort by design: any fault enforces nothing and disturbs
+    no recording, exactly as the other gates do."""
+    operations = notes_operations(registration)
+    scans = previous.get('notes_scan') if isinstance(previous.get('notes_scan'), dict) else {}
+    scans = {key: stamp for key, stamp in scans.items()
+             if isinstance(key, str) and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)}
+    tool = hook.get('tool_name')
+    event = hook.get('hook_event_name')
+    # The pending scan times are carried on every event, so a shell command's start survives the other
+    # tool calls that run beside it.
+    if event == 'PreToolUse' and tool in SHELL_TOOLS and isinstance(tool_id, str) and tool_id:
+        scans[tool_id] = time.time() if now is None else now
+    started = None
+    if event in {'PostToolUse', 'PostToolUseFailure'} and tool in SHELL_TOOLS and isinstance(tool_id, str):
+        started = scans.pop(tool_id, None)
+    value['notes_scan'] = dict(list(scans.items())[-NOTES_SCAN_PENDING:])
+    if event == 'PreToolUse' and tool not in SHELL_TOOLS:
+        writes = notes_writes(hook, operations)
+        return (notes_denial(writes), ()) if writes else (None, ())
+    if started is not None:
+        roots = notes_projects(operations)
+        found = notes_scan(roots, started)
+        if not found:
+            return None, ()
+        return notes_report(found, event), notes_reports(registration, session_id, operations, roots, found)
+    return None, ()
+
+
+def moved_file_redirect(hook, registration, runtime):
+    """The deny decision that sends a read of a moved file to where it is now, or ``None``.
+
+    The owner's file moves out of the projects' notes folders are mapped in ``.runtime/moved-files.json``
+    (paths relative to the operations root). One hop, never outside the operations root, and a missing or
+    invalid map reads as no redirect: a fault enforces nothing."""
+    if hook.get('hook_event_name') != 'PreToolUse':
+        return None
+    tool, tool_input = hook.get('tool_name'), hook.get('tool_input')
+    if not isinstance(tool, str) or not isinstance(tool_input, dict):
+        return None
+    if runtime == 'claude-code':
+        if tool != 'Read':
+            return None
+        value = tool_input.get('file_path')
+    else:  # a Codex read the hook sees a path of; its writing tools are the notes gate's business
+        if not (tool.lower().startswith(('read', 'view'))):
+            return None
+        value = tool_input.get('file_path')
+        if not isinstance(value, str) or not value:
+            value = tool_input.get('path')
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        operations = notes_operations(registration)
+        target = Path(value)
+        if not target.is_absolute():
+            base = Path(hook.get('cwd')) if isinstance(hook.get('cwd'), str) and hook.get('cwd') else None
+            if base is None:
+                return None
+            target = base / target
+        target = target.resolve()
+        relative = target.relative_to(operations).as_posix()
+    except (KeyError, TypeError, OSError, RuntimeError, ValueError):
+        return None
+    if target.exists():
+        return None
+    try:
+        path = operations / MOVED_FILES
+        if not safe_path(path) or not path.is_file():
+            return None
+        with path.open('rb') as stream:
+            raw = stream.read(MOVED_FILES_BYTES + 1)
+        if len(raw) > MOVED_FILES_BYTES:
+            return None
+        document = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    moves = (document.get('moves') if isinstance(document, dict)
+             and type(document.get('schema_version')) is int and document['schema_version'] == 1 else None)
+    def relative_path(value):
+        return (isinstance(value, str) and bool(value) and '\\' not in value and not Path(value).is_absolute()
+                and all(part not in ('', '.', '..') for part in value.split('/')))
+    if (not isinstance(moves, list) or any(not isinstance(move, dict) or not relative_path(move.get('from'))
+                                           or not relative_path(move.get('to')) for move in moves)):
+        return None
+    for move in moves:
+        if move['from'] != relative:
+            continue
+        to = move['to']
+        try:
+            moved = (operations / to).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if operations not in moved.parents:
+            return None
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                       'permissionDecisionReason': f"This file moved to {moved}; read it there."}}
+    return None
+
+
+def notes_flare(registration_path, runtime, reports):
+    """Start detached reporters; the native hook never waits on service requests or inherits their output pipes."""
+    for report in reports:
+        try:
+            from qorqut_system import processes  # loaded for a report only, so other actions do not wait for it
+            processes.start_in_background(
+                [sys.executable, '-I', str(Path(__file__).resolve()), '--registration', str(registration_path),
+                 '--runtime', runtime, '--notes-flare', json.dumps(report, ensure_ascii=False)],
+                outlive_caller=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True)
+        except Exception:
+            pass
+
+
+def notes_flare_main(registration_path, payload, *, post=checkpoint_post):
+    """Post once in the detached helper; any service or credential failure ends only the helper."""
+    try:
+        if not safe_path(registration_path) or registration_path.stat().st_size > REGISTRATION_BYTES:
+            return
+        registration = json.loads(registration_path.read_text())
+        if registration_path != Path(registration['workspace']) / '.qorqut/registration.json':
+            return
+        report = json.loads(payload)
+        post(registration, report, route='/api/agent/attention-hook', timeout=NOTES_FLARE_TIMEOUT)
+    except Exception:
+        pass
+
+
 def record(hook, registration_path, runtime, *, now=None):
     now=time.time() if now is None else now
     event=hook.get('hook_event_name')
@@ -678,18 +1037,35 @@ def record(hook, registration_path, runtime, *, now=None):
                 if turn is not None:
                     write_state(turn_path, turn)
         output={}
+        reports=()
         feedback=directory/(session_id+'.feedback.json')
         work_at=None
         if safe_path(feedback) and feedback.is_file() and feedback.stat().st_size<4096:
             work_at=json.loads(feedback.read_text()).get('work_updated_at')
+        # The note tools own every file under a project's notes folder: a raw write is refused naming the
+        # note tool or the work folder to use instead, and a finished shell command is scanned for the files
+        # it wrote. A read of a file the owner moved away is sent to where it is now. Best effort, exactly as
+        # the other gates are: a fault enforces nothing.
+        try:
+            notes_tool_id = tool_id or hook.get('tool_call_id') or hook.get('call_id')
+            output,reports=notes_enforcement(hook,registration,previous,value,session_id,notes_tool_id,now=now)
+        except Exception:
+            output,reports={},()
+        if not output:
+            try:
+                output=moved_file_redirect(hook,registration,runtime) or {}
+            except Exception:
+                output={}
         # Completion checks own this reminder. Preserve the old throttled soft
         # hint only for runtimes whose checkpoint protocol is off.
         policy = agentic_policy(registration_path)
-        if policy.activity_reminder_due(checkpoint_enabled=checkpoint_enabled, event=event, state=state,
+        if not output and policy.activity_reminder_due(checkpoint_enabled=checkpoint_enabled, event=event, state=state,
                 now=now, reminder_at=value['reminder_at'], work_at=work_at):
             value['reminder_at']=now
             output={'hookSpecificOutput':{'hookEventName':event,'additionalContext':policy.from_prepared(registration_path).render('activity-reminder')}}
         write_state(path,value)
+    if reports:
+        notes_flare(registration_path,runtime,reports)
     if checkpoint_enabled and owner and event == 'Stop':
         native = hook if runtime == 'codex' else {**hook, 'turn_id':value['checkpoint'].get('turn_id')}
         output = checkpoint_stop(native, registration, path, value)
@@ -918,7 +1294,11 @@ def main():
     parser.add_argument('--runtime',choices=('claude-code','codex'),required=True)
     parser.add_argument('--connector-gate',action='store_true')
     parser.add_argument('--skill-gate',action='store_true')
+    parser.add_argument('--notes-flare')
     args=parser.parse_args()
+    if args.notes_flare:
+        notes_flare_main(args.registration, args.notes_flare)
+        return
     if args.connector_gate:
         connector_main(args.registration)
         return
@@ -932,6 +1312,11 @@ def main():
         if len(raw)>4 * 1024 * 1024: raise ValueError('oversized hook')
         hook=json.loads(raw)
         output=record(hook,args.registration,args.runtime)
+        specific=output.get('hookSpecificOutput') if isinstance(output,dict) else None
+        if isinstance(specific,dict) and specific.get('permissionDecision')=='deny':
+            # A refusal outranks a pending background delivery, which stays for the next event.
+            emit_attention(hook,args.registration,args.runtime,output,sys.stdout,deadline=deadline)
+            return
         try:
             from qorqut.bootstrap.activity_context import emit
         except ImportError:
