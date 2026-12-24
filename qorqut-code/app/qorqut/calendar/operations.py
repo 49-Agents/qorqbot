@@ -7,20 +7,41 @@ import json
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
-from qorqut_operations.application.plans import PlanBuilder, schema
+from qorqut_operations.application.plans import IDENTITY, PlanBuilder, schema, timestamp
+from qorqut_operations.tasks import links as task_links
+from qorqut_operations.tasks.lookup import TaskLookup
 from qorqut.agents.worker_access import is_worker
 from qorqut_system import private_files
 
 from . import invite
+from .providers import Provider
 
 CAPABILITY = "manage_calendar"
 READS = ("calendar_calendars_list", "calendar_events_list", "calendar_event_get")
 WRITES = ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")
 # The direct tools the invite Signoff stands in for, by the change they make (``calendar_event_respond`` never counts).
 DELIVERS = {tool: action for action, tool in invite.TOOLS.items()}
+# What a change result with guests on it says about them, by what the provider declares. False: it certainly tells nobody.
+NOTE = ("This calendar connection only saves guests on the event. It sent them nothing: "
+        "give them the details yourself, with the owner's approval.")
+# None: it cannot say (a Fastmail calendar may be synced with Google, which emails guests, or schedule by email itself).
+UNCONFIRMED = ("Not confirmed whether the guests were told. This calendar connection does not report it, and the calendar "
+               "behind it usually emails guests itself (a calendar synced with Google sends Google's invitations, updates "
+               "and cancellations). Assume they were told and send no second invitation. Do not tell the owner they were "
+               "or were not sent anything until you have seen a record of it (the guests' replies on the event, or the "
+               "calendar's notices in the owner's mailbox); until then, say it is not confirmed.")
+# A provider that reports each guest's delivery (Fastmail, RFC 6638) is believed over its static declaration.
+DELIVERY_FAILED = ("Fastmail could not deliver the invitation to the guests marked failed; tell the owner and do not say "
+                   "they were invited.")
+DELIVERY_PENDING = ("Fastmail has not confirmed delivery to the guests marked pending or unknown; read the event again "
+                    "before telling the owner they were invited.")
+# Fastmail schedules a cancellation itself, but it reads delivery from the stored event, which a deletion removes.
+CANCELLATION = ("Fastmail sends the cancellation itself but does not report it for a deleted event; tell the owner it is "
+                "not confirmed.")
 TEXT = {"type": "string", "maxLength": 4000}
 ID = {"type": "string", "minLength": 1, "maxLength": 2000}
 ADDRESS = {"type": "string", "format": "email", "maxLength": 254}
@@ -43,14 +64,16 @@ TARGET = {"connection_id": ID, "calendar_id": ID}
 EVENT = {**TARGET, "event_id": ID}
 VERSION = {**EVENT, "revision": ID}
 # The held tool carries one of three shapes; what each one needs and what it does not take is checked in ``shape``.
-INVITE = schema({**TARGET, "action": {"enum": list(invite.ACTIONS)}, **FIELDS, "organizer": ADDRESS,
+INVITE = {**schema({**TARGET, "action": {"enum": list(invite.ACTIONS)}, **FIELDS, "organizer": ADDRESS, "task": IDENTITY,
                  "event_id": ID, "revision": ID, "changes": {**schema(FIELDS), "minProperties": 1}},
-                (*TARGET, "action"))
+                (*TARGET, "action")),
+          "allOf": [{"if": {"properties": {"action": {"const": "create"}}, "required": ["action"]},
+                     "then": {"required": ["task"]}}]}
 # Per action: the fields it needs, and the fields that belong to another action of the same tool.
 SHAPES = {
     "create": (("title", "start", "end"), ("event_id", "revision", "changes")),
-    "edit": (("event_id", "revision", "changes"), (*FIELDS, "organizer")),
-    "cancel": (("event_id", "revision"), (*FIELDS, "organizer", "changes")),
+    "edit": (("event_id", "revision"), (*FIELDS, "organizer")),
+    "cancel": (("event_id", "revision"), (*FIELDS, "organizer", "changes", "task")),
 }
 SCHEMAS = {
     READS[0]: schema(),
@@ -58,8 +81,9 @@ SCHEMAS = {
                      "cursor": ID, "limit": {"type": "integer", "minimum": 1, "maximum": 200}},
                     (*TARGET, "start", "end")),
     READS[2]: schema(EVENT, EVENT),
-    WRITES[0]: schema({**TARGET, **FIELDS, "organizer": ADDRESS}, (*TARGET, "title", "start", "end")),
-    WRITES[1]: schema({**VERSION, "changes": {**schema(FIELDS), "minProperties": 1}}, (*VERSION, "changes")),
+    WRITES[0]: schema({**TARGET, **FIELDS, "organizer": ADDRESS, "task": IDENTITY}, (*TARGET, "title", "start", "end", "task")),
+    WRITES[1]: {**schema({**VERSION, "task": IDENTITY, "changes": {**schema(FIELDS), "minProperties": 1}}, VERSION),
+                "anyOf": [{"required": ["task"]}, {"required": ["changes"]}]},
     WRITES[2]: schema(VERSION, VERSION),
     WRITES[3]: schema({**VERSION, "response": {"enum": ["accepted", "declined", "tentative"]},
                       "attendee": ADDRESS}, (*VERSION, "response", "attendee")),
@@ -70,13 +94,15 @@ SCHEMAS = {
 class CalendarOperations:
     def __init__(self, runtime, *, config=None, transport=None, providers=None, connections=None, sends_invitations=None):
         """``providers`` maps a connection ``provider`` name to its adapter class: the selected extensions' calendar
-        providers (``google``, ``fastmail``). A name no selected extension supplies is ``provider_unavailable``.
-        ``connections`` maps a provider name to a function returning the connections that extension holds itself (the
-        Google key), as ``{connection_id: config}``; an entry of the same name in ``calendar.json`` wins."""
+        providers (``google``, ``fastmail``). A name no selected extension supplies, or one whose extension is not ready, is
+        ``provider_unavailable``. ``connections`` maps a provider name to a function returning the connections that
+        extension holds itself (the Google key), as ``{connection_id: config}``; an entry of the same name in
+        ``calendar.json`` wins."""
         self.runtime, self.config_override, self.transport = runtime, config, transport
-        self.providers = dict(providers or {})
-        self.connections = dict(connections or {})
-        self.sends_invitations = dict(sends_invitations or {})
+        # Kept as given, not copied: a selection's maps are read at each use, so an extension that is not ready gives nothing.
+        self.providers = providers if providers is not None else {}
+        self.connections = connections if connections is not None else {}
+        self.sends_invitations = sends_invitations if sends_invitations is not None else {}
         self.outcomes = {}
         self.lock = threading.Lock()
 
@@ -112,11 +138,11 @@ class CalendarOperations:
     def register(self):
         descriptions = {
             READS[0]: "List connected calendars and organizer addresses. Credentials are never returned.",
-            READS[1]: "Read current events in a date range from one calendar, including recurring occurrences and invitation response status.",
-            READS[2]: "Read one current event, including its revision. Use a series_id to read a recurring master before editing the series.",
-            WRITES[0]: "Create an event immediately. Whether guests are told depends on the calendar connection: the result's invitations field says if this connection sent them. Supports recurrence, popup reminders, and Google Meet on Google events. A Google event with guests is held for the owner: call calendar_event_invite.",
-            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Guests hear of the change only when the result's invitations field says this connection sent it. Use a master ID to edit the whole series. A Google event with guests is held for the owner: call calendar_event_invite.",
-            WRITES[2]: "Delete an event immediately. Guests hear of the cancellation only when the result's invitations field says this connection sent it. A master ID deletes the series. A Google event with guests is held for the owner: call calendar_event_invite.",
+            READS[1]: "Read current events in a date range from one calendar, including recurring occurrences and invitation response status. A linked event shows its Task.",
+            READS[2]: "Read one current event, including its revision. A linked event shows its Task. Use a series_id to read a recurring master before editing the series.",
+            WRITES[0]: "Create an event immediately. The required task is the Task id for this event: reading the event later shows its Task, so the Task's decisions and facts are at hand. Supports recurrence, popup reminders, and Google Meet on Google events. An event with guests other than the owner is held for the owner: call calendar_event_invite.",
+            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Optional task replaces the linked Task; a task-only update reads the event but does not change it at the provider. Use a master ID to edit the whole series. A change to an event that has guests other than the owner is held for the owner: call calendar_event_invite.",
+            WRITES[2]: "Delete an event immediately. A master ID deletes the series. Deleting an event that has guests other than the owner is held for the owner: call calendar_event_invite.",
             WRITES[3]: "Accept, decline or tentatively respond to an invitation as a configured attendee; the provider sends the RSVP.",
         }
         for name in (*READS, *WRITES):
@@ -131,7 +157,7 @@ class CalendarOperations:
                 descriptor = OperationDescriptor(name, SCHEMAS[name], effect_kind="compound",
                     prepare=lambda c, a, o, u, op=name: self.prepare(c, a, o, u, op),
                     external=self.external, apply=self.apply,
-                    validate_targets=lambda c, p, u: self.access(c, u),
+                    validate_targets=self.validate_targets,
                     replay_validator=lambda c, a, r, u: self.access(c, u), **common)
             self.runtime.registry.register(descriptor)
         # The one held tool (owner ruling 7): a change that tells other people about an event is proposed to the owner
@@ -141,11 +167,15 @@ class CalendarOperations:
             invite.INVITE, SCHEMAS[invite.INVITE], effect_kind="compound", supports_signoff=True,
             scope_kinds={"global"}, exposure={"mcp"}, global_capability=CAPABILITY, default_mode="signoff",
             resolve_namespace=lambda c, a: "global",
-            description=("Create, change or cancel an event that invites other people. The owner approves the exact "
-                         "event, time and people first; nothing is sent to anyone before that. A change that invites "
-                         "nobody else belongs to the direct calendar tools."),
+            description=("Create, change or cancel an event that invites other people, on any calendar connection. The "
+                         "owner approves the exact event, time and people first; nothing is sent to anyone before that. "
+                         "After approval the result's invitations field says whether the guests were told: sent true "
+                         "means the provider sent it; sent null means it is not confirmed (read its note). A change that "
+                         "invites nobody else belongs to the direct calendar tools. On create, task is the required Task "
+                         "id: reading the event later shows its Task, so the Task's decisions and facts are at hand. On "
+                         "edit, optional task replaces the linked Task alongside event changes."),
             prepare=self.prepare_invite, apply=self.apply_invite,
-            validate_targets=lambda c, p, u: self.access(c, u),
+            validate_targets=self.validate_targets,
             replay_validator=lambda c, a, r, u: self.access(c, u)))
         return self
 
@@ -187,6 +217,70 @@ class CalendarOperations:
             raise DomainError("provider_unavailable", f"The {label} calendar provider is not installed on this host")
         return provider(connection_id, config, transport=self.transport)
 
+    def task(self, ctx, identity, uow):
+        """Find and authorize the Task in its own scope using the ordinary Task lookup and reference reader."""
+        tasks = SimpleNamespace(application=self.runtime.application)
+        identity, places = TaskLookup(tasks).find(ctx, uow, identity)
+        if not places:
+            raise DomainError("not_found", "Task does not exist or is unavailable")
+        try:
+            return task_links.resolve(tasks, ctx, {"project_id": places[0]["project_id"], "task_id": identity}, uow)
+        except DomainError as error:
+            if error.code in task_links.HIDDEN:
+                raise DomainError("not_found", "Task does not exist or is unavailable") from None
+            raise
+
+    def validate_targets(self, ctx, plan, uow):
+        self.access(ctx, uow)
+        if "task" in plan.arguments:
+            self.task(ctx, plan.arguments["task"], uow)
+
+    def annotate(self, ctx, args, result, uow, operation):
+        if operation == READS[0]:
+            return result
+        events = result["events"] if operation == READS[1] else [result["event"]]
+        tasks = {}
+        for event in events:
+            event_id = event.get("id") or event.get("event_id") or args.get("event_id")
+            identities = tuple(dict.fromkeys(identity for identity in (event_id, event.get("series_id")) if identity))
+            row = None
+            for identity in identities:
+                row = uow.connection.execute(
+                    "SELECT task_id FROM calendar_event_tasks WHERE connection_id=? AND calendar_id=? AND event_id=?",
+                    (args["connection_id"], args["calendar_id"], identity)).fetchone()
+                if row:
+                    break
+            if row:
+                identity = row["task_id"]
+                if identity not in tasks:
+                    try:
+                        task = self.task(ctx, identity, uow)
+                        tasks[identity] = {"id": task["id"], "title": task["title"]}
+                    except DomainError as error:
+                        if error.code != "not_found":
+                            raise
+                        tasks[identity] = {"id": identity}
+                event["task"] = tasks[identity]
+        return result
+
+    def link(self, ctx, args, operation, result, uow):
+        if operation == WRITES[2]:
+            uow.connection.execute("DELETE FROM calendar_event_tasks WHERE connection_id=? AND calendar_id=? AND event_id=?",
+                                   (args["connection_id"], args["calendar_id"], args["event_id"]))
+        elif operation in (WRITES[0], WRITES[1]) and "task" in args:
+            task = self.task(ctx, args["task"], uow)
+            event = result.get("event", {})
+            event_id = (event.get("id") or event.get("event_id")) if operation == WRITES[0] else args["event_id"]
+            if not event_id:
+                raise DomainError("calendar_provider_error", "Calendar provider returned no event id")
+            uow.connection.execute(
+                "INSERT INTO calendar_event_tasks(connection_id,calendar_id,event_id,task_id,created_by,created_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(connection_id,calendar_id,event_id) DO UPDATE SET "
+                "task_id=excluded.task_id,created_by=excluded.created_by,created_at=excluded.created_at",
+                (args["connection_id"], args["calendar_id"], event_id, task["id"], ctx.principal_id, timestamp()))
+            if operation == WRITES[1] and "changes" not in args:
+                event["task"] = {"id": task["id"], "title": task["title"]}
+
     def read(self, ctx, args, uow, operation):
         self.access(ctx, uow)
         if operation == READS[0]:
@@ -200,8 +294,10 @@ class CalendarOperations:
             return {"calendars": calendars, "errors": errors, "configured": bool(self.config())}
         with self.provider(args["connection_id"]) as provider:
             if operation == READS[1]:
-                return provider.events(plain(args))
-            return {"event": provider.get(args["calendar_id"], args["event_id"])}
+                result = provider.events(plain(args))
+            else:
+                result = {"event": provider.get(args["calendar_id"], args["event_id"])}
+        return self.annotate(ctx, args, result, uow, operation)
 
     def read_outside(self, ctx, args, operation):
         """The same reads as ``read``: the access check alone inside a database unit, then every provider call after it.
@@ -223,12 +319,19 @@ class CalendarOperations:
             return {"calendars": calendars, "errors": errors, "configured": bool(config)}
         with self.provider(args["connection_id"], config) as provider:
             if operation == READS[1]:
-                return provider.events(plain(args))
-            return {"event": provider.get(args["calendar_id"], args["event_id"])}
+                result = provider.events(plain(args))
+            else:
+                result = {"event": provider.get(args["calendar_id"], args["event_id"])}
+        with self.runtime.database.read() as uow:
+            self.access(ctx, uow)
+            return self.annotate(ctx, args, result, uow, operation)
 
     def prepare(self, ctx, args, options, uow, operation):
         self.access(ctx, uow)
-        self.held_change(ctx, operation, args)
+        if "task" in args:
+            self.task(ctx, args["task"], uow)
+        if operation != WRITES[1] or "changes" in args:
+            self.held_change(ctx, operation, args)
         # Reuse the native request key for the provider's create identity.
         key = hashlib.sha256(f"{ctx.principal_id}:{options.idempotency_key}".encode()).hexdigest()
         builder = PlanBuilder(ctx, operation, args, "Calendar change")
@@ -237,13 +340,24 @@ class CalendarOperations:
 
     def external(self, ctx, plan):
         with self.lock, self.provider(plan.arguments["connection_id"]) as provider:
-            result = provider.mutate(plan.operation_name,
-                {**plain(plan.arguments), "request_key": plan.preview["resources"][0]["resource_id"]})
-            self.outcomes[plan.payload_hash] = self.invitation_result(plan.operation_name, plan.arguments, result)
+            args = plain(plan.arguments)
+            if plan.operation_name == WRITES[1] and "changes" not in args:
+                event = provider.get(args["calendar_id"], args["event_id"])
+                if event.get("revision") != args["revision"]:
+                    raise DomainError("revision_conflict", "Read the event again before changing it")
+                result = {"event": event}
+            else:
+                mutation = {name: value for name, value in args.items() if name != "task"}
+                result = provider.mutate(plan.operation_name,
+                    {**mutation, "request_key": plan.preview["resources"][0]["resource_id"]})
+                result = self.invitation_result(plan.operation_name, plan.arguments, result)
+            self.outcomes[plan.payload_hash] = result
 
     def apply(self, ctx, plan, uow):
         self.access(ctx, uow)
-        return self.outcomes.pop(plan.payload_hash)
+        result = self.outcomes.pop(plan.payload_hash)
+        self.link(ctx, plan.arguments, plan.operation_name, result, uow)
+        return result
 
     def invitation_result(self, operation, args, result):
         """Add the provider's invitation behavior to a calendar change result when it applies."""
@@ -253,32 +367,74 @@ class CalendarOperations:
         attendees = invite.people(result.get("event", {}).get("attendees"))
         if operation != "calendar_event_delete" and not invite.others(attendees, invite.addresses(config)):
             return result
-        sent = self.sends_invitations.get(config.get("provider"), False)
-        invitations = {"sent": sent}
-        if not sent:
-            invitations["note"] = ("This calendar connection only saves guests on the event. It sent them nothing: "
-                                   "give them the details yourself, with the owner's approval.")
+        # A provider absent from the map says nothing: None, never "sent nothing".
+        sent = self.sends_invitations.get(config.get("provider"))
+        if operation == "calendar_event_delete" and sent is None:
+            return {**result, "invitations": {"sent": None, "note": CANCELLATION}}
+        # What the provider reported per guest beats what it declares: a Fastmail-own calendar records each delivery.
+        guests = self.reported_guests(result, invite.addresses(config))
+        if guests:
+            if set(guests.values()) == {"sent"}:
+                return {**result, "invitations": {"sent": True}}
+            failed = "failed" in guests.values()
+            return {**result, "invitations": {"sent": False if failed else None, "guests": guests,
+                                              "note": DELIVERY_FAILED if failed else DELIVERY_PENDING}}
+        if sent is None:
+            invitations = {"sent": None, "note": UNCONFIRMED}
+        else:
+            invitations = {"sent": sent}
+            if not sent:
+                invitations["note"] = NOTE
         return {**result, "invitations": invitations}
 
+    @staticmethod
+    def reported_guests(result, own):
+        """Each other-than-owner attendee's reported ``delivery``, or nothing when the provider reported none."""
+        rows = result.get("event", {}).get("attendees") or ()
+        return {str(row.get("email", "")).strip().lower(): row["delivery"]
+                for row in rows if isinstance(row, dict) and row.get("delivery")
+                and str(row.get("email", "")).strip().lower() not in own}
+
     # -- the invite Signoff (owner ruling 7) ------------------------------------------------------------------------
+    def refuses(self, provider):
+        """Whether this provider can refuse a guest-facing change at all (the base answers None, so it never does).
+
+        No network work for a provider that cannot refuse: it is neither asked nor opened to ask."""
+        question = getattr(type(provider), "guest_changes", None)
+        return question is not None and question is not Provider.guest_changes
+
     def held_change(self, ctx, operation, args):
         """Refuse an agent's change that tells other people about an event: that change belongs to the held tool.
 
-        The owner's own dashboard actions are never held, a provider without the rule runs as it does today, and
+        The owner's own dashboard actions are never held, a connection with no provider has no held rule either, and
         ``calendar_event_respond`` never counts. The event's current attendees are read from the provider, because who is
-        on the event decides it, not only who this call names."""
+        on the event decides it, not only who this call names. A calendar whose guests another provider invites (Fastmail
+        syncing a Google calendar) refuses the change before any Signoff: it is made on that other connection."""
         action = DELIVERS.get(operation)
         if action is None or ctx.principal_kind != "agent":
             return
         config = self.config().get(args["connection_id"])
         if not invite.held(config):
             return
-        current = None
-        if action != "create":
+        own, current, elsewhere = invite.addresses(config), None, None
+        if action == "create":
+            if not invite.invites(action, args, current, own):
+                return
+            provider = self.provider(args["connection_id"])
+            if self.refuses(provider):
+                with provider:
+                    elsewhere = provider.guest_changes(args["calendar_id"])
+        else:
+            # One connection decides both facts: who is on the event now, and whether this calendar invites at all.
             with self.provider(args["connection_id"]) as provider:
                 current = provider.get(args["calendar_id"], args["event_id"])
-        if invite.invites(action, args, current, invite.addresses(config)):
-            raise DomainError("invite_signoff_required", invite.HELD)
+                if not invite.invites(action, args, current, own):
+                    return
+                if self.refuses(provider):
+                    elsewhere = provider.guest_changes(args["calendar_id"])
+        if elsewhere:
+            raise DomainError("calendar_guests_elsewhere", elsewhere)
+        raise DomainError("invite_signoff_required", invite.HELD)
 
     def invite_shape(self, action, args):
         """One held tool, three shapes: say plainly what this action needs and what belongs to another one."""
@@ -290,6 +446,8 @@ class CalendarOperations:
         if extra:
             raise DomainError("validation_error",
                               f"A calendar_event_invite {action} takes no {', '.join(extra)}")
+        if action == "edit" and "changes" not in args and "task" not in args:
+            raise DomainError("validation_error", "A calendar_event_invite edit needs changes")
 
     def prepare_invite(self, ctx, args, options, uow):
         """Stage the exact change the owner decides on, with the card he decides it from."""
@@ -301,11 +459,28 @@ class CalendarOperations:
         if not invite.held(config):
             raise DomainError("no_invitation", invite.NOT_HELD.format(tool=invite.TOOLS[action]))
         self.invite_shape(action, args)
-        own, current = invite.addresses(config), None
-        if action != "create":
+        if "task" in args:
+            self.task(ctx, args["task"], uow)
+        if action == "edit" and "changes" not in args:
+            raise DomainError("no_invitation", invite.ALONE.format(tool=invite.TOOLS[action]))
+        own, current, elsewhere = invite.addresses(config), None, None
+        if action == "create":
+            invited = invite.invites(action, args, current, own)
+            if invited:
+                provider = self.provider(args["connection_id"])
+                if self.refuses(provider):
+                    with provider:
+                        elsewhere = provider.guest_changes(args["calendar_id"])
+        else:
+            # The same connection that reads the current event says whether this calendar invites its guests itself.
             with self.provider(args["connection_id"]) as provider:
                 current = provider.get(args["calendar_id"], args["event_id"])
-        if not invite.invites(action, args, current, own):
+                invited = invite.invites(action, args, current, own)
+                if invited and self.refuses(provider):
+                    elsewhere = provider.guest_changes(args["calendar_id"])
+        if elsewhere:
+            raise DomainError("calendar_guests_elsewhere", elsewhere)
+        if not invited:
             raise DomainError("no_invitation", invite.ALONE.format(tool=invite.TOOLS[action]))
         key = hashlib.sha256(f"{ctx.principal_id}:{options.idempotency_key}".encode()).hexdigest()
         builder = PlanBuilder(ctx, invite.INVITE, args, invite.TITLES[action])
@@ -329,4 +504,6 @@ class CalendarOperations:
         operation, mutation = invite.mutation(args["action"], args)
         with self.lock, self.provider(args["connection_id"]) as provider:
             result = provider.mutate(operation, {**mutation, "request_key": key})
-            return self.invitation_result(operation, args, result)
+            result = self.invitation_result(operation, args, result)
+            self.link(ctx, args, operation, result, uow)
+            return result

@@ -56,11 +56,11 @@ test('a word in backticks in the note is shown as inline code, and the note stay
   assert.doesNotMatch(html, /`|<img/);
 });
 
-test('no set-up step for kind none, and sign-in and pairing say they are not available yet', () => {
+test('no set-up step for kind none, and sign-in says it is not available yet', () => {
   const none = entry('ready', {setup: {kind: 'none', fields: []}});
   assert.deepEqual(cards.steps(none), []);
   assert.equal(cards.note(none), null);
-  for (const kind of ['sign-in', 'pairing']) {
+  for (const kind of ['sign-in']) {
     const item = entry('not_set_up', {setup: {kind, fields: []}});
     assert.deepEqual(cards.steps(item), []);
     assert.deepEqual(cards.note(item), {text: 'Setting this up from Qorqbot is not available yet.', tone: 'info'});
@@ -68,6 +68,110 @@ test('no set-up step for kind none, and sign-in and pairing say they are not ava
     assert.doesNotMatch(html, /data-ext-form|data-ext-action|<img|href=/);
     assert.match(html, /Not set up/);
   }
+});
+
+const paired = (status, extra = {}) => entry(status, {id: 'linked', name: 'Linked', summary: 'Paired by a code.',
+  setup: {kind: 'pairing', fields: []}, agents: [], ...extra});
+
+test('a pairing card is set up from its card: Link a phone, Cancel while setting up, Try again, Disconnect when ready', () => {
+  assert.deepEqual(cards.steps(paired('not_set_up')), [{kind: 'start', label: 'Link a phone'}]);
+  assert.deepEqual(cards.steps(paired('setting_up')), [{kind: 'cancel', label: 'Cancel', quiet: true}]);
+  assert.deepEqual(cards.steps(paired('needs_attention', {note: 'The code expired.'})), [{kind: 'start', label: 'Try again'}]);
+  assert.deepEqual(cards.steps(paired('ready')), [{kind: 'disconnect', label: 'Disconnect', quiet: true}]);
+  for (const status of ['unsupported', 'not_installed']) assert.deepEqual(cards.steps(paired(status)), []);
+  // The server decides whether set-up can work, and nothing is offered while a change waits for the restart.
+  assert.deepEqual(cards.steps(paired('not_set_up', {can_set_up: false})), []);
+  assert.deepEqual(cards.steps(paired('ready', {restarting: true})), []);
+  // Each step is a request the card knows.
+  for (const step of ['not_set_up', 'setting_up', 'ready'].flatMap(status => cards.steps(paired(status))))
+    assert.equal(typeof cards.request[step.kind], 'function', step.kind);
+});
+
+test('a pairing card shows its note and never the sentence that set-up is not available', () => {
+  for (const status of ['not_set_up', 'setting_up', 'ready', 'needs_attention']) assert.equal(cards.note(paired(status)), null, status);
+  assert.deepEqual(cards.note(paired('not_set_up', {note: 'The code was not scanned in time.'})),
+    {text: 'The code was not scanned in time.', tone: 'info'});
+  assert.deepEqual(cards.note(paired('needs_attention', {note: 'Linking did not finish.'})), {text: 'Linking did not finish.', tone: 'warn'});
+  assert.deepEqual(cards.note(paired('setting_up', {note: 'Scan the code.'})), {text: 'Scan the code.', tone: 'warn'});
+  for (const status of ['not_set_up', 'setting_up', 'ready', 'needs_attention', 'unsupported'])
+    assert.doesNotMatch(cards.render(paired(status), {rows: true, esc}), /not available yet/, status);
+});
+
+test('a pairing card is drawn per status: the button, the code or the wait while setting up, and the word Linked when ready', () => {
+  const blob = 'blob:http://qorqbot.test/1234';
+  const notSetUp = cards.render(paired('not_set_up'), {rows: true, esc});
+  assert.match(notSetUp, /data-ext-action="start" data-cx-id="linked">Link a phone</);
+  assert.doesNotMatch(notSetUp, /<img|data-ext-pair|data-ext-linked|data-ext-form/);
+  // Setting up: the code once there is one, otherwise a short line; Cancel either way.
+  const waiting = cards.render(paired('setting_up'), {rows: true, esc});
+  assert.match(waiting, /data-ext-pair-wait>Waiting for the code…</);
+  assert.match(waiting, /data-ext-action="cancel"/);
+  assert.doesNotMatch(waiting, /<img/);
+  const shown = cards.render(paired('setting_up'), {rows: true, esc, image: blob});
+  assert.match(shown, new RegExp(`<img class="cx-pair-code" data-ext-pair-image="linked" src="${blob}" alt="Code to scan with your phone"`));
+  assert.doesNotMatch(shown, /Waiting for the code/);
+  assert.match(cards.render(paired('setting_up'), {esc, image: blob}), /^<article class="cx-card" data-cx-card="linked"[\s\S]*<img /);
+  // Only an object URL is ever put in the image; the code is never part of the entry.
+  assert.doesNotMatch(cards.render(paired('setting_up'), {rows: true, esc, image: 'https://example.com/x.png'}), /<img|example\.com/);
+  assert.doesNotMatch(cards.render(paired('setting_up'), {rows: true, esc, image: 'javascript:alert(1)'}), /<img|javascript/);
+  // Ready: the word Linked, the generic chip, Disconnect, and no image whatever the page still holds.
+  const ready = cards.render(paired('ready'), {rows: true, esc, image: blob});
+  assert.match(ready, /data-ext-linked>Linked</);
+  assert.match(ready, /<span class="cx-status" data-tone="ok">Ready<\/span>/);
+  assert.match(ready, /data-ext-action="disconnect"/);
+  assert.doesNotMatch(ready, /<img|Waiting for the code|Link a phone/);
+  // Needs attention: Try again and the note.
+  const failed = cards.render(paired('needs_attention', {note: 'The code expired.'}), {rows: true, esc, image: blob});
+  assert.match(failed, /data-ext-action="start" data-cx-id="linked">Try again</);
+  assert.match(failed, /The code expired\./);
+  assert.doesNotMatch(failed, /<img|data-ext-linked/);
+  // A card of another kind has none of it.
+  assert.doesNotMatch(cards.render(entry('setting_up'), {rows: true, esc, image: blob}), /data-ext-pair|<img/);
+  assert.equal(cards.linked(entry('ready')), null);
+  assert.equal(cards.linked(paired('setting_up')), null);
+  assert.equal(cards.linked(paired('ready')), 'Linked');
+});
+
+test('a pairing card reads its code and status again only while it is usable and setting up', () => {
+  assert.equal(cards.pairingPolls(paired('setting_up')), true);
+  for (const status of ['not_set_up', 'ready', 'needs_attention', 'unsupported', 'not_installed']) assert.equal(cards.pairingPolls(paired(status)), false, status);
+  assert.equal(cards.pairingPolls(paired('setting_up', {restarting: true})), false);
+  assert.equal(cards.pairingPolls(paired('setting_up', {can_set_up: false})), false);
+  assert.equal(cards.pairingPolls(paired('setting_up', {setup: null})), false);
+  for (const kind of ['key', 'sign-in', 'none']) assert.equal(cards.pairingPolls(entry('setting_up', {setup: {kind, fields: []}})), false, kind);
+  assert.equal(cards.PAIRING_EVERY, 5000);
+});
+
+test('a sign-in or pairing extension shows the first paragraph of its guide instead of the sentence that the step is not here yet', () => {
+  const intro = 'Ordubashy sets Google up when you ask him. You approve one card and sign in to Google yourself.';
+  const item = (status, extra = {}) => entry(status, {setup: {kind: 'sign-in', fields: [], guide_intro: intro}, ...extra});
+  assert.deepEqual(cards.note(item('not_set_up')), {text: intro, tone: 'info'});
+  assert.deepEqual(cards.note(item('setting_up')), {text: intro, tone: 'info'});
+  // a note of its own comes first, and a ready extension has none
+  assert.deepEqual(cards.note(item('needs_attention', {note: 'Google needs attention.'})), {text: 'Google needs attention.', tone: 'warn'});
+  assert.equal(cards.note(item('ready')), null);
+  assert.deepEqual(cards.note(entry('not_set_up', {setup: {kind: 'pairing', fields: [], guide_intro: 'Scan the code.'}})),
+    {text: 'Scan the code.', tone: 'info'});
+  // with no guide the old sentence stays; a key extension never shows one
+  assert.deepEqual(cards.note(entry('not_set_up', {setup: {kind: 'sign-in', fields: []}})),
+    {text: 'Setting this up from Qorqbot is not available yet.', tone: 'info'});
+  assert.equal(cards.note(entry('not_set_up', {setup: {kind: 'key', fields: [], guide_intro: intro}})), null);
+  const html = cards.render(item('not_set_up'), {rows: true, esc});
+  assert.match(html, /sign in to Google yourself/);
+  assert.doesNotMatch(html, /not available yet|data-ext-form/);
+});
+
+test('a sign-in extension without a key form offers Disconnect when ready or needing attention and Cancel while setting up', () => {
+  const item = status => entry(status, {setup: {kind: 'sign-in', fields: []}});
+  assert.deepEqual(cards.steps(item('not_set_up')), []);
+  assert.deepEqual(cards.steps(item('setting_up')), [{kind: 'cancel', label: 'Cancel', quiet: true}]);
+  assert.deepEqual(cards.steps(item('ready')), [{kind: 'disconnect', label: 'Disconnect', quiet: true}]);
+  assert.deepEqual(cards.steps(item('needs_attention')), [{kind: 'disconnect', label: 'Disconnect', quiet: true}]);
+  for (const status of ['unsupported', 'not_installed']) assert.deepEqual(cards.steps(item(status)), [], status);
+  assert.deepEqual(cards.steps(entry('ready', {setup: {kind: 'sign-in', fields: []}, can_set_up: false})), []);
+  const html = cards.render(item('ready'), {rows: true, esc});
+  assert.match(html, /data-ext-action="disconnect"/);
+  assert.doesNotMatch(html, /data-ext-form/);
 });
 
 test('the card is drawn from the entry: name, summary, status, the fields form and one switch per agent', () => {
@@ -92,10 +196,15 @@ test('the requests follow the shapes of qorqut.extension_connections', () => {
   assert.deepEqual(cards.request.start(), {action: 'start'});
   assert.deepEqual(cards.request.cancel(), {action: 'cancel'});
   assert.deepEqual(cards.request.disconnect(), {action: 'disconnect'});
+  assert.deepEqual(cards.request.refresh(), {action: 'refresh'});
   assert.deepEqual(cards.request.accept({token: 't'}), {action: 'accept', values: {token: 't'}});
   assert.deepEqual(cards.request.switch('agent-1', false), {action: 'switch', agent_id: 'agent-1', on: false});
   const shapes = read('../app/qorqut/extension_connections.py');
   for (const action of ['start', 'accept', 'cancel', 'disconnect', 'switch']) assert.ok(shapes.includes(`{"action": "${action}"`), action);
+});
+
+test('the server takes the action refresh, which the pairing card repeats while it is setting up', () => {
+  assert.match(read('../app/qorqut/extension_connections.py'), /ACTIONS = \([^)]*"refresh"/);
 });
 
 test('a downloadable extension offers the owner Install, Update and Remove from its offers, and shows the result', () => {
@@ -162,25 +271,83 @@ function drawPanel(source, connectors, options) {
   return container.child;
 }
 
+test('an entry that is not a contract entry draws no card on the Connections panel', async () => {
+  const other = {id: 'old', kind: 'extension', status: 'not_installed'};
+  for (const options of [{}, {rows: true}]) {
+    const drawn = drawPanel(read('js/connectors.js'), [other, entry('not_set_up')], options);
+    await new Promise(resolve => setImmediate(resolve));
+    const list = drawn.querySelector('[data-cx-list]').innerHTML;
+    assert.doesNotMatch(list, /data-cx-card="old"/);
+    assert.match(list, /data-cx-card="keyed"/);
+  }
+});
+
 test('with no contract extension the Connections panel draws exactly as before', async t => {
   let before;
   try { before = execFileSync('git', ['show', 'origin/dev:qorqut-code/dashboard/js/connectors.js'], {cwd: __dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}); }
   catch { t.skip('the version before is not available here'); return; }
-  const today = [
-    {id: 'openrouter', kind: 'extension', clients: ['claude-code', 'codex'], status: 'not_set_up'},
-    {id: 'whatsapp', kind: 'extension', clients: ['claude-code', 'codex'], status: 'not_installed'},
-  ];
+  // No extension is written into the screen by hand any more, so the old and the new panel draw the same chrome and no card.
+  const today = [];
   for (const options of [{}, {rows: true}, {rows: true, compact: true}]) {
     const [now, then] = [read('js/connectors.js'), before].map(source => drawPanel(source, today, options));
     await new Promise(resolve => setImmediate(resolve));
-    const list = root => root.querySelector('[data-cx-list]').innerHTML;
-    assert.ok(list(now).includes('data-cx-card="openrouter"') || list(now).includes('data-cx-id="openrouter"'), 'today\'s cards are drawn');
+    // The same markup; only the blank lines where the old key field and WhatsApp's link block were drawn are gone.
+    const flat = html => html.replace(/\s+/g, ' ');
+    const list = root => flat(root.querySelector('[data-cx-list]').innerHTML);
     assert.equal(list(now), list(then));
-    assert.equal(now.innerHTML, then.innerHTML);
+    assert.equal(flat(now.innerHTML), flat(then.innerHTML));
     assert.equal(now.className, then.className);
   }
   // The same panel with a contract extension adds its card after today's.
   const keyed = drawPanel(read('js/connectors.js'), [...today, entry('not_set_up')], {rows: true});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(keyed.querySelector('[data-cx-list]').innerHTML, /data-cx-contract/);
+});
+
+test('a pairing extension that lists its values takes them on the card before its code', () => {
+  const pairingFields = [{id: 'bot_token', label: 'Bot token from @BotFather', secret: true}];
+  const withFields = (status, extra = {}) => entry(status, {id: 'linked', name: 'Linked', summary: 'Paired by a code.',
+    setup: {kind: 'pairing', fields: pairingFields}, agents: [], ...extra});
+  // Not set up: the same form a key types into, opened by "Set up", and Link a phone for values given another way.
+  const notSetUp = withFields('not_set_up');
+  assert.deepEqual(cards.steps(notSetUp), [{kind: 'key', label: 'Set up'}, {kind: 'start', label: 'Link a phone', quiet: true}]);
+  // "Set up" opens the form (connectors.js), and Link a phone is the pairing request the card knows.
+  assert.equal(typeof cards.request['start'], 'function');
+  const html = cards.render(notSetUp, {rows: true, esc});
+  assert.match(html, /<form class="cx-key" data-ext-form="linked" hidden>/);
+  assert.match(html, /<input type="password" name="bot_token"/);
+  assert.match(html, /Bot token from @BotFather/);
+  assert.doesNotMatch(html, /data-ext-pair|<img/);
+  // Once the values are saved the card waits for the code and shows no form; ready and needs attention show none either.
+  assert.deepEqual(cards.steps(withFields('setting_up')), [{kind: 'cancel', label: 'Cancel', quiet: true}]);
+  for (const status of ['setting_up', 'ready', 'needs_attention']) {
+    assert.doesNotMatch(cards.render(withFields(status), {rows: true, esc, image: 'blob:http://qorqbot.test/1'}), /data-ext-form/, status);
+  }
+  // A pairing card without fields is drawn exactly as before.
+  assert.deepEqual(cards.steps(paired('not_set_up')), [{kind: 'start', label: 'Link a phone'}]);
+  assert.doesNotMatch(cards.render(paired('not_set_up'), {rows: true, esc}), /data-ext-form/);
+});
+
+test('a pairing that links shows one "Open in Telegram" link while it is setting up, and nothing else', () => {
+  const address = 'https://t.me/example_bot?start=abc123';
+  const withLink = (status, extra = {}) => paired(status, {...extra, setup: {kind: 'pairing', fields: [], link: address}});
+  const html = cards.render(withLink('setting_up'), {rows: true, esc});
+  assert.equal((html.match(/<a /g) || []).length, 1, html);
+  assert.match(html, /<a class="cx-pair-link" data-ext-pair-link="linked" href="https:\/\/t\.me\/example_bot\?start=abc123" target="_blank" rel="noopener noreferrer">Open in Telegram<\/a>/);
+  assert.match(html, /Open this link on the device that has Telegram and press Start\./);
+  // The address is in the link only: the line beside it says what to do, and no code is waited for.
+  assert.doesNotMatch(html, /data-ext-pair-wait/);
+  assert.doesNotMatch(html, new RegExp(`>${address.replace(/[.?/]/g, character => '\\' + character)}<`));
+  // Only the refresh answer carries it, so a card that is not setting up draws none.
+  for (const status of ['not_set_up', 'ready', 'needs_attention']) {
+    assert.doesNotMatch(cards.render(withLink(status), {rows: true, esc}), /cx-pair-link/, status);
+  }
+  // Only an http(s) address is ever made a link; anything else draws nothing at all.
+  for (const bad of ['javascript:alert(1)', 't.me/x', '', 'ftp://t.me/x']) {
+    const drawn = cards.render(paired('setting_up', {setup: {kind: 'pairing', fields: [], link: bad}}), {rows: true, esc});
+    assert.doesNotMatch(drawn, /cx-pair-link|href=/, bad);
+    assert.match(drawn, /data-ext-pair-wait/, bad);
+  }
+  // A card of another kind never draws it.
+  assert.doesNotMatch(cards.render(entry('setting_up', {setup: {kind: 'key', fields: [], link: address}}), {rows: true, esc}), /cx-pair-link/);
 });

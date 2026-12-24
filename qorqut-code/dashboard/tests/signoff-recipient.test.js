@@ -15,8 +15,8 @@ function load(){
   vm.createContext(box);
   vm.runInContext(grab('function sgAddressRecipient')+grab('function sgSignoffRecipient'),box);
   box.sgAddressRecipient=vm.runInContext('sgAddressRecipient',box);box.sgSignoffRecipient=vm.runInContext('sgSignoffRecipient',box);
-  for(const p of ['qorqut-code/extensions/whatsapp/qorqut_whatsapp/assets/whatsapp.js','qorqut-code/extensions/slack/qorqut_slack/assets/slack.js',
-    'extensions/qorqut-fastmail/qorqut_fastmail/assets/fastmail.js','qorqut-code/extensions/google/qorqut_google/assets/gmail.js'])vm.runInContext(read(p),box);
+  for(const p of ['qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/assets/whatsapp.js','qorqut-code/extensions/slack/code/qorqut_slack/assets/slack.js',
+    'qorqut-code/extensions/fastmail/code/qorqut_fastmail/assets/fastmail.js','qorqut-code/extensions/google/code/qorqut_google/assets/gmail.js'])vm.runInContext(read(p),box);
   return box;
 }
 const pv=(type,fields)=>({changes:[{kind:'structured',resource:{resource_type:type},fields:Object.entries(fields).map(([path,after])=>({path,after}))}]});
@@ -46,7 +46,8 @@ test('WhatsApp and Slack renderers return the name, the phone, or nothing',()=>{
 });
 test('Fastmail and Gmail renderers return the To addresses',()=>{
   const b=load();
-  for(const [op,type] of [['fastmail_reply','fastmail_account'],['email_send','fastmail_account'],['gmail_send','gmail_account'],['gmail_forward','gmail_account']]){
+  for(const [op,type] of [['fastmail_reply','fastmail_account'],['email_send','fastmail_account'],['gmail_send','gmail_account'],
+    ['gmail_forward','gmail_account'],['google_gmail_send','gmail_account'],['google_gmail_forward','gmail_account']]){
     const r=b.SG_MESSAGE_RENDERERS.get(op);assert.ok(r,op);
     assert.equal(r.recipient(pv(type,{from_address:'me@x.com',to:['ivor@example.com'],subject:'s',body:'b'})),'ivor@example.com');
     assert.equal(r.recipient(pv(type,{to:['Ivor <ivor@example.com>','b@x.com','c@x.com']})),'Ivor +2');

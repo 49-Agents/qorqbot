@@ -67,10 +67,12 @@ def contract_tools_in_effect(extensions, profile: AgentProfile, *, connection=No
     if in_effect is None:
         in_effect = extensions.in_effect(profile.agent_id, connection=connection, role=profile.data["role"]["id"])
     ids = {item[0] for item in in_effect}
+    # The tools an extension names in ``setup.tools`` are the coordinator's whatever its status, so that he can set it up himself.
+    set_up = extensions.open_setup_tools(profile.agent_id, connection=connection, role=profile.data["role"]["id"])
 
     def check(name):
         owner = extensions.extension_of(name)
-        return owner is None or owner in ids
+        return owner is None or owner in ids or name in set_up
     return check
 
 
@@ -292,8 +294,9 @@ class AgentConfigResolver:
         self.catalog = catalog or Catalog(database, paths.runtime, registry)
         # Trusted domain callbacks have signature validate(package: ArtifactPackage) -> None.
         self.plugin_handlers = dict(plugin_handlers or {})
-        # The installed extensions' native MCP connections, by the name a role declares in ``external_connections``.
-        self.native_connections = dict(native_connections or {})
+        # The installed extensions' native MCP connections, by the name a role declares in ``external_connections``. Kept as
+        # given, not copied: the selection's map is read at each use, so an extension that is not ready gives none.
+        self.native_connections = native_connections if native_connections is not None else {}
         # Installed explicitly after opening and verifying the managed layer.
         self.agentic_view = None
         # The installed extensions (``qorqut.extension_registry``), set by runtime composition; None composes none.
@@ -419,8 +422,10 @@ class AgentConfigResolver:
         if descriptor.name in MANAGING:
             return extensions is not None and extensions.in_use()
         owner = extensions.extension_of(descriptor.name) if extensions is not None else None
-        return owner is None or extensions.is_on(owner, context.principal_id, connection=uow.connection,
-                                                 role=basis.role["id"])
+        return (owner is None
+                or extensions.is_on(owner, context.principal_id, connection=uow.connection, role=basis.role["id"])
+                or descriptor.name in extensions.open_setup_tools(context.principal_id, connection=uow.connection,
+                                                                  role=basis.role["id"]))
 
     def plugin_declares(self, context: InvocationContext, basis: AgentPolicyBasis, descriptor, uow) -> bool:
         """The profile holds the descriptor's plugin grant and that pinned plugin package declares this tool."""

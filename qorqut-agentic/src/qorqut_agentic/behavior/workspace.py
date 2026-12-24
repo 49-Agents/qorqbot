@@ -3,12 +3,12 @@
 
 def documents(instructions, *, display_name, agent_id, software_boundary, extension_orientations,
               ordubashy, code_roots, delegate_operations, inbox_available, durable_delegation=False,
-              guidance="", rules="", context="", skills="", discovery="", work_loop=""):
+              guidance="", rules="", context="", skills="", work_loop=""):
     """The two files a client loads from the agent's folder.
 
     ``AGENTS.md`` is the one start file for both clients. It holds, in this order: the workspace text (identity, orientation,
     delegation, software boundary, code roots and the connection ``guidance``), the managed ``rules``, the startup
-    ``context``, the always-loaded ``skills``, the ``discovery`` section and, last, the ``work_loop``. ``CLAUDE.md`` is Claude Code's own opening
+    ``context``, the always-loaded ``skills`` and, last, the ``work_loop``. ``CLAUDE.md`` is Claude Code's own opening
     paragraph and the inbox guidance, and imports it."""
     inbox_guidance = instructions.render('workspace-inbox') if inbox_available else ""
     orientation = instructions.render('workspace-identity', DISPLAY_NAME=display_name, AGENT_ID=agent_id)
@@ -34,5 +34,5 @@ def documents(instructions, *, display_name, agent_id, software_boundary, extens
     workspace = instructions.render('workspace-agents') + delegation + '\n' + policy + '\n' + orientation + guidance
     return {
         'CLAUDE.md': (instructions.render('workspace-claude') + inbox_guidance).encode(),
-        'AGENTS.md': "\n\n".join(filter(None, (workspace, rules, context, skills, discovery, work_loop))).encode(),
+        'AGENTS.md': "\n\n".join(filter(None, (workspace, rules, context, skills, work_loop))).encode(),
     }

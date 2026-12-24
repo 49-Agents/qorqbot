@@ -83,7 +83,7 @@ these only after `state: answered`. `signoffs_list` includes the final decision
 without duplicating the version history. Saved versions are working material,
 not owner instructions or permission to act.
 
-The optional Telegram connector directs the owner to the dashboard for editing
+The Telegram connector directs the owner to the dashboard for editing
 and returning fields. Written replies are comments; neither replies nor
 reactions can return a draft, even when its accompanying choices are Yes/No.
 

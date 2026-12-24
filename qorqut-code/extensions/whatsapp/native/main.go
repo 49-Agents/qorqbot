@@ -128,7 +128,8 @@ func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSe
 	}
 	client := whatsmeow.NewClient(device, waLog.Noop)
 	client.InitialAutoReconnect = true
-	r := &receiver{ctx: ctx, index: idx, client: client, managedSend: managed.enabled(), fatal: make(chan error, 1)}
+	client.SetMediaHTTPClient(cappedMediaClient())
+	r := &receiver{ctx: ctx, index: idx, client: client, media: client, managedSend: managed.enabled(), fatal: make(chan error, 1)}
 	if enableSend {
 		r.writer = &textSender{index: idx, client: client}
 	}
@@ -163,7 +164,7 @@ func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSe
 		if err = os.Chmod(managed.socket, 0600); err != nil {
 			return err
 		}
-		managedServer := &http.Server{Handler: managedHandler(newManagedSender(managedSecret, &textSender{index: idx, client: client})),
+		managedServer := &http.Server{Handler: managedHandler(newManagedSender(managedSecret, &textSender{index: idx, client: client}, dataDir)),
 			ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second}
 		go func() { serverErrors <- managedServer.Serve(managedListener) }()
 		defer managedServer.Close()

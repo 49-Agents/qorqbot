@@ -23,7 +23,7 @@ PARAMETER = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 INDEX_PATHS = {"fastmail": "qorqut_fastmail/resources/index.json",
                "host": "app/qorqut/agentic/assets/index.json",
                "paper": "qorqut_paper/agentic-assets/index.json",
-               "telegram": "qorqut_telegram/resources/index.json",
+               "telegram": "qorqut_telegram/index.json",
                "whatsapp": "qorqut_whatsapp/index.json"}
 
 

@@ -24,7 +24,7 @@ async function fixture(run) {
       let release;
       window.transcribed = new Promise(resolve => { release = resolve; });
       window.finishTranscription = () => release({text: 'hello there'});
-      window.api = async url => url === '/root/connectors' ? {connectors: [{id: 'openrouter', status: 'connected'}]} : window.transcribed;
+      window.api = async url => url === '/root/connectors' ? {connectors: [{id: 'openrouter', kind: 'contract', status: 'ready'}]} : window.transcribed;
       Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => ({getTracks: () => [{stop() {}}]})}});
       window.MediaRecorder = class extends EventTarget {
         static isTypeSupported() { return true; }

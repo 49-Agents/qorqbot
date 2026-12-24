@@ -1,13 +1,17 @@
 """One proof that an outbound job contains the exact effect the installation owner approved."""
+from qorqut import retired_operations
 from qorqut_operations.contracts import ChangeSet, DomainError, canonical_hash, plain
 from qorqut_operations.storage.repositories import decode_row
 
 
 def approved_send_plan(job, args, operation, uow):
+    """The one applied Signoff the owner approved for ``job``. ``operation`` is the send's tool; the Signoff may be stored
+    under the name the tool had before it was renamed, so both names are looked for."""
     denied = DomainError('forbidden', 'This send job is not backed by an exact owner-approved Signoff')
+    stored = retired_operations.names(operation)
     rows = uow.connection.execute(
-        "SELECT * FROM signoffs WHERE operation_name=? AND state='applied' "
-        "AND json_extract(apply_result_json,'$.data.job_id')=?", (operation, job['id'])).fetchall()
+        "SELECT * FROM signoffs WHERE operation_name IN (" + ','.join('?' for _ in stored) + ") AND state='applied' "
+        "AND json_extract(apply_result_json,'$.data.job_id')=?", (*stored, job['id'])).fetchall()
     if len(rows) != 1:
         raise denied
     row = decode_row(rows[0])
@@ -20,7 +24,7 @@ def approved_send_plan(job, args, operation, uow):
     plan = ChangeSet.from_bytes(row['change_set'], expected_hash=row['payload_hash'])
     changes = [change for change in plan.changes if change.resource.resource_type == 'jobs'
                and change.resource.resource_id == job['id']]
-    if (len(changes) != 1 or plan.operation_name != operation
+    if (len(changes) != 1 or plan.operation_name not in stored
             or canonical_hash(plain(changes[0].values.get('arguments_json'))) != canonical_hash(plain(args))
             or changes[0].values.get('kind') != job['kind']):
         raise denied

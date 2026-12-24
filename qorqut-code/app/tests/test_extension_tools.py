@@ -733,7 +733,8 @@ class NothingNewTest(ToolsCase):
         found = self.registry()
         self.assertEqual((found.list(), found.in_use()), ([], False))
         self.assertEqual(self.resolver_check(found), (set(), set()))
-        self.assertEqual(connectors._contract_items(NS(extension_registry=found, database=self.rt.database)), ([], set()))
+        # The card entries alone, as a list.
+        self.assertEqual(connectors._contract_items(NS(extension_registry=found, database=self.rt.database)), [])
 
     def test_one_index_entry_gives_all_five_their_policy(self):
         from qorqut.extension_operations import MANAGING
@@ -742,7 +743,7 @@ class NothingNewTest(ToolsCase):
         self.assertEqual(self.resolver_check(found), (set(MANAGING), set(MANAGING)))
         [entry] = found.list()
         self.assertEqual((entry.id, entry.status), ("network", "not_installed"))
-        items, _ = connectors._contract_items(NS(extension_registry=found, database=self.rt.database, extension_tools=self.tools))
+        items = connectors._contract_items(NS(extension_registry=found, database=self.rt.database, extension_tools=self.tools))
         self.assertEqual([(item["id"], item["status"]) for item in items], [("network", "not_installed")])
 
 

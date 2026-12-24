@@ -1,0 +1,450 @@
+"""The ``fastmail_*`` operations: who may call them, what they read through the built-in engine, and how a change becomes an exact
+held plan and a queued job that names the account by the engine's own id.
+
+A real store, program registry, background authority and operation registry run the real ``FastmailOperations``; only the email
+engine is a fake. Nothing here sends mail or reaches a network."""
+import base64
+import contextlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from qorqut_operations.application.registry import OperationRegistry
+from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
+
+from qorqut.composition.catalog import add_extension_hooks
+from qorqut.extensions import Extension
+from qorqut.composition.policy import resolve_operation_policy
+
+from test_fastmail_support import (ACCOUNT, ADDRESS, CAPABILITIES, IDENTITY, JMAP, FakeEngine, FakeHost, agent_context, bare, message,
+                                   path, routes, runtime)
+
+from qorqut_fastmail import operations as ops
+from qorqut_fastmail.client import NOT_CONNECTED
+from qorqut_fastmail.extension import Fastmail, STATUSES, sending_policy
+from qorqut_fastmail.operations import CAPABILITY, PROGRAM, SENDING
+
+COMPOSE = {"account_id": ACCOUNT, "identity_id": "me", "from_address": ADDRESS, "to": ["friend@example.org"], "subject": "Hello",
+           "body": "Hi there"}
+READ_ARGS = {"fastmail_capabilities_get": {}, "fastmail_identities_list": {}, "fastmail_folders_list": {},
+             "fastmail_messages_search": {"q": "x"}, "fastmail_message_get": {"message_id": "m1"},
+             "fastmail_thread_get": {"thread_id": "t1"}, "fastmail_attachment_get": {"attachment_id": "a1", "message_id": "m1"},
+             "fastmail_receipt_get": {"request_id": "r1"}}
+MUTATION_ARGS = {
+    "fastmail_message_update": {"account_id": ACCOUNT, "message_id": "m1", "seen": True, "expected_state": "s1"},
+    "fastmail_message_delete": {"account_id": ACCOUNT, "message_id": "m1", "expected_state": "s1"},
+    "fastmail_folder_create": {"account_id": ACCOUNT, "name": "Receipts"},
+    "fastmail_folder_update": {"account_id": ACCOUNT, "folder_id": "F1", "name": "Bills", "expected_state": "f1"},
+    "fastmail_folder_delete": {"account_id": ACCOUNT, "folder_id": "F1", "expected_state": "f1"},
+    "fastmail_draft_create": dict(COMPOSE),
+    "fastmail_draft_update": {**COMPOSE, "message_id": "d1", "expected_state": "s2"},
+    "fastmail_send": dict(COMPOSE),
+    "fastmail_reply": {**COMPOSE, "reply_message_id": "m1"},
+    "fastmail_forward": {**COMPOSE, "forward_message_id": "m1"},
+    "fastmail_vacation_set": {"account_id": ACCOUNT, "vacation": {"isEnabled": True, "textBody": "Away"}},
+    "fastmail_masked_email_set": {"account_id": ACCOUNT, "masked_email": {"state": "enabled"}}}
+TOOLS = (*READ_ARGS, *MUTATION_ARGS)
+
+
+class Base(unittest.TestCase):
+    """The operations registered on a fake engine. ``database = True`` gives a class a real store, registries and authority."""
+    database = False
+
+    def setUp(self):
+        self.engine = FakeEngine(routes())
+        self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "actions": [*CAPABILITIES["actions"], "masked_email_set"]}
+        self.host = FakeHost(self.engine)
+        if self.database:
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            self.rt = runtime(Path(directory.name), self.host)
+        else:
+            self.rt = bare(self.host)
+        self.ops = self.rt.operations
+        self.real_access = self.ops.access
+        self.ops.access = lambda ctx, uow: None        # who may call is tested on its own, below
+
+    def uow(self):
+        return self.rt.database.read() if self.database else contextlib.nullcontext()
+
+    def context(self):
+        return agent_context(agent=self.rt.agent) if self.database else agent_context()
+
+    def read(self, name, args=None, ctx=None):
+        with self.uow() as uow:
+            return self.ops.read(name, ctx or self.context(), args if args is not None else READ_ARGS[name], uow)
+
+    def build(self, name, args=None, ctx=None):
+        with self.uow() as uow:
+            return self.ops.builder(name, ctx or self.context(), args if args is not None else MUTATION_ARGS[name], None, uow).build()
+
+
+class CatalogTests(Base):
+    def test_twenty_tools_all_named_fastmail_eight_reads_and_twelve_changes(self):
+        self.assertEqual((len(ops.READS), len(ops.MUTATIONS)), (8, 12))
+        self.assertEqual(len(set(TOOLS)), 20)
+        self.assertEqual(set(TOOLS), set(ops.READS) | set(ops.MUTATIONS))
+        self.assertTrue(all(name.startswith("fastmail_") for name in TOOLS))
+        self.assertEqual(SENDING, {"fastmail_send", "fastmail_reply", "fastmail_forward"})
+        self.assertEqual({entry.name for entry in ops.catalog_entries()}, set(TOOLS))
+
+    def test_descriptors_install_on_an_open_registry_that_declared_the_catalog_entries_first(self):
+        registry = OperationRegistry(ops.catalog_entries())
+        holder = SimpleNamespace(programs=SimpleNamespace(), registry=registry, application=SimpleNamespace())
+        ops.FastmailOperations(holder, object()).register(registry)
+
+        self.assertEqual({entry.name for entry in registry.entries()}, set(TOOLS))
+        for name in TOOLS:
+            descriptor = registry.get(name)
+            self.assertEqual(descriptor.scope_kinds, {"global"})
+            self.assertEqual(descriptor.global_capability, CAPABILITY)
+            self.assertEqual(descriptor.exposure, ops.EXPOSURE)
+            self.assertEqual(descriptor.supports_signoff, name in SENDING)
+            self.assertEqual(descriptor.effect_kind, "compound" if name in ops.MUTATIONS else "read")
+            self.assertEqual(descriptor.default_mode, "signoff" if name in SENDING else "allow")
+            self.assertEqual(descriptor.editable_fields, ("subject", "body") if name in SENDING else ())
+
+    def test_the_extension_declares_the_same_tools_and_the_members_the_contract_admits(self):
+        extension = Fastmail()
+        declared = {entry.name for contribution in extension.catalog() for entry in contribution.entries}
+        self.assertEqual(declared, set(TOOLS))
+        self.assertEqual(extension.global_capabilities(), ("manage_fastmail",))
+        self.assertEqual(sorted(extension.policy_rules()), sorted(SENDING))
+        self.assertEqual(sorted(extension.global_discovery_operations()), sorted(SENDING))
+        self.assertEqual(sorted(extension.signoff_outcomes()), sorted(SENDING))
+        self.assertEqual(extension.operation_guidance(), {})
+        self.assertEqual(extension.error_statuses(), STATUSES)
+        self.assertTrue(all(code.startswith("fastmail_") for code in STATUSES))
+        self.assertEqual({route.path[-1] for route in extension.owner_routes()},
+                         {"fastmail_capabilities_get", "fastmail_message_get", "fastmail_thread_get"})
+        # New mail comes from the engine's own arrival list: the extension has no arrival source of its own.
+        self.assertIs(Fastmail.mail_arrival_sources, Extension.mail_arrival_sources)
+        self.assertEqual(extension.mail_arrival_sources(), ())
+
+
+class PolicyTests(unittest.TestCase):
+    """A read-only agent is a profile whose per-tool settings deny the twelve changes: it may search and may not change anything."""
+
+    def registry(self):
+        extension = Fastmail()
+        registry = OperationRegistry(ops.catalog_entries())
+        add_extension_hooks(registry, capabilities=extension.global_capabilities(), policy_rules=extension.policy_rules(),
+                            operation_guidance=extension.operation_guidance(), global_discovery=extension.global_discovery_operations())
+        return registry
+
+    def mode(self, name, overrides, defaults=None, scope="global"):
+        return resolve_operation_policy(name, defaults or {}, overrides, self.registry(), role_id="ordubashy", scope=scope).mode
+
+    def test_a_read_only_agent_searches_and_cannot_change_anything(self):
+        overrides = {name: "deny" for name in ops.MUTATIONS}
+        for name in ops.READS:
+            self.assertNotEqual(self.mode(name, overrides), "deny", name)
+        for name in ops.MUTATIONS:
+            self.assertEqual(self.mode(name, overrides), "deny", name)
+
+    def test_without_those_settings_the_changes_are_allowed_and_the_sends_always_wait_for_the_owner(self):
+        for name in ops.MUTATIONS:
+            self.assertEqual(self.mode(name, {}), "signoff" if name in SENDING else "allow", name)
+        for name in SENDING:
+            self.assertEqual(self.mode(name, {name: "allow"}), "signoff", name)
+            self.assertEqual(self.mode(name, {name: "deny"}), "deny", name)
+            self.assertEqual(self.mode(name, {}, scope="project"), "deny", name)
+
+    def test_the_rule_is_the_extensions_own_and_a_deny_in_the_role_defaults_still_denies(self):
+        self.assertEqual(sending_policy("fastmail_send", {"fastmail_send": "deny"}, {}, None, role_id="ordubashy", scope="global",
+                                        resolve=None).mode, "deny")
+
+
+class AccessTests(Base):
+    database = True
+
+    """``access`` is the account gate with the Fastmail capability, so a profile alone is not enough."""
+
+    def check(self, ctx, *, coordinator=None, worker=False, profile=None):
+        profile = profile or SimpleNamespace(data={"role": {"id": "ordubashy"}, "status": "active"}, scope=SimpleNamespace(kind="ecosystem"))
+        self.rt.resolver = SimpleNamespace(profile=lambda principal, connection=None: (profile, None))
+        self.ops.runtime = self.rt
+        with self.rt.database.read() as uow, \
+                mock.patch("qorqut.management.ManagementService._coordinator", return_value=coordinator), \
+                mock.patch("qorqut.agents.worker_access.is_worker", return_value=worker):
+            return self.real_access(ctx, uow)
+
+    def refused(self, ctx, **kwargs):
+        with self.assertRaises(DomainError) as raised:
+            self.check(ctx, **kwargs)
+        self.assertEqual(raised.exception.code, "forbidden")
+
+    def test_the_configured_ordubashy_holding_the_capability_passes(self):
+        agent = new_id()
+        self.check(agent_context(agent=agent), coordinator=agent)
+
+    def test_a_granted_global_worker_passes_but_only_with_the_capability(self):
+        agent = new_id()
+        profile = SimpleNamespace(data={"role": {"id": "global-worker"}, "status": "active"}, scope=SimpleNamespace(kind="ecosystem"))
+        self.check(agent_context(agent=agent), worker=True, profile=profile)
+        self.refused(agent_context(capabilities=("read_global_context",), agent=agent), worker=True, profile=profile)
+
+    def test_the_capability_alone_does_not_make_an_agent_a_mail_proxy(self):
+        self.refused(agent_context(), coordinator=new_id(), worker=False)
+
+    def test_a_project_scoped_call_and_a_stranger_are_refused_and_the_owner_passes(self):
+        from qorqut_operations.contracts import InvocationContext, Principal
+        agent = new_id()
+        ctx = agent_context(agent=agent)
+        self.refused(SimpleNamespace(project_id=new_id(), global_capabilities=ctx.global_capabilities, principal=ctx.principal,
+                                     principal_kind="agent", principal_id=agent), coordinator=agent)
+        owner = InvocationContext(Principal(self.rt.owner, "human"), global_capabilities=frozenset({CAPABILITY}))
+        stranger = InvocationContext(Principal(new_id(), "human"), global_capabilities=frozenset({CAPABILITY}))
+        self.check(owner)
+        self.refused(stranger)
+
+    def test_a_person_cannot_propose_a_send(self):
+        from qorqut_operations.contracts import InvocationContext, Principal
+        owner = InvocationContext(Principal(self.rt.owner, "human"), global_capabilities=frozenset({CAPABILITY}))
+        self.ops.access = self.real_access
+        self.rt.resolver = SimpleNamespace(profile=lambda principal, connection=None: (None, None))
+        self.ops.runtime = self.rt
+        with self.rt.database.read() as uow, self.assertRaises(DomainError) as raised:
+            self.ops.builder("fastmail_send", owner, dict(COMPOSE), None, uow)
+        self.assertEqual(raised.exception.code, "forbidden")
+        self.assertIn("authorized agent", raised.exception.message)
+
+
+class NotConnectedTests(Base):
+    database = True
+
+    def test_every_tool_refuses_with_the_same_fixed_message_naming_the_way_to_connect(self):
+        self.host.connection_ = None
+        seen = set()
+        for name in TOOLS:
+            with self.assertRaises(DomainError) as raised:
+                (self.read if name in READ_ARGS else self.build)(name)
+            self.assertEqual(raised.exception.code, "operation_unavailable", name)
+            seen.add(raised.exception.message)
+        self.assertEqual(seen, {NOT_CONNECTED})
+        self.assertIn("extensions_setup", NOT_CONNECTED)
+        self.assertEqual(self.engine.calls, [])
+
+
+class ReadTests(Base):
+    def test_the_account_view_names_the_connected_account_by_the_engines_id(self):
+        result = self.read("fastmail_capabilities_get")
+        self.assertEqual(result["account_id"], ACCOUNT)
+        self.assertEqual(result["identities"], [IDENTITY])
+        self.assertNotEqual(result["account_id"], JMAP)
+
+    def test_a_search_proves_the_account_first_and_is_the_engines_answer(self):
+        self.assertEqual(self.read("fastmail_messages_search", {"q": "x", "limit": 3})["ids"], ["m1"])
+        self.assertEqual([call[:2] for call in self.engine.calls], [("GET", path("metadata")), ("GET", path("messages"))])
+        self.assertEqual(self.engine.calls[-1][2], {"q": "x", "limit": 3})
+        self.assertEqual(self.read("fastmail_folders_list")["state"], "f1")
+        self.assertEqual(self.read("fastmail_identities_list")["identities"], [IDENTITY])
+        self.assertEqual(self.read("fastmail_thread_get", {"thread_id": "t1", "limit": 5})["emailIds"], ["m1"])
+
+    def test_a_message_read_returns_words_not_markup_and_source_keeps_the_original(self):
+        html = "<html><body><div><p>Table for <b>two</b></p></div></body></html>"
+        self.engine.routes[("GET", path("messages/m1"))] = {"message": message("m1", body={"contentType": "HTML", "content": html}),
+                                                            "expected_state": "s1"}
+        text = self.read("fastmail_message_get", {"message_id": "m1"})
+        source = self.read("fastmail_message_get", {"message_id": "m1", "body_format": "source"})
+        self.assertEqual(text["message"]["body"]["content"], "Table for two")
+        self.assertEqual(text["expected_state"], "s1")
+        self.assertEqual(source["message"]["body"]["content"], html)
+
+    def test_an_engine_that_names_another_account_than_the_connected_one_is_refused(self):
+        self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "account_id": "fffffffffffffffff"}
+        for name in ("fastmail_capabilities_get", "fastmail_messages_search", "fastmail_message_get"):
+            with self.assertRaises(DomainError) as raised:
+                self.read(name)
+            self.assertEqual(raised.exception.code, "fastmail_account_mismatch", name)
+        self.assertEqual([call[1] for call in self.engine.calls if call[1] != path("metadata")], [])
+
+    def test_an_account_id_other_than_the_connected_one_is_refused_before_the_message_is_fetched(self):
+        with self.assertRaises(DomainError) as raised:
+            self.read("fastmail_message_get", {"message_id": "m1", "account_id": "fffffffffffffffff"})
+        self.assertEqual(raised.exception.code, "fastmail_account_mismatch")
+        self.assertNotIn(("GET", path("messages/m1")), [call[:2] for call in self.engine.calls])
+        self.assertEqual(self.read("fastmail_message_get", {"message_id": "m1", "account_id": ACCOUNT})["expected_state"], "s1")
+
+    def test_the_account_id_a_reference_made_before_the_conversion_names_still_opens_the_message(self):
+        self.assertEqual(self.read("fastmail_message_get", {"message_id": "m1", "account_id": JMAP})["expected_state"], "s1")
+
+    def test_an_engine_without_an_account_identity_is_refused(self):
+        self.engine.routes[("GET", path("metadata"))] = {"actions": []}
+        with self.assertRaises(DomainError) as raised:
+            self.read("fastmail_capabilities_get")
+        self.assertEqual(raised.exception.code, "external_result_invalid")
+
+    def test_an_attachment_range_comes_back_as_base64_with_the_next_offset(self):
+        self.engine.binary = {"content": b"hello", "headers": {"X-Attachment-Total": "12", "x-attachment-offset": "2"}}
+        result = self.read("fastmail_attachment_get", {"attachment_id": "a1", "message_id": "m1", "offset": 2, "limit": 5})
+        self.assertEqual(result, {"message_id": "m1", "attachment_id": "a1", "total": 12, "offset": 2, "next_offset": 7,
+                                  "content_base64": base64.b64encode(b"hello").decode()})
+
+    def test_an_attachment_range_that_does_not_fit_its_headers_is_refused(self):
+        for headers in ({"X-Attachment-Total": "3", "X-Attachment-Offset": "0"}, {"X-Attachment-Total": "9"},
+                        {"X-Attachment-Total": "9", "X-Attachment-Offset": "10"}, {"X-Attachment-Total": "x", "X-Attachment-Offset": "0"}):
+            self.engine.binary = {"content": b"hello", "headers": headers}
+            with self.assertRaises(DomainError) as raised:
+                self.read("fastmail_attachment_get")
+            self.assertEqual(raised.exception.code, "external_result_invalid")
+
+
+class ReceiptTests(Base):
+    database = True
+
+    def test_a_receipt_read_asks_the_engine_and_a_missing_receipt_with_no_job_is_not_found(self):
+        receipt = {"request_id": "r1", "state": "completed"}
+        self.engine.routes[("GET", path("actions/r1"))] = receipt
+        self.assertEqual(self.read("fastmail_receipt_get")["receipt"], receipt)
+        self.engine.routes[("GET", path("actions/r1"))] = DomainError("operation_not_found", "x")
+        with self.assertRaises(DomainError) as raised:
+            self.read("fastmail_receipt_get")
+        self.assertEqual(raised.exception.code, "not_found")
+
+    def test_an_engine_that_cannot_be_asked_now_still_reports_the_jobs_own_state(self):
+        self.engine.routes[("GET", path("metadata"))] = DomainError("fastmail_request_failed", "x", retryable=True)
+        with self.assertRaises(DomainError) as raised:
+            self.read("fastmail_receipt_get")                   # no job of that id: nothing to report instead
+        self.assertEqual(raised.exception.code, "operation_unavailable")
+
+
+class BuildTests(Base):
+    database = True
+
+    def test_a_search_and_a_send_proposal_go_through_the_engine_standing_in_for_fastmail(self):
+        self.assertEqual(self.read("fastmail_messages_search", {"q": "booking"})["ids"], ["m1"])
+        plan = self.build("fastmail_send")
+        self.assertEqual(plan.operation_name, "fastmail_send")
+        self.assertEqual(self.engine.posts(), [])           # a proposal posts nothing: only the owner's approval queues the job
+
+    def test_a_proposal_asks_the_account_view_once_and_an_approval_asks_it_fresh(self):
+        """prepare and validate_targets of one proposal share the engine's read unit, so its memo serves the second call;
+        the owner's approval runs in a write unit, whose memo is never used, so it asks the engine again."""
+        def metadata():
+            return len([call for call in self.engine.calls if call[:2] == ("GET", path("metadata"))])
+        for name in sorted(SENDING):
+            before = metadata()
+            with self.uow() as uow:
+                plan = self.ops.builder(name, self.context(), MUTATION_ARGS[name], None, uow).build()
+                self.ops.validate_targets(self.context(), plan, uow)
+            self.assertEqual(metadata() - before, 1, name)
+            before = metadata()
+            with self.rt.database.transaction() as uow:
+                self.ops.validate_targets(self.context(), plan, uow)
+            self.assertEqual(metadata() - before, 1, name)
+
+    def test_a_send_is_an_exact_plan_for_the_connected_account_with_one_queued_job(self):
+        plan = self.build("fastmail_send")
+        shown = plain(plan.preview)
+
+        self.assertEqual(plan.operation_name, "fastmail_send")
+        self.assertEqual(plain(plan.arguments), dict(COMPOSE))
+        self.assertEqual(shown["title"], "Send email")
+        (change,) = [item for item in shown["changes"] if item["kind"] == "structured"]
+        self.assertEqual(change["resource"]["resource_type"], "fastmail_account")
+        self.assertEqual(change["resource"]["resource_id"], ACCOUNT)
+        fields = {field["path"]: field["after"] for field in change["fields"]}
+        self.assertEqual((fields["from_address"], fields["to"], fields["subject"], fields["body"]),
+                         (ADDRESS, ["friend@example.org"], "Hello", "Hi there"))
+        self.assertEqual(shown["effects"], ["Approving queues this email for sending. Saving edits does not send it."])
+        (job,) = [item for item in plan.changes if item.resource.resource_type == "jobs"]
+        values = plain(job.values)
+        self.assertEqual(values["kind"], PROGRAM)
+        self.assertEqual(values["arguments_json"], {"scope": "global", "account_id": ACCOUNT, "operation": "fastmail_send", "arguments": dict(COMPOSE)})
+        self.assertEqual(values["definition_ref_json"]["fastmail_operation"], "fastmail_send")
+
+    def test_the_title_and_effects_carry_no_address_subject_or_body(self):
+        for name in ("fastmail_send", "fastmail_reply", "fastmail_forward", "fastmail_draft_create", "fastmail_message_update"):
+            shown = plain(self.build(name).preview)
+            text = json.dumps([shown["title"], shown["effects"]])
+            for secret in ("friend@example.org", "Hello", "Hi there", ADDRESS):
+                self.assertNotIn(secret, text, name)
+
+    def test_every_mutation_builds_and_its_job_names_the_engine_action(self):
+        for name in MUTATION_ARGS:
+            plan = self.build(name)
+            (job,) = [item for item in plan.changes if item.resource.resource_type == "jobs"]
+            self.assertEqual(plain(job.values)["arguments_json"]["operation"], name)
+            self.assertEqual(plan.operation_name, name)
+            self.assertEqual(plain(plan.arguments)["account_id"], ACCOUNT)
+
+    def test_a_reply_and_a_forward_cannot_be_the_same_message(self):
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_reply", {**COMPOSE, "reply_message_id": "m1", "forward_message_id": "m1"})
+        self.assertEqual(raised.exception.code, "validation_error")
+
+    def test_a_forward_freezes_the_source_message_and_shows_it_to_the_owner(self):
+        plan = self.build("fastmail_forward")
+        (job,) = [item for item in plan.changes if item.resource.resource_type == "jobs"]
+        source = {key: message("m1").get(key) for key in ("id", "from", "subject", "body", "attachments")}
+        self.assertEqual(plain(job.values)["arguments_json"]["source_digest"], canonical_hash(source))
+        effects = plain(plan.preview)["effects"]
+        self.assertTrue(effects[0].startswith("Source body:\n"))
+        self.assertIn("Table for two", effects[0])
+        self.assertEqual(effects[1], "Source attachments: None")
+
+    def test_a_forward_of_a_truncated_message_is_refused(self):
+        self.engine.routes[("GET", path("messages/m1"))] = {"message": message("m1", bodyTruncated=True), "expected_state": "s1"}
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_forward")
+        self.assertEqual(raised.exception.code, "invalid_plan")
+
+    def test_the_sender_must_be_an_identity_of_the_account_without_an_automatic_bcc_or_reply_to(self):
+        for args, code in (({**COMPOSE, "identity_id": "nobody"}, "fastmail_sender_identity_denied"),
+                           ({**COMPOSE, "from_address": "other@example.com"}, "fastmail_sender_identity_mismatch")):
+            with self.assertRaises(DomainError) as raised:
+                self.build("fastmail_send", args)
+            self.assertEqual(raised.exception.code, code)
+        for flag in ({"bcc": "boss@example.com"}, {"replyTo": "desk@example.com"}):
+            self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "identities": [{**IDENTITY, **flag}]}
+            with self.assertRaises(DomainError) as raised:
+                self.build("fastmail_send")
+            self.assertEqual(raised.exception.code, "fastmail_sender_identity_denied")
+
+    def test_an_account_that_does_not_advertise_the_action_is_refused(self):
+        self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "actions": ["message_update"]}
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_send")
+        self.assertEqual(raised.exception.code, "operation_unavailable")
+        self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "actions": [action for action in CAPABILITIES["actions"] if action != "vacation_set"]}
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_vacation_set")
+        self.assertEqual(raised.exception.code, "operation_unavailable")
+
+    def test_a_named_account_other_than_the_connected_one_is_refused_and_the_old_name_of_it_is_not(self):
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_send", {**COMPOSE, "account_id": "fffffffffffffffff"})
+        self.assertEqual(raised.exception.code, "fastmail_account_mismatch")
+        plan = self.build("fastmail_send", {**COMPOSE, "account_id": JMAP})
+        self.assertEqual(plain(plan.arguments)["account_id"], JMAP)       # what the owner reviewed stays as it was named
+
+    def test_a_mail_needs_a_one_line_subject_and_a_body(self):
+        for args in ({**COMPOSE, "subject": "a\nb"}, {**COMPOSE, "subject": "  "}, {**COMPOSE, "body": "  "}, {**COMPOSE, "body": "a\x00b"}):
+            with self.assertRaises(DomainError) as raised:
+                self.build("fastmail_send", args)
+            self.assertEqual(raised.exception.code, "validation_error")
+
+    def test_attachments_must_match_their_hash_and_the_size_limit(self):
+        good = base64.b64encode(b"data").decode()
+        import hashlib
+        item = {"filename": "a.txt", "content_base64": good, "content_type": "text/plain", "sha256": hashlib.sha256(b"data").hexdigest()}
+        self.build("fastmail_draft_create", {**COMPOSE, "attachments": [item]})
+        with self.assertRaises(DomainError) as raised:
+            self.build("fastmail_draft_create", {**COMPOSE, "attachments": [{**item, "sha256": "0" * 64}]})
+        self.assertEqual(raised.exception.code, "validation_error")
+
+    def test_the_tools_name_no_error_code_without_the_extensions_prefix_or_a_host_default(self):
+        host_wide = {"validation_error", "operation_unavailable", "provider_unavailable", "forbidden", "not_found", "invalid_plan",
+                     "external_result_invalid", "external_failed", "external_unconfirmed"}
+        source = (Path(ops.__file__)).read_text()
+        import re
+        codes = set(re.findall(r'DomainError\(\s*["\']([a-z_]+)["\']', source))
+        self.assertTrue(all(code.startswith("fastmail_") or code in host_wide for code in codes), codes - host_wide)
+
+
+if __name__ == "__main__":
+    unittest.main()

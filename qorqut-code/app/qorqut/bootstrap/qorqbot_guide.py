@@ -127,10 +127,11 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
     microphone beside Send, or Ctrl+Shift+Space, speak, and press again; the words appear in the message box to check
     before sending, and Escape discards a recording. It uses the owner's own OpenRouter account, which pays OpenRouter
-    for each recording (usually a fraction of a cent). The owner presses **Connect** on the OpenRouter card and signs
-    in or creates an account on OpenRouter's own page, or presses **Paste a key**. The key stays in a private file on
-    this computer and no agent can read it. Only what the owner records is sent, and only when they press the
-    microphone. Ordubashy can check whether it is connected with `openrouter_status`.
+    for each recording (usually a fraction of a cent). The owner presses **Sign in** on the OpenRouter card and signs
+    in or creates an account on OpenRouter's own page, or presses **Paste a key**. Ordubashy can also set it up with a
+    key the owner gives him. The key stays in a private file on this computer and no agent can read it. Only what the
+    owner records is sent, and only when they press the microphone. Once it is connected, Ordubashy can check it with
+    `openrouter_status`.
   - **treg** is the recommended toolkit for outside data: one key that reaches thousands of lookup tools (search
     results, keywords and backlinks, companies and contacts, social profiles, web pages). It is a Qorqbot extension, so
     its tools arrive through Qorqbot's own tools and work in Claude Code and Codex alike, for Ordubashy and general
@@ -142,10 +143,11 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     something (post, send, buy) are not available through Qorqbot.
   - **WhatsApp** lets Ordubashy read the owner's chats; sending always needs the owner's approval in a Signoff. It is
     linked to the owner's phone like WhatsApp on a second device. When the owner asks for it, Ordubashy runs
-    `whatsapp_setup` (`start`, then `status`) and asks the owner to open **Settings > Connections > WhatsApp** and scan
+    `extensions_setup` (`start`, then `status`) and asks the owner to open **Settings > Connections > WhatsApp** and scan
     the code there with their phone (WhatsApp > Settings > Linked devices > Link a device); the code is shown only on
-    that card, never in Chat. The owner can also press **Link phone** on the card. The rest finishes by itself: Ordubashy
-    gets a notice when WhatsApp is ready. If the card says it is not available, it cannot be linked on that computer.
+    that card, never in Chat. The owner can also press **Link a phone** on the card. The rest finishes by itself:
+    Ordubashy gets a notice when WhatsApp is ready, and **Disconnect** on the card unlinks it. If the card says it needs
+    attention because it cannot be linked on that computer, it cannot be linked there.
   - **Google** connects the owner's Gmail and Google Calendar to Qorqbot, so Ordubashy reads and searches their mail,
     tidies it (labels, archive, bin, drafts), is told when new mail arrives and reads and changes their calendar without
     the browser. Sending an email always needs the owner's approval in a Signoff. When the owner asks for it, Ordubashy
@@ -155,7 +157,8 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     shows the connected address and **Disconnect**; it has no Connect button, because set-up is Ordubashy's job.
   - **Slack** lets Ordubashy read and search the owner's Slack and send as the owner; every send needs approval in a
     Signoff, and new direct messages and mentions reach Ordubashy. When the owner asks for it, Ordubashy sets it up
-    himself in the agent browser (`slack_setup`); the owner copies and pastes nothing. The card shows its status.
+    himself in the agent browser and hands in the two tokens with `extensions_setup` (`give`); the owner copies and
+    pastes nothing. The card shows its status.
   - Gmail and Google Calendar are used through the Google connection once Ordubashy has set it up; other services such as
     Google Drive and Notion are used through the agent browser. Settings does not list or set up connectors from
     the owner's Claude account. If a Claude Code agent has one anyway, any connector action that changes something is

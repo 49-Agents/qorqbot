@@ -94,24 +94,35 @@ def _identity(assembly: Assembly) -> dict:
     return {"name": assembly.target.name, "version": assembly.target.version, "digest": assembly.target.digest}
 
 
-def _additions(before: CompiledTarget, after: CompiledTarget) -> dict:
-    """The added object names, grouped by SQLite object type. Anything removed or changed is a refusal, never a repair."""
+def _additions(before: CompiledTarget, after: CompiledTarget, changed=frozenset()) -> dict:
+    """The added object names, grouped by SQLite object type, and the changed ones it declares.
+
+    ``changed`` is the exact ``{(kind, name)}`` set of predecessor objects the transition may rewrite (a rebuild that keeps
+    every name and only changes the definitions, as the offline tables adoption does); every other change, and any removed
+    object, is a refusal, never a repair. A declared object that ends up unchanged is allowed, and only the ones that differ
+    are reported."""
     removed = sorted(before.objects.keys() - after.objects.keys())
-    changed = sorted(key for key in before.objects.keys() & after.objects.keys()
-                     if before.objects[key] != after.objects[key])
-    if removed or changed:
+    rewritten = sorted(key for key in before.objects.keys() & after.objects.keys()
+                       if before.objects[key] != after.objects[key])
+    allowed = set(changed)
+    unexpected = [key for key in rewritten if key not in allowed]
+    if removed or unexpected:
         raise DomainError("invalid_installation", "The selected host composition is not an additive extension of the "
-                          "predecessor schema; this transition never drops, alters or rewrites a predecessor object",
+                          "predecessor schema, nor the rewrite its transition declares; this transition never drops or "
+                          "alters a predecessor object it did not name",
                           details={"removed": [f"{kind} {name}" for kind, name in removed][:8],
-                                   "changed": [f"{kind} {name}" for kind, name in changed][:8]})
+                                   "changed": [f"{kind} {name}" for kind, name in unexpected][:8]})
     added = after.objects.keys() - before.objects.keys()
-    unexpected = sorted({kind for kind, _name in added} - set(SQLITE_TYPES))
-    if unexpected:
+    unsupported = sorted({kind for kind, _name in added} - set(SQLITE_TYPES))
+    if unsupported:
         raise DomainError("invalid_installation", "The selected host composition adds an unsupported schema object type",
-                          details={"types": unexpected})
-    return {"tables": [name for kind, name in sorted(added) if kind == "table"],
-            "indexes": [name for kind, name in sorted(added) if kind == "index"],
-            "triggers": [name for kind, name in sorted(added) if kind == "trigger"]}
+                          details={"types": unsupported})
+    additions = {"tables": [name for kind, name in sorted(added) if kind == "table"],
+                 "indexes": [name for kind, name in sorted(added) if kind == "index"],
+                 "triggers": [name for kind, name in sorted(added) if kind == "trigger"]}
+    if rewritten:
+        additions["changed"] = [f"{kind} {name}" for kind, name in rewritten]
+    return additions
 
 
 def _transition_for(extensions=NO_EXTENSIONS, *, tables) -> _Transition:
@@ -269,14 +280,17 @@ def apply_migration(paths: InstancePaths, plan, *, backup, extensions=NO_EXTENSI
 
 
 def _apply_transition(paths, transition, validated, *, backup, ownership=None, inside=None, readback=None, phases=None,
-                      trial=False):
+                      trial=False, before_transaction=None, after_transaction=None):
     """The one offline transition: recognise, check integrity, publish the backup, then the DDL and the identity in one
     ``BEGIN IMMEDIATE``, and a strict open after the commit.
 
     ``inside(connection)`` runs in the transaction after the DDL (the tables transition writes its record rows there).
     ``readback(source)`` composes the target assembly again from what the store records, given the open connection inside
     the transaction or the store's path after the commit: inside, its digest must be the target's, or the transaction
-    rolls back; after, the strict open uses it instead of the in-memory target. ``phases``, a dict, receives the seconds
+    rolls back; after, the strict open uses it instead of the in-memory target. ``before_transaction(connection)`` runs
+    after the backup and before ``BEGIN IMMEDIATE``, and ``after_transaction(connection)`` after the commit, for the
+    connection settings a rebuild needs (SQLite ignores a change of ``foreign_keys`` made inside a transaction, and a
+    rebuild copies rows whose order would violate the enabled references). ``phases``, a dict, receives the seconds
     each phase took. With ``trial`` the statements and ``inside`` first run in a transaction that is rolled back, before
     the integrity scan and the copy, so statements that do not fit the rows cost no copy (``_try_additions``).
     ``backup`` is the copy's path, or a callable asked for it when the copy is due that may answer None: no copy is then
@@ -327,6 +341,8 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
                                   details={**(exc.details or {}), "step": COPY_STEP}) from exc
             phase("backup")
             _verify_ownership(owner)
+            if before_transaction is not None:
+                before_transaction(connection)
             connection.execute("BEGIN IMMEDIATE")
             try:
                 _verify_ownership(owner)
@@ -343,6 +359,8 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
                     raise DomainError("unsupported_schema", "The transition changed an application id or user version")
                 connection.commit()
                 phase("transaction")
+                if after_transaction is not None:
+                    after_transaction(connection)
             except BaseException:
                 connection.rollback()
                 raise
@@ -734,7 +752,7 @@ def tables_transition(selection, tables, rows):
         raise DomainError("invalid_configuration", "The tables need the explicit extension selection")
     by_owner = {item.owner: item for item in tables}
     tables_by_owner = dict(by_owner)
-    statements = [] if by_owner else [extension_tables.RECORD_DDL]
+    statements = [] if extension_tables.RECORD_OWNER in by_owner else [extension_tables.RECORD_DDL]
     for row in rows:
         contribution = extension_tables.contribution_of(row)
         earlier = by_owner.get(contribution.owner)

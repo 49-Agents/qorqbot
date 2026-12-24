@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import unittest
 
-from qorqut_operations.contracts import plain
+from qorqut_operations.contracts import new_id, plain
 
 from qorqut.composition.policy import EXPERIENCE_FILING, EXPERIENCE_READS, EXPERIENCE_WORK, resolve_operation_policy
 from qorqut.experience.operations import DESCRIPTIONS, slug_of
@@ -28,7 +28,18 @@ class ClassCase(ExperienceCase):
         return {'kind': 'agent_failure', 'class': 'inconsistent_recording', 'subject': 'all agents', 'text': text, **more}
 
     def file_point(self, text, ctx=None, **more):
-        return self.ok('experience_observation_file', self.point(text, **more), ctx=ctx or self.runtime.worker)
+        """Seed a historical agent filing, which the retired tool can no longer create."""
+        args = self.point(text, **more)
+        class_id = next((row['id'] for row in self.classes() if row['slug'] == args.get('class')), None)
+        with self.runtime.database.transaction() as uow:
+            clusters = uow.repository('experience_clusters')
+            if clusters.get('filed-by-agents') is None:
+                clusters.insert({'id': 'filed-by-agents', 'label': 'Filed by agents', 'description': '',
+                                 'created_by': self.worker, 'created_at': self.now.isoformat()})
+            uow.repository('experience_observations').insert({
+                'id': new_id(), 'cluster_id': 'filed-by-agents', 'kind': args['kind'], 'subject': args['subject'],
+                'text': text, 'class_id': class_id, 'created_by': (ctx or self.runtime.worker).principal_id,
+                'created_at': self.now.isoformat()})
 
     def classes(self):
         with self.runtime.database.read() as uow:
@@ -119,8 +130,7 @@ class AddTests(ClassCase):
             'definition': 'An agent went ahead on something that needed the owner\'s answer.', 'created_by': 'Overseer',
             'created_at': name['created_at'], 'observations': 0, 'observations_last_7_days': 0, 'observations_last_30_days': 0}})
         self.assertEqual((len(self.classes()), self.classes()[-1]['created_by']), (7, self.applier.principal_id))
-        data = self.file_point('The agent sent the mail before asking.', **{'class': 'owner_not_asked_first'})
-        self.assertEqual(data['filed']['class'], 'owner_not_asked_first')
+        self.file_point('The agent sent the mail before asking.', **{'class': 'owner_not_asked_first'})
         self.assertEqual(self.observations()[0]['class_id'], name['id'])
         listed = {item['slug']: item['observations'] for item in self.ok('experience_classes_list')['classes']}
         self.assertEqual((listed['owner_not_asked_first'], len(listed)), (1, 7))
@@ -212,67 +222,6 @@ class SubmitTests(ClassCase):
             return uow.connection.execute('SELECT count(*) FROM experience_clusters').fetchone()[0]
 
 
-class FileTests(ClassCase):
-    def test_left_out_the_class_is_taken_from_the_kind_and_the_events_are_optional(self):
-        # An agent that files as it always did, with no class and no events, is not refused by any role.
-        for ctx in (self.runtime.worker, self.runtime.coordinator, self.applier):
-            for kind in ('owner_complaint', 'agent_failure', 'tool_problem', 'tool_pattern', 'other'):
-                args = self.point(f'A {kind} point by {ctx.principal_id}.', kind=kind)
-                del args['class']
-                data = self.ok('experience_observation_file', args, ctx=ctx)
-                self.assertEqual(data['filed']['class'], kind if kind in KIND_CLASSES else None, kind)
-        rows = self.observations()
-        self.assertEqual(len(rows), 15)
-        for row in rows:
-            self.assertEqual((row['class_id'], json.loads(row['events_json'])), (KIND_CLASSES.get(row['kind']), []), row['kind'])
-        self.assertEqual(sorted({row['class_id'] for row in rows}, key=str), [None, 'agent_failure', 'owner_complaint', 'tool_problem'])
-        # A class that is given wins over the kind, and the kind is kept as it was filed.
-        self.file_point('Filed without events.')
-        self.file_point('Filed with events.', events=[EVENT, OTHER])
-        stored = {row['text']: row for row in self.observations()}
-        without, with_events = stored['Filed without events.'], stored['Filed with events.']
-        self.assertEqual((without['class_id'], json.loads(without['events_json'])), ('inconsistent_recording', []))
-        self.assertEqual((with_events['class_id'], json.loads(with_events['events_json'])), ('inconsistent_recording', [EVENT, OTHER]))
-        for events in (['abc'], [EVENT, EVENT]):
-            self.refusal('experience_observation_file', self.point('Bad events.', events=events), ctx=self.runtime.worker, says='events')
-        self.assertEqual(len(self.observations()), 17)
-
-    def test_an_unknown_class_is_refused_with_the_slugs_and_each_agent_is_told_what_it_can_do(self):
-        point = self.point('A point of no known class.', **{'class': 'nonsense'})
-        worker = self.refused('experience_observation_file', point, ctx=self.runtime.worker, says='No class has the slug "nonsense"')
-        applier = self.refused('experience_observation_file', point, ctx=self.applier, says='No class has the slug "nonsense"')
-        for message in (worker['message'], applier['message']):
-            for slug in SIX:
-                self.assertIn(slug, message)
-            self.assertIn('experience_class_add', message)
-        # Only the Learning Applier can add a class, and the refusal does not send another agent to a tool it cannot call.
-        self.assertIn('add a class with experience_class_add', applier['message'])
-        self.assertIn('Only the Learning Applier adds a class', worker['message'])
-        self.assertNotIn('add a class with experience_class_add', worker['message'])
-        self.assertEqual(self.observations(), [])
-        # Only a class that is named must exist: with none named, the kind decides.
-        args = {key: value for key, value in point.items() if key != 'class'}
-        self.assertEqual(self.ok('experience_observation_file', args, ctx=self.runtime.worker)['filed']['class'], 'agent_failure')
-        self.assertEqual(len(self.observations()), 1)
-        # A class the Learning Applier added is then accepted from any agent, and shown in the refusal.
-        self.ok('experience_class_add', {'label': 'Nonsense', 'definition': 'A made-up class for the test.'})
-        self.assertEqual(self.file_point('Now it exists.', **{'class': 'nonsense'})['filed']['class'], 'nonsense')
-
-    def test_a_rule_the_owner_gave_still_gets_its_card_with_a_class_given_or_taken_from_the_kind(self):
-        for text, given in (('Never send an email without a Signoff.', 'owner_complaint'),
-                            ('Always answer in the owner\'s language.', None), ('Ask before spending.', 'instruction_not_followed')):
-            args = self.point(text, kind='owner_complaint')
-            del args['class']
-            if given:
-                args['class'] = given
-            data = self.ok('experience_observation_file', args, ctx=self.runtime.worker)
-            self.assertEqual(data['owner_check']['state'], 'unchecked')
-        stored = {row['text']: row for row in self.observations()}
-        self.assertEqual([(row['kind'], row['class_id'], row['owner_check']) for _, row in sorted(stored.items())],
-                         [('owner_complaint', 'owner_complaint', 'unchecked'), ('owner_complaint', 'instruction_not_followed', 'unchecked'),
-                          ('owner_complaint', 'owner_complaint', 'unchecked')])
-
-
 class ReadTests(ClassCase):
     def test_a_cluster_and_a_proposal_show_each_observation_s_class_and_events_and_an_old_one_shows_none(self):
         run = self.start('extraction')
@@ -306,28 +255,21 @@ class ReadTests(ClassCase):
 
 class DescriptionTests(ClassCase):
     def test_the_tool_texts_say_what_a_class_is_and_when_to_add_one(self):
-        for name in ('experience_classes_list', 'experience_class_add', 'experience_observations_submit', 'experience_observation_file'):
+        for name in ('experience_classes_list', 'experience_class_add', 'experience_observations_submit'):
             text = DESCRIPTIONS[name]
             self.assertIn('a class says what kind of problem an observation is', text.lower(), name)
             self.assertIn('not a cluster', text, name)
             self.assertEqual(self.runtime.registry.get(name).description, text)
-        for slug in SIX:
-            self.assertIn(slug, DESCRIPTIONS['experience_observation_file'])
+        self.assertIn('Retired', DESCRIPTIONS['experience_observation_file'])
+        self.assertIn('flare_raise', DESCRIPTIONS['experience_observation_file'])
         self.assertIn('Add a class only when none of the existing ones fits', DESCRIPTIONS['experience_class_add'])
         self.assertIn('experience_class_add', DESCRIPTIONS['experience_observations_submit'])
         self.assertIn('Learning Applier only', DESCRIPTIONS['experience_classes_list'])
         self.assertIn('Learning Applier only', DESCRIPTIONS['experience_class_add'])
-        # The agent-filing text tells an agent that it does not add classes.
-        self.assertIn('You do not add classes', DESCRIPTIONS['experience_observation_file'])
-        self.assertIn('class is optional', DESCRIPTIONS['experience_observation_file'])
-        self.assertIn('taken from kind', DESCRIPTIONS['experience_observation_file'])
         schema = self.runtime.registry.get('experience_observations_submit').input_schema
         item = schema['properties']['observations']['items']
         self.assertEqual(sorted(set(item['required']) - {'text', 'kind', 'subject', 'evidence'}), ['class', 'events'])
-        # What an agent files itself needs neither: class is optional there, and events too.
-        filing = self.runtime.registry.get('experience_observation_file').input_schema
-        self.assertEqual(sorted(set(filing['required']) - {'scope'}), ['kind', 'subject', 'text'])
-        self.assertIn('class', filing['properties'])
+
 
 
 if __name__ == '__main__':

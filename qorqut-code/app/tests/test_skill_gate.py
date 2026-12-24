@@ -121,7 +121,7 @@ class MapTests(unittest.TestCase):
         ordubashy = {name for _, name in policy.skill_gate_map(space.root, "claude-code", loaded)}
         self.assertEqual(ordubashy, {"qorqut-role-browser-control"})
 
-    def test_the_start_file_leaves_out_of_its_list_the_skills_the_gate_treats_as_loaded(self):
+    def test_the_start_file_loads_the_always_loaded_skills_and_lists_no_other(self):
         loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS)
         files = {f".claude/skills/{name}/SKILL.md":
                  f"---\nname: {name}\ndescription: Work.\nread_for: Work of {name}\n---\nBody of {name}\n".encode()
@@ -134,9 +134,8 @@ class MapTests(unittest.TestCase):
             self.assertIn(f'<skill name="{name}"', parts["skills"])
         self.assertNotIn("qorqut-role-get-set-up", parts["skills"])
         self.assertNotIn("qorqut-role-browser-control", parts["skills"])
-        self.assertIn("read qorqut-role-browser-control.", parts["discovery"])
-        for name in loaded:
-            self.assertNotIn(f"read {name}.", parts["discovery"])
+        # The file lists no skill it does not load; the gate still names an unread one when its tool is called.
+        self.assertNotIn("discovery", parts)
 
 
 class GateTests(unittest.TestCase):

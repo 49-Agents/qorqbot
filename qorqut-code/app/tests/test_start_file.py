@@ -69,7 +69,7 @@ class StartFile(PreparationFixture):
         return preparation.build_projection(self.resolver, self.config, registration_id="reg-1",
                                             endpoint="http://127.0.0.1:1096", interpreter=sys.executable).files["AGENTS.md"].decode()
 
-    def test_ordubashys_agents_md_holds_the_rules_once_then_the_context_the_skills_and_the_discovery_list(self):
+    def test_ordubashys_agents_md_holds_the_rules_once_then_the_context_and_the_skills_and_lists_no_other_skill(self):
         core = self.instructions.render("ordubashy-core")
         self.data["mandatory_context"] = {"rendered": "", "instructions": "## Core Working Rules\n" + core, "context": FACTS}
         agents = self.agents()
@@ -80,14 +80,14 @@ class StartFile(PreparationFixture):
             self.assertIn(f'<skill name="{name}" path=".claude/skills/{name}/SKILL.md (Claude Code) or '
                           f'.agents/skills/{name}/SKILL.md (Codex)">', agents)
         self.assertEqual(agents.count(self.instructions.render("skills-header")), 1)
-        self.assertEqual(agents.count("# Skills to read first"), 1)
-        self.assertIn(f"- Reminders (`reminders_*`): read {ON_DEMAND}.", agents)
-        self.assertIn("- Work of qorqut-role-get-set-up: read qorqut-role-get-set-up.", agents)
+        # A skill that is not loaded in full is not listed either: each client lists the agent's skill folders itself.
+        self.assertNotIn("# Skills to read first", agents)
+        self.assertNotIn(f"read {ON_DEMAND}.", agents)
+        self.assertNotIn("read qorqut-role-get-set-up.", agents)
         self.assertNotIn(f"BODY of {ON_DEMAND}", agents)
         self.assertNotIn("BODY of qorqut-role-get-set-up", agents)
         self.assertNotIn("read role.", agents)
-        order = [agents.index(part) for part in ("Prepared Agent:", core, "# Qorqut Configuration c1",
-                                                 "# Always-loaded skills", "# Skills to read first")]
+        order = [agents.index(part) for part in ("Prepared Agent:", core, "# Qorqut Configuration c1", "# Always-loaded skills")]
         self.assertEqual(order, sorted(order))
 
     def test_a_workers_agents_md_holds_its_rules_and_context_and_no_coordinator_rules(self):
@@ -98,9 +98,9 @@ class StartFile(PreparationFixture):
         for part in ("# Always-loaded skills", "BODY of qorqut-role-owner-input", "Operational delegation",
                      self.instructions.render("workspace-global-coordination").strip()):
             self.assertNotIn(part, agents)
-        # What a worker does not load in full it is told to read before the work: every installed skill.
-        self.assertEqual(agents.count("# Skills to read first"), 1)
-        self.assertIn("read qorqut-role-owner-input.", agents)
+        # No skill is listed in the file: the client lists the worker's skill folders itself.
+        self.assertNotIn("# Skills to read first", agents)
+        self.assertNotIn("read qorqut-role-owner-input.", agents)
 
     def test_claude_md_imports_agents_md_and_holds_nothing_else_of_the_start_text(self):
         for role, coordinator in (("ordubashy", AGENT), ("worker", str(uuid4()))):
@@ -132,9 +132,8 @@ class StartFile(PreparationFixture):
                 agents = self.agents(role=role)
                 loop = role_workflow.work_loop(None, ordubashy=role == "ordubashy")
                 self.assertEqual(agents.count("# Work loop"), 1)
-                self.assertTrue(agents.endswith(loop), "the work loop is the last section, after the skill discovery list")
+                self.assertTrue(agents.endswith(loop), "the work loop is the last section")
                 self.assertEqual(agents.count(loop), 1)
-                self.assertLess(agents.index("# Skills to read first"), agents.index("# Work loop"))
                 # The rules hold no second copy: the fixture's rules and the managed ones carry no work loop section.
                 self.assertNotIn("Role Work Loop", agents)
                 flat = " ".join(agents.split())
@@ -165,49 +164,29 @@ class StartFile(PreparationFixture):
         self.assertIn("Your work loop is the last section of this file and applies from the start of every conversation.", agents)
         self.assertNotIn("/role", agents)
         self.assertNotIn("$role", agents)
-        self.assertIn("with the Skill tool in Claude Code, or by opening `.agents/skills/<name>/SKILL.md` in Codex", agents)
         for gone in ("startup-instructions", "startup-context", "startup-skills", "kept current by the session hook"):
             self.assertNotIn(gone, agents)
 
-    def test_while_the_owner_is_new_agents_md_carries_neither_the_line_nor_the_get_set_up_skill_and_does_not_list_it(self):
+    def test_agents_md_carries_neither_the_first_conversation_line_nor_the_get_set_up_skill(self):
         self.resolver.management = SimpleNamespace(first_conversation=lambda principal: "  " + FIRST + "  ")
         agents = self.agents()
         self.assertNotIn(FIRST, agents)
         self.assertNotIn("BODY of qorqut-role-get-set-up", agents)
         self.assertNotIn("read qorqut-role-get-set-up.", agents)
-        self.assertIn("read qorqut-role-reminders.", agents)
-        # Once the owner has written to him, the skill is listed like the others the start does not load.
+        # The same once the owner has written to him.
         self.resolver.management = SimpleNamespace(first_conversation=lambda principal: "")
         later = self.agents()
         self.assertNotIn(FIRST, later)
         self.assertNotIn("BODY of qorqut-role-get-set-up", later)
-        self.assertIn("read qorqut-role-get-set-up.", later)
+        self.assertNotIn("read qorqut-role-get-set-up.", later)
 
-    def test_skills_an_owner_added_by_hand_are_listed_after_the_managed_ones_each_once(self):
-        def add(directory, name, text):
-            folder = self.workspace / directory / name
-            folder.mkdir(parents=True)
-            (folder / "SKILL.md").write_bytes(text if isinstance(text, bytes) else text.encode())
-        mine = "---\nname: my-own\ndescription: Mine.\nread_for: Filing my receipts\n---\nBody\n"
-        add(".claude/skills", "my-own", mine)
-        add(".agents/skills", "my-own", mine.replace("Filing my receipts", "Another phrase"))
-        add(".agents/skills", "codex-only", "---\nname: codex-only\ndescription: Only for Codex. More text.\n---\n")
-        add(".claude/skills", "no-front-matter", "Just text.\n")
-        add(".claude/skills", "unreadable", b"\xff\xfe not text")
-        add(".claude/skills", "qorqut-removed-by-this-preparation", "---\nname: qorqut-removed\ndescription: Old.\n---\n")
-        (self.workspace / ".claude/skills/no-skill-file").mkdir()
+    def test_a_skill_an_owner_added_by_hand_is_not_listed_in_the_file(self):
+        folder = self.workspace / ".claude/skills" / "my-own"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("---\nname: my-own\ndescription: Mine.\nread_for: Filing my receipts\n---\nBody\n")
         agents = self.agents()
-        self.assertEqual(agents.count("read my-own."), 1)
-        self.assertEqual(agents.count("read codex-only."), 1)
-        self.assertIn("- Filing my receipts: read my-own.", agents)
-        self.assertIn("- Only for Codex: read codex-only.", agents)
-        for name in ("no-front-matter", "unreadable", "qorqut-removed-by-this-preparation", "no-skill-file"):
-            self.assertNotIn(name, agents.split("# Skills to read first")[1])
-        discovery = agents.split("# Skills to read first")[1]
-        self.assertLess(discovery.index(f"read {ON_DEMAND}."), discovery.index("read my-own."))
-        self.assertLess(discovery.index("read my-own."), discovery.index("read codex-only."))
-        # The same section as a managed skill's: one line each, and not a body.
-        self.assertNotIn("Body", agents.split("# Skills to read first")[1])
+        self.assertNotIn("my-own", agents)
+        self.assertNotIn("Filing my receipts", agents)
 
     def test_the_inbox_note_and_the_briefing_are_part_of_the_context(self):
         self.resolver.start_briefing = lambda principal, data: {"rendered": "## Startup inventory\nOpen work.", "compact": True}

@@ -16,7 +16,8 @@ contributions that went through both, so the composition and the record are buil
 The store keeps one row per extension that has tables in it, in the table ``extensiontables``. That table exists only once
 the first extension has its tables, and its name has no underscore, so no extension object can take it. Every place that
 opens the store reads it first with ``recorded`` and composes ``host_assembly(..., tables=recorded(...))``: without the
-table that is one query and today's composition, byte for byte. Its definition below is frozen, because it is part of
+table, and without the frozen storage of a retired extension (``retired_storage``), that is one query and today's composition,
+byte for byte. Its definition below is frozen, because it is part of
 every such store's identity; a row carries ``format`` so that what a row holds can change without it."""
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from qorqut_operations.storage.specs import TableSpec
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 from qorqut.extensions import EXTENSION_ID
+from . import retired_storage
 
 RECORD_TABLE = RECORD_OWNER = "extensiontables"
 RECORD_DDL = ("CREATE TABLE extensiontables (id TEXT PRIMARY KEY NOT NULL, version TEXT NOT NULL, "
@@ -374,7 +376,9 @@ def record_contribution():
 
 
 def recorded(source):
-    """The recorded contributions of a store: the record table, then one per extension in id order; ``()`` without it.
+    """The recorded contributions of a store: the frozen storage of each retired extension the store still carries
+    (``retired_storage``, in id order), then the record table and one contribution per extension in id order; ``()`` for a
+    store with neither. Both are found by the one query.
 
     ``source`` is an open connection to the store (read on it, as it is) or the store's path. A path is read as
     ``Database.open_existing`` reads it: a store that is a link, or crosses one, is refused the same way, and it is read
@@ -399,17 +403,56 @@ def recorded(source):
         connection.close()
 
 
-def _recorded(connection):
-    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (RECORD_TABLE,)).fetchone() is None:
+def unadopted(source):
+    """The ids of the retired extensions whose frozen storage a store still carries and whose tables its record does not
+    name yet (``retired_storage.carried``), in id order: a start may not make those tables anew; the extension's offline
+    adoption command must put them in the record first. Read as ``recorded`` reads a store, and ``()`` for a missing store."""
+    if isinstance(source, sqlite3.Connection):
+        return _unadopted(source)
+    path = Path(source).absolute()
+    if not os.path.lexists(path):
         return ()
-    contributions = [record_contribution()]
-    for row in connection.execute(f"SELECT id, version, contribution FROM {RECORD_TABLE} ORDER BY id").fetchall():
+    if not path.is_file() or any(item.is_symlink() for item in (path, *path.parents)):
+        raise DomainError("invalid_database", "Existing operational database is missing or crosses a symbolic link")
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        return _unadopted(connection)
+    except sqlite3.Error as exc:
+        raise DomainError("invalid_database", "Existing operational schema cannot be read") from exc
+    finally:
+        connection.close()
+
+
+def _record(connection):
+    """``(found, rows)``: the record table and marker tables the store has, and the record's ``(id, version, contribution)``
+    rows in id order, read by one query."""
+    names = (RECORD_TABLE, *retired_storage.MARKERS.values())
+    found = {row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + ", ".join("?" * len(names)) + ")", names)}
+    rows = (connection.execute(f"SELECT id, version, contribution FROM {RECORD_TABLE} ORDER BY id").fetchall()
+            if RECORD_TABLE in found else [])
+    return found, rows
+
+
+def _recorded(connection):
+    found, rows = _record(connection)
+    retired = retired_storage.contributions(retired_storage.carried(found, {row[0] for row in rows}))
+    if RECORD_TABLE not in found:
+        return retired
+    contributions = [*retired, record_contribution()]
+    for row in rows:
         try:
             contributions.append(contribution_of({"id": row[0], "version": row[1], "contribution": row[2]}))
         except DomainError as exc:
             raise DomainError("invalid_database", "The store's record of extension tables is refused: "
                               + exc.message) from None
     return tuple(contributions)
+
+
+def _unadopted(connection):
+    found, rows = _record(connection)
+    return retired_storage.carried(found, {row[0] for row in rows})
 
 
 def history(assembly):

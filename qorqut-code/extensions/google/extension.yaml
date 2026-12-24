@@ -1,0 +1,19 @@
+contract: 1
+id: google
+name: Google
+summary: Ordubashy reads and tidies your Gmail and works with your Google Calendar, through your own Google app. Sending an email always needs your approval.
+version: 1.0.0
+delivery: built-in
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+  extensions: [mail]
+code:
+  factory: qorqut_google.extension:create
+setup:
+  kind: sign-in
+  guide: instructions/setup.md
+  tools: [google_setup_start, google_setup]
+agents:
+  allowed: [ordubashy, global-worker]
+  on_after_setup: [ordubashy, global-worker]

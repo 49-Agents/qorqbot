@@ -17,3 +17,4 @@ ProtectHome=yes
 ReadOnlyPaths=/var/lib/qorqut-email
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+# The alert goes to the local Qorqbot service over TCP: keep the network namespace and address families open.

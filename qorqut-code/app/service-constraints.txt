@@ -18,3 +18,8 @@ tomli-w==1.2.0
 tzdata==2026.6
 
 # Outbound Telegram photo validation (static JPEG/PNG decoding only).
+Pillow==12.3.0
+
+# The Fastmail calendar adapter's iCalendar parser, and the time-zone package it needs (tzdata is pinned above).
+icalendar==7.3.0
+python-dateutil==4.0.0

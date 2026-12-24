@@ -82,26 +82,8 @@ class DiscoverySectionTests(unittest.TestCase):
         install(self.root, BROWSER, REMINDERS)
         self.assertEqual(section, self.section("claude-code"))
 
-    def test_the_section_from_a_preparation_s_files_is_the_section_from_the_folder(self):
-        install(self.root, BROWSER, REMINDERS, ENVIRONMENT)
-        files = {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("SKILL.md")}
-        files[".claude/skills/qorqut-plugin-resource/references/more.md"] = b"Not a skill file."
-        self.assertEqual(policy.render_discovery(catalog(), policy.unloaded_skills(policy.skills_in_files(files))),
-                         self.section())
-        self.assertEqual([name for name, _ in policy.skills_in_files(files)],
-                         ["qorqut-role-browser-control", "qorqut-role-environment", "qorqut-role-reminders"])
+    def test_empty_discovery_has_no_section(self):
         self.assertEqual(policy.render_discovery(catalog(), []), "")
-
-    def test_added_skills_are_the_unmanaged_folders_of_either_client_once_each(self):
-        mine = "---\nname: my-own\ndescription: Mine.\n---\n"
-        install(self.root, mine, "---\nname: qorqut-plugin-managed\ndescription: Managed.\n---\n")
-        install(self.root, mine.replace("my-own", "codex-only"), runtime="codex")
-        install(self.root, mine, runtime="codex")
-        (self.root / ".claude/skills/plain").mkdir()
-        (self.root / ".claude/skills/plain/SKILL.md").write_text("No front matter.")
-        self.assertEqual([name for name, _ in policy.added_skills(self.root)], ["my-own", "codex-only"])
-        self.assertEqual([name for name, _ in policy.added_skills(self.root, listed=("my-own",))], ["codex-only"])
-        self.assertEqual(policy.added_skills(self.root / "missing"), [])
 
     def test_a_skill_without_a_phrase_gets_its_description_and_nothing_is_left_out(self):
         plain = ("---\nname: qorqut-plugin-plain\ndescription: >-\n  Do the plain thing. A second sentence that "

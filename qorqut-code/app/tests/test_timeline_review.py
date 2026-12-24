@@ -361,6 +361,17 @@ class TimelineReviewTests(Fixture):
         self.assertEqual(filed.status, 'ok', filed.to_dict())
         self.assertEqual(self.rows('SELECT kind,item_id FROM timeline_entries'), [('fact', self.item['id'])])
 
+    def test_answer_accepts_a_question_id_prefix_and_keeps_state_checks(self):
+        pending = self.ask('Which currency?')
+        abbreviated = {'id': pending['id'][:8]}
+        refused = self.file_answer(abbreviated)
+        self.assertEqual((refused.error['code'], refused.error['message']),
+                         ('validation_error', 'The owner has not answered this question'))
+        self.respond(pending, selected_choices=['usd'])
+        filed = self.file_answer(abbreviated, 'Pay in dollars.')
+        self.assertEqual(filed.status, 'ok', filed.to_dict())
+        self.assertEqual(self.rows('SELECT kind,item_id FROM timeline_entries'), [('decision', self.item['id'])])
+
 
 if __name__ == '__main__':
     unittest.main()

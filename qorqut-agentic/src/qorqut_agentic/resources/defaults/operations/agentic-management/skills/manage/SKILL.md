@@ -13,18 +13,14 @@ credentials or plugin authority. Only plugins and user preferences are editable
 through these APIs; protected roles, operations and Overseer are not. This API
 boundary is not an OS sandbox.
 
-## File a rule, a correction or a lesson for review
+## Raise a flare for review
 
-Any agent files a point about how agents work with `experience_observation_file`:
-a rule or correction the owner gave, a lesson from a mistake, a tool that failed
-or misled. It is filed at once, and the filing agent does not work out which
-asset should change. A rule the owner gave (kind `owner_complaint`) also puts a
-card before the owner, by itself, to check its wording: the owner approves it,
-edits it (the owner's wording then replaces yours) or rejects it (it leaves the
-queue and the owner's note comes to you). Do not also ask the owner about it in
-chat, and follow the rule from then on. The Learning Applier's weekly review and
-application reads what was filed together with its own observations and files
-agentic layer delta proposals; the owner approves or rejects those.
+Any agent raises a flare at once with `flare_raise` for a rule or correction the
+owner gave, a lesson from a mistake, or a tool that failed or misled. Write nothing
+about the problem and propose nothing. Tag the Signoff, Task or other item the owner
+reacted to or that the problem is about in `items`, when there is one. Follow a rule
+the owner gave from the moment it is said. The Learning Applier reviews flares,
+then proposes agentic layer changes for the owner to approve or reject.
 
 ## Decide what a change needs
 

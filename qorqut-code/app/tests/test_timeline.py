@@ -12,7 +12,7 @@ from qorqut_operations.tasks.relocation import Relocation
 from qorqut_operations.timeline import state as timeline_state
 
 from qorqut.domains.tasks.relocation import HostRelocation
-from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_READ, Timeline
+from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_ANSWER, NO_GLOBAL_READ, Timeline
 
 from test_single_source import Fixture
 
@@ -361,7 +361,9 @@ class TimelineTests(Fixture):
     def test_filing_on_global_is_refused_with_advice_after_the_filer_check(self):
         change = [{'action': 'add', 'kind': 'decision', 'text': 'Reply in plain words.'}]
         self.refused(self.file(self.lead, self.global_item, change), NO_GLOBAL)
-        self.assertIn('experience_observation_file', NO_GLOBAL)
+        for text in (NO_GLOBAL, NO_GLOBAL_ANSWER):
+            self.assertIn('flare_raise', text)
+            self.assertNotIn('experience_observation_file', text)
         # Who is not the coordinator is told so first, whatever item the call names.
         self.assertEqual(self.code(self.file(self.worker, self.global_item, change)), 'forbidden')
         self.assertEqual(self.code(self.file(self.owner, self.global_item, change)), 'forbidden')

@@ -13,7 +13,7 @@ from qorqut_operations.storage.database import unit_memo
 
 from qorqut.calendar.operations import CAPABILITY, CalendarOperations
 
-from private_thread_runtime import build_runtime
+from private_thread_runtime import build_runtime, report_task
 
 
 class Provider:
@@ -41,6 +41,7 @@ class CalendarAccessTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.runtime = runtime = build_runtime(Path(directory.name))
         self.addCleanup(runtime.database.close)
+        report_task(runtime)
         runtime.registry = runtime.application.registry
         self.profile_reads = Counter()
         self.kept = []  # each unit's memo stays alive, so no two units share an id
@@ -74,7 +75,7 @@ class CalendarAccessTests(unittest.TestCase):
 
     def create(self, ctx):
         return self.call(ctx, "calendar_event_create", {"connection_id": "main", "calendar_id": "primary",
-                                                        "title": "Meeting", "start": "2026-12-01", "end": "2026-12-02"})
+                                                        "title": "Meeting", "start": "2026-12-01", "end": "2026-12-02", "task": "report-work"})
 
     def refused(self, ctx):
         with self.runtime.database.read() as uow:

@@ -3,7 +3,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-PATH = Path(__file__).resolve().parents[3] / "extensions" / "qorqut-fastmail" / "qorqut_fastmail" / "readable.py"
+PATH = Path(__file__).resolve().parents[2] / "extensions" / "fastmail" / "code" / "qorqut_fastmail" / "readable.py"
 spec = importlib.util.spec_from_file_location("qorqut_fastmail_readable", PATH)
 readable_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(readable_module)

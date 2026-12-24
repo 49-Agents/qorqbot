@@ -799,8 +799,11 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
                     kind="extension", metadata_only=not package["entries"])
         source.issue("metadata_only" if not package["entries"] else "metadata_and_guidance",
                      "No standalone skill is supplied; provider code is excluded", severity="info")
-    for source_id, guidance_path in (("telegram", "qorqut_telegram/resources/telegram-replies.md"),
-                                     ("whatsapp", "qorqut_whatsapp/guidance.md")):
+    # Each connector declares its guidance in its own index: at the package root in WhatsApp's folder and in Telegram's
+    # contract folder, and for a Telegram export made before that folder, under ``resources/``. The source says which, so
+    # an update retained from such an export still re-derives.
+    for source_id, index_paths in (("telegram", ("qorqut_telegram/index.json", "qorqut_telegram/resources/index.json")),
+                                   ("whatsapp", ("qorqut_whatsapp/index.json",))):
         if source_id not in inv.sources:
             if source_id in selected:
                 inv.diagnostics.append(dict(code="missing_source", message="Selected connector guidance source was not supplied",
@@ -808,7 +811,7 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
             continue
         source = inv.sources[source_id]
         package = inv.package(f"imported-{source_id}", source.owner, source.enabled)
-        index_path = "qorqut_telegram/resources/index.json" if source_id == "telegram" else "qorqut_whatsapp/index.json"
+        index_path = next((path for path in index_paths if inv.exists(source, path)), index_paths[0])
         inv.attempt(source, inv.declared, source, package, index_path, {f"qorqut_{source_id}/extension.py"})
         if not package["entries"]:
             source.issue("missing_resource", "Selected connector has no declared guidance", path=index_path)
@@ -883,12 +886,17 @@ def inventory_sources(source_roots, selected_extensions, custom_sources=(), *, e
                     if absolute(path) != absolute(installed[key]["root"]):
                         raise ValueError("Installed source root does not match its distribution: " + key)
                     continue
-                component = by_name.get(names[key])
+                name = names[key]
+                if key == "fastmail" and name not in by_name:
+                    # An export made after Fastmail became a contract folder has no component of its own for it.
+                    name = "qorqut-code"
+                component = by_name.get(name)
                 expected = export_root / component["destination"] if component else None
                 if key == "roles" and expected is not None:
                     expected = expected / "src/qorqut_agentic/resources/defaults"
-                elif key in {"telegram", "whatsapp"} and expected is not None:
-                    expected = expected / "extensions" / key
+                elif (key in {"telegram", "whatsapp"} or (key == "fastmail" and name == "qorqut-code")) and expected is not None:
+                    from .installation import connector_root
+                    expected = connector_root(expected, key)
                 if component is None or absolute(path) != expected:
                     raise ValueError("Source root does not match its export component: " + key)
                 export_components[key] = component

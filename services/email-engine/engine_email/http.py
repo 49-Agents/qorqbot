@@ -14,7 +14,7 @@ from starlette.routing import Route
 
 from .fastmail import ProviderError
 from .account import AccountAction, AccountMailService
-from .accounts import Accounts, AccountError, GmailRecord
+from .accounts import ACCOUNT_RECORD, Accounts, AccountError
 from .arrivals import Arrivals
 from .project import ATTACHMENT_PAGE_BYTES, ProjectMailService, parse_owned_ids
 from .models import MAX_HTTP_BYTES, HandoffRequest, HistoryEvent, IntentSubmission, Outgoing
@@ -29,10 +29,10 @@ ARRIVALS_MAX_LIMIT = 200
 
 
 def create_app(service, *, background=True, settings=None, store=None, accounts=None, arrivals=None,
-        gmail_factory=None):
+        gmail_factory=None, fastmail_factory=None):
     """``service`` is None when the engine runs without a Fastmail credential: ``settings`` and ``store`` are then
     required, every route that needs Fastmail answers ``fastmail_not_configured`` (after authentication), and only the
-    ``/accounts`` and ``/arrivals`` routes of the registered Gmail accounts work."""
+    ``/accounts`` and ``/arrivals`` routes of the registered (Gmail or Fastmail) accounts work."""
     settings = settings or service.settings
     store = store or service.store
     if service is not None:
@@ -43,7 +43,7 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
         account = project = None
     if accounts is None:
         accounts = Accounts(settings, store, fastmail=(service.provider, account) if service is not None else None,
-            gmail_factory=gmail_factory)
+            gmail_factory=gmail_factory, fastmail_factory=fastmail_factory)
     if arrivals is None:
         arrivals = Arrivals(store, accounts)
 
@@ -220,7 +220,7 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
         return response
 
     async def account_item(request):
-        """``GET`` the account's metadata, ``PUT`` hands over (or replaces) a Gmail account, ``DELETE`` forgets it."""
+        """``GET`` the account's metadata, ``PUT`` hands over (or replaces) a Gmail or Fastmail account, ``DELETE`` forgets it."""
         if request.method == "GET":
             return await account_surface(request)
         denied = authenticate_account(request)
@@ -236,11 +236,11 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
             except ValueError:
                 return JSONResponse({"error": "request_too_large"}, status_code=413)
             try:
-                record = GmailRecord.model_validate_json(body)
+                record = ACCOUNT_RECORD.validate_json(body)
             except ValidationError:
                 # A fixed answer only: a validation message could quote a credential back.
                 return JSONResponse({"error": "invalid_account"}, status_code=400)
-            entry, _ = await anyio.to_thread.run_sync(accounts.put_gmail, account_id, record)
+            entry, _ = await anyio.to_thread.run_sync(accounts.put, account_id, record)
             # Start from now: mail arriving before the next scheduled pass must still be noted.
             await anyio.to_thread.run_sync(arrivals.baseline, entry)
             return JSONResponse(await anyio.to_thread.run_sync(entry.public))

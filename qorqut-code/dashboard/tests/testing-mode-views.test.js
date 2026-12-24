@@ -16,9 +16,9 @@ function pane(extra = {}) {
   return context;
 }
 
-test('Journal, Files, Timeline and Context are Ordubashy’s only while Testing mode is on', () => {
+test('Journal, Files and Timeline are Ordubashy’s only while Testing mode is on; the Context graph is not gated', () => {
   const context = pane();
-  const gated = ['journal', 'files', 'timeline', 'context_graph'];
+  const gated = ['journal', 'files', 'timeline'];
   // Still loading: off.
   for (const view of gated) assert.equal(context.agentPaneViewAllowed('ordubashy', view), false, view);
   context.testingModeSetState(false);
@@ -30,6 +30,13 @@ test('Journal, Files, Timeline and Context are Ordubashy’s only while Testing 
   for (const view of gated) assert.equal(context.agentPaneViewAllowed('ordubashy', view), false, view);
   // Work stays; Calendar follows the calendar connection instead (below).
   assert.equal(context.agentPaneViewAllowed('ordubashy', 'work'), true);
+  // The Context graph shows in every mode for Ordubashy and the Learning Applier, and for no one else.
+  for (const mode of [false, true]) {
+    context.testingModeSetState(mode);
+    for (const role of ['ordubashy', 'learning-applier']) assert.equal(context.agentPaneViewAllowed(role, 'context_graph'), true, `${role} ${mode}`);
+    for (const role of ['global-worker', null]) assert.equal(context.agentPaneViewAllowed(role, 'context_graph'), false, String(role));
+  }
+  context.testingModeSetState(false);
 });
 
 // Calendar is offered only once a calendar is known to be connected: hidden while the check is loading, failed or says none.
@@ -84,4 +91,14 @@ test('a Journal route is dropped while Testing mode is off, and the help text na
   assert.match(read('js/global-agents.js'), /request\?\.view === 'journal' && !testingModeEnabled\(\)\) \{ request = null; agentWorkspaceStore\(null\); \}/);
   assert.match(read('js/agent-workspace.js'), /!testingModeEnabled\(\)\) return;\s+await selectGlobal\('journal'\)/);
   assert.match(read('js/settings.js'), /Also shows the Timeline, Journal, Files and Context views in Ordubashy’s pane\./);
+});
+
+test('the Learning Applier’s pane offers its Context page and the same Context graph Ordubashy has', () => {
+  const source = read('js/agent-workspace.js');
+  const start = source.indexOf('function agentWorkspaceViews'), end = source.indexOf('// Ordubashy opens Focus and Learning Applier Context');
+  const context = vm.createContext({});
+  vm.runInContext(source.slice(start, end) + '\nthis.views = agentWorkspaceViews;', context);
+  assert.deepEqual([...context.views('global', 'learning-applier')], ['global_context', 'context_graph']);
+  assert.ok(context.views('global', 'ordubashy').includes('context_graph'));
+  assert.deepEqual([...context.views('global', 'global-worker')], []);
 });

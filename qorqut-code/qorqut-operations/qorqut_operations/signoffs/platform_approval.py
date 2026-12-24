@@ -10,6 +10,7 @@ from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.storage.receipts import ApplyReceipts
 from .rejection import Rejection
+from .prefix import SIGNOFF_ID, complete_signoff_id
 from .service import PLATFORM_UNAVAILABLE
 
 
@@ -21,13 +22,14 @@ class PlatformApproval(Rejection):
 
     def descriptors(self):
         return (OperationDescriptor(self.operation, schema({
-            'signoff_id': {'type': 'string', 'format': 'uuid'},
+            'signoff_id': SIGNOFF_ID,
             'proposal_revision': {'type': 'integer', 'minimum': 1},
             'payload_hash': {'type': 'string', 'minLength': 1, 'maxLength': 200},
             'expected_status_revision': {'type': 'integer', 'minimum': 1},
         }, ('signoff_id', 'proposal_revision', 'payload_hash', 'expected_status_revision')),
             supports_signoff=False,
             description=self.description,
+            complete_references=complete_signoff_id(self.operation),
             prepare=self.prepare, apply=self.apply),)
 
     def target(self, ctx, args, uow):

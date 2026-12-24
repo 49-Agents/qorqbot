@@ -35,6 +35,8 @@ NOTIFY = ("replies", "signoffs", "reminders", "routines")
 SETTINGS = ("extension_key", "agent_options", "agent_client", "agent_run_mode", "agent_folder_trust", "testing_mode",
             "website_sign_out", "agent_browser", "appearance", "notifications", "timezone", "account")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,199}")
+# The extensions whose key may come from Global Settings (``extension_key``); an extension under the contract only.
+KEY_FROM_SETTINGS = frozenset({"openrouter"})
 
 GET_DESCRIPTION = (
     "Coordinator read. The owner's Settings page as it is now. sections is optional (connections, agents, display, about; "
@@ -241,10 +243,8 @@ class SettingsTools:
     def prepare(self, ctx, args, options, uow):
         self.caller(ctx, uow)
         value = check_value(args["setting"], args["value"])
-        if args["setting"] == "extension_key":
-            from qorqut import connectors
-            if value["extension"] not in connectors.KEYED:
-                raise DomainError("validation_error", "A key can be set for: " + ", ".join(sorted(connectors.KEYED)))
+        if args["setting"] == "extension_key" and value["extension"] not in KEY_FROM_SETTINGS:
+            raise DomainError("validation_error", "A key can be set for: " + ", ".join(sorted(KEY_FROM_SETTINGS)))
         return PlanBuilder(ctx, "settings_set", args, "Change the owner's setting " + args["setting"]).build()
 
     def external(self, ctx, plan):
@@ -278,18 +278,44 @@ class SettingsTools:
             raise DomainError("configuration_unavailable", "Settings could not be read") from None
         return next((pair["value"] for pair in pairs if pair["key"] == name), None)
 
-    def _set_extension_key(self, owner, value):
-        selected = getattr(getattr(self.runtime, "selection", None), "extensions", ())
-        extension = next((item for item in selected if item.id == value["extension"]), None)
-        if extension is None or not callable(getattr(extension, "change_key", None)):
-            raise DomainError("operation_unavailable", f"{value['extension']} is not part of this installation")
+    def _contract_key_field(self, ext_id):
+        """The id of the one field of an extension that follows the extension contract and is set up with a key: loaded
+        from its folder, set-up kind ``key`` and exactly one field, which is secret. None for any other extension: its key
+        is not set here."""
+        registry, setups = getattr(self.runtime, "extension_registry", None), getattr(self.runtime, "extension_setups", None)
+        if registry is None or setups is None or ext_id not in registry.loaded:
+            return None
+        try:
+            manifest = registry.get(ext_id).manifest
+        except DomainError:
+            return None
+        if manifest is None or manifest.setup_kind != "key" or len(manifest.setup_fields) != 1 or not manifest.setup_fields[0].secret:
+            return None
+        return manifest.setup_fields[0].id
+
+    def _set_contract_key(self, ext_id, field, value):
+        """The key of an extension under the contract: the Global Settings value goes to ``ExtensionSetups.accept`` as the
+        card's typed key does, so the extension's own check judges it and whole-value screening applies. A key it refuses
+        is raised with the check's note; an extension that was ready keeps its key and status (``keep_ready``). ``remove``
+        is the card's Disconnect."""
+        from qorqut.extension_setup import CHECK_FAILED, KEY_REFUSED
+        setups = self.runtime.extension_setups
         if value.get("remove"):
-            return extension.change_key({"key": None})
+            return {"status": setups.disconnect(ext_id).status}
         key = self.environment(value["environment_key"])
         if not key:
             raise DomainError("not_found", f"Global Settings has no value named {value['environment_key']}. Save the key there "
                                            "first with environment_set, or ask the owner which variable holds it.")
-        return extension.change_key({"key": key})
+        entry = setups.accept(ext_id, {field: key}, keep_ready=True)
+        if entry.status == "needs_attention":
+            raise DomainError(KEY_REFUSED, entry.note or CHECK_FAILED)
+        return {"status": entry.status}
+
+    def _set_extension_key(self, owner, value):
+        field = self._contract_key_field(value["extension"])
+        if field is None:
+            raise DomainError("operation_unavailable", f"{value['extension']} is not part of this installation")
+        return self._set_contract_key(value["extension"], field, value)
 
     def _set_agent_options(self, owner, value):
         from qorqut.native_chat import launch_options

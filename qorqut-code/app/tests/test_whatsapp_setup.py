@@ -1,9 +1,10 @@
-"""WhatsApp setup without a terminal: the dormant state, linking, finishing by itself after the scan, the tool's access rule,
-the owner routes. A fake helper process and a fake connector client stand in for WhatsApp; nothing contacts it."""
-import asyncio
+"""WhatsApp set-up without a terminal: the dormant state, linking, finishing by itself after the scan, the set-up handler the
+card and Ordubashy's ``extensions_setup`` run, and disconnecting. A fake helper process and a fake connector client stand in
+for WhatsApp; nothing contacts it."""
 from contextlib import closing
 import json
 import logging
+import os
 import traceback
 from pathlib import Path
 import sqlite3
@@ -20,11 +21,11 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
 
-# The extension is bundled source beside the host (qorqut-code/extensions/whatsapp); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "whatsapp"))
-
-from qorqut_whatsapp import binding, routes, setup  # noqa: E402
-from qorqut_whatsapp.extension import WhatsApp, create, status as reader_status  # noqa: E402
+# The extension is a built-in folder beside the host (qorqut-code/extensions/whatsapp/code); it is not installed in the test environment.
+from whatsapp_runtime import put_package  # noqa: E402,F401  (puts the folder's code first on the import path)
+from qorqut.extensions import SetupStart  # noqa: E402
+from qorqut_whatsapp import binding, setup  # noqa: E402
+from qorqut_whatsapp.extension import create  # noqa: E402
 from qorqut_whatsapp.operations import NOT_SET_UP, WhatsAppSendOperations  # noqa: E402
 from qorqut_whatsapp.receiver import Receiver  # noqa: E402
 
@@ -174,8 +175,8 @@ class Base(unittest.TestCase):
         return [process for process in self.processes if "--pair-only" not in process.args]
 
     def data(self):
-        for folder in (self.root / "private", binding.data_path(self.root)):
-            private_files.make_private_directory(folder, parents=True)
+        binding.make_private(self.root)
+        private_files.make_private_directory(binding.data_path(self.root), parents=True)
         return binding.data_path(self.root)
 
     def link_phone(self):
@@ -188,6 +189,9 @@ class Base(unittest.TestCase):
     def binding_value(self):
         path = binding.root_binding(self.root)
         return json.loads(path.read_text()) if path.exists() else None
+
+    def launch(self, agent=AGENT):
+        return binding.launch(self.paths, {"agent_id": agent, "role": {"id": "ordubashy"}, "scope": {"kind": "ecosystem"}})
 
     def hand_binding(self, version):
         from qorqut_whatsapp.__main__ import install_reader
@@ -206,9 +210,9 @@ class DormantTest(Base):
     def test_with_no_binding_nothing_runs_and_nothing_is_offered(self):
         self.setup.start()
         self.assertEqual(self.processes, [])
-        self.assertEqual(self.setup.status(), {"state": "not_set_up", "note": setup.NOTES["not_set_up"], "qr": False,
-                                               "send_ready": False})
-        self.assertEqual(reader_status(self.paths, AGENT), {"prepared": False, "reason": "not_bound"})
+        self.assertEqual(self.setup.status(), {"state": "not_set_up", "note": setup.NOTES["not_set_up"],
+                                               "reason": "not_set_up", "qr": False, "send_ready": False})
+        self.assertEqual(self.launch(), (None, None))
         self.assertIsNone(self.setup.qr())
         self.assertEqual(self.setup.cancel()["state"], "not_set_up")
         self.setup.stop(1)
@@ -232,7 +236,7 @@ class DormantTest(Base):
         self.hand_binding(1)
         self.setup.start()
         self.assertEqual(self.processes, [])
-        self.assertEqual(reader_status(self.paths, AGENT), {"prepared": False, "reason": "not_linked"})
+        self.assertEqual(self.launch()[0], {"prepared": False, "reason": "not_linked"})
         self.assertEqual(self.setup.status()["state"], "not_set_up")
         # An empty session store (a pairing that never finished) is not linked either.
         sqlite3.connect(self.data() / "session.sqlite3").close()
@@ -289,21 +293,6 @@ class LinkingTest(Base):
         (binding.data_path(self.root) / "pair.png").write_bytes(b"\x89PNG-made-up")
         self.assertEqual(self.setup.status()["qr"], True)
         self.assertEqual(self.setup.qr(), b"\x89PNG-made-up")
-
-    def test_the_tool_result_never_carries_the_code_or_its_path(self):
-        tool = setup.SetupTool(NS(database=None), self.setup)
-        tool.caller = lambda ctx, uow: AGENT
-        tool.app = NS(database=NS(read=lambda: _Unit()))
-        (self.data() / "pair.png").write_bytes(b"\x89PNG-made-up")
-        plan = NS(arguments={"action": "start"}, payload_hash="h1")
-        tool.external(NS(), plan)
-        outcome = tool.apply(NS(), plan, None)
-        self.assertEqual(outcome["state"], "linking")
-        self.assertIn("Settings > Connections > WhatsApp", outcome["next"])
-        self.assertIn("Linked devices > Link a device", outcome["next"])
-        text = json.dumps(outcome)
-        for hidden in ("pair.png", str(self.root), "PNG"):
-            self.assertNotIn(hidden, text)
 
     def test_an_expired_code_fails_and_a_later_start_is_clean(self):
         self.setup.begin(AGENT)
@@ -365,15 +354,15 @@ class FinishingTest(Base):
         self.assertEqual(self.host.grants[-1], AGENT)
         self.assertEqual(self.host.restarts[-1][:2], (AGENT, setup.LINKED_NOTICE))
         self.assertNotIn(secret.read_text(), json.dumps(value))
-        self.assertEqual(self.setup.status(), {"state": "connected", "note": setup.NOTES["connected"], "qr": False,
-                                               "send_ready": True})
+        self.assertEqual(self.setup.status(), {"state": "connected", "note": setup.NOTES["connected"],
+                                               "reason": "connected", "qr": False, "send_ready": True})
 
     def test_after_the_scan_everything_finishes_by_itself(self):
         self.scan()
         self.assert_finished()
         self.assertEqual(len(self.pairings()), 1)
-        self.assertEqual(reader_status(self.paths, AGENT), {"prepared": True})
-        self.assertEqual(reader_status(self.paths, OTHER), {"prepared": False, "reason": "not_bound"})
+        self.assertEqual(self.launch()[0], {"prepared": True})
+        self.assertEqual(self.launch(OTHER), (None, None))
 
     def test_a_connector_that_answers_late_is_waited_for(self):
         FakeClient.failures = 3
@@ -418,8 +407,8 @@ class FinishingTest(Base):
         self.setup.start()
         self.assertFalse(self.receiver.managed)
         self.host.ready = False
-        self.assertEqual(self.setup.status(), {"state": "connected", "note": setup.NOTES["read_only"], "qr": False,
-                                               "send_ready": False})
+        self.assertEqual(self.setup.status(), {"state": "connected", "note": setup.NOTES["read_only"],
+                                               "reason": "read_only", "qr": False, "send_ready": False})
         self.assertEqual(self.host.workers, 0)
         self.host.ready = True
         self.assertEqual(self.setup.begin(AGENT)["state"], "finishing")
@@ -454,51 +443,241 @@ class _Unit:
         return False
 
 
-class AccessTest(unittest.TestCase):
-    def tool(self):
-        app = NS(current_context=lambda ctx, uow: ctx, database=NS(read=lambda: _Unit()))
-        return setup.SetupTool(app, NS())
+class HandlerTest(Base):
+    """The set-up interface the host runs: the card's start, image, cancel and disconnect, Ordubashy's start, and what each
+    state is called to the host."""
 
-    def caller(self, ctx, coordinator=AGENT):
-        with mock.patch("qorqut.management.identity.configured_ordubashy", return_value=coordinator):
-            return self.tool().caller(ctx, NS())
+    def handler(self):
+        return setup.Handler(self.setup)
 
-    def test_only_the_configured_global_ordubashy_in_person(self):
-        from dataclasses import replace
-        from qorqut_operations.contracts import InvocationContext, Principal
-        agent = InvocationContext(Principal(AGENT, "agent"), source="mcp")
-        self.assertEqual(self.caller(agent), AGENT)
-        for refused in (InvocationContext(Principal(OTHER, "agent"), source="mcp"),
-                        replace(agent, delegation_assignment_id=OTHER, delegation_binding_id=OTHER, delegation_generation=1),
-                        InvocationContext(Principal(AGENT, "human"), source="dashboard")):
+    def test_the_states_as_the_host_names_them(self):
+        handler = self.handler()
+        self.assertEqual((handler.status().state, handler.status().note), ("not_set_up", setup.NOTES["not_set_up"]))
+        started = handler.start(SetupStart("owner"))
+        self.assertEqual((started.state, started.note, started.image), ("setting_up", setup.NOTES["linking"], False))
+        (binding.data_path(self.root) / "pair.png").write_bytes(b"\x89PNG-made-up")
+        self.assertEqual((handler.status().state, handler.status().image), ("setting_up", True))
+        self.link_phone()
+        self.pairings()[0].exit(0)
+        self.wait_finished()
+        ready = handler.status()
+        self.assertEqual((ready.state, ready.note, ready.image, ready.open_url), ("ready", setup.NOTES["connected"], False, None))
+
+    def test_a_linked_phone_is_ready_also_while_the_setup_finishes_and_when_it_reads_only(self):
+        self.hand_binding(1)
+        self.setup._mark(AGENT)
+        self.link_phone()
+        self.host.ready = False
+        self.setup.FINISH_ATTEMPTS = 0       # nothing finishes: the marker stays
+        status = self.handler().status()
+        self.assertEqual((status.state, status.note), ("ready", setup.NOTES["connected"]))
+        binding.setup_marker_path(self.root).unlink()
+        status = self.handler().status()
+        self.assertEqual((status.state, status.note), ("ready", setup.NOTES["read_only"]))
+
+    def test_an_expired_code_takes_it_back_to_not_set_up_and_the_other_failures_need_attention(self):
+        handler = self.handler()
+        handler.start(SetupStart("owner"))
+        (binding.data_path(self.root) / "pair.log").write_bytes(b"pairing ended (timeout); restart the operator pairing command\n")
+        self.pairings()[0].exit(1)
+        wait_until(lambda: self.setup.status()["state"] == "failed")
+        status = handler.status()
+        self.assertEqual((status.state, status.note, status.image), ("not_set_up", "The linking code expired. Start again.", False))
+        handler.start(SetupStart("owner"))
+        self.pairings()[1].exit(1)
+        wait_until(lambda: self.setup.status()["state"] == "failed")
+        self.assertEqual((handler.status().state, handler.status().note), ("needs_attention", setup.NOTES["pair_failed"]))
+        binding.root_binding(self.root).parent.mkdir(parents=True, exist_ok=True)
+        binding.root_binding(self.root).write_text("{not json")
+        self.assertEqual((handler.status().state, handler.status().note), ("needs_attention", setup.NOTES["damaged"]))
+
+    def test_an_expired_pairing_shows_no_stale_image_and_does_not_reconnect(self):
+        handler = self.handler()
+        handler.start(SetupStart("owner"))
+        (binding.data_path(self.root) / "pair.png").write_bytes(b"\x89PNG-made-up")
+        self.assertEqual(handler.image(), b"\x89PNG-made-up")
+        self.pairings()[0].exit(1)
+        wait_until(lambda: self.setup.status()["state"] == "failed")
+        # The code file is still on disk, as a killed helper leaves it: it is not shown, and nothing is started again.
+        self.assertTrue((binding.data_path(self.root) / "pair.png").exists())
+        self.assertIsNone(handler.image())
+        self.assertFalse(handler.status().image)
+        self.assertEqual((len(self.pairings()), self.receivers()), (1, []))
+        self.assertFalse(self.setup.running())
+
+    def test_the_owner_starts_it_for_the_configured_ordubashy_and_he_starts_it_for_himself(self):
+        handler = self.handler()
+        self.assertEqual(handler.start(SetupStart("ordubashy", agent_id=AGENT)).state, "setting_up")
+        self.assertEqual(self.binding_value()["agent_id"], AGENT)
+        self.assertEqual(handler.start(SetupStart("owner")).state, "setting_up")        # idempotent while linking
+        self.assertEqual(len(self.pairings()), 1)
+
+    def test_another_agent_or_no_ordubashy_refuses_to_start(self):
+        with self.assertRaises(DomainError) as caught:
+            self.handler().start(SetupStart("ordubashy", agent_id=OTHER))
+        self.assertEqual(caught.exception.code, "forbidden")
+        self.host.coordinator = lambda: None
+        with self.assertRaises(DomainError) as caught:
+            self.handler().start(SetupStart("owner"))
+        self.assertEqual((caught.exception.code, str(caught.exception)), ("operation_unavailable", setup.NOT_READY))
+        self.assertEqual(self.processes, [])
+
+    def test_a_computer_with_no_helper_needs_attention_and_refuses_to_start_with_the_same_sentence(self):
+        with mock.patch.object(binding, "bundled_helper", lambda: self.root / "missing"):
+            status = self.handler().status()
+            self.assertEqual((status.state, status.note), ("needs_attention", "WhatsApp can't be linked on this computer yet."))
             with self.assertRaises(DomainError) as caught:
-                self.caller(refused)
-            self.assertEqual(caught.exception.code, "forbidden")
-        with self.assertRaises(DomainError):
-            self.caller(agent, coordinator=None)
+                self.handler().start(SetupStart("owner"))
+            self.assertEqual((caught.exception.code, str(caught.exception)), ("operation_unavailable", status.note))
+        self.assertEqual(self.processes, [])
+        self.assertIsNone(self.binding_value())
 
-    def test_policy_offers_the_tool_to_ordubashy_only(self):
-        from qorqut.composition.catalog import builtin_registry
-        from qorqut.composition.policy import resolve_operation_policy
-        from qorqut.extensions import ExtensionSet
-        from qorqut_operations.background import ProgramRegistry
-        extension = create()
-        registry = builtin_registry(ExtensionSet((extension,)))
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        extension.install(NS(paths=NS(instance_root=Path(folder.name)), registry=registry, programs=ProgramRegistry(),
-                             application=NS(database=None)))
-        descriptor = registry.get(setup.TOOL)
-        self.assertEqual((descriptor.effect_kind, descriptor.supports_signoff, set(descriptor.exposure)), ("records", False, {"mcp"}))
-        for role, mode in (("ordubashy", "allow"), ("global-worker", "deny"), ("learning-applier", "deny")):
-            self.assertEqual(resolve_operation_policy(setup.TOOL, {}, {}, registry, role_id=role).mode, mode, role)
-        self.assertEqual(resolve_operation_policy(setup.TOOL, {}, {setup.TOOL: "deny"}, registry, role_id="ordubashy").mode, "deny")
-        self.assertIn("Settings > Connections > WhatsApp", descriptor.description)
+    def test_neither_a_status_nor_an_error_carries_the_code_or_where_it_is(self):
+        handler = self.handler()
+        (self.data() / "pair.png").write_bytes(b"\x89PNG-made-up")
+        seen = [repr(handler.start(SetupStart("ordubashy", agent_id=AGENT))), repr(handler.status()), repr(handler.cancel())]
+        for text in seen:
+            for hidden in ("pair.png", str(self.root), "PNG"):
+                self.assertNotIn(hidden, text)
+        with self.assertRaises(DomainError) as caught:
+            handler.accept({"key": "x"})
+        self.assertEqual((caught.exception.code, str(caught.exception)), ("validation_error", setup.NO_VALUES))
+
+    def test_the_image_is_only_a_png_of_a_pairing_in_progress(self):
+        handler = self.handler()
+        self.assertIsNone(handler.image())
+        handler.start(SetupStart("owner"))
+        self.assertIsNone(handler.image())
+        (binding.data_path(self.root) / "pair.png").write_bytes(b"\x89PNG-made-up")
+        self.assertEqual(handler.image(), b"\x89PNG-made-up")
+        self.assertEqual(handler.cancel().state, "not_set_up")
+        self.assertIsNone(handler.image())
+
+    def test_cancel_stops_the_pairing_and_the_binding_goes(self):
+        handler = self.handler()
+        handler.start(SetupStart("owner"))
+        self.assertEqual(handler.cancel().state, "not_set_up")
+        self.assertTrue(self.pairings()[0].terminated)
+        self.assertIsNone(self.binding_value())
+
+    def test_starting_and_stopping_twice_gives_one_receiver(self):
+        self.hand_binding(2)
+        self.link_phone()
+        self.host.ready = "always"
+        self.setup.start()
+        self.setup.start()
+        self.assertEqual(len(self.receivers()), 1)
+        self.setup.stop(1)
+        self.setup.stop(1)
+        self.assertFalse(self.setup.running())
+        self.setup.start()
+        self.assertEqual(len(self.receivers()), 2)
+        self.assertEqual([process.terminated for process in self.receivers()], [True, False])
+
+
+class DisconnectTest(Base):
+    """Disconnect takes the linked phone out of use and keeps every file: the helper has no logout."""
+
+    def linked(self):
+        self.setup.begin(AGENT)
+        self.link_phone()
+        self.pairings()[0].exit(0)
+        self.wait_finished()
+        (binding.data_path(self.root) / "messages.sqlite3").write_bytes(b"the message index")
+        return setup.Handler(self.setup)
+
+    def put_away(self):
+        return sorted(binding.private_path(self.root).glob("disconnected-*"))
+
+    def test_it_stops_the_receiver_and_moves_every_file_without_deleting_one(self):
+        handler = self.linked()
+        before = {name: (path.stat().st_mode, path.read_bytes() if path.is_file() else None)
+                  for name, path in ((n, binding.private_path(self.root) / n) for n in ("binding.json", "send.key", "data"))}
+        data = {path.name: (path.stat().st_mode, path.read_bytes()) for path in binding.data_path(self.root).iterdir() if path.is_file()}
+        self.assertTrue(self.receiver.running())
+        status = handler.disconnect()
+        self.assertEqual((status.state, status.note), ("not_set_up", "Also remove this linked device on your phone: Settings, Linked devices."))
+        self.assertFalse(self.receiver.running())
+        self.assertTrue(self.receivers()[-1].terminated)
+        [folder] = self.put_away()
+        self.assertRegex(folder.name, r"^disconnected-\d{8}T\d{6}Z$")
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        for name in ("binding.json", "send.key", "data"):
+            self.assertTrue((folder / name).exists(), name)
+            self.assertFalse((binding.private_path(self.root) / name).exists(), name)
+            if before[name][1] is not None:
+                self.assertEqual((folder / name).stat().st_mode, before[name][0])
+                self.assertEqual((folder / name).read_bytes(), before[name][1])
+        self.assertEqual({path.name: (path.stat().st_mode, path.read_bytes()) for path in (folder / "data").iterdir()
+                          if path.is_file()}, data)
+        self.assertFalse(binding.linked(self.root))
+        self.assertIsNone(binding.load_binding(self.root))
+
+    def test_the_note_stays_until_the_next_start(self):
+        handler = self.linked()
+        handler.disconnect()
+        self.assertEqual(handler.status().note, setup.NOTES["disconnected"])
+        handler.start(SetupStart("owner"))
+        self.assertEqual(handler.status().note, setup.NOTES["linking"])
+
+    def test_it_ends_a_pairing_and_a_setup_under_way(self):
+        self.setup.begin(AGENT)
+        handler = setup.Handler(self.setup)
+        handler.disconnect()
+        self.assertTrue(self.pairings()[0].terminated)
+        self.assertEqual(handler.status().state, "not_set_up")
+        self.assertIsNone(self.binding_value())
+        self.assertFalse(binding.setup_marker_path(self.root).exists())
+
+    def test_with_nothing_linked_it_does_nothing_and_says_the_same_note(self):
+        handler = setup.Handler(self.setup)
+        self.assertEqual(handler.disconnect().state, "not_set_up")
+        self.assertEqual(self.put_away(), [])
+
+    def test_a_later_link_of_a_phone_starts_clean_and_each_disconnect_keeps_its_own_folder(self):
+        handler = self.linked()
+        first_key = binding.send_secret_path(self.root).read_bytes()
+        handler.disconnect()
+        handler.disconnect()
+        self.assertEqual(len(self.put_away()), 1)
+        FakeClient.failures = 0
+        self.assertEqual(handler.start(SetupStart("owner")).state, "setting_up")
+        self.assertEqual(self.binding_value()["version"], 1)
+        self.link_phone()
+        self.pairings()[-1].exit(0)
+        self.wait_finished()
+        self.assertEqual(handler.status().state, "ready")
+        self.assertNotEqual(binding.send_secret_path(self.root).read_bytes(), first_key)
+        self.assertTrue(binding.linked(self.root))
+        handler.disconnect()
+        self.assertEqual(len(self.put_away()), 2)
+        self.assertEqual(len({path.name for path in self.put_away()}), 2)
+
+    def test_the_gate_restarts_the_setup_after_the_host_stops_it(self):
+        handler = self.linked()
+        handler.disconnect()
+        self.setup.stop(1)              # the host stops the service when the extension is no longer ready
+        self.assertEqual(handler.start(SetupStart("owner")).state, "setting_up")
+
+    def test_a_send_approved_before_is_refused_after_a_disconnect(self):
+        from whatsapp_runtime import Env
+        env = Env(self)
+        job = env.approve(env.propose())
+        from qorqut_whatsapp import binding as shared
+        folder = shared.private_path(env.root)
+        target = folder / "disconnected-20261204T000000Z"
+        target.mkdir(mode=0o700)
+        for name in ("binding.json", "send.key", "data"):
+            os.rename(folder / name, target / name)
+        with self.assertRaises(DomainError) as caught:
+            env.run(job)
+        self.assertEqual(caught.exception.code, "operation_unavailable")
+        self.assertEqual(env.world["sent"], [])
+        self.assertEqual([name for name, _ in env.world["calls"] if name == "send"], [])
 
 
 class InstalledTest(unittest.TestCase):
-    """The tool and the host steps against a real store: the engine's own prepare, external and apply path, the program
-    worker registration and the grant check."""
+    """The host steps against a real store: the program worker registration and the grant check."""
 
     def setUp(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -514,28 +693,10 @@ class InstalledTest(unittest.TestCase):
         operations = WhatsAppSendOperations(self.runtime.application, self.runtime.paths, self.runtime.programs)
         register_program(self.runtime.programs, operations)
         BackgroundAuthority(self.runtime.database, self.runtime.programs)
-        self.views = []
-        fake = NS(status=lambda: {"state": "not_set_up", "note": "n", "qr": False, "send_ready": False},
-                  begin=lambda agent_id: self.views.append(agent_id) or {"state": "linking", "note": "l", "qr": True, "send_ready": False},
-                  cancel=lambda: {"state": "not_set_up", "note": "n", "qr": False, "send_ready": False})
-        setup.SetupTool(self.runtime.application, fake).register(self.runtime.application.registry)
         self.host = setup.RuntimeHost(self.runtime)
 
-    def call(self, ctx, action):
-        from qorqut_operations.contracts import InvocationOptions, new_id, plain
-        result = self.runtime.application.invoke(ctx, setup.TOOL, {"action": action}, InvocationOptions(idempotency_key=new_id()))
-        return plain(result.data) if result.status == "ok" else plain(result.error)["code"]
-
-    def test_the_coordinator_runs_the_tool_and_everyone_else_is_refused(self):
-        coordinator = self.runtime.coordinator.principal_id
-        self.assertEqual(self.call(self.runtime.coordinator, "status"), {"state": "not_set_up", "explanation": "n"})
-        answer = self.call(self.runtime.coordinator, "start")
-        self.assertEqual((answer["state"], answer["next"]), ("linking", setup.ASK_OWNER))
-        self.assertEqual(self.views, [coordinator])
-        for ctx in (self.runtime.worker, self.runtime.owner):
-            self.assertEqual(self.call(ctx, "start"), "forbidden")
-        self.assertEqual(self.views, [coordinator])
-        self.assertEqual(self.host.coordinator(), coordinator)
+    def test_the_coordinator_is_the_configured_ordubashy(self):
+        self.assertEqual(self.host.coordinator(), self.runtime.coordinator.principal_id)
 
     def test_the_worker_is_registered_once_and_sending_needs_the_grant(self):
         coordinator = self.runtime.coordinator.principal_id
@@ -554,77 +715,6 @@ class InstalledTest(unittest.TestCase):
         self.assertFalse(self.host.grant(coordinator))     # the owner's deny is kept
         self.assertFalse(self.host.send_ready(coordinator))
 
-
-class Request:
-    def __init__(self, body=None, headers=None):
-        self.body = json.dumps(body).encode() if body is not None else b""
-        self.headers = {"content-type": "application/json", "content-length": str(len(self.body)), **(headers or {})}
-
-    async def stream(self):
-        yield self.body
-
-
-class RoutesTest(Base):
-    def setUp(self):
-        super().setUp()
-        self.extension = WhatsApp()
-        self.extension.setup = self.setup
-        self.owner = "owner-1"
-        self.handlers = {(route.method, route.path[-1]): route.handler for route in routes.owner_routes(self.extension)}
-
-    def api(self, principal_kind="human", principal_id="owner-1"):
-        installation = {"owner_principal_id": self.owner}
-        unit = NS(repository=lambda name: NS(get=lambda key: installation))
-
-        class Read:
-            def __enter__(self):
-                return unit
-
-            def __exit__(self, *_):
-                return False
-        return NS(context=lambda actor: (NS(principal_kind=principal_kind, principal_id=principal_id), None),
-                  runtime=NS(database=NS(read=Read)), statuses={})
-
-    def call(self, method, name, request=None, api=None):
-        handler = self.handlers[(method, name)]
-        try:
-            return asyncio.run(handler(api or self.api(), request or Request(), object(), "request-1"))
-        except DomainError as problem:
-            return problem
-
-    def test_the_three_owner_routes_are_declared(self):
-        self.assertEqual(set(self.handlers), {("GET", "setup"), ("POST", "setup"), ("GET", "qr")})
-        for route in routes.owner_routes(self.extension):
-            self.assertEqual(route.path[:3], ("root", "extensions", "whatsapp"))
-
-    def test_the_owner_reads_the_state_links_and_cancels(self):
-        answer = self.call("GET", "setup")
-        self.assertEqual(answer.headers["cache-control"], "private, no-store")
-        self.assertEqual(json.loads(answer.body)["data"], {"state": "not_set_up", "note": setup.NOTES["not_set_up"],
-                                                          "qr": False, "send_ready": False})
-        answer = self.call("POST", "setup", Request({"action": "link"}))
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "linking")
-        self.assertEqual(self.binding_value()["agent_id"], AGENT)
-        self.assertEqual(self.call("GET", "qr").code, "not_found")
-        (binding.data_path(self.root) / "pair.png").write_bytes(b"\x89PNG-made-up")
-        self.assertEqual(json.loads(self.call("GET", "setup").body)["data"]["qr"], True)
-        image = self.call("GET", "qr")
-        self.assertEqual((image.body, image.media_type, image.headers["cache-control"]), (b"\x89PNG-made-up", "image/png", "no-store"))
-        answer = self.call("POST", "setup", Request({"action": "cancel"}))
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "not_set_up")
-        self.assertEqual(self.call("GET", "qr").code, "not_found")
-
-    def test_anyone_but_the_owners_dashboard_is_refused(self):
-        self.assertEqual(self.call("GET", "setup", api=self.api("agent", AGENT)).code, "forbidden")
-        self.assertEqual(self.call("GET", "qr", api=self.api("human", "someone-else")).code, "forbidden")
-        self.assertEqual(self.call("GET", "setup", Request(headers={"authorization": "Bearer x"})).code, "forbidden")
-        self.assertEqual(self.call("POST", "setup", Request({"action": "send"})).code, "validation_error")
-        self.assertEqual(self.processes, [])
-
-    def test_linking_needs_a_ready_ordubashy(self):
-        self.host.coordinator = lambda: None
-        self.assertEqual(self.call("POST", "setup", Request({"action": "link"})).code, "operation_unavailable")
-        self.assertEqual(self.processes, [])
 
 
 if __name__ == "__main__":

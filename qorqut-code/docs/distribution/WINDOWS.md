@@ -58,8 +58,9 @@ Agents' web browsing works as in the Linux guide: the package ships the
 Google Chrome installed in Windows does not count. The Windows browser displays the dashboard; it does not
 replace the agent's Linux automation browser. Accounts are user-managed.
 WhatsApp is built in, as in the Linux download, and stays dormant until set up by
-asking Ordubashy or from Settings > Connections. Fastmail and Telegram use the same
-separate Linux connector bundles.
+asking Ordubashy or from Settings > Connections. Fastmail is built in the same way: it needs a
+Fastmail API token, which Ordubashy asks the owner for. Telegram is built in too: Ordubashy makes the bot, and the owner
+opens the pairing link on its card. No connector is a separate download.
 The normal Linux guide covers provider setup and supported updates.
 
 The Linux payload is qualified independently. Actual Windows/WSL launch,

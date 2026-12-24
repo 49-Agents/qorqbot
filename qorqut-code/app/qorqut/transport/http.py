@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from functools import partial
+from types import MappingProxyType
 
 import anyio
 from starlette.background import BackgroundTask
@@ -213,6 +214,7 @@ def _byte_range(header, size):
 
 class HTTPAPI:
     terminals = None  # The TerminalService; composition passes it, and tests that build the object by hand run without one.
+    NOT_SET_UP = "This extension is not set up."   # an owner route of an extension that is not ready answers this
 
     def __init__(self, runtime, authentication, origins, *, compatibility=None, terminals=None):
         self.runtime, self.authentication, self.origins = runtime, authentication, origins
@@ -223,7 +225,48 @@ class HTTPAPI:
         selection = runtime.selection
         self.statuses = selection.error_statuses
         self.guards = selection.operation_guards()
-        self.owner_routes, self.integration_routes, self.agent_routes = selection.routes()
+        owner_routes, self.integration_routes, self.agent_routes = selection.routes()
+        self.owner_routes = self.guard_extension_routes(owner_routes)
+
+    def require_installation_owner(self, request, actor, *, headers, others):
+        """The owner's context for a route that is the owner's dashboard alone: ``headers`` is the refusal when an
+        ``Authorization`` header comes with the request, ``others`` the refusal unless the actor is the human installation
+        owner."""
+        if request.headers.get("authorization") is not None:
+            raise DomainError("forbidden", headers)
+        context, _ = self.context(actor)
+        with self.runtime.database.read() as uow:
+            owner = uow.repository("installation").get("service")
+        if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
+            raise DomainError("forbidden", others)
+        return context
+
+    def guard_extension_routes(self, routes):
+        """``routes`` with each route of an extension that follows the extension contract (loaded from its folder, by
+        ``runtime.extension_registry``) wrapped: it is refused when an ``Authorization`` header comes with the request or
+        the actor is not the human installation owner, and while the extension is not ``ready`` it answers
+        ``operation_unavailable``. The dispatch's own Origin and CSRF checks come before. Routes of today's extensions are
+        left as they are."""
+        registry = getattr(self.runtime, "extension_registry", None)
+        contract = registry.loaded if registry is not None else frozenset()
+        guarded = {}
+        for key, handler in routes.items():
+            path = key[1]
+            contract_route = path[:2] == ("root", "extensions") and len(path) > 2 and path[2] in contract
+            guarded[key] = self._guarded(path[2], handler) if contract_route else handler
+        return MappingProxyType(guarded)
+
+    def _guarded(self, ext_id, handler):
+        def allowed(request, actor):
+            self.require_installation_owner(request, actor, headers="Extension routes are for the owner's dashboard",
+                                            others="Only the installation owner can use extension routes")
+            if self.runtime.extension_registry.get(ext_id).status != "ready":
+                raise DomainError("operation_unavailable", self.NOT_SET_UP)
+
+        async def route(api, request, actor, request_id):
+            await anyio.to_thread.run_sync(allowed, request, actor)
+            return await handler(api, request, actor, request_id)
+        return route
 
     def require_terminals(self):
         """A terminal-only route in managed mode (or during a switch) answers the product's normal error before anything else runs."""
@@ -626,13 +669,8 @@ class HTTPAPI:
                     (request.method == "GET" and parts[3:] in ([], ["image"])) or (request.method == "POST" and len(parts) == 3)):
                 # The card of an extension that follows the contract. Nothing of a body is logged: typed set-up values go
                 # to the extension's set-up handler and nowhere else.
-                if request.headers.get("authorization") is not None:
-                    raise DomainError("forbidden", "Extensions are set up on the owner's dashboard")
-                context, _ = self.context(actor)
-                with self.runtime.database.read() as uow:
-                    owner = uow.repository("installation").get("service")
-                if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
-                    raise DomainError("forbidden", "Only the installation owner can set up extensions")
+                context = self.require_installation_owner(request, actor, headers="Extensions are set up on the owner's dashboard",
+                                                          others="Only the installation owner can set up extensions")
                 if self.runtime.extension_registry is None or not self.runtime.extension_registry.in_use():
                     raise DomainError("not_found", "No extension is installed.")
                 from qorqut import extension_connections
@@ -647,7 +685,10 @@ class HTTPAPI:
                     data = await anyio.to_thread.run_sync(extension_connections.current, self.runtime, ext_id)
                 else:
                     asked = extension_connections.parse_action(await read_json(request, limit=65536))
-                    data = await anyio.to_thread.run_sync(extension_connections.act, self.runtime, context, ext_id, asked)
+                    # A sign-in sends the browser back to the dashboard's own origin; no other action needs it.
+                    origin = self.origins.request_origin(request) if asked["action"] in ("sign_in", "sign_in_finish") else None
+                    data = await anyio.to_thread.run_sync(
+                        partial(extension_connections.act, self.runtime, context, ext_id, asked, origin=origin))
                     if isinstance(data, OperationResult):
                         return response(data)
                 result = response(OperationResult.ok(data, request_id=request_id))

@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from qorqut_operations.contracts import DomainError
-from qorqut_telegram import media_sources
-from qorqut_telegram.media_sources import SOURCE_SCHEMA, complete_document_source, parse_source
+from qorqut.outbound_files import sources as media_sources
+from qorqut.outbound_files.sources import SOURCE_SCHEMA, complete_document_source, parse_source
 
 PROJECT = '11111111-1111-4111-8111-111111111111'
 OTHER = '22222222-2222-4222-8222-222222222222'

@@ -92,6 +92,15 @@ def _seed_provenance(package, seed):
             "files": {path: digest(body) for path, body in sorted(seed.items())}}
 
 
+def connector_root(component, connector):
+    """Where an export keeps the files the instruction layer reads for a connector: its folder under ``extensions/``, and
+    for Telegram, WhatsApp and Fastmail, which are contract folders now, the ``code/`` folder in it that holds the package.
+    An export made before that keeps the package directly in the folder (Telegram, WhatsApp) or in a component of its own
+    (Fastmail), and is read from there."""
+    folder = component / "extensions" / connector
+    return folder / "code" if connector in {"telegram", "whatsapp", "fastmail"} and (folder / "code").is_dir() else folder
+
+
 def prepare_installation(export_root, selected_extensions):
     """Read-only preflight from the verified core export and selected connector wheels."""
     try:
@@ -105,8 +114,8 @@ def prepare_installation(export_root, selected_extensions):
         installed = []
         for connector in ("telegram", "whatsapp", "fastmail"):
             if connector in selected:
-                if connector not in roots and connector in {"telegram", "whatsapp"} and "qorqut-code" in components:
-                    roots[connector] = str(Path(export_root) / components["qorqut-code"]["destination"] / "extensions" / connector)
+                if connector not in roots and connector in {"telegram", "whatsapp", "fastmail"} and "qorqut-code" in components:
+                    roots[connector] = str(connector_root(Path(export_root) / components["qorqut-code"]["destination"], connector))
                 if connector not in roots or not Path(roots[connector]).is_dir():
                     from .installed_sources import installed_source
                     roots[connector] = installed_source(connector)["root"]

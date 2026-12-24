@@ -29,6 +29,7 @@ from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
 from qorqut import spend_approval
 from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut.extensions import owner_sends_decision
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
 # Project records: one existing Project's inventory and explicit links. The handler itself admits only the installation
@@ -99,6 +100,8 @@ EXPERIENCE_WORK = TRACE_READS | frozenset({"experience_run_finish", "experience_
                                            "agentic_delta_proposal_submit", "agentic_delta_proposal_revise"})
 EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "experience_clusters_list",
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
+EXPERIENCE_WORK = EXPERIENCE_WORK | frozenset({"flare_close"})
+EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get"})
 # Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
 # a run reads, works and finishes it.
 WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
@@ -109,6 +112,17 @@ WORKFLOW_RUN_FINISH = frozenset({"workflow_run_finish"})
 # as the lead); only Ordubashy confirms or skips a step. The owner reaches all four through the dashboard.
 WORKFLOW_RUN_STEPS = frozenset({"workflow_step_done", "workflow_run_supply"})
 WORKFLOW_RUN_DECISIONS = frozenset({"workflow_step_confirm", "workflow_step_skip"})
+
+
+# What reaches other people in the owner's name is proposed by the coordinator alone (``qorqut.extensions.owner_sends_decision``).
+# The mail extensions apply it in their own sending rules; WhatsApp and Slack were his already; the calendar invitation,
+# a host tool, is decided here, before any override.
+CORE_OWNER_SENDS = frozenset({"calendar_event_invite"})
+
+
+def _owner_sends(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    if name in CORE_OWNER_SENDS:
+        return owner_sends_decision(role_id)
 
 
 def _extension_policy(name, defaults, overrides, registry, **scope):
@@ -156,10 +170,9 @@ def _ordubashy_reads(name, defaults, overrides, registry, *, role_id, scope, res
         return PolicyDecision("deny", "extension_list_ordubashy_and_applier_only")
 
 
-# What any agent adds to the same queue itself: a point about how agents work, for the Learning Applier's review.
+# The retired filing tool stays available to every agent so it can explain its replacement.
 EXPERIENCE_FILING = frozenset({"experience_observation_file"})
-# The owner's check of a rule an agent filed from the owner's words: always held for the owner, whatever a role file or an
-# override says, because the card is the check. Only the filing stages it, in its own transaction.
+# Historical rule checks stay host-only and held for the owner.
 EXPERIENCE_RULE_CHECK = "experience_rule_check"
 # Ordubashy's asks to install, update or remove a downloaded extension (``qorqut.domains.extension_tools``).
 EXTENSION_DOWNLOADS = frozenset({"extensions_install", "extensions_remove"})
@@ -172,8 +185,12 @@ def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve)
     # clusters, the delta proposals and the runs is also the coordinator's. No role file names these tools and none can
     # give them to another role; an explicit deny in a role file or an override is still respected. Each handler proves
     # the exact identity again.
+    if name == "flare_raise":
+        if "deny" in (overrides.get(name), defaults.get(name)):
+            return PolicyDecision("deny", "experience_filing_denied")
+        return PolicyDecision("allow", "experience_filing")
     if name in EXPERIENCE_FILING:
-        # Every role files: no role file has to name the tool, and an explicit deny is still respected.
+        # Every role may call the retired tool; an explicit deny is still respected.
         if "deny" in (overrides.get(name), defaults.get(name)):
             return PolicyDecision("deny", "experience_filing_denied")
         return PolicyDecision("allow", "experience_filing")
@@ -338,7 +355,7 @@ def _ordubashy_parity(name, defaults, overrides, registry, *, role_id, scope, re
 HOST_POLICY_RULES = PolicyRules(
     # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
-    before_override=(spend_approval.policy_rule, _extension_policy, _user_input, _ordubashy_reads,
+    before_override=(spend_approval.policy_rule, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _context_questions, _personal_record),
     after_override=(_standing_defaults,),

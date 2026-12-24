@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """Prepare owned local source copies, first-party wheels and Python environments from an exported source tree.
 
-    prepare-local.py --source-root EXPORTED_DIRECTORY --output NEW_DIRECTORY [--with-content] [--with-paper] [--with-fastmail]
-                     [--with-google] [--with-openrouter] [--with-slack] [--with-whatsapp WHEEL]
+    prepare-local.py --source-root EXPORTED_DIRECTORY --output NEW_DIRECTORY [--with-paper] [--with-whatsapp WHEEL]
 
 ``--source-root`` is the output of ``export-unified.py`` (it must carry ``SOURCE-MANIFEST.json``) with this layout:
 
     qorqut-code/ (app/, with qorqut-operations/, qorqut-context/, dashboard/ filled by their own components;
-                  extensions/google/ (the Google connection: Gmail under the built-in email engine, and Google Calendar) is part of
-                  this component and is built only with --with-google;
-                  extensions/openrouter/ only with --with-openrouter; extensions/slack/ only with --with-slack;
-                  extensions/whatsapp/ only with --with-whatsapp)
+                  extensions/treg/, extensions/openrouter/, extensions/slack/, extensions/whatsapp/, extensions/google/ (the
+                  Google connection: Gmail under the built-in email engine, and Google Calendar), extensions/fastmail/ (Fastmail
+                  mail under the built-in email engine, and the Fastmail calendar) and extensions/telegram/ (the owner's own
+                  Telegram, paired after set-up) are built-in extension folders and always travel with it)
     qorqut-agentic/src/qorqut_agentic/resources/defaults/   dependencies/{document-history,email-management}/
     services/email-engine/ (always: the engine every installation runs as a child of the service)
-    extensions/{qorqut-paper,qorqut-content,content-library,qorqut-fastmail}/ and services/paper-service/
-        (only for the selected extensions; a standard preparation needs neither the Fastmail package nor the Paper service)
+    extensions/qorqut-paper/ and services/paper-service/
+        (only for the selected extension; a standard preparation does not need the Paper service)
 
 The export is copied to ``OUTPUT/src`` and never modified; symlinks that are absolute or resolve outside it are refused before
 anything is copied. Unchanged pure-Python wheels are reused from a content-checked local cache; other wheels are built from
@@ -27,41 +26,54 @@ package index and cache (pip configuration files and requirement/constraint/find
 ambient environment are ignored), installed only into the owned environments:
 
     OUTPUT/venv                  host (service extra, retained constraints), the email engine wheel and selected extension wheels
-    OUTPUT/email-engine-venv     a separate environment for the email engine, the transport of the Fastmail provider (--with-fastmail only)
     OUTPUT/paper-service-venv    the Paper service (--with-paper), from its hash-locked runtime requirements
 
 The email engine (``qorqut-engine-email``, built from ``services/email-engine``) is in every preparation: its wheel is installed
 into the host environment, where the service starts it as ``python -m engine_email``. It needs no third-party package the host
 does not already have (httpx, pydantic, starlette, uvicorn and cryptography are in the host's constraints).
 
-``--with-fastmail`` adds the ``qorqut-fastmail`` bridge to the host environment (with the Fastmail package's own constraints for
-its third-party dependencies) and prepares the separate email-engine environment. Neither is configured or started: the
-extension still has to be selected in the installation configuration and given its engine URL and token file.
+Fastmail is one built-in extension under the extension contract (``qorqut-code/extensions/fastmail``: manifest, plugin part and
+``code/``). Its folder is part of the source copy like any other source, so no Fastmail wheel is built, installed or recorded, no
+separate email-engine environment is prepared and there is no flag for it: Fastmail uses the built-in email engine, and the
+calendar parser it needs is in the host's own constraints. Nothing here selects it or gives it a token: Qorqbot finds the folder
+at start, Ordubashy asks the owner for a Fastmail API token, and nothing here contacts Fastmail. A receipt made before
+(``selection.fastmail``, a ``qorqut-fastmail`` wheel and an ``email-engine-venv``) stays readable to the checks that read receipts.
 
-``--with-google`` adds the ``qorqut-google`` wheel, built from ``qorqut-code/extensions/google``, to the host environment. Without
-the flag it is not built, installed or recorded here (the downloads carry it built in, like WhatsApp, and select it). The wheel is
-not selected, configured or connected: it only talks to Google once the owner has set up their own Google key, and nothing here
-reads a credential or contacts Google.
+Google is one built-in extension under the extension contract (``qorqut-code/extensions/google``: manifest, plugin part and
+``code/``). Its folder is part of the source copy like any other source, so no Google wheel is built, installed or recorded and
+there is no flag for it. Nothing here selects it or gives it a key: Qorqbot finds the folder at start, Ordubashy connects the
+owner's Google when asked, and nothing here reads a credential or contacts Google. A receipt made before (``selection.google`` and
+a ``qorqut-google`` wheel) stays readable to the checks that read receipts.
 
 treg is one built-in extension under the extension contract (``qorqut-code/extensions/treg``: manifest, plugin part and
 ``code/``). Its folder is part of the source copy like any other source, so no treg wheel is built, installed or recorded and
 there is no flag for it. Nothing here selects it or gives it a key: Qorqbot finds the folder at start, the owner sets the key up
 on its card, and nothing here contacts treg.
 
-``--with-openrouter`` adds the ``qorqut-openrouter`` wheel, built from ``qorqut-code/extensions/openrouter``, to the host environment.
-Without the flag no OpenRouter wheel is built, installed or recorded. The wheel is not selected or given a key here: the extension is
-named in the installation configuration (``qorqut_openrouter.extension:create``) and the owner connects their own OpenRouter account
-in the dashboard; nothing here contacts OpenRouter.
+OpenRouter is the same: one built-in extension under the extension contract (``qorqut-code/extensions/openrouter``). Its folder
+is part of the source copy, so no OpenRouter wheel is built, installed or recorded and there is no flag for it. Nothing here
+selects it or gives it a key: Qorqbot finds the folder at start, the owner signs in with OpenRouter or pastes a key on its card,
+and nothing here contacts OpenRouter. A receipt made before (``selection.openrouter`` and a ``qorqut-openrouter`` wheel) stays
+readable to the checks that read receipts.
 
-``--with-slack`` adds the ``qorqut-slack`` wheel, built from ``qorqut-code/extensions/slack``, to the host environment. Without the
-flag no Slack wheel is built, installed or recorded. The wheel is not selected or connected here: the extension is named in the
-installation configuration (``qorqut_slack.extension:create``) and Ordubashy connects the owner's workspace when asked; nothing here
-contacts Slack.
+Slack is the same: one built-in extension under the extension contract (``qorqut-code/extensions/slack``). Its folder is part of
+the source copy, so no Slack wheel is built, installed or recorded and there is no flag for it. Nothing here selects it or
+connects it: Qorqbot finds the folder at start, the owner types the two Slack keys on its card or Ordubashy hands them in, and
+nothing here contacts Slack. A receipt made before (``selection.slack`` and a ``qorqut-slack`` wheel) stays readable to the checks
+that read receipts.
 
-``--with-whatsapp WHEEL`` adds the ``qorqut-whatsapp`` wheel that ``qorqut-code/extensions/whatsapp/tools/build.py`` built (it
-compiles the Go helper this tool never builds) to the host environment. The wheel is accepted only when every file it shares with
-``qorqut-code/extensions/whatsapp`` of this export has the export's bytes and its only other files are the helper, its build
-record, its notices and the wheel metadata. Nothing is selected, linked or started here; nothing contacts WhatsApp.
+WhatsApp is one built-in extension under the extension contract (``qorqut-code/extensions/whatsapp``: manifest, plugin part and
+``code/``). Its folder is part of the source copy, so no WhatsApp wheel is installed or recorded; the helper program it runs is
+compiled by the extension's own build (``qorqut-code/extensions/whatsapp/tools/build.py``, a Go build this tool never runs).
+
+``--with-whatsapp WHEEL`` names the wheel that build packed the helper into. The wheel is accepted only when every file it shares
+with ``qorqut-code/extensions/whatsapp/code`` of this export has the export's bytes, it is ``qorqut-whatsapp`` at the version of
+that folder's ``pyproject.toml``, and its only other files are the helper, its build record, its notices and the wheel metadata.
+Those three are then unpacked into ``OUTPUT/src/qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/`` (the helper executable)
+and the copy's ``SOURCE-MANIFEST.json`` is sealed again for the files the copy gained, so the copy still verifies as the source
+the preparation records. Nothing from the wheel is installed, no wheel is kept in ``OUTPUT/wheels`` and the receipt carries no
+WhatsApp wheel row; ``selection.whatsapp`` records that a helper was supplied. Nothing is selected, linked or started here;
+nothing contacts WhatsApp.
 
 The result is a preparation receipt (``OUTPUT/PREPARATION-RECEIPT.json``), not a configured or running instance: this tool
 creates no owner identity or configuration, provisions no OS service or native CLI, builds no Node or Go component, starts
@@ -76,15 +88,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import tomllib
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from email.parser import Parser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
 try:                                                   # the parser that ships with packaging, or pip's vendored copy of it
@@ -106,16 +120,16 @@ ENGINES = [("qorqut-agentic", "qorqut-agentic"), ("qorqut-operations", "qorqut-c
            ("qorqut-system", "qorqut-system"), ("document-history", "dependencies/document-history")]
 HOST = ("host", "qorqut-code/app")
 EMAIL_ENGINE = ("email-engine", "services/email-engine")
-FASTMAIL_BRIDGE = ("qorqut-fastmail", "extensions/qorqut-fastmail")
-GOOGLE = ("qorqut-google", "qorqut-code/extensions/google")
-OPENROUTER = ("qorqut-openrouter", "qorqut-code/extensions/openrouter")
-SLACK = ("qorqut-slack", "qorqut-code/extensions/slack")
-WHATSAPP = ("qorqut-whatsapp", "qorqut-code/extensions/whatsapp")
-# Wheel members of qorqut-whatsapp that its helper build adds; every other package file must equal the export's.
+# The WhatsApp extension folder and its code part. The helper build packs the helper into a ``qorqut-whatsapp`` wheel whose
+# members are named from ``code/``; only the files below are taken from it.
+WHATSAPP_FOLDER = "qorqut-code/extensions/whatsapp"
+WHATSAPP_CODE = WHATSAPP_FOLDER + "/code"
+WHATSAPP_WHEEL = "qorqut-whatsapp"
+# Wheel members that its helper build adds; every other package file must equal the export's.
 WHATSAPP_BUILT = ("qorqut_whatsapp/bin/whatsapp-personal", "qorqut_whatsapp/build.json", "qorqut_whatsapp/third_party/")
+WHATSAPP_HELPER = "qorqut_whatsapp/bin/whatsapp-personal"
 PAPER_SERVICE = ("paper-service", "services/paper-service")
 PAPER_BRIDGE = ("qorqut-paper", "extensions/qorqut-paper")
-CONTENT = [("content-library", "extensions/content-library"), ("qorqut-content", "extensions/qorqut-content")]
 
 REQUIRED = ["qorqut-agentic/pyproject.toml", "qorqut-system/pyproject.toml", "qorqut-code/app/pyproject.toml", "qorqut-code/app/service-constraints.txt", "qorqut-code/app/package-sources.json",
             "qorqut-code/qorqut-operations/pyproject.toml", "qorqut-code/qorqut-context/pyproject.toml", "qorqut-code/dashboard/index.html",
@@ -123,12 +137,7 @@ REQUIRED = ["qorqut-agentic/pyproject.toml", "qorqut-system/pyproject.toml", "qo
             "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml",
             "services/email-engine/pyproject.toml"]
 REQUIRED_PAPER = ["extensions/qorqut-paper/pyproject.toml", "services/paper-service/pyproject.toml", "services/paper-service/requirements/runtime.lock"]
-REQUIRED_FASTMAIL = ["extensions/qorqut-fastmail/pyproject.toml", "extensions/qorqut-fastmail/constraints.txt"]
-REQUIRED_CONTENT = ["extensions/content-library/pyproject.toml", "extensions/qorqut-content/pyproject.toml"]
-REQUIRED_GOOGLE = ["qorqut-code/extensions/google/pyproject.toml"]
-REQUIRED_OPENROUTER = ["qorqut-code/extensions/openrouter/pyproject.toml"]
-REQUIRED_SLACK = ["qorqut-code/extensions/slack/pyproject.toml"]
-REQUIRED_WHATSAPP = ["qorqut-code/extensions/whatsapp/pyproject.toml"]
+REQUIRED_WHATSAPP = [WHATSAPP_CODE + "/pyproject.toml"]
 
 NOT_INCLUDED = ["owner identity and installation configuration", "operating-system services", "native coding CLIs", "browser runtime (npm)",
                 "WhatsApp tool (Go build)", "Paper web UI artifact (npm build)", "any started process or provider contact"]
@@ -162,12 +171,9 @@ def inside(path, parent):
 
 
 class Preparer:
-    def __init__(self, source, output, content, paper, fastmail=False, wheel_cache=None,
-                 openrouter=False, whatsapp=None, google=False, slack=False):
-        self.source, self.output, self.content, self.paper, self.fastmail = source, output, content, paper, fastmail
-        self.openrouter = openrouter
-        self.google, self.slack = google, slack
-        self.whatsapp = whatsapp                       # the built qorqut-whatsapp wheel, or None
+    def __init__(self, source, output, paper, wheel_cache=None, whatsapp=None):
+        self.source, self.output, self.paper = source, output, paper
+        self.whatsapp = whatsapp                       # the helper build's qorqut-whatsapp wheel, or None
         self.wheel_cache = wheel_cache
         self.wheel_inputs, self.reused = {}, set()
         self.src, self.wheels, self.logs = output / "src", output / "wheels", output / "logs"
@@ -194,11 +200,7 @@ class Preparer:
 
     def check_source(self):
         self.check_links()
-        required = (REQUIRED + (REQUIRED_PAPER if self.paper else []) + (REQUIRED_CONTENT if self.content else [])
-                    + (REQUIRED_FASTMAIL if self.fastmail else [])
-                    + (REQUIRED_GOOGLE if self.google else [])
-                    + (REQUIRED_OPENROUTER if self.openrouter else [])
-                    + (REQUIRED_SLACK if self.slack else [])
+        required = (REQUIRED + (REQUIRED_PAPER if self.paper else [])
                     + (REQUIRED_WHATSAPP if self.whatsapp else []))
         missing = [name for name in required if not (self.source / name).exists()]
         if missing:
@@ -219,18 +221,6 @@ class Preparer:
         sources = [*ENGINES, EMAIL_ENGINE, HOST]
         if self.paper:
             sources += [PAPER_SERVICE, PAPER_BRIDGE]
-        if self.content:
-            sources += CONTENT
-        if self.fastmail:
-            sources.append(FASTMAIL_BRIDGE)
-        if self.google:
-            sources.append(GOOGLE)
-        if self.openrouter:
-            sources.append(OPENROUTER)
-        if self.slack:
-            sources.append(SLACK)
-        if self.whatsapp:
-            sources.append(WHATSAPP)
         return sources
 
     # --- subprocess and files ---------------------------------------------------------------------------------------
@@ -257,8 +247,6 @@ class Preparer:
         return directory / "bin" / "python"
 
     def build(self, python, key, relative):
-        if key == WHATSAPP[0]:
-            return self.adopt_built_wheel(key, relative)
         # Hash bytes/modes/links, not Git SHA or timestamps: an unrelated commit
         # must not rebuild this package, and a changed resource must invalidate it.
         inputs = {"source": _snapshot.snapshot_sha256(self.src / relative),
@@ -282,35 +270,96 @@ class Preparer:
             self.meta[key] = Parser().parsestr(archive.read(member).decode())
         return wheel
 
-    def adopt_built_wheel(self, key, relative):
-        """Take the helper build's wheel after proving its package files are this export's."""
+    def adopt_whatsapp_helper(self):
+        """Take the helper, its build record and its notices out of the helper build's wheel and put them into the source copy
+        beside the extension's code, after proving that the rest of the wheel is this export's.
+
+        Only ``WHATSAPP_BUILT`` is taken, and only under ``qorqut_whatsapp/`` of the extension's ``code/``: a name that is
+        absolute, climbs out with ``..`` or is a link is refused, as is a file the export already holds or a folder on the way
+        that is a link. The helper is written executable (0o755) and the other files 0o644, as far as this process's umask
+        allows. Nothing is installed and nothing of the wheel is kept."""
         if not self.whatsapp.is_file() or self.whatsapp.is_symlink() or self.whatsapp.suffix != ".whl":
             raise PrepareError(f"--with-whatsapp is not a wheel file: {self.whatsapp}")
-        root = self.src / relative
+        root = self.src / WHATSAPP_CODE
+        package = root / WHATSAPP_HELPER.split("/")[0]
+        if package.is_symlink() or not package.is_dir():
+            raise PrepareError(f"the export has no {WHATSAPP_CODE}/{package.name} folder")
+        taken = []
         with zipfile.ZipFile(self.whatsapp) as archive:
-            for name in archive.namelist():
+            names = archive.namelist()
+            for name, count in Counter(names).items():
+                if count > 1:
+                    raise PrepareError(f"the WhatsApp wheel holds {name} more than once")
+            members = {info.filename: info for info in archive.infolist()}
+            for name in names:
                 if name.endswith("/") or name.split("/", 1)[0].endswith(".dist-info"):
                     continue
                 if any(name == built or (built.endswith("/") and name.startswith(built)) for built in WHATSAPP_BUILT):
+                    info = members[name]
+                    parts = PurePosixPath(name).parts
+                    kind = stat.S_IFMT(info.external_attr >> 16)
+                    if (name.startswith("/") or "\\" in name or ".." in parts or "" in name.split("/")
+                            or any(ord(character) < 32 for character in name)):
+                        raise PrepareError(f"the WhatsApp wheel file {name} is not a name inside {WHATSAPP_CODE}/{package.name}")
+                    if kind and kind != stat.S_IFREG:
+                        raise PrepareError(f"the WhatsApp wheel file {name} is a link or another special file")
+                    if info.file_size > _snapshot.MAX_FILE:
+                        raise PrepareError(f"the WhatsApp wheel file {name} is larger than the source snapshot allows")
+                    taken.append(info)
                     continue
                 path = root / name
                 if ".." in Path(name).parts or path.is_symlink() or not path.is_file() or path.read_bytes() != archive.read(name):
-                    raise PrepareError(f"the WhatsApp wheel file {name} is not the export's {relative}/{name}")
+                    raise PrepareError(f"the WhatsApp wheel file {name} is not the export's {WHATSAPP_CODE}/{name}")
             missing = [built for built in WHATSAPP_BUILT if not any(n == built or (built.endswith("/") and n.startswith(built))
-                                                                    for n in archive.namelist())]
+                                                                    for n in names)]
             if missing:
                 raise PrepareError("the WhatsApp wheel lacks its built " + ", ".join(missing))
-        wheel = self.wheels / self.whatsapp.name
-        shutil.copy2(self.whatsapp, wheel)
-        self.wheel_inputs[key] = hashlib.sha256(wheel.read_bytes()).hexdigest()
-        self.built[key] = wheel
-        with zipfile.ZipFile(wheel) as archive:
-            member = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
-            self.meta[key] = Parser().parsestr(archive.read(member).decode())
-        project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
-        if self.meta[key]["Name"] != project["name"] or self.meta[key]["Version"] != project["version"]:
-            raise PrepareError("the WhatsApp wheel is not qorqut-whatsapp at the export's version")
-        return wheel
+            try:
+                member = next(name for name in names if re.fullmatch(r"[^/]+\.dist-info/METADATA", name))
+            except StopIteration:
+                raise PrepareError("the WhatsApp wheel has no distribution METADATA") from None
+            metadata = Parser().parsestr(archive.read(member).decode())
+            project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+            if metadata["Name"] != project["name"] or metadata["Version"] != project["version"] or project["name"] != WHATSAPP_WHEEL:
+                raise PrepareError("the WhatsApp wheel is not qorqut-whatsapp at the export's version")
+            for info in taken:                      # every refusal comes before the first file is written
+                if os.path.lexists(root / info.filename):
+                    raise PrepareError(f"the export already holds {WHATSAPP_CODE}/{info.filename}")
+                folder = package
+                for part in PurePosixPath(info.filename).parts[1:-1]:
+                    folder = folder / part
+                    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                        raise PrepareError(f"{WHATSAPP_CODE}/{folder.relative_to(root).as_posix()} is a link or not a folder")
+            for info in taken:
+                target = root / info.filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # A new file, so a link of that name makes this refuse; the mode is the process's own mask applied to 0o755
+                # for the helper and 0o644 for the rest.
+                descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                                     0o755 if info.filename == WHATSAPP_HELPER else 0o644)
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(archive.read(info))
+                if info.filename == WHATSAPP_HELPER and not os.access(target, os.X_OK):
+                    raise PrepareError(f"the WhatsApp helper in {WHATSAPP_CODE} is not executable; check this process's umask")
+        self.seal_source()
+
+    def seal_source(self):
+        """Record the files the copy gained in its source manifest, the way ``runtime_source.py project`` records the files it
+        leaves out: the manifest names each component's content digest, and the copy is checked against it again by the build,
+        by the installation's initialization and by ``check_installed_host.py``. The commit and tree of every component stay the
+        export's; only the content digest of the component that holds the extension folder changes."""
+        manifest_file = self.src / "SOURCE-MANIFEST.json"
+        manifest = _snapshot.validate_manifest(json.loads(manifest_file.read_text(), object_pairs_hook=_snapshot.unique_object))
+        owner = self.owner(WHATSAPP_FOLDER)
+        for component in manifest["components"]:
+            if component["name"] == owner["name"]:
+                component["snapshot_sha256"] = _snapshot.component_digest(self.src, component, manifest["components"])
+        manifest_file.write_bytes(_snapshot.canonical(manifest) + b"\n")
+        try:
+            sealed, self.manifest_digest = _snapshot.validate_export(self.src)
+        except (OSError, ValueError) as exc:
+            raise PrepareError(str(exc)) from exc
+        self.components = sealed["components"]
 
     def cached_wheel(self, fingerprint):
         if self.wheel_cache is None:
@@ -411,7 +460,9 @@ class Preparer:
                 raise PrepareError("Copied export differs from the validated source")
         except (OSError, ValueError) as exc:
             raise PrepareError(str(exc)) from exc
-        venv, email_venv, paper_venv = (self.output / name for name in ("venv", "email-engine-venv", "paper-service-venv"))
+        if self.whatsapp:
+            self.adopt_whatsapp_helper()
+        venv, paper_venv = (self.output / name for name in ("venv", "paper-service-venv"))
         python = self.make_environment(venv)
         for key, relative in self.wheel_sources():
             self.build(python, key, relative)
@@ -419,30 +470,17 @@ class Preparer:
         # Every environment's first-party set is fixed and checked here, before any install can reach for a package.
         wheel = self.built
         self.plan_first_party()
-        host = ([key for key, _ in ENGINES] + [EMAIL_ENGINE[0]] + [key for key, _ in CONTENT if self.content] + (["qorqut-paper"] if self.paper else [])
-                + (["qorqut-fastmail"] if self.fastmail else [])
-                + ([GOOGLE[0]] if self.google else [])
-                + (["qorqut-openrouter"] if self.openrouter else [])
-                + (["qorqut-slack"] if self.slack else [])
-                + ([WHATSAPP[0]] if self.whatsapp else []))
+        host = [key for key, _ in ENGINES] + [EMAIL_ENGINE[0]] + (["qorqut-paper"] if self.paper else [])
         self.check_first_party("venv", [*host, "host"], {"host": HOST_EXTRAS})
-        if self.fastmail:
-            self.check_first_party("email-engine-venv", ["email-engine"])
         lock = self.src / "services/paper-service/requirements/runtime.lock"
         if self.paper:
             self.check_first_party("paper-service-venv", ["paper-service"])
             self.check_lock(lock)
 
         constraints = self.src / "qorqut-code/app/service-constraints.txt"
-        pins = ["-c", constraints] + (["-c", self.src / "extensions/qorqut-fastmail/constraints.txt"] if self.fastmail else [])
-        self.run("install host environment", [python, "-m", "pip", "install", *pins, *(wheel[key] for key in host),
+        self.run("install host environment", [python, "-m", "pip", "install", "-c", constraints, *(wheel[key] for key in host),
                                               f"{wheel['host']}[{','.join(HOST_EXTRAS)}]"])
         environments = {"venv": self.inventory(python)}
-
-        if self.fastmail:
-            email_python = self.make_environment(email_venv)
-            self.run("install email engine", [email_python, "-m", "pip", "install", wheel["email-engine"]])
-            environments["email-engine-venv"] = self.inventory(email_python)
 
         if self.paper:
             paper_python = self.make_environment(paper_venv)
@@ -484,8 +522,7 @@ class Preparer:
                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "source": sources[key],
                            "component": component["name"], "commit": component["commit"], "tree": component["tree"],
                            "build_inputs_sha256": self.wheel_inputs[key], "reused": key in self.reused})
-        selection = {"content": self.content, "paper": self.paper, "fastmail": self.fastmail, "google": self.google,
-                     "openrouter": self.openrouter, "slack": self.slack, "whatsapp": bool(self.whatsapp)}
+        selection = {"paper": self.paper, "whatsapp": bool(self.whatsapp)}
         receipt = {"format": 1, "state": "prepared-not-configured", "prepared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    "python": sys.version.split()[0], "selection": selection,
                    "source_components": self.components, "source_manifest_sha256": self.manifest_digest, "wheels": wheels, "environments": environments, "not_included": NOT_INCLUDED}
@@ -496,19 +533,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Prepare local source copies, first-party wheels and Python environments from an export.")
     parser.add_argument("--source-root", required=True, help="directory written by export-unified.py")
     parser.add_argument("--output", required=True, help="new or empty output directory")
-    parser.add_argument("--with-content", action="store_true", help="also install the content-creation extension wheels")
     parser.add_argument("--with-paper", action="store_true", help="also prepare the Paper service environment and host bridge")
-    parser.add_argument("--with-fastmail", action="store_true",
-                        help="also prepare the email engine environment and the Fastmail host bridge (nothing is configured or started)")
-    parser.add_argument("--with-google", action="store_true",
-                        help="also install the Google connection wheel (nothing is selected, configured or connected)")
-    parser.add_argument("--with-openrouter", action="store_true",
-                        help="also install the OpenRouter extension wheel (nothing is selected, no key is read and OpenRouter is not contacted)")
-    parser.add_argument("--with-slack", action="store_true",
-                        help="also install the Slack extension wheel (nothing is selected or connected and Slack is not contacted)")
     parser.add_argument("--with-whatsapp", type=Path, metavar="WHEEL",
-                        help="also install this qorqut-whatsapp wheel built by extensions/whatsapp/tools/build.py from the same commit "
-                             "(nothing is selected or started and WhatsApp is not contacted)")
+                        help="also put the helper, build record and notices of this qorqut-whatsapp wheel (built by "
+                             "extensions/whatsapp/tools/build.py from the same commit) into the WhatsApp extension folder of the source "
+                             "copy; no wheel is installed (nothing is selected or started and WhatsApp is not contacted)")
     cache = parser.add_mutually_exclusive_group()
     cache.add_argument("--wheel-cache", type=Path,
                        default=Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "qorqbot/wheels",
@@ -533,11 +562,8 @@ def main(argv=None):
         wheel_cache = None if arguments.no_wheel_cache else arguments.wheel_cache.resolve()
         if wheel_cache is not None and any(inside(wheel_cache, p) or inside(p, wheel_cache) for p in (source, output)):
             raise PrepareError("--wheel-cache must be separate from the source export and prepared output")
-        preparer = Preparer(source, output, arguments.with_content, arguments.with_paper, arguments.with_fastmail,
-                            wheel_cache,
-                            openrouter=arguments.with_openrouter,
-                            whatsapp=arguments.with_whatsapp.resolve() if arguments.with_whatsapp else None,
-                            google=arguments.with_google, slack=arguments.with_slack)
+        preparer = Preparer(source, output, arguments.with_paper, wheel_cache,
+                            whatsapp=arguments.with_whatsapp.resolve() if arguments.with_whatsapp else None)
         preparer.check_source()
         try:
             preparer.prepare()

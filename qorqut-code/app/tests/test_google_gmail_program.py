@@ -6,6 +6,13 @@ from unittest import mock
 import contextlib
 import unittest
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_operations.background.programs import ProgramPending, ProgramRegistry, ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
 
@@ -180,11 +187,11 @@ class DispatchTests(Base):
 
     def test_the_engine_error_before_a_receipt_is_a_definite_failure_not_a_retry(self):
         control = self.control()
-        self.route("POST", "actions", DomainError("gmail_sender_identity_denied", "no"))
+        self.route("POST", "actions", DomainError("google_sender_identity_denied", "no"))
 
         with self.assertRaises(DomainError) as raised:
             self.run_program(control)
-        self.assertEqual(raised.exception.code, "gmail_sender_identity_denied")
+        self.assertEqual(raised.exception.code, "google_sender_identity_denied")
         self.assertEqual(len(self.posts()), 1)
 
 
@@ -290,7 +297,10 @@ class ShapeTests(Base):
         self.assertEqual(definition.global_capabilities, ("manage_gmail",))
         self.assertEqual(definition.recover, registered.recover)
         self.assertEqual(definition.timeout_seconds, 120)
-        self.assertEqual(sorted(definition.input_schema["properties"]["operation"]["enum"]), sorted(ops.MUTATIONS))
+        # The job names the program's own operation, as the program froze it before the tools were renamed: a job queued
+        # before the rename is refused at dispatch if this definition changes.
+        self.assertEqual(sorted(definition.input_schema["properties"]["operation"]["enum"]),
+                         sorted(name.removeprefix("google_") for name in ops.MUTATIONS))
 
 
 class AuthorityTests(unittest.TestCase):

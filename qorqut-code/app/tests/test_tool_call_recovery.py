@@ -328,7 +328,7 @@ class RevisionTests(Harness):
             described = tool['properties']['expected_revision']
             self.assertEqual((described['type'], described['minimum']), ('integer', 1))
             self.assertIn('Optional for Task writes', described['description'])
-            self.assertIn('Required when editing other existing records', described['description'])
+            self.assertIn('required when editing any other existing record', described['description'])
         self.assertNotIn('expected_revision', mcp.tool_schema(self.registry, 'tasks_list')['properties'])
 
 

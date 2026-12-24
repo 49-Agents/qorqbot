@@ -31,8 +31,9 @@ def take_lock(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-# WhatsApp is built in (selected by the launcher, see native_launch.select_whatsapp), so no bundle installs it.
-FACTORIES = {name: 'qorqut_' + name + '.extension:create' for name in ('fastmail', 'telegram')}
+# Every extension that ships with the app is a built-in extension folder (nothing selects it), so no bundle installs one: no
+# extension id has a factory here until one is released as a bundle of today's kind.
+FACTORIES = {}
 
 
 def _shared_checks():

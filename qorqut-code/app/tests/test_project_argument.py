@@ -286,6 +286,21 @@ class MCPTests(Harness):
         with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None):
             return self.send('agentic_access', {'operation': 'catalog.list', **context})
 
+    def test_agentic_refusals_point_to_flares(self):
+        access = self.registry.get('agentic_access').read.__self__
+        profile = NS(agent_id=self.agent, revision=1,
+                     scope=NS(kind='ecosystem', global_capabilities={native_access.CAPABILITY}))
+        access.resolver.profile = lambda principal, connection=None: (profile, {'workspace': WORKSPACE})
+        operations = [next(name for name in native_access.OPERATIONS if name.startswith(prefix))
+                      for prefix in ('authoring.', 'overseer.')]
+        with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None), \
+             patch.object(native_access, 'active_role_holder', lambda *a: None):
+            for operation in operations:
+                result = self.send('agentic_access', {'operation': operation})
+                self.assertEqual(result['status'], 'error')
+                self.assertIn('flare_raise', result['error']['message'])
+                self.assertNotIn('experience_observation_file', result['error']['message'])
+
     def test_agentic_access_without_a_project(self):
         result = self.access(work_type='research')
         self.assertEqual(result['status'], 'ok', result)

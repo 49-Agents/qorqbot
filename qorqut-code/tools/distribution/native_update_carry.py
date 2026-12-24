@@ -230,7 +230,22 @@ def _unique(pairs):
 def _backup(root, values):
     root = Path(root)
     instance = root / 'instance'
-    paths = _paths(values)
+    requested = _paths(values)
+    paths = []
+    for relative in requested:
+        _safe_parent(instance, relative)
+        current = PurePosixPath()
+        for part in relative.parts:
+            current /= part
+            try:
+                instance.joinpath(*current.parts).lstat()
+            except FileNotFoundError:
+                break
+        if any(current == path or path in current.parents for path in paths):
+            continue
+        paths = [path for path in paths if current not in path.parents]
+        paths.append(current)
+    paths = _paths([str(path) for path in paths])
     entries = _snapshot(instance, paths)
     size = sum(entry.get('size', 0) if entry['type'] != 'link' else len(os.fsencode(entry['target']))
                for entry in entries)
@@ -496,24 +511,44 @@ def _relock(instance_lock):
             raise RestoreFailed("Another program is using Qorqbot's data.") from exc
 
 
-def run(root, env, record, save, progress, instance_lock):
-    """Back up the instance and run the new runtime's offline update."""
+def backup(root, env, record, save, progress):
+    """Plan the update and save its instance paths before migration."""
     root = Path(root).absolute()
     wanted = _plan(root, env)
-    if not wanted['needed']:
-        for step in ('backup', 'database', 'instructions', 'agents'):
-            progress(step, 'skipped')
-        return False
     progress('backup', 'running')
     try:
         paths = _backup(root, wanted.get('backup'))
     except Exception:
         progress('backup', 'failed')
         raise
-    record['phase'] = 'carrying'
+    record['phase'] = 'backed-up'
     record['carry'] = {'backup': BACKUP, 'paths': [str(path) for path in paths]}
     save(record)
     progress('backup', 'done')
+
+
+def run(root, env, record, save, progress, instance_lock):
+    """Run the new runtime's offline update, keeping the saved instance for recovery."""
+    root = Path(root).absolute()
+    wanted = _plan(root, env)
+    backed_up = record.get('phase') == 'backed-up'
+    if not wanted['needed']:
+        for step in (('database', 'instructions', 'agents') if backed_up
+                     else ('backup', 'database', 'instructions', 'agents')):
+            progress(step, 'skipped')
+        return False
+    if not backed_up:
+        progress('backup', 'running')
+        try:
+            paths = _backup(root, wanted.get('backup'))
+        except Exception:
+            progress('backup', 'failed')
+            raise
+        record['carry'] = {'backup': BACKUP, 'paths': [str(path) for path in paths]}
+    record['phase'] = 'carrying'
+    save(record)
+    if not backed_up:
+        progress('backup', 'done')
     failure = None
     locks.release(instance_lock)
     try:
@@ -524,6 +559,8 @@ def run(root, env, record, save, progress, instance_lock):
         _relock(instance_lock)
     if failure is None:
         return True
+    if backed_up:
+        raise ValueError(str(failure)) from failure
     try:
         restore(root, record)
     except Exception as exc:

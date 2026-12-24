@@ -32,9 +32,7 @@ command = sys.argv[5]
 paths = json.loads((root / 'paths.json').read_text())
 if command == 'plan':
     print('Test plan diagnostic.', file=sys.stderr, flush=True)
-    result = {'needed': mode != 'none'}
-    if result['needed']:
-        result['backup'] = paths
+    result = {'needed': mode != 'none', 'backup': paths}
     print(json.dumps({'ok': True, 'result': result}), flush=True)
     sys.exit(0)
 instance = root / 'instance'
@@ -214,14 +212,20 @@ class CarryFilesTests(unittest.TestCase):
             carry.restore(self.root, record)
         self.assertEqual(self.snapshot(), before)
 
-    def run_update(self):
+    def staged_update(self):
         record = {'phase': 'switched'}
         saved, progress = [], []
+        environment = dict(os.environ)
         def save(value):
             saved.append(json.loads(json.dumps(value)))
         def update(step, state):
             progress.append((step, state))
-        return record, saved, progress, lambda: carry.run(self.root, dict(os.environ), record, save, update, self.lock)
+        return (record, saved, progress, lambda: carry.backup(self.root, environment, record, save, update),
+                lambda: carry.run(self.root, environment, record, save, update, self.lock))
+
+    def run_update(self):
+        record, saved, progress, _, run = self.staged_update()
+        return record, saved, progress, run
 
     def test_failed_apply_restores_and_resets_phase(self):
         before = self.snapshot()
@@ -275,6 +279,116 @@ class CarryFilesTests(unittest.TestCase):
         self.assertEqual(record, {'phase': 'switched'})
         self.assertEqual(saved, [])
         self.assertEqual(progress, [(name, 'skipped') for name in ('backup', 'database', 'instructions', 'agents')])
+
+    def test_backup_before_migration_saves_the_paths_and_changes_nothing(self):
+        (self.root / 'mode').write_text('ok')
+        before = self.snapshot()
+        record, saved, progress, backup, _ = self.staged_update()
+        backup()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(record['phase'], 'backed-up')
+        self.assertEqual(record['carry'], {'backup': carry.BACKUP, 'paths': PATHS})
+        self.assertEqual([entry['phase'] for entry in saved], ['backed-up'])
+        self.assertEqual(progress, [('backup', 'running'), ('backup', 'done')])
+
+    def test_run_after_backup_takes_no_second_backup(self):
+        (self.root / 'mode').write_text('ok')
+        record, saved, progress, backup, run = self.staged_update()
+        with mock.patch.object(carry, '_backup', wraps=carry._backup) as taken:
+            backup()
+            self.assertTrue(run())
+        self.assertEqual(taken.call_count, 1)
+        self.assertEqual(record['phase'], 'carrying')
+        self.assertEqual([entry['phase'] for entry in saved], ['backed-up', 'carrying'])
+        self.assertEqual(progress, [('backup', 'running'), ('backup', 'done')]
+                         + [(step, state) for step in ('database', 'instructions', 'agents')
+                            for state in ('running', 'done')] + [('verify', 'running')])
+
+    def test_no_work_after_backup_skips_three_steps_and_keeps_the_backup(self):
+        (self.root / 'mode').write_text('none')
+        before = self.snapshot()
+        record, saved, progress, backup, run = self.staged_update()
+        backup()
+        self.assertFalse(run())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(record['phase'], 'backed-up')
+        self.assertEqual([entry['phase'] for entry in saved], ['backed-up'])
+        self.assertEqual(progress, [('backup', 'running'), ('backup', 'done')]
+                         + [(name, 'skipped') for name in ('database', 'instructions', 'agents')])
+
+    def test_failed_apply_after_backup_leaves_the_restore_to_the_caller(self):
+        before = self.snapshot()
+        record, saved, _, backup, run = self.staged_update()
+        backup()
+        with self.assertRaisesRegex(ValueError, 'The test update failed'):
+            run()
+        self.assertNotEqual(self.snapshot(), before)
+        self.assertEqual(record['phase'], 'carrying')
+        self.assertEqual(record['carry']['backup'], carry.BACKUP)
+        self.assertEqual([entry['phase'] for entry in saved], ['backed-up', 'carrying'])
+        carry.restore(self.root, record)
+        self.assertEqual(self.snapshot(), before)
+
+    def private_folder(self, name, mode=0o700):
+        folder = self.instance / name
+        folder.mkdir(mode=mode, parents=True, exist_ok=True)
+        for parent in (folder, *folder.parents):
+            if parent == self.instance:
+                break
+            parent.chmod(mode)
+        return folder
+
+    def test_missing_private_folders_are_saved_as_their_topmost_missing_parent(self):
+        listed = PATHS + ['private/extensions/treg', 'private/extensions/other', 'operations/context-graph',
+                          'operations/.runtime/context']
+        before = tree(self.instance)
+        paths = carry._backup(self.root, listed)
+        self.assertEqual([str(path) for path in paths],
+                         PATHS + ['private', 'operations/context-graph', 'operations/.runtime/context'])
+        manifest = json.loads((self.root / carry.BACKUP / 'BACKUP.json').read_text())
+        kinds = {entry['path']: entry['type'] for entry in manifest['entries']}
+        for name in ('private', 'operations/context-graph', 'operations/.runtime/context'):
+            self.assertEqual(kinds[name], 'absent')
+        self.assertFalse(any(name.startswith('private/') for name in kinds))
+        record = {'phase': 'backed-up', 'carry': {'backup': carry.BACKUP, 'paths': [str(path) for path in paths]}}
+        folder = self.private_folder('private/extensions/treg')
+        self.write('private/extensions/treg/setup.json', b'new key', 0o600)
+        self.write('operations/context-graph/note.txt', b'context', 0o600)
+        self.write('operations/.runtime/context/state', b'state', 0o600)
+        self.assertTrue(folder.exists())
+        carry.restore(self.root, record)
+        self.assertEqual(tree(self.instance), before)
+        carry.restore(self.root, record)
+        self.assertEqual(tree(self.instance), before)
+
+    def test_a_missing_folder_below_an_existing_parent_leaves_the_parent_alone(self):
+        self.private_folder('private')
+        self.write('private/other', b'private data', 0o600)
+        before = tree(self.instance)
+        paths = carry._backup(self.root, PATHS + ['private/extensions/treg'])
+        self.assertEqual([str(path) for path in paths], PATHS + ['private/extensions'])
+        record = {'phase': 'backed-up', 'carry': {'backup': carry.BACKUP, 'paths': [str(path) for path in paths]}}
+        self.private_folder('private/extensions/treg')
+        self.write('private/extensions/treg/setup.json', b'new key', 0o600)
+        carry.restore(self.root, record)
+        self.assertEqual(tree(self.instance), before)
+        self.assertEqual(stat.S_IMODE((self.instance / 'private').stat().st_mode), 0o700)
+
+    def test_restore_keeps_modes_of_existing_private_files_and_folders(self):
+        self.private_folder('private/extensions/treg')
+        self.write('private/extensions/treg/setup.json', b'old key', 0o600)
+        self.write('private/extensions/treg/settings.json', b'old settings', 0o600)
+        before = tree(self.instance)
+        paths = carry._backup(self.root, PATHS + ['private/extensions/treg'])
+        self.assertIn('private/extensions/treg', [str(path) for path in paths])
+        record = {'phase': 'backed-up', 'carry': {'backup': carry.BACKUP, 'paths': [str(path) for path in paths]}}
+        self.write('private/extensions/treg/setup.json', b'changed', 0o644)
+        (self.instance / 'private/extensions/treg/settings.json').unlink()
+        (self.instance / 'private/extensions/treg').chmod(0o755)
+        carry.restore(self.root, record)
+        self.assertEqual(tree(self.instance), before)
+        self.assertEqual(stat.S_IMODE((self.instance / 'private/extensions/treg/setup.json').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.instance / 'private/extensions/treg').stat().st_mode), 0o700)
 
     def test_log_paths_do_not_follow_links(self):
         outside = self.root / 'outside.txt'

@@ -33,7 +33,9 @@ class BackgroundAuthority:
         self.programs.require(program_id, available=False)
         return str(uuid5(UUID(self.installation(uow)), "program:" + program_id))
 
-    def register_workers(self, uow):
+    def register_workers(self, uow, *, reactivate=()):
+        """Create the missing worker of every program. A worker that exists stays as it is, an inactive one included, except
+        the worker of a program named in ``reactivate``, which is made active again (its extension was connected again)."""
         uow.require_write()
         ids = []
         for program in self.programs:
@@ -43,8 +45,21 @@ class BackgroundAuthority:
                 uow.repository("principals").insert({"id": identity, "kind": "system", "display_name": program.id + " worker"})
             elif actor["kind"] != "system":
                 raise DomainError("invalid_principal", "Program principal identity is occupied")
+            elif not actor["active"] and program.id in reactivate:
+                uow.repository("principals").update(identity, {"active": 1}, expected_revision=actor["revision"])
             ids.append(identity)
         return ids
+
+    def retire_worker(self, program_id, uow):
+        """Set the worker of one program inactive, so it runs nothing and nothing is proposed for it. The principal stays:
+        jobs and approvals it ran refer to it. Whether a worker was active and is now inactive."""
+        uow.require_write()
+        identity = self.worker_id(program_id, uow)
+        actor = uow.repository("principals").get(identity)
+        if actor is None or actor["kind"] != "system" or not actor["active"]:
+            return False
+        uow.repository("principals").update(identity, {"active": 0}, expected_revision=actor["revision"])
+        return True
 
     @staticmethod
     def require_worker(principal_id, project_id, uow):

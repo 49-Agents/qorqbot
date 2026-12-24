@@ -215,8 +215,10 @@ def inside(phase):
     assert b'<html' in request('/').lower()
     session = request('/api/session')['data']
     assert session['is_installation_owner'] and session['operational_timezone'] == 'UTC'
-    # The bundled WhatsApp connector, Google connection and Slack connector are the only selected extensions with dashboard assets; they stay dormant.
-    assert sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions']) == ['google', 'slack', 'whatsapp']
+    # The built-in extension folders with dashboard files, which their cards in Settings use. A start loads them all, also
+    # those that nothing selects, and they stay dormant until they are set up.
+    assert (sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions'])
+            == ['fastmail', 'google', 'slack', 'whatsapp'])
     def command_line(process):
         try:
             return process.read_bytes()
@@ -234,7 +236,12 @@ def inside(phase):
             task_id = connection.execute('SELECT id FROM tasks WHERE title=?',
                 ('Synthetic native package acceptance',)).fetchone()[0]
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert not any(name.startswith('telegram_') for name in tables)
+            telegram = connection.execute("SELECT id FROM extensiontables WHERE id='telegram'").fetchall()
+        # Telegram is a built-in extension folder now: a start makes its nine tables and records them, selected by nobody.
+        assert {name for name in tables if name.startswith('telegram_')} == {
+            'telegram_state', 'telegram_updates', 'telegram_messages', 'telegram_outbox', 'telegram_events',
+            'telegram_signoff_posts', 'telegram_owner_inputs', 'telegram_cleanup_jobs', 'telegram_file_payloads'}, sorted(tables)
+        assert telegram == [('telegram',)], telegram
         marker.write_text('Synthetic acceptance record: preserve across restart and update.\n')
         state.write_text(json.dumps({'task_id': task_id, 'database_inode': db.stat().st_ino,
             'marker_sha256': hashlib.sha256(marker.read_bytes()).hexdigest(), 'owner': session['principal_id']}))
@@ -249,12 +256,13 @@ def inside(phase):
 
 
 def whatsapp(root):
-    """The built-in connector is selected with its guidance imported, and its shipped helper runs here; no account is used."""
+    """The built-in extension folder carries its helper, which runs here; nothing selects the extension and no account is used."""
     import selectors
     factories = [item['factory'] for item in json.loads((root / 'instance/config/extensions.json').read_text())['extensions']]
-    assert 'qorqut_whatsapp.extension:create' in factories, factories
-    assert (root / 'instance/operations/agentic/plugins/imported-whatsapp/agentic.yaml').is_file()
-    helper = root / 'runtime/venv/lib/python3.12/site-packages/qorqut_whatsapp/bin/whatsapp-personal'
+    assert 'qorqut_whatsapp.extension:create' not in factories, factories
+    helper = root / 'runtime/src/qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/bin/whatsapp-personal'
+    assert helper.is_file() and os.access(helper, os.X_OK), helper
+    assert not list((root / 'runtime/venv/lib/python3.12/site-packages').glob('qorqut_whatsapp*')), 'a WhatsApp wheel is installed'
     packets = [{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26', 'capabilities': {},
                 'clientInfo': {'name': 'synthetic-native-acceptance', 'version': '1'}}},
                {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}]

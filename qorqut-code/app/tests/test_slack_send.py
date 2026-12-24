@@ -39,8 +39,8 @@ class AccessTest(unittest.TestCase):
         with self.assertRaises(DomainError) as raised:
             env.require(env.coordinator)
         self.assertEqual((raised.exception.code, str(raised.exception)), ("operation_unavailable", access.NOT_SET_UP))
-        self.assertIn("slack_setup", access.NOT_SET_UP)
-        self.assertIn("When the owner asks for it, set it up with slack_setup.", access.NOT_SET_UP)
+        self.assertNotIn("slack_setup", access.NOT_SET_UP)
+        self.assertIn("When the owner asks for it, set it up with extensions_setup.", access.NOT_SET_UP)
         self.assertNotIn(env.coordinator.principal_id, access.NOT_SET_UP)
         for name, args in (("slack_conversations", {}), ("slack_messages", {"conversation_id": "C100"}),
                            ("slack_search", {"query": "x"})):
@@ -74,7 +74,7 @@ class AccessTest(unittest.TestCase):
 
     def test_a_record_that_cannot_be_read_hides_everything_and_leaks_nothing(self):
         env = Env(self)
-        (env.root / "private" / "slack" / "connection.json").chmod(0o644)
+        (env.root / "private" / "extensions" / "slack" / "connection.json").chmod(0o644)
         with env.rt.database.read() as uow:
             self.assertIsNone(access.bound_agent(env.rt.paths, uow))
         self.assertEqual(env.code(OPERATION, {"conversation_id": "C100", "text": TEXT}), "operation_unavailable")
@@ -184,6 +184,30 @@ class ProposalTest(unittest.TestCase):
 
 
 class ApprovalTest(unittest.TestCase):
+    def test_a_rejected_proposal_queues_nothing_and_sends_nothing(self):
+        env = Env(self)
+        row = env.propose()
+        result = env.rt.signoffs.review(env.owner, row["id"], decision="reject", feedback="No, not this one.", **env.binding(row))
+        self.assertEqual(result.status, "ok", plain(result.error) if result.error else None)
+        env.rt.signoffs.run_one(row["id"])
+        self.assertEqual(env.signoff(row["id"])["decision_json"]["kind"], "reject")
+        self.assertNotEqual(env.signoff(row["id"])["state"], "applied")
+        self.assertEqual((env.jobs(), env.world["posted"], posts(env)), ([], [], []))
+
+    def test_only_the_bound_ordubashy_and_the_owner_see_the_approval(self):
+        """The extension's own privacy rule, through the host's narrowing of every Signoff reader."""
+        from qorqut.signoffs.ports import PrivateSignoffVisibility
+        from qorqut_slack.extension import Slack
+        env = Env(self)
+        slack = Slack()
+        slack.operations = env.operations
+        narrowing = PrivateSignoffVisibility(slack.private_signoffs())
+        with env.rt.database.read() as uow:
+            hidden = {who: OPERATION in narrowing.narrow(ctx, uow)[1] for who, ctx in (
+                ("bound", env.coordinator), ("owner", env.owner), ("other ordubashy", env.rt.other), ("worker", env.worker),
+                ("delegated", env.delegated_ctx()))}
+        self.assertEqual(hidden, {"bound": False, "owner": False, "other ordubashy": True, "worker": True, "delegated": True})
+
     def test_approval_queues_exactly_one_job_and_posts_nothing(self):
         env = Env(self)
         job = env.approve(env.propose(thread_ts=THREAD))
@@ -242,6 +266,15 @@ class ProgramTest(unittest.TestCase):
     def approved(self, **args):
         return self.env.approve(self.env.propose(**args))
 
+    def test_an_approved_job_delivered_twice_sends_once(self):
+        env = self.env
+        job = env.approve(env.propose())
+        self.assertIsInstance(env.run(job), ProgramResult)
+        again = env.run(job)               # the queue delivers the same job again, as it does after a restart
+        self.assertEqual(len(env.world["posted"]), 1)
+        self.assertEqual(len(posts(env)), 1)
+        self.assertIsInstance(again, ProgramResult)
+
     def test_the_program_posts_once_and_a_second_run_does_not(self):
         env, job = self.env, self.approved(thread_ts=THREAD)
         result = env.run(job)
@@ -297,7 +330,7 @@ class ProgramTest(unittest.TestCase):
 
     def test_a_rate_limit_before_the_intent_is_pending_and_leaves_no_intent(self):
         env, job = self.env, self.approved()
-        env.world["failures"]["auth_test"] = [DomainError("rate_limited", "x", retryable=True, details={"retry_after": 40})]
+        env.world["failures"]["auth_test"] = [DomainError("slack_rate_limited", "x", retryable=True, details={"retry_after": 40})]
         result = env.run(job)
         self.assertEqual((type(result), result.retry_after), (ProgramPending, 40))
         self.assertIsNone(env.control(job).saved("dispatch_intent"))
@@ -406,7 +439,7 @@ class ProgramTest(unittest.TestCase):
 
     def test_recovery_cannot_adopt_another_jobs_intent_and_survives_a_lookup_outage(self):
         env, job = self.env, self.intent_without_receipt()
-        env.world["failures"]["history"] = DomainError("rate_limited", "x", retryable=True, details={"retry_after": 99})
+        env.world["failures"]["history"] = DomainError("slack_rate_limited", "x", retryable=True, details={"retry_after": 99})
         result = env.run(job, attempts=2)
         self.assertEqual((type(result), result.retry_after), (ProgramPending, 99))
         env.world["failures"]["history"] = DomainError("slack_reconnect_required", "x")

@@ -120,6 +120,36 @@ class TregLauncherTests(unittest.TestCase):
             self.assertEqual(native_launch.initialize(root, self.env), record)
         migrate.assert_called_once_with(root, self.env)
 
+    def test_an_existing_instance_is_checked_without_migration(self):
+        root = self.fresh_root()
+        instance = root / 'instance'
+        (instance / 'config').mkdir(parents=True)
+        receipt = instance / 'config/initialization-receipt.json'
+        record = {'state': 'initialized', 'instance_root': str(instance), 'components': {}}
+        receipt.write_text(json.dumps(record))
+        before = receipt.read_bytes()
+        with mock.patch.object(native_launch, 'ensure_context_repository') as context, \
+                mock.patch.object(native_launch, 'migrate_treg') as migrate:
+            native_launch.initialize_check(root, self.env)
+        context.assert_not_called()
+        migrate.assert_not_called()
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertFalse((instance / 'operations').exists())
+
+    def test_existing_instance_migration_keeps_context_before_treg(self):
+        root = self.fresh_root()
+        instance = root / 'instance'
+        (instance / 'config').mkdir(parents=True)
+        record = {'state': 'initialized', 'instance_root': str(instance), 'components': {}}
+        (instance / 'config/initialization-receipt.json').write_text(json.dumps(record))
+        order = []
+        with mock.patch.object(native_launch, 'ensure_context_repository',
+                               side_effect=lambda *args: order.append(('context', args))), \
+                mock.patch.object(native_launch, 'migrate_treg',
+                                  side_effect=lambda *args: order.append(('treg', args))):
+            native_launch.migrate_instance(root, self.env)
+        self.assertEqual(order, [('context', (root, self.env, record)), ('treg', (root, self.env))])
+
     def test_a_new_installation_is_carried_over_with_the_environment(self):
         root = self.fresh_root()
         instance = root / 'instance'
@@ -140,8 +170,7 @@ class NoTregWheelTests(unittest.TestCase):
     the whole runtime, its Python environment included, as the contract's section 15 says."""
 
     def test_a_preparation_builds_no_treg_wheel_and_carries_the_folder(self):
-        preparer = load_prepare_local().Preparer(Path('/no-such-export'), Path('/no-such-output'), False, False,
-                                                 google=True, openrouter=True)
+        preparer = load_prepare_local().Preparer(Path('/no-such-export'), Path('/no-such-output'), False)
         names = {name for name, _ in preparer.wheel_sources()}
         self.assertNotIn('qorqut-treg', names)
         repository = Path(__file__).resolve().parents[4]

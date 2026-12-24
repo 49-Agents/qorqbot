@@ -75,8 +75,10 @@ def check_store(paths):
     from qorqut.extensions import installed_selection
     from qorqut.installation import extensions_configuration
     from qorqut.service.changes import ChangeFeed
+    from qorqut.bootstrap.legacy_selection import effective_entries
     try:
-        selection = installed_selection(extensions_configuration(paths.instance_root / 'config/extensions.json'))
+        configuration = extensions_configuration(paths.instance_root / 'config/extensions.json')
+        selection = installed_selection({**configuration, 'extensions': effective_entries(configuration.get('extensions'))})
         open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
     except DomainError as exc:
         raise RuntimeError(STORE_REFUSAL.format(exc.message)) from exc

@@ -77,7 +77,7 @@ class MailArrivalsCase(unittest.TestCase):
         return invoke(self.runtime, "inbox_list", {"consumer_id": self.consumer}, ctx=ctx)["items"]
 
     def file(self):
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         return json.loads(path.read_text()) if path.exists() else None
 
     def cursors(self):
@@ -115,7 +115,7 @@ class FirstSeen(MailArrivalsCase):
     def test_the_cursor_file_is_private_and_holds_only_counts_and_the_note_time(self):
         self.source.add()
         self.first_pass()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
@@ -125,7 +125,7 @@ class FirstSeen(MailArrivalsCase):
     def test_a_missing_or_damaged_cursor_file_is_no_cursors_and_notes_nothing(self):
         self.source.add()
         self.first_pass()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         self.source.add(subject="While the file is damaged")
         path.write_text("{ not json")
         self.assertEqual(self.arrivals.run_once(), 0)
@@ -394,7 +394,7 @@ class Throttle(MailArrivalsCase):
         self.started()
         self.source.add()
         self.arrivals.run_once()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         for bad in ("yesterday", -5, True, None, [1]):
             data = json.loads(path.read_text())
             data["last_note_at"] = bad

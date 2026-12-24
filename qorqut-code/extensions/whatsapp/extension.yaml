@@ -1,0 +1,17 @@
+contract: 1
+id: whatsapp
+name: WhatsApp
+summary: Ordubashy reads your chats to catch you up. Sending a message always needs your approval.
+version: 1.0.0
+delivery: built-in
+platforms: [linux, mac]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_whatsapp.extension:create
+setup:
+  kind: pairing
+  guide: instructions/setup.md
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

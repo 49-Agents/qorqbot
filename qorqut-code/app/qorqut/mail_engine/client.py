@@ -1,6 +1,6 @@
 """How Qorqbot talks to the built-in email engine: one small client over the engine's private HTTP.
 
-The engine's address and administration token are in ``<instance>/private/mail-engine/endpoint.json`` (written by
+The engine's address and administration token are in ``<instance>/private/extensions/mail/endpoint.json`` (written by
 ``supervisor.MailEngine`` at every engine start, readable only by this user). ``Engine`` reads that file on EVERY call, so a
 caller never holds an address or a token that an engine restart has made stale, and the same client works in the service
 process and in a background worker. Every failure is a ``DomainError``: an engine that is not running or does not answer is
@@ -22,18 +22,22 @@ from qorqut_operations.contracts import DomainError
 
 from . import files
 
-DIRECTORY = "mail-engine"
+# The private folder of the ``mail`` extension (``qorqut-code/extensions/mail``); an installation made before that extension kept
+# these files in ``private/mail-engine/``, and ``qorqut.bootstrap.mail_carry_over`` moves them.
+DIRECTORY = ("extensions", "mail")
 ENDPOINT_FILE = "endpoint.json"
 MAX_RESULT_BYTES = 25 * 1024 * 1024
 ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+JMAP_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 ENGINE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MIN_TOKEN = 32
 GMAIL_FIELDS = ("address", "client_id", "client_secret", "refresh_token")
+FASTMAIL_FIELDS = ("account_id", "api_token")
 
 
 def engine_directory(paths):
-    """``<instance>/private/mail-engine``: the engine's endpoint file, its database and the arrival cursors."""
-    return paths.instance_root / "private" / DIRECTORY
+    """``<instance>/private/extensions/mail``: the engine's endpoint file, its database and the arrival cursors."""
+    return paths.instance_root.joinpath("private", *DIRECTORY)
 
 
 def account_id_for(address) -> str:
@@ -53,6 +57,31 @@ def _loopback(url) -> bool:
         ip = None
     return bool(ip is not None and ip.is_loopback and parsed.scheme == "http" and parsed.port
                 and not (parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}))
+
+
+def _gmail_body(record):
+    """``(account_id, body)`` of a Gmail record, or a ``validation_error`` that names no value."""
+    if not isinstance(record, dict) or record.get("kind", "gmail") != "gmail" or not all(
+            isinstance(record.get(name), str) and record[name].strip() for name in GMAIL_FIELDS):
+        raise DomainError("validation_error", "A Gmail account needs an address, a client id, a client secret and a refresh key")
+    account_id = record.get("account_id") or account_id_for(record["address"])
+    if not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id):
+        raise DomainError("validation_error", "The mail account id is not valid")
+    return account_id, {"kind": "gmail", **{name: record[name] for name in GMAIL_FIELDS}}
+
+
+def _fastmail_body(record):
+    """``(account_id, body)`` of a Fastmail record, or a ``validation_error`` that names no value. The id is the record's
+    own: nothing is derived from an address."""
+    jmap = record.get("jmap_account_id")
+    if not all(isinstance(record.get(name), str) and record[name].strip() for name in FASTMAIL_FIELDS):
+        raise DomainError("validation_error", "A Fastmail account needs an account id and an API token")
+    if not ACCOUNT_ID.fullmatch(record["account_id"]):
+        raise DomainError("validation_error", "The mail account id is not valid")
+    if jmap is not None and not (isinstance(jmap, str) and JMAP_ACCOUNT_ID.fullmatch(jmap)):
+        raise DomainError("validation_error", "The Fastmail account id is not valid")
+    body = {"kind": "fastmail", **{name: record[name] for name in FASTMAIL_FIELDS}}
+    return record["account_id"], {**body, **({"jmap_account_id": jmap} if jmap is not None else {})}
 
 
 class Engine:
@@ -143,16 +172,14 @@ class Engine:
         return found
 
     def put_account(self, record) -> dict:
-        """Hand the engine one Gmail account: ``record`` has ``address``, ``client_id``, ``client_secret`` and
-        ``refresh_token`` (and ``account_id``, otherwise derived from the address). Idempotent: the same id is replaced. The
-        engine keeps the credentials in memory only. Returns the engine's public record of the account."""
-        if not isinstance(record, dict) or record.get("kind", "gmail") != "gmail" or not all(
-                isinstance(record.get(name), str) and record[name].strip() for name in GMAIL_FIELDS):
-            raise DomainError("validation_error", "A Gmail account needs an address, a client id, a client secret and a refresh key")
-        account_id = record.get("account_id") or account_id_for(record["address"])
-        if not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id):
-            raise DomainError("validation_error", "The mail account id is not valid")
-        body = {"kind": "gmail", **{name: record[name] for name in GMAIL_FIELDS}}
+        """Hand the engine one account. A Gmail record has ``address``, ``client_id``, ``client_secret`` and ``refresh_token``
+        (and ``account_id``, otherwise derived from the address). A Fastmail record has ``kind`` ``"fastmail"``, its own
+        ``account_id`` (never derived) and ``api_token``, and may name a ``jmap_account_id``. Idempotent: the same id is
+        replaced. The engine keeps the credentials in memory only. Returns the engine's public record of the account."""
+        if isinstance(record, dict) and record.get("kind") == "fastmail":
+            account_id, body = _fastmail_body(record)
+        else:
+            account_id, body = _gmail_body(record)
         return self.request("PUT", "/accounts/" + quote(account_id, safe=""), json=body)
 
     def delete_account(self, account_id) -> bool:

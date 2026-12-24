@@ -3,10 +3,12 @@
 
 The caller supplies an archive and its SHA-256, or the launcher passes a request.
 The updater replaces runtime/ and the qorqbot launcher. It asks update_carry.py
-to back up and update instance data when needed, and asks the new runtime to
-perform setup and the final admission check. The journal moves from prepared
-to switched, optionally carrying, then complete; recovery uses restoring and
-restored-before-start.
+to plan and back up instance data, then update it when needed, and asks the new
+runtime to perform setup and the final admission check. The journal moves from
+prepared to switched, backed-up, optionally carrying, then complete; recovery
+uses restoring and restored-before-start.
+
+Updaters installed from version 1.7.0 or earlier still call full initialization before admission.
 
 It never downloads a package or starts Qorqbot in manual mode. It does not roll
 back an update after the new version has started.
@@ -220,14 +222,14 @@ def recover(root, launcher, carry):
         retain_completed(root, launcher)
         print('Completed update records retained in .updates. Qorqbot can start normally.')
         return
-    if record.get('phase') not in {'prepared', 'switched', 'carrying', 'restoring'}:
+    if record.get('phase') not in {'prepared', 'switched', 'backed-up', 'carrying', 'restoring'}:
         raise ValueError('Unrecognized update recovery state; no files were changed')
-    carrying = record.get('phase') == 'carrying'
-    if carrying:
+    backed_up = record.get('phase') in {'backed-up', 'carrying'}
+    if backed_up:
         carry.restore(root, record)
     restore_runtime(root, launcher, record)
     retain_completed(root, launcher)
-    if carrying:
+    if backed_up:
         print('The old version and your data are back as they were before the update. Start Qorqbot normally.')
     else:
         print('Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
@@ -473,16 +475,20 @@ def main(argv=None, *, progress=None):
                     progress.reason = 'Close the remaining Qorqbot processes, then try again.'
                     raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
                 config = launcher.read_json(instance / 'config/extensions.json')
-                # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
-                # the new launcher's first start, which takes it out of this list.
+                # The old factories of treg, OpenRouter, Slack, WhatsApp, Telegram, Google and Fastmail are accepted here on
+                # purpose: an installation that still selects one is carried over by the update itself, once the instance is
+                # saved, and otherwise by the new launcher's first start.
                 bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
-                           launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
+                           launcher.WHATSAPP_FACTORY, launcher.TELEGRAM_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY,
+                           launcher.FASTMAIL_FACTORY}
                 if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
                     progress.reason = 'The selected extensions cannot be updated with this package.'
                     raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
                                      'core, the bundled calendar provider, the treg extension or the entry an installation '
-                                     'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
-                                     'the bundled Google connection and the bundled Slack connector')
+                                     'made before it, the bundled OpenRouter extension, the WhatsApp extension or the entry '
+                                     'an installation made before it, the bundled Google connection, the bundled Slack '
+                                     'connector, the Telegram extension or the entry an installation made before it, and the '
+                                     'Fastmail extension or the entry an installation made before it')
                 progress('stop', 'done')
                 stage.mkdir(mode=0o700)
                 try:
@@ -523,12 +529,12 @@ def main(argv=None, *, progress=None):
                         progress('switch', 'done')
                         progress('setup', 'running')
                         # The environment must be created at its final absolute path.
-                        setup = ('import importlib.util,pathlib,sys;'
-                                 'root=pathlib.Path(sys.argv[1]);'
-                                 'spec=importlib.util.spec_from_file_location("setup",root/"runtime/launch.py");'
-                                 'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);'
-                                 'env=m.environment(root,root/"runtime/setup-state");'
-                                 'm.prepare(root,env);m.initialize(root,env)')
+                        launch = ('import importlib.util,pathlib,sys;'
+                                  'root=pathlib.Path(sys.argv[1]);'
+                                  'spec=importlib.util.spec_from_file_location("setup",root/"runtime/launch.py");'
+                                  'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);'
+                                  'env=m.environment(root,root/"runtime/setup-state");')
+                        setup = launch + 'm.prepare(root,env);m.initialize_check(root,env)'
                         try:
                             subprocess.run([sys.executable, '-I', '-B', '-c', setup, root],
                                            env=env, cwd=root, check=True)
@@ -538,13 +544,16 @@ def main(argv=None, *, progress=None):
                         progress('setup', 'done')
                         progress.reason = None
                         try:
+                            carry.backup(root, env, record, lambda value: launcher.save_json(journal, value), progress)
+                            subprocess.run([sys.executable, '-I', '-B', '-c', launch + 'm.migrate_instance(root,env)', root],
+                                           env=env, cwd=root, check=True)
                             carried = carry.run(root, env, record, lambda value: launcher.save_json(journal, value),
                                                 progress, instance_lock)
                         except ValueError as error:
                             progress.reason = str(error)
                             raise
                         if not carried:
-                            for step in ('backup', 'database', 'instructions', 'agents'):
+                            for step in ('database', 'instructions', 'agents'):
                                 progress(step, 'skipped')
                         progress('verify', 'running')
                         try:
@@ -563,7 +572,7 @@ def main(argv=None, *, progress=None):
                     except BaseException as error:
                         if isinstance(error, carry.RestoreFailed):
                             raise
-                        if record.get('phase') == 'carrying':
+                        if record.get('phase') in {'backed-up', 'carrying'}:
                             carry.restore(root, record)
                         restore_runtime(root, launcher, record)
                         raise

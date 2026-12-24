@@ -1,6 +1,13 @@
 """An agent reads the words of an HTML Gmail message, not its markup; the source stays one argument away."""
 import unittest
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_google.gmail.readable import FORMATS, is_html, readable, text_of
 
 HTML = """<!DOCTYPE html><html><head><title>Hidden</title><style>p{color:red}</style></head>

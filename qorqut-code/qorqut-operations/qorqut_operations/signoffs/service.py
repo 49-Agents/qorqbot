@@ -25,6 +25,7 @@ from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.storage.specs import TableSpec
 from .inputs import ACKNOWLEDGE_SQL, InputRequests, acknowledges, browser_action, validate_response
 from .lookup import LOCATED, SignoffLookup
+from .prefix import SIGNOFF_ID, complete_signoff_id
 from . import questions
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
 from .notes import SignoffNotes, eligible, note_required
@@ -131,9 +132,10 @@ class SignoffService:
                       resolve_namespace=lambda ctx, args: "global" if args.get("scope") == "global" else "project:" + (ctx.project_id or ""))
         return (
             OperationDescriptor("signoffs_get", {"type": "object",
-                "required": ["signoff_id"], "properties": {**common, "signoff_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "required": ["signoff_id"], "properties": {**common, "signoff_id": SIGNOFF_ID,
                     "draft_history_before": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}}},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._get_operation, locate_scope=self.lookup,
+                complete_references=complete_signoff_id('signoffs_get'),
                 description=instruction_text('service-read-a-proposal-and-owner-feedback-in-the') + ' ' + LOCATED),
             OperationDescriptor("signoffs_list", {"type": "object", "properties": {
                 **common, "responded": {"type": "boolean"}, "include_managed": {"type": "boolean"}, "category": {"enum": list(CATEGORIES)},

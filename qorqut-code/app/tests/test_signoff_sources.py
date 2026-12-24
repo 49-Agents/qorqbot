@@ -232,12 +232,16 @@ class SignoffSourceTests(unittest.TestCase):
                                  {'idempotency_key': new_id()})
         self.assertEqual(result.error['code'], 'validation_error')
 
-    def test_project_review_can_wait_on_global_source(self):
-        result = self.invoke('signoffs_input_create', {'request_key': 'project', 'form': self.form, 'source': self.source}, project=self.project)
+    def test_global_source_rejects_a_conflicting_project_selection(self):
+        refused = self.app.invoke(replace(self.ctx, project_id=self.project, review_project_id=self.project),
+            'signoffs_input_create', {'request_key': 'project', 'form': self.form, 'source': self.source},
+            {'idempotency_key': new_id()})
+        self.assertEqual(refused.error['code'], 'validation_error')
+        result = self.create('project')
         self.assertTrue(self.task()['input_needed'])
         self.assertFalse(self.task(self.project)['input_needed'])
-        self.assertEqual(self.task()['input_requests'][0]['project_id'], self.project)
-        self.invoke('signoffs_input_cancel', {'signoff_id': result['signoff']['id']}, project=self.project)
+        self.assertIsNone(self.task()['input_requests'][0]['project_id'])
+        self.invoke('signoffs_input_cancel', {'signoff_id': result['signoff']['id']})
         self.assertFalse(self.task()['input_needed'])
 
     def test_source_link_requires_signoff_read_authority(self):
@@ -405,14 +409,14 @@ class SignoffSourceTests(unittest.TestCase):
         self.assertTrue(self.task()['input_needed'])
         self.assertTrue(self.task(self.project)['input_needed'])
 
-    def test_the_source_project_does_not_move_the_review_scope_of_the_signoff(self):
+    def test_the_source_project_sets_the_review_scope_of_the_signoff(self):
         created = self.create(source={'type': 'task', 'id': 'project-work'})
-        self.assertIsNone(created['signoff']['review_project_id'])
-        scoped = self.invoke('signoffs_input_create', {'request_key': 'in-project', 'form': self.form,
-                                                       'source': {'type': 'task', 'id': 'work'}}, project=self.project)
-        self.assertEqual(scoped['signoff']['review_project_id'], self.project)
-        self.assertEqual(self.links(), [('task', 'project-work', self.project, 'project:' + self.project),
-                                        ('task', 'work', None, 'global')])
+        self.assertEqual(created['signoff']['review_project_id'], self.project)
+        scoped = self.app.invoke(replace(self.ctx, project_id=self.project, review_project_id=self.project),
+            'signoffs_input_create', {'request_key': 'in-project', 'form': self.form,
+                                      'source': {'type': 'task', 'id': 'work'}}, {'idempotency_key': new_id()})
+        self.assertEqual(scoped.error['code'], 'validation_error')
+        self.assertEqual(self.links(), [('task', 'project-work', self.project, 'project:' + self.project)])
 
     def test_a_stated_project_or_global_is_checked_as_given(self):
         for source in ({'type': 'task', 'id': 'work', 'project_id': self.project},

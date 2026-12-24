@@ -54,12 +54,17 @@ func readHandler(r *receiver) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		if req.Method != http.MethodGet {
+		if req.Method != http.MethodGet && !(req.Method == http.MethodHead && req.URL.Path == "/media") {
 			http.Error(w, "read-only endpoint", http.StatusMethodNotAllowed)
 			return
 		}
 		if len(req.URL.RawQuery) > 4096 {
 			http.Error(w, "query too large", http.StatusBadRequest)
+			return
+		}
+		if req.URL.Path == "/media" {
+			// Not an action of the whatsapp_read tool: only the host's own media operation asks for a file.
+			r.serveMedia(w, req)
 			return
 		}
 		actions := map[string]string{"/status": "status", "/chats": "chats", "/messages": "messages", "/changes": "changes"}
@@ -109,7 +114,7 @@ func readHandler(r *receiver) http.Handler {
 			}
 			result = map[string]any{"connected": connected, "read_only_tools": r.writer == nil, "sending_enabled": r.writer != nil || r.managedSend,
 				"sending_mode": mode, "sending_note": note, "history_complete": false,
-				"coverage":          "Only received linked-device history and live events. Offline gaps and unsupported content are possible; media files are not downloaded.",
+				"coverage":          "Only received linked-device history and live events. Offline gaps and unsupported content are possible. Media files are downloaded only when one message is opened with whatsapp_media; view-once and disappearing content is never shown.",
 				"high_water_cursor": cursor, "indexed_messages": count, "history_batches_since_start": r.historyBatches.Load(),
 				"indexing_errors_since_start": r.errors.Load(), "indexing_errors_by_stage_since_start": r.errorCounts(),
 				"last_received_since_start": r.lastReceived.Load()}

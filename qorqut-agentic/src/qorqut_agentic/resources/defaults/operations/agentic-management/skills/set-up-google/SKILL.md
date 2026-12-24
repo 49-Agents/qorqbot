@@ -50,9 +50,9 @@ names.
 
 ## Using it
 
-The `gmail_*` tools read, search and draft. `gmail_send`, `gmail_reply` and
-`gmail_forward` always wait for the owner's Signoff; never say a message was
-sent until the outcome says so.
+The `google_gmail_*` tools read, search and draft. `google_gmail_send`,
+`google_gmail_reply` and `google_gmail_forward` always wait for the owner's
+Signoff; never say a message was sent until the outcome says so.
 
 ## Disconnecting
 

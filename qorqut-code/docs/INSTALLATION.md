@@ -50,8 +50,7 @@ python3 qorqut-code/tools/export-unified.py --repository /absolute/source-clone 
 python3 qorqut-code/tools/export-unified.py --repository /absolute/source-clone --commit <40-hex> --output /absolute/new-export
 ```
 
-Add `--with-fastmail` when preparing that provider and its separate email engine.
-Exporting a provider does not install or configure it. Dirty/untracked files and
+Exporting does not install or configure anything. Dirty/untracked files and
 Git metadata are excluded. The exporter validates committed directories, safe
 paths and symlinks, and publishes the completed export atomically.
 
@@ -65,7 +64,7 @@ source for the unified exporter; it is not the normal release entry point.
 
 ```sh
 python3.12 tools/prepare-local.py --source-root /abs/path/export --output /abs/path/prepared \
-  [--with-content] [--with-paper] [--with-fastmail] [--with-google]
+  [--with-paper]
 ```
 
 `--output` must be absent or empty and must not contain or lie inside the export. Symlinks anywhere in the export that are
@@ -84,13 +83,10 @@ environment are ignored (index, proxy, certificate and cache settings are kept f
    integration error, as is the same distribution built twice;
 3. installs `prepared/venv` in one `pip install` with the complete first-party set as explicit wheel files (Operations,
    Context, document history, the email engine (`qorqut-engine-email`, always), any selected content library/adapter, Paper host
-   bridge and Fastmail host
-   bridge, the Google connection (`--with-google`, built from
-   `qorqut-code/extensions/google`) and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (and, with
-   `--with-fastmail`, the Fastmail package's own `constraints.txt`); third-party dependencies come from the package index;
-4. with `--with-fastmail`, also creates `prepared/email-engine-venv` and installs the same email engine wheel there, as the
-   separate transport of the Fastmail provider. A standard preparation creates no such environment (the engine in `prepared/venv`
-   is started by the service itself, see below);
+   bridge and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (which also pins the calendar parser
+   the built-in Fastmail extension needs); third-party dependencies come from the package index;
+4. (a preparation made before Fastmail became a built-in extension folder also made `prepared/email-engine-venv`; none is made now:
+   the engine in `prepared/venv` is started by the service itself, see below);
 5. with `--with-paper`, creates `prepared/paper-service-venv` from the service's hash-locked
    `requirements/runtime.lock` (which must name no first-party package) plus its wheel, so its web-framework dependencies
    never enter the host environment;
@@ -139,44 +135,59 @@ paths relative to the installation workspace, which is `prepared/src`; the initi
 needs no copy of the map.
 
 **Extensions.** No extension is selected by default. To select one, write a JSON file naming its trusted factory
-(`qorqut_paper.extension:create`, `qorqut_content.extension:create`, `qorqut_fastmail.extension:create`,
-`qorqut_google.extension:create`), for example:
+(`qorqut_paper.extension:create`), for example:
 
 ```json
 {"extensions": [{"factory": "qorqut_paper.extension:create", "config": {}}]}
 ```
 
 The file holds exactly the `extensions` list and is passed to the initializer with `--extensions-config`. Each
-named package must have been prepared (`--with-paper`, `--with-content`, `--with-fastmail`, `--with-google`) and installed in `prepared/venv`;
+named package must have been prepared (`--with-paper`) and installed in `prepared/venv`;
 selecting anything else is refused before any file is written. See [Extensions](EXTENSIONS.md) for each factory's
 configuration.
 
-Optional integrations are configured per their own documents: [Email ownership](EMAIL-OWNERSHIP.md),
+Optional integrations are described in their own documents: [Email ownership](EMAIL-OWNERSHIP.md),
 [Calendar](CALENDAR.md), [Telegram](TELEGRAM-OWNER-BRIDGE.md),
-[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp and the Google connection
-(`google`, Gmail under the built-in email engine) are built in and dormant: the owner sets each up by asking Ordubashy or from
+[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp, the Google connection
+(`google`, Gmail under the built-in email engine), Fastmail (`fastmail`, Fastmail mail under the same engine) and Telegram
+(`telegram`, the owner's own chat with a bot) are built in and dormant: the owner sets each up by asking Ordubashy or from
 Settings > Connections, with no terminal step.
 
 **Built-in email engine.** Every installation carries the email engine (`python -m engine_email`) in `prepared/venv` and the
-service runs it as a child process (service `mail_engine`): on a free loopback port, with a fresh administration token at every
-start, its database and `endpoint.json` under `<instance>/private/mail-engine/`, restarted with backoff if it dies and stopped
-with the service. With no mail account it only waits and is given no Fastmail access: the Fastmail extension below, when it is
-configured for an external engine, keeps using that engine.
+service runs it as a child process (service `mail_engine`, one of the two services of the built-in extension `mail`, which runs
+whenever it is installed): on a free loopback port, with a fresh administration token at every start, its database and
+`endpoint.json` under `<instance>/private/extensions/mail/`, restarted with backoff if it dies and stopped with the service.
+An installation made before that extension kept these files in `<instance>/private/mail-engine/`; its start and its launcher
+move the folder once, while no engine runs. With no mail account it only waits: the Google and Fastmail extensions hand it their
+accounts once the owner has connected them. An engine an operator runs for Fastmail on its own, by the environment route, is
+separate from this one: the Fastmail extension's mail never goes through it. Only the sender routes that an add-on
+of your own manages through Fastmail's route client reach such an engine, when `external-engine.json` in Fastmail's
+private folder names it.
 
-**Fastmail provider (optional).** The core contains no Fastmail code and needs no mailbox file. To use the
-`fastmail_*` operations and Fastmail CalDAV, prepare with `--with-fastmail`: this installs the `qorqut-fastmail` bridge into
-`prepared/venv` and the email engine again into the separate `prepared/email-engine-venv` (`python -m engine_email`, see its README
-and deployment notes in that component). Nothing is configured or started by the preparation. Run the engine yourself, then
-name `qorqut_fastmail.extension:create` in the extensions file with `engine_url` and `admin_token_file` (an absolute private
-file holding the engine administration token), as in [Extensions](EXTENSIONS.md). The extension adds no table, so a store
-prepared without it opens with it and the reverse.
+**Fastmail (shipped in the downloads).** The `fastmail` extension (source in `qorqut-code/extensions/fastmail`, a built-in
+extension folder like Google's) gives the `fastmail_*` operations and Fastmail CalDAV. Nothing selects it and no wheel carries it:
+the owner makes an API token in Fastmail and asks Ordubashy to connect it (or types it on the card in Settings > Connections), and
+Qorqbot hands the account to the built-in email engine. An installation that named `qorqut_fastmail.extension:create` in its
+extensions file, with the address and token file of an engine it ran itself, has that entry taken out when it starts and is not set
+up until a token is given; the other engine keeps its own data. The extension adds no table, so a store prepared without it opens
+with it and the reverse.
 
-**Google connection (shipped in the downloads).** The `google` extension (`qorqut_google.extension:create`, source in
-`qorqut-code/extensions/google`) is built into every download and selected like WhatsApp, and stays dormant until the owner sets
-up their own Google key with Ordubashy. A source preparation adds it with `--with-google`: this installs the `qorqut-google` wheel
-into `prepared/venv` and nothing else, and a standard preparation records and installs no such wheel. Nothing is selected,
-connected or started by the preparation, and no Google service is contacted. Its calendar side needs nothing more; an own-client
-entry is made with `python -m qorqut_google.calendar_connect` ([Calendar](CALENDAR.md)).
+**Google connection (shipped in the downloads).** The `google` extension (source in `qorqut-code/extensions/google`, a built-in
+extension folder under the [extension contract](EXTENSION-CONTRACT.md)) is built into every download, found at every start like
+treg, and stays dormant until the owner sets up their own Google key with Ordubashy. A preparation carries the folder in its
+`src` copy and builds, installs and records no Google wheel (the flag `--with-google` is gone; a receipt made before still reads).
+Nothing is selected, connected or started by the preparation, and no Google service is contacted. Its calendar side needs nothing
+more; an own-client entry is made with `./qorqbot calendar-connect` ([Calendar](CALENDAR.md)).
+
+**Telegram (shipped in the downloads).** The `telegram` extension (source in `qorqut-code/extensions/telegram`, a built-in
+extension folder under the extension contract) gives the owner's own Telegram: Ordubashy makes a bot with @BotFather and hands
+its token in, the owner opens the pairing link the card shows and presses Start, and Signoffs and urgent notices come into
+that same chat. A preparation carries the folder in its `src` copy like the others and builds, installs and records no
+Telegram wheel; nothing is selected and nothing contacts Telegram, so its nine tables are simply made at the first start,
+dormant. Pillow, which its sent photos are checked with, is a host requirement now that no wheel brings it. An installation
+that still names `qorqut_telegram.extension:create` in its extensions file has that entry carried over at its first start and
+needs the one-time offline adoption of its Telegram tables
+([Telegram](TELEGRAM-OWNER-BRIDGE.md#moving-an-older-installation)).
 
 Paper, when selected, runs separately from `prepared/paper-service-venv`. Always give it an explicit settings
 file (`EMAIL_OUTREACH_CONFIG`), for example with the safe fake transport, handoff and context kinds first:
@@ -373,8 +384,7 @@ service is installed: starting, supervising and stopping the service are your de
 described in the [release guide](release/README.md) coordinates frozen source, package and engine releases; it is not
 used by this path, and automatic host deployment or upgrade is not supplied.
 
-To check a prepared installation: `prepared/venv/bin/python -m pip check` (and the same for `prepared/email-engine-venv` with
-`--with-fastmail` and `prepared/paper-service-venv` with Paper), and `python3 app/tools/check_installed_host.py --prepared-root PREPARED --output
+To check a prepared installation: `prepared/venv/bin/python -m pip check` (and the same for `prepared/paper-service-venv` with Paper), and `python3 app/tools/check_installed_host.py --prepared-root PREPARED --output
 NEW-REPORT.json`, which verifies every wheel and environment against the preparation receipt (see
 [Installed-source tooling](INSTALLED-TOOLING.md), which also covers the workstation build context).
 

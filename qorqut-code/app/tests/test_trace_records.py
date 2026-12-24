@@ -5,7 +5,6 @@ with foreign keys off, as the other schema-level tests do. Every id, name and te
 """
 from contextlib import contextmanager
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import re
@@ -14,6 +13,10 @@ import tempfile
 import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
+
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "telegram" / "code"))
 
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
@@ -35,16 +38,10 @@ def uuid36(number):
 
 
 def telegram_tables():
-    """The CREATE TABLE statements of the optional Telegram add-on's two tables the producer reads.
-
-    The extension is not installed (nor in CI): its schema is loaded from its own folder, under a name of its own and not
-    kept in ``sys.modules``, where ``test_extension_names`` looks for the package."""
-    path = Path(__file__).resolve().parents[2] / "extensions" / "telegram" / "qorqut_telegram" / "schema.py"
-    spec = importlib.util.spec_from_file_location("trace_records_telegram_schema", path)
-    schema = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(schema)
+    """The CREATE TABLE statements of the optional Telegram add-on's two tables the producer reads."""
+    from qorqut_telegram.schema import SCHEMA
     wanted = ("CREATE TABLE telegram_messages", "CREATE TABLE telegram_signoff_posts")
-    return [statement for statement in schema.SCHEMA if statement.startswith(wanted)]
+    return [statement for statement in SCHEMA if statement.startswith(wanted)]
 
 
 class Operations:

@@ -312,8 +312,8 @@ class DelegatedRuntime:
             # by the command line, not by hiding the home folder.
             env.update({name: os.environ[name] for name in CLAUDE_ENVIRONMENT if name in os.environ})
             env.setdefault("HOME", str(Path.home()))
-            from qorqut.managed_runtime.clients import CLAUDE_MEMORY_OFF
-            env.update(CLAUDE_MEMORY_OFF)
+            from qorqut.managed_runtime.clients import CLAUDE_CONNECTORS_OFF, CLAUDE_MEMORY_OFF
+            env.update({**CLAUDE_MEMORY_OFF, **CLAUDE_CONNECTORS_OFF})
         env.update(self._managed()["env"])
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
             if name in os.environ:

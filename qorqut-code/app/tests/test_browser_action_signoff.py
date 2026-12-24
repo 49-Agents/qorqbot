@@ -244,10 +244,11 @@ class BrowserActionTests(unittest.TestCase):
 
     def test_management_cannot_answer_it_for_the_owner(self):
         signoff = self.posted()['signoff']
-        result = self.app.invoke(self.ordubashy, 'signoffs_input_answer_delegated', {'scope': 'global', 'signoff_id': signoff['id'],
-            'proposal_revision': signoff['proposal_revision'], 'payload_hash': signoff['payload_hash'],
-            'expected_status_revision': signoff['status_revision'], 'selected_choices': ['done']}, {'idempotency_key': new_id()})
-        self.refused(result, 'forbidden')
+        for identity in (signoff['id'], signoff['id'][:8]):
+            result = self.app.invoke(self.ordubashy, 'signoffs_input_answer_delegated', {'scope': 'global', 'signoff_id': identity,
+                'proposal_revision': signoff['proposal_revision'], 'payload_hash': signoff['payload_hash'],
+                'expected_status_revision': signoff['status_revision'], 'selected_choices': ['done']}, {'idempotency_key': new_id()})
+            self.refused(result, 'forbidden')
         self.assertEqual(self.get(signoff)['state'], 'pending')
 
     def test_it_is_one_of_the_open_asks_on_its_task(self):

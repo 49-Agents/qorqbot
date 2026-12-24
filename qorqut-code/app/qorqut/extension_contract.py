@@ -57,6 +57,9 @@ UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400}
 DELIVERIES = ("built-in", "downloadable")
 PLATFORMS = ("linux", "mac", "windows")
 SETUP_KINDS = ("none", "key", "sign-in", "pairing")
+# The set-up kinds whose card takes typed values in ``setup.fields``: a key's are the whole set-up, a pairing's (such as a
+# bot token) are given before the code can be shown, and they reach the handler's ``accept`` the same way.
+FIELDS_KINDS = ("key", "pairing")
 HOOK_POINTS = ("start", "owner_message", "after_tool", "stop", "timed")
 HOOK_KEYS = frozenset({"id", "at", "text", "tools", "every", "if_used", "unless_used"})
 CONDITION_POINTS = ("after_tool", "stop")  # Only these points have a turn whose tool calls a condition can look at.
@@ -64,7 +67,9 @@ RECORD_KEYS = frozenset({"id", "based_on", "label", "plural", "fields"})
 RECORD_FIELD_KEYS = frozenset({"id", "label", "type", "values"})
 RECORD_BASES = tuple(name for name in TYPES if name != "email")  # contract section 15: not on `email`
 MANIFEST_KEYS = frozenset({"contract", "id", "name", "summary", "version", "delivery", "platforms", "requires", "code",
-                           "setup", "agents"})
+                           "setup", "agents", "runs"})
+# The one value of ``runs``: the extension's services run whenever it is loaded and ready, with no agent it is on for.
+RUNS_ALWAYS = "always"
 CHECKED = ("1, 2, 3, 4, 6, 7, the README and plugin-part layout, the hook text files, the set-up guide, the workflow "
            "files, the skill files, symbolic links, skill names taken by packages that ship with Qorqbot and that the "
            "plugin part loads in the agentic layer")
@@ -103,6 +108,14 @@ class Manifest:
     agents_on_after_setup: tuple[str, ...]
     # ``setup.guide``: the path of the set-up guide in the plugin part (``instructions/...``), or None.
     setup_guide: str | None = None
+    # ``setup.sign_in``: with set-up kind ``key``, the owner may also sign in to the outside service instead of typing a key.
+    setup_sign_in: bool = False
+    # ``setup.tools``: the tools of the extension that the coordinator may use whatever its status is, so that he can set it
+    # up himself. Each is a tool its ``catalog()`` declares (checked when the code is loaded).
+    setup_tools: tuple[str, ...] = ()
+    # ``runs``: ``"always"`` for an extension whose services run whenever it is loaded and ``ready``, with no agent that it is
+    # on for (the set-up kind is ``none``, it declares no tool and ``agents.allowed`` may be empty); None for every other.
+    runs: str | None = None
 
 
 def _text(value: Any) -> bool:
@@ -113,6 +126,22 @@ def _names(value: Any, form: re.Pattern, *, nonempty: bool) -> bool:
     """A list of strings of one form."""
     return (isinstance(value, list) and (bool(value) or not nonempty)
             and all(isinstance(item, str) and form.fullmatch(item) for item in value))
+
+
+def _setup_tools(value: Any, kind: Any, ext_id: Any) -> list[str]:
+    """The findings of ``setup.tools``: a non-empty list of tool names, each one once and starting with ``<id>_``, with a set-up
+    kind that has a set-up. That each is a tool the extension declares is checked when its code is loaded."""
+    if kind == "none":
+        return ["`setup.tools` is allowed only when the setup kind is key, sign-in or pairing."]
+    if not _names(value, OPERATION_NAME, nonempty=True):
+        return ["`setup.tools` must be a non-empty list of tool names."]
+    if len(set(value)) != len(value):
+        return ["`setup.tools` names a tool twice."]
+    if isinstance(ext_id, str):
+        foreign = [name for name in value if not name.startswith(ext_id + "_")]
+        if foreign:
+            return [f"`setup.tools` names {foreign[0]!r}, which does not start with {ext_id + '_'!r}."]
+    return []
 
 
 def _role_findings(where: str, roles: list) -> list[str]:
@@ -251,7 +280,7 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
 
     setup = _mapping(data, "setup", "`setup`", found)
     if setup is not None:
-        found.extend(_unknown("`setup`", setup, ("kind", "fields", "guide")))
+        found.extend(_unknown("`setup`", setup, ("kind", "fields", "guide", "sign_in", "tools")))
         kind = setup.get("kind")
         if "kind" not in setup:
             found.append("`setup` is missing `kind`.")
@@ -259,8 +288,8 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
             found.append("`setup.kind` must be none, key, sign-in or pairing.")
         if kind == "key" and "fields" not in setup:
             found.append("`setup.fields` is required when the setup kind is key.")
-        if kind != "key" and "fields" in setup:
-            found.append("`setup.fields` is allowed only when the setup kind is key.")
+        if kind not in FIELDS_KINDS and "fields" in setup:
+            found.append("`setup.fields` is allowed only when the setup kind is key or pairing.")
         if "fields" in setup:
             found.extend(_setup_fields(setup["fields"]))
         if "guide" in setup:
@@ -268,6 +297,20 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
                 found.append("`setup.guide` is allowed only when the setup kind is key, sign-in or pairing.")
             if not _text(setup["guide"]):
                 found.append("`setup.guide` must be the path of a text file under instructions/.")
+        if "sign_in" in setup:
+            if type(setup["sign_in"]) is not bool:
+                found.append("`setup.sign_in` must be true or false.")
+            if kind != "key":
+                found.append("`setup.sign_in` is allowed only when the setup kind is key.")
+        if "tools" in setup:
+            found.extend(_setup_tools(setup["tools"], kind, ext_id))
+
+    runs = data.get("runs")
+    if "runs" in data:
+        if not (isinstance(runs, str) and runs == RUNS_ALWAYS):
+            found.append(f"`runs` must be '{RUNS_ALWAYS}'.")
+        elif isinstance(setup, dict) and setup.get("kind") != "none":
+            found.append("`runs` is allowed only when the setup kind is none.")
 
     agents = _mapping(data, "agents", "`agents`", found)
     if agents is not None:
@@ -275,7 +318,7 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
         allowed = agents.get("allowed")
         if "allowed" not in agents:
             found.append("`agents` is missing `allowed`.")
-        elif not _strings(allowed, nonempty=True):
+        elif not _strings(allowed, nonempty=runs != RUNS_ALWAYS):
             found.append("`agents.allowed` must be a non-empty list of role names.")
         else:
             found.extend(_role_findings("`agents.allowed`", allowed))
@@ -334,7 +377,8 @@ def load_manifest(folder: Path) -> Manifest:
                            for item in data["setup"].get("fields", ())),
         agents_allowed=tuple(data["agents"]["allowed"]),
         agents_on_after_setup=tuple(data["agents"].get("on_after_setup", ())),
-        setup_guide=data["setup"].get("guide"))
+        setup_guide=data["setup"].get("guide"), setup_sign_in=data["setup"].get("sign_in", False),
+        setup_tools=tuple(data["setup"].get("tools", ())), runs=data.get("runs"))
 
 
 def _code_findings(folder: Path, ext_id: str) -> list[str]:

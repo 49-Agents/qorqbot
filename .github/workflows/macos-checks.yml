@@ -50,7 +50,7 @@ jobs:
           node <<'JS'
           const fs = require('node:fs');
           const semver = require('./qorqut-code/tools/distribution/macos_app/electron/node_modules/semver');
-          const version = process.env.RELEASE_VERSION || require('node:child_process').execFileSync('python3', ['qorqut-code/tools/distribution/build_version.py', '1.3.0', 'mac-check', '--commit', process.env.GITHUB_SHA], {encoding: 'utf8'}).trim();
+          const version = process.env.RELEASE_VERSION || require('node:child_process').execFileSync('python3', ['qorqut-code/tools/distribution/build_version.py', '1.7.0', 'mac-check', '--commit', process.env.GITHUB_SHA], {encoding: 'utf8'}).trim();
           if (semver.valid(version) !== version) throw new Error('Version must be canonical SemVer');
           fs.appendFileSync(process.env.GITHUB_ENV, `QORQBOT_BUILD_VERSION=${version}\nRELEASE_WORK=${process.env.RUNNER_TEMP}/qorqbot-mac\nMAC_EVIDENCE=${process.env.RUNNER_TEMP}/mac-evidence\nAGENT_CLI_ROOT=${process.env.RUNNER_TEMP}/agent-cli-root\n`);
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
@@ -115,7 +115,7 @@ jobs:
       - name: Export and build this exact commit
         run: |
           mkdir -p "$RELEASE_WORK"
-          python qorqut-code/tools/export-unified.py --repository "$GITHUB_WORKSPACE" --commit "$GITHUB_SHA" --with-fastmail --output "$RELEASE_WORK/source"
+          python qorqut-code/tools/export-unified.py --repository "$GITHUB_WORKSPACE" --commit "$GITHUB_SHA" --output "$RELEASE_WORK/source"
           sign=()
           if [ "${{ inputs.notarize }}" = "true" ]; then
             sign=(--sign-identity "$SIGN_IDENTITY")
@@ -125,7 +125,7 @@ jobs:
           whatsapp_wheels=("$RELEASE_WORK/whatsapp/dist"/qorqut_whatsapp-*.whl)
           test "${#whatsapp_wheels[@]}" -eq 1
           python qorqut-code/tools/distribution/runtime_source.py project --source "$RELEASE_WORK/source" --output "$RELEASE_WORK/runtime-source" --report "$RELEASE_WORK/projection.json"
-          python qorqut-code/tools/prepare-local.py --source-root "$RELEASE_WORK/runtime-source" --output "$RELEASE_WORK/prepared" --with-google --with-openrouter --with-slack --with-whatsapp "${whatsapp_wheels[0]}"
+          python qorqut-code/tools/prepare-local.py --source-root "$RELEASE_WORK/runtime-source" --output "$RELEASE_WORK/prepared" --with-whatsapp "${whatsapp_wheels[0]}"
           python qorqut-code/tools/distribution/native_build.py --prepared "$RELEASE_WORK/prepared" --target macos14-arm64 --bundled-tools "$HOME/.cache/qorqbot/mac-tools/out" --output "$RELEASE_WORK/package" --report "$RELEASE_WORK/build.json" --version "$QORQBOT_BUILD_VERSION" "${sign[@]}"
       - name: Save the WhatsApp helper's corresponding source
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

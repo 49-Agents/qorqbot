@@ -3,6 +3,7 @@ which messages the handoff after it answers for. Over the real Task engine; the 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
+import unittest
 from unittest import mock
 from uuid import uuid4
 
@@ -21,6 +22,15 @@ STOPPED = {'doing': 'Paying the creators one by one', 'last_action': 'Sent the W
 
 def at(minutes):
     return (START + timedelta(minutes=minutes)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+class FlareTextTests(unittest.TestCase):
+    def test_handoff_requests_flares_for_unraised_rules_and_preferences(self):
+        from qorqut.domains.compaction_handoff import ASK, FILE_DESCRIPTION
+        for text in (ASK, FILE_DESCRIPTION):
+            self.assertIn('rule or preference', text)
+            self.assertIn('flare_raise', text)
+            self.assertNotIn('experience_observation_file', text)
 
 
 class HandoffCase(Fixture):
@@ -569,6 +579,33 @@ class CompactionHandoffTests(HandoffCase):
         # The newest row decides when two name the same fresh conversation.
         compact(closed='other', session='third')
         self.assertEqual(continued('third'), {'conversation_id': 'other', 'at': self.rows()[-1]['opened_at']})
+
+    def test_rules_merge_flare_observations_with_older_filings(self):
+        with self.db.transaction() as uow:
+            run = uow.connection.execute
+            run('PRAGMA defer_foreign_keys=ON')
+            run("INSERT INTO experience_clusters(id,label,created_by,created_at) VALUES('cluster','Cluster',?,'x')", (self.lead,))
+            def observation(identity, kind, text, time, author, run_id=None, class_id=None):
+                run('INSERT INTO experience_observations(id,run_id,cluster_id,kind,subject,text,created_by,created_at,class_id) '
+                    'VALUES(?,?,?,?,?,?,?,?,?)', (identity, run_id, 'cluster', kind, 'all', text, author, time, class_id))
+            observation('old', 'owner_complaint', 'Old rule', '01', self.lead)
+            observation('class', 'other', 'Class rule', '02', self.worker, 'r', 'owner_complaint')
+            observation('kind', 'owner_complaint', 'Kind rule', '03', self.worker, 'r')
+            observation('other', 'owner_complaint', 'Other agent', '04', self.worker, 'r')
+            observation('excluded', 'owner_complaint', 'Approved rule', '05', self.worker, 'r')
+            observation('failure', 'agent_failure', 'Failure', '06', self.worker, 'r')
+            run("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('mine',?,'x','closed')", (self.lead,))
+            run("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('theirs',?,'x','closed')", (self.worker,))
+            for identity in ('class', 'kind', 'excluded', 'failure'):
+                run("INSERT INTO flare_observations(flare_id,observation_id) VALUES('mine',?)", (identity,))
+            run("INSERT INTO flare_observations(flare_id,observation_id) VALUES('theirs','other')")
+            run("INSERT INTO agentic_delta_proposals(id,number,title,problem,change,state,created_by,created_at,updated_at,decided_at) "
+                "VALUES('approved',1,'Title','Problem','Change','approved',?,'x','x','x')", (self.lead,))
+            run("INSERT INTO agentic_delta_proposal_links(proposal_id,target_type,target_id) VALUES('approved','observation','excluded')")
+            self.assertEqual(self.tool.rules(uow, self.lead), ['Old rule', 'Class rule', 'Kind rule'])
+            for table in ('agentic_delta_proposal_links', 'agentic_delta_proposals', 'flare_observations', 'flares',
+                          'experience_observations', 'experience_clusters'):
+                run(f'DELETE FROM {table}')
 
     def test_the_opening_names_the_owner_rules_the_agent_filed_until_an_approved_proposal_names_them(self):
         with self.db.transaction() as uow:

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+# The host (import package ``qorqut``) supplies the extension API, the private-file helpers and the Operations engine; the
+# extension's code is loaded from this folder's ``code/``. Pillow is a host requirement (its pin lives with the app's own
+# runtime versions), and the host is not pinned here.
+[project]
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE", "LICENSES/Apache-2.0.txt", "RELEASE-LICENSES.json"]
+name = "qorqut-telegram"
+version = "0.1.0"
+description = "Telegram owner messaging connector for Qorqbot"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_telegram*"]
+
+[tool.setuptools.package-data]
+qorqut_telegram = ["resources/*.json"]

@@ -19,10 +19,10 @@ from qorqut.calendar.operations import CAPABILITY, CalendarOperations
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import CalendarProvider, Extension, ExtensionSet
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from private_thread_runtime import build_runtime  # noqa: E402
+from private_thread_runtime import build_runtime, report_task  # noqa: E402
 from qorqut_google import store  # noqa: E402
 from qorqut_google.calendar import CALENDAR_SCOPE, Calendar  # noqa: E402
 from test_google_calendar import ADDRESS, CLIENT_ID, GMAIL_SCOPE, OWN_CLIENT, OWN_REFRESH, OWN_SECRET, REFRESH, FakeGoogle, record  # noqa: E402
@@ -49,6 +49,7 @@ class SeamTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.runtime = runtime = build_runtime(self.root)
         self.addCleanup(runtime.database.close)
+        report_task(runtime)
         runtime.registry = runtime.application.registry
         runtime.workspace = self.root / "workspace"
         self.folder = PrivateFolder(self.root / "instance", "google")
@@ -124,7 +125,7 @@ class SeamTests(unittest.TestCase):
     def test_a_write_through_the_connection_goes_out_with_the_shared_key(self):
         store.save(self.folder, record())
         result = self.call("calendar_event_create", {"connection_id": "google", "calendar_id": "primary", "title": "Lunch",
-                                                     "start": START, "end": END})
+                                                     "start": START, "end": END, "task": "report-work"})
         self.assertEqual(result.status, "ok", plain(result.error))
         self.assertEqual(plain(result.data)["event"]["title"], "Lunch")
         self.assertEqual(self.google.forms[-1]["refresh_token"], REFRESH)

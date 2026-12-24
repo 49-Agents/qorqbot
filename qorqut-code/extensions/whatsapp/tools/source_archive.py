@@ -87,7 +87,7 @@ def module_records(path):
 
 
 def build_source_archive(source, native, output, image, *, target="linux-x86_64", module_cache_prefix="/build/modules"):
-    version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
+    version = tomllib.loads((source / 'code/pyproject.toml').read_text())['project']['version']
     if target not in {'linux-x86_64', 'macos-arm64'}:
         raise ValueError('Unsupported helper source target')
     name = f'qorqut-whatsapp-{version}-{target}-source'

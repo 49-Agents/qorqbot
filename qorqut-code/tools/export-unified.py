@@ -34,10 +34,9 @@ CORE = {
     # The email engine every installation runs as a child of the service (it carries its own Fastmail provider module).
     "email-engine": "services/email-engine",
 }
-FASTMAIL = {"qorqut-fastmail": "extensions/qorqut-fastmail"}
 
 
-def selection(repository, commit, *, with_fastmail=False):
+def selection(repository, commit):
     repository = Path(repository)
     if not repository.is_absolute() or not isinstance(commit, str) or not _legacy.COMMIT.fullmatch(commit):
         raise ExportError("Use an absolute repository root and an exact 40-character commit")
@@ -45,7 +44,7 @@ def selection(repository, commit, *, with_fastmail=False):
     commit = commit.lower()
     _legacy.verify_commit({"name": "publication", "commit": commit}, repo)
     components = []
-    for name, destination in (CORE | (FASTMAIL if with_fastmail else {})).items():
+    for name, destination in CORE.items():
         _snapshot.relative(destination)
         try:
             tree = _legacy.run_git(repo, "rev-parse", "--verify", commit + ":" + destination)
@@ -71,8 +70,8 @@ def selection(repository, commit, *, with_fastmail=False):
     return repo, protected, components, roots
 
 
-def export(repository, commit, output, *, with_fastmail=False):
-    repo, protected, components, roots = selection(repository, commit, with_fastmail=with_fastmail)
+def export(repository, commit, output):
+    repo, protected, components, roots = selection(repository, commit)
     final = _legacy.check_output(output, protected)
     staging = Path(tempfile.mkdtemp(prefix=f".{final.name}.partial-", dir=final.parent))
     try:
@@ -105,17 +104,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, help="absolute root of the single publication repository")
     parser.add_argument("--commit", required=True, help="exact committed source revision (40 hex characters)")
-    parser.add_argument("--with-fastmail", action="store_true", help="also export optional Fastmail source (the email engine is always exported)")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--output", help="new or empty export directory outside the repository")
     modes.add_argument("--check-only", action="store_true", help="validate the commit and ordinary component layout without writing")
     args = parser.parse_args(argv)
     try:
         if args.check_only:
-            _, _, components, _ = selection(args.repository, args.commit, with_fastmail=args.with_fastmail)
+            _, _, components, _ = selection(args.repository, args.commit)
             result = {"format": 1, "state": "source-checked-not-built", "components": components}
         else:
-            result = export(args.repository, args.commit, args.output, with_fastmail=args.with_fastmail)
+            result = export(args.repository, args.commit, args.output)
         print(json.dumps(result, indent=2))
         return 0
     except (ExportError, _snapshot.SnapshotError, OSError, UnicodeError, ValueError) as exc:

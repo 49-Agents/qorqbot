@@ -202,6 +202,7 @@ class TerminalProjection(Fixture):
     def test_the_launch_settings_switch_claude_codes_own_memory_off(self):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])
         self.assertIs(settings["autoMemoryEnabled"], False)
+        self.assertIs(settings["disableClaudeAiConnectors"], True)
         self.assertIn(settings["permissions"]["defaultMode"], ("bypassPermissions", "dontAsk"))
         # Thinking summaries are a launch argument of the managed session (managed_runtime.clients.thinking_arguments); the settings
         # key did not make the client keep them in that way of running.

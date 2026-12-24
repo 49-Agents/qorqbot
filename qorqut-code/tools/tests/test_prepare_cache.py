@@ -28,7 +28,7 @@ class WheelReuse(unittest.TestCase):
     def prepare(self, cache=True):
         self.runs += 1
         output = self.root / f"prepared-{self.runs}"
-        preparer = prepare.Preparer(self.source, output, False, False, wheel_cache=self.cache if cache else None)
+        preparer = prepare.Preparer(self.source, output, False, wheel_cache=self.cache if cache else None)
         preparer.src = self.source
         preparer.wheels.mkdir(parents=True)
 

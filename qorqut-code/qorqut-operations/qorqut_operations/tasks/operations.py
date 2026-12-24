@@ -30,6 +30,8 @@ from qorqut_operations.global_agents import global_agent_ids, is_global_agent
 from qorqut_operations.items import ItemResolver
 from qorqut_operations.relationships import create_edge, related_rows
 from qorqut_operations.records.references import Ref, References
+from qorqut_operations.records.references import _bound
+from qorqut_operations.records.locate import named_record_scope
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.tags.catalog import LABELS_SCHEMA, distinct_labels, label_key, plan_item_tags
 from qorqut_operations.tasks import customers, events, lifecycle, links
@@ -193,6 +195,11 @@ class TaskOperations:
         descriptors = [self.overview.descriptor(), self.associated.descriptor()]
         for name, properties in reads.items():
             options = {**common, **located} if "task_id" in properties else common
+            if name == "tasks_get":
+                options = {**options, "description": options["description"] +
+                           " If two things on the same item, or on a Task and its Project, contradict each other (decisions, "
+                           "facts, the Task's title or next step), follow the one filed or changed later; every timeline "
+                           "entry shows its date."}
             if name == "tasks_config_get":
                 options = {**common, "description": common["description"] + CONFIG_RECORD_TYPES}
             descriptors.append(OperationDescriptor(
@@ -222,6 +229,8 @@ class TaskOperations:
                            instruction_text('operations-tags-are-ordinary-labels-that-group-work-they')}
             if name == "tasks_delegate":
                 options = {**common, "description": lifecycle.DELEGATE}
+            if name == "tasks_create":
+                options = {**options, "locate_scope": self.locate_parent}
             if "task_id" in properties:
                 options = {**options, "locate_scope": self.lookup, "description": options["description"] + LOCATED}
             if name == "tasks_update":
@@ -239,6 +248,19 @@ class TaskOperations:
                "description": instruction_text('operations-follow-or-unfollow-a-task-s-discussion-for') + LOCATED},
             supports_signoff=False, prepare=self.prepare_follow, apply=self.apply_follow))
         return tuple(descriptors)
+
+    def locate_parent(self, ctx, arguments, uow):
+        parent = arguments.get("parent_id")
+        if not isinstance(parent, str):
+            return arguments, None
+        identity, places = self.lookup.find(ctx, uow, parent)
+        bound, only = _bound(self.application, ctx, uow)
+        places = [place for place in places if not bound or place["project_id"] == only]
+        if not places:
+            return arguments, None
+        place = places[0]
+        return named_record_scope(ctx, {**arguments, "parent_id": identity}, place["project_id"],
+                                  "Task", identity, place["project_name"])
 
     # -- configuration ---------------------------------------------------------------------------------------------
 

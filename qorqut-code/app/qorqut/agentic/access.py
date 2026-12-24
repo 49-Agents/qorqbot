@@ -95,10 +95,10 @@ class AgenticAccess:
             raise DomainError("forbidden", "Toolkit management requires the current manager identity and capability")
         if operation.startswith('authoring.') or operation == 'history.restore':
             raise DomainError('owner_input_required',
-                'Active agentic changes require the owner\'s approval and the approved application workflow; file the point for the '
-                'Learning Applier\'s review with experience_observation_file')
+                'Active agentic changes require the owner\'s approval and the approved application workflow; raise a flare with flare_raise for the '
+                'Learning Applier\'s review')
         if operation.startswith('overseer.') and profile.agent_id != active_role_holder(uow.connection, LEARNING_APPLIER_ROLE):
-            raise DomainError('forbidden', 'Overseer operations belong to the Learning Applier; file a point for its review with experience_observation_file')
+            raise DomainError('forbidden', 'Overseer operations belong to the Learning Applier; raise a flare with flare_raise for its review')
         selection = self.view.selection(profile, **context)
         layer = self.view.layer
         return {"operation": operation, "actor": {"actor_id": profile.agent_id, "actor_kind": "agent"},

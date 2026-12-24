@@ -32,6 +32,7 @@ FIXTURES = TESTS / "fixtures" / "extension-contract"
 EXAMPLE = FIXTURES / "network"
 TABLENOTE = FIXTURES / "tablenote"
 DISTRIBUTION = TESTS.parents[1] / "tools" / "distribution"
+TREG = TESTS.parents[1] / "extensions" / "treg"
 BASE = "https://example.invalid/releases/v1.7.0"
 INDEX = "extensions-index.json"
 
@@ -129,6 +130,33 @@ class CommandTest(unittest.TestCase):
 
 
 class FilesTest(CommandTest):
+    def test_treg_writes_a_builtin_bundle_and_an_empty_download_index(self):
+        summary = self.build([TREG])
+        bundle = self.output / "treg-1.0.0-any.tar.gz"
+        listing = json.loads((self.output / "builtin-bundles.json").read_text())
+        info = {"platform": "any", "file": bundle.name, "sha256": reading.checksum(bundle),
+                "size": bundle.stat().st_size}
+        self.assertEqual(listing, {"format": 1, "app_version": "1.7.0", "bundles": [
+            {"id": "treg", "version": "1.0.0", **info,
+             "requires": {"qorqbot": ">=1.7.0", "extensions": []}}]})
+        self.assertEqual(self.index()["extensions"], [])
+        self.assertEqual(reading.check_bundle(bundle), [])
+        self.assertEqual(summary["builtin"], [{"id": "treg", "version": "1.0.0", "bundles": [info]}])
+
+    def test_mixed_release_separates_deliveries_and_is_reproducible(self):
+        first, second = self.root / "first", self.root / "second"
+        summary = self.build([TREG, self.folder], output=first)
+        self.build([TREG, self.folder], output=second)
+        self.assertEqual(self.files(first), ["builtin-bundles.json", INDEX, "network-1.0.0-any.tar.gz",
+                                             "treg-1.0.0-any.tar.gz"])
+        self.assertEqual(self.files(first), self.files(second))
+        for name in self.files(first):
+            self.assertEqual((first / name).read_bytes(), (second / name).read_bytes(), name)
+        self.assertEqual([entry["id"] for entry in self.index(first)["extensions"]], ["network"])
+        listing = json.loads((first / "builtin-bundles.json").read_text())
+        self.assertEqual([entry["id"] for entry in listing["bundles"]], ["treg"])
+        self.assertEqual([entry["id"] for entry in summary["builtin"]], ["treg"])
+
     def test_one_downloadable_folder_writes_its_bundle_and_the_index(self):
         summary = self.build()
         self.assertEqual(self.files(), [INDEX, "network-1.0.0-any.tar.gz"])
@@ -142,6 +170,7 @@ class FilesTest(CommandTest):
                          ("any", BASE + "/network-1.0.0-any.tar.gz", reading.checksum(bundle), bundle.stat().st_size))
         self.assertEqual(reading.check_bundle(bundle), [])
         self.assertEqual(summary, {"index": str(self.output / INDEX), "app_version": "1.7.0", "base_url": BASE,
+                                   "builtin": [],
                                    "extensions": [{"id": "network", "version": "1.0.0", "bundles": [
                                        {"platform": "any", "file": "network-1.0.0-any.tar.gz",
                                         "sha256": reading.checksum(bundle), "size": bundle.stat().st_size}]}]})
@@ -155,9 +184,10 @@ class FilesTest(CommandTest):
 
     def test_two_downloadable_folders_and_one_built_in(self):
         table = self.copy(TABLENOTE, "tablenote")
-        kept = self.copy(EXAMPLE, "kept", id="kept", delivery="built-in")
+        kept = TREG
         summary = self.build([self.folder, table, kept])
-        self.assertEqual(self.files(), [INDEX, "network-1.0.0-any.tar.gz", "tablenote-1.0.0-any.tar.gz"])
+        self.assertEqual(self.files(), ["builtin-bundles.json", INDEX, "network-1.0.0-any.tar.gz",
+                                        "tablenote-1.0.0-any.tar.gz", "treg-1.0.0-any.tar.gz"])
         self.assertEqual([entry["id"] for entry in self.index()["extensions"]], ["network", "tablenote"])
         self.assertEqual([entry["id"] for entry in summary["extensions"]], ["network", "tablenote"])
 

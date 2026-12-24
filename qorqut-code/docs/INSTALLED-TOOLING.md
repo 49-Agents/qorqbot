@@ -21,11 +21,11 @@ checker verifies:
 - the `src/SOURCE-MANIFEST.json` components equal the receipt's `source_components`, and each wheel's source directory is owned by
   the component, commit and tree the receipt records; component snapshot digests and the exact manifest digest are revalidated;
 - each wheel under `wheels/` has the recorded SHA-256, name and version, and the receipt has the wheels the selection
-  (`content`, `paper`, `fastmail`, `google`) requires and none it does not: a standard preparation records only `venv`,
-  with the `email-engine` wheel (every installation has the built-in engine) and no Fastmail package or Google package;
-  `--with-fastmail` adds the `qorqut-fastmail` wheel and a separate `email-engine-venv` for the same engine wheel, and
-  `--with-google` adds only the `qorqut-google` wheel to `venv`;
-- in each environment (`venv` and, with the selection, `paper-service-venv` and `email-engine-venv`), run with its own `bin/python` as
+  (`content`, `paper`, and `fastmail` and `google` for a receipt made before they became folders) requires and none it does not: a
+  standard preparation records only `venv`, with the `email-engine` wheel (every installation has the built-in engine); the Google
+  and Fastmail extensions are folders of the `src` copy and have no wheel, and a preparation makes no separate `email-engine-venv`
+  (a receipt made before did, for `--with-fastmail`, and stays readable);
+- in each environment (`venv` and, with the selection, `paper-service-venv`, and `email-engine-venv` of an older receipt), run with its own `bin/python` as
   `python -I -B`: the interpreter is that virtual environment (no system site-packages), nothing on `sys.path` leads outside it,
   every first-party distribution is one of the receipt's wheels and was installed from exactly that local wheel file (an index
   install, VCS, directory or other URL origin is refused), its installed Python and package-resource files equal the wheel's bytes,

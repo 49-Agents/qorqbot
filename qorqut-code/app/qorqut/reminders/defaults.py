@@ -15,7 +15,7 @@ from uuid import UUID
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.global_agents import current_global_row
-from qorqut_operations.roles import ORDUBASHY_ROLE
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
@@ -81,7 +81,10 @@ class BrowserCleanupDefaults:
             profile = current_global_row(row)
             if profile is None:
                 continue
-            coordinator = (profile.get("role") or {}).get("id") == ORDUBASHY_ROLE
+            role = (profile.get("role") or {}).get("id")
+            if role == LEARNING_APPLIER_ROLE:
+                continue      # the Overseer has no browser and no reminder tools: a cleanup reminder would only pile up
+            coordinator = role == ORDUBASHY_ROLE
             try:
                 with savepoint(uow, "browser_cleanup_default"):
                     self.enroll(uow, installation, row["agent_id"], coordinator=coordinator)

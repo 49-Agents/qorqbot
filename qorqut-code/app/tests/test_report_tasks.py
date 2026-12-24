@@ -68,7 +68,9 @@ class ReportTaskTests(unittest.TestCase):
 
     def test_the_task_and_the_report_share_a_scope(self):
         ctx = self.coordinator()
-        self.refused(self.post(ctx, report_task={'id': 'project-work', 'project_id': self.project}), 'validation_error')
+        # A report posted without a selected project is filed where its Task is.
+        filed = self.posted(ctx, report_task={'id': 'project-work', 'project_id': self.project})
+        self.assertEqual((filed['review_project_id'], filed['report_task']['project_id']), (self.project, self.project))
         project = replace(ctx, project_id=self.project, review_project_id=self.project)
         self.refused(self.post(project, scope='project', report_task=self.GLOBAL), 'validation_error')
         signoff = self.posted(project, scope='project', report_task={'id': 'project-work', 'project_id': self.project})
@@ -150,11 +152,12 @@ class ReportTaskTests(unittest.TestCase):
         self.assertEqual((scoped['report_task']['project_id'], self.link(scoped['id'])['task_project_id']),
                          (self.project, self.project))
 
-    def test_a_task_of_another_scope_is_refused_as_when_its_project_is_stated(self):
+    def test_a_task_of_another_scope_takes_the_report_as_when_its_project_is_stated(self):
         ctx = self.coordinator()
-        refused = self.post(ctx, report_task={'id': 'project-work'})
-        self.refused(refused, 'validation_error')
-        self.assertEqual(refused.error, self.post(ctx, report_task={'id': 'project-work', 'project_id': self.project}).error)
+        bare = self.posted(ctx, report_task={'id': 'project-work'})
+        stated = self.posted(ctx, report_task={'id': 'project-work', 'project_id': self.project})
+        self.assertEqual((bare['id'], bare['review_project_id']), (stated['id'], self.project))
+        # A project the Task is not in is still refused.
         self.refused(self.post(ctx, key='stated', report_task={'id': 'work', 'project_id': self.project}), 'validation_error')
 
     def test_a_task_outside_the_reach_is_answered_like_an_unknown_id(self):

@@ -38,15 +38,12 @@ CORE_COMPONENTS = ("qorqut-code", "qorqut-operations", "qorqut-context", "dashbo
                    "qorqut-system", "document-history", "email-management", "email-engine")
 # Components that never ship in the default payload. Matched by name token so a renamed checkout of one is still recognised.
 EXCLUDED_FAMILIES = (
-    ("fastmail", re.compile(r"(?:^|-)fastmail(?:-|$)")),
-    ("telegram", re.compile(r"(?:^|-)telegram(?:-|$)")),
     ("paper", re.compile(r"(?:^|-)paper(?:-|$)")),
     ("content", re.compile(r"(?:^|-)content(?:-(?:library|thinking))?(?:-|$)|^content-library$")),
     ("cloudflare", re.compile(r"cloudflare")),
 )
 # Import roots of the excluded components: a retained module must not import them unguarded.
-EXCLUDED_IMPORT_ROOTS = frozenset({"qorqut_fastmail", "qorqut_paper", "email_outreach", "qorqut_content",
-                                   "content_library", "qorqut_telegram"})
+EXCLUDED_IMPORT_ROOTS = frozenset({"qorqut_paper", "email_outreach", "qorqut_content", "content_library"})
 
 TEST_DIRS = {"tests", "test", "__tests__", "__snapshots__", "test-results", "coverage"}
 DEV_DIRS = {".git", ".github", ".gitlab", ".circleci", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", "__pycache__"}
@@ -66,11 +63,10 @@ HOST_EXCLUDES = (
     "app/scripts", "app/tools/release_worker", "app/tools/check_installed_host.py", "app/tools/installed_host_probe.py",
     "app/tools/rehearse_agentic_install.py", "app/tools/prepare_agentic_helper_manifest.py",
     "app/tools/browser/build_runtime.py",
-    # The WhatsApp helper's Go source and build tools: the helper ships compiled inside its wheel, and its exact
-    # corresponding source is published as a separate archive beside each download.
+    # The WhatsApp helper's Go source and build tools: the helper ships compiled in the extension folder's code part (put
+    # there by prepare-local.py), and its exact corresponding source is published as a separate archive beside each download.
     "extensions/whatsapp/native", "extensions/whatsapp/tools",
 )
-HOST_OPTIONAL_EXTENSIONS = ("extensions/fastmail", "extensions/telegram")
 RUNTIME_INIT = b'"""Shared runtime/session helpers; release execution is not included in the download."""\n'
 
 # Initialization, migration, recovery, schema/template, helper, instruction and notice files the runtime cannot do without.
@@ -97,28 +93,46 @@ REQUIRED_RUNTIME_ASSETS = {
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
     "email-engine": ("services/email-engine/pyproject.toml", "services/email-engine/LICENSE",
                      "services/email-engine/engine_email/__main__.py"),
-    "google": ("qorqut-code/extensions/google/pyproject.toml", "qorqut-code/extensions/google/LICENSE"),
-    # A built-in extension under the extension contract ships as its whole folder: manifest, plugin part, code part and
-    # licence files. The folder's code/ is loaded from there, so no wheel is built from its pyproject.
+    # A built-in extension under the extension contract (treg, OpenRouter, Slack, WhatsApp, Google, Telegram, the email engine,
+    # Fastmail) ships as its whole folder: manifest, plugin part, code part and licence files. The folder's code/ is loaded
+    # from there, so no wheel is built from its pyproject.
     "treg": ("qorqut-code/extensions/treg/extension.yaml", "qorqut-code/extensions/treg/code/qorqut_treg/extension.py",
              "qorqut-code/extensions/treg/plugin/skills/treg/SKILL.md", "qorqut-code/extensions/treg/LICENSE"),
-    "openrouter": ("qorqut-code/extensions/openrouter/pyproject.toml",),
-    "slack": ("qorqut-code/extensions/slack/pyproject.toml", "qorqut-code/extensions/slack/LICENSE"),
-    "whatsapp": ("qorqut-code/extensions/whatsapp/pyproject.toml", "qorqut-code/extensions/whatsapp/LICENSE",
+    "google": ("qorqut-code/extensions/google/extension.yaml", "qorqut-code/extensions/google/code/qorqut_google/extension.py",
+               "qorqut-code/extensions/google/plugin/skills/google/SKILL.md", "qorqut-code/extensions/google/LICENSE"),
+    "openrouter": ("qorqut-code/extensions/openrouter/extension.yaml",
+                   "qorqut-code/extensions/openrouter/code/qorqut_openrouter/extension.py",
+                   "qorqut-code/extensions/openrouter/plugin/skills/openrouter/SKILL.md",
+                   "qorqut-code/extensions/openrouter/LICENSE"),
+    "slack": ("qorqut-code/extensions/slack/extension.yaml", "qorqut-code/extensions/slack/code/qorqut_slack/extension.py",
+              "qorqut-code/extensions/slack/plugin/skills/slack/SKILL.md", "qorqut-code/extensions/slack/LICENSE"),
+    "mail": ("qorqut-code/extensions/mail/extension.yaml", "qorqut-code/extensions/mail/code/qorqut_mail/extension.py",
+             "qorqut-code/extensions/mail/LICENSE"),
+    "fastmail": ("qorqut-code/extensions/fastmail/extension.yaml",
+                 "qorqut-code/extensions/fastmail/code/qorqut_fastmail/extension.py",
+                 "qorqut-code/extensions/fastmail/plugin/skills/fastmail/SKILL.md", "qorqut-code/extensions/fastmail/LICENSE"),
+    "whatsapp": ("qorqut-code/extensions/whatsapp/extension.yaml",
+                 "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/extension.py",
+                 "qorqut-code/extensions/whatsapp/plugin/skills/whatsapp/SKILL.md", "qorqut-code/extensions/whatsapp/LICENSE",
                  "qorqut-code/extensions/whatsapp/LICENSES/GPL-3.0.txt", "qorqut-code/extensions/whatsapp/SOURCE-AVAILABILITY.md"),
+    "telegram": ("qorqut-code/extensions/telegram/extension.yaml",
+                 "qorqut-code/extensions/telegram/code/qorqut_telegram/extension.py",
+                 "qorqut-code/extensions/telegram/plugin/instructions/setup.md", "qorqut-code/extensions/telegram/LICENSE"),
 }
 # Package data a first-party wheel gets from its build, not from the source: the WhatsApp helper program compiled by
-# extensions/whatsapp/tools/build.py, its build record and its third-party notices. The wheel must carry each.
+# extensions/whatsapp/tools/build.py, its build record and its third-party notices. The wheel must carry each. The wheel is
+# only the helper build's output now: ``prepare-local.py --with-whatsapp`` unpacks these files into the extension folder's
+# code part and installs no wheel, so no wheel of this project reaches the audit of a prepared output.
 BUILT_PACKAGE_DATA = {"qorqut-whatsapp": {("qorqut_whatsapp", "bin/whatsapp-personal"): "qorqut_whatsapp/bin/whatsapp-personal",
                                           ("qorqut_whatsapp", "build.json"): "qorqut_whatsapp/build.json",
                                           ("qorqut_whatsapp", "third_party/**/*"): "qorqut_whatsapp/third_party/"}}
 NOTICE_NAMES = re.compile(r"^(?:LICENSE|LICENCE|NOTICE|COPYING|THIRD[-_ ]PARTY)(?:[-_.].*)?$", re.I)
 
-# Optional-only payload groups the default package must not carry. Each is matched by whole name tokens, so "telegram" in a
+# Optional-only payload groups the default package must not carry. Each is matched by whole name tokens, so "cloudflare" in a
 # migration, a history enum value or a prose document is not a payload; only executable code, packaged resources, guidance
 # bundles and dashboard assets whose own path names the provider are.
 PAYLOAD_GROUPS = {
-    "telegram": (("telegram",),), "cloudflare": (("cloudflare",),), "fastmail": (("fastmail",),),
+    "cloudflare": (("cloudflare",),),
     "paper": (("paper",),),
     "content": (("qorqut", "content"), ("content", "library")),
 }
@@ -227,8 +241,6 @@ def exclusion(component, local):
     if parts[0] in {"deploy", "scripts", "evaluations", "examples"}:
         return "development-deployment-tools"
     if component == "qorqut-code":
-        if any(local == p or local.startswith(p + "/") for p in HOST_OPTIONAL_EXTENSIONS):
-            return "optional-extension-source"
         if any(local == p or local.startswith(p + "/") for p in HOST_EXCLUDES):
             return "build-deployment-tools"
         if local.startswith(RELEASE_PACKAGE) and local[len(RELEASE_PACKAGE):] not in RELEASE_HELPERS:

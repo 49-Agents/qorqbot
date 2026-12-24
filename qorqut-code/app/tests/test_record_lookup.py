@@ -122,7 +122,8 @@ class Fixture(Harness):
         authority = BackgroundAuthority(self.db, programs)
         for descriptor in RoutineOperations(programs, authority).descriptors():
             self.registry.register(descriptor)
-        ReminderService(NS(application=self.app, inbox=NS(clock=None), selection=NS(extensions=()), focus=None)).register()
+        ReminderService(NS(application=self.app, inbox=NS(clock=None), selection=NS(extensions=(), owner_transport=lambda: None),
+                           focus=None)).register()
         LearningOperations(self.app, programs, authority).register()
         store = DocumentStore(self.db, operations_root=self.root,
                               document_root=lambda project, path: self.root / (project['slug'] if project else '_global'))

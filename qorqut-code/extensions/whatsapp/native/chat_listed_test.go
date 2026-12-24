@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -57,6 +59,9 @@ func (f *fakeTransport) SendMessage(_ context.Context, _ types.JID, _ *waE2E.Mes
 	f.calls++
 	return whatsmeow.SendResponse{ID: extra[0].ID, Timestamp: time.Now()}, nil
 }
+func (f *fakeTransport) UploadReader(context.Context, io.Reader, io.ReadWriteSeeker, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	return whatsmeow.UploadResponse{}, errors.New("this fake does not upload")
+}
 
 func sendRequestCount(t *testing.T, idx *index) int {
 	t.Helper()
@@ -90,7 +95,7 @@ func TestChatListedIgnoresAddressBookNames(t *testing.T) {
 func TestManagedChatKnown(t *testing.T) {
 	idx := testIndex(t)
 	secret := bytes.Repeat([]byte("s"), 32)
-	handler := managedHandler(newManagedSender(secret, &textSender{index: idx, client: &fakeTransport{}}))
+	handler := managedHandler(newManagedSender(secret, &textSender{index: idx, client: &fakeTransport{}}, t.TempDir()))
 	ask := func(chatID string) map[string]any {
 		body, _ := json.Marshal(map[string]string{"chat_id": chatID})
 		stamp := strconv.FormatInt(time.Now().Unix(), 10)

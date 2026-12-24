@@ -9,7 +9,7 @@ from qorqut_operations.storage.database import Database
 from qorqut.composition.assembly import host_assembly
 from qorqut.extensions import Extension, ExtensionSet
 from qorqut.service.changes import ChangeFeed
-from qorqut_telegram.extension import Telegram
+from telegram_store import StoredTelegram
 
 NOW = "2026-11-01T09:00:00.000000Z"
 
@@ -18,7 +18,7 @@ class ReplyHookTableTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.extension = Telegram()
+        self.extension = StoredTelegram()
         self.database = Database(Path(temporary.name) / "operations.sqlite",
                                  assembly=host_assembly(ChangeFeed(), ExtensionSet((self.extension,)))).initialize_target()
         self.addCleanup(self.database.close)

@@ -1,6 +1,6 @@
 schema_version: 1
 id: learning-applier
-version: 1.33.0
+version: 1.34.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/learning-applier/BRIEF.md
@@ -16,10 +16,6 @@ skills:
   path: overseer/overseer-role-skills/native/skills/learning-application/SKILL.md
 - id: action-recording
   path: operations/imported-role-skills/native/skills/action-recording/SKILL.md
-- id: browser-control
-  path: operations/imported-role-skills/native/skills/ordubashy-browser-control/SKILL.md
-- id: reminders
-  path: operations/imported-role-skills/native/skills/reminders/SKILL.md
 - id: personal-record
   path: operations/imported-role-skills/native/skills/personal-record/SKILL.md
 - id: environment
@@ -43,12 +39,6 @@ default_tool_policy:
   context_list: allow
   context_search: allow
   context_get: allow
-  browser_turn: allow
-  notes_list: allow
-  notes_get: allow
-  notes_create: allow
-  notes_update: allow
-  notes_delete: allow
   plans_get: allow
   plans_set: allow
   roles_list: allow
@@ -87,10 +77,37 @@ default_tool_policy:
   shared_instructions_update: signoff
   roles_publish: signoff
   plugins_publish: signoff
-  reminders_create: allow
-  reminders_get: allow
-  reminders_list: allow
-  reminders_update: allow
-  reminders_snooze: allow
-  reminders_dismiss: allow
-  reminders_cancel: allow
+  browser_turn: deny
+  notes_list: deny
+  notes_get: deny
+  notes_create: deny
+  notes_update: deny
+  notes_delete: deny
+  notes_move_to_project: deny
+  notes_move_to_project_preview: deny
+  reminders_create: deny
+  reminders_list: deny
+  reminders_update: deny
+  reminders_snooze: deny
+  reminders_cancel: deny
+  reminders_get: deny
+  reminders_dismiss: deny
+  broadcast_recipients: deny
+  broadcasts_cancel: deny
+  broadcasts_create: deny
+  broadcasts_get: deny
+  broadcasts_list: deny
+  broadcasts_pause: deny
+  broadcasts_resume: deny
+  broadcasts_send_now: deny
+  broadcasts_update: deny
+  workflow_run_finish: deny
+  workflow_run_get: deny
+  workflow_run_supply: deny
+  workflow_step_done: deny
+  paper_project_connect: deny
+  paper_project_retry: deny
+  paper_project_status: deny
+  tables_move_to_project: deny
+  tables_move_to_project_preview: deny
+  crm_activity_list: deny

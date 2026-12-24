@@ -63,7 +63,7 @@ load executable modules, shell commands, or arbitrary program definitions.
 ## Independent queues
 
 Each queue executes one job at a time. Context completion checks use `context`;
-installed Fastmail, WhatsApp and Slack connectors declare `email`, `whatsapp` and `slack` queues.
+built-in Fastmail, WhatsApp and Slack connectors declare `email`, `whatsapp` and `slack` queues.
 Other programs use `general`. Absent connectors add no queues. The routine
 scheduler runs separately so a slow job does not block admission of due work.
 
@@ -177,7 +177,7 @@ older jobs whose immutable saved definitions omit presentation scope.
 - `learnings_list`: `{items, counts, next_cursor}`; `learnings_get`: `{item, cores}`.
 - Owner learning review/edit: `{item}`; extraction: `{job_id, state}`.
 - `jobs_get`: `{job}`, selected project by default. Global jobs require explicit
-  `scope: "global"` and global routine rights. The optional Fastmail provider's mutation jobs are observed through its
+  `scope: "global"` and global routine rights. The built-in Fastmail extension's mutation jobs are observed through its
   own `fastmail_receipt_get`, which needs only the `manage_fastmail` account grant.
 - `background.status(project_id)` returns scoped current/recent jobs and invalid
   definitions. It is an internal already-authorized adapter port.

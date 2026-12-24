@@ -2,6 +2,7 @@
 import sqlite3
 import unittest
 
+from qorqut.bootstrap import native_update_carry as module
 from test_native_update_carry import CarryFixture, MANAGED
 
 
@@ -29,7 +30,7 @@ class CarryCheckTests(CarryFixture):
 
     def test_nothing_to_carry(self):
         status, lines = self.cli('plan', self.old)
-        self.assertEqual((status, lines[-1]['result']), (0, {'needed': False}))
+        self.assertEqual((status, lines[-1]['result']), (0, {'needed': False, 'backup': list(module.BACKUP_PATHS)}))
 
     def test_nonempty_instruction_wal_is_planned_read_only_and_applied(self):
         database, wal = self.wal()

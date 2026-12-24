@@ -15,6 +15,7 @@ release folder and a download), downloaded ones in ``<instance>/extensions/<id>/
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 import importlib
 from dataclasses import dataclass, replace
 import logging
@@ -172,11 +173,46 @@ TABLES_NOT_MADE_NOW = "Its tables could not be made at this start."
 DECLARATION = "invalid_installation"
 TABLES_AT_NEXT_START = "Its tables are made at Qorqbot's next start; until then it is not loaded."
 NOT_LOADED = "Its code could not be loaded: {}."
+NEEDS_FAILED = "It needs the extension {!r}, which needs attention."
 CODE_FOLDER = "code"
-# What the code part of a contract extension may give Qorqbot today: its tools, its install, its services, its set-up
-# and its own tables. Any other part of the ``Extension`` declaration (routes, sources, policy rules and the rest) is refused for now:
-# Qorqbot takes those parts into the whole selection before the extension is installed, so they could not be taken back.
-CONTRACT_PARTS = frozenset({"catalog", "install", "services", "setup_handler", "tables"})
+# What the code part of a contract extension may give Qorqbot today: its tools, its install, its services, its set-up,
+# its own tables and its owner routes (GET and POST under ``root/extensions/<id>``, run only once it is ``ready``), and
+# the members of ``MEMBER_RULES``, each checked against its guard when the code is loaded. Any other part of the
+# ``Extension`` declaration (the rest of the hooks, the other kinds of route) is refused for now: Qorqbot takes those
+# parts into the whole selection before the extension is installed, so they could not be taken back.
+CONTRACT_PARTS = frozenset({"catalog", "install", "services", "setup_handler", "tables", "owner_routes",
+                            "policy_rules", "global_discovery_operations", "global_capabilities", "private_signoffs",
+                            "signoff_outcomes", "operation_guidance", "error_statuses", "assets", "sources",
+                            "mail_accounts", "calendar_providers", "native_connections", "owner_input_sources",
+                            "owner_notifications", "reply_notifications"})
+# The guard of each member a code part may give besides its tools, as the sentence a person reads in the refusal
+# (``load_finding('member_<name>')``). "Own operations" are the tools the extension's ``catalog()`` declares.
+MEMBER_RULES = {
+    "policy_rules": "it must be a map from the extension's own operations to rules that can be called",
+    "global_discovery_operations": "it must name only the extension's own operations",
+    "global_capabilities": ("it must name each capability once, as a lowercase name that no capability of Qorqbot or of "
+                            "another extension has"),
+    "private_signoffs": "it must be a map from the extension's own operations to checks that can be called",
+    "signoff_outcomes": "it must be a map from the extension's own operations to readers that can be called",
+    "operation_guidance": "it must be a map from the extension's own operations to texts that can be called",
+    "error_statuses": "each code must start with the extension's id and an underscore, and each status be 400 to 599",
+    "assets": "it must be an Assets value whose folder is inside the extension's own folder",
+    "sources": "each source and each typed reference must be the extension's id or start with the id and an underscore",
+    "mail_accounts": "an account id may not be one that another account, of this or another extension, has",
+    "calendar_providers": ("each connection type must be the extension's id or start with the id and an underscore, "
+                           "and sends_invitations must be true, false or null"),
+    "native_connections": ("each name and each server must be the extension's id or start with the id and a hyphen or an "
+                           "underscore"),
+    "owner_input_sources": ("each input type must be the extension's id or start with the id and an underscore, and each "
+                            "source must have association, references, authorize, reconcile, record, evidence and "
+                            "owner_predicate"),
+    "owner_notifications": ("it must be None or one transport with a publish method, and at most one extension may give "
+                            "one"),
+    "reply_notifications": ("reply_notification_tables must name only the extension's own tables or tables of Qorqbot, "
+                            "never another extension's table"),
+}
+MEMBER = "Its {}() does not meet the rule for it: {}."
+ROUTE_METHODS = ("GET", "POST")
 NOT_YET = "Its code uses {}, which this version of Qorqbot does not take from an extension yet."
 
 
@@ -275,7 +311,8 @@ def _unused_parts(made):
 # Why a code part is not loaded, as a kind and its detail (``_loaded``): the sentence is written from them here, at a
 # start and for the process that loads a staged folder alike. A detail is a type name, an id, a module name from the
 # manifest, or the names of ``Extension`` parts, never the text of an exception.
-LOAD_FAULTS = ("other_module", "not_the_extension", "storage", "parts", "tool_prefix", "tool_twice", "fault")
+LOAD_FAULTS = ("other_module", "not_the_extension", "storage", "parts", "routes", "tool_prefix", "tool_twice", "setup_tools",
+               "runs_tools", "fault", *(f"member_{name}" for name in MEMBER_RULES))
 
 
 def load_finding(kind, ext_id, detail=None) -> str:
@@ -284,18 +321,166 @@ def load_finding(kind, ext_id, detail=None) -> str:
         return NO_TABLES
     if kind == "parts":
         return NOT_YET.format(", ".join(detail))
+    if kind.startswith("member_"):
+        return MEMBER.format(kind[len("member_"):], MEMBER_RULES[kind[len("member_"):]])
     return NOT_LOADED.format({
         "other_module": f"the module {detail!r} is not the one in its code folder",
         "not_the_extension": f"its factory does not make the extension {ext_id!r}",
+        "routes": f"its owner routes must be GET or POST routes under 'root/extensions/{ext_id}', each segment a name",
         "tool_prefix": f"its tool names must start with {ext_id + '_'!r}",
         "tool_twice": "it declares a tool twice",
+        "setup_tools": "every tool its `setup.tools` names must be a tool it declares",
+        "runs_tools": "its manifest says it runs always, so it may declare no tool",
         "fault": detail}[kind])
 
 
-def _loaded(item):
+def _routes_fit(made, ext_id) -> bool:
+    """Whether every owner route ``made`` declares is an ``OwnerRoute`` for GET or POST with a handler, at a path of
+    non-empty names under ``root/extensions/<id>`` (the extension's own namespace: no ``root/integrations`` and no other
+    extension's). Two routes with one method and path are refused by the selection (``ExtensionSet``)."""
+    from qorqut.extensions import OwnerRoute
+    try:
+        for route in tuple(made.owner_routes()):
+            if not isinstance(route, OwnerRoute) or route.method not in ROUTE_METHODS or not callable(route.handler):
+                return False
+            if not isinstance(route.path, (tuple, list)):
+                return False
+            path = tuple(route.path)
+            if path[:3] != ("root", "extensions", ext_id) or not all(isinstance(part, str) and part for part in path):
+                return False
+    except TypeError:
+        return False
+    return True
+
+
+def _named(name, ext_id, joiners="_") -> bool:
+    """Whether ``name`` is the extension's id or starts with the id and one of ``joiners``."""
+    return isinstance(name, str) and (name == ext_id or any(name.startswith(ext_id + joiner) for joiner in joiners))
+
+
+def _operation_map_fits(value, own) -> bool:
+    """A map from the extension's own operations to things that can be called."""
+    return isinstance(value, Mapping) and all(key in own and callable(item) for key, item in value.items())
+
+
+def _fits(check, make) -> bool:
+    """``check(make())``; a part of a shape the check cannot read does not fit. Any other fault of the extension's code
+    is its own and is raised."""
+    try:
+        return bool(check(make()))
+    except (TypeError, AttributeError, ValueError):
+        return False
+
+
+def _reply_tables_fit(made, ext_id, others=()) -> bool:
+    """The guard of ``reply_notifications``: the tables its hook declares it reads (``reply_notification_tables``) are the
+    extension's own or Qorqbot's, never another extension's. ``None`` follows every write and is allowed. The hook itself
+    gives no value to judge: the host calls it with a unit of work."""
+    declared = getattr(made, "reply_notification_tables", None)
+    try:
+        names = () if declared is None else tuple(declared)
+    except TypeError:
+        return False
+    return all(isinstance(name, str) and (_named(name, ext_id)
+                                          or not any(name.startswith(other + "_") for other in others))
+               for name in names)
+
+
+def _broken_member(made, folder, own, ext_id, others=()):
+    """The first of ``MEMBER_RULES`` whose declaration breaks its guard, or None. The guards that compare an extension with
+    the others are ``load_code``'s (``_clash``); ``others`` are the ids of the other extensions selected at this start,
+    which ``reply_notifications`` also names tables by."""
+    from qorqut.agents.models import GLOBAL_CAPABILITIES
+    from qorqut.extensions import (OWNER_INPUT_SOURCE_METHODS, SOURCE_KEY, Assets, CalendarProvider,
+                                   NativeConnection, SourceHandler)
+
+    def capabilities(value):
+        names = tuple(value)
+        return (all(isinstance(name, str) and SOURCE_KEY.fullmatch(name) and name not in GLOBAL_CAPABILITIES for name in names)
+                and len(set(names)) == len(names))
+
+    def statuses(value):
+        return isinstance(value, Mapping) and all(
+            isinstance(code, str) and len(code) > len(ext_id) + 1 and code.startswith(ext_id + "_")
+            and type(status) is int and 400 <= status <= 599 for code, status in value.items())
+
+    def assets(value):
+        return value is None or (isinstance(value, Assets) and value.directory.resolve().is_relative_to(folder.resolve()))
+
+    def sources(value):
+        return all(isinstance(handler, SourceHandler) and _named(handler.source, ext_id)
+                   and (handler.item_type is None or _named(handler.item_type, ext_id)) for handler in tuple(value))
+
+    def providers(value):
+        return all(isinstance(provider, CalendarProvider) and _named(provider.name, ext_id)
+                   and (provider.sends_invitations is None or type(provider.sends_invitations) is bool)
+                   for provider in tuple(value))
+
+    def connections(value):
+        return all(isinstance(connection, NativeConnection) and _named(connection.name, ext_id, "-_")
+                   and _named(connection.server, ext_id, "-_") for connection in tuple(value))
+
+    def input_sources(value):
+        return isinstance(value, Mapping) and all(
+            isinstance(name, str) and _named(name, ext_id)
+            and all(callable(getattr(source, method, None)) for method in OWNER_INPUT_SOURCE_METHODS)
+            for name, source in value.items())
+
+    def owner_notifications(value):
+        return value is None or callable(getattr(value, "publish", None))
+
+    checks = {
+        "policy_rules": lambda value: _operation_map_fits(value, own),
+        "global_discovery_operations": lambda value: all(isinstance(name, str) and name in own for name in tuple(value)),
+        "global_capabilities": capabilities,
+        "private_signoffs": lambda value: _operation_map_fits(value, own),
+        "signoff_outcomes": lambda value: _operation_map_fits(value, own),
+        "operation_guidance": lambda value: _operation_map_fits(value, own),
+        "error_statuses": statuses, "assets": assets, "sources": sources, "calendar_providers": providers,
+        "native_connections": connections, "owner_input_sources": input_sources,
+        "owner_notifications": owner_notifications}
+    for name in MEMBER_RULES:
+        # ``mail_accounts`` is asked when the extension joins the others, ``_clash``; so is the "at most one" half of
+        # ``owner_notifications`` (its shape is judged here).
+        # ``reply_notifications`` keeps its tables beside its hook, so it is judged on the object (``_reply_tables_fit``).
+        broken = (not _reply_tables_fit(made, ext_id, others) if name == "reply_notifications"
+                  else name in checks and not _fits(checks[name], getattr(made, name)))
+        if broken:
+            return name
+    return None
+
+
+def _account_ids(accounts) -> list[str]:
+    """The engine ids of the accounts as the host reads them: the given ``account_id``, else the one derived from the
+    address."""
+    from qorqut.mail_engine.client import account_id_for
+    return [account.get("account_id") or account_id_for(account.get("address", "")) for account in accounts
+            if isinstance(account, Mapping)]
+
+
+def _clash(extension, others):
+    """The member of ``MEMBER_RULES`` in which ``extension`` clashes with the extensions already selected, or None: an
+    owner reminder transport another one gives, a global capability another has, or a mail account id another has (or that
+    it holds twice). The accounts are asked as the host asks, so one that cannot be listed counts as none."""
+    if extension.owner_notifications() is not None and any(
+            other.owner_notifications() is not None for other in others.extensions):
+        return "owner_notifications"
+    if set(extension.global_capabilities()) & others.global_capabilities:
+        return "global_capabilities"
+    try:
+        ids = _account_ids(tuple(extension.mail_accounts()))
+        # The other extensions are asked only when this one has accounts.
+        taken = set(_account_ids(others.mail_accounts())) if ids else set()
+    except Exception:  # noqa: BLE001 - the host would take the listing as none
+        return None
+    return "mail_accounts" if len(set(ids)) != len(ids) or set(ids) & taken else None
+
+
+def _loaded(item, others=()):
     """``(Loaded, None)`` for a fine folder, with its ``code/`` folder on the import path, or ``(None, (kind, detail))``
-    to refuse the folder with (``LOAD_FAULTS``). Only the factory and ``catalog()`` run. A refused folder leaves the
-    import path and the imported modules as they were."""
+    to refuse the folder with (``LOAD_FAULTS``). Only the factory, ``catalog()``, ``owner_routes()`` and the declarations
+    of ``MEMBER_RULES`` (each judged against its guard) run. ``others`` are the ids of the other extensions selected at
+    this start. A refused folder leaves the import path and the imported modules as they were."""
     from qorqut.extensions import Extension
     code = item.folder / CODE_FOLDER
     module_name, _, attribute = item.manifest.factory.partition(":")
@@ -319,6 +504,8 @@ def _loaded(item):
             problem = ("storage", None)
         elif _unused_parts(made):
             problem = ("parts", _unused_parts(made))
+        elif not _routes_fit(made, item.id):
+            problem = ("routes", None)
         else:
             entries = tuple(entry for contribution in made.catalog() for entry in contribution.entries)
             names = [entry.name for entry in entries]
@@ -327,6 +514,14 @@ def _loaded(item):
                 problem = ("tool_prefix", None)
             elif len(set(names)) != len(names):
                 problem = ("tool_twice", None)
+            elif not set(item.manifest.setup_tools) <= set(names):
+                problem = ("setup_tools", None)
+            elif item.manifest.runs == contract.RUNS_ALWAYS and names:
+                problem = ("runs_tools", None)
+            else:
+                broken = _broken_member(made, item.folder, set(names), item.id, others)
+                if broken is not None:
+                    problem = (f"member_{broken}", None)
     except Exception as problem_raised:  # noqa: BLE001 - the folder is refused; only the kind of fault is said
         problem = ("fault", type(problem_raised).__name__)
     if problem is not None:
@@ -335,11 +530,25 @@ def _loaded(item):
     return Loaded(made, entries, code), None
 
 
-def _load(item):
+def _load(item, others=()):
     """The ``Loaded`` code part of a fine folder, with its ``code/`` folder on the import path, or the finding to refuse
     the folder with (``_loaded``, ``load_finding``)."""
-    made, problem = _loaded(item)
+    made, problem = _loaded(item, others)
     return (made, None) if made is not None else (None, load_finding(problem[0], item.id, problem[1]))
+
+
+def failed_dependents(found, refused):
+    """The fine folders blocked by ``refused``, with the first blocked requirement of each one."""
+    refused = set(refused)
+    blocked = set(refused)
+    while True:
+        more = {item.id for item in found if item.fine and item.manifest is not None
+                and any(other in blocked for other in item.manifest.requires_extensions)} - blocked
+        if not more:
+            break
+        blocked.update(more)
+    return {item.id: next(other for other in item.manifest.requires_extensions if other in blocked)
+            for item in found if item.fine and item.manifest is not None and item.id in blocked - refused}
 
 
 def load_code(found, selection, *, recorded=()):
@@ -351,15 +560,18 @@ def load_code(found, selection, *, recorded=()):
     Answers ``(found, selection, loaded)``: the folders with a refusal added to each one whose code could not be loaded,
     the selection with the loaded extensions added, and the ``Loaded`` code parts by id. A folder that is refused or
     cannot run here is not loaded. With nothing to load, ``found`` and ``selection`` come back as they were given and the
-    import path is not touched. Loading runs only the factory and ``catalog()``: Qorqbot installs the extension later
-    (``install_code``), and nothing of it runs before it is set up and in effect."""
+    import path is not touched. Loading runs only the factory, ``catalog()``, ``owner_routes()`` and the declarations of
+    ``MEMBER_RULES``, and asks ``mail_accounts()`` for the ids of its accounts (``_clash``): Qorqbot installs the
+    extension later (``install_code``), and nothing else of it runs before it is set up and in effect."""
     from qorqut.extensions import ExtensionSet
-    checked, loaded, chosen = [], {}, selection
+    checked, loaded, chosen, refused = [], {}, selection, set()
+    # The ids of the other extensions this start selects: ``reply_notification_tables`` may name none of their tables.
+    others = frozenset(other.id for other in found) | frozenset(selection.ids)
     for item in found:
         if not item.fine or item.manifest.factory is None:
             checked.append(item)
             continue
-        made, problem = _load(item)
+        made, problem = _load(item, others - {item.id})
         if made is not None:
             row, problem = declared_tables(item, made.extension, recorded)
             if problem is not None:
@@ -367,6 +579,9 @@ def load_code(found, selection, *, recorded=()):
                 made = None
             else:
                 made = replace(made, tables=row)
+        if made is not None and (clash := _clash(made.extension, chosen)) is not None:
+            _forget(made.folder)
+            made, problem = None, load_finding(f"member_{clash}", item.id)
         if made is not None:
             try:
                 chosen = ExtensionSet((*chosen.extensions, made.extension))
@@ -376,23 +591,26 @@ def load_code(found, selection, *, recorded=()):
         if made is None:
             LOGGER.warning("extension_not_loaded extension=%s", item.id)
             item = replace(item, findings=(*item.findings, problem))
+            refused.add(item.id)
         else:
             loaded[item.id] = made
         checked.append(item)
+    for ext_id, provider in failed_dependents(checked, refused).items():
+        checked, chosen, loaded = unload(checked, chosen, loaded, ext_id, NEEDS_FAILED.format(provider))
     return (tuple(checked), chosen if loaded else selection, loaded)
 
 
 def unload(found, selection, loaded, ext_id, finding):
-    """Take one loaded code part back out after ``load_code``, refused with ``finding``; answers the three again."""
+    """Refuse a folder and take its loaded code part back out; answers the three again."""
     from qorqut.extensions import ExtensionSet
     made = loaded.get(ext_id)
-    if made is None:
-        return found, selection, loaded
-    _forget(made.folder)
+    if made is not None:
+        _forget(made.folder)
     LOGGER.warning("extension_not_loaded extension=%s", ext_id)
     found = tuple(replace(item, findings=(*item.findings, finding)) if item.id == ext_id else item for item in found)
     loaded = {key: value for key, value in loaded.items() if key != ext_id}
-    selection = ExtensionSet(tuple(extension for extension in selection.extensions if extension.id != ext_id))
+    if made is not None:
+        selection = ExtensionSet(tuple(extension for extension in selection.extensions if extension.id != ext_id))
     return found, selection, loaded
 
 
@@ -436,10 +654,24 @@ def install_code(runtime, extensions, operations):
     refused extension (``extension_of``), so it is listed for no agent and callable by none. The registry has no way to
     take a name back out."""
     from qorqut_operations.application.registry import OperationRegistry
+    from qorqut.composition.catalog import add_extension_hooks
 
     def names():
         return {entry.name for entry in operations.entries()} | {d.name for d in operations.installed()}
-    for ext_id, item in list(extensions.code.items()):
+
+    def needs(ext_id):
+        item = extensions._found(ext_id)
+        return item.manifest.requires_extensions if item is not None and item.manifest is not None else ()
+
+    pending, order = list(extensions.code), []
+    while pending:
+        ext_id = next(ext_id for ext_id in pending if not any(other in pending for other in needs(ext_id)))
+        pending.remove(ext_id)
+        order.append(ext_id)
+    for ext_id in order:
+        item = extensions.code.get(ext_id)
+        if item is None:
+            continue
         collected = _Collecting(operations)
         problem = None
         core = names()
@@ -448,6 +680,10 @@ def install_code(runtime, extensions, operations):
             declared = {entry.name for entry in item.entries}
             registered = sorted(str(descriptor.name) for descriptor in collected.descriptors)
             aliases = [alias for descriptor in collected.descriptors for alias in descriptor.aliases]
+            hooks = {"capabilities": tuple(item.extension.global_capabilities()),
+                     "policy_rules": dict(item.extension.policy_rules()),
+                     "operation_guidance": dict(item.extension.operation_guidance()),
+                     "global_discovery": tuple(item.extension.global_discovery_operations())}
         except Exception as fault:  # noqa: BLE001 - the extension's own code: only the kind of fault is said
             problem = NOT_LOADED.format(type(fault).__name__)
         stray = names() - core
@@ -470,12 +706,17 @@ def install_code(runtime, extensions, operations):
                 problem = NOT_LOADED.format(type(fault).__name__)
         if problem is not None:
             extensions.refuse_code(ext_id, problem, stray=stray)
+            for dependent, provider in failed_dependents(extensions.found, {ext_id}).items():
+                if dependent not in extensions._unloaded:
+                    extensions.refuse_code(dependent, NEEDS_FAILED.format(provider))
             continue
         extensions._registered[ext_id] = set(declared)
         for entry in item.entries:
             operations.declare(entry)
         for descriptor in collected.descriptors:
             operations.register(descriptor)
+        # Its policy rules, capabilities, guidance and global discovery reach the registry's readers only now, with its tools.
+        add_extension_hooks(operations, **hooks)
 
 
 def _with_unsupported(found, app_version, platform):
@@ -497,6 +738,46 @@ def _with_unsupported(found, app_version, platform):
         if reason is None and not item.refused and extension_deps.site(item.folder).is_dir():
             for name, holders in extension_deps.held([item.folder]).items():
                 brought.setdefault(name, []).extend(holders)
+    # A component of two or more extensions that can reach each other is a dependency cycle.
+    manifests = {item.id: item.manifest for item in result if not item.refused and item.manifest is not None}
+    graph = {ext_id: tuple(other for other in manifest.requires_extensions if other in manifests)
+             for ext_id, manifest in manifests.items()}
+    reverse = {ext_id: [] for ext_id in graph}
+    for ext_id, required in graph.items():
+        for other in required:
+            reverse[other].append(ext_id)
+    seen, finished = set(), []
+    for start in graph:
+        if start in seen:
+            continue
+        seen.add(start)
+        stack = [(start, iter(graph[start]))]
+        while stack:
+            ext_id, required = stack[-1]
+            other = next(required, None)
+            if other is None:
+                finished.append(ext_id)
+                stack.pop()
+            elif other not in seen:
+                seen.add(other)
+                stack.append((other, iter(graph[other])))
+    seen, cycles = set(), {}
+    for start in reversed(finished):
+        if start in seen:
+            continue
+        component, pending = set(), [start]
+        while pending:
+            ext_id = pending.pop()
+            if ext_id in seen:
+                continue
+            seen.add(ext_id)
+            component.add(ext_id)
+            pending.extend(reverse[ext_id])
+        if len(component) > 1:
+            reason = "It is part of a dependency cycle with {}.".format(", ".join(repr(ext_id) for ext_id in sorted(component)))
+            cycles.update(dict.fromkeys(component, reason))
+    result = [replace(item, unsupported=cycles[item.id]) if item.id in cycles and not item.refused else item
+              for item in result]
     # An extension that needs another is unsupported while that one is missing, refused or itself unsupported.
     changed = True
     while changed:
@@ -618,6 +899,36 @@ class ExtensionRegistry:
     def extension_of(self, operation) -> str | None:
         """The id of the loaded extension that declares the tool ``operation``, or None for every other tool."""
         return self._operations.get(operation)
+
+    def open_setup_tools(self, agent_id, *, connection=None, role=None) -> frozenset[str]:
+        """The tools named in ``setup.tools`` that are the agent's whatever the extension's status is: those of a loaded
+        extension (found fine, not refused, not unsupported, its code part loaded) whose ``agents.allowed`` holds the agent's
+        role, unless the agent was explicitly switched off for it. The agent's role is read from its profile unless the caller,
+        already holding the profile, gives it. Every other tool of an extension keeps the gate of ``in_effect``."""
+        def read(found):
+            known = role
+            if known is None:
+                profile = found.execute("SELECT profile_json FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
+                known = profile_role(profile) if profile is not None else None
+            rows = self._rows(found)
+            names = set()
+            for ext_id, item in self.code.items():
+                installed = self._installed(ext_id)
+                if (installed is None or installed.unsupported or not installed.manifest.setup_tools
+                        or known not in installed.manifest.agents_allowed):
+                    continue
+                row = rows.get(ext_id)
+                if row is not None and row["switches_json"].get(agent_id) is False:
+                    continue
+                names.update(installed.manifest.setup_tools)
+            return frozenset(names)
+        return self._reading(connection, read, frozenset())
+
+    def contributes(self, ext_id) -> bool:
+        """Whether what the extension gives Qorqbot to use counts now (``ExtensionSet.bind_readiness``): always for an
+        extension that is not a loaded contract extension, and for a loaded one only while its status is ``ready``, as
+        ``get`` reports it (an extension that needs attention or cannot run here is not)."""
+        return ext_id not in self.loaded or self.get(ext_id).status == "ready"
 
     def setup_handler(self, ext_id):
         """The ``SetupHandler`` of a loaded extension (asked for after ``install``), or None."""
@@ -779,10 +1090,14 @@ class ExtensionRegistry:
         return ext_id in self.on_for(agent_id, connection=connection, role=role)
 
     def active(self, ext_id, *, connection=None) -> bool:
-        """Ready and in effect for at least one agent that exists: background work of the extension may run."""
+        """Ready and in effect for at least one agent that exists: background work of the extension may run. An extension
+        whose manifest says ``runs: always`` needs no agent: it is active while it is ready and was not refused."""
         rows, agents = self._state(connection, ext_id)
         row = rows.get(ext_id)
-        return bool(row and row["status"] == "ready" and self._wanted_by(row, agents))
+        if not (row and row["status"] == "ready"):
+            return False
+        item = self._installed(ext_id)
+        return bool(item is not None and item.manifest.runs == contract.RUNS_ALWAYS) or bool(self._wanted_by(row, agents))
 
     def revision(self, *, connection) -> int:
         """A number that changes with every status, note or switch change."""
@@ -839,6 +1154,8 @@ class ExtensionRegistry:
         if agent_id not in agents:
             raise DomainError("not_found", f"No agent {agent_id!r} exists.")
         role, allowed = agents[agent_id], item.manifest.agents_allowed
+        if on and not allowed:
+            raise DomainError("forbidden", f"The extension {ext_id!r} is on for no agent: it runs by itself.")
         if on and role not in allowed:
             raise DomainError("forbidden", f"The extension {ext_id!r} can be switched on only for agents of the role "
                                            f"{_words(allowed)}.")

@@ -5,6 +5,10 @@ Runs on the helper's own target, outside the source tree: Linux x86-64 in the pi
 with Go 1.27.2 and the Xcode command-line tools. Both run the helper's tests before building it. With --sign-identity
 (Apple silicon only) the helper in the wheel is signed with the Developer ID certificate, a secure timestamp and the
 hardened runtime, as Apple's notary requires; the corresponding-source archive records the unsigned build output.
+
+The wheel is built from the extension folder's ``code/`` part, with the licence files its project names taken from the
+folder beside it. It is not installed anywhere: ``tools/prepare-local.py --with-whatsapp`` checks it against the export
+and puts its helper, build record and notices into the folder's ``code/qorqut_whatsapp/``.
 """
 import argparse
 import hashlib
@@ -15,6 +19,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tomllib
 
 # This script runs from inside a verified source export; a bytecode cache written beside its modules would change that
 # export's snapshot and the release build would refuse it.
@@ -62,6 +67,21 @@ def sign_helper(path, identity):
         raise SystemExit(f'The signed helper does not start (exit {started.returncode})')
 
 
+def stage_project(source, stage):
+    """Copy the extension folder's ``code/`` part to ``stage``, and beside its ``pyproject.toml`` the licence files that project
+    names, which sit in the folder itself."""
+    shutil.copytree(source / 'code', stage, ignore=shutil.ignore_patterns('tests', '__pycache__', 'build', '*.egg-info'))
+    for pattern in tomllib.loads((stage / 'pyproject.toml').read_text())['project'].get('license-files', []):
+        found = sorted(path for path in source.glob(pattern) if path.is_file())
+        if not found:
+            raise SystemExit(f'The project names a licence file the extension folder does not have: {pattern}')
+        for path in found:
+            target = stage / path.relative_to(source)
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True, help='Fresh private build directory')
@@ -96,7 +116,7 @@ def main():
     stage = work / 'stage'
     if stage.exists():
         raise SystemExit('Build stage already exists; use a new work directory')
-    shutil.copytree(source, stage, ignore=shutil.ignore_patterns('native', 'tests', 'tools', '__pycache__', 'build', '*.egg-info'))
+    stage_project(source, stage)
     package = stage / 'qorqut_whatsapp'
     (package/'bin').mkdir(exist_ok=True)
     helper = native/'whatsapp-personal'

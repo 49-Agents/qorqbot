@@ -19,7 +19,7 @@ from qorqut.service.changes import ChangeFeed
 from qorqut_telegram import store
 from qorqut_telegram.bridge import TelegramBridge
 from qorqut_telegram.config import ChatBinding, TelegramConfig
-from qorqut_telegram.extension import Telegram
+from telegram_store import StoredTelegram
 
 NOW = "2026-11-01T09:00:00.000000Z"
 PAST = "2026-11-01T08:00:00.000000Z"
@@ -61,7 +61,7 @@ class ControlPassWrites(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.database = Database(Path(folder.name) / "operations.sqlite",
-                                 assembly=host_assembly(ChangeFeed(), ExtensionSet((Telegram(),)))).initialize_target()
+                                 assembly=host_assembly(ChangeFeed(), ExtensionSet((StoredTelegram(),)))).initialize_target()
         self.addCleanup(self.database.close)
         self.agent = new_id()
         with self.database.transaction() as uow:

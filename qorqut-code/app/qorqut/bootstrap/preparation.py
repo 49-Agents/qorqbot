@@ -362,29 +362,18 @@ def agent_zshrc(launch_settings: str, consent_marker: str, workspace: str, trust
 def start_parts(resolver, data: dict, instructions, skill_files: dict, *, always_skills: bool, inbox_available: bool,
                 work_loop: str = "") -> dict:
     """What AGENTS.md carries beyond the workspace text, as ``behavior.workspace.documents`` takes it: the managed rules, the
-    startup context, the always-loaded skills, the skill discovery section (the managed skills, then any skill an owner added
-    by hand to the agent's skill folders) and, last, the ``work_loop`` it is given (``agents/role_workflow.py``).
+    startup context, the always-loaded skills and, last, the ``work_loop`` it is given (``agents/role_workflow.py``).
 
     All of it is composed here, from the configuration being prepared and the skill files about to be written, so a client
     that loads the file has its start text before any hook runs. The startup context is the mandatory context's own, the
     inbox session note and the live briefing (startup inventory, team current work, management intake); the briefing is as
     old as this preparation. The first-conversation line and the get-set-up skill are not in the file: the start hook
-    delivers them while the owner is new, so the discovery section leaves that skill out in the same case."""
-    from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, BOOTSTRAP_BUDGET, FIRST_CONVERSATION_SKILLS,
-                                                       added_skills, render_discovery, render_skills_from_files,
-                                                       skills_in_files, unloaded_skills)
+    delivers them while the owner is new. The skills that are not loaded in full are not listed here: each client lists
+    the skills in the agent's skill folders itself."""
+    from qorqut_agentic.behavior.instructions import BOOTSTRAP_BUDGET, render_skills_from_files
     mandatory = data.get("mandatory_context") or {}
     rules, facts = (mandatory[key] if isinstance(mandatory.get(key), str) else "" for key in ("instructions", "context"))
-    management = getattr(resolver, "management", None)
-    first = management.first_conversation(Principal(data["agent_id"], "agent")) if management else ""
-    first = first.strip() if isinstance(first, str) and len(first) <= 1000 else ""
     skills = render_skills_from_files(instructions, skill_files) if always_skills else ""
-    loaded = (*ALWAYS_SKILLS, *(FIRST_CONVERSATION_SKILLS if first else ())) if always_skills else ()
-    managed = skills_in_files(skill_files)
-    # Skills an owner added by hand to the agent's skill folders are listed after the managed ones, each once.
-    # The retired role skill is still in the folder at the preparation that removes it; it is not a skill an owner added.
-    added = added_skills(data["workspace"], [*(name for name, _ in managed), RETIRED_SKILL]) if data.get("workspace") else []
-    discovery = render_discovery(instructions, unloaded_skills([*managed, *added], loaded))
     note = data.get("inbox_session_note") if inbox_available else ""
     note = note if isinstance(note, str) else ""
     briefing, briefing_of = "", getattr(resolver, "start_briefing", None)
@@ -394,10 +383,10 @@ def start_parts(resolver, data: dict, instructions, skill_files: dict, *, always
         except DomainError:
             work = {}
         briefing = work.get("rendered") if isinstance(work, dict) and isinstance(work.get("rendered"), str) else ""
-        size = sum(len(part) + 2 for part in (rules, skills, discovery, work_loop, note, facts))
+        size = sum(len(part) + 2 for part in (rules, skills, work_loop, note, facts))
         if isinstance(work, dict) and work.get("compact") and size + len(briefing) > BOOTSTRAP_BUDGET:
             briefing = ""  # An optional projection: it stays available through its scoped tool.
-    return {"rules": rules, "skills": skills, "discovery": discovery, "work_loop": work_loop,
+    return {"rules": rules, "skills": skills, "work_loop": work_loop,
             "context": "\n\n".join(filter(None, (note, facts, briefing)))}
 
 
@@ -629,12 +618,14 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             **extension_registration(resolver, data["agent_id"]),
             **({"runtime_mode": "terminal"} if terminal else {})}),
     }
-    # Claude Code's own memory is off for every agent: the file is passed with ``--settings`` at each launch, which
-    # outranks the owner's own Claude settings for that launch only and changes none of them.
-    from qorqut.managed_runtime.clients import CLAUDE_MEMORY_SETTING
+    # Claude Code's own memory and the connectors of the owner's Claude account are off for every agent: the file is passed
+    # with ``--settings`` at each launch, which outranks the owner's own Claude settings for that launch only and changes
+    # none of them.
+    from qorqut.managed_runtime.clients import CLAUDE_CONNECTORS_SETTING, CLAUDE_MEMORY_SETTING
     claude_permissions = {"defaultMode": "bypassPermissions",
                           "deny": [*DENIED_CLAUDE_TOOLS, *(ORDUBASHY_DENIED_CLAUDE_TOOLS if ordubashy else ())]}
-    files[".qorqut/claude-launch-settings.json"] = _bytes({"permissions": claude_permissions, **CLAUDE_MEMORY_SETTING})
+    files[".qorqut/claude-launch-settings.json"] = _bytes({"permissions": claude_permissions, **CLAUDE_MEMORY_SETTING,
+                                                           **CLAUDE_CONNECTORS_SETTING})
     if terminal:
         # The prepared shell exists only while terminals are the mode, so a managed projection (and its hash) is untouched.
         from qorqut.agent_trust import marker_path

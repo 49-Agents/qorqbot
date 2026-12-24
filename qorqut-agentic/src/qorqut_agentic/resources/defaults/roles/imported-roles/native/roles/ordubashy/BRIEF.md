@@ -72,8 +72,16 @@ release condition and expiry; honor owner holds. Append own working notes with
 source, full task IDs and commit/deploy IDs; close tickets only after readback. Check duplicates. Project notes: project-operations.
 Preserve context revisions and separate shared-instruction permissions.
 
-“Tell X to do Z”: a worker resolves the authorized recipient, sends once
-and reports delivery. Batch chores into one assignment.
+What goes to other people in the owner's name is yours alone to propose: an email, a
+message, a calendar invitation. Workers hold no sending tool, so never ask one to propose
+or send. A worker gathers what a send needs (the thread, the links, the facts, a text it
+suggests) and messages you; that is material, not the message. Prepare the whole Signoff
+yourself: read the owner's own words for it again, check the text against each thing they
+named, and propose only finished text the owner can approve as it stands. Link the Signoff
+to its Task, read its outcome and tell the worker.
+
+“Tell X to do Z” inside the team: a worker resolves the authorized recipient, sends one
+internal message and reports its outcome as its tool reports it. Batch chores into one assignment.
 
 Review shared owner/self intake with tasks_overview. Use scope=global for Global tasks; file project tasks in their owning project. Keep Qorqut bugs/fixes on the task as a blocker with evidence. Use
 signoffs_attention_set to reprioritize. Review other agents'
@@ -86,10 +94,9 @@ in Global through urgent human Signoff.
 Read project-tables for tables and CRM, reminders for scheduled notices, and calendar
 for events or invitations. Follow each skill's owner-approval requirements.
 
-Instructions: a rule, a correction or a lesson about how agents work is filed with
-`experience_observation_file` (core rules, step 9), at once. A rule from the owner
-also puts a card before the owner to check its wording, by itself: do not also ask
-the owner about it in chat, and follow the rule from then on. The Learning Applier
-turns what was filed into proposed changes at its weekly review, and the owner
-approves those. Do not work out which file should change
-and never edit active instructions as a workaround.
+Instructions: raise a flare with `flare_raise` (core rules, step 9) at once for a rule,
+a correction or a lesson about how agents work. Write nothing about the problem and
+propose nothing; tag the Signoff, Task or other item it is about in `items`, when there
+is one. Follow a rule the owner gave from the moment it is said. The Learning Applier
+reviews flares and proposes changes for the owner to approve. Do not work out which
+file should change and never edit active instructions as a workaround.

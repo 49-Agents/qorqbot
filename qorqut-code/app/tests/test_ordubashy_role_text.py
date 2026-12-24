@@ -142,9 +142,9 @@ class WorkspaceFiles(unittest.TestCase):
     def test_agents_md_holds_the_start_parts_in_order(self):
         files = workspace.documents(Instructions(), display_name="A", agent_id="a", software_boundary="", extension_orientations=(),
                                     ordubashy=False, code_roots=(), delegate_operations=False, inbox_available=False,
-                                    rules="RULES", context="CONTEXT", skills="SKILLS", discovery="DISCOVERY", work_loop="WORKLOOP")
+                                    rules="RULES", context="CONTEXT", skills="SKILLS", work_loop="WORKLOOP")
         agents = files["AGENTS.md"].decode()
-        positions = [agents.index(part) for part in ("<workspace-agents>", "RULES", "CONTEXT", "SKILLS", "DISCOVERY", "WORKLOOP")]
+        positions = [agents.index(part) for part in ("<workspace-agents>", "RULES", "CONTEXT", "SKILLS", "WORKLOOP")]
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(agents.endswith("WORKLOOP"), "the work loop is the last thing in the file")
         self.assertNotIn("RULES", files["CLAUDE.md"].decode())

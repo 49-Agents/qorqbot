@@ -9,8 +9,8 @@ triggers. There is one authoritative copy of each workflow in `.github/workflows
 | Dashboard | Node dashboard tests |
 | Application/engine code and managed instructions | Current backend tests |
 | HTTP/service interfaces | Backend and dashboard tests |
-| Installer, packaging, shared installation contracts or dependency metadata | Backend tests and downloadable archive qualification; all connectors for shared contracts |
-| One optional connector | Backend tests, core archive qualification and that connector; unrelated connectors are not rebuilt |
+| Installer, packaging, shared installation contracts or dependency metadata | Backend tests and downloadable archive qualification |
+| A built-in extension folder | Backend tests and the download qualification that carries it |
 | CI rules or unclassified inputs | All checks |
 
 `Checks` runs on PRs and on pushes to `main` and `dev`. `main` receives only PRs
@@ -23,7 +23,8 @@ not a reason to skip tests. Inspect a selection locally with:
 
 ```sh
 python3 qorqut-code/tools/ci/changes.py qorqut-code/dashboard/app.css
-python3 qorqut-code/tools/ci/changes.py qorqut-code/extensions/telegram/pyproject.toml
+python3 qorqut-code/tools/ci/changes.py qorqut-code/extensions/fastmail/code/qorqut_fastmail/extension.py
+python3 qorqut-code/tools/ci/changes.py qorqut-code/extensions/telegram/code/pyproject.toml
 python3 -B -m unittest discover -s qorqut-code/tools/ci/tests
 ```
 
@@ -35,16 +36,15 @@ No live installation, account, native conversation or provider is a test fixture
 
 ## Download releases
 
-Dispatch `Release checks` with the intended version and connector selection to
+Dispatch `Release checks` with the intended version to
 qualify a Linux download. Mac qualification remains a separate manual workflow.
 The Linux workflow can also be called by ordinary CI for relevant changes. It
-retains the exact checked archives, optional bundles, the WhatsApp corresponding-source
+retains the exact checked archives, the WhatsApp corresponding-source
 archive (from both the Linux and the Mac job), reports and failure logs as Actions artifacts. It never publishes or
 deploys them. Use the retained, checked bytes for publication; rebuilding the
 same commit creates a new candidate requiring its own qualification.
 
-Installer restart, self-update preservation, checksum refusal and offline
-connector checks remain in this workflow. Every download builds the WhatsApp
+Installer restart, self-update preservation and checksum refusal remain in this workflow. Every download builds the WhatsApp
 helper (Linux through the pinned Go container, Mac natively on Apple silicon) and
 the Linux job rebuilds it offline from its corresponding source and compares the bytes. First-party license/resource and console-entrypoint
 audits run once inside `native_build.py`; their report is in `build.json` under
@@ -75,7 +75,7 @@ For an ordinary backend release:
 
 1. Choose one reviewed commit and prepare it once, reusing unchanged wheels.
    Apply the current source tests rather than rebuilding every downloadable
-   platform and optional connector for the server.
+   platform and connector for the server.
 2. Before stopping the service, check that candidate against the existing
    schema, installed extensions and retained managed instruction inventory.
    Use the installation's supported read-only preflight/offline upgrade procedure.

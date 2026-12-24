@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+license = "PolyForm-Noncommercial-1.0.0"
+name = "qorqut-fastmail"
+version = "1.0.0"
+description = "Fastmail mail and calendar for a Qorqbot host: mail through the built-in email engine, set up by Ordubashy with an API token"
+requires-python = ">=3.12"
+# The host (import package ``qorqut``) supplies the extension API, the private-file helpers, the mail engine client and the
+# Operations engine; it also carries ``httpx`` and ``icalendar`` (the CalDAV calendar adapter) in its ``service`` extra. The
+# licence files sit at the top of the extension's folder, as the contract's folder shape has them, so no wheel is built from
+# this file: the folder itself is the extension's code part.
+dependencies = ["qorqut-core==1.3.0.dev0", "httpx>=0.27,<1", "icalendar>=7.2,<8"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_fastmail*"]
+
+[tool.setuptools.package-data]
+qorqut_fastmail = ["resources/index.json", "assets/*.js", "assets/*.css"]

@@ -87,6 +87,9 @@ def _commit():
 class RuntimeCase(unittest.TestCase):
     """A new seeded instance with ``FOLDER`` in its ``extensions/`` folder."""
     FOLDER = None
+    # The built-in folders a subclass keeps in its starts. The email engine (``mail``) runs whenever it is loaded, so the
+    # starts that are not about it leave it out, as they leave out the other built-in extensions that are not under test.
+    KEEP = ()
 
     @classmethod
     def setUpClass(cls):
@@ -119,6 +122,13 @@ class RuntimeCase(unittest.TestCase):
         initialize_installation(cls.paths, prepare_installation(cls.export, ()))
         cls.created = seed_instance(cls.paths, cls.export, NO_EXTENSIONS, "Owner")
         shutil.copytree(cls.FOLDER, cls.paths.installed_extensions / cls.FOLDER.name)
+        # The other built-in folders (OpenRouter, Slack, WhatsApp, Google, the email engine, Fastmail and Telegram) are not under
+        # test in these starts (their own ``test_*_contract.py`` files start them): taking them out keeps them to the one
+        # built-in treg they were written for.
+        for name in ("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"):
+            folder = cls.paths.component("app").parent / "extensions" / name
+            if name not in cls.KEEP and folder.is_dir():
+                shutil.rmtree(folder)
 
     def setUp(self):
         # Another test file may have imported treg from this checkout's folder, as the whole suite in one process does.

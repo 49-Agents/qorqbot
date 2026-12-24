@@ -115,15 +115,21 @@ class AccountMailService:
     """Owner-authorized account surface backed by Fastmail's typed JMAP methods."""
 
     def __init__(self, settings, store, provider, *, account_key=None, protected=None):
-        """``account_key`` is the account id this service owns (a string, or a callable that reads it without a provider
-        call). Receipts of any other account are invisible to it. ``protected`` names the folders that must not be renamed
-        or deleted (default: the Fastmail project and private-history folders in ``settings``)."""
+        """``account_key`` is the account id this service owns and speaks (a string, or a callable that reads it without a
+        provider call): metadata names the account by it, an action must carry it, and receipts of any other account are
+        invisible to it. Without a key the provider's own account id stands in. ``protected`` names the folders that must not
+        be renamed or deleted (default: the Fastmail project and private-history folders in ``settings``)."""
         self.settings, self.store, self.provider = settings, store, provider
         self.account_key, self._protected_folders = account_key, protected
 
     def _own_id(self):
         key = self.account_key
         return key() if callable(key) else key
+
+    def _identity(self):
+        """The id this account answers to: its key, else the provider's account id. A registered Fastmail account is named
+        by its registry id here; the JMAP account id stays inside the provider."""
+        return self._own_id() or self.provider.account_id
 
     @staticmethod
     def _row_account(row):
@@ -167,7 +173,7 @@ class AccountMailService:
         if (row["action"] == "send" and row["state"] in {"prepared", "uncertain"}
                 and prior.get("draft_id")):
             frozen = self._frozen_action(row)
-            if frozen is not None and frozen.account_id == (self._own_id() or self.provider.account_id):
+            if frozen is not None and frozen.account_id == self._identity():
                 query = getattr(self.provider, "account_submission", None)
                 if query is not None:
                     try:
@@ -188,7 +194,7 @@ class AccountMailService:
         catalog = catalog() if catalog else {"state": None, "folders": self.provider.account_folders()}
         folders = catalog["folders"]
         identities = self.provider.account_identities()
-        return {"account_id": session["accountId"],
+        return {"account_id": self._own_id() or session["accountId"],
             "capabilities": sorted(session.get("capabilities", {})),
             "account_capabilities": sorted(session.get("accounts", {}).get(session["accountId"], {}).get("accountCapabilities", {})),
             "folders": folders, "folder_state": catalog.get("state"), "identities": identities,
@@ -220,7 +226,7 @@ class AccountMailService:
         return self.provider.account_attachment(identity, attachment_id)
 
     def apply(self, action: AccountAction, *, request_digest=None):
-        if action.account_id != self.provider.account_id:
+        if action.account_id != self._identity():
             raise ProviderError("account_identity_mismatch", status=409)
         payload = action.model_dump_json(exclude_none=True)
         digest = request_digest or __import__("hashlib").sha256(payload.encode()).hexdigest()
