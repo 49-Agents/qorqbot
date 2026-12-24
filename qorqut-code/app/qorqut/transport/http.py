@@ -1662,7 +1662,7 @@ class HTTPAPI:
             method = self.runtime.resolver.bootstrap
         else:
             fields |= {"effective_config_id", "bundle_hash", "emitted_at"}
-            checked_fields(body, fields | {"briefing_hash"}, fields)
+            checked_fields(body, fields, fields)
             method = self.runtime.resolver.record_delivery
         if body["registration_id"] != actor.registration_id:
             raise DomainError("forbidden", "Bootstrap registration is not bound to this credential")

@@ -72,7 +72,7 @@ writes retain same-origin checks.
   its generated configuration. Current service policy still gates every call.
   Legacy preparation hashes are compared against verified native permissions.
   Other drift remains blocked with a specific reason and an operator reprepare
-  instruction; `/role` or opening another conversation is not a repair action.
+  instruction; opening another conversation is not a repair action.
 - `/mcp` uses the installed MCP SDK's stateful Streamable HTTP transport. Every
   request/reconnect reauthenticates. Sessions cannot move between credentials.
   Discovery uses current effective configuration and installed handlers; guessed

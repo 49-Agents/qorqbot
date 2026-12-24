@@ -1,4 +1,4 @@
-"""Core-owned instructions for user-invoked operational cleanup."""
+"""Prepared skill for operational cleanup and the coordinator's scheduled reviews."""
 
 from qorqut_agentic.behavior.sources import seed_bytes
 

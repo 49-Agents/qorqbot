@@ -125,7 +125,7 @@ class Permissions(PreparationFixture):
 
 
 class PreparationLeavesCodeAlone(PreparationFixture):
-    def test_applying_a_preparation_creates_no_code_folder(self):
+    def test_repreparing_replaces_old_agent_instructions_and_leaves_project_code_alone(self):
         self.resolver.paths = InstancePaths(self.root, {})
         self.connection.execute("INSERT INTO projects VALUES ('p1','alpha',NULL)")
         folder = self.root / "operations" / "projects" / "alpha"
@@ -133,16 +133,23 @@ class PreparationLeavesCodeAlone(PreparationFixture):
         projection = preparation.build_projection(
             self.resolver, self.config, registration_id="reg-1", endpoint="http://127.0.0.1:1096", interpreter=sys.executable)
         projection.metadata["project_code_roots"] = [str(folder / "code")]
+        existing = []
         repositories = {
-            "machine_registrations": SimpleNamespace(list=lambda **kwargs: [], insert=lambda values: None),
+            "machine_registrations": SimpleNamespace(list=lambda **kwargs: existing, insert=lambda values: None,
+                                                      update=lambda *args, **kwargs: None),
             "credentials": SimpleNamespace(insert=lambda values: None)}
 
         @contextmanager
         def unit():
             yield SimpleNamespace(repository=repositories.__getitem__, connection=self.connection)
         self.resolver.database = SimpleNamespace(read=unit, transaction=unit)
+        rules = "## Core Working Rules\nCurrent registered rules."
+        self.assertEqual(preparation.RETIRED_START_FILES, (".qorqut/startup-instructions.md", ".qorqut/startup-context.md",
+                                                           ".qorqut/startup-skills.md", ".qorqut/always-skills.py"))
+        self.assertEqual(preparation.RETIRED_SKILL_FILES, (".claude/skills/role/SKILL.md", ".agents/skills/role/SKILL.md"))
         self.resolver.resolve_agent_config = lambda principal: SimpleNamespace(
-            to_dict=lambda: {**self.data, "agentic_catalog_revision": 1, "preparation": {}}, effective_config_id="c")
+            to_dict=lambda: {**self.data, "agentic_catalog_revision": 1, "preparation": {},
+                             "mandatory_context": {"instructions": rules}}, effective_config_id="c")
         self.resolver.profile = lambda principal, connection=None: (SimpleNamespace(revision=1), {})
         self.resolver.locks = SimpleNamespace(recovery=self.root / "recovery.lock")
         principal = SimpleNamespace(id="agent-1")
@@ -158,6 +165,29 @@ class PreparationLeavesCodeAlone(PreparationFixture):
               mock.patch.object(preparation, "service_url", lambda endpoint: endpoint)):
             preparation._prepare_agent_locked(self.resolver, principal, endpoint="http://127.0.0.1:1096",
                                               versions={"claude-code": "2.1.0"}, interpreter=sys.executable)
+            # An earlier preparation also installed the role skill for both clients and recorded its two files.
+            earlier = {**projection.metadata, "files": {**projection.metadata["files"],
+                                                        **{name: "sha256:earlier" for name in preparation.RETIRED_SKILL_FILES}}}
+            existing.append({"id": "reg-1", "principal_id": principal.id, "projection_json": earlier,
+                             "credential_id": None, "revision": 1})
+            (self.workspace / "AGENTS.md").write_text("Previously embedded core rules.\n", encoding="utf-8")
+            retired = [self.workspace / name for name in preparation.RETIRED_START_FILES]
+            for path in retired:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("Old start text.\n", encoding="utf-8")
+            old_skills = [self.workspace / name for name in preparation.RETIRED_SKILL_FILES]
+            for path in old_skills:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("---\nname: role\n---\nOld role procedure.\n", encoding="utf-8")
+            (self.workspace / ".claude/skills/role/mine.md").write_text("An owner's own note.\n", encoding="utf-8")
+            preparation._prepare_agent_locked(self.resolver, principal, endpoint="http://127.0.0.1:1096",
+                                              versions={"claude-code": "2.1.0"}, interpreter=sys.executable)
+        self.assertEqual((self.workspace / "AGENTS.md").read_bytes(), projection.files["AGENTS.md"])
+        self.assertEqual([path.exists() for path in retired], [False, False, False, False])
+        # The role skill an earlier preparation installed is gone, file by file; a file an owner put beside it stays.
+        self.assertEqual([path.exists() for path in old_skills], [False, False])
+        self.assertFalse((self.workspace / ".agents/skills/role").exists())
+        self.assertEqual(sorted(path.name for path in (self.workspace / ".claude/skills/role").iterdir()), ["mine.md"])
         self.assertTrue((self.workspace / ".qorqut/credential").is_file())
         self.assertEqual(sorted(path.name for path in folder.iterdir()), [])
 

@@ -5,7 +5,7 @@
       "id": "role-workflow",
       "path": "app/qorqut/agentic/assets/role-workflow.md",
       "parameters": [],
-      "source_site": "app/qorqut/agents/role_workflow.py:INSTRUCTIONS"
+      "source_site": "app/qorqut/agents/role_workflow.py:work_loop"
     },
     {
       "id": "inbox-session",

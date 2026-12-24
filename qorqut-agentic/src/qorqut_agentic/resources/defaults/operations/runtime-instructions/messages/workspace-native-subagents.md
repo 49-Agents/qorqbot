@@ -1,2 +1,1 @@
-Native Codex subagents require an explicit owner request for a native Codex subagent;
-their enabled tools and defaults are not authorization to select that runtime.
+Use a native Codex subagent only on an explicit owner request for that runtime. Give it the bounded assignment and authorized MCP scope. In its assignment, require it to use the supplied context, read current project rules when needed, and return evidence and changed record IDs and revisions to you. Keep bootstrap, the inbox and owner communications with the parent session. The subagent must avoid starting another CLI or watcher, consuming or acknowledging inbox events, or spawning further helpers.

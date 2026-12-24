@@ -12,7 +12,7 @@ is sent. After the checkpoint every outcome other than an explicit ``deferred`` 
 * ``ManagedAdapter`` sends to the one verified host of an agent (``managed_runtime``) over its control socket. The host dedupes by
 message uuid, so an unanswered send is resolved by asking the host (``lookup`` with a fence) instead of guessing. It never opens a
 session. A Codex session takes ``/compact`` and ``/model <name>`` through the host's ``command`` operation, because its app-server
-reads them as plain text (``commands.codex_command``); ``$role`` and every other text is a message.
+reads them as plain text (``commands.codex_command``); every other text is a message.
 """
 
 from __future__ import annotations

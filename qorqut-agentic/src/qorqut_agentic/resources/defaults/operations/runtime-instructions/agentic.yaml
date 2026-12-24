@@ -516,32 +516,18 @@
       "when_to_use": "always skills; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "skill-discovery-header-claude-code",
+      "id": "skill-discovery-header",
       "kind": "instruction",
-      "path": "messages/skill-discovery-header-claude-code.md",
-      "description": "Skill discovery header, Claude Code",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
+      "path": "messages/skill-discovery-header.md",
+      "description": "Skill discovery header",
+      "when_to_use": "bootstrap/preparation.py; every preparation; lists installed skills that are not loaded."
     },
     {
-      "id": "skill-discovery-header-codex",
+      "id": "skill-discovery-line",
       "kind": "instruction",
-      "path": "messages/skill-discovery-header-codex.md",
-      "description": "Skill discovery header, Codex",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
-    },
-    {
-      "id": "skill-discovery-line-claude-code",
-      "kind": "instruction",
-      "path": "messages/skill-discovery-line-claude-code.md",
-      "description": "Skill discovery line, Claude Code",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
-    },
-    {
-      "id": "skill-discovery-line-codex",
-      "kind": "instruction",
-      "path": "messages/skill-discovery-line-codex.md",
-      "description": "Skill discovery line, Codex",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
+      "path": "messages/skill-discovery-line.md",
+      "description": "Skill discovery line",
+      "when_to_use": "bootstrap/preparation.py; every preparation; lists installed skills that are not loaded."
     },
     {
       "id": "skill-gate-refusal",
@@ -649,10 +635,10 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
-      "id": "workspace-codex",
+      "id": "workspace-agents",
       "kind": "instruction",
-      "path": "messages/workspace-codex.md",
-      "description": "workspace codex",
+      "path": "messages/workspace-agents.md",
+      "description": "workspace agents",
       "when_to_use": "trusted workspace preparation"
     },
     {

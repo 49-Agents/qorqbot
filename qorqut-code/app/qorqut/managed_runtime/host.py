@@ -23,7 +23,7 @@ Permissions: the owner is never asked. A ``permission_request`` from the driver 
 allow when ``launch.json`` says ``permission_mode`` ``bypass`` (the manager reads the agent's prepared settings), deny for anything
 else, including a missing or unknown mode. It is logged (``permission_request`` without its input, then ``permission_answered``) and never
 stored as pending, so ``pending`` only ever holds questions (``kind`` ``question``). ``launch.json`` also names the ``client`` (``claude``
-or ``codex``; default ``claude``), which picks the default role command and is published in ``hello`` and ``host.json``.
+or ``codex``; default ``claude``), which is published in ``hello`` and ``host.json``.
 
 Exit codes follow the browser supervisor: 0 stopped (closed on request, idle, or Claude ended cleanly), 1 failed, 75 already
 supervised, 78 invalid configuration. ``host.json`` records ``exit{code, reason}``: reasons are ``requested``, ``idle``,
@@ -354,9 +354,6 @@ class ManagedHost:
         resume = launch.get("resume_session_id")
         if resume is not None and not isinstance(resume, str):
             raise ValueError("resume")
-        role = launch.get("send_role", False)
-        if not isinstance(role, (bool, str)):
-            raise ValueError("send_role")
         number = lambda key, default: float(launch[key]) if launch.get(key) is not None else float(default)
         client = launch.get("client")
         if client is not None and not table.known(client):
@@ -367,7 +364,7 @@ class ManagedHost:
         launch.update(client=client or table.CLAUDE, permission_mode=permission_mode, args=args, env=env, host_env=host_env, instance=str(launch.get("instance") or uuid.uuid4()),
                       idle_seconds=number("idle_seconds", DEFAULT_IDLE_SECONDS), close_seconds=number("close_seconds", DEFAULT_CLOSE_SECONDS),
                       ready_seconds=number("ready_seconds", DEFAULT_READY_SECONDS),
-                      event_limit=int(number("event_limit", DEFAULT_EVENT_LIMIT)), send_role=role,
+                      event_limit=int(number("event_limit", DEFAULT_EVENT_LIMIT)),
                       driver=str(launch.get("driver") or layout.DEFAULT_DRIVER))
         if launch.get("socket_path") is not None and not (isinstance(launch["socket_path"], str) and os.path.isabs(launch["socket_path"])):
             raise ValueError("socket_path")
@@ -622,7 +619,7 @@ class ManagedHost:
                 and time.monotonic() - self.last_activity_mono >= seconds)
 
     def _become_ready(self):
-        """Under the lock. The session exists: accept messages, and give a fresh session its role as the first one."""
+        """Under the lock. The session exists: accept messages."""
         if self.phase_state != "starting":
             return
         driver = self._driver
@@ -634,25 +631,8 @@ class ManagedHost:
         self.phase_state = "ready"
         self._ever_ready = True
         self.events.append("host_state", {"state": "ready"})
-        role = self.launch["send_role"]
-        if role and not self.launch.get("resume_session_id"):
-            self._send_role(role if isinstance(role, str) else table.role_command(self.launch.get("client") or table.CLAUDE))
         self._cond.notify_all()
         self._publish()
-
-    def _send_role(self, text: str):
-        message_uuid = str(uuid.uuid4())
-        entry = self.ledger.add(message_uuid, "sent", mode="started", role=True)
-        self.inflight[message_uuid] = "queued"
-        try:
-            self._driver.send(text, message_uuid)
-        except Exception as error:
-            self.inflight.pop(message_uuid, None)
-            self.ledger.entries.pop(message_uuid, None)
-            self._record_error("The role message could not be sent (%s)." % type(error).__name__)
-            return
-        entry["mode"] = "started"
-        self.events.append("role_sent", {"message_uuid": message_uuid})
 
     def _record_error(self, text):
         self.last_error = text[:300]

@@ -25,7 +25,7 @@ from qorqut_operations.discussion import ThreadItem, set_follow
 from qorqut_operations.tasks.relocation import moved_location
 from qorqut_operations.tasks.scope import task_context
 
-from .events import row_for, source_summary
+from .events import acknowledgement_note, row_for, source_summary
 
 # The thread entries a Task event carries on the pending page: how many, and how much of each.
 ENTRY_LIMIT, ENTRY_TEXT = 5, 600
@@ -110,7 +110,7 @@ class InboxService:
                 instruction_text('service-read-a-batch-of-your-pending-updates-for')),
             'inbox_subscriptions_list': (WORKER, (), instruction_text('service-list-authorized-subscriptions-including-automatic-owner-task-follows')),
             'inbox_acknowledge': ({'consumer_id': CONSUMER, 'event_ids': {'type': 'array', 'minItems': 1, 'maxItems': 100,
-                'uniqueItems': True, 'items': {'type': 'integer', 'minimum': 1}}, 'outcome': {'type': 'string', 'maxLength': 2000}},
+                'uniqueItems': True, 'items': {'type': 'integer', 'minimum': 1}}, 'outcome': {'type': 'string', 'maxLength': 2000}, 'note_refs': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'properties': {'event_id': {'type': 'integer', 'minimum': 1}, 'message_id': {'type': 'string', 'minLength': 1, 'maxLength': 200}, 'reviewed_history': {'type': 'boolean'}}, 'required': ['event_id'], 'additionalProperties': False}}},
                 ('event_ids',), instruction_text('service-acknowledge-exact-handled-events-a-read-or-a')),
             'inbox_subscribe': ({**TARGET, **WORKER, 'include_related': {'type': 'boolean'}}, ('source_type', 'source_id'),
                 instruction_text('service-follow-an-authorized-item-a-task-action-or')),
@@ -281,6 +281,9 @@ class InboxService:
             message = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (row['source_id'],)).fetchone()
             if message is not None:
                 item['message'] = self.messages.view(message, uow, ctx.principal_id)
+        if json.loads(row['visibility_json'] or '{}').get('response_note_id'):
+            # Only the fact: the text is read from the Signoff by an authorized read.
+            item['has_owner_note'] = True
         self.host.decorate_before_extensions(ctx, row, item, uow)
         handler = self.sources.get(row['source_type'])
         if handler is not None and handler.pointer is not None:
@@ -341,14 +344,17 @@ class InboxService:
             if not self.visible(ctx, args['source_type'], args['source_id'], ctx.project_id, uow):
                 raise DomainError('not_found', 'Subscription target is unavailable')
         elif operation == 'inbox_acknowledge':
+            events = []
             for identity in args['event_ids']:
-                row = uow.connection.execute('SELECT e.* FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id WHERE d.agent_id=? AND e.id=?',
-                    (ctx.principal_id, identity)).fetchone()
+                row = uow.connection.execute('SELECT e.*,d.acknowledged_at AS delivery_acknowledged_at FROM inbox_events e '
+                    'JOIN inbox_deliveries d ON d.event_id=e.id WHERE d.agent_id=? AND e.id=?', (ctx.principal_id, identity)).fetchone()
                 if not row or not self.event_visible(ctx, row, uow):
                     raise DomainError('not_found', 'Inbox item is unavailable')
                 if self.host.active_event_claim(ctx.principal_id, identity, uow):
                     raise DomainError('event_owned_by_assignment',
                         'A live delegated assignment owns this event; the parent cannot acknowledge it')
+                events.append(row)
+            self.require_owner_notes(events, args.get('note_refs', []), uow)
         elif operation == 'inbox_unsubscribe':
             if ('subscription_id' in args) == ('source_type' in args) or ('source_type' in args) != ('source_id' in args):
                 raise DomainError('validation_error', 'Name a subscription_id, or a Task, Action or Table source_type with its source_id')
@@ -360,6 +366,51 @@ class InboxService:
                 if row and row['agent_id'] != ctx.principal_id:
                     raise DomainError('not_found', 'Subscription is unavailable')
         return ctx
+
+    def expected_note(self, row, uow):
+        """The owner note an acknowledgement event requires its consumer to have read: ``(None, False)`` when it needs none,
+        ``(note_id, False)`` for the note submitted with it, or ``(None, True)`` when an event recorded before the note id
+        was kept cannot be tied to one note (a later response replaced the stored decision)."""
+        if row['source_type'] != 'signoffs' or 'response_submitted' not in row['event_type'].split(','):
+            return None, False
+        visibility = json.loads(row['visibility_json'] or '{}')
+        if 'response_note_id' in visibility:
+            return visibility['response_note_id'], False
+        # An event recorded before the note id was kept: the Signoff's decision is the answer only while no later response
+        # event exists for it.
+        note = acknowledgement_note(uow, row['source_id'])
+        if note is False or note is None:
+            return None, False
+        latest = uow.connection.execute("SELECT max(id) FROM inbox_events WHERE source_type='signoffs' AND source_id=? "
+            "AND ','||event_type||',' LIKE '%,response_submitted,%'", (row['source_id'],)).fetchone()[0]
+        return (note, False) if latest == row['id'] else (None, True)
+
+    def require_owner_notes(self, events, refs, uow):
+        """Refuse to clear a read-and-acknowledge response that carries an owner comment unless the caller names that
+        comment, which it reads with ``signoffs_get`` (``decision.message_id``). The whole batch is checked before any
+        delivery is written, so one unread comment keeps every entry pending. Blank responses, other event types and
+        deliveries that are already acknowledged keep the plain contract."""
+        by_event = {}
+        for ref in refs:
+            if ref['event_id'] not in {row['id'] for row in events}:
+                raise DomainError('validation_error', f"note_refs names event {ref['event_id']}, which is not in event_ids")
+            if by_event.setdefault(ref['event_id'], ref) is not ref:
+                raise DomainError('validation_error', f"note_refs names event {ref['event_id']} twice")
+        for row in events:
+            if row['delivery_acknowledged_at'] is not None:
+                continue
+            expected, ambiguous = self.expected_note(row, uow)
+            ref = by_event.get(row['id'])
+            if ambiguous:
+                if not (ref and ref.get('reviewed_history')):
+                    raise DomainError('owner_note_unread', f"Event {row['id']} predates note tracking and a later response replaced "
+                        f"its decision. Read the notes of signoff {row['source_id']} with signoffs_notes_list, handle the owner "
+                        'input, then retry with note_refs [{"event_id": %d, "reviewed_history": true}]. No event in this call '
+                        'was acknowledged.' % row['id'])
+            elif expected is not None and not (ref and ref.get('message_id') == expected):
+                raise DomainError('owner_note_unread', f"Event {row['id']} carries an owner note. Read signoff "
+                    f"{row['source_id']} with signoffs_get, handle what the owner wrote, then retry with note_refs "
+                    '[{"event_id": %d, "message_id": <decision.message_id>}]. No event in this call was acknowledged.' % row['id'])
 
     def prepare(self, operation, ctx, args, uow):
         self.validate_mutation(operation, ctx, args, uow)

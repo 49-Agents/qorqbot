@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.bootstrap import compaction_opening
+from qorqut.instance_paths import InstancePaths
 from qorqut.native_chat import compaction, projection
 from qorqut.native_chat.compaction import CompactionController, limit, transcript_tail
 
@@ -84,12 +86,16 @@ class Managed:
 class Opener:
     """``SessionOpener.replace`` as the controller sees it (the real one is tested in ``test_managed_wake``)."""
 
-    def __init__(self, managed):
+    def __init__(self, managed, workspaces):
         self.managed, self.replaced, self.texts = managed, [], []
+        self.workspaces = workspaces
+        self.deliver = True
         self.off, self.fail, self.session, self.on_close = False, None, NEW, None
         self.fail_only, self.sessions = None, {}       # the agents whose open fails; the fresh conversation of an agent
 
-    def replace(self, profile, closing, compose, key, *, close_seconds=45.0):
+    def replace(self, profile, closing, compose, key, *, close_seconds=45.0, handoff=False):
+        if not handoff:
+            raise AssertionError("Compaction must open its replacement as the handoff")
         if self.off:
             raise DomainError('agent_off', 'This agent is turned off')
         agent_id = profile['agent_id']
@@ -107,6 +113,11 @@ class Opener:
         if fresh == closing:
             raise DomainError('not_replaced', 'The closed conversation was opened again', retryable=True)
         self.texts.append(text)
+        if self.deliver:
+            workspace = self.workspaces / agent_id
+            opening = compaction_opening.pending(workspace, fresh, text)
+            compaction_opening.release(workspace, opening, fresh)
+            compaction_opening.publish(workspace, opening["handoff"], fresh)
         return fresh
 
 
@@ -115,9 +126,15 @@ class NativeCompactionTests(HandoffCase):
         super().setUp()
         self.clock = 1000.0
         self.managed = Managed(self.lead)
-        self.opener = Opener(self.managed)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = InstancePaths(Path(folder.name).resolve(), {})
+        self.workspaces = paths.operations / "agents"
+        for agent in (self.lead, self.worker):
+            (paths.agent_workspace(agent) / ".qorqut").mkdir(parents=True)
+        self.opener = Opener(self.managed, self.workspaces)
         self.managed.host = self.session = Session(OLD)
-        self.runtime = NS(database=self.db, application=self.app, compaction_handoff=self.tool, paths=None,
+        self.runtime = NS(database=self.db, application=self.app, compaction_handoff=self.tool, paths=paths,
                           native_chat=NS(managed=self.managed, opener=self.opener))
         with self.db.transaction() as uow:
             uow.connection.execute('PRAGMA defer_foreign_keys=ON')
@@ -162,6 +179,131 @@ class NativeCompactionTests(HandoffCase):
     def file_handoff(self):
         return self.filed([{'id': 'm1', 'status': 'partly', 'note': 'Liam is paid; Sanzida is not.', 'task_id': self.pay,
                             'next_step': 'Lead pays Sanzida'}])
+
+    def test_queued_opening_recovers_after_the_successor_and_controller_restart(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        self.step()
+        row = self.rows_of(self.lead)[0]
+        workspace = self.workspaces / self.lead
+        sent = self.opener.texts[-1]
+        self.assertIsNone(row["opened_at"])
+        self.assertFalse(compaction_opening.pending(workspace, NEW, "An early message."))
+
+        self.managed.host = None  # the host had queued the prompt, but no native hook received it
+        self.opener.session = WORKER_NEW
+        self.opener.deliver = True
+        restarted = self.make()
+        self.step(controller=restarted)
+        self.step(controller=restarted)
+        recorded = self.rows_of(self.lead)[0]
+        self.assertEqual(self.opener.texts, [sent, sent])
+        self.assertEqual(recorded["opened_json"]["session"], WORKER_NEW)
+        self.assertIsNotNone(recorded["opened_at"])
+        self.assertIsNone(compaction_opening.pending(workspace, "unrelated-session", "An early message."))
+
+    def test_received_opening_is_not_replayed_when_the_controller_restarts(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.step()  # native receipt is durable, but the controller has not written opened_at
+        self.assertIsNone(self.rows_of(self.lead)[0]["opened_at"])
+        reopened = self.make()
+        self.step(controller=reopened)
+        self.step(controller=reopened)
+        self.assertEqual(len(self.opener.texts), 1)
+        self.assertEqual(self.rows_of(self.lead)[0]["opened_json"]["session"], NEW)
+
+    def test_native_rollout_reconciles_admission_without_publication_receipt(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        row = self.rows_of(self.lead)[0]
+        workspace = self.workspaces / self.lead
+        text = self.opener.texts[-1]
+        marker = compaction_opening.pending(workspace, NEW, text)
+        compaction_opening.release(workspace, marker, NEW)
+        self.step()
+        self.assertIsNone(self.rows_of(self.lead)[0]["opened_at"])
+        self.managed.host.kind = "codex"
+        self.managed.host.transcript = self.transcript({
+            "type": "response_item", "payload": {"type": "message", "role": "user",
+                                                  "content": [{"type": "input_text", "text": text}]}})
+        self.step()
+        self.assertEqual(self.rows_of(self.lead)[0]["opened_json"]["session"], NEW)
+        self.assertIsNone(compaction_opening.staged(workspace, row["id"]))
+        self.assertEqual(len(self.opener.texts), 1)
+
+    def test_unconfirmed_receipt_is_not_replayed_after_timeout(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        row = self.rows_of(self.lead)[0]
+        workspace = self.workspaces / self.lead
+        text = self.opener.texts[-1]
+        marker = compaction_opening.pending(workspace, NEW, text)
+        compaction_opening.release(workspace, marker, NEW)
+        self.step(compaction.OPENING_RECEIPT_SECONDS + 1)
+        restarted = self.make()
+        self.step(controller=restarted)
+        self.assertIsNone(self.rows_of(self.lead)[0]["opened_at"])
+        self.assertTrue(compaction_opening.staged(workspace, row["id"])["paused"])
+        self.assertEqual(self.opener.texts, [text])
+
+    def test_paused_opening_does_not_retry_even_with_the_host_present(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        row = self.rows_of(self.lead)[0]
+        workspace = self.workspaces / self.lead
+        compaction_opening.pause(workspace, row["id"])
+        reopened = self.make()
+        self.step(controller=reopened)
+        self.assertEqual(len(self.opener.texts), 1)
+        self.assertIsNone(self.rows_of(self.lead)[0]["opened_at"])
+        compaction_opening.rearm(workspace)
+        self.opener.deliver = True
+        self.step(compaction.CHECK_SECONDS + 1, controller=reopened)
+        self.step(controller=reopened)
+        self.assertEqual(len(self.opener.texts), 2)
+        self.assertIsNotNone(self.rows_of(self.lead)[0]["opened_at"])
+
+    def test_opening_receipt_wins_when_the_send_acknowledgment_is_lost(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        replace = self.opener.replace
+
+        def lose_ack(*args, **kwargs):
+            replace(*args, **kwargs)
+            raise DomainError("transport_error", "Lost acknowledgment", retryable=True)
+
+        with mock.patch.object(self.opener, "replace", side_effect=lose_ack):
+            self.step()
+            self.step(compaction.RETRY_SECONDS + 1)
+        self.assertEqual(len(self.opener.texts), 1)
+        self.assertEqual(self.rows_of(self.lead)[0]["opened_json"]["session"], NEW)
 
     # -- when ---------------------------------------------------------------------------------------------------------
 
@@ -652,7 +794,6 @@ class NativeCompactionTests(HandoffCase):
             said('user', '<environment_context>\n<cwd>/x</cwd>\n</environment_context>'),
             said('user', '# AGENTS.md instructions for /x/agent\n\n<INSTRUCTIONS>\nYou are Ordubashy.\n</INSTRUCTIONS>'),
             said('developer', 'Start hook text, plain.'),
-            said('user', '$role'),
             {'type': 'turn_context', 'payload': {'model': 'gpt'}},
             event('task_started'),
             said('user', 'Pay the creators today. The card is 4111 1111 1111 1111 and the password: hunter2.'),

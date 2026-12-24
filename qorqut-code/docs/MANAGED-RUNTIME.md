@@ -116,8 +116,7 @@ The host picks a driver from the launch spec. Both offer the same interface
   refuses to run if Codex does not enforce the prepared permissions.
 
 `managed_runtime/clients.py` is the one table of what differs between the two:
-driver, first message (`/role` for Claude Code, `$role` for Codex), settings
-file, how effort levels are written, and how the client's own compaction is kept
+driver, settings file, how effort levels are written, and how the client's own compaction is kept
 out of the way when Qorqbot compacts the conversation itself (a variable for
 Claude Code, a raised context window for Codex).
 
@@ -163,8 +162,9 @@ input source and is not paced or counted. See [Compaction](COMPACTION.md).
 
 ### Resume
 
-A new session resumes the agent's selected conversation. The first message of a
-fresh session is the role command. If the conversation file is gone and
+A new session resumes the agent's selected conversation. The host sends a session
+no message of its own, fresh or resumed: the first message is the owner's message
+or the wake notice that opened it (`SessionOpener`), delivered at once. If the conversation file is gone and
 Qorqbot's archive holds what it said, the open fails with `resume_unavailable`;
 the owner can choose "new conversation". A failed resume (`resume_failed`) never
 silently starts a new conversation.
@@ -276,6 +276,14 @@ catalog and pins them in its agent profiles; the instruction update replaces the
 but not those pins. Without this step the pinned manifest decides which tools and skills an agent has and the role version in an
 agent's identity is the pinned one. The step publishes what the installation lacks, moves each pin forward only, and gives
 Ordubashy the agent-control plugin when his profile has none; running it a second time changes nothing.
+
+The owner-note handling of acknowledged reports ships as one change: the owner-input skill and the inbox checkpoint text
+(Ordubashy 1.97.0 and Learning Applier 1.32.0 carry the skill) together with `inbox_acknowledge`'s `note_refs` check. After
+the adoption `apply`, verify the version pinned in each agent profile and read the acknowledgement rule back from the
+instructions a resumed or fresh managed session was given. A pending event recorded before the upgrade is accepted when its
+note is unambiguous; otherwise the refusal names `signoffs_notes_list` and the agent settles it with `reviewed_history`.
+Rolling back to the earlier text keeps every pending note readable: the check lives in the service, the older instructions
+simply never pass `note_refs`, so roll the service back with the instructions.
 
 ### A start command carried over
 

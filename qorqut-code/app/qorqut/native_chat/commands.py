@@ -3,8 +3,8 @@
 Qorqbot runs every agent itself, as a headless session, so each command says whether it can run there:
 
 * ``chat``: sent into the session like a message, or carried out through the client's own interface; what it does shows in Chat
-  (``/compact``, a custom command, a skill). Claude takes a slash command typed as message text. Codex takes ``$role`` as text but
-  not ``/compact`` or ``/model``: those are plain text to its app-server, so the managed adapter turns them into the host's
+  (``/compact``, a custom command, a skill). Claude takes a slash command typed as message text. Codex takes neither
+  ``/compact`` nor ``/model`` as text: those are plain text to its app-server, so the managed adapter turns them into the host's
   ``command`` operation (``codex_command``: ``thread/compact/start``, ``thread/settings/update``).
 * ``unavailable``: the CLI opens a menu or panel only a terminal can show (``/model`` without a name, ``/resume``, ``/cost``). Chat
   refuses them (``managed_command``) instead of sending text the client cannot act on.
@@ -15,7 +15,7 @@ only: every command is typed into the agent's own terminal, so nothing is ``unav
 
 Built-ins are a curated list per client (checked against Claude Code 2.1 and Codex 0.166). The owner's own Claude Code
 commands (``~/.claude/commands``, ``<agent>/.claude/commands``) and skills (``~/.claude/skills``, ``<agent>/.claude/skills``)
-are added by name; Qorqbot's own role skills are left out. Nothing here runs a command.
+are added by name; Qorqbot's own skills are left out. Nothing here runs a command.
 """
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _read(path: Path) -> str | None:
 
 
 def _owner_skill(name: str) -> bool:
-    return not name.startswith(("qorqut-", "bazarlyk-")) and name != "role"
+    return not name.startswith(("qorqut-", "bazarlyk-"))
 
 
 def _claude_custom(roots) -> list[dict]:

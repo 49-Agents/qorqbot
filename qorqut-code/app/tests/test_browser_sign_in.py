@@ -134,7 +134,7 @@ class AgentToolTest(unittest.TestCase):
         manage.assert_not_called()
         popen.assert_not_called()
         self.assertEqual(result["where"], "live_view")
-        self.assertIn("sign in there", result["next"])
+        self.assertIn("Browser view in the dashboard and sign in", result["next"])
         self.assertNotIn("window", result["next"])
 
     def test_plain_http_is_refused_except_on_this_computer(self):

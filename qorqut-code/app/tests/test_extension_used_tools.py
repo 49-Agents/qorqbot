@@ -12,7 +12,6 @@ from uuid import uuid4
 
 from qorqut.agents import checkpoints
 from qorqut.bootstrap import activity_hook as hook
-from qorqut.managed_runtime import clients
 from qorqut_system import private_files
 from qorqut.native_chat import contracts, projection
 
@@ -205,7 +204,7 @@ class UsedTools(unittest.TestCase):
         for runtime in ('codex', 'claude-code'):
             def turn():
                 return str(uuid4()) if runtime == 'codex' else None
-            for text, owner in (('I had lunch with Sam Lee yesterday.', True), (nudge, False), ('/role', False)):
+            for text, owner in (('I had lunch with Sam Lee yesterday.', True), (nudge, False), ('/model', False)):
                 with self.subTest(runtime=runtime, text=text[:20]):
                     self.prompt(runtime, turn(), text)
                     root = self.root()
@@ -238,7 +237,7 @@ class OwnerPrompt(unittest.TestCase):
                  '\n  ' + projection.marker_text('wake-12345678', 'bootstrap_recovery', 'Continue.'),
                  '<qorqut-handoff>\nThe earlier conversation is summarized below.\n</qorqut-handoff>',
                  '<qorqut-handoff-request>File the handoff.</qorqut-handoff-request>',
-                 correction, '/role', '$role', '/model', '/clear', '/HELP', '', '   ', None]
+                 correction, '/model', '/clear', '/HELP', '', '   ', None]
         for text in owner:
             with self.subTest(text=text):
                 self.assertTrue(hook.owner_prompt(text, state))
@@ -256,19 +255,17 @@ class OwnerPrompt(unittest.TestCase):
         self.assertFalse(hook.owner_prompt(wrapped, {}, runtime='claude-code'))
 
     def test_the_copied_rules_equal_the_application_rules(self):
-        roles = {clients.role_command(client) for client in clients.CLIENTS}
         self.assertEqual(hook.MANAGED_MENU_COMMANDS, contracts.MANAGED_MENU_COMMANDS)
-        self.assertEqual(hook.ROLE_COMMANDS, roles)
+        self.assertFalse(hasattr(hook, 'ROLE_COMMANDS'))
 
         def chat(text, runtime):
-            """What Chat and the application say, from their own code: Chat's user-entry rule, then the role command and
-            the menu-only commands."""
+            """What Chat and the application say, from their own code: Chat's user-entry rule, then the menu-only commands."""
             if runtime == 'claude-code':
                 text = projection.unwrap_claude_paste(text)
             if (not text.strip() or projection._INTERRUPT_RECORD.fullmatch(text.strip())
                     or projection.internal_notification(text)):
                 return False
-            return not (contracts.managed_menu_command(text) or text.split()[0].lower() in roles)
+            return not contracts.managed_menu_command(text)
 
         bodies = ['plain words', 'a <b>tag</b> in the middle', 'ends with a tag <x>', '<x>', '<3 you', '< x>', '<x',
                   '<qorqut-handoff>\nThe earlier conversation.\n</qorqut-handoff>', '<command-name>/compact</command-name>',

@@ -13,10 +13,9 @@ REPLACED, and nothing else:
   ASK, BLOCK) as in ``test_managed_host``. No real ``claude``, model turn or sign-in is ever used.
 * The session hooks. In the product the Claude hooks write the marker file (``.qorqut/terminal-chat.json`` /
   ``native-binding.json``) and bootstrap adopts the conversation into ``native_session_owners``, and they do so only after Claude
-  has taken up a first message: before that nothing announces the session (a resumed session sends nothing by itself, a fresh one
-  is sent ``/role`` by the host), and a prompt a hook blocked writes nothing at all. ``Hooks`` below does exactly those two things,
-  from the real host's record, ``HOOK_DELAY`` after the fake CLI took up a message that was not blocked (marker after the owner
-  row, as the hooks do); ``block_role`` makes the hooks refuse the ``/role`` prompt.
+  has taken up a first message: before that nothing announces the session (the host sends a session nothing by itself, fresh or
+  resumed). ``Hooks`` below does exactly that, from the real host's record, ``HOOK_DELAY`` after the fake CLI took up a message
+  (marker after the owner row, as the hooks do).
 * The database: an in-memory SQLite with the real native Chat schema plus the owner table and an empty
   ``agent_profiles`` (as ``test_managed_session_binding``), behind a lock; principal, protected-control and writer-admission checks are stubbed (they are the service's, not this layer's).
 * The transcript archive: the indexer is a no-op (no transcript exists), so Chat has no conversation entries here.
@@ -90,15 +89,14 @@ HOOK_DELAY = 0.4
 
 
 class Hooks(threading.Thread):
-    """STUB of the Claude hooks. Once the fake CLI has taken up a message (and, with ``block_role``, one that is not the ``/role``
-    prompt, which a hook refuses: that writes nothing), after ``delay`` adopt the host's conversation into the owner row (the pid and
+    """STUB of the Claude hooks. Once the fake CLI has taken up a message, after ``delay`` adopt the host's conversation into the owner row (the pid and
     start ticks of the host's claude process, and the host that made it) and only then publish the marker. Before that there is no
     marker, however long the host has been ready: the transcript does not exist either."""
 
-    def __init__(self, stack, delay=HOOK_DELAY, block_role=False):
+    def __init__(self, stack, delay=HOOK_DELAY):
         super().__init__(name="stub-hooks", daemon=True)
         self.stack = stack
-        self.delay, self.block_role = delay, block_role
+        self.delay = delay
         self.marker = None
         self.seen = None
         self.written = 0
@@ -106,13 +104,12 @@ class Hooks(threading.Thread):
         self.stop = threading.Event()
 
     def taken_up(self):
-        """The messages the current session's fake CLI took up that a hook did not refuse (``[]`` until its start is logged)."""
+        """The messages the current session's fake CLI took up (``[]`` until its start is logged)."""
         records = self.stack.logged()
         starts = [index for index, record in enumerate(records) if record["kind"] == "start"]
         if len(starts) <= self.written:
             return []
-        sends = [record for record in records[starts[self.written] + 1:] if record["kind"] == "send"]
-        return [record for record in sends if not (self.block_role and record["text"] == "/role")]
+        return [record for record in records[starts[self.written] + 1:] if record["kind"] == "send"]
 
     def run(self):
         while not self.stop.wait(0.05):
@@ -193,7 +190,7 @@ class DriverLauncher:
 class Stack:
     """Everything one test needs, assembled the way ``NativeChat.build`` assembles the service's graph."""
 
-    def __init__(self, case, idle_seconds=0, *, resume=None, block_role=False, hook_delay=HOOK_DELAY):
+    def __init__(self, case, idle_seconds=0, *, resume=None, hook_delay=HOOK_DELAY):
         self.case = case
         self.root = Path(tempfile.mkdtemp(prefix="me2e-")).resolve()
         case.addCleanup(shutil.rmtree, self.root, True)
@@ -213,7 +210,7 @@ class Stack:
             self.runtime, launcher=self.launcher, prepare=lambda agent_id: {"workspace": str(self.workspace), "env": {}},
             executable=sys.executable, idle_seconds=idle_seconds, ready=lambda client: True,
             resume=(lambda agent_id: resume) if resume is not None else None)
-        self.hooks = Hooks(self, delay=hook_delay, block_role=block_role)
+        self.hooks = Hooks(self, delay=hook_delay)
         self.probe = SessionProbe(marker_reader=lambda profile: dict(self.hooks.marker) if self.hooks.marker else None,
                                   managed=self.managed)
         self.registry = SessionRegistry(self.runtime)
@@ -353,16 +350,18 @@ class ManagedEndToEnd(EndToEndCase):
         self.assertEqual(live["owner"], f"host:{verified.host_pid}:{verified.host_identity.rsplit(':', 1)[1]}")
         self.assertEqual((live["process_pid"], live["conversation_id"]), (verified.claude_pid, verified.session_id))
         self.assertEqual(live["owner"], layout.host_owner(verified.host_pid, verified.host_identity))
-        # the session was opened for this message: Qorqbot started it fresh, so the host sent /role first
+        # the session was opened for this message: Qorqbot started it fresh, and the host sent it nothing of its own
         self.assertEqual([entry["kind"] for entry in stack.logged("start")], ["start"])
         self.assertIsNone(stack.logged("start")[0]["resume"])
 
         # ----- 3. the input is delivered by the managed adapter and reported submitted -----------------------------------
         delivered = self.submitted(stack, first)
-        self.assertEqual(delivered["reason"] in ("processing_confirmed", "queued_mid_turn", "processing_not_confirmed"), True)
+        # the owner's message was the session's first one: it went to the host at once, and the input admitted for the binding it
+        # made is recognised by the host as that same message
+        self.assertEqual(delivered["reason"] in ("accepted_by_host", "processing_confirmed", "queued_mid_turn", "processing_not_confirmed"), True)
         self.assertEqual(json.loads(delivered["evidence_json"])["adapter"], "managed")
         texts = [entry["text"] for entry in stack.logged("send")]
-        self.assertEqual(texts, ["/role", "hello there"])
+        self.assertEqual(texts, ["hello there"])
         view = stack.view()
         self.assertEqual((view["state"], view["transport"], view["can_send"], view["binding"]["binding_id"]), ("live", "managed", True, pin))
         self.assertEqual(view["managed"]["open"], True)
@@ -371,7 +370,7 @@ class ManagedEndToEnd(EndToEndCase):
         # the exact repeat (the first response may have been lost) is the same input: nothing is typed twice
         again = chat.send(OWNER, agent, "hello there", "key-first-0001")
         self.assertEqual((again["input"]["id"], again["created"], again["binding"]["binding_id"]), (first["input"]["id"], False, pin))
-        self.assertEqual(len(stack.logged("send")), 2)
+        self.assertEqual(len(stack.logged("send")), 1)
         # while a session is open the pin is required, and the same key with another text conflicts
         with self.assertRaises(DomainError) as refused:
             chat.send(OWNER, agent, "another", "key-another-001")
@@ -492,25 +491,28 @@ class ManagedEndToEnd(EndToEndCase):
     # ===== what the real CLI does about announcing a session =======================================================
 
     @unittest.skipUnless(LINUX, "the host's process checks need Linux or macOS")
-    def test_a_fresh_session_binds_only_once_claude_has_taken_up_the_role_prompt(self):
-        """The host is ready at once but nothing is announced (no marker, no owner row) until Claude took up a first message: the
-        open waits for the binding the role prompt makes, it does not need the transcript file and does not send the owner's
-        message ahead of it."""
+    def test_a_fresh_session_binds_once_claude_has_taken_up_the_owners_first_message_which_is_typed_once(self):
+        """The host is ready at once but nothing is announced (no marker, no owner row) until Claude took up a first message. The
+        host sends a fresh session nothing of its own, so that first message is the owner's, handed to the host at once; the open
+        waits for the binding it makes, does not need the transcript file, and the input admitted for the binding is recognised by
+        the host as the same message."""
         stack = self.stack(hook_delay=1.0)
         started = time.monotonic()
         first = self.say(stack, "hello there", None, key="key-fresh-00001")
         self.assertGreaterEqual(time.monotonic() - started, 1.0)
         self.assertEqual(first["binding"]["transport"], "managed")
+        self.assertEqual(len(stack.logged("send")), 1, "the message was typed once, and nothing was typed before it")
         delivered = self.submitted(stack, first)
-        self.assertNotEqual(delivered["reason"], "accepted_by_host", "the owner's message went through the input, not ahead of it")
-        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["/role", "hello there"])
+        self.assertEqual(delivered["reason"], "accepted_by_host")
+        sent = stack.logged("send")
+        self.assertEqual([entry["text"] for entry in sent], ["hello there"])
+        self.assertEqual(sent[0]["uuid"], ManagedRuntime.first_message_uuid(stack.agent, "key-fresh-00001", "hello there"))
         self.assertEqual(stack.observer.errors, [])
 
     @unittest.skipUnless(LINUX, "the host's process checks need Linux or macOS")
     def test_a_resumed_session_is_announced_by_the_owners_own_message_which_is_typed_once(self):
-        """A resumed conversation is sent no ``/role`` and nothing announces it until a message arrives: so the owner's message is
-        delivered to the host before there is a binding, and the input admitted for the binding it makes is recognised by the host
-        as the same message."""
+        """Nothing announces a resumed conversation until a message arrives: so the owner's message is delivered to the host before
+        there is a binding, and the input admitted for the binding it makes is recognised by the host as the same message."""
         resumed = str(uuid.uuid4())
         stack = self.stack(resume=resumed)
         first = self.say(stack, "carry on please", None, key="key-resume-0001")
@@ -520,27 +522,12 @@ class ManagedEndToEnd(EndToEndCase):
         delivered = self.submitted(stack, first)
         self.assertEqual(delivered["reason"], "accepted_by_host")
         sent = stack.logged("send")
-        self.assertEqual([entry["text"] for entry in sent], ["carry on please"], "no role prompt, and the message is typed once")
+        self.assertEqual([entry["text"] for entry in sent], ["carry on please"], "the message is typed once")
         self.assertEqual(sent[0]["uuid"], ManagedRuntime.first_message_uuid(stack.agent, "key-resume-0001", "carry on please"))
         # the retry of the same request neither opens a second host nor types the message again
         again = stack.chat.send(OWNER, stack.agent, "carry on please", "key-resume-0001")
         self.assertEqual((again["created"], again["input"]["id"]), (False, first["input"]["id"]))
         self.assertEqual((len(stack.logged("start")), len(stack.logged("send"))), (1, 1))
-        self.assertEqual(stack.observer.errors, [])
-
-    @unittest.skipUnless(LINUX, "the host's process checks need Linux or macOS")
-    def test_a_role_prompt_that_a_hook_blocked_does_not_leave_the_open_waiting_for_a_session_that_never_announces(self):
-        """A hook-blocked prompt writes no transcript record and no marker. The role prompt is blocked here, so after the grace the
-        owner's message is delivered; Claude takes it up and announces the session."""
-        stack = self.stack(block_role=True)
-        with mock.patch.object(chat_module, "ROLE_GRACE_SECONDS", 0.8):
-            started = time.monotonic()
-            first = self.say(stack, "hello after a blocked role", None, key="key-blocked-0001")
-        self.assertGreaterEqual(time.monotonic() - started, 0.8)
-        delivered = self.submitted(stack, first)
-        self.assertEqual(delivered["reason"], "accepted_by_host")
-        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["/role", "hello after a blocked role"])
-        self.assertEqual(stack.live()["id"], first["binding"]["binding_id"])
         self.assertEqual(stack.observer.errors, [])
 
 

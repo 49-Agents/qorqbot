@@ -66,11 +66,11 @@ class ManagedEndToEnd(base.EndToEndCase):
         self.submitted(stack, second)
         sessions = stack.sessions()
         self.assertEqual([(row["generation"], row["transport"]) for row in sessions], [(1, "managed"), (2, "managed")])
-        # the conversation is the same one: its transcript exists, so the next message resumes it (and /role is not sent again)
+        # the conversation is the same one: its transcript exists, so the next message resumes it
         self.assertEqual(sessions[0]["conversation_id"], sessions[1]["conversation_id"])
         self.assertNotEqual(launcher.inspect_host(stack.state).host.host_pid, first_host.host_pid)
         self.assertEqual([entry["resume"] for entry in stack.logged("start")], [None, sessions[0]["conversation_id"]])
-        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["/role", "first session", "second session"])
+        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["first session", "second session"])
         # a message pinned to the session that ended is refused: it is never typed into the new one
         with self.assertRaises(DomainError) as old:
             chat.send(OWNER, agent, "to the old one", "key-to-old-0001", old_pin)

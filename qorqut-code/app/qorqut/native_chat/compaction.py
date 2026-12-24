@@ -2,8 +2,8 @@
 
 When an agent's conversation reaches the limit (``limit``: 300,000 tokens, or less for a model whose own window is
 small) the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
-filed, the conversation is closed and a fresh one is opened. The fresh session's own role command gives the agent its
-instructions again; its next message is the opening: the owner's messages in their exact words with where each stands by the
+filed, the conversation is closed and a fresh one is opened. The fresh session's start file gives the agent its
+instructions again; its first message is the opening: the owner's messages in their exact words with where each stands by the
 filing, where the agent stopped, and the last messages of the closed conversation word for word. No model summarises anything
 and no instruction is carried over by this code.
 
@@ -47,7 +47,9 @@ import uuid
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import TABLE
+from qorqut.composition.locations import agent_workspace_of
 from qorqut.managed_runtime import clients as table
 
 from . import store
@@ -66,6 +68,7 @@ MAX_ASKS = 2                   # the request, and once more in a turn of its own
 ASK_SECONDS = 15 * 60.0        # a request that is neither filed nor finished after this long is given up on
 STOP_SECONDS = 120.0           # how long the agent has to end its turn once the handoff is filed (or given up on)
 CLOSE_SECONDS = 45.0
+OPENING_RECEIPT_SECONDS = 75.0
 OPEN_TRIES = 3
 RETRY_SECONDS = 30.0
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
@@ -199,8 +202,8 @@ def _codex_events(record: dict):
         parts = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
         text = "\n".join(str(part.get("text")) for part in parts if part.get("type") in _CODEX_TEXT and part.get("text") is not None)
         if payload.get("role") == "user":
-            if text.strip() != table.role_command(table.CODEX) and not text.lstrip().startswith(_CODEX_NOTES):
-                yield from _user_events(text)          # not the role command of the fresh conversation, nor the client's note
+            if not text.lstrip().startswith(_CODEX_NOTES):
+                yield from _user_events(text)          # not the client's own note
         elif payload.get("role") == "assistant" and payload.get("channel") != "analysis" and text.strip():
             yield "agent", text.strip()
     elif kind in ("custom_tool_call", "function_call"):
@@ -208,6 +211,37 @@ def _codex_events(record: dict):
         yield "call", _call_text(payload.get("name"), arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False))
     elif kind in ("custom_tool_call_output", "function_call_output"):
         yield "result", _codex_output(payload.get("output"))
+
+
+def _opening_seen(status, text):
+    """Recognize the exact admitted opening in the verified host's native transcript."""
+    if not status or not status.get("transcript_path"):
+        return False
+    try:
+        with open(status["transcript_path"], "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - 4 * TAIL_BYTES))
+            lines = stream.read().splitlines()
+    except (OSError, TypeError, ValueError):
+        return False
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if status.get("client") == table.CODEX:
+            payload = record.get("payload")
+            if (record.get("type") == "response_item" and isinstance(payload, dict)
+                    and payload.get("type") == "message" and payload.get("role") == "user"):
+                if any(isinstance(part, dict) and part.get("text") == text for part in payload.get("content") or ()):
+                    return True
+        elif record.get("type") == "user" and not record.get("isSidechain") and not record.get("isMeta"):
+            message = record.get("message")
+            if isinstance(message, dict) and _said(message.get("content")) == text:
+                return True
+    return False
 
 
 def transcript_tail(path, client=None) -> str:
@@ -329,7 +363,7 @@ class CompactionController:
             return False
 
     def step(self) -> None:
-        if not self.enabled or self.handoff is None or self.managed is None:
+        if self.handoff is None or self.managed is None:
             return
         try:
             self._step()
@@ -345,7 +379,12 @@ class CompactionController:
         agents = list(self._flows)
         if now - self._checked >= CHECK_SECONDS:
             self._checked = now
-            agents += [agent_id for agent_id in self._running() if agent_id not in self._flows]
+            with self.database.read() as uow:
+                staged_agents = uow.connection.execute(
+                    f"SELECT DISTINCT agent_id FROM {TABLE} WHERE reason=? AND opened_at IS NULL", (REASON,)).fetchall()
+            running = self._running() if self.enabled else []
+            agents += [agent_id for agent_id in dict.fromkeys(
+                running + [row[0] for row in staged_agents]) if agent_id not in self._flows]
         for agent_id in agents:
             try:
                 self._agent(agent_id)
@@ -371,12 +410,39 @@ class CompactionController:
         if status is not None:
             self._client_compacted(agent_id, status)
         if flow is None:
-            if status is not None:
+            if self._resume_opening(agent_id, status):
+                return
+            if status is not None and self.enabled:
                 self._watch(agent_id, host, status)
         elif status is None or status["session_id"] != flow["session"]:
             self._flows.pop(agent_id, None)      # that conversation is not running now; its row keeps where the flow stood
         else:
             self._asked(flow, host, status)
+
+    def _resume_opening(self, agent_id, status) -> bool:
+        """Pick up a durable staged opening after the service or a successor process stopped."""
+        with self.database.read() as uow:
+            waiting, _ = self.handoff.rows(uow, agent_id)
+            profile = self._profile(agent_id, uow) if waiting and waiting["reason"] == REASON else None
+        if profile is None:
+            return False
+        marker = compaction_opening.staged(agent_workspace_of(self.runtime.paths, agent_id), waiting["id"])
+        if marker is None:
+            return False
+        if marker.get("paused") and not marker.get("published"):
+            received = marker.get("received")
+            if not received or not status or status["session_id"] != received or not _opening_seen(status, marker["text"]):
+                return True
+        flow = {"agent_id": agent_id, "session": marker["closed"], "stage": "replacing", "row": waiting["id"],
+                "profile": profile, "opening_text": marker["text"], "unanswered": marker["unanswered"],
+                "tries": 1, "outcome": None, "started": self._clock(), "queued_at": self._clock()}
+        self._flows[agent_id] = flow
+        if marker.get("received"):
+            # A hook received it before the process or service stopped. Do not replay the same turn.
+            flow["outcome"] = ("opened", marker["received"])
+        else:
+            self._spawn(self._replacing, flow)
+        return True
 
     def _watch(self, agent_id, host, status) -> None:
         """No flow: continue the one this conversation's row holds, or start one when the context has reached the limit."""
@@ -500,15 +566,20 @@ class CompactionController:
             self._flows.pop(flow["agent_id"], None)
             return
         flow.update(stage="replacing", transcript=status.get("transcript_path"), client=status.get("client") or table.CLAUDE,
-                    profile=profile, opening=None, tries=1, outcome=None, started=self._clock())
+                    profile=profile, tries=1, outcome=None, started=self._clock())
         self._spawn(self._replacing, flow)
 
     def _replacing(self, flow) -> None:
         """On a thread of its own: the opener closes the conversation and opens a fresh one with the opening, all under the
         agent's flight (``SessionOpener.replace``). ``flow["outcome"]`` says how it went; the backend's pass records it."""
         try:
-            session = self.chat.opener.replace(flow["profile"], flow["session"], lambda: self._opening(flow),
-                                               "compaction:" + flow["row"], close_seconds=CLOSE_SECONDS)
+            workspace = agent_workspace_of(self.runtime.paths, flow["agent_id"])
+            marker = compaction_opening.staged(workspace, flow["row"])
+            session = marker.get("received") if marker else None
+            if session is None:
+                session = self.chat.opener.replace(flow["profile"], flow["session"], lambda: self._opening(flow),
+                                                   "compaction:" + flow["row"], close_seconds=CLOSE_SECONDS, handoff=True)
+            flow["queued_at"] = self._clock()
             flow["outcome"] = ("opened", session)
         except Exception as error:  # noqa: BLE001 - reported to the pass, which decides whether to try again
             LOG.info("Replacing the conversation of %s failed", flow["agent_id"], exc_info=True)
@@ -517,26 +588,63 @@ class CompactionController:
     def _opening(self, flow) -> str:
         """The opening, composed once the closed conversation can take nothing more: an owner's message that reached it while
         it was closing is in it."""
+        if "opening_text" in flow:
+            return flow["opening_text"]
+
         tail = transcript_tail(flow["transcript"], flow.get("client"))
         with self.database.read() as uow:
-            opening = self.handoff.opening(self._context(flow["agent_id"], uow), uow, tail=tail)
+            context = self._context(flow["agent_id"], uow)
+            opening = self.handoff.opening(context, uow, tail=tail)
+            waiting, _ = self.handoff.rows(uow, flow["agent_id"])
         if opening is None or opening["id"] != flow["row"]:
             raise DomainError("no_handoff", "The handoff this conversation was closed for is no longer waiting")
-        flow["opening"] = opening
-        return wrapped(OPENING_TAG, opening["text"])
+        predecessor = flow.get("session") or (waiting["request_json"] or {}).get("session_id")
+        if not predecessor:
+            raise DomainError("no_handoff", "The compaction has no previous conversation")
+        text = wrapped(OPENING_TAG, opening["text"])
+        compaction_opening.stage(agent_workspace_of(self.runtime.paths, flow["agent_id"]), flow["row"], predecessor,
+                                 text, opening["unanswered"])
+        flow.update(opening=opening, opening_text=text, unanswered=opening["unanswered"])
+        return text
 
     def _replaced(self, flow) -> None:
         outcome = flow["outcome"]
         if outcome is None:
             return
+        workspace = agent_workspace_of(self.runtime.paths, flow["agent_id"])
+        marker = compaction_opening.staged(workspace, flow["row"])
+        received = marker.get("received") if marker else None
+        if received and outcome != ("opened", received):
+            flow["queued_at"] = self._clock()
+            flow["outcome"] = outcome = ("opened", received)
         if outcome[0] == "opened":
-            with self._write() as uow:
-                self.runtime.application.ensure_writes_open(uow)
-                self.handoff.opened(uow, flow["row"], flow["opening"]["unanswered"], closed=flow["session"], session=outcome[1])
-            LOG.info("The conversation of %s was replaced by %s", flow["agent_id"], outcome[1])
-            self._flows.pop(flow["agent_id"], None)
-        elif outcome[1] in ("agent_off", "no_handoff") or flow["tries"] >= OPEN_TRIES:
-            # The row keeps waiting: the closed conversation continues its flow when something opens it again.
+            if marker and marker.get("received") == outcome[1]:
+                if not marker.get("published"):
+                    _, status = self._host(flow["agent_id"])
+                    seen = bool(status and status["session_id"] == outcome[1] and _opening_seen(status, marker["text"]))
+                    if not seen:
+                        if self._clock() - flow["queued_at"] >= OPENING_RECEIPT_SECONDS:
+                            compaction_opening.pause(workspace, flow["row"])
+                            LOG.warning("Could not confirm publication of %s's compaction opening", flow["agent_id"])
+                            self._flows.pop(flow["agent_id"], None)
+                        return
+                    compaction_opening.publish(workspace, flow["row"], outcome[1])
+                with self._write() as uow:
+                    self.runtime.application.ensure_writes_open(uow)
+                    self.handoff.opened(uow, flow["row"], flow["unanswered"], closed=flow["session"], session=outcome[1])
+                compaction_opening.abandon(workspace, flow["row"])
+                LOG.info("The conversation of %s was replaced by %s", flow["agent_id"], outcome[1])
+                self._flows.pop(flow["agent_id"], None)
+                return
+            _, status = self._host(flow["agent_id"])
+            if status and status["session_id"] == outcome[1]:
+                if self._clock() - flow["queued_at"] < OPENING_RECEIPT_SECONDS:
+                    return
+                self.managed.close(flow["agent_id"], "graceful")
+            flow["outcome"] = outcome = ("failed", "opening_not_received")
+        if outcome[1] in ("agent_off", "no_handoff") or flow["tries"] >= OPEN_TRIES:
+            if marker:
+                compaction_opening.pause(workspace, flow["row"])
             LOG.warning("The conversation of %s was not replaced: %s", flow["agent_id"], outcome[1])
             self._flows.pop(flow["agent_id"], None)
         elif self._clock() - flow["started"] >= RETRY_SECONDS:

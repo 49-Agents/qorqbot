@@ -318,11 +318,17 @@ class Inventory:
                 unresolved.append(dict(line=node.lineno, status="pending_host_composition", reason="undeclared renderer call"))
         return valid, unresolved
 
+    # A new inventory knows only the host modules that read a built-in skill today. Replaying a retained intent also knows
+    # the role module, whose skill was retired when agents started from one AGENTS.md (managed_witness).
+    include_retired_builtin_skills = False
+
     def builtin_skill_composition(self, source, package, path, tree):
-        skill_path = {
-            f"app/{self.host_package}/agents/role_workflow.py": f"app/{self.host_package}/agents/skills/role/SKILL.md",
+        modules = {
             f"app/{self.host_package}/agents/cleanup_workflow.py": f"app/{self.host_package}/agents/skills/cleanup/SKILL.md",
-        }.get(path)
+        }
+        if self.include_retired_builtin_skills:
+            modules[f"app/{self.host_package}/agents/role_workflow.py"] = f"app/{self.host_package}/agents/skills/role/SKILL.md"
+        skill_path = modules.get(path)
         functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         if skill_path is None or "skill_files" not in functions:
             return

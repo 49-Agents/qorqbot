@@ -40,6 +40,7 @@ from typing import Callable, Mapping
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.bootstrap import compaction_opening
 from qorqut.inbox.owner_forwarding import forward_owner_message
 
 from qorqut.managed_runtime import mode
@@ -243,6 +244,8 @@ class InputArbiter:
                                               worker_id=request.agent_id, body=request.text, accepted_at=row["created_at"])
                 self.wake()
                 return self._result(row)
+            if self._opening_pending(profile, session):
+                return self._refused(request, RESULT_DEFERRED, SESSION_STARTING, session)
             return self._attempt(profile, session, request, digest, attempt, marker, on_checkpoint)
 
     @staticmethod
@@ -277,6 +280,11 @@ class InputArbiter:
                            evidence=json.loads(row["evidence_json"]), created=created, marker=row["marker"])
 
     # ----- delivery --------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _opening_pending(profile, session) -> bool:
+        return session["transport"] == "managed" and compaction_opening.waiting(
+            profile["workspace"], session["conversation_id"])
 
     def _verify(self, profile: dict, session: dict) -> None:
         observed = self.probe.observe(profile)
@@ -377,7 +385,7 @@ class InputArbiter:
             if stale:
                 self._undeliver(stale, "conversation_changed")
             head = next((row for row in waiting if row not in stale), None)
-            if head is None:
+            if head is None or self._opening_pending(profile, session):
                 return False
             claimed: dict = {}
 

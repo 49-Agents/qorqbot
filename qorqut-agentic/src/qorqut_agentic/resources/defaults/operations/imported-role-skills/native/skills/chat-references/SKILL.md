@@ -30,8 +30,8 @@ request_user_input(message="Here is the cold outreach project.",
   - `task` and `signoff`: the Task's id (a short code for new Tasks, a UUID or other text for
     older ones) or the Signoff's UUID, read first so the id is exact.
   - `project`: the Project's UUID as `id`. The card opens the project in the dashboard.
-  - `browser`: the exact configured browser `id` from `browser_turn` `action=list`, only
-    `{type, id}`; there is no project selector.
+  - `browser`: a configured managed desktop browser's exact `id` from `browser_turn` `action=list`,
+    only `{type, id}`.
   - `tab`: one open page in the Shared browser, exactly as the browser command `tab-reference` printed it
     (yours, or one a worker gave you): `{"type": "tab", "id": "<agent uuid>:<tab id>"}`, only `{type, id}`. When the owner
     must do something in that page (a captcha that could not be solved, a sign-in, a confirmation), ask with a browser-action
@@ -54,18 +54,16 @@ request_user_input(message="Here is the cold outreach project.",
 ## Choosing a browser
 
 `browser_turn` with `action=list` returns `{"browsers": [{"id", "label"}]}`:
-the managed desktops the installation configures, then each permanent worker's tabs in the Shared browser under the
-worker's agent id. It takes no turn and returns no URL or endpoint.
+It lists the selectable browser targets: configured managed desktops and permanent
+workers' browsers under their agent IDs. It takes no turn and returns no URL or endpoint.
 
 ```
 browser_turn(action="acquire", protocol="handles", browser_id="<id from action=list>")
 ```
 
-- Without `browser_id` you get your own tabs in the Shared browser. Pass no `project_id`:
-  project context is not a browser selector.
-- `browser_id` is accepted only on `acquire` with `protocol="handles"`. The returned
-  handle is bound to that exact browser: `command`, `status`, `artifact` and `release`
-  use the handle and cannot move to another browser. Acquire again to switch.
+- Omitting `browser_id` uses the agent's current browser selection. Pass no `project_id`.
+- Choose `browser_id` on `acquire` with `protocol="handles"`. Use the returned handle for subsequent commands.
+  Acquire again after switching browsers or when a handle goes stale.
 - An unknown id or a browser you cannot reach is refused; there is no fallback to another
   browser.
 - Selecting a browser here changes nothing about what other agents or workers may use.

@@ -236,17 +236,15 @@ OPENING_TAG = re.compile(r"<[A-Za-z].*>", re.S)
 # message to the agent: Ordubashy's message to a worker. Its turn is a message turn.
 MESSAGE_MARKER = re.compile(r'<qorqut-system-input\s+id="message-[A-Za-z0-9_-]+"')
 LEADING_SPACE = " \t\n\r\x0b\x0c"
-# The first message of a fresh session (``managed_runtime/clients.py`` ``TABLE[...]["role"]``) and Claude Code's menu-only
-# commands (``native_chat/contracts.py`` ``MANAGED_MENU_COMMANDS``, read as ``managed_menu_command`` reads them). The same test
-# compares these copies.
-ROLE_COMMANDS = frozenset({'/role', '$role'})
+# Claude Code's menu-only commands (``native_chat/contracts.py`` ``MANAGED_MENU_COMMANDS``, read as ``managed_menu_command``
+# reads them). The same test compares these copies.
 MANAGED_MENU_COMMANDS = frozenset({'/model', '/resume', '/cost', '/usage', '/status', '/context', '/permissions', '/mcp',
                                    '/memory', '/agents', '/config', '/doctor', '/help', '/clear'})
 
 
 def owner_prompt(prompt, state, *, runtime='claude-code', ordubashy=False):
     """Whether a submitted prompt is a message from the owner: not a system notice, a nudge, the handoff, the checkpoint
-    continuation (``state`` is the session's checkpoint state), the role command or a menu-only command. With
+    continuation (``state`` is the session's checkpoint state) or a menu-only command. With
     ``ordubashy`` (a ``stop`` entry's message turn), the inbox nudge that carries Ordubashy's message to a worker
     (``MESSAGE_MARKER``) counts as well."""
     if not isinstance(prompt, str) or matches_continuation(prompt, state or {}):
@@ -261,8 +259,6 @@ def owner_prompt(prompt, state, *, runtime='claude-code', ordubashy=False):
         return False
     words = prompt.split()
     first = words[0].lower()
-    if first in ROLE_COMMANDS:
-        return False
     return not (first in MANAGED_MENU_COMMANDS and not (first == '/model' and len(words) > 1))
 
 
@@ -840,7 +836,7 @@ def skill_gate(hook, registration_path, *, now=None):
         return None
     registration, workspace, path = skill_gate_setup(hook, registration_path)
     policy = agentic_policy(registration_path)
-    # The same rule as the start's "Skills to read first" section (claude_session.py), except that the first-
+    # The same rule as the start file's "Skills to read first" section (bootstrap/preparation.py), except that the first-
     # conversation skills always count as loaded for the configured Ordubashy: whether this start carried them is not
     # known here, and a wrong refusal costs more than a missed one.
     loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS) if registration.get('operational_intake_enabled') is True else ()

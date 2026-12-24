@@ -131,14 +131,13 @@ class Scope:
         self.launch(self.workspace, "claude", "hi")
         self.assertTrue(self.ran("trust"))
 
-    def test_a_bare_launch_in_the_root_opens_with_the_role_prompt_unless_start_sent_it(self):
+    def test_a_bare_launch_in_the_root_adds_no_prompt(self):
         self.consent(True)
-        self.assertEqual(self.launch(self.workspace, "claude"), self.in_root_claude("/role"))
-        sent = {"QORQBOT_ROLE_SENT": "1"}
-        self.assertEqual(self.launch(self.workspace, "claude", environ=sent), self.in_root_claude())
-        calls, _ = self.run_in(self.workspace, "QORQBOT_ROLE_SENT=1 claude")
+        self.assertEqual(self.launch(self.workspace, "claude"), self.in_root_claude())
+        calls, _ = self.run_in(self.workspace, "claude")
         self.assertEqual(calls, [self.in_root_claude()])
         self.assertEqual(self.launch(self.workspace, "claude", "go"), self.in_root_claude("go"))
+        self.assertNotIn("/role", self.shell_file.read_text())
 
     def test_the_root_reached_through_a_symlink_is_still_the_root(self):
         self.consent(True)
@@ -174,14 +173,13 @@ class Scope:
                         self.assertEqual(self.launch(cwd, client, *USER_ARGUMENTS), USER_ARGUMENTS)
                         self.assertFalse(self.ran("trust"))
 
-    def test_other_folders_add_no_role_prompt_to_a_bare_launch(self):
+    def test_other_folders_add_nothing_to_a_bare_launch(self):
         self.consent(True)
         for where, cwd in self.outside().items():
             for client in ("claude",):
                 with self.subTest(where=where, client=client):
                     self.assertEqual(self.launch(cwd, client), [])
                     self.assertFalse(self.ran("trust"))
-                    self.assertEqual(self.launch(cwd, client, environ={"QORQBOT_ROLE_SENT": "1"}), [])
 
     def test_the_owners_own_settings_option_is_not_displaced_outside_the_root(self):
         self.consent(True)

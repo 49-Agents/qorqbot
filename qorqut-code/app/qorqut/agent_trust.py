@@ -9,7 +9,7 @@ With consent, given on one dashboard screen:
 * folder trust is recorded for Qorqbot's prepared agent workspaces only, in Claude Code's own file (``~/.claude.json``,
   honouring ``CLAUDE_CONFIG_DIR``).
 
-The wrapper applies the trust refresh and role prompt only when the shell is in the agent's own workspace root
+The wrapper applies the trust refresh and Qorqbot's launch settings only when the shell is in the agent's own workspace root
 (``preparation.py``); ``claude`` runs unchanged from any other folder. Only the workspace folder is recorded (see
 :func:`folder_keys`): Claude Code can still ask the owner to trust an enclosing git repository, which the owner answers in the
 terminal.

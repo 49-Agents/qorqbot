@@ -1,7 +1,7 @@
 ---
 name: qorqut-role-browser-control
 description: >-
-  Operate the configured Chrome browser when the owner explicitly asks to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary research, a one-off web request, or a URL supplied as context does not activate this skill. Not for signing in to a website with the owner's account: Ordubashy does that.
+  Use the browser configured for the agent when the owner asks for browser work or the assignment needs it. Use search or HTTP for ordinary research, and ask Ordubashy about website sign-in.
 read_for: Browser work, such as opening a site, reading a page or acting on one (`browser_turn`)
 ---
 
@@ -9,9 +9,11 @@ Use browser control when the owner explicitly asks for Chrome or a browser, or w
 
 Signing in to a website with the owner's account is not browser control: ask Ordubashy, naming the site; never ask for or type a password. Before sending or changing anything on a signed-in site, get the owner's approval in a Signoff. Do not register, purchase, post, message or change account settings unless the owner asked for that exact step.
 
-Call `browser_turn` with `{"action":"acquire","protocol":"handles"}` and no `project_id`, `browser_key` or `consumer_id`; you get your own tabs in the Shared browser, the one browser all agents use and whose website sign-ins they share. The `handle` never expires and needs no renewing or releasing. Send commands with it: `{"action":"command","handle":"b0123456789ab","action_id":"<unique-UUID>","command":["observe","overview"]}`. If the browser is unavailable, report that exact error once and stop; do not install tooling, choose another port, launch Chrome, use a shell launcher, copy tokens or read credential files.
+Acquire with `browser_turn` using `{"action":"acquire","protocol":"handles"}`. Omit `project_id`, `browser_key` and
+`consumer_id` for native calls. The agent's browser is Shared Chrome. Use the returned handle for commands,
+and acquire again if it becomes stale. Example: `{"action":"command","handle":"<returned handle>","action_id":"<unique-UUID>","command":["observe","overview"]}`.
 
-Commands (hyphenated names, one array each). Each word is its own array item. If a command is refused, the message names the form to send: send that.
+Managed Chrome commands (hyphenated names, one array each). Each word is its own array item. If a command is refused, the message names the form to send: send that.
 - `read` gives the current tab's address, title and readable text (`--filter <text>`, `--outline`). `observe overview|find "text"|region "label"|values|table "label"` gives bounded JSON with refs; page on with `--observation=<handle> --offset=<next>`. Both default to 4,000 characters; `--budget=N` takes 1,000 to 24,000. Prefer these to `snapshot` (`--interactive` controls, `--delta` changes, `--selector <css>`); do not repeat full snapshots. `get url|title`, `get text|value <sel>`, `get count <css>`, `get attr <sel> <name>`.
 - With refs from the latest `observe` or `snapshot` (refresh after navigation): `click`, `hover`, `focus`, `check`, `fill <ref> "text"`, `select <ref> <value>`, `upload <ref> <absolute-path>`. Without a ref use `find`: `["find","label","Email","fill","ada@example.com"]`, `["find","role","button","click","--name","Save"]`, `["find","first",".row","click"]`, `["find","nth","2",".row","text"]`. The action is required: `click`, `fill` then the text, `check`, `hover` or `text` (reads it). Locators: role, text, label, placeholder, alt, title, testid, and first, last, nth with a CSS selector; `--exact` matches whole text. It acts on the first match, so when several could match, observe and use a ref.
 - `type "text"` takes the text only, never a ref, and goes to the focused element; to put text in a field send `fill <ref> "text"`. `press <key>` sends one key.

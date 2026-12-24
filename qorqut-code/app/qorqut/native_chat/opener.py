@@ -13,12 +13,12 @@ change nothing about on/off. ``paused`` (nothing writes it today) is never woken
 ``SessionOpener.open`` is the flow the owner's Chat message always used, generalised: make the host ready
 (``ManagedRuntime.ensure_open``, which keeps the limit of concurrent starts and answers ``open_busy`` beyond it), then wait for
 the session to be bound, handing the first message to the host (``send_first``) when the session does not announce itself.
-Binding cannot appear before the client has taken up a first message, and a resumed session is sent none by its host, so:
+Binding cannot appear before the client has taken up a first message, and the host sends a session none of its own, so:
 
 * an owner message is its own first message (the arbiter then recognises its uuid and types it once);
-* every other input source wakes the agent with a short notice (``WAKE_TEXT``) as that first message and then delivers its input
-  the ordinary way, through its own record: the nudge engine's attempt, the reminder claim, the Telegram queue, the broadcast
-  delivery. The notice carries no input and no secret, so a failed open leaves every input exactly as it was, and an input is
+* every other input source wakes the agent with a short notice (``WAKE_TEXT``; ``START_TEXT`` for Ordubashy's own start of an
+  agent, where no input waits) as that first message and then delivers its input the ordinary way, through its own record: the
+  nudge engine's attempt, the reminder claim, the Telegram queue, the broadcast delivery. The notice carries no input and no secret, so a failed open leaves every input exactly as it was, and an input is
   delivered once, by its own claim, never by the wake.
 
 One open per agent at a time (``_flights``); an owner or a synchronous caller waits for the open in progress and then finds the
@@ -38,13 +38,16 @@ import time
 import uuid
 
 from qorqut_operations.contracts import DomainError
-from qorqut.managed_runtime import mode
+from qorqut.bootstrap import compaction_opening
+from qorqut.managed_runtime import clients, mode
 
 LOG = logging.getLogger(__name__)
 
 # Starts with an opening tag, so Chat shows it as an internal notice and not as something the owner said.
 WAKE_TEXT = ('<qorqut-wake>\nQorqut started this session because input is waiting for you. It is delivered next; '
              'handle it when it arrives. This notice needs no reply.\n</qorqut-wake>')
+# The first message of an agent that Ordubashy starts or restarts: nothing is waiting for it, so the notice says what to do.
+START_TEXT = f"<qorqut-wake>\n{clients.TAKE_UP_WORK}\n</qorqut-wake>"
 OFF_STATES = frozenset({"stopped"})
 # What a source never wakes: off, and paused (a recorded intent not to run).
 NOT_WAKEABLE = frozenset({"stopped", "paused"})
@@ -104,7 +107,7 @@ FAILURES = OpenFailures()
 class SessionOpener:
     """See the module text. ``managed_of()`` returns the ``ManagedRuntime`` (or None while it is not composed). ``probe``, ``registry`` and
     ``locks`` are the native Chat's own; ``wake`` nudges the backend observer; ``adopt(profile)`` lets Chat adopt the new
-    conversation; ``limits()`` returns ``(total, poll, role_grace, record)`` seconds read late (tests change them);
+    conversation; ``limits()`` returns ``(total, poll, record)`` seconds read late (tests change them);
     ``failure(error)`` turns a manager error into the refusal callers show (default: unchanged)."""
 
     def __init__(self, runtime, *, managed_of, probe, registry, locks, wake, adopt, limits, failure=None, failures=FAILURES,
@@ -226,13 +229,13 @@ class SessionOpener:
         if not self.offered(agent_id):
             raise DomainError("session_closed", "This agent is not offered while Testing mode is off")
         with self._guard:
-            self._opens[agent_id] = (key, self._clock() + self._limits()[3])
+            self._opens[agent_id] = (key, self._clock() + self._limits()[2])
         self.turn_on(agent_id)
         total = self._limits()[0]
         deadline = self._clock() + total
         with self._flight(agent_id, deadline, "open_timeout"):
             try:
-                found = self._bound(profile, text, key, new_conversation, deadline, total)
+                found = self._bound(profile, text, key, new_conversation, deadline, total, owner_open=True)
             except DomainError as error:
                 self._failed(agent_id, error)
                 raise self._failure(error) from None
@@ -312,7 +315,7 @@ class SessionOpener:
                 return "live"
             with self._guard:
                 episode = self._episodes.setdefault(agent_id, uuid.uuid4().hex)
-            self._bound(profile, WAKE_TEXT, f"wake:{episode}", False, deadline, total)
+            self._bound(profile, START_TEXT if source == "ordubashy" else WAKE_TEXT, f"wake:{episode}", False, deadline, total)
         except DomainError as error:
             self._failed(agent_id, error)
             raise self._failure(error) from None
@@ -326,10 +329,11 @@ class SessionOpener:
 
     # ----- replacing a conversation (Qorqbot's own compaction) --------------------------------------------------------
 
-    def replace(self, profile: dict, closing: str, compose, key: str, *, close_seconds: float = 45.0) -> str:
+    def replace(self, profile: dict, closing: str, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
         """Close the agent's conversation ``closing`` and open a fresh one whose next message after its instructions is the text
         ``compose()`` returns. Returns the fresh conversation's id. The callers are ``native_chat/compaction.py`` and
-        ``experience/runs.py`` (a scheduled workflow run starts in a fresh conversation).
+        ``experience/runs.py`` (a scheduled workflow run starts in a fresh conversation). ``handoff`` says the text is the staged
+        handoff opening itself (compaction): an ordinary replacement is refused while such an opening still waits for its successor.
 
         All of it runs under the agent's flight: no wake and no owner open can start a session between the close and the open,
         which would resume the conversation just closed. They wait, and find the fresh one bound. ``compose`` is called once the
@@ -361,9 +365,9 @@ class SessionOpener:
                 running = None
             text = compose()
             deadline = self._clock() + total
-            self._bound(profile, text, key, running is None, deadline, total)
-            # A fresh session that announced itself from its own role command was not given the text by ``_bound``; the host
-            # keeps one copy of this uuid, so giving it again is harmless.
+            self._bound(profile, text, key, running is None, deadline, total, handoff=handoff)
+            # A session that was already bound when ``_bound`` looked was not given the text by it; the host keeps one copy of
+            # this uuid, so giving it again is harmless.
             managed.send_first(agent_id, text, managed.first_message_uuid(agent_id, key, text), deadline)
             fresh = self._conversation(agent_id)
             if not fresh or fresh == closing:
@@ -373,7 +377,7 @@ class SessionOpener:
     def restart(self, profile: dict, text: str | None, key: str, *, between=None, close_seconds: float = 45.0) -> str:
         """Close the agent's open session, run ``between()`` (a change that needs no session open, such as its client), and open it
         again, resuming the conversation the agent's client can resume (a conversation of the other client cannot be: the
-        agent then starts a fresh one and is sent its role first). ``text`` is delivered to the new session as its first message
+        agent then starts a fresh one). ``text`` is delivered to the new session as its first message
         (None: nothing is sent); the host keeps one copy of a message uuid, so a retry with the same ``key`` sends it once.
         Returns the new session's binding id.
 
@@ -426,18 +430,29 @@ class SessionOpener:
 
     # ----- the open itself --------------------------------------------------------------------------------------------
 
-    def _bound(self, profile, text, key, new_conversation, deadline, total) -> str:
-        """Make the host ready, then wait for the session to bind; the first message goes to the host when the fresh session's own
-        ``/role`` did not make it announce itself within the grace (a resumed session is sent none). Raises the manager's error."""
+    def _bound(self, profile, text, key, new_conversation, deadline, total, *, handoff=False, owner_open=False) -> str:
+        """Make the host ready, then wait for the session to bind; the first message goes to the host at once, since the host sends
+        a session none of its own and nothing binds before the client has taken one up. Raises the manager's error."""
         agent_id = profile["agent_id"]
-        _, poll, grace, _ = self._limits()
+        poll = self._limits()[1]
         found = self._live(profile)
         if found is not None:
             return found
-        opened = self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
+        if not handoff and compaction_opening.waiting(profile["workspace"], None):
+            # An ordinary open cannot use its first message to bind a successor that still needs its handoff.
+            # An explicit owner open can rearm delivery, then leave the flight free for the compaction controller. The owner's
+            # New conversation gives up a paused opening, received or not, and opens the fresh conversation normally.
+            discarded = owner_open and new_conversation and compaction_opening.discard_paused(profile["workspace"])
+            if not discarded:
+                if owner_open:
+                    if compaction_opening.paused_uncertain(profile["workspace"]):
+                        raise DomainError("resume_failed", "The previous handoff opening could not be confirmed")
+                    compaction_opening.rearm(profile["workspace"])
+                    self._wake_backend()
+                raise DomainError("session_starting", "The handoff is still opening this conversation", retryable=True)
+        self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
         message_uuid = self.managed.first_message_uuid(agent_id, key, text) if text is not None else None
-        role_pending = bool((opened or {}).get("role_pending"))
-        deliver_at, delivered = self._clock() + (grace if role_pending else 0.0), text is None      # no text: nothing to hand over
+        delivered = text is None      # no text: nothing to hand over
         while True:
             self._wake_backend()
             try:
@@ -448,7 +463,7 @@ class SessionOpener:
             if found is not None:
                 return found
             now = self._clock()
-            if not delivered and now >= deliver_at:
+            if not delivered:
                 self.managed.send_first(agent_id, text, message_uuid, deadline)
                 delivered = True
             if now >= deadline:
@@ -544,4 +559,4 @@ def request_wake(runtime, agent_id: str, source: str) -> bool:
         return False
 
 
-__all__ = ["FAILURES", "NOT_WAKEABLE", "OFF_STATES", "OpenFailures", "REPEATING", "SessionOpener", "WAKE_TEXT", "request_wake"]
+__all__ = ["FAILURES", "NOT_WAKEABLE", "OFF_STATES", "OpenFailures", "REPEATING", "START_TEXT", "SessionOpener", "WAKE_TEXT", "request_wake"]

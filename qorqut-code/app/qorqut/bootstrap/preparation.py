@@ -27,7 +27,7 @@ from qorqut_operations.contracts import DomainError, Principal, new_id, utc_now
 from qorqut_operations.storage import safe_io
 from qorqut_system import private_files as _private_files
 from qorqut_system import programs as _programs
-from .client import STARTUP_INSTRUCTIONS, auth_headers, path_has_symlink, service_url
+from .client import auth_headers, path_has_symlink, service_url
 from . import email_guidance
 from qorqut import agent_cli_install
 from .tool_permissions import (VERSION as TOOL_CONFIGURATION_VERSION, fingerprint as tool_fingerprint,
@@ -48,6 +48,14 @@ DENIED_CLAUDE_TOOLS = ("AskUserQuestion", "Workflow", "Agent(claude)", "Agent(Ex
 # Claude Code's own tools for session lists, review reports and timed wake-ups. Ordubashy works through Qorqut's tools
 # instead.
 ORDUBASHY_DENIED_CLAUDE_TOOLS = ("ListAgents", "ReportFindings", "ScheduleWakeup")
+# Files that earlier versions wrote the start text to, or produced it with. AGENTS.md carries it now and nothing reads these, so a
+# copy left in an agent's folder is removed at the next preparation rather than left to be read as current rules.
+RETIRED_START_FILES = (".qorqut/startup-instructions.md", ".qorqut/startup-context.md", ".qorqut/startup-skills.md",
+                       ".qorqut/always-skills.py")
+# The role skill earlier versions installed for both clients. The work loop is the last section of AGENTS.md now, so the copy an
+# earlier preparation wrote is removed at the next one (only the file that preparation recorded; an owner's own files stay).
+RETIRED_SKILL = "role"
+RETIRED_SKILL_FILES = tuple(f"{root}/{RETIRED_SKILL}/SKILL.md" for root in (".claude/skills", ".agents/skills"))
 
 def compatibility_report(version: str) -> dict:
     match = re.fullmatch(r"(?:Claude Code\s+)?(\d+)\.(\d+)\.(\d+)(?: \(Claude Code\))?", version.strip())
@@ -106,9 +114,11 @@ def installed_versions() -> dict[str, str]:
 
 
 def file_runtime(name: str) -> str | None:
+    """The client a generated file belongs to, or ``None`` when both use it (AGENTS.md is the start file of both: CLAUDE.md
+    imports it)."""
     if name in {"CLAUDE.md", ".mcp.json"} or name.startswith(".claude/"):
         return "claude-code"
-    if name in {"AGENTS.md", ".qorqut/codex-hook"} or name.startswith((".codex/", ".agents/")):
+    if name in {".qorqut/codex-hook"} or name.startswith((".codex/", ".agents/")):
         return "codex"
     return None
 
@@ -120,12 +130,11 @@ def managed_skill_directories(workspace: Path, *, runtime=None):
         root = workspace / directory
         if root.exists():
             yield from sorted(path for path in root.iterdir()
-                              if path.name.startswith("qorqut-") or path.name == role_workflow.SKILL_NAME)
+                              if path.name.startswith("qorqut-"))
 
 
 def managed_skill_file(name: str) -> bool:
     return name == runtime_instructions.SNAPSHOT or name.startswith((".claude/skills/qorqut-", ".agents/skills/qorqut-",
-                            *(directory + "/" for directory in role_workflow.SKILL_DIRECTORIES),
                             *(directory + "/" for directory in cleanup_workflow.SKILL_DIRECTORIES)))
 
 
@@ -234,8 +243,10 @@ def skill_projection(resolver, data) -> tuple[dict, dict]:
     view = resolver.require_agentic_view()
 
     def read():
-        metadata, bodies = resolver.managed_skills(data, selection=data["agentic_selection"], in_effect=tuple(
-            tuple(item) for item in data.get("extensions_in_effect", ())))
+        available = frozenset(tool["canonical_operation"] for tool in data["tools"] if tool["available"])
+        metadata, bodies = resolver.managed_skills(
+            data, selection=data["agentic_selection"], available_operations=available,
+            in_effect=tuple(tuple(item) for item in data.get("extensions_in_effect", ())))
         files = {directory + name + "/" + relative_path(path): body
                  for name, resources in bodies.items() for path, body in resources.items()
                  for directory in (".claude/skills/", ".agents/skills/")}
@@ -288,7 +299,7 @@ def _terminal_mode(resolver) -> bool:
 def _cli_wrappers(launch_settings: str, consent_marker: str, workspace: str, trust_command: str = ":") -> str:
     """The claude wrapper, valid in both bash and zsh. Every argument is already shell-quoted.
 
-    Qorqbot's options, trust refresh and role prompt apply only when the shell is physically in this agent's
+    Qorqbot's options and trust refresh apply only when the shell is physically in this agent's
     workspace root (``workspace``, an absolute path): the same folder as ``pwd -P`` reports, compared exactly. From any other
     folder, a subfolder of the workspace included, ``claude`` runs unchanged with the owner's own arguments, and
     so it does when the current folder cannot be determined.
@@ -313,10 +324,7 @@ def _cli_wrappers(launch_settings: str, consent_marker: str, workspace: str, tru
         '_qorqbot_run_claude() { local m=${QORQBOT_MANAGED_CLAUDE:-}; '
         'if [ -n "$m" ] && [ "${m#/}" != "$m" ] && [ -f "$m" ] && [ -x "$m" ]; then '
         'DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 "$m" "$@"; else command claude "$@"; fi; }\n'
-        # A bare claude, as the owner types it in the agent's terminal, opens with the role prompt Start would type: the
-        # agent takes up its work. Start itself types the prompt after launch and sets QORQBOT_ROLE_SENT so it is not sent twice.
         'claude() { if ! _qorqbot_in_agent_root; then _qorqbot_run_claude "$@"; return $?; fi; _qorqbot_prelaunch; '
-        'if [ $# -eq 0 ] && [ -z "${QORQBOT_ROLE_SENT:-}" ]; then set -- /role; fi; '
         '_qorqbot_run_claude --settings ' + launch_settings + ' "$@"; }\n'
     )
 
@@ -351,11 +359,46 @@ def agent_zshrc(launch_settings: str, consent_marker: str, workspace: str, trust
             + _cli_wrappers(launch_settings, consent_marker, workspace, trust_command))
 
 
-# What an agent tells the owner about starting it. Its own "/role" instruction is about its work loop, and in a real
-# run Ordubashy passed it on to the owner as the way to start him.
-OWNER_START = ("/role and $role are for you, not the owner. Qorqbot starts you itself when the owner writes to you in Chat; "
-               "the owner opens no terminal and types no command. When the owner asks how to use Qorqbot, answer from the "
-               "qorqut-qorqbot-guide skill; never send them to a terminal, to cd into this folder or to type /role.\n")
+def start_parts(resolver, data: dict, instructions, skill_files: dict, *, always_skills: bool, inbox_available: bool,
+                work_loop: str = "") -> dict:
+    """What AGENTS.md carries beyond the workspace text, as ``behavior.workspace.documents`` takes it: the managed rules, the
+    startup context, the always-loaded skills, the skill discovery section (the managed skills, then any skill an owner added
+    by hand to the agent's skill folders) and, last, the ``work_loop`` it is given (``agents/role_workflow.py``).
+
+    All of it is composed here, from the configuration being prepared and the skill files about to be written, so a client
+    that loads the file has its start text before any hook runs. The startup context is the mandatory context's own, the
+    inbox session note and the live briefing (startup inventory, team current work, management intake); the briefing is as
+    old as this preparation. The first-conversation line and the get-set-up skill are not in the file: the start hook
+    delivers them while the owner is new, so the discovery section leaves that skill out in the same case."""
+    from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, BOOTSTRAP_BUDGET, FIRST_CONVERSATION_SKILLS,
+                                                       added_skills, render_discovery, render_skills_from_files,
+                                                       skills_in_files, unloaded_skills)
+    mandatory = data.get("mandatory_context") or {}
+    rules, facts = (mandatory[key] if isinstance(mandatory.get(key), str) else "" for key in ("instructions", "context"))
+    management = getattr(resolver, "management", None)
+    first = management.first_conversation(Principal(data["agent_id"], "agent")) if management else ""
+    first = first.strip() if isinstance(first, str) and len(first) <= 1000 else ""
+    skills = render_skills_from_files(instructions, skill_files) if always_skills else ""
+    loaded = (*ALWAYS_SKILLS, *(FIRST_CONVERSATION_SKILLS if first else ())) if always_skills else ()
+    managed = skills_in_files(skill_files)
+    # Skills an owner added by hand to the agent's skill folders are listed after the managed ones, each once.
+    # The retired role skill is still in the folder at the preparation that removes it; it is not a skill an owner added.
+    added = added_skills(data["workspace"], [*(name for name, _ in managed), RETIRED_SKILL]) if data.get("workspace") else []
+    discovery = render_discovery(instructions, unloaded_skills([*managed, *added], loaded))
+    note = data.get("inbox_session_note") if inbox_available else ""
+    note = note if isinstance(note, str) else ""
+    briefing, briefing_of = "", getattr(resolver, "start_briefing", None)
+    if callable(briefing_of):
+        try:
+            work = briefing_of(Principal(data["agent_id"], "agent"), data)
+        except DomainError:
+            work = {}
+        briefing = work.get("rendered") if isinstance(work, dict) and isinstance(work.get("rendered"), str) else ""
+        size = sum(len(part) + 2 for part in (rules, skills, discovery, work_loop, note, facts))
+        if isinstance(work, dict) and work.get("compact") and size + len(briefing) > BOOTSTRAP_BUDGET:
+            briefing = ""  # An optional projection: it stays available through its scoped tool.
+    return {"rules": rules, "skills": skills, "discovery": discovery, "work_loop": work_loop,
+            "context": "\n\n".join(filter(None, (note, facts, briefing)))}
 
 
 def build_projection(resolver, config, *, registration_id: str, endpoint: str, interpreter: str,
@@ -431,11 +474,11 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     read_roots = []
     code_roots = []
     ordubashy = data["role"]["id"] == "ordubashy"
-    delegate_operations = ordubashy and any(
+    legacy_delegation_skill = ordubashy and any(
         skill["name"] == "qorqut-role-operations-delegation"
         and skill.get("owner") == {"kind": "role", "id": data["role"]["id"]}
         for skill in data["skills"])
-    durable_delegation = durable_delegation_enabled(data, delegate_operations=delegate_operations)
+    durable_delegation = durable_delegation_enabled(data, delegate_operations=legacy_delegation_skill)
     with resolver.database.read() as uow:
         # Always-loaded skills are injected only for the configured Ordubashy.
         from qorqut.management.identity import configured_ordubashy
@@ -493,7 +536,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     codex_config, codex_hooks = configuration(workspace=workspace, endpoint=endpoint,
         header_command=header_command, command=codex_command, snapshot_command=codex_lifecycle, mcp_command=mcp_command,
         protected=protected, read_denied=[resolver.paths.runtime, workspace / ".qorqut/credential"],
-        write_roots=code_roots, delegate_operations=delegate_operations,
+        write_roots=code_roots, delegate_operations=ordubashy,
         external_servers=codex_servers, preserved_servers=preserved_codex, permission_mode=codex_permission_mode or "scoped",
         model_default=model_default)
     # A standalone stdlib hook avoids loading the full application on every action.
@@ -517,7 +560,6 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
                 {'type': 'command', 'command': activity_command + ' --skill-gate', 'timeout': 5}]})
             hooks['PostToolUse'].append({'matcher': 'Skill', 'hooks': [
                 {'type': 'command', 'command': activity_command + ' --skill-gate', 'timeout': 5}]})
-    skills_script = str(workspace / '.qorqut/always-skills.py')
     # The main hook composes skills and runtime rules before contextual data.
     profile = {key: data[key] for key in ("schema_version", "agent_id", "profile_revision", "name", "display_name", "status", "runtime", "role", "scope", "assignment_brief", "plugins", "tool_policy", "presentation", "created_at")}
     profile["generated"] = True
@@ -527,12 +569,20 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     software_boundary = render(view, "host", "app/qorqut/agentic/assets/software-ownership.md")
     if not software_boundary.strip():
         raise DomainError("agentic_resource_unavailable", "Managed software ownership guidance is empty")
-    instruction_documents = documents(view.runtime_instructions(),
+    inbox_available = any(tool['canonical_operation'] == 'inbox_list' and tool['available'] for tool in data['tools'])
+    # The skill files are read before AGENTS.md is composed: it carries the always-loaded skills and their discovery list.
+    skill_files, selected = skill_projection(resolver, data)
+    instructions = view.runtime_instructions()
+    instruction_documents = documents(instructions,
         display_name=data["display_name"], agent_id=data["agent_id"], software_boundary=software_boundary,
         extension_orientations=[connection.orientation(server in prepared, ordubashy, agentic_view=view)
                                for server, connection in extension_connections.items()],
-        ordubashy=ordubashy, code_roots=code_roots, delegate_operations=delegate_operations,
-        inbox_available=any(tool['canonical_operation'] == 'inbox_list' and tool['available'] for tool in data['tools']))
+        ordubashy=ordubashy, code_roots=code_roots, delegate_operations=ordubashy,
+        durable_delegation=durable_delegation, inbox_available=inbox_available,
+        guidance="".join(connection.guidance(agentic_view=view)
+                         for server, connection in extension_connections.items() if server in prepared),
+        **start_parts(resolver, data, instructions, skill_files, always_skills=always_skills,
+                      inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy)))
     codex_targets = {
         'bootstrap': [executable, '-I', '-m', 'qorqut.bootstrap.claude_session',
                       '--registration', str(registration_path), '--runtime', 'codex'],
@@ -546,9 +596,6 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
                 ('bootstrap', 'qorqut.bootstrap.claude_session', ('--runtime', 'codex')),
                 ('lifecycle', 'qorqut.bootstrap.codex_session', ()),
                 ('activity', 'qorqut.bootstrap.activity_hook', ('--runtime', 'codex')))}
-    if always_skills:
-        codex_targets['skills'] = [executable, '-I', skills_script, '--registration', str(registration_path),
-                                   '--runtime', 'codex']
     codex_launcher = _programs.mode_launcher(
         codex_targets, header="# Generated by trusted agent preparation. No model or watcher starts during preparation.\n")
     registration_document = {"durable_delegation_enabled": durable_delegation, "operational_intake_enabled": always_skills}
@@ -561,7 +608,6 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         runtime_instructions.HELPER: Path(runtime_instructions.__file__).read_bytes(),
         '.qorqut/mcp-bridge': mcp_launcher.encode(),
         '.qorqut/codex-hook': codex_launcher.encode(),
-        **({'.qorqut/always-skills.py': Path(__file__).with_name('always_skills.py').read_bytes()} if always_skills else {}),
         '.qorqut/activity-hook.py': Path(__file__).with_name('activity_hook.py').read_bytes(),
         '.qorqut/agentic': _programs.launcher_text(helper(
             'qorqut.agentic.client', '--registration', str(registration_path))).encode(),
@@ -604,13 +650,15 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         if name in files:
             raise DomainError("invalid_configuration", "An extension helper duplicates a generated file")
     files.update(extension_files)
-    for server, connection in extension_connections.items():
-        if server in prepared:
-            guidance = connection.guidance(agentic_view=resolver.require_agentic_view()).encode()
-            for name in ("CLAUDE.md", "AGENTS.md"):
-                files[name] += guidance
-    skill_files, selected = skill_projection(resolver, data)
     files.update(skill_files)
+    # Codex reads at most this many bytes of AGENTS.md (the launcher passes the limit, managed_runtime/clients.py); a longer
+    # file would be cut without a word, so the agent is not prepared with one.
+    from qorqut.managed_runtime.clients import CODEX_PROJECT_DOC_MAX_BYTES
+    if len(files["AGENTS.md"]) > CODEX_PROJECT_DOC_MAX_BYTES:
+        raise DomainError("preparation_error",
+                          f"AGENTS.md would be {len(files['AGENTS.md']):,} bytes, more than the {CODEX_PROJECT_DOC_MAX_BYTES:,} bytes "
+                          "Codex reads from it. Shorten the rules, context or skills this agent is given.",
+                          details={"bytes": len(files["AGENTS.md"]), "limit": CODEX_PROJECT_DOC_MAX_BYTES})
     from .browser import SKILL_NAME
     if data["role"]["id"] == ORDUBASHY_ROLE and SKILL_NAME in selected:
         # A native command, discovered only inside the selected skill. Runtime
@@ -643,10 +691,6 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
 def inspect_projection(workspace: Path, projection: dict, *, runtime="claude-code") -> list[str]:
     drift = []
     expected = projection.get("files", {})
-    if runtime == "claude-code":
-        legacy_role = workspace / ".claude/commands/role.md"
-        if path_has_symlink(legacy_role) or legacy_role.exists():
-            drift.append(".claude/commands/role.md")
     for name, digest in expected.items():
         if file_runtime(name) not in (None, runtime):
             continue
@@ -736,18 +780,6 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
             unmanaged.append(path.name)
     if unmanaged:
         raise DomainError("projection_conflict", "Unknown manually added skills at Qorqut-managed names require reconciliation", details={"skills": unmanaged})
-    # /role is intentionally short. Never replace or shadow an owner's command,
-    # or silently adopt supporting files added to the managed procedure.
-    legacy_role = workspace / ".claude/commands/role.md"
-    if path_has_symlink(legacy_role) or legacy_role.exists():
-        raise DomainError("projection_conflict", "Existing /role command requires reconciliation before installing the role skill")
-    for directory in role_workflow.SKILL_DIRECTORIES:
-        path = workspace / directory
-        if path_has_symlink(path) or (path.exists() and not path.is_dir()):
-            raise DomainError("projection_conflict", "The managed role skill must be a local directory")
-        for child in path.rglob("*"):
-            if child.is_symlink() or child.is_file() and child.relative_to(workspace).as_posix() not in old.get("files", {}):
-                raise DomainError("projection_conflict", "Unmanaged role skill files require reconciliation")
     if not registration and not migrate_legacy:
         for path in (workspace / ".claude/settings.json", workspace / ".claude/settings.local.json", workspace / ".mcp.json", workspace / ".codex/config.toml", workspace / ".codex/hooks.json", workspace / "AGENTS.md"):
             if path.exists():
@@ -806,11 +838,15 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
     for name, body in projection.files.items():
         _write_file(workspace / name, body, private=name.startswith(".qorqut/") or name == ".claude/settings.local.json",
                     executable=name == ".qorqut/agentic")
-    # The first copy of the instructions CLAUDE.md imports, so the first session has them. Not a tracked projection
-    # file: the session hook rewrites it whenever the instructions change.
-    managed_instructions = data["mandatory_context"].get("instructions")
-    if isinstance(managed_instructions, str):
-        _write_file(workspace / STARTUP_INSTRUCTIONS, managed_instructions.encode(), private=True)
+    for name in RETIRED_START_FILES:
+        if not path_has_symlink(workspace / name):
+            safe_io.unlink(workspace / name, missing_ok=True)
+    for name in RETIRED_SKILL_FILES:
+        folder = workspace / name.rpartition("/")[0]
+        if name in old.get("files", {}) and not path_has_symlink(workspace / name):
+            safe_io.unlink(workspace / name, missing_ok=True)
+            if folder.is_dir() and not path_has_symlink(folder) and not any(folder.iterdir()):
+                safe_io.remove_empty_tree(folder)
     _write_file(workspace / ".qorqut/credential", (token + "\n").encode(), private=True)
     ignore = workspace / ".gitignore"
     try:

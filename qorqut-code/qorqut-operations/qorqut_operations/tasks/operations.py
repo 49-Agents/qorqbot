@@ -812,13 +812,21 @@ class TaskOperations:
                    and change.resource.resource_id != identity}
         apply_records(ctx, plan, uow)
         after = events.state(uow, ctx.project_id, identity)
-        self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages])
+        event_id = self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages])
         for child_id, earlier in carried.items():
             later = events.state(uow, ctx.project_id, child_id)
             events.record_change(uow, ctx.project_id, earlier, later, ctx.principal_id)
             if self.on_change is not None:
                 self.on_change(ctx, uow, earlier, later, carried=True)
-        return self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
+        result = self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
+        if plan.operation_name == "tasks_delegate":
+            worker_id = plan.arguments["worker_id"]
+            result["handoff"] = {"worker_id": worker_id, "state": "recorded"}
+            if event_id is not None and uow.connection.execute(
+                    "SELECT 1 FROM inbox_deliveries WHERE event_id=? AND agent_id=? AND required=1",
+                    (event_id, worker_id)).fetchone():
+                result["handoff"].update(state="queued", inbox_event_id=event_id)
+        return result
 
     def announce(self, ctx, uow, plan, before, after, comments):
         """Follows, the thread's system entry and the one event of an operation, derived from the committed difference."""
@@ -840,13 +848,18 @@ class TaskOperations:
             entry = events.record_change(uow, ctx.project_id, before, after, ctx.principal_id)
             written = ([entry] if entry else []) + written
         kinds = events.event_kinds(before, after, commented=bool(comments))
+        event_id = None
         if kinds:
-            events.announce(uow, self.ports.routing, ctx.project_id, row, ctx.principal_id, kinds,
-                            responsibility=bool({"created", "updated", "assignment_changed"} & set(kinds)),
-                            targets=events.assignment_targets(uow, before, after), messages=written,
-                            change=events.change(before, after))
+            targets = events.assignment_targets(uow, before, after)
+            if plan.operation_name == "tasks_delegate":
+                # A revised hand-off to the same worker is still required inbox work.
+                targets.add(plan.arguments["worker_id"])
+            event_id = events.announce(uow, self.ports.routing, ctx.project_id, row, ctx.principal_id, kinds,
+                                       responsibility=bool({"created", "updated", "assignment_changed"} & set(kinds)),
+                                       targets=targets, messages=written, change=events.change(before, after))
         if self.on_change is not None:
             self.on_change(ctx, uow, before, after)
+        return event_id
 
     def reconcile_snoozes(self, uow, *, now=None, limit=500):
         """The host lifecycle's one call: wake every passed snooze generation once, routed through this service's ``Routing`` port."""

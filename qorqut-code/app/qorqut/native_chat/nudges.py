@@ -57,8 +57,8 @@ CLOSED_REASONS = frozenset({"session_closed"})
 # Waiting verdicts that cannot change until the pending set or the binding changes (``coalesced``: every pending authorized event
 # is already announced or possibly announced to this conversation). Any other reason is asked again on the next pass.
 STEADY = frozenset({"coalesced", "offline"})
-RECOVERY_TEXT = ("The session helper has refreshed your instructions. The trusted hook delivers them with this notice. "
-                 "Continue the owner's authorized work using the hook's current status; no startup command or status reply is needed.")
+RECOVERY_TEXT = ("The session helper has recovered. Your instructions are unchanged for this conversation. "
+                 "Continue the owner's authorized work; no startup command or status reply is needed.")
 RECOVERY_KIND = "bootstrap_recovery"
 # The only failures that end a whole pass: this process is not the authority, or writes are closed.
 PASS_STOPPERS = frozenset({"authority_invalid", "maintenance"})

@@ -154,7 +154,7 @@ class RenameCompatibilityTests(unittest.TestCase):
                 source = SimpleNamespace(id='host')
                 supplier = object()
                 inv.sources['roles'] = supplier
-                path = f'app/{host}/agents/skills/role/SKILL.md'
+                path = f'app/{host}/agents/skills/cleanup/SKILL.md'
                 self.assertEqual(inv.supplier(source, path),
                     (supplier, 'operations/source-instructions/host/' + path))
                 self.assertIn(path, inv.alias_paths('host', f'app/{host}/agents/skills'))
@@ -166,7 +166,7 @@ class RenameCompatibilityTests(unittest.TestCase):
         from qorqut.agentic.view import HostAgenticView
         from qorqut.agentic.support import digest
         for host in ('bazarlyk', 'qorqut'):
-            path = f'app/{host}/agents/skills/role/SKILL.md'
+            path = f'app/{host}/agents/skills/cleanup/SKILL.md'
             target = 'operations/source-instructions/host/' + path
             sources = [{'id': 'host', 'enabled': True}, {'id': 'roles', 'enabled': True}]
             inventory = {'schema_version': 2, 'coverage': {'complete': True},
@@ -180,7 +180,7 @@ class RenameCompatibilityTests(unittest.TestCase):
                     'sha256': digest(b'fixture'), 'enabled': True, 'template': False,
                     'native_source': {'source_id': 'host', 'path': path}}]}
             HostAgenticView(None, inventory)
-            inventory['assets'][0]['native_source']['path'] = path.replace('role/', 'unknown/')
+            inventory['assets'][0]['native_source']['path'] = path.replace('cleanup/', 'unknown/')
             with self.assertRaisesRegex(DomainError, 'Invalid instruction source alias'):
                 HostAgenticView(None, inventory)
 

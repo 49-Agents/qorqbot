@@ -48,10 +48,9 @@ worker, or broaden grants.
 Durable dispatch is available only when all runtime gates are satisfied:
 Ordubashy role version 1.34.0 or later, the explicit
 `manage_delegated_assignments` capability, a prepared registration with durable
-dispatch enabled, and a compatible Codex CLI 0.155.x runtime attached to
-the parent agent's trusted inbox watcher. A source branch or queued assignment does not
-prove these gates are active; inspect the returned assignment state and runtime
-reason. Unsupported or unprepared runtimes leave work queued. The child gets a
+dispatch enabled, and a live parent binding in Codex or Claude Code. The runtime checks
+for JSON events, resume, isolated configuration and scoped MCP. Inspect the returned
+assignment state and runtime reason: unsupported or unprepared runtimes leave work queued. The child gets a
 separate generation-bound registration and only the required Qorqut MCP
 connection; it does not start a watcher, own the parent agent's inbox, or spawn nested
 helpers.

@@ -45,6 +45,19 @@ def row_for(uow, table, project, identity, sources=None):
     return dict(row) if row else None
 
 
+def acknowledgement_note(uow, signoff_id):
+    """The note id the owner submitted with a read-and-acknowledge response (None when blank), or False when the Signoff
+    is not one that was answered as an acknowledgement."""
+    row = uow.connection.execute('SELECT preview_json,decision_json FROM signoffs WHERE id=?', (signoff_id,)).fetchone()
+    if row is None:
+        return False
+    form = (_json(row['preview_json']) or {}).get('input') or {}
+    decision = _json(row['decision_json']) or {}
+    if form.get('kind') != 'acknowledge' or decision.get('kind') != 'respond':
+        return False
+    return decision.get('message_id')
+
+
 def _json(value):
     return json.loads(value) if isinstance(value, str) else value
 
@@ -274,6 +287,12 @@ class EventFinalizer:
             if not active: continue
             title = self.host.presentation_summary(record) or source_summary(record, table)
             visibility = {k: record[k] for k in ('kind', 'owning_agent_id', 'path') if k in record}
+            if table == 'signoffs' and 'response_submitted' in change['types']:
+                note = acknowledgement_note(uow, identity)
+                if note is not False:
+                    # The owner's comment that came with a read-and-acknowledge response (None for a blank one), recorded
+                    # when the event is created so clearing the event can require that it was read.
+                    visibility['response_note_id'] = note
             # The decision already communicates a combined closing message; one
             # existing response event remains sufficient for consumers.
             event_types = change['types']

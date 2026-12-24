@@ -7,7 +7,7 @@ import yaml
 
 from qorqut.bootstrap import qorqbot_guide
 from qorqut_agentic.behavior.instructions import ALWAYS_SKILLS
-from qorqut.bootstrap.preparation import OWNER_START, managed_skill_file
+from qorqut.bootstrap.preparation import managed_skill_file
 
 
 class QorqbotGuideTest(unittest.TestCase):
@@ -19,13 +19,14 @@ class QorqbotGuideTest(unittest.TestCase):
         self.assertTrue(front["description"])
         self.assertTrue(all(managed_skill_file(name) for name in files))
 
-    def test_ordubashy_loads_it_and_agents_are_pointed_to_it(self):
-        self.assertIn(qorqbot_guide.SKILL_NAME, ALWAYS_SKILLS)
-        self.assertIn(qorqbot_guide.SKILL_NAME, OWNER_START)
+    def test_ordubashy_can_open_it_on_demand(self):
+        self.assertNotIn(qorqbot_guide.SKILL_NAME, ALWAYS_SKILLS)
 
     def test_it_never_tells_the_owner_to_use_role_commands(self):
         text = qorqbot_guide.SKILL
-        self.assertIn("Never tell the owner to open a terminal window on their computer, `cd` into an agent folder, or type `/role`", text)
+        self.assertIn("Never tell the owner to open a terminal window on their computer or `cd` into an agent folder.", text)
+        self.assertNotIn("/role", text)
+        self.assertNotIn("$role", text)
         self.assertIn("With managed sessions the owner types no command at all", text)
         self.assertIn("with Terminals the only command is `claude`, typed in\nthe agent's own Terminal in the dashboard", text)
         self.assertNotIn("qorqut-role-qorqbot-guide", text)
@@ -34,7 +35,8 @@ class QorqbotGuideTest(unittest.TestCase):
         text = qorqbot_guide.SKILL
         for phrase in ("Qorqbot downloads Claude Code and Codex itself", "**Settings > Model/Provider**", "closes after 15 idle minutes",
                        "**End session**", "stays off until the owner", "**How agents run**", "**Managed sessions (recommended)**",
-                       "**Terminals (legacy)**", "the default", "Only the owner can switch", "tmux", "Claude Code agents only",
+                       "**Terminals (legacy)**", "the default", "under the current settings permissions", "tmux",
+                       "Claude Code roster",
                        "conversations carry over", "`managed: true`", "nothing starts it by itself",
                        "until the owner opens that Terminal and runs `claude` there"):
             self.assertIn(phrase, text)
@@ -42,13 +44,22 @@ class QorqbotGuideTest(unittest.TestCase):
                      "Qorqbot starts every agent itself", "starts and runs itself"):
             self.assertNotIn(gone, text)
 
+    def test_it_matches_the_dashboard_and_default_project_policy(self):
+        flat = " ".join(qorqbot_guide.SKILL.split())
+        for current in ("**Model/Provider**", "Choose **Day** or **Week**", "appear in **Testing mode**",
+                        "Follow any Signoff the policy requires",
+                        "company name for work", "product-email preference"):
+            self.assertIn(current, flat)
+        for stale in ("**Todo**", "3-day", "**Add event**", "**My calendars**", "asks for a Signoff before anything is created"):
+            self.assertNotIn(stale, flat)
+
     def test_it_says_google_is_connected_by_ordubashy_and_not_from_settings(self):
         flat = " ".join(qorqbot_guide.SKILL.split())
         self.assertIn("each with its status: OpenRouter, treg, WhatsApp, Google and Slack", flat)
         self.assertIn("**Google** connects the owner's Gmail and Google Calendar to Qorqbot", flat)
         self.assertIn("`google_setup` (`status`, then the owner's one approval with `google_setup_start`)", flat)
         self.assertIn("no Connect button, because set-up is Ordubashy's job", flat)
-        self.assertIn("Ask Ordubashy to set it up: he asks the owner once for approval", flat)
+        self.assertIn("ask Ordubashy to set it up: he asks the owner once for approval", flat)
         # Drive is not part of the Google connection yet: it stays on the browser path.
         self.assertIn("Google Drive and Notion are used through the agent browser", flat)
         for stale in ("It cannot be connected from Settings",

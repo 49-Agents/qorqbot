@@ -1,10 +1,15 @@
 ---
 name: qorqut-role-project-tables
 description: Create and maintain project-shared tables, and transform original CSV or spreadsheet uploads into structured records.
-read_for: Project tables, creating or changing one, or loading a spreadsheet into one (`tables_*`)
+read_for: Global or project tables, CRM records, target lists and spreadsheet imports (`tables_*`, `crm_*`)
 ---
 
 # Project Tables
+
+For tables outside projects, Ordubashy uses explicit `scope=global`. The owner's Signoff
+is required for any archive, including `archived: true` on create or update. An already
+archived table needs no action. Read current state before a write and follow the effective
+policy for project tables. Keep private owner conversations out of the team table thread.
 
 Tables are shared records, not private agent notes. Search `tables_list` before
 creating another CRM, tracker or dataset. Read

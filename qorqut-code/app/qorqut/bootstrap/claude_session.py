@@ -14,47 +14,17 @@ from typing import Callable
 from qorqut.catalog.packages import content_hash
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
-from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, STARTUP_INSTRUCTIONS, BootstrapClient,
-                     load_registration, path_has_symlink, write_json_private, write_text_private)
+from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient, load_registration, path_has_symlink,
+                     write_json_private, write_text_private)
 from .transcript_snapshot import run as snapshot_transcript
 from .environment import bootstrap_environment_context
-from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, BOOTSTRAP_BUDGET, EXTENSION_REST_FILE,
-                                                  FIRST_CONVERSATION_SKILLS, from_prepared, bootstrap_failure,
-                                                  extension_notes, render_skill_discovery)
+from qorqut_agentic.behavior.instructions import (BOOTSTRAP_BUDGET, EXTENSION_REST_FILE, FIRST_CONVERSATION_SKILLS,
+                                                  from_prepared, bootstrap_failure, extension_notes, render_skills)
 
 LIFECYCLE_EVENTS = frozenset({"startup", "resume", "clear", "compact", "fork"})
 
 # Claude Code saves hook output longer than 10,000 characters to a file and shows the model only its first 2,000.
 CLAUDE_HOOK_LIMIT = 9_500
-STARTUP_CONTEXT = ".qorqut/startup-context.md"
-STARTUP_SKILLS = ".qorqut/startup-skills.md"
-# FIRST_CONVERSATION_SKILLS (instructions.py) are loaded with the always-loaded skills while the owner is new; the
-# skill-read gate in the activity hook reads the same constant from the prepared copy of that module.
-# A prompt's short operational reminder stays in the hook output; anything longer is the always-loaded skill text.
-INLINE_SKILLS_LIMIT = 1_000
-INSTRUCTIONS_CHANGED = (f"Your managed instructions changed after this session loaded them. Read {STARTUP_INSTRUCTIONS} "
-                        "in full before acting; it replaces the copy in your project instructions.")
-CONTEXT_IN_FILE = ("This session's startup context ({lines} lines: your identity, projects, Context Home, open work, "
-                   f"environment and the guides for your tools) is in {STARTUP_CONTEXT}. Before acting, read the whole "
-                   "file with one Read call and no limit or offset; a partial read leaves out rules you must follow.")
-# The always-loaded skills are far longer than the rest and used to come first in the one file, so a single read
-# stopped before the identity, projects, Context Home and saved handoff. They now have their own file.
-SKILLS_IN_FILE = ("Your always-loaded skills ({lines} lines) are in " + STARTUP_SKILLS + ". Read that file to its end "
-                  "as well, continuing with offset when one Read call does not return all of it.")
-
-
-def keep_instructions(workspace: Path, rules: str) -> str:
-    """Write the managed instructions where CLAUDE.md imports them. Claude Code loaded that file before this hook ran,
-    so when it held anything else, return the notice that tells the model to read the current copy."""
-    path = workspace / STARTUP_INSTRUCTIONS
-    try:
-        loaded = path.read_text() if not path_has_symlink(path) and path.is_file() else None
-    except (OSError, UnicodeDecodeError):
-        loaded = None
-    if loaded == rules:
-        return ""
-    write_text_private(path, rules)
-    return INSTRUCTIONS_CHANGED
 
 
 def extension_texts(response, point, own, limit, instructions, workspace, client):
@@ -125,6 +95,15 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     if not isinstance(session_id, str) or not 1 <= len(session_id) <= 200:
         raise DomainError("invalid_session", "Claude did not provide a valid session identifier")
     registration = load_registration(registration_path)
+    from . import compaction_opening
+    workspace = Path(registration["workspace"])
+    try:
+        opening = (compaction_opening.pending(workspace, session_id, hook.get("prompt"))
+                   if event == "UserPromptSubmit" and registration.get("runtime_mode") != "terminal" else None)
+    except (OSError, ValueError, KeyError, TypeError):
+        opening = False
+    if opening is False:
+        return {"decision": "block", "reason": compaction_opening.WAIT}, None, None
     if runtime not in {"claude-code", "codex"}:
         raise DomainError("unsupported_runtime", "Unsupported agent CLI")
     receipt_path = Path(registration["workspace"]) / ".qorqut/delivery" / (hashlib.sha256(session_id.encode()).hexdigest() + ".json")
@@ -181,25 +160,29 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     if not isinstance(config_id, str) or len(config_id) > 100:
         raise DomainError("bootstrap_unavailable", "Bootstrap omitted its configuration digest")
     instructions = from_prepared(registration_path)
+    # What the hook itself says at a start is what exists only for this session: the inbox binding's outcome, the session id,
+    # the environment names and, while the owner is new, the first-conversation line with its skill. The rules, the context
+    # and the always-loaded skills are in AGENTS.md, written at preparation.
     setup = ""
     consumer = response.get("inbox_consumer_id")
     if consumer is not None and consumer != str(uuid.UUID(session_id)):
         raise DomainError("invalid_bootstrap", "Inbox consumer does not match this session")
     if binding_error:
         setup = 'Inbox notices are paused: ' + binding_error + '. Pending events remain available through your MCP inbox tools.'
-    elif response.get("inbox_available"):
-        note = response.get("inbox_session_note")
-        if not isinstance(note, str) or not note.strip() or len(note) > MAX_CONTEXT_CHARACTERS:
-            raise DomainError("invalid_bootstrap", "Managed inbox session guidance is missing or exceeds its character budget")
-        setup = note
     if response.get('activity_available'):
         setup += instructions.render("startup-session", SESSION_ID=session_id)
-    reminder = instructions.render("response-style-reminder").strip() if event == "UserPromptSubmit" else ""
+    is_prompt = event == "UserPromptSubmit"
+    coordinator = registration.get("operational_intake_enabled")
+    extensions = response.get("extension_hooks")
+    owner_extension = isinstance(extensions, dict) and bool(extensions.get("owner_message"))
+    owner_turn = is_prompt and (coordinator or owner_extension) and message_turn(hook, workspace, runtime)
+    # Older clients can omit the prompt field. Keep the previous reminder when its origin is unknown.
+    remind = is_prompt and (not coordinator or "prompt" not in hook or owner_turn)
+    reminder = instructions.render("response-style-reminder").strip() if remind else ""
     if len(reminder) > 1000:
         raise DomainError("invalid_bootstrap", "Response style reminder exceeds its character budget")
-    if event == "UserPromptSubmit" and response.get("context_reads_available") is True:
-        # Sent on every prompt, to every agent that has the Context read tools. A prepared snapshot from before this
-        # message existed simply has no such reminder.
+    if remind and response.get("context_reads_available") is True:
+        # A prepared snapshot from before this message existed has no such reminder.
         try:
             lookup = instructions.render("context-lookup-reminder").strip()
         except KeyError:
@@ -207,103 +190,49 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         if len(lookup) > 1000:
             raise DomainError("invalid_bootstrap", "Context lookup reminder exceeds its character budget")
         reminder = "\n\n".join(filter(None, (lookup, reminder)))
-    reminder_size = len(reminder) + 2 if reminder else 0
-    # Ordubashy's FIRST CONVERSATION line goes first: a CLI may show the model only the start of a long startup context.
+    # Ordubashy's FIRST CONVERSATION line goes first at a start and with each prompt while the owner is new; the operational-
+    # intake reminder goes with each owner prompt.
     first = response.get('first_conversation')
     first = first.strip() if isinstance(first, str) and len(first) <= 1000 else ''
-    skills, loaded = '', ()
-    if registration.get('operational_intake_enabled'):
-        loaded = (*ALWAYS_SKILLS, *(FIRST_CONVERSATION_SKILLS if first else ()))
-        from .always_skills import handle as skills_hook
-        extra = FIRST_CONVERSATION_SKILLS if first else ()
-        skills = skills_hook(hook, registration_path, runtime, force=recovering, extra=extra).get('hookSpecificOutput', {}).get('additionalContext', '')
-    workspace = Path(registration["workspace"])
+    intake = instructions.render("operational-intake") if coordinator and remind else ''
     hook_limit = CLAUDE_HOOK_LIMIT if runtime == "claude-code" else BOOTSTRAP_BUDGET
-    # Only an answer that carries owner-message texts makes the hook look at the prompt.
-    message = (event == "UserPromptSubmit" and isinstance(response.get("extension_hooks"), dict)
-               and bool(response["extension_hooks"].get("owner_message")) and message_turn(hook, workspace, runtime))
-    if event == "UserPromptSubmit" and last_id == config_id and not response.get("refresh_required") and not recovering:
-        prompt_context = '\n\n'.join(filter(None, (first, skills, reminder)))
+    message = owner_turn and owner_extension
+    context = response.get("mandatory_context")
+    if isinstance(context, dict):
+        context = context.get("rendered")
+    changed = last_id != config_id or bool(response.get("refresh_required")) or recovering
+    configuration_hash = None
+    if not is_prompt or changed:
+        # The session is recorded as having this configuration. A changed one is not delivered again mid-conversation: its
+        # rules, context and skills reach the next conversation through AGENTS.md.
+        if not isinstance(context, str) or not context.strip() or len(context) > MAX_CONTEXT_CHARACTERS:
+            raise DomainError("invalid_bootstrap", "Mandatory bootstrap is missing or exceeds its character budget")
+        configuration_hash = content_hash(context.encode())
+    if is_prompt:
+        prompt_context = '\n\n'.join(filter(None, (first, intake, reminder)))
         if len(prompt_context) > BOOTSTRAP_BUDGET:
             raise DomainError("invalid_bootstrap", "Combined bootstrap exceeds its character budget")
         if message:
-            prompt_context = extension_texts(response, "owner_message", prompt_context, hook_limit, instructions,
-                                             workspace, client)
-        return ({"hookSpecificOutput": {"hookEventName": event, "additionalContext": prompt_context}} if prompt_context else {}), None, client
-    context = response.get("mandatory_context")
-    rules = facts = None
-    if isinstance(context, dict):
-        rules, facts = context.get('instructions'), context.get('context')
-        context = context.get("rendered")
-    if not isinstance(context, str) or not context.strip() or len(context) > MAX_CONTEXT_CHARACTERS:
-        raise DomainError("invalid_bootstrap", "Mandatory bootstrap is missing or exceeds its character budget")
-    configuration_hash = content_hash(context.encode())
-    notice = ""
-    if isinstance(rules, str) and isinstance(facts, str):
-        if runtime == "claude-code":
-            # Claude Code reads the instructions through CLAUDE.md's import of STARTUP_INSTRUCTIONS.
-            notice, rules = keep_instructions(workspace, rules), ""
-        lead, rest = (first, notice, rules), (setup, facts)
+            prompt_context = extension_texts(response, "owner_message", prompt_context, hook_limit, instructions, workspace, client)
+        if opening:
+            client.compaction_opening = opening
+        output = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": prompt_context}} if prompt_context else {}
     else:
-        lead, rest = (first,), (setup, context)
-    # The skills this start does not load in full, each with the work it must be read before. Only a fresh start
-    # carries it (a prompt whose context is unchanged sends none), so it is never delivered twice in one start.
-    try:
-        discovery = render_skill_discovery(instructions, workspace, runtime, loaded=loaded)
-    except KeyError:
-        discovery = ''  # A prepared snapshot from before these messages existed has nothing to render them with.
-    context = '\n\n'.join(filter(None, (*lead, skills, discovery, *rest)))
-    without_skills, assembled = '\n\n'.join(filter(None, (*lead, *rest))), len(context)
-    briefing = response.get("work_briefing", {}).get("rendered", "")
-    if not isinstance(briefing, str):
-        raise DomainError("invalid_bootstrap", "Work briefing must be text")
-    if (response.get('work_briefing', {}).get('compact')
-            and len(context) + len(briefing) + reminder_size + 2 > BOOTSTRAP_BUDGET):
-        # Preserve mandatory rules and runtime consumer binding in full. The briefing
-        # is an optional projection and remains available through its scoped tool.
-        briefing = ''
-    if briefing:
-        context += "\n\n" + briefing
-    inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions,
-        max_chars=min(2400, BOOTSTRAP_BUDGET - len(context) - reminder_size - 2))
-    if inventory:
-        context += "\n\n" + inventory
-    if event == "SessionStart":
-        # The start texts of the agent's extensions follow Qorqbot's own start context; on Claude Code they go into the
-        # startup file with it when the whole is too long to show.
-        context = extension_texts(response, "start", context, BOOTSTRAP_BUDGET - reminder_size, instructions, workspace,
-                                  client)
-    if reminder:
-        context += "\n\n" + reminder
-    if len(context) > BOOTSTRAP_BUDGET:
-        raise DomainError("invalid_bootstrap", "Combined bootstrap exceeds its character budget")
-    if runtime == "claude-code" and len(context) > CLAUDE_HOOK_LIMIT:
-        # Too long for Claude Code to show: the whole context goes to a file, and the lines that must be read now stay.
-        # The briefing, environment and reminder were appended after the assembled part; they stay with the context.
-        body, inline, pointer = without_skills + context[assembled:], "", ""
-        if len(skills) > INLINE_SKILLS_LIMIT:
-            write_text_private(workspace / STARTUP_SKILLS, skills)
-            pointer = SKILLS_IN_FILE.format(lines=skills.count('\n') + 1)
-        else:
-            inline = skills
-        def shown(inline, body):
-            return '\n\n'.join(filter(None, (first, notice, inline, setup,
-                                              CONTEXT_IN_FILE.format(lines=body.count('\n') + 1), pointer, reminder)))
-        candidate = shown('\n\n'.join(filter(None, (inline, discovery))), body)
-        if discovery and len(candidate) > CLAUDE_HOOK_LIMIT:
-            # Inline it would push the hook output past what Claude Code shows. It leads the file the agent reads whole.
-            body = discovery + '\n\n' + body
-            candidate = shown(inline, body)
-        write_text_private(workspace / STARTUP_CONTEXT, body)
-        context = candidate
-    if message:
-        context = extension_texts(response, "owner_message", context, hook_limit, instructions, workspace, client)
-    output = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
-    if event == "SessionStart" and runtime == "claude-code":
-        output["hookSpecificOutput"]["reloadSkills"] = bool(response.get("reload_skills", True))
+        # While the owner is new, the get-set-up skill is loaded with the line, as it always was.
+        skill = render_skills(instructions, workspace, runtime, names=FIRST_CONVERSATION_SKILLS) if coordinator and first else ''
+        inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions, max_chars=2400)
+        context = '\n\n'.join(filter(None, (first, skill, setup, inventory)))
+        # The start texts of the agent's extensions follow Qorqbot's own: what does not fit the hook's room goes to a file.
+        context = extension_texts(response, "start", context, hook_limit, instructions, workspace, client)
+        if len(context) > BOOTSTRAP_BUDGET:
+            raise DomainError("invalid_bootstrap", "Combined bootstrap exceeds its character budget")
+        output = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        if runtime == "claude-code":
+            output["hookSpecificOutput"]["reloadSkills"] = bool(response.get("reload_skills", True))
+    if is_prompt and not changed:
+        return output, None, client
     receipt = {"registration_id": registration["registration_id"], "session_id": session_id,
                "effective_config_id": config_id, "bundle_hash": configuration_hash,
-               "briefing_hash": content_hash(briefing.encode()) if briefing else None,
                "event": lifecycle, "emitted_at": utc_now(), "receipt_path": str(receipt_path)}
     return output, receipt, client
 
@@ -318,6 +247,10 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
 
     try:
         output, receipt, client = handle_hook(hook, registration_path, runtime=runtime, client_factory=client_factory)
+        if output.get("decision") == "block":
+            stream.write(json.dumps(output, separators=(",", ":")) + "\n")
+            stream.flush()
+            return 0
         native = getattr(client,'native',None)
         if native:
             from .handoff import read as read_state, same
@@ -333,8 +266,25 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
                     from_prepared(registration_path).render("startup-recovered")).strip()
         except (OSError, ValueError, DomainError):
             pass
-        stream.write(json.dumps(output, separators=(",", ":")) + "\n")
-        stream.flush()
+        prepared_output = json.dumps(output, separators=(",", ":")) + "\n"
+        opening = getattr(client, "compaction_opening", None)
+        if opening:
+            from . import compaction_opening
+            if not compaction_opening.release(registration["workspace"], opening, hook["session_id"]):
+                raise DomainError("compaction_opening_changed", "The prepared compaction opening changed before it was admitted")
+        try:
+            stream.write(prepared_output)
+            stream.flush()
+        except OSError:
+            if not opening:
+                raise
+            diagnostics.write("Qorqut could not confirm publication of the admitted compaction opening.\n")
+            return 1
+        if opening:
+            try:
+                compaction_opening.publish(registration["workspace"], opening["handoff"], hook["session_id"])
+            except (OSError, ValueError):
+                diagnostics.write("The opening was emitted; its publication receipt could not be saved.\n")
         try:
             from .recovery import clear
             if episode:
@@ -410,7 +360,16 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
         except (OSError, ValueError, DomainError):
             diagnostics.write('Preparation recovery state could not be recorded.\n')
         diagnostics.write(reason + "\n")
-        if hook.get("hook_event_name") == "UserPromptSubmit" and denial:
+        replacement = False
+        if (hook.get("hook_event_name") == "UserPromptSubmit" and registration
+                and registration.get("runtime_mode") != "terminal"):
+            from . import compaction_opening
+            try:
+                replacement = compaction_opening.pending(registration["workspace"], hook.get("session_id"),
+                                                         hook.get("prompt")) is not None
+            except (OSError, ValueError, KeyError, TypeError):
+                replacement = True
+        if hook.get("hook_event_name") == "UserPromptSubmit" and (denial or replacement):
             result = {"decision": "block", "reason": reason}
         else:
             result = {"hookSpecificOutput": {"hookEventName": hook.get("hook_event_name", "SessionStart"), "additionalContext": reason}}

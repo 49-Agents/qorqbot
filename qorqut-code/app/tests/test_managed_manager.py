@@ -345,7 +345,9 @@ class EnsureOpen(ManagerFixture):
         self.assertEqual(state_dir, self.paths.runtime / "managed-agents" / AGENT)
         self.assertEqual((spec["agent_id"], spec["folder"], spec["executable"]), (AGENT, str(self.workspace), str(self.cli)))
         self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
-        self.assertEqual((spec["resume_session_id"], spec["send_role"], spec["idle_seconds"]), (None, "/role", 900))
+        self.assertEqual((spec["resume_session_id"], spec["idle_seconds"]), (None, 900))
+        self.assertNotIn("send_role", spec, "the host is sent no first message of Qorqbot's own")
+        self.assertNotIn("role_pending", opened)
         self.assertEqual(spec["env"]["SECRET_ROLE_KEY"], "s3cret-value", "the environment goes to the launcher's private launch file")
         self.assertNotIn("s3cret-value", json.dumps(spec["args"]), "and never into an argument")
         self.assertLessEqual(timeout, 30)
@@ -364,12 +366,20 @@ class EnsureOpen(ManagerFixture):
             self.assertEqual(self.launcher.started[-1][1]["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
         self.assertEqual(asked, [AGENT] * 3)
 
-    def test_the_resumed_conversation_is_not_sent_the_role_again(self):
+    def test_the_resumed_conversation_is_started_on_its_own_id(self):
         self.resume = SESSION
         opened = self.manager.ensure_open(PROFILE, 30)
         spec = self.launcher.started[0][1]
-        self.assertEqual((spec["resume_session_id"], spec["send_role"]), (SESSION, False))
+        self.assertEqual(spec["resume_session_id"], SESSION)
+        self.assertNotIn("send_role", spec)
         self.assertEqual(opened["session_id"], SESSION)
+
+    def test_a_resumed_conversation_is_prepared_before_its_client_starts_as_a_fresh_one_is(self):
+        # AGENTS.md is written by preparation, so a resumed conversation reads the start file prepared just now.
+        self.resume = SESSION
+        self.manager.ensure_open(PROFILE, 30)
+        self.assertEqual(self.prepared, [AGENT])
+        self.assertEqual(self.launcher.started[0][1]["resume_session_id"], SESSION)
 
     def test_a_conversation_that_did_not_resume_is_never_replaced_by_a_fresh_one(self):
         self.resume = "44444444-4444-4444-8444-444444444444"
@@ -477,7 +487,8 @@ class Resume(ManagerFixture):
         manager = self.manager_for(self.chosen(), {"transcript_path": str(transcript), "receipt_id": "r", "captured_length": 5})
         opened = self.open(manager)
         spec = self.launcher.started[0][1]
-        self.assertEqual((spec["resume_session_id"], spec["send_role"], opened["role_pending"]), (SESSION, False, False))
+        self.assertEqual(spec["resume_session_id"], SESSION)
+        self.assertNotIn("role_pending", opened)
 
     def test_a_missing_transcript_that_had_content_is_refused_and_nothing_prepared_or_started(self):
         manager = self.manager_for(self.chosen(), {"transcript_path": str(self.base / "gone.jsonl"), "receipt_id": "r", "captured_length": 5})
@@ -492,7 +503,8 @@ class Resume(ManagerFixture):
         manager = self.manager_for(self.chosen(), {"transcript_path": str(self.base / "gone.jsonl"), "receipt_id": "r", "captured_length": 5})
         opened = self.open(manager, new_conversation=True)
         spec = self.launcher.started[0][1]
-        self.assertEqual((spec["resume_session_id"], spec["send_role"], opened["role_pending"]), (None, "/role", True))
+        self.assertEqual(spec["resume_session_id"], None)
+        self.assertNotIn("role_pending", opened)
 
     def test_a_selection_with_nothing_recorded_a_foreign_provider_or_no_selection_starts_fresh_without_a_refusal(self):
         for chosen, capture in ((self.chosen(), {"transcript_path": None, "receipt_id": None, "captured_length": 0}),

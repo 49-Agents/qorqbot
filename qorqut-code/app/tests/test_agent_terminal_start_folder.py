@@ -20,7 +20,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut import agent_trust
-from qorqut.managed_runtime import mode
+from qorqut.managed_runtime import clients, mode
 from qorqut.agents import roles
 from qorqut.transport.agent_terminal_control import AgentTerminalBackend, DEV_ROLE
 
@@ -75,7 +75,7 @@ class Fixture(unittest.TestCase):
 
     def backend(self, snapshots, cwds, *, row=None, workspace=None):
         """A backend whose successive ``snapshot`` calls return ``snapshots`` (the first is the one the action was authorized
-        against, then the check just before dispatch, then the one after the role prompt; the last repeats; an exception
+        against, then the check just before dispatch, then the one after the first message; the last repeats; an exception
         is raised) and whose just-opened pane is the first of them. The foreground shell is in ``cwds``, one entry per
         ``process_info.cwd`` call (a path, or an exception to raise; the last repeating)."""
         workspace = workspace or self.workspace
@@ -133,10 +133,10 @@ class StartFolderTest(Fixture):
     def test_a_terminal_in_the_agent_root_starts_and_records_trust(self):
         backend = self.backend([SHELL, SHELL, CLIENT], [self.workspace])
         message = self.start(backend)
-        self.assertIn("/role submitted", message)
+        self.assertIn("first message submitted", message)
         self.assertTrue(self.trust_written())
         self.assertIn(("send-keys", "-t", "%1", "C-u"), self.broker.tmux_calls)
-        self.assertEqual(self.broker.typed, ["QORQBOT_ROLE_SENT=1 claude", "/role"])
+        self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
         self.assertEqual(self.resumed, [("ordubashy", None)])
         self.assertEqual(self.opened, ["ordubashy"])
         # Observed before trust is recorded and again at the last moment.
@@ -147,8 +147,8 @@ class StartFolderTest(Fixture):
             with self.subTest(name):
                 self.broker, self.cwd_calls = Broker(), []
                 backend = self.backend([SHELL, SHELL, CLIENT], [here], workspace=workspace)
-                self.assertIn("/role submitted", self.start(backend))
-                self.assertEqual(self.broker.typed, ["QORQBOT_ROLE_SENT=1 claude", "/role"])
+                self.assertIn("first message submitted", self.start(backend))
+                self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
 
     def test_a_selected_conversation_is_resumed_only_after_the_checks_and_nothing_else_is_typed(self):
         self.resume_result = "Claude resume of the selected conversation submitted"

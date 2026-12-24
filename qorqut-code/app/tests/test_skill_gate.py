@@ -6,13 +6,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from qorqut_agentic.behavior import instructions as policy
 from qorqut_agentic.behavior.instructions import from_catalog, skill_front_matter
 from qorqut.bootstrap import activity_hook as hook
-from qorqut.bootstrap import claude_session, qorqbot_guide
+from qorqut.bootstrap import preparation, qorqbot_guide
 
 from test_preparation_modes import Fixture as PreparationFixture
 
@@ -21,7 +23,6 @@ DEFAULTS = ROOT / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
 INSTRUCTIONS = DEFAULTS / "operations/runtime-instructions"
 SKILLS = DEFAULTS / "operations/imported-role-skills/native/skills"
 HOST = DEFAULTS / "operations/source-instructions/host/app"
-ROLE = HOST / "qorqut/agents/skills/role/SKILL.md"
 BROWSER = SKILLS / "managed-browser-control/SKILL.md"
 REMINDERS = SKILLS / "reminders/SKILL.md"
 PERSONAL = SKILLS / "personal-record/SKILL.md"
@@ -101,7 +102,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(policy.skill_gate_tools(None), ())
 
     def test_map_comes_from_the_installed_skills_the_section_lists(self):
-        space = Workspace(self).install(BROWSER, REMINDERS, PERSONAL, ROLE,
+        space = Workspace(self).install(BROWSER, REMINDERS, PERSONAL,
                                         skill("qorqut-plain", "Plain work, no tool named"),
                                         skill("qorqut-described", None, "Read for `browser_turn` in the description."))
         found = policy.skill_gate_map(space.root, "claude-code")
@@ -110,7 +111,6 @@ class MapTests(unittest.TestCase):
             ("personal_get", "qorqut-role-personal-record"), ("personal_set", "qorqut-role-personal-record")]))
         listed = {name for name, _ in policy.discovery_entries(space.root, "claude-code")}
         self.assertTrue({name for _, name in found} <= listed)
-        self.assertNotIn("role", listed)
 
     def test_loaded_skills_are_left_out(self):
         space = Workspace(self).install(BROWSER, OWNER_INPUT, GET_SET_UP)
@@ -121,8 +121,22 @@ class MapTests(unittest.TestCase):
         ordubashy = {name for _, name in policy.skill_gate_map(space.root, "claude-code", loaded)}
         self.assertEqual(ordubashy, {"qorqut-role-browser-control"})
 
-    def test_the_session_uses_the_same_first_conversation_constant(self):
-        self.assertIs(claude_session.FIRST_CONVERSATION_SKILLS, policy.FIRST_CONVERSATION_SKILLS)
+    def test_the_start_file_leaves_out_of_its_list_the_skills_the_gate_treats_as_loaded(self):
+        loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS)
+        files = {f".claude/skills/{name}/SKILL.md":
+                 f"---\nname: {name}\ndescription: Work.\nread_for: Work of {name}\n---\nBody of {name}\n".encode()
+                 for name in (*loaded, "qorqut-role-browser-control")}
+        resolver = SimpleNamespace(management=SimpleNamespace(first_conversation=lambda principal: "FIRST"))
+        parts = preparation.start_parts(resolver, {"agent_id": str(uuid4()), "mandatory_context": {}}, catalog(), files,
+                                        always_skills=True, inbox_available=False)
+        # The start file loads the always-loaded skills; the start hook loads the first-conversation one, with its line.
+        for name in policy.ALWAYS_SKILLS:
+            self.assertIn(f'<skill name="{name}"', parts["skills"])
+        self.assertNotIn("qorqut-role-get-set-up", parts["skills"])
+        self.assertNotIn("qorqut-role-browser-control", parts["skills"])
+        self.assertIn("read qorqut-role-browser-control.", parts["discovery"])
+        for name in loaded:
+            self.assertNotIn(f"read {name}.", parts["discovery"])
 
 
 class GateTests(unittest.TestCase):

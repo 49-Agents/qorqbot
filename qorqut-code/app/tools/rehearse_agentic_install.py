@@ -112,7 +112,7 @@ def run(prepared, scratch):
         check(max(first_resolution, subsequent_resolution) < 15, "Context resolution exceeds the existing native request budget")
         check(before["mandatory_context"]["rendered"].count("## Agentic Toolkit") == 1, "Duplicate toolkit context")
         # Both a directly modified procedural skill and a new package are immediately visible.
-        skill_path = "packages/imported-host-builtins/native/app/qorqut/agents/skills/role/SKILL.md"
+        skill_path = "packages/imported-host-builtins/native/app/qorqut/agents/skills/cleanup/SKILL.md"
         edited(layer, skill_path, (layer.root / skill_path).read_text() + "\nSynthetic new direct rule.\n", manager.id)
         fresh = runtime.resolver.resolve_agent_config(manager).to_dict()
         check(fresh["effective_config_id"] != before["effective_config_id"], "Saved skill not reflected in next resolution")
@@ -132,7 +132,7 @@ def run(prepared, scratch):
         edited(layer, skill_path, (layer.root / skill_path).read_text() + "\nSynthetic refresh rule.\n", manager.id)
         changed = runtime.resolver.resolve_agent_config(manager)
         check(skill_refresh.refresh(runtime.resolver, manager, changed, prepared_manager["registration_id"], "codex"), "Skill refresh did not run")
-        check(b"Synthetic refresh rule." in (workspace / ".agents/skills/role/SKILL.md").read_bytes(), "Skill refresh lost current body")
+        check(b"Synthetic refresh rule." in (workspace / ".agents/skills/qorqut-cleanup/SKILL.md").read_bytes(), "Skill refresh lost current body")
         note_path = "packages/imported-host-builtins/native/app/qorqut/agentic/assets/inbox-session-note.md"
         edited(layer, note_path, "Current synthetic session note.", manager.id)
         note = runtime.resolver.bootstrap(manager, registration_id=prepared_manager["registration_id"], session_id="synthetic-session", event="prompt", runtime="codex")

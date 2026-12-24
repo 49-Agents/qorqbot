@@ -16,7 +16,7 @@ Pending updates coalesce into one outstanding need per agent. Stale/handled cove
 
 ## Reading and acknowledging
 
-Use the existing MCP `inbox_list`, `inbox_acknowledge`, `inbox_subscribe`, `inbox_unsubscribe`, and `inbox_subscriptions_list` tools with their current discovered schemas. Identity comes from the authenticated registration, not a caller-invented consumer UUID. Start reconciliation without an `after` watermark, then follow the returned pagination cursor within that pass. Read the underlying current item before acting. Acknowledge only exact events actually handled; merely reading or receiving a nudge changes no acknowledgement.
+Use the existing MCP `inbox_list`, `inbox_acknowledge`, `inbox_subscribe`, `inbox_unsubscribe`, and `inbox_subscriptions_list` tools with their current discovered schemas. Identity comes from the authenticated registration, not a caller-invented consumer UUID. Start reconciliation without an `after` watermark, then follow the returned pagination cursor within that pass. Read the underlying current item before acting. Acknowledge only exact events actually handled; merely reading or receiving a nudge changes no acknowledgement. An acknowledged report that carries an owner comment is cleared only with `note_refs` naming the event and the Signoff's `decision.message_id`, after the agent has read and handled the comment; the whole batch is refused otherwise.
 
 Subscriptions follow currently supported source types and existing scoped policy. Tasks, including parent Tasks, replace Story subscriptions and grouping; there is no current Story tool or source type. An event never grants permission to read its source. Owner inspection of an agent inbox does not act as that agent or acknowledge its events.
 

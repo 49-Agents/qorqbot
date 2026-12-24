@@ -73,10 +73,8 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [plugin-discovery](messages/plugin-discovery.md) | agents/preferences.py | conditional |
 | [project-briefing-evidence](messages/project-briefing-evidence.md) | domains/project_briefing.py | conditional |
 | [runtime-diagnostic-guidance](messages/runtime-diagnostic-guidance.md) | agents/diagnostics.py | conditional |
-| [skill-discovery-header-claude-code](messages/skill-discovery-header-claude-code.md) | bootstrap/claude_session.py | conditional |
-| [skill-discovery-header-codex](messages/skill-discovery-header-codex.md) | bootstrap/claude_session.py | conditional |
-| [skill-discovery-line-claude-code](messages/skill-discovery-line-claude-code.md) | bootstrap/claude_session.py | conditional |
-| [skill-discovery-line-codex](messages/skill-discovery-line-codex.md) | bootstrap/claude_session.py | conditional |
+| [skill-discovery-header](messages/skill-discovery-header.md) | bootstrap/preparation.py | conditional |
+| [skill-discovery-line](messages/skill-discovery-line.md) | bootstrap/preparation.py | conditional |
 | [skill-gate-refusal](messages/skill-gate-refusal.md) | bootstrap/activity_hook.py | conditional |
 | [skill-gate-refusal-several](messages/skill-gate-refusal-several.md) | bootstrap/activity_hook.py | conditional |
 | [skills-header](messages/skills-header.md) | always skills | conditional |
@@ -93,7 +91,7 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [tool-validation-recovery](messages/tool-validation-recovery.md) | transport/mcp.py | conditional |
 | [workspace-claude](messages/workspace-claude.md) | trusted workspace preparation | conditional |
 | [workspace-code-roots](messages/workspace-code-roots.md) | trusted workspace preparation | conditional |
-| [workspace-codex](messages/workspace-codex.md) | trusted workspace preparation | conditional |
+| [workspace-agents](messages/workspace-agents.md) | trusted workspace preparation | conditional |
 | [workspace-completion](messages/workspace-completion.md) | trusted workspace preparation | conditional |
 | [workspace-delegation-summary](messages/workspace-delegation-summary.md) | trusted workspace preparation | conditional |
 | [workspace-global-coordination](messages/workspace-global-coordination.md) | trusted workspace preparation | conditional |

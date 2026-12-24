@@ -150,9 +150,15 @@ the daily report is one. The engine enforces what makes it different:
 - `urgent` and `blocking` are refused. `notify` defaults to true and produces one
   individual delivery when the item is posted. It is not repeated and is not part of
   the daily summary. An owner snooze delivers it once more when the snooze ends.
-- The response is empty. `respond` refuses notes and choices; the item becomes
-  `answered` and reads as `decision_state: acknowledged`. The proposer receives the
-  usual `response_submitted` event.
+- The response has no choices. `respond` refuses choices but accepts one optional comment
+  (dashboard `body.notes`, stored as a Signoff note, `decision.message_id` and `decision.notes`);
+  the item becomes `answered` and reads as `decision_state: acknowledged` with or without it.
+  The proposer receives one `response_submitted` event, carrying the comment, not a second
+  `note_added` event. The event records the comment's note id (`response_note_id`, hinted as
+  `has_owner_note` in `inbox_list`); `inbox_acknowledge` then requires `note_refs` naming that
+  event and `decision.message_id` (or `reviewed_history: true` for an older event whose note
+  cannot be determined), checks the whole batch before clearing anything and leaves blank
+  acknowledgements, other events and already acknowledged deliveries as before.
 - Creating one with the `request_key` of a pending one and different content cancels
   the pending one and creates the new one in the same transaction; the new preview
   records `replaces_id`. Questions and draft reviews keep `request_conflict`.
