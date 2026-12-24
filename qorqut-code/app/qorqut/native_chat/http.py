@@ -16,6 +16,8 @@ Every agent runs as a headless session (see ``managed_runtime``). All routes are
 * ``POST   .../answer``     ``{expected_binding, request_id, decision}`` -> ``{answered}``: ``decision`` is ``"allow"``/``"deny"``
   for a permission request, ``{"answers": {<question text>: <answer>}}`` for a question.
 * ``POST   .../close``      ``{expected_binding?}`` -> ``{closing}``: end the open session and turn the agent off.
+* ``POST   .../compact``   ``{expected_binding?, note?}`` -> the waiting compaction and whether it started or waits for a session.
+* ``POST   .../clear``      ``{idempotency_key, expected_binding?}`` -> the cleared conversation and its fresh successor.
 
 * ``POST   .../use-other-product`` ``{client?}`` -> the options view plus ``previous_client``, ``restarted``, ``continued``: move this
   agent to the other product (or to ``client``), restart its open session on it and send it a notice (``account_switch.py``).
@@ -27,7 +29,7 @@ Every agent runs as a headless session (see ``managed_runtime``). All routes are
 
 When the installation runs its agents in terminals (``managed_runtime.mode``, asked per request) the same routes answer for a
 terminal agent: the state has ``execution: "terminal"`` and no ``managed``, a message needs the pin of the live session,
-``interrupt``/``answer``/``close`` are refused ``not_managed``, ``GET .../commands`` marks nothing unavailable, and
+``interrupt``/``answer``/``close``/``compact``/``clear`` are refused ``not_managed``, ``GET .../commands`` marks nothing unavailable, and
 ``GET .../attachment`` serves the selected-conversation attachment of the agent's terminal (a managed installation does not
 register it).
 """
@@ -180,6 +182,14 @@ async def route(runtime, request, principal_id, parts, request_id):
     if tail == ["close"]:
         checked_fields(body, {"expected_binding"})
         return ok(await run(partial(chat.close, principal_id, agent_id, body.get("expected_binding"))))
+    if tail == ["compact"]:
+        checked_fields(body, {"expected_binding", "note"})
+        return ok(await run(partial(chat.session_commands.compact, principal_id, agent_id, body.get("expected_binding"),
+                                    body.get("note"))))
+    if tail == ["clear"]:
+        checked_fields(body, {"idempotency_key", "expected_binding"}, {"idempotency_key"})
+        return ok(await run(partial(chat.session_commands.clear, principal_id, agent_id, body["idempotency_key"],
+                                    body.get("expected_binding"))))
     if tail == ["options"]:
         # Owner-only like every Chat route (the Authorization header was refused above). The fields are checked by the handler.
         from . import launch_options

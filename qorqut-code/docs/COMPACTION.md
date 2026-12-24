@@ -8,6 +8,10 @@ handoff.
 This covers every agent, Ordubashy and the workers alike, on Claude Code and on
 Codex.
 
+The owner can also ask for a handoff at any time with `/compact`; the request
+uses this same flow even when the context is small. `/clear` instead starts a
+fresh conversation without a handoff.
+
 Paths are relative to `qorqut-code/app/qorqut/` unless they say otherwise.
 
 ## What is carried over, and what is not
@@ -150,19 +154,39 @@ more in the opening, with each part and its Task, and is not listed after that.
 ## The log
 
 `compactions` has one row per compaction: why and when it was asked for
-(`reason`, `requested_at`, `request_json` with the context size and the
-conversation), the period it answers for, the filing (`filing_json`), and when
-the next conversation was opened from it (`opened_at`, and the messages that got
-no status in `opened_json`). `opened_json` also holds the id of the conversation
-that was closed (`closed`) and the id of the fresh one (`session`). It holds
-message ids, not the owner's text, and it is excluded from the general
-operational history.
+(`reason`: `context` or `owner`; clear rows use `clear`), `requested_at`,
+`request_json` with the context size or the owner's note and conversation, the
+period it answers for, the filing (`filing_json`), and when the next conversation
+was opened from it (`opened_at`, and the messages that got no status in
+`opened_json`). `opened_json` also holds the id of the conversation that was
+closed (`closed`) and the id of the fresh one (`session`). It holds message ids,
+not the owner's text, and it is excluded from the general operational history.
+
+## Asked for by the owner: `/compact`
+
+The owner can compact a conversation from the composer at any context size. The
+agent gets the usual handoff request; any note after `/compact` is included in
+that request. The existing ask, file, stop, replace and record stages apply. If
+the agent cannot file, it is asked once more and then replaced without a filing;
+an old unfiled request with no flow is abandoned after 30 minutes so it cannot
+block `/clear`. A staged request follows the conversation that is running when
+the controller next sees the agent.
+
+## Asked for by the owner: `/clear`
+
+`/clear` closes the current conversation and starts a fresh one with the agent's
+instructions and one notice. It does not file or carry over a handoff. The
+`clear` row records the old and new conversation ids, so Chat shows the earlier
+conversation above a “Conversation cleared” marker. Repeating the same
+idempotency key returns the first result without clearing again. Terminals mode
+keeps the client's own `/clear` behavior.
 
 ## In Chat
 
-A conversation that a compaction opened has a "Context compacted" marker at its
-top, and the conversation before it stays on screen above the marker, so the
-owner reads across a compaction as one chat. When the compaction happens while
+A conversation that a context or owner compaction opened has a "Context
+compacted" marker at its top; a clear has a "Conversation cleared" marker. The
+conversation before it stays on screen above the marker, so the owner reads
+across the lineage as one chat. When the compaction happens while
 Chat is open, what was on screen stays where it is and the fresh conversation
 follows below it. When Chat is opened on a fresh conversation that is still
 shorter than a page, the newest page of the one before is brought in at once.
@@ -190,7 +214,7 @@ neither id.
 |---|---|
 | `0` | Nothing here. The client compacts as before. |
 | `1` | This compaction, with the client's own left in place behind it. The client's own compaction has come at about 330,000 tokens, only about 30,000 after this one asks, so a slow filing can be overtaken by it; the handoff is then filed from the client's summary. |
-| unset or `only` (the default) | This compaction, and every agent's Claude session is started with `DISABLE_AUTO_COMPACT=1`, so the client never compacts on its own, neither at its limit nor while idle (checked in Claude Code 2.1.328). Its manual `/compact` stays. |
+| unset or `only` (the default) | This compaction, and every agent's Claude session is started with `DISABLE_AUTO_COMPACT=1`, so the client never compacts on its own, neither at its limit nor while idle (checked in Claude Code 2.1.328). The client's own `/compact` remains available in Terminals mode; managed Chat's `/compact` asks Qorqbot for a handoff. |
 
 The variable for `only` comes from the client table
 (`managed_runtime/clients.py`, `launch_environment`). The managed runtime asks

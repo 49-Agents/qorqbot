@@ -61,8 +61,9 @@ const agentRuntime = (() => {
     // A session that is open and whose conversation is still being registered is part of the opening phase, not an outage.
     if (session.state !== 'live' && session.reason === 'registering') return {key: 'starting', line: `Starting ${label}…`};
     if (session.state !== 'live') return {key: 'offline', line: session.can_send ? `${label} isn’t running. Sending a message starts it.` : `${label} isn’t available right now.`};
-    if (session.reason === 'capture_disabled') return {key: 'disabled', line: ''};
+    if (session.reason === 'capture_disabled' && session.compaction == null) return {key: 'disabled', line: ''};
     if (session.reason === 'binding_not_ready' || session.reason === 'capture_not_ready' || managed.phase === 'starting' || (session.can_send && !viewing)) return {key: 'starting', line: `Starting ${label}…`};
+    if (session.compaction != null) return {key: 'compacting', line: `Compacting ${label}’s conversation…`};
     if (working(session, managed)) return {key: 'working', line: ''};
     // An account problem has its own notice above the line (createBar), with the buttons that fix it.
     if (managed.turnError && !managed.accountProblem) return {key: 'error', line: `${label} couldn’t answer: ${managed.turnError}`};

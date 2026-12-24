@@ -25,6 +25,7 @@ async function fixture({mobile=false,many=false,terminals=false}={}) {
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
       {agent_id:'atlas',display_name:'Atlas',role:{id:'global-worker'},scope:{kind:'ecosystem'}}];
     if(many)for(let i=0;i<40;i++)globalAgentProfiles.push({agent_id:'worker-'+i,display_name:'Worker '+i,role:{id:'global-worker'},scope:{kind:'ecosystem'}});
+    window.agentRole=agent=>agent?.role?.id || agent?.role_id || agent?.kind;
     window.primaryAgent=agent=>agent?.role?.id==='ordubashy';
     window.agentGlyph=(agent,size)=>'<svg data-profile="'+esc(agent.agent_id)+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="currentColor"/></svg>';
     window.GLOBAL_ICONS={settings:'<svg viewBox="0 0 24 24"></svg>'};
@@ -49,21 +50,22 @@ async function fixture({mobile=false,many=false,terminals=false}={}) {
   await page.addScriptTag({path:path.join(root,'js/san-juan-time.js')});
   await page.clock.setFixedTime(new Date('2026-11-11T18:00:00Z'));
   await page.addScriptTag({path:path.join(root,'js/agent-nav-timeline.js')});
+  await page.addStyleTag({path:path.join(root,'css/phone-workspace.css')});
+  await page.addScriptTag({path:path.join(root,'js/phone-workspace.js')});
   await page.addScriptTag({path:path.join(root,'js/global-agents.js')});
   await page.evaluate(()=>renderGlobalAgents(document.querySelector('#host')));
   return {browser,page,errors};
 }
 
 async function reopenNav(page) {
-  await page.evaluate(()=>{
-    const nav=document.querySelector('.agent-nav-overlay');
-    window.navClosed=new Promise(resolve=>nav.addEventListener('toggle',function closed(event){
-      if(event.newState!=='closed')return;
-      nav.removeEventListener('toggle',closed);resolve();
-    }));
-  });
-  await page.keyboard.press('Escape');await page.evaluate(()=>navClosed);
-  await page.locator('[data-agent-nav-trigger]').focus();await page.keyboard.press('Enter');
+  const nav=page.locator('.agent-nav-overlay');
+  // Closing the popover under the pointer can hover the underlying trigger
+  // and immediately reopen it. Move clear before the keyboard interaction.
+  await page.mouse.move(page.viewportSize().width - 2, 2);
+  await page.keyboard.press('Escape');
+  await nav.waitFor({state:'hidden'});
+  await page.locator('[data-agent-nav-trigger]').press('ArrowDown');
+  await nav.waitFor({state:'visible'});
 }
 
 browserTest('navigation is hidden by default and hover overlays without resizing or remounting chat',async()=>{

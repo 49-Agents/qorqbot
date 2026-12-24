@@ -234,7 +234,9 @@ class InboxService:
         cursor = after
         while len(found) <= limit:
             rows = uow.connection.execute('SELECT e.* FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id '
-                'WHERE d.agent_id=? AND d.acknowledged_at IS NULL AND e.id>? ORDER BY e.id LIMIT 200',
+                'WHERE d.agent_id=? AND (d.acknowledged_at IS NULL OR EXISTS '
+                '(SELECT 1 FROM signoff_submission_state s WHERE s.event_id=e.id AND s.status<>\'handled\')) '
+                'AND e.id>? ORDER BY e.id LIMIT 200',
                 (ctx.principal_id, cursor)).fetchall()
             if not rows: break
             for row in rows:
@@ -302,7 +304,15 @@ class InboxService:
             message = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (row['source_id'],)).fetchone()
             if message is not None:
                 item['message'] = self.messages.view(message, uow, ctx.principal_id)
-        if json.loads(row['visibility_json'] or '{}').get('response_note_id'):
+        visibility = json.loads(row['visibility_json'] or '{}')
+        if row['source_type'] == 'tasks' and visibility.get('outcome_decision'):
+            item['outcome_decision'] = visibility['outcome_decision']
+        if visibility.get('submission_id'):
+            state = uow.connection.execute('SELECT status FROM signoff_submission_state WHERE submission_id=?',
+                                           (visibility['submission_id'],)).fetchone()
+            item.update(submission_id=visibility['submission_id'], submission_schema_version=1,
+                        submission_status=state['status'] if state else 'unavailable')
+        if visibility.get('response_note_id'):
             # The flag says that clearing this event needs the comment's reference, which an authorized Signoff read gives.
             item['has_owner_note'] = True
         self.host.decorate_before_extensions(ctx, row, item, uow)
@@ -367,7 +377,7 @@ class InboxService:
                 raise DomainError('not_found', 'Subscription target is unavailable')
         elif operation == 'inbox_acknowledge':
             for identity in args['event_ids']:
-                row = uow.connection.execute('SELECT e.*,d.acknowledged_at AS delivery_acknowledged_at FROM inbox_events e '
+                row = uow.connection.execute('SELECT e.*,d.acknowledged_at AS delivery_acknowledged_at,d.outcome AS delivery_received_outcome FROM inbox_events e '
                     'JOIN inbox_deliveries d ON d.event_id=e.id WHERE d.agent_id=? AND e.id=?', (ctx.principal_id, identity)).fetchone()
                 if not row or not self.event_visible(ctx, row, uow):
                     unavailable.append(identity)
@@ -429,6 +439,9 @@ class InboxService:
         for row in events:
             if row['delivery_acknowledged_at'] is not None:
                 continue
+            if (json.loads(row['visibility_json'] or '{}').get('submission_id') and
+                    'delivery_received_outcome' in row.keys() and row['delivery_received_outcome'] is not None):
+                continue  # The canonical input was already received/read, but may still be unhandled.
             expected, ambiguous = self.expected_note(row, uow)
             ref = by_event.get(row['id'])
             if ambiguous:
@@ -457,8 +470,15 @@ class InboxService:
         ctx, events, unavailable = self.validate_mutation(plan.operation_name, ctx, args, uow)
         if plan.operation_name == 'inbox_acknowledge':
             acknowledged = [row['id'] for row in events]
+            unhandled = {row[0] for row in uow.connection.execute(
+                "SELECT event_id FROM signoff_submission_state WHERE status<>'handled' AND event_id IN (" +
+                ','.join('?' for _ in acknowledged) + ')', acknowledged)}
+            # outcome records transport receipt; acknowledged_at remains the handled boundary
+            # used by the existing wake backend. No parallel wake/delivery path is introduced.
+            uow.connection.executemany('UPDATE inbox_deliveries SET outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL',
+                [(args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged if identity in unhandled])
             uow.connection.executemany('UPDATE inbox_deliveries SET acknowledged_at=?,outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL',
-                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged])
+                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged if identity not in unhandled])
             return {'acknowledged': acknowledged, **({'unavailable': unavailable} if unavailable else {})}
         if plan.operation_name == 'inbox_unsubscribe':
             if 'source_type' in args:

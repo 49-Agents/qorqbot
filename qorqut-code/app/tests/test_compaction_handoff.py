@@ -539,6 +539,60 @@ class CompactionHandoffTests(HandoffCase):
                       self.open())
         self.assertEqual([message['text'] for message in self.form()], ['Find me a dentist.'])
 
+    def test_context_ask_text_is_unchanged_and_owner_ask_adds_its_note(self):
+        from qorqut.domains.compaction_handoff import ASK, HOLDS_COORDINATOR
+        with self.db.transaction() as uow:
+            _, context_request = self.tool.ask(self.ctx(self.lead), uow)
+        self.assertEqual(context_request, ASK.format(messages='(none in this period: give an empty list for messages)',
+                                                     holds=HOLDS_COORDINATOR))
+        with self.db.transaction() as uow:
+            self.tool.opened(uow, self.tool.rows(uow, self.lead)[0]['id'], ())
+            _, owner_request = self.tool.ask(self.ctx(self.lead), uow, reason='owner',
+                                             context={'session_id': 'old', 'asks': 1, 'note': 'Keep the launch decision.'})
+        self.assertTrue(owner_request.startswith("The owner asked to compact this conversation now (/compact).\n"
+                                                 "The owner's note for this handoff: «Keep the launch decision.»"))
+
+    def test_owner_opening_says_who_compacted_the_conversation(self):
+        with self.db.transaction() as uow:
+            identity, _ = self.tool.ask(self.ctx(self.lead), uow, reason='owner',
+                                        context={'session_id': 'before', 'asks': 1, 'note': None})
+        text = self.opened_owner(identity)
+        self.assertIn('Your previous conversation was closed because the owner compacted it (/compact),', text)
+        self.assertNotIn('because its context was nearly full,', text)
+
+    def opened_owner(self, identity):
+        opening = self.opening()
+        self.assertEqual(opening['id'], identity)
+        with self.db.transaction() as uow:
+            self.tool.opened(uow, identity, (), closed='before', session='after')
+        return opening['text']
+
+    def test_a_clear_row_is_opened_and_starts_the_next_form_period(self):
+        self.say('Before the clear.', 10)
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'Handled before the reset.'}])
+        self.now += timedelta(microseconds=1)
+        with self.db.transaction() as uow:
+            row = self.tool.cleared(uow, self.lead, 'clear-key-0001', 'before', 'fresh')
+        self.say('After the clear.', 130)
+        self.now = START + timedelta(minutes=140)
+        with self.db.read() as uow:
+            waiting, before = self.tool.rows(uow, self.lead)
+            continued = self.tool.continued(uow, self.lead, 'fresh')
+        self.assertIsNone(waiting)
+        self.assertEqual(before['reason'], 'clear')
+        prior, = [item for item in self.rows() if item['reason'] == 'agent']
+        self.assertEqual(prior['opened_json'], {'unanswered': [], 'closed': None, 'session': None})
+        self.assertEqual(row['opened_json'], {'closed': 'before', 'session': 'fresh', 'unanswered': []})
+        self.assertEqual(row['request_json'], {'key': 'clear-key-0001', 'session_id': 'before'})
+        self.assertEqual(continued, {'conversation_id': 'before', 'at': row['opened_at'], 'reason': 'clear'})
+        self.assertEqual([message['text'] for message in self.form()], ['After the clear.'])
+        with self.db.transaction() as uow:
+            identity, _ = self.tool.ask(self.ctx(self.lead), uow, reason='owner',
+                                        context={'session_id': 'fresh', 'asks': 1, 'note': None})
+            waiting = uow.repository('compactions').get(identity)
+        self.assertEqual(waiting['listed_from'], row['listed_until'])
+        self.assertEqual([message['text'] for message in self.form()], ['After the clear.'])
+
     def test_a_conversation_closed_without_a_filing_still_starts_from_the_owners_words(self):
         self.say('Pay the creators today.', 10)
         with self.db.transaction() as uow:
@@ -565,8 +619,8 @@ class CompactionHandoffTests(HandoffCase):
         compact(closed='second', session='third')
         first, second = self.rows()
         self.assertEqual(first['opened_json'], {'unanswered': [], 'closed': 'first', 'session': 'second'})
-        self.assertEqual(continued('second'), {'conversation_id': 'first', 'at': first['opened_at']})
-        self.assertEqual(continued('third'), {'conversation_id': 'second', 'at': second['opened_at']})
+        self.assertEqual(continued('second'), {'conversation_id': 'first', 'at': first['opened_at'], 'reason': 'context'})
+        self.assertEqual(continued('third'), {'conversation_id': 'second', 'at': second['opened_at'], 'reason': 'context'})
         self.assertIsNone(continued('first'))                   # no compaction opened it
         self.assertIsNone(continued('elsewhere'))
         self.assertIsNone(continued('second', self.worker))     # another agent's conversation of that id
@@ -578,7 +632,7 @@ class CompactionHandoffTests(HandoffCase):
         self.assertEqual([continued(conversation) for conversation in (None, 'fourth', 'fifth')], [None, None, None])
         # The newest row decides when two name the same fresh conversation.
         compact(closed='other', session='third')
-        self.assertEqual(continued('third'), {'conversation_id': 'other', 'at': self.rows()[-1]['opened_at']})
+        self.assertEqual(continued('third'), {'conversation_id': 'other', 'at': self.rows()[-1]['opened_at'], 'reason': 'context'})
 
     def test_rules_merge_flare_observations_with_older_filings(self):
         with self.db.transaction() as uow:

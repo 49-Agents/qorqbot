@@ -11,7 +11,7 @@ const GLOBAL_CHAT_COMPOSER = new Map();         // agent id -> the scope its uns
 const GLOBAL_CHAT_SENDS = new Map();            // scope -> {text, key, pin}: the frozen identity of an unconfirmed send, reused by a retry
 const GLOBAL_CHAT_INFLIGHT = new Map();         // scope -> {text, promise} of a send still waiting for its response
 const GLOBAL_CHAT_RESENDS = new Map();          // undelivered input id -> {key, pin}: identity of an explicit resend
-const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position}: a message (or file) that is opening a closed session, shown at once as a pending bubble
+const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position, key}: a message (or file) that is opening a closed session, shown at once as a pending bubble
 const GLOBAL_CHAT_HIDDEN = new Set();           // settled inputs the owner dismissed or already resent
 // A session that was just opened writes the owner's line to the transcript about 0.1 s before the input record is stamped, so an echo up to this
 // much older than the receipt still belongs to it (the same slack the opening bubble uses).
@@ -102,17 +102,21 @@ const GLOBAL_CHAT_MAX = 17000;
 const GLOBAL_CHAT_REFUSALS = new Set(['capture_disabled', 'capture_not_ready', 'binding_not_ready', 'operation_unavailable',
   'unsupported_runtime', 'terminal_changed', 'validation_error', 'not_found', 'forbidden', 'idempotency_conflict',
   'managed_command', 'session_closed', 'driver_unavailable', 'cli_unavailable', 'cli_not_signed_in', 'resume_failed', 'resume_unavailable', 'open_timeout', 'open_busy',
-  'session_opening', 'host_unverified', 'terminal_offline', 'terminal_required', 'terminal_present', 'terminal_mode_off', 'runtime_switching']);
+  'session_opening', 'host_unverified', 'terminal_offline', 'terminal_required', 'terminal_present', 'terminal_mode_off', 'runtime_switching',
+  'session_command', 'compaction_off', 'compaction_running']);
 const GLOBAL_CHAT_REFUSAL_TEXT = {
   capture_disabled: 'Chat unavailable.',
   capture_not_ready: 'Connecting. Try again in a moment.',
   binding_not_ready: 'Connecting. Try again in a moment.',
   terminal_changed: 'Not delivered. Check the agent and try again.',
   managed_command: 'This command isn’t available when Qorqbot runs the agent.',
+  session_command: 'Use /compact or /clear from the composer; it isn’t sent to the agent.',
+  compaction_off: 'Qorqbot’s compaction is turned off on this installation.',
+  compaction_running: 'A compaction is under way. Try again when it finishes.',
   session_closed: 'Not running. Send the message again to start it.',
   driver_unavailable: 'Couldn’t start. Check in Settings that Claude Code or Codex is connected, then send again.',
 };
-const GLOBAL_CHAT_INPUT_LABEL = {inbox_nudge: 'Inbox nudge', bootstrap_recovery: 'Session recovery', context_compacted: 'Context compacted', telegram: 'Telegram', broadcast: 'Broadcast', direct_message: 'Direct message'};
+const GLOBAL_CHAT_INPUT_LABEL = {inbox_nudge: 'Inbox nudge', bootstrap_recovery: 'Session recovery', context_compacted: 'Context compacted', conversation_cleared: 'Conversation cleared', telegram: 'Telegram', broadcast: 'Broadcast', direct_message: 'Direct message'};
 const GLOBAL_CHAT_INPUT_STATE = {
   waiting: 'Waiting',
   submitting: 'Sending…',
@@ -123,7 +127,7 @@ const GLOBAL_CHAT_INPUT_STATE = {
 };
 // The expanded text of an inbox nudge or session recovery is system-generated and technical: the timeline shows only its compact marker.
 // `context_compacted` is no backend input: it is Chat's own marker where a conversation continues an earlier one (`compactionMarker`).
-const globalChatMarkerOnly = type => type === 'inbox_nudge' || type === 'bootstrap_recovery' || type === 'context_compacted';
+const globalChatMarkerOnly = type => type === 'inbox_nudge' || type === 'bootstrap_recovery' || type === 'context_compacted' || type === 'conversation_cleared';
 const globalChatNoticeLabel = system => !system ? 'System notice'
   : system.verified ? GLOBAL_CHAT_INPUT_LABEL[system.input_type] || 'System notice'
   : 'Unverified notice';
@@ -200,7 +204,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   let cursor = 0, lastRead = 0, composerScope = null, hasLocal = false;
   let stream = null, retryTimer = null, retryDelay = 1000, readTimer = null, streamDown = false, parked = false, parkTimer = null;
   let disposed = false, loading = false, again = false, generation = 0, finished = false, reading = 0;
-  let bannerText = '', reconnecting = false, olderBusy = false, view = null;
+  let bannerText = '', reconnecting = false, olderBusy = false, view = null, clearAttempt = null;
   let contextStatus = null, timelineBlock = null;
   let pairedHost = null, pairedConversation = null, pairedGeneration = 0;
   // A thread can take over this Chat area under a small header whose "Chat" button returns here.
@@ -212,6 +216,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   const hasContext=globalChatHasContext(agent);
   // Managed runtime (js/agent-runtime.js): the Stop, activity and question block is built with the first session read.
   let managedBar = null;
+  let conversationMenu = null;
   // Terminals mode only: the Chat/Terminal switch (options.openTerminal comes from the Terminal view and from nowhere else).
   const terminalSync = {};
   const controls = options.openTerminal && typeof agentTerminalView !== 'undefined' ? `<div class="gchat-session-switch">${agentTerminalView.toggleHtml()}</div>` : '';
@@ -329,7 +334,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   }
   // A conversation opened by a compaction continues an earlier one: once it is loaded to its own top, a compact marker stands there.
   const compactionMarker = part => part.conversation?.continues && part.older == null ? [{id: `compacted:${globalChatKey(part.conversation)}`, speaker: 'notice', text: '',
-    timestamp: part.conversation.continues.at, system: {verified: true, input_type: 'context_compacted'}}] : [];
+    timestamp: part.conversation.continues.at, system: {verified: true, input_type: part.conversation.continues.reason === 'clear' ? 'conversation_cleared' : 'context_compacted'}}] : [];
   // Each conversation in its own position order, the oldest conversation first: a position is only comparable inside one conversation.
   const orderedEntries = (parts = [{entries}]) => groupActivity(parts.flatMap(part => [...compactionMarker(part), ...[...part.entries.values()].sort((a, b) => a.position - b.position)]));
   const newestPosition = () => { let top = -1; for (const entry of entries.values()) top = Math.max(top, entry.position); return top; };
@@ -369,7 +374,9 @@ function mountGlobalChat(pane, agent, options = {}) {
     // A verified notice entry already is its input's receipt: never show the same input a second time.
     const noticeIds = new Set([...entries.values()].map(entry => entry.system?.input_id).filter(Boolean));
     shownInputs = inputs.filter(item => inputVisible(item, noticeIds)).sort((a, b) => a.sequence - b.sequence);
-    const local = [...acceptedBubbles(new Set(shownInputs.map(item => item.id))), ...openingBubble()];
+    // The delivered row of the exact request a pending bubble stands for is that message already: one message is one bubble.
+    const delivered = new Set(shownInputs.map(item => item.idempotency_key).filter(Boolean));
+    const local = [...acceptedBubbles(new Set(shownInputs.map(item => item.id))), ...openingBubble(delivered)];
     hasLocal = local.length > 0;
     const server = presentReceipts();
     return local.length ? [...server.map((model, i) => ({sequence: shownInputs[i].sequence, model})), ...local].sort((a, b) => a.sequence - b.sequence).map(row => row.model) : server;
@@ -415,11 +422,12 @@ function mountGlobalChat(pane, agent, options = {}) {
     return GLOBAL_CHAT_ACCEPTED.get(scope) || null;
   }
   // The owner's message while it opens a sleeping or off agent (about 15 seconds): it is in the conversation at once, in the style of a
-  // message being sent, and is replaced by the accepted bubble and then by the transcript's own entry. It is hidden as soon as the
-  // transcript already holds that entry, so nothing shows twice.
-  function openingBubble() {
+  // message being sent, and is replaced by the delivered input (`delivered`, the same request key, read through the stream or a reload)
+  // and then by the transcript's own entry. It is hidden as soon as either is on screen, so nothing shows twice.
+  function openingBubble(delivered) {
     const held = GLOBAL_CHAT_OPENING.get(agentId);
     if (!held) return [];
+    if (delivered?.has(held.key)) return [];
     const want = globalChatText(held.probe);
     const echoed = want && [...entries.values()].some(entry => entry.speaker === 'user' && entry.position > held.position
       && globalChatText(entry.text).startsWith(want) && !(Number.isFinite(Date.parse(entry.timestamp)) && Date.parse(entry.timestamp) < held.at - 2000));
@@ -513,10 +521,16 @@ function mountGlobalChat(pane, agent, options = {}) {
         form.insertBefore(picker.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
         cleanups.push(() => picker.dispose());
       }
+      if (form && typeof chatConversationMenu !== 'undefined') {
+        conversationMenu = chatConversationMenu.mount({label, compact: runCompact, clear: runClear, onError: problem => showBanner(refusalText(problem)), input: view?.elements?.input});
+        form.insertBefore(conversationMenu.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
+        cleanups.push(() => conversationMenu?.dispose());
+      }
     }
     // In Ordubashy's own chat the activity line (what it is doing, Stop) sits in the focus strip, where the focus intent is.
     if (managedBar) contextStatus?.hostActivity(managedBar.line);
     managedBar?.update(session, {note});
+    conversationMenu?.update(session);
     contextStatus?.paintActivity();
   }
   // The session line says what the empty conversation does not already say in the middle of the pane.
@@ -567,6 +581,36 @@ function mountGlobalChat(pane, agent, options = {}) {
   const paintInputs = () => paint();
   const paintSession = () => paint();
   const showBanner = text => { bannerText = text || ''; reconnecting = false; view.render({banner: {text: bannerText}}); };
+  function clearSessionCommandDraft(scope, text) {
+    if (GLOBAL_CHAT_DRAFTS.get(scope) === text) GLOBAL_CHAT_DRAFTS.delete(scope);
+    if (composerScope && GLOBAL_CHAT_DRAFTS.get(composerScope) === text) GLOBAL_CHAT_DRAFTS.delete(composerScope);
+    if (live() && view.getDraft() === text) view.setDraft('');
+  }
+  async function runCompact(note) {
+    const binding = liveBinding()?.binding_id;
+    const body = {...(binding ? {expected_binding: binding} : {}), ...(String(note ?? '').trim() ? {note: String(note).trim()} : {})};
+    const result = coreData(await post(`${base}/compact`, body));
+    const message = result.waits_for_session ? `${label} compacts its conversation when it wakes.`
+      : result.started === false ? 'A compaction is already under way.'
+      : `Compacting: ${label} is filing its handoff, then continues in a fresh conversation.`;
+    await load();
+    if (live()) showBanner(message);
+    return true;
+  }
+  async function runClear() {
+    if (!clearAttempt) clearAttempt = {key: newRequestId(), pin: liveBinding()?.binding_id ?? null};
+    const attempt = clearAttempt;
+    try {
+      const result = coreData(await post(`${base}/clear`, {idempotency_key: attempt.key, ...(attempt.pin ? {expected_binding: attempt.pin} : {})}));
+      if (clearAttempt === attempt) clearAttempt = null;
+      await load();
+      if (live()) showBanner('Conversation cleared.');
+      return result;
+    } catch (problem) {
+      if (GLOBAL_CHAT_REFUSALS.has(problem?.code) && !agentRuntime.isRetryable(problem?.code)) clearAttempt = null;
+      throw problem;
+    }
+  }
   if (options.openTerminal) listen(root, 'click', event => { if (event.target.closest('[data-terminal]')) options.openTerminal(); });
 
   // Drops the displayed page and its session so nothing stale can be read, sent or acknowledged until a fresh successful state
@@ -638,7 +682,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     start(text, attempt) {
       if (attempt.pin !== null || !agentRuntime.closed(session)) return false;
       const names = attempt.files.map(item => item.file.name).join(', ');
-      const record = {text: text.trim() ? text : names, probe: text.trim() ? text : '', at: Date.now(), position: attempt.position, sent: false};
+      const record = {text: text.trim() ? text : names, probe: text.trim() ? text : '', at: Date.now(), position: attempt.position, key: attempt.key, sent: false};
       GLOBAL_CHAT_OPENING.set(agentId, record);
       if (composerScope) GLOBAL_CHAT_DRAFTS.delete(composerScope);
       if (view.getDraft() === text) view.setDraft('');
@@ -708,9 +752,31 @@ function mountGlobalChat(pane, agent, options = {}) {
     }
     // A known slash command is judged for the session it is sent to, before anything is uploaded or sent. A shared Codex server
     // cannot run it: the draft and attachments stay as they are and the owner is told where it runs (the backend refuses it too).
-    const slash = slashCommands.command(commandCatalog() || [], text);
+    const catalog = commandCatalog();
+    const slash = slashCommands.command(catalog || [], text);
+    const terminalSession = typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session);
+    const sessionAction = slashCommands.sessionCommand(slash)
+      || (!catalog && !terminalSession ? slashCommands.sessionCommandByName(text) : null);
     const refusal = slashCommands.refusal(session, slash, label);
     if (refusal) { showBanner(refusal); return; }
+    if (sessionAction) {
+      const commandName = sessionAction === 'compact' ? '/compact' : '/clear';
+      if (files.length) { showBanner(`Remove the attachments to run ${commandName}.`); return; }
+      if (sessionAction === 'compact') {
+        const trimmed = String(text).trim(), typedCommand = /^\/[^\s]+/.exec(trimmed)?.[0] || commandName;
+        try { await runCompact(trimmed.slice(typedCommand.length).trim()); clearSessionCommandDraft(mine, text); }
+        catch (problem) { if (live()) showBanner(refusalText(problem)); }
+        return;
+      }
+      const confirmation = `Clear ${label}’s conversation? Nothing from it is carried over.`;
+      if (conversationMenu) {
+        void conversationMenu.confirmClear().then(cleared => { if (cleared) clearSessionCommandDraft(mine, text); });
+      } else if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(confirmation)) {
+        try { await runClear(); clearSessionCommandDraft(mine, text); }
+        catch (problem) { if (live()) showBanner(refusalText(problem)); }
+      }
+      return;
+    }
     // A retry of the same text reuses its key and its original binding pin, so a lost response can never become a second
     // message or move to another session. Only a deliberate new send takes the binding observed now.
     let attempt = GLOBAL_CHAT_SENDS.get(mine);

@@ -3,9 +3,9 @@
 Qorqbot runs every agent itself, as a headless session, so each command says whether it can run there:
 
 * ``chat``: sent into the session like a message, or carried out through the client's own interface; what it does shows in Chat
-  (``/compact``, a custom command, a skill). Claude takes a slash command typed as message text. Codex takes neither
-  ``/compact`` nor ``/model`` as text: those are plain text to its app-server, so the managed adapter turns them into the host's
-  ``command`` operation (``codex_command``: ``thread/compact/start``, ``thread/settings/update``).
+  (a custom command, a skill). Claude takes a slash command typed as message text. Codex takes ``/model`` as text only by its
+  host's ``command`` operation (``codex_command``: ``thread/settings/update``).
+* ``qorqbot``: carried out by Qorqbot itself through the Chat composer.
 * ``unavailable``: the CLI opens a menu or panel only a terminal can show (``/model`` without a name, ``/resume``, ``/cost``). Chat
   refuses them (``managed_command``) instead of sending text the client cannot act on.
 
@@ -32,8 +32,8 @@ MAX_DESCRIPTION = 160
 
 BUILT_IN = {
     "claude": (
-        ("/compact", "Summarize the conversation so far to free up context. Add instructions to say what to keep.", "chat"),
-        ("/clear", "Start a new conversation in this session.", "unavailable"),
+        ("/compact", "Compact the conversation: the agent files its handoff and continues in a fresh conversation. Add a note to say what matters.", "qorqbot"),
+        ("/clear", "Start a fresh conversation. Nothing from this one is carried over.", "qorqbot"),
         ("/init", "Write a CLAUDE.md with notes about this folder.", "chat"),
         ("/review", "Review the changes in this folder.", "chat"),
         ("/security-review", "Check the pending changes for security problems.", "chat"),
@@ -53,7 +53,8 @@ BUILT_IN = {
         ("/exit", "End this session. Sending a message starts a new one.", "chat"),
     ),
     "codex": (
-        ("/compact", "Summarize the conversation so far to free up context.", "chat"),
+        ("/compact", "Compact the conversation: the agent files its handoff and continues in a fresh conversation. Add a note to say what matters.", "qorqbot"),
+        ("/clear", "Start a fresh conversation. Nothing from this one is carried over.", "qorqbot"),
         ("/new", "Start a new conversation in this session.", "unavailable"),
         ("/init", "Write an AGENTS.md with notes about this folder.", "unavailable"),
         ("/review", "Review changes.", "unavailable"),
@@ -193,18 +194,26 @@ def codex_builtin(text: str) -> str | None:
     return next((name for name, _, _ in BUILT_IN["codex"] if name == word), None)
 
 
+def session_command(text: str) -> str | None:
+    """The Qorqbot session command in ``text``, or None. Like the client command reader, only the first word counts."""
+    if not isinstance(text, str):
+        return None
+    words = text.split(None, 1)
+    if not words:
+        return None
+    word = words[0].lower()
+    return word if word in ("/compact", "/clear") else None
+
+
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 def codex_command(text: str):
     """What a Codex session does for ``text`` through its own interface, or None for text it takes as a message.
 
-    ``("compact", {})`` for ``/compact`` (anything after it is ignored: Codex's compaction takes no instruction), and
     ``("model", {"model": name, "effort": level or None})`` for ``/model <name> [effort]`` or ``/model <effort>``."""
     command = codex_builtin(text)
     words = text.split()
-    if command == "/compact":
-        return "compact", {}
     if command == "/model" and len(words) > 1:
         rest = [word for word in words[1:3]]
         if rest[0].lower() in EFFORTS and len(rest) == 1:
@@ -216,8 +225,10 @@ def codex_command(text: str):
 
 def unrunnable(provider: str | None, text: str) -> str | None:
     """The command ``text`` runs that a managed session cannot carry out (a menu or panel only a terminal can show), or None.
-    Claude: its menu-only commands (``/model`` without a name is one). Codex: every built-in except ``/compact``, ``/exit`` and
-    ``/model`` with a name."""
+    Claude: its menu-only commands (``/model`` without a name is one). Codex: every built-in except ``/exit`` and ``/model`` with
+    a name."""
+    if session_command(text) is not None:
+        return None
     if provider == "codex":
         command = codex_builtin(text)
         if command is None or command == "/exit" or codex_command(text) is not None:

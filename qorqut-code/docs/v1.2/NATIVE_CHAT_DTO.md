@@ -23,7 +23,10 @@ types into an agent.
 | `GET  chat?limit=&before=&conversation=&provider=` | Current state (below). `limit` 1–100 (default 50). `before` is an entry `position` cursor (older page). `conversation` **and** `provider` together select another captured conversation of the same agent as a view-only archive; a default request omits both. |
 | `GET  chat/history?before=&limit=&conversation=&provider=` | Older entries only: `{entries, older, rendered_boundary}`. `before` is required; `conversation` + `provider` select the conversation as above. |
 | `GET  chat/events?cursor=` | Server-sent events (below). `Last-Event-ID` resumes. |
+| `GET chat/commands?client=claude\|codex` | Built-in slash commands plus the owner's and agent's Claude commands. Managed `/compact` and `/clear` have `where:"qorqbot"`; the Terminals catalog is unchanged. |
 | `POST chat/messages` `{text, idempotency_key, expected_binding}` | Admit one owner message for the pinned session (below). All three fields are required. Returns at once. |
+| `POST chat/compact` `{expected_binding?, note?}` | Ask Qorqbot to file a handoff and continue in a fresh conversation. Returns `{compaction, started, waits_for_session}`. `note`, when non-empty, is trimmed and 1–2000 characters. |
+| `POST chat/clear` `{idempotency_key, expected_binding?}` | Close the conversation and start fresh with only the clear notice. Returns `{cleared:{id,closed,session}}`; repeating the key returns the first result. |
 | `POST chat/attachments` raw bytes | Owner-only copy to the selected agent's downloads; headers `Idempotency-Key`, percent-encoded UTF-8 `X-File-Name`, and `X-Chat-Binding`. Returns `{id,name,size,path,url,reference}`. |
 | `POST /api/root/thread-attachments` raw bytes | Owner-only Task-thread file copy to the configured Ordubashy's downloads, also while offline. Headers `Idempotency-Key` and percent-encoded UTF-8 `X-File-Name`; the same result shape and 25 MB bound. Saving sends no message. Normal Task/private-channel authorization still applies when posting the returned reference. |
 | `POST chat/read` `{sequence}` | Move the owner's read boundary to a completed reply: `{last_read_sequence, newest_sequence}`. |
@@ -52,10 +55,11 @@ No schema, transcript format, runtime input adapter or agent lifecycle change is
              provider: "claude" | "codex" | null, conversation_id: string | null,
              transport: "terminal" | "codex_queue" | null,
              binding: SessionBinding | null,  // the exact open binding a fresh observation matches; see below
-             detail: string },          // owner-readable status line
+             detail: string,
+             compaction: null | { id, reason: "context" | "owner", stage: "asking" | "replacing", requested_at: iso } },
   revision: int, cursor: int,           // durable visible-change counter; the same number is the event-stream position
   conversation: { conversation_id, provider, complete, finalized, error: string | null, captured_length,
-                  continues: { conversation_id, provider, at: iso } | null } | null,  // the conversation before a compaction; see below
+                  continues: { conversation_id, provider, at: iso, reason: "context" | "owner" | "clear" } | null } | null,
   conversations: [ { conversation_id, provider, updated_at, current: bool } ],  // current = the default conversation, never the selected one
   entries: [ Entry ],                   // oldest first, at most `limit`
   older: int | null,                    // pass as `before` for the next older page; null = start of the conversation
@@ -81,9 +85,13 @@ stays view-only. A native conversation id alone is ambiguous across providers, s
 is `validation_error`, as is a provider other than `claude`/`codex`), and a pair this agent never captured is `not_found`; it
 never falls back to another conversation.
 
-`conversation.continues` is always present. It names the conversation that Qorqut's own compaction closed to open this one
-(`docs/COMPACTION.md`): its `conversation_id`, its `provider` (the same as this conversation's) and `at`, when this conversation
-was opened. It is `null` for a conversation no compaction opened, and when the earlier conversation was not captured for this
+`session.compaction` is `null` unless a context or owner compaction row is waiting to open. It reports that row; `stage` is
+`replacing` after the handoff is filed or the controller gives up, and `asking` before then. A clear row is already opened and
+never counts as waiting.
+
+`conversation.continues` is always present. It names the conversation that Qorqut closed to open this one
+(`docs/COMPACTION.md`): its `conversation_id`, its `provider` (the same as this conversation's), `at`, and `reason` (`context`,
+`owner` or `clear`). It is `null` for a conversation no recorded replacement opened, and when the earlier conversation was not captured for this
 agent under the same provider. A client shows the earlier conversation above this one by reading it as a selected archive:
 its newest page with `GET chat?conversation=&provider=` and older pages with `chat/history`. The earlier conversation has a
 `continues` of its own when a compaction opened it too. The link is recorded a moment after the fresh conversation becomes
@@ -214,10 +222,17 @@ input's own, equal to `input.binding`.
 * Refusals (no input stored; all 422 unless noted): `terminal_offline` (no verified live session — Chat never starts one),
   `capture_disabled`, `capture_not_ready` (retry once the session publishes its transcript), `operation_unavailable` (503;
   sandbox/remote target), `unsupported_runtime`, `terminal_changed`,
+  `session_command` (`/compact` or `/clear`: use the dedicated composer action; it is never sent to the agent),
   `terminal_required` (a Codex built-in slash command sent to a shared Codex server, which takes plain text and cannot run it;
   decided for a new request only, after the pin check and before anything is stored; other text such as `/tmp/foo` is not affected),
   `not_found` (404), `forbidden` (403), `validation_error` (empty/oversized/control characters/bad key or missing/malformed pin),
   `idempotency_conflict` (409).
+
+The compact route returns a row shaped as `{id, reason:"owner", stage, requested_at}`. `started:false` means a context or owner
+compaction was already waiting; `waits_for_session:true` means the agent had no open session and is being woken. In Terminals mode
+both owner actions return `not_managed`. Other route refusals are `compaction_off` (`/compact` while Qorqbot's compaction is off)
+and `compaction_running` (`/clear` while a compaction or staged opening is under way). `/clear` rows use reason `clear`, record
+the idempotency key, and have `opened_at` immediately because no handoff is filed.
 
 ## Events (`GET chat/events`)
 

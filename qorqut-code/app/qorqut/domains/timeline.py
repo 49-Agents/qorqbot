@@ -438,6 +438,8 @@ class Timeline:
                                           (answer.get("message_id"), row["id"])).fetchone() if answer.get("message_id") else None
             return note["body"] if note else ""
         def said(question, answer):
+            if answer.get("status") in ("skipped", "not_now") or answer.get("talk_first"):
+                return ""
             labels = {choice["id"]: choice["label"] for choice in question.get("choices", [])}
             chosen = ", ".join(labels.get(choice, choice) for choice in answer.get("selected_choices") or [])
             return "; ".join(part for part in (chosen, written(answer).strip()) if part)

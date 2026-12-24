@@ -71,12 +71,22 @@ class Database:
 
     @contextmanager
     def read(self):
-        yield SimpleNamespace(connection=self.connection)
+        yield self.uow()
 
     @contextmanager
     def transaction(self, operation=None):
         with self.connection:
-            yield SimpleNamespace(connection=self.connection)
+            yield self.uow()
+
+    def uow(self):
+        def repository(table, **_):
+            def get(identity, required=False):
+                row = self.connection.execute(f"SELECT * FROM {table} WHERE id=?", (identity,)).fetchone()
+                if row is None and required:
+                    raise AssertionError(f"missing {table} row {identity}")
+                return dict(row) if row is not None else None
+            return SimpleNamespace(get=get)
+        return SimpleNamespace(connection=self.connection, repository=repository)
 
     def count(self, table):
         return self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -367,7 +377,8 @@ class SendOpenTests(ChatCase):
 
     def test_what_cannot_be_admitted_is_refused_before_anything_starts(self):
         self.host_starts()
-        cases = [("/clear", "key-0000010", "managed_command"), ("/model", "key-0000011", "managed_command"),
+        cases = [("/clear", "key-0000010", "session_command"), ("/compact", "key-0000016", "session_command"),
+                 ("/model", "key-0000011", "managed_command"),
                  ("/resume", "key-0000012", "managed_command"), ("/exit", "key-0000013", "session_closed"),
                  ("", "key-0000014", "validation_error"), ("hello", "short", "validation_error"),
                  ("x" * 70000, "key-0000015", "validation_error")]
@@ -377,15 +388,13 @@ class SendOpenTests(ChatCase):
                     self.chat.send(OWNER, AGENT, text, key)
                 self.assertEqual(refused.exception.code, code)
         self.assertEqual((self.managed.opened, self.inputs()), ([], 0))
-        # a command that runs headless is not a menu command: it opens and is admitted
-        self.chat.send(OWNER, AGENT, "/compact", "key-0000016")
-        self.assertEqual(self.managed.opened, [AGENT])
+        self.assertEqual((self.managed.opened, self.inputs()), ([], 0))
 
-    def test_the_menu_command_message_names_the_managed_agent_plainly(self):
+    def test_session_command_message_names_the_composer_action(self):
         with self.assertRaises(DomainError) as refused:
             self.chat.send(OWNER, AGENT, "/clear", "key-0000017")
-        self.assertIn("isn't available when Qorqbot runs the agent", refused.exception.message)
-        self.assertNotIn("Terminal", refused.exception.message)
+        self.assertEqual(refused.exception.code, "session_command")
+        self.assertEqual(refused.exception.message, "Use /compact or /clear from the composer; it isn’t sent to the agent.")
 
     def test_a_menu_command_to_an_open_session_is_refused_by_the_arbiter_with_the_same_code(self):
         pin = self.open()
@@ -637,7 +646,7 @@ class ContinuesTests(ChatCase):
         self.capture("old", "2026-11-20T09:00:00Z")
         self.capture("new", "2026-11-20T11:00:00Z")
         self.compacted("old", "new")
-        earlier = {"conversation_id": "old", "provider": "claude", "at": self.OPENED_AT}
+        earlier = {"conversation_id": "old", "provider": "claude", "at": self.OPENED_AT, "reason": "context"}
         shown = self.shown()                               # nothing of the fresh conversation is archived yet
         self.assertEqual((shown["conversation_id"], shown["continues"]), ("new", earlier))
         # The one it points to is an ordinary conversation, and can be asked for by exactly that pair.
@@ -948,11 +957,11 @@ class CatalogTests(unittest.TestCase):
     def test_the_menu_only_commands_are_unavailable_and_the_rest_run_in_chat(self):
         managed = self.by_name()
         menu = {name for name in managed if name in MANAGED_MENU_COMMANDS}
-        self.assertTrue({"/clear", "/resume", "/cost", "/status", "/model", "/help", "/context"} <= menu)
-        for name in menu:
+        self.assertTrue({"/resume", "/cost", "/status", "/model", "/help", "/context"} <= menu)
+        for name in menu - {"/clear"}:
             self.assertEqual(managed[name]["where"], "unavailable", name)
         self.assertEqual(managed["/exit"]["where"], "chat")
-        self.assertEqual(managed["/compact"]["where"], "chat")
+        self.assertEqual((managed["/compact"]["where"], managed["/clear"]["where"]), ("qorqbot", "qorqbot"))
 
     def test_the_owners_own_commands_stay_chat_commands_and_codex_has_no_managed_catalog(self):
         with tempfile.TemporaryDirectory() as home:
@@ -962,7 +971,8 @@ class CatalogTests(unittest.TestCase):
             catalog = {item["name"]: item for item in commands.catalog("claude", home=home)["commands"]}
         self.assertEqual((catalog["/deploy"]["where"], catalog["/deploy"]["source"]), ("chat", "yours"))
         codex = {item["name"]: item for item in commands.catalog("codex")["commands"]}
-        self.assertEqual((codex["/compact"]["where"], codex["/model"]["where"], codex["/exit"]["where"]), ("chat", "chat", "chat"))
+        self.assertEqual((codex["/compact"]["where"], codex["/clear"]["where"], codex["/model"]["where"], codex["/exit"]["where"]),
+                         ("qorqbot", "qorqbot", "chat", "chat"))
         self.assertEqual(codex["/new"]["where"], "unavailable")
         self.assertEqual(commands.catalog("other"), {"client": None, "commands": []})
 

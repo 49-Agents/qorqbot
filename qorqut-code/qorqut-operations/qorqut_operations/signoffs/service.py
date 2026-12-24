@@ -34,6 +34,8 @@ from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection
 from .reports import ReportTasks
 from .sources import SignoffSources
+from .submissions import Submissions, TABLES as SUBMISSION_TABLES, SCHEMA as SUBMISSION_SCHEMA
+from .task_followups import SubmissionTaskFollowups, TABLES as FOLLOWUP_TABLES, SCHEMA as FOLLOWUP_SCHEMA
 
 CATEGORIES = ("internal_change", "platform_action", "input_request")
 
@@ -41,7 +43,7 @@ STATES = ("pending", "approved", "applied", "rejected", "conflicted", "failed", 
 CONFLICTS = frozenset({"revision_conflict", "forbidden", "policy_denied", "inactive_agent",
                        "invalid_principal", "context_refresh_required", "plugin_unavailable",
                        "operation_unavailable", "profile_conflict", "document_conflict",
-                       "artifact_conflict"})
+                       "artifact_conflict", "authority_held", "authority_conflict", "owner_authority_required"})
 FILE_RECOVERY_INTERVAL = 5.0
 PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 UUID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
@@ -66,8 +68,9 @@ def _job_note_text(row, job):
 SIGNOFF_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in ("signoffs_list", "signoffs_get", "signoffs_notes_list")),
     *(CatalogEntry(name, False, "records") for name in (
-        "signoffs_comment", "signoffs_reject", "signoffs_input_create", "signoffs_input_cancel",
-        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink")),
+        "signoffs_comment", "signoffs_reject", "signoffs_input_create", "brief_submit", "signoffs_input_cancel",
+        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink",
+        "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle", "signoffs_submission_block", "signoffs_submission_track")),
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}), True)
       for name in ("signoffs_review", "signoffs_retry_apply")),
 )
@@ -79,8 +82,8 @@ def storage_contribution() -> StorageContribution:
     """The Signoff machinery's storage requirements, for the host's assembly: the engine owns the Signoff tables
     (``signoffs``, ``signoff_notes``, ``signoff_attention``, ``signoff_notifications``, ...) in its core schema and
     contributes immutable draft versions here. These host-created tables must also exist in the composed target."""
-    return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None)},
-                               schema=DRAFT_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
+    return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None), **SUBMISSION_TABLES, **FOLLOWUP_TABLES},
+                               schema=DRAFT_SCHEMA + SUBMISSION_SCHEMA + FOLLOWUP_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
 
 
 class SignoffService:
@@ -119,6 +122,8 @@ class SignoffService:
         self.reports = ReportTasks(self)
         self.drafts = DraftReviews(self)
         self.rejection = Rejection(self)
+        self.submissions = Submissions(self)
+        self.submission_tasks = SubmissionTaskFollowups(self)
         self._next_notification_tick = 0
         self._next_file_recovery_tick = 0
 
@@ -146,6 +151,7 @@ class SignoffService:
         return (
             OperationDescriptor("signoffs_get", {"type": "object",
                 "required": ["signoff_id"], "properties": {**common, "signoff_id": SIGNOFF_ID,
+                    "submission_id": UUID_SCHEMA,
                     "draft_history_before": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}}},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._get_operation, locate_scope=self.lookup,
                 complete_references=complete_signoff_id('signoffs_get'),
@@ -160,7 +166,7 @@ class SignoffService:
                 "updated_after": {"oneOf": [{"const": 0}, {"type": "string", "maxLength": 4096}]} }},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._list_operation,
                 description=instruction_text('service-list-visible-proposals-in-the-selected-project-or')),
-            *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
+            self.submission_tasks.descriptor(), *self.submissions.descriptors(), *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
 
     def contribution(self) -> CatalogContribution:
         """The engine's Signoff catalog contribution (authority metadata plus installed descriptors)."""
@@ -339,8 +345,12 @@ class SignoffService:
             context = replace(context, project_id=None, review_project_id=None)
         context = self._context(context, uow)
         self._review_selector(context, arguments)
-        return {"signoff": self._dto(self._row(context, arguments["signoff_id"], uow), uow,
-                                     draft_history_before=arguments.get('draft_history_before'))}
+        row = self._row(context, arguments["signoff_id"], uow)
+        result = {"signoff": self._dto(row, uow, draft_history_before=arguments.get('draft_history_before'))}
+        submission = self.submissions.view(row, uow, arguments['submission_id']) if arguments.get('submission_id') else None
+        if submission is not None:
+            result['submission'] = submission
+        return result
 
     @staticmethod
     def _review_selector(context, arguments):
@@ -558,6 +568,7 @@ class SignoffService:
         platform = {}
         if descriptor.signoff_category == "platform_action":
             platform = self.ports.require("platform", PLATFORM_UNAVAILABLE).staging_values(context, plan, old, uow)
+        plan = self.app.authority.stamp_proposal(context, descriptor, plan, uow)
         row = uow.repository("signoffs", project_id=plan.review_project_id).insert({
             "id": platform.get("id") or self.id_factory(), "category": descriptor.signoff_category,
             "execution_job_id": platform.get("execution_job_id"), "review_scope_kind": "global" if plan.review_project_id is None else "project",
@@ -615,6 +626,26 @@ class SignoffService:
     def _decision_result(self, context, row, uow, *, replayed=False):
         return OperationResult(context.request_id, "accepted" if row["state"] == "approved" else "ok",
                                data={"signoff": self._dto(row, uow), "replayed": replayed})
+
+    def _same_submission(self, decision, submitted_input, uow):
+        original = uow.connection.execute('SELECT payload_json FROM signoff_submissions WHERE id=?',
+                                          (decision['submission_id'],)).fetchone()
+        return (original is not None and self.submissions.input_key(json.loads(original['payload_json']))
+                == self.submissions.input_key(submitted_input))
+
+    def _replay_submission(self, context, replay, uow, submitted_input=None):
+        # Keep pre-upgrade receipt hashes readable. New envelopes additionally preserve
+        # exact text/fields; equivalent ordering of selection/question arrays is harmless.
+        data = plain(replay.data)
+        if isinstance(data, dict):
+            signoff = data.get('signoff', {})
+        else:
+            signoff = ((replay.error or {}).get('details') or {}).get('signoff') or {}
+        decision = signoff.get('decision') or {}
+        if decision.get('submission_id') and submitted_input is not None and not self._same_submission(decision, submitted_input, uow):
+            raise DomainError('idempotency_conflict', 'Idempotency key was already used for different submitted content')
+        return replace(replay, request_id=context.request_id,
+                       data={**data, 'replayed': True} if isinstance(data, dict) else data)
 
     def _stale(self, context, row, uow, message, cause=None):
         details = {"signoff": self._dto(row, uow)} | ({"cause": cause} if cause else {})
@@ -704,6 +735,7 @@ class SignoffService:
     def _decision(self, context, signoff_id, *, decision, proposal_revision, payload_hash,
                   expected_status_revision, idempotency_key, feedback=None):
         try:
+            submitted_feedback = feedback
             if decision not in ("approve", "reject", "retry"):
                 raise DomainError("validation_error", "Unknown owner decision")
             InvocationOptions(expected_revision=expected_status_revision, idempotency_key=idempotency_key)
@@ -728,16 +760,17 @@ class SignoffService:
                 namespace = "project:" + context.project_id if context.project_id else "global"
                 replay = receipts.lookup(context.principal_id, namespace, operation, idempotency_key, input_hash)
                 if replay:
-                    if replay.status == "error":
-                        return self.app.result(context, replay)
-                    return self._decision_result(context, row, uow, replayed=True)
+                    return self._replay_submission(context, replay, uow,
+                        {'decision': decision, 'feedback': submitted_feedback} if decision != 'retry' else None)
                 if not self._binding_matches(row, proposal_revision, payload_hash):
                     raise self._stale(context, row, uow, "Prepared proposal binding changed")
                 if row["category"] == "input_request":
                     raise DomainError("invalid_transition", "Input requests must be answered, not approved or rejected")
                 previous = row["decision_json"]
                 if decision != "retry" and previous:
-                    if previous["kind"] != decision or self.decision_text(previous, uow) != feedback:
+                    same = (self._same_submission(previous, {'decision': decision, 'feedback': submitted_feedback}, uow)
+                            if previous.get('submission_id') else self.decision_text(previous, uow) == feedback)
+                    if previous["kind"] != decision or not same:
                         raise self._stale(context, row, uow, "This proposal already has a different owner decision")
                     result = self._decision_result(context, row, uow, replayed=True)
                 else:
@@ -749,8 +782,10 @@ class SignoffService:
                         raise self._stale(context, row, uow, "This application cannot be safely retried")
                     if decision == "reject":
                         message_id = self.notes.decision_message(context, row, feedback, uow, rejecting=True)
-                        row = self._update(row, {"state": "rejected", "decision_json": {
-                            "kind": "reject", "by": context.principal_id, "at": self.clock(), "message_id": message_id}}, uow)
+                        decision_record = self.submissions.capture(context, row, {'decision': decision, 'feedback': submitted_feedback},
+                            {"kind": "reject", "by": context.principal_id, "at": self.clock(), "message_id": message_id}, uow, kind='decision')
+                        decision_record = self.app.authority.resolve_submission(context, row, decision_record, uow)
+                        row = self._update(row, {"state": "rejected", "decision_json": decision_record}, uow)
                         result = self._decision_result(context, row, uow)
                     else:
                         try:
@@ -761,10 +796,20 @@ class SignoffService:
                                 self.app.validate_prepared(proposer, plan, uow, receipt_id=row["id"],
                                     allow_unverified_files=True, require_approval=False)
                             else:
-                                _, plan = self._validate(row, uow)
+                                proposer, plan = self._validate(row, uow)
                         except DomainError as exc:
                             if decision != "retry" and exc.code in CONFLICTS:
-                                row = self._update(row, {"state": "conflicted", "error_json": exc.to_dict()}, uow)
+                                changes = {"state": "conflicted", "error_json": exc.to_dict()}
+                                # Owner and card identity were already checked. A stale
+                                # effect never authorizes applying, but its full input
+                                # still belongs in the inbox, including in stock mode.
+                                decision_record = self.submissions.capture(context, row,
+                                    {'decision': decision, 'feedback': submitted_feedback},
+                                    {"kind": "approve", "by": context.principal_id, "at": self.clock(),
+                                     "message_id": None}, uow, kind='decision')
+                                changes["decision_json"] = self.app.authority.resolve_submission(
+                                    context, row, decision_record, uow, plan_conflicted=True)
+                                row = self._update(row, changes, uow)
                                 # The owner sees why, for example a changed assignee or membership.
                                 stale = self._stale(context, row, uow, "Prepared targets or authority changed: " + exc.message,
                                                     cause=exc.to_dict())
@@ -773,10 +818,20 @@ class SignoffService:
                                 raise
                         else:
                             message_id = self.notes.decision_message(context, row, feedback, uow) if decision != "retry" else None
-                            ApplyReceipts(uow).create(plan, receipt_id=row["id"], signoff_id=row["id"])
-                            row = self._update(row, {"state": "approved", "error_json": None,
-                                "decision_json": previous or {"kind": "approve", "by": context.principal_id,
-                                                                "at": self.clock(), "message_id": message_id}}, uow)
+                            decision_record = previous
+                            if decision_record is None:
+                                decision_record = self.submissions.capture(context, row, {'decision': decision, 'feedback': submitted_feedback},
+                                    {"kind": "approve", "by": context.principal_id, "at": self.clock(), "message_id": message_id}, uow, kind='decision')
+                                decision_record = self.app.authority.resolve_submission(context, row, decision_record, uow,
+                                                                                         executor=proposer)
+                            resolution = decision_record.get("authority_resolution") or {}
+                            if resolution.get("state") == "held":
+                                row = self._update(row, {"state": "conflicted", "decision_json": decision_record,
+                                    "error_json": {"code": "authority_held", "message": resolution["reason"], "retryable": False}}, uow)
+                            else:
+                                ApplyReceipts(uow).create(plan, receipt_id=row["id"], signoff_id=row["id"])
+                                row = self._update(row, {"state": "approved", "error_json": None,
+                                    "decision_json": decision_record}, uow)
                             result = self._decision_result(context, row, uow)
                 receipts.save(context.principal_id, namespace, operation, idempotency_key, input_hash, result)
             self._wake.set()
@@ -814,8 +869,11 @@ class SignoffService:
 
     def respond(self, context, signoff_id, *, proposal_revision, payload_hash,
                 expected_status_revision, idempotency_key, notes=_UNSET, selected_choices=_UNSET,
-                draft_values=_UNSET, answers=_UNSET):
+                draft_values=_UNSET, answers=_UNSET, talk_first=_UNSET):
         try:
+            submitted_input = {key: plain(value) for key,value in (
+                ('notes',notes),('selected_choices',selected_choices),('draft_values',draft_values),('answers',answers),('talk_first',talk_first))
+                if value is not _UNSET}
             InvocationOptions(expected_revision=expected_status_revision, idempotency_key=idempotency_key)
             if not idempotency_key or type(proposal_revision) is not int or proposal_revision < 1:
                 raise DomainError("validation_error", "Response requires the current binding and an idempotency key")
@@ -823,11 +881,32 @@ class SignoffService:
                 context = self._context(context, uow, owner=True)
                 self.app.ensure_writes_open(uow)
                 row = self._row(context, signoff_id, uow)
+                if talk_first is not _UNSET and type(talk_first) is not bool:
+                    raise DomainError('validation_error', 'Talk first must be a boolean')
                 if row['category'] != 'input_request':
+                    if talk_first is True:
+                        raise DomainError('validation_error', 'Talk first is only for question cards')
                     raise DomainError('invalid_transition', 'Use approve or reject for a prepared action')
                 form = row['preview_json']['input']
                 grouped = questions.is_questionnaire(form)
-                if grouped:
+                if talk_first is True:
+                    if not (grouped or ('schema_version' not in form and form.get('kind') in ('question', 'request'))):
+                        raise DomainError('validation_error', 'Talk first is only for question cards')
+                    if ((notes is not _UNSET and (not isinstance(notes, str) or notes.strip()))
+                            or (selected_choices is not _UNSET and selected_choices != [])
+                            or (answers is not _UNSET and answers != []) or draft_values is not _UNSET):
+                        raise DomainError('validation_error', 'Talk first sends the card with nothing filled in')
+                    if grouped:
+                        answers = [{'question_id': q['id'], 'selected_choices': [], 'notes': '', 'status': 'not_now'}
+                                   for q in form['questions']]
+                        messages = questions.answer_messages(form, answers)
+                        for message in messages:
+                            self.notes.validate(message)
+                        comment = ''
+                    else:
+                        notes, selected = '', []
+                    response_input = {'talk_first': True}
+                elif grouped:
                     if any(value is not _UNSET for value in (selected_choices, draft_values)):
                         raise DomainError('validation_error', 'Question answers cannot be mixed with single-question or draft-review fields')
                     # One optional comment on the whole form, besides each question's own answer.
@@ -860,7 +939,7 @@ class SignoffService:
                 namespace = 'project:' + context.project_id if context.project_id else 'global'
                 replay = receipts.lookup(context.principal_id, namespace, 'signoffs_respond', idempotency_key, input_hash)
                 if replay:
-                    return self._decision_result(context, row, uow, replayed=True)
+                    return self._replay_submission(context, replay, uow, submitted_input)
                 if (not self._binding_matches(row, proposal_revision, payload_hash)
                         or row['status_revision'] != expected_status_revision or row['state'] != 'pending' or row['superseded_by_id']):
                     raise self._stale(context, row, uow, 'This input request has changed or already received a response')
@@ -875,8 +954,11 @@ class SignoffService:
                     if is_draft(row):
                         saved = self.drafts.save(context, row, draft_values, uow)
                         decision.update(draft_values=draft_values, draft_revision=saved['revision'])
-                row = self._update(row, {'state': 'answered', 'decision_json': {'kind': 'respond',
-                    'by': context.principal_id, 'at': self.clock(), **decision}}, uow)
+                if talk_first is True:
+                    decision['talk_first'] = True
+                decision = self.submissions.capture(context, row, submitted_input,
+                    {'kind': 'respond', 'by': context.principal_id, 'at': self.clock(), **decision}, uow)
+                row = self._update(row, {'state': 'answered', 'decision_json': decision}, uow)
                 result = self._decision_result(context, row, uow)
                 receipts.save(context.principal_id, namespace, 'signoffs_respond', idempotency_key, input_hash, result)
                 return result

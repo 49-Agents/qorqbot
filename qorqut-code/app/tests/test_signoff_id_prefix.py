@@ -4,6 +4,8 @@ from dataclasses import replace
 import unittest
 from uuid import uuid4
 
+from qorqut_operations.records import public_ids
+
 import test_signoff_scope_lookup as fixture
 from test_task_project_lookup import Delegation
 
@@ -17,6 +19,10 @@ class SignoffIdPrefixes(unittest.TestCase):
         with patch('qorqut_operations.signoffs.inputs.new_id', return_value=identity):
             return self.ask(project, key=title, title=title, ctx=self.owner_ctx if project == self.gamma else None)
 
+    def named_global(self, identity, title):
+        with patch('qorqut_operations.signoffs.inputs.new_id', return_value=identity):
+            return self.ask(None, key=title, title=title, ctx=self.owner_ctx)
+
     def test_unique_prefix_reads_and_cancels_case_insensitively(self):
         signoff = self.named('a1b2c3d4-1111-4111-8111-111111111111', self.alpha, 'First question')
         result = self.call('signoffs_get', {'signoff_id': 'A1B2C3D4'})
@@ -29,6 +35,23 @@ class SignoffIdPrefixes(unittest.TestCase):
         replay = self.call('signoffs_input_cancel', {'signoff_id': signoff['id']}, project_id=self.alpha,
                            idempotency_key=key)
         self.assertEqual(replay.status, 'ok', replay.to_dict())
+
+    def test_eight_character_short_ids_name_a_project_or_a_global_signoff(self):
+        project_signoff = self.named('1b2c3d4e-1111-4111-8111-111111111111', self.alpha, 'Project question')
+        global_signoff = self.named_global('f0e1d2c3-1111-4111-8111-111111111111', 'Global question')
+        for short_id, expected in (('1b2c3d4e', project_signoff), ('F0E1D2C3', global_signoff)):
+            with self.subTest(short_id=short_id):
+                result = self.call('signoffs_get', {'signoff_id': short_id})
+                self.assertEqual(result.status, 'ok', result.to_dict())
+                self.assertEqual(result.data['signoff']['id'], expected['id'])
+
+    def test_a_public_id_names_the_signoff_it_was_drawn_for(self):
+        signoff = self.named('d0c1b2a3-1111-4111-8111-111111111111', self.alpha, 'Public question')
+        with self.db.transaction() as uow:
+            public_ids.register(uow.connection, 'record', signoff['id'], 'abc234')
+        result = self.call('signoffs_get', {'signoff_id': 'abc234'})
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        self.assertEqual(result.data['signoff']['id'], signoff['id'])
 
     def test_prefix_uses_the_calling_operations_visibility(self):
         signoff = self.named('b1b2c3d4-1111-4111-8111-111111111111', self.alpha, 'My question')

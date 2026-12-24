@@ -93,7 +93,12 @@ def scope_reads(uow, project_id, tasks, principal_id):
     assigned = grouped(connection,
         "SELECT from_id, to_id FROM relationships WHERE project_id IS ? AND from_type='task' AND role='assigned_to' "
         "AND from_id IN ({ids}) ORDER BY to_id", project_id, ids)
-    return {"blockers": blockers, "related": related,
+    outcomes = grouped(connection,
+        "SELECT o.task_id,o.*,e.label AS evidence_label,e.reference AS evidence_reference,e.recorded_by AS evidence_recorded_by "
+        "FROM task_outcomes o JOIN tasks t ON t.id=o.task_id LEFT JOIN task_outcome_evidence e ON e.id=o.evidence_id "
+        "WHERE t.project_id IS ? AND o.task_id IN ({ids}) ORDER BY o.created_at,o.id", project_id, ids)
+    return {"outcomes": {key: [dict(row) for row in members] for key, members in outcomes.items()},
+            "blockers": blockers, "related": related,
             "blocks": {key: [row[1] for row in rows] for key, rows in blocks.items()},
             "children": {key: [{"id": row[1], "title": row[2], "status": row[3]} for row in rows] for key, rows in children.items()},
             "follows": {key: rows[0] for key, rows in follows.items()},
@@ -129,6 +134,7 @@ def task_views(ctx, tasks, uow, now, lookup=None):
             "created_by_kind": creator.get("kind", "") if creator else "",
             "tags": read["labels"].get(task_id, []), "fields": custom_fields(task), **attributes(task),
             "thread_id": item.thread_id, "note_count": read["counts"].get(task_id, 0),
+            "outcomes": read["outcomes"].get(task_id, []),
             **project_workers(uow, task, lookup),
             "assignee_ids": assignee_ids, "assignees": [lookup.person(identity) for identity in assignee_ids],
             "archived": bool(task.get("archived")),

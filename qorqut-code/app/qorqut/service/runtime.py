@@ -714,6 +714,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # The mode is asked on every pass (the owner can switch while the service runs): in Terminals mode nothing wakes a worker.
     unreachable_workers = paced(UNREACHABLE_PASS_SECONDS,
                                 lambda uow: unreachable.reconcile(uow, terminal=runtime_mode.is_terminal(runtime.paths)))
+    # A private Signoff comment kept its event even when no coordinator was
+    # available. Readdress only its delivery before the existing nudge reads.
+    private_signoff_deliveries = paced(30.0, lambda uow: runtime.private_conversations.reconcile_signoff_deliveries(
+        uow, runtime.resolver.runtime_context))
 
     def reconcile_inbox(uow):
         # The one bounded inbox reconcile hook: the retained Task snoozes, the shared reminders' due boundaries and pending
@@ -726,6 +730,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         isolated(uow, "Reminder reconcile", lambda: runtime.reminders.reconcile(uow))
         isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
         isolated(uow, "Unreachable worker reconcile", lambda: unreachable_workers(uow))
+        isolated(uow, "Private Signoff delivery reconcile", lambda: private_signoff_deliveries(uow))
         # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
         # approval the Signoff observer missed. Starting a run is the native Chat backend's pass (``experience/runs.py``).
         isolated(uow, "Experience runs due", lambda: runtime.experience.runs.due(uow))

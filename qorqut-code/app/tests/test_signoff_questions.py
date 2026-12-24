@@ -11,9 +11,11 @@ from unittest.mock import patch
 from starlette.requests import Request
 from qorqut_operations.contracts import DomainError, Principal, canonical_hash, new_id, plain
 from qorqut_operations.signoffs.inputs import validate_form, validate_response
-from qorqut_operations.signoffs.questions import validate_answers
+from qorqut_operations.signoffs.questions import answer_messages, validate_answers
 from qorqut.transport.http import HTTPAPI
 from qorqut.transport.mcp_presentation import present
+from qorqut.domains.timeline import Timeline
+from qorqut.trace.records import answer_parts
 import test_signoff_sources as fixtures
 
 
@@ -54,6 +56,20 @@ class QuestionValidationTests(unittest.TestCase):
         with self.assertRaises(DomainError) as error:
             validate_answers(validate_form(f), a)
         self.assertEqual(set(error.exception.details['field_errors']), {'materials'})
+
+    def test_not_now_satisfies_required_and_notes_required_without_other_content(self):
+        f, a = validate_form(form()), answers()
+        a[1].update(selected_choices=[], notes='  ', not_now=True)
+        result = validate_answers(f, a)
+        self.assertEqual(result[1], {'question_id': 'materials', 'selected_choices': [], 'notes': '', 'status': 'not_now'})
+        self.assertEqual(answer_messages(f, result)[1], 'Which materials?\n\nNot now.')
+        for changes in ({'notes': 'Later'}, {'selected_choices': ['yes']}, {'notes': 'x', 'selected_choices': ['yes']}):
+            rejected = deepcopy(a); rejected[1].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(DomainError) as error:
+                validate_answers(f, rejected)
+            self.assertEqual(error.exception.details['field_errors']['materials'], 'Not now cannot be combined with an answer.')
+        a[1]['not_now'] = 'yes'
+        with self.assertRaises(DomainError): validate_answers(f, a)
 
     def test_invalid_forms_fail_closed(self):
         variants = []
@@ -119,6 +135,112 @@ class QuestionSubmissionTests(unittest.TestCase):
 
     def saved(self, s):
         return self.invoke('signoffs_get', {'signoff_id': s['id']})['signoff']
+
+    def talk(self, s, **changes):
+        body = {'proposal_revision': s['proposal_revision'], 'payload_hash': s['payload_hash'],
+                'expected_status_revision': s['status_revision'], 'idempotency_key': new_id(), 'talk_first': True, **changes}
+        return self.signoffs.respond(self.ctx, s['id'], **body)
+
+    def test_not_now_is_stored_and_projected_as_one_question(self):
+        s = self.create()['signoff']
+        a = answers(); a[1].update(selected_choices=[], notes='', not_now=True)
+        result = self.respond(s, answers=a)
+        self.assertEqual(result.status, 'ok', result.error)
+        decision = plain(result.data)['signoff']['decision']
+        self.assertEqual(decision['answers'][1]['status'], 'not_now')
+        self.assertNotIn('not_now', decision['answers'][1])
+        notes = self.invoke('signoffs_notes_list', {'signoff_id': s['id']})['notes']
+        self.assertEqual(notes[1]['body'], 'Which materials?\n\nNot now.')
+        text, short, _ = answer_parts({'input': s['input']}, decision, {n['id']: n for n in notes})
+        self.assertIn('Which materials?: Not now', text)
+        self.assertIn('Not now', short)
+        with self.db.read() as uow:
+            row = {'id': s['id'], 'preview_json': json.dumps({'input': s['input']}), 'decision_json': json.dumps(decision)}
+            words = Timeline.owner_words(row, uow)
+            self.assertIn('Use the main room?: Yes', words)
+            self.assertNotIn('Which materials?', words)
+
+    def test_talk_first_grouped_receipt_and_blank_followup_parity(self):
+        s, key = self.create()['signoff'], new_id()
+        result = self.talk(s, idempotency_key=key)
+        self.assertEqual(result.status, 'ok', result.error)
+        final = plain(result.data)['signoff']; decision = final['decision']
+        self.assertEqual(final['state'], 'answered')
+        self.assertTrue(decision['talk_first'])
+        self.assertEqual([a['question_id'] for a in decision['answers']], ['location', 'materials', 'details'])
+        for a in decision['answers']:
+            self.assertEqual((a['status'], a['selected_choices'], a['notes']), ('not_now', [], ''))
+            self.assertTrue(a['message_id'])
+        notes = self.invoke('signoffs_notes_list', {'signoff_id': s['id']})['notes']
+        self.assertEqual(len(notes), 3)
+        self.assertTrue(all(n['body'].endswith('\n\nNot now.') for n in notes))
+        text, short, folded = answer_parts({'input': s['input']}, decision, {n['id']: n for n in notes})
+        self.assertEqual(short, 'Talk first')
+        self.assertIn('Talk first', text)
+        self.assertEqual(len(folded), 3)
+        with self.db.read() as uow:
+            row = {'id': s['id'], 'preview_json': json.dumps({'input': s['input']}), 'decision_json': json.dumps(decision)}
+            with self.assertRaisesRegex(DomainError, 'no words or choices'): Timeline.owner_words(row, uow)
+        replay = self.talk(s, idempotency_key=key)
+        self.assertEqual(replay.status, 'ok', replay.error)
+        self.assertTrue(plain(replay.data)['replayed'])
+        self.assertEqual(plain(replay.data)['signoff']['decision'], decision)
+        self.assertEqual(self.talk(s, idempotency_key=key, notes='').error['code'], 'idempotency_conflict')
+        self.assertEqual(self.talk(s, idempotency_key=key, talk_first=False, answers=answers()).error['code'], 'idempotency_conflict')
+        with self.db.read() as uow:
+            submission = uow.connection.execute('SELECT payload_json FROM signoff_submissions WHERE id=?', (decision['submission_id'],)).fetchone()
+            self.assertEqual(json.loads(submission['payload_json']), {'talk_first': True})
+            self.assertEqual(uow.connection.execute('SELECT count(*) FROM signoff_submission_tasks WHERE submission_id=?', (decision['submission_id'],)).fetchone()[0], 0)
+            self.assertTrue(self.signoffs.sources.decided(self.ctx, [self.source], uow)[('task', 'work', None)]['talk_first'])
+        self.assertFalse(self.task()['input_needed'])
+
+    def test_talk_first_legacy_question_and_request_require_no_message(self):
+        for kind in ('question', 'request'):
+            self.form = {'kind': kind, 'title': 'One question', 'explanation': 'Answer it.', 'selection_mode': 'none', 'notes_required': True}
+            s = self.create(key=kind, source=False)['signoff']
+            result = self.talk(s)
+            self.assertEqual(result.status, 'ok', result.error)
+            final = plain(result.data)['signoff']
+            self.assertEqual(final['state'], 'answered')
+            self.assertEqual((final['decision']['message_id'], final['decision']['selected_choices'], final['decision']['talk_first']), (None, [], True))
+            self.assertEqual(final['note_count'], 0)
+            text, short, _ = answer_parts({'input': s['input']}, final['decision'], {})
+            self.assertEqual((text, short), ('Talk first', 'Talk first'))
+            with self.db.read() as uow:
+                row = {'id': s['id'], 'preview_json': json.dumps({'input': s['input']}), 'decision_json': json.dumps(final['decision'])}
+                with self.assertRaisesRegex(DomainError, 'no words or choices'): Timeline.owner_words(row, uow)
+
+    def test_talk_first_refuses_content_and_draft_reviews(self):
+        s = self.create()['signoff']
+        for changes in ({'notes': 'Wait'}, {'selected_choices': ['yes']}, {'answers': answers()}, {'draft_values': {}}, {'talk_first': 'yes'}):
+            with self.subTest(changes=changes):
+                result = self.talk(s, **changes)
+                self.assertEqual(result.error['code'], 'validation_error')
+                if 'talk_first' not in changes:
+                    self.assertEqual(result.error['message'], 'Talk first sends the card with nothing filled in')
+        self.assertEqual(self.saved(s)['state'], 'pending')
+        self.form = {'kind': 'draft_review', 'title': 'Review draft', 'explanation': 'Review it.', 'selection_mode': 'none',
+                     'draft_fields': [{'id': 'body', 'label': 'Body', 'value': 'Initial', 'required': True}]}
+        draft = self.create(key='draft-talk', source=False)['signoff']
+        error = self.talk(draft).error
+        self.assertEqual((error['code'], error['message']), ('validation_error', 'Talk first is only for question cards'))
+
+    def test_http_route_passes_not_now_and_talk_first(self):
+        async def request_for(s, payload):
+            body = json.dumps({'proposal_revision': s['proposal_revision'], 'payload_hash': s['payload_hash'],
+                'expected_status_revision': s['status_revision'], 'idempotency_key': new_id(), **payload}).encode()
+            async def receive(): return {'type': 'http.request', 'body': body, 'more_body': False}
+            request = Request({'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]}, receive)
+            return await HTTPAPI.signoff_route(NS(runtime=NS(signoffs=self.signoffs)), request, self.ctx, ['signoffs', s['id'], 'respond'])
+        s = self.create(key='http-not-now', source=False)['signoff']
+        a = answers(); a[1].update(selected_choices=[], notes='', not_now=True)
+        response = asyncio.run(request_for(s, {'answers': a}))
+        self.assertEqual(response.status_code, 200, response.body)
+        self.assertEqual(json.loads(response.body)['data']['signoff']['decision']['answers'][1]['status'], 'not_now')
+        s = self.create(key='http-talk', source=False)['signoff']
+        response = asyncio.run(request_for(s, {'talk_first': True}))
+        self.assertEqual(response.status_code, 200, response.body)
+        self.assertTrue(json.loads(response.body)['data']['signoff']['decision']['talk_first'])
 
     def test_one_final_decision_releases_source_and_preserves_every_answer(self):
         s = self.create()['signoff']

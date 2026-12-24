@@ -91,6 +91,7 @@ class AcknowledgeTests(unittest.TestCase):
     def test_the_owner_acknowledges_without_an_answer(self):
         ctx = self.coordinator()
         signoff = self.posted(ctx)
+        self.refused(self.respond(signoff, talk_first=True), 'validation_error')
         self.refused(self.respond(signoff, selected_choices=['x']), 'validation_error')
         self.assertEqual(self.state(signoff['id']), 'pending')
         result = self.respond(signoff)
@@ -178,8 +179,8 @@ class AcknowledgeTests(unittest.TestCase):
         self.refused(self.clear(ctx, [event], [{'event_id': event, 'message_id': new_id()}]), 'owner_note_unread')
         self.assertEqual(self.pending(ctx), {event})
         self.assertEqual(self.clear(ctx, [event], [{'event_id': event, 'message_id': note}]).status, 'ok')
-        self.assertEqual(self.pending(ctx), set())
-        # Retrying a completed acknowledgement is harmless and needs no reference.
+        self.assertEqual(self.pending(ctx), {event})  # Receipt is not disposition of the two questions.
+        # Retrying a received acknowledgement is harmless and needs no reference.
         self.assertEqual(self.clear(ctx, [event]).status, 'ok')
 
     def test_a_blank_acknowledgement_clears_by_id(self):
@@ -210,7 +211,7 @@ class AcknowledgeTests(unittest.TestCase):
         self.assertEqual(self.clear(ctx, [blank]).status, 'ok')
         self.assertEqual(self.clear(ctx, [first, second], [{'event_id': first, 'message_id': first_note},
                                                            {'event_id': second, 'message_id': second_note}]).status, 'ok')
-        self.assertEqual(self.pending(ctx), set())
+        self.assertEqual(self.pending(ctx), {first, second})  # Both full inputs still need handling.
 
     def test_available_events_are_cleared_and_unavailable_ids_are_reported_in_order(self):
         ctx = self.coordinator()

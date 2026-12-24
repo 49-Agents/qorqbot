@@ -446,6 +446,8 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
     kind = decision.get("kind")
     answers = decision.get("answers")
     if isinstance(answers, list) and answers:
+        if decision.get("talk_first"):
+            lines.append("Talk first")
         questions = {q.get("id"): q for q in inp.get("questions") or [] if isinstance(q, dict)}
         shorts = []
         for answer in answers:
@@ -455,7 +457,9 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
             note_for(answer.get("message_id"))
             note = (answer.get("notes") or "").strip()
             head = question.get("prompt") or answer.get("question_id")
-            if labels:
+            if answer.get("status") == "not_now":
+                line = f"{head}: Not now"
+            elif labels:
                 line = f"{head}: {', '.join(labels)}"
             elif answer.get("status") == "skipped":
                 line = f"{head}: (skipped)"
@@ -464,12 +468,14 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
             if note:
                 line += f"\n  Notes: {note}"
             lines.append(line)
-            shorts.append(", ".join(labels) or (clip(note, 40) if note else "-"))
-        short = " | ".join(shorts)
+            shorts.append("Not now" if answer.get("status") == "not_now" else ", ".join(labels) or (clip(note, 40) if note else "-"))
+        short = "Talk first" if decision.get("talk_first") else " | ".join(shorts)
     else:
         labels = _labels(inp.get("choices"), decision.get("selected_choices"))
         note = note_for(decision.get("message_id"))
-        if kind == "approve":
+        if decision.get("talk_first"):
+            lines.append("Talk first")
+        elif kind == "approve":
             lines.append("Approved")
         elif kind == "reject":
             lines.append("Rejected")
@@ -479,7 +485,7 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
             lines.append("Acknowledged (no choice, no note)")
         if note:
             lines.append(f"Notes: {note}")
-        short = ", ".join(labels) or (clip(note, 80) if note else "")
+        short = "Talk first" if decision.get("talk_first") else ", ".join(labels) or (clip(note, 80) if note else "")
     values = decision.get("draft_values")
     if isinstance(values, dict) and values:
         lines.append(f"Edited draft values (revision {decision.get('draft_revision')}):")

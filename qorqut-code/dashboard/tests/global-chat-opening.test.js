@@ -17,9 +17,15 @@ const between = (from, to) => {
 };
 const submitSource = between('  async function submit(text) {', '  // A definitely undelivered input is resent');
 const openingSource = between('  const opening = {', '  let freshChoice = null;');
-const bubbleSource = between('  function openingBubble() {', '  function presentReceipts');
+const bubbleSource = between('  function openingBubble(delivered) {', '  function presentReceipts');
 const stateSource = between('const GLOBAL_CHAT_INPUT_STATE = {', '// The expanded text');
 const entrySource = between('  const presentEntry = entry =>', '  const isAgentMessage');
+const line = pattern => source.match(pattern)[0];
+// The delivered inputs a stream event or a reload reads (`inputs`), and the receipts built from them: the pending bubble has to give way
+// to the row of the same request key.
+const receiptsSource = [line(/^const GLOBAL_CHAT_ECHO_SLACK = .*;$/m), line(/^const globalChatText = .*;$/m),
+  between('const globalChatKey = ', 'function globalChatReadable'), between('const GLOBAL_CHAT_INPUT_LABEL = ', 'const globalChatBase'),
+  between('  function inputVisible(item, noticeIds) {', '  // ---- session status')].join('\n');
 const globalChatText = text => String(text ?? '').replace(/\r\n/g, '\n').trimEnd();
 
 const asleep = {provider: 'claude', can_send: true, binding: null, state: 'offline', managed: {open: false, off: false, phase: 'idle'}};
@@ -30,11 +36,21 @@ function chat({session = asleep, files = [], admit, binding = 'binding-9999', dr
   const calls = {admitted: [], uploads: [], banners: [], accepted: []};
   const opened = new Map(), sends = new Map(), inflight = new Map(), drafts = new Map([[SCOPE, draft]]), fileStore = new Map([[SCOPE, files]]);
   const entries = new Map();
+  const accepted = new Map(), hidden = new Set(), resends = new Map();
   const view = {draft, getDraft: () => view.draft, setDraft: v => { view.draft = v; }, scrollToBottom() {}};
   const state = {composerScope: SCOPE, session};
   const make = new Function('GLOBAL_CHAT_OPENING', 'GLOBAL_CHAT_INFLIGHT', 'agentId', 'agentRuntime', 'session', 'composerScope', 'GLOBAL_CHAT_DRAFTS', 'view', 'live', 'coreData', 'api', 'stateUrl', 'reads',
     'globalChatText', 'entries', 'GLOBAL_CHAT_INPUT_STATE',
     `${stateSource.replace('const GLOBAL_CHAT_INPUT_STATE', 'const UNUSED')}; ${openingSource}; ${bubbleSource}; return {opening, openingBubble};`);
+  const receipts = new Function('GLOBAL_CHAT_ACCEPTED', 'GLOBAL_CHAT_HIDDEN', 'GLOBAL_CHAT_RESENDS', 'GLOBAL_CHAT_OPENING', 'agentId', 'label', 'entries', 'initialSession',
+    `${receiptsSource}
+    let session = initialSession, conversation = null, inputs = [], shownInputs = [], hasLocal = false;
+    const viewedKey = () => globalChatKey(conversation);
+    const liveBinding = () => session?.binding || null;
+    const viewingLive = () => !!liveBinding() && globalChatKey(liveBinding()) === viewedKey();
+    return {presentInputs, openingBubble, setInputs(list) { inputs = list; }, setConversation(next) { conversation = next; },
+      takeInput(item) { inputs = [item, ...inputs.filter(old => old.id !== item.id)]; }};`);
+  const bubbleParts = receipts(accepted, hidden, resends, opened, 'agent-1', 'Ada', entries, session);
   const api = async (url, request) => {
     if (request?.method === 'POST') { calls.uploads.push({url, headers: request.headers}); return {data: {reference: '[file saved]'}}; }
     return {data: {session: {binding: binding ? {binding_id: binding} : null}}};
@@ -47,11 +63,15 @@ function chat({session = asleep, files = [], admit, binding = 'binding-9999', dr
   const submit = new Function(...names, `${submitSource}; return submit;`)(SCOPE, () => fileStore.get(SCOPE) || [], () => true, session, slashCommands, () => [], 'Ada',
     t => calls.banners.push(t), sends, inflight, drafts, fileStore, 17000, new Set(['session_closed', 'open_timeout', 'driver_unavailable']), () => null, () => 'request-1', () => 3, api, '/chat', r => r.data,
     async (text, key, pin) => { calls.admitted.push([text, key, pin]); return admit(text, key, pin); },
-    (...a) => calls.accepted.push(a), () => true, view, () => {}, () => {}, () => {}, p => p.code, parts.opening, agentRuntime);
-  return {...parts, submit, calls, view, drafts, entries, sends, opened, state};
+    (...a) => calls.accepted.push(a), () => true, view, item => bubbleParts.takeInput(item), () => {}, () => {}, p => p.code, parts.opening, agentRuntime);
+  return {...parts, ...bubbleParts, submit, calls, view, drafts, entries, sends, opened, state};
 }
 const later = () => new Promise(resolve => setImmediate(resolve));
 const ok = async () => ({input: {id: 'input-1', state: 'waiting', created_at: '2026-11-19T10:00:00Z'}});
+// A delivered owner input as the state page returns it (`native_chat/store.py:input_view`): the request key is what makes it the same message.
+const CONVERSATION = {provider: 'claude', conversation_id: 'conversation-1'};
+const inputRow = (state, text = 'hello') => ({id: 'input-1', kind: 'input', sequence: 9, origin: 'owner', input_type: 'chat', state, body: text,
+  idempotency_key: 'request-1', binding: CONVERSATION, created_at: '2026-12-12T01:29:00Z'});
 
 test('a message to a sleeping or off agent is a pending bubble at once, the composer is empty meanwhile, and it turns into the accepted bubble', async () => {
   for (const session of [asleep, off]) {
@@ -158,6 +178,47 @@ test('the bubble is hidden the moment the transcript already holds the message, 
   c.entries.set('e2', {id: 'e2', speaker: 'user', text: 'hello', position: 10, timestamp: new Date().toISOString()});
   assert.equal(c.openingBubble().length, 0);
   release(); await sending;
+});
+
+// The input record can reach the page before the POST answer does (the server was slow, or the browser lost the answer): the stream
+// event reads the state page, whose `inputs` already hold the delivered row. The row and the pending bubble are one message.
+test('a slow send is one bubble: the delivered input row replaces the pending bubble while the answer is still on its way', async () => {
+  const session = {...asleep, managed: {...asleep.managed}};
+  let release;
+  const c = chat({session, admit: () => new Promise(resolve => { release = () => resolve({input: inputRow('waiting')}); })});
+  const sending = c.submit('hello');
+  await later();
+  assert.deepEqual(c.presentInputs().map(row => [row.key, row.stateLabel]), [['opening-agent-1', 'Sending…']]);
+  // The session comes up, and the state read the stream event starts brings the row of the same request key.
+  session.managed.open = true;
+  c.setConversation(CONVERSATION);
+  c.setInputs([inputRow('submitting')]);
+  assert.deepEqual(c.presentInputs().map(row => row.key), ['input-1'], 'one message, one bubble');
+  release(); await sending;
+  assert.deepEqual(c.presentInputs().map(row => row.key), ['input-1'], 'the answer that arrives later adds no second bubble');
+});
+
+test('a retry after an unconfirmed send keeps its key and stays one bubble: the delivered row is already on screen', async () => {
+  const session = {...asleep, managed: {...asleep.managed}};
+  const attempts = [];
+  const c = chat({session, admit: () => new Promise((resolve, reject) => attempts.push({resolve, reject}))});
+  const first = c.submit('hello');
+  await later();
+  assert.equal(c.sends.get(SCOPE).key, 'request-1');
+  // The server did take the message: its row stands in the closed session's conversation while the answer is lost.
+  c.setConversation(CONVERSATION);
+  c.setInputs([inputRow('waiting')]);
+  attempts[0].reject(new Error('connection lost'));
+  await first;
+  assert.equal(c.calls.banners.at(-1), "Couldn't confirm. Try again");
+  assert.equal(c.view.getDraft(), 'hello', 'the text is back, so the owner sends the same message again');
+  const second = c.submit('hello');
+  await later();
+  assert.deepEqual(c.calls.admitted.map(item => item[1]), ['request-1', 'request-1'], 'the retry is the same request');
+  assert.deepEqual(c.presentInputs().map(row => row.key), ['input-1'], 'and it adds no second bubble');
+  attempts[1].resolve({input: inputRow('waiting')});
+  await second;
+  assert.deepEqual(c.presentInputs().map(row => row.key), ['input-1']);
 });
 
 test('a message to an open session shows no opening bubble and keeps its draft until it is accepted', async () => {

@@ -83,6 +83,12 @@ class CommandTest(unittest.TestCase):
         self.assertFalse([part for part in supervisor.chrome_command(META) if part.startswith("--user-agent")])
         self.assertEqual(supervisor.chrome_command(META, None), supervisor.chrome_command(META))
 
+    def test_the_browser_reports_a_screen_at_least_as_large_as_its_window(self):
+        command = supervisor.chrome_command(META)
+        self.assertIn("--screen-info={0,0 1920x1080}", command)
+        # No --window-size is pinned: the window Chrome sizes itself fits that screen, as the resize clamp keeps it.
+        self.assertFalse([part for part in command if part.startswith("--window-size")])
+
 
 class ServeTest(Folder):
     """The supervisor asks the Chrome it is about to start, and starts it either way."""

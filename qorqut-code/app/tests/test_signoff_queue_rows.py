@@ -115,6 +115,20 @@ class QueueRowsTests(unittest.TestCase):
                 self.assertEqual({row['id']: row['category'] for row in new}[self.platform], 'platform_action')
                 self.assertEqual({row['id']: row['project_slug'] for row in new}[self.in_project['id']], 'live')
 
+    def test_all_items_keeps_the_managed_signoff_in_the_rich_list_only(self):
+        self.management(True)
+        with self.runtime.database.read() as uow:
+            default = self.notifications._rows(self.owner, uow)[2]
+            all_items = self.notifications._rows(self.owner, uow, include_managed=True)[2]
+            lean = self.notifications.queue_rows(self.owner, uow)
+        default_ids = [row['id'] for row in default]
+        self.assertEqual(default_ids, [row['id'] for row in lean])
+        self.assertNotIn(self.managed, default_ids)
+        self.assertEqual([row['id'] for row in all_items if row['id'] != self.managed], default_ids)
+        managed = next(row for row in all_items if row['id'] == self.managed)
+        self.assertIn('attention', managed)
+        self.assertIn('project_name', managed)
+
     def test_a_caller_with_no_project_gets_the_same_global_rows(self):
         old, new = self.both(self.runtime.owner)
         self.assertEqual(new, old)

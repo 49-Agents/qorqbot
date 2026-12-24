@@ -13,7 +13,7 @@ test('something to read has its own group, one Acknowledge button, Markdown text
   assert.ok(match,'Fixture must report a result');
   const out=JSON.parse(match[1].replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&'));
   assert.equal(out.error,undefined,JSON.stringify(out));
-  for(const name of ['ownGroup','markdown','oneButton','noAnswerField','commentBox','questionUnchanged','acknowledged','onePost','commentSent','inlineCard','disposed']) assert.equal(out[name],true,name);
+  for(const name of ['reportRows','dailyRows','ownGroup','markdown','oneButton','noAnswerField','commentBox','questionUnchanged','acknowledged','onePost','commentSent','inlineCard','disposed']) assert.equal(out[name],true,name);
   // Acknowledging says nothing: the request is the binding alone.
   assert.equal(out.payload.id,'report');
   assert.equal(out.payload.action,'respond');

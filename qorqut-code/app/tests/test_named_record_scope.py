@@ -52,7 +52,27 @@ class NamedSourceScope(unittest.TestCase):
         no_global = replace(self.ctx, global_capabilities=frozenset())
         refused = self.app.invoke(no_global, 'signoffs_input_create', {'request_key': 'no-global',
             'form': self.form}, {'idempotency_key': new_id()})
-        self.assertEqual(refused.error['code'], 'scope_required', refused.to_dict())
+        # A caller that may not file in Global is told so, not that the operation needs a selected project.
+        self.assertEqual((refused.error['code'], refused.error['message']), ('forbidden', 'Global capability is not granted'),
+                         refused.to_dict())
+
+    def test_request_without_project_uses_its_source_scope_or_global(self):
+        # A source in Global names no project: the request is filed in Global instead of being refused.
+        general = self.app.invoke(self.ctx, 'signoffs_input_create', {'request_key': 'global-source',
+            'form': self.form, 'source': {'type': 'task', 'id': 'work'}}, {'idempotency_key': new_id()})
+        self.assertEqual(general.status, 'ok', general.to_dict())
+        self.assertIsNone(general.data['signoff']['review_project_id'])
+        self.assertIsNone(general.data['link']['source']['project_id'])
+        # A source the caller cannot see files nothing anywhere: the source check refuses as it always does.
+        missing = self.app.invoke(self.ctx, 'signoffs_input_create', {'request_key': 'missing-source',
+            'form': self.form, 'source': {'type': 'task', 'id': 'no-such-task'}}, {'idempotency_key': new_id()})
+        self.assertEqual(missing.error['code'], 'not_found', missing.to_dict())
+        # A source in a project named explicitly still selects that project, whatever scope the call states.
+        for scope in ({}, {'scope': 'global'}):
+            located = self.app.invoke(self.ctx, 'signoffs_input_create', {'request_key': new_id(), 'form': self.form,
+                'source': {'type': 'task', 'id': 'project-work'}, **scope}, {'idempotency_key': new_id()})
+            self.assertEqual(located.status, 'ok', located.to_dict())
+            self.assertEqual(located.data['signoff']['review_project_id'], self.project)
 
     def test_source_write_denial_is_checked_in_the_source_project(self):
         self.policy.modes['tasks_comment'] = 'deny'
@@ -114,15 +134,21 @@ class NamedMessageScope(unittest.TestCase):
             global_capability='read_global_context',
             resolve_namespace=lambda ctx, args: 'global' if ctx.project_id is None else 'project:' + ctx.project_id))
 
-    def test_reply_uses_parent_project_and_conflict_says_where(self):
+    def test_reply_uses_parent_project_and_another_scope_sends_a_new_message(self):
         parent = self.call('agents_message_send', {'to_agent_id': self.peer, 'message': 'Hello'}, project_id=self.alpha)
         self.assertEqual(parent.status, 'ok', parent.to_dict())
         args = {'reply_to': parent.data['message']['id'], 'message': 'Reply'}
         result = self.call('agents_message_send', args, ctx=self.peer_ctx)
         self.assertEqual(result.status, 'ok', result.to_dict())
         self.assertEqual(result.data['message']['project_id'], self.alpha)
+        self.assertNotIn('reply_to_ignored', result.data)
         wrong_peer = self.call('agents_message_send', {**args, 'to_agent_id': self.peer}, ctx=self.peer_ctx)
         self.assertEqual(wrong_peer.error['code'], 'validation_error', wrong_peer.to_dict())
-        refused = self.call('agents_message_send', args, ctx=self.peer_ctx, project_id=self.beta)
-        self.assertEqual(refused.error['code'], 'validation_error', refused.to_dict())
-        self.assertIn(self.alpha, refused.error['message'])
+        # A reply to a message in another project is sent as a new message in the selected project, saying why.
+        ignored = self.call('agents_message_send', args, ctx=self.peer_ctx, project_id=self.beta)
+        self.assertEqual(ignored.status, 'ok', ignored.to_dict())
+        self.assertEqual(ignored.data['reply_to_ignored'], 'the message you replied to is in project Alpha')
+        self.assertEqual(ignored.data['message']['project_id'], self.beta)
+        self.assertEqual(ignored.data['message']['recipient_id'], self.agent)
+        self.assertIsNone(ignored.data['message']['reply_to'])
+        self.assertEqual(ignored.data['message']['thread_id'], ignored.data['message']['id'])

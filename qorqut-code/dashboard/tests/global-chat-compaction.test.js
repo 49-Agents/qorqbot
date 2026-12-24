@@ -92,6 +92,18 @@ test('Chat opened on a continued conversation brings in the one before by itself
   assert.deepEqual(marker.typedReferences, []);
 });
 
+test('a clear continuation gets a Conversation cleared marker; context, owner and missing reasons stay Context compacted', async () => {
+  for (const [reason, label, inputType] of [['clear', 'Conversation cleared', 'conversation_cleared'],
+    ['context', 'Context compacted', 'context_compacted'], ['owner', 'Context compacted', 'context_compacted'],
+    [undefined, 'Context compacted', 'context_compacted']]) {
+    const continues = {...C.continues, ...(reason ? {reason} : {})};
+    const c = chain({current: () => ({conversation: {...C, continues}, entries: [entry('c1', 10)], older: null})});
+    await c.load();
+    const marker = c.rows()[0];
+    assert.deepEqual(marker.notice, {label, verified: true, inputType, markerOnly: true}, String(reason));
+  }
+});
+
 test('no marker while the conversation still has an older page, and none for a conversation that continues nothing', async () => {
   const paged = chain({current: () => ({conversation: C, entries: [entry('c2', 20)], older: 20})});
   await paged.load();

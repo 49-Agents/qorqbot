@@ -410,7 +410,9 @@ class TaskProjectLookupTests(Harness):
         self.assertEqual(located, named | {'tasks_create'})
         self.assertEqual(named, {'tasks_get', 'tasks_thread_get', 'tasks_notes_list', 'tasks_associated_records',
                                  'tasks_update', 'tasks_assign', 'tasks_comment', 'tasks_complete', 'tasks_delegate',
-                                 'tasks_follow'})
+                                 'tasks_follow',
+                                 # The verified outcomes of a Task.
+                                 'tasks_outcome_add', 'tasks_outcome_decide', 'tasks_outcome_report'})
 
 
 class RelatedTaskReferenceTests(Harness):

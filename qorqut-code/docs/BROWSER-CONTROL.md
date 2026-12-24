@@ -124,7 +124,8 @@ that cannot run is refused before it starts, on every path that calls it.
 
 | Sent | Becomes |
 | --- | --- |
-| `read` | A batch of `get url`, `get title` and the tool's `read` of the page the tab shows. The reply is `Address:`, `Title:` and the readable text, in at most 4,000 characters in all; `--budget=N` takes 1,000 to 24,000. `--filter <text>` and `--outline` pass through. When the text is cut, the reply says by how much and how to get more. |
+| `read` | A batch of `get url`, `get title` and an `eval` that returns the text the page shows; `read --all` uses the tool's `read` and adds the text a page hides. The reply is `Address:`, `Title:` and that text, in at most 4,000 characters in all; `--budget=N` takes 1,000 to 24,000. `--filter <text>` and `--outline` work on the text the reply carries; with `--all` they pass to the tool. When the text is cut, the reply says by how much and how to get more. |
+| `resize <width> <height> [scale]` | `set viewport <width> <height> [scale]`, kept inside the 1920x1080 screen the browser reports: a larger size is clamped (height 960, which leaves room for the browser's own window frame), so the window is never larger than the screen, and the reply names the size actually set. |
 | `open <url>`, `goto <url>` | `open <url>` |
 | `type <text>`, `keyboard type <text>` | `keyboard type <text>`: one argument, typed into the focused field |
 | `tab`, `tab list`, `tab new [url]`, `tab close [id]`, `tab <id>` | `tab-list`, `tab-new`, `tab-close`, `tab-select`, which are the same commands |

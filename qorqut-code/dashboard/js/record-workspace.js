@@ -1218,6 +1218,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
   // A related item may arrive with only its identifier; the authoritative Task title fills the header.
   if (task.title && (!record.label || record.label === 'Record' || record.label === record.source.id)) ctx.title?.({label: task.title});
   const type = task.task_type || 'task';
+  let outcomes = null;
   // The incoming descriptor is presentation only; this authorized read supplies the subtype
   // used by both the body and the type tab before the dashboard finishes mounting.
   ctx.normalizeTaskType?.(task);
@@ -1242,6 +1243,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
         ctx.changed?.('This task changed type elsewhere. Reload to read the latest version.');
         return false;
       }
+      outcomes?.sync(fresh.task);
       return true;
     } catch (failure) {
       if (!ctx.alive()) return false;
@@ -1274,9 +1276,15 @@ async function rwTaskDashboard(host, record, ctx, call) {
       navigate: link => ctx.navigate(link),
     });
     controller = dashboard;
+    if (typeof taskOutcomesMount === 'function') {
+      const section = document.createElement('section'); section.setAttribute('aria-label', 'Required outcomes');
+      host.append(section);
+      outcomes = taskOutcomesMount(section, record.project || null, task);
+    }
     const onShow = controller?.onShow;
     return {...controller,
       async onShow() { if (!await revalidateTask()) return; if (onShow) await onShow.call(controller); },
+      dispose() { outcomes?.dispose(); controller?.dispose?.(); },
     };
   }
   const navigate = target => ctx.navigate(rwRecordFromItem({source: {

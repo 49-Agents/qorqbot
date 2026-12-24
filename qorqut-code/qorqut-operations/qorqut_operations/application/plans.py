@@ -217,6 +217,8 @@ def apply_records(ctx, plan, uow):
     The engine's own ``append_context_review`` effect (a review decision, its commit time allocated here) is written
     directly. Every other effect is first offered to the domain's ``apply_effect`` hook (a returned sequence means the
     domain wrote it); otherwise it is the generic insert/update/delete with revision CAS against the prepared target."""
+    from qorqut_operations.tasks.outcomes import check_task_write, guard_plan
+    guard_plan(ctx, plan, uow)
     hooks = uow.database.assembly.record_hooks
     targets = {target.resource: target for target in plan.expected_targets}
     result = []
@@ -236,6 +238,7 @@ def apply_records(ctx, plan, uow):
             values["created_at"] = timestamp()
             result.append(repository.insert(values))
             continue
+        check_task_write(uow, change)
         applied = hooks.apply_effect(ctx, plan, change, uow, repository, key, values)
         if applied is not None:
             result.extend(applied)

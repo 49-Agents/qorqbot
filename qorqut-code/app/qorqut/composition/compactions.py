@@ -1,8 +1,9 @@
 """An agent's own compactions: one row per compaction, which is also its log entry.
 
-A row is made when a handoff is asked for (``reason`` ``context``: the conversation neared its limit) or when the agent
-files one unasked (``agent``). ``request_json`` holds what was known when it was asked for (how full the context was, which
-conversation). ``listed_from`` and ``listed_until`` bound the owner's messages the handoff answers for.
+A row is made when a handoff is asked for (``reason`` ``context``: the conversation neared its limit, or ``owner``: the owner
+requested it), when the agent files one unasked (``agent``), or when the owner clears a conversation (``clear``). ``request_json``
+holds what was known when it was asked for (how full the context was, which conversation) or the clear idempotency key. ``listed_from``
+and ``listed_until`` bound the owner's messages the handoff answers for.
 ``filing_json`` is the handoff as filed, with the Task each note was written to. ``opened_at`` is when the fresh
 conversation was started from it, and ``opened_json`` what that conversation was given that the filing did not settle:
 the ids of the listed messages it gave no status. ``opened_json`` also names the conversation that was closed (``closed``)

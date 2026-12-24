@@ -66,6 +66,27 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
   try {
     await wait(300);
     if(location.hash==='#shot') {hosts.card.hidden=true;row('report').querySelector('.sg-rowhead').click();return;}
+    const sample = '## Needs you\n- **Review draft** — [Open draft](/files/view?path=draft.pdf) (by Jan 10)\n## Waiting\n- A plain bullet with more than six words';
+    const preview = document.createElement('div');
+    preview.innerHTML = sgReportHtml(sample, 'fixture');
+    const summaries = preview.querySelectorAll('.sg-brief-title');
+    out.reportRows = summaries.length === 2 && summaries[0].textContent === 'Review draft'
+      && summaries[1].textContent === 'A plain bullet with more than…'
+      && preview.querySelector('.sg-brief-meta').textContent === 'Jan 10'
+      && !!preview.querySelector('.sg-brief-full a.safe-link')
+      && !sgReportHtml(sample).includes('sg-brief')
+      && !sgReportHtml('Plain text', 'fixture').includes('sg-brief')
+    // The daily report's shape: bold heading lines, a plain line between groups, leads that end in a colon.
+    const daily = '**Done differently**\n- *"sort"* (Dec 13): 15 of 25 sorted.\n\nNothing you asked for was found dropped.\n\n**Needs you**\n- **Helga:** shall I draft a message?\n- **Library card** in the blue folder\n\n**Quiet**\n- Vegetable garden: no change';
+    const dailyPreview = document.createElement('div');
+    dailyPreview.innerHTML = sgReportHtml(daily, 'daily');
+    const dailyTitles = [...dailyPreview.querySelectorAll('.sg-brief-title')].map(el => el.textContent);
+    out.dailyRows = dailyPreview.querySelectorAll('.sg-brief-group').length === 3
+      && dailyPreview.querySelector('.sg-brief-group .sg-brief-note')?.textContent === 'Nothing you asked for was found dropped.'
+      && dailyPreview.querySelectorAll('.sg-brief-note').length === 1
+      && dailyTitles[1] === 'Helga' && dailyTitles[2] === 'Library card'
+      && dailyPreview.querySelectorAll('.sg-brief-full')[1].textContent.trim() === 'shall I draft a message?'
+      && dailyPreview.querySelectorAll('.sg-brief-full')[2].textContent.includes('Library card');
     out.ownGroup=JSON.stringify(rows('toread'))==='["report","note"]' && JSON.stringify(rows('waiting'))==='["question"]' && !q('list','.sg-toread').hidden
       && q('list','.sg-toread h2').textContent==='For your attention';
     row('report').querySelector('.sg-rowhead').click();await wait(200);

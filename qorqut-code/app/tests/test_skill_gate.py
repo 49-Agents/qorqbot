@@ -26,6 +26,7 @@ HOST = DEFAULTS / "operations/source-instructions/host/app"
 BROWSER = SKILLS / "managed-browser-control/SKILL.md"
 REMINDERS = SKILLS / "reminders/SKILL.md"
 PERSONAL = SKILLS / "personal-record/SKILL.md"
+CONTEXT = SKILLS / "context-relationships/SKILL.md"
 # The real get-set-up skill names no tool; this stand-in does, to prove it is left out where the start loads it.
 GET_SET_UP = ("---\nname: qorqut-role-get-set-up\ndescription: The first conversation.\n"
               "read_for: The first conversation with a new owner (`settings_set`)\n---\n\nBody.\n")
@@ -96,10 +97,21 @@ class MapTests(unittest.TestCase):
                          ("personal_get", "personal_set", "reminders_*"))
         self.assertTrue(policy.skill_gate_covers("reminders_*", "reminders_create"))
         self.assertFalse(policy.skill_gate_covers("reminders_*", "reminder"))
-        self.assertTrue(policy.skill_gate_covers("personal_get", "personal_get"))
+        self.assertTrue(policy.skill_gate_covers("personal_set", "personal_set"))
         self.assertFalse(policy.skill_gate_covers("personal_get", "personal_get_all"))
         self.assertEqual(policy.skill_gate_tools("A plain phrase, no tool; a `kebab-name` is not a tool"), ())
         self.assertEqual(policy.skill_gate_tools(None), ())
+
+    def test_read_only_lookups_are_exempt_from_exact_and_prefix_patterns(self):
+        for name in ("context_find", "context_object", "context_expand", "context_home", "personal_get"):
+            with self.subTest(tool=name):
+                self.assertFalse(policy.skill_gate_covers(name, name))
+                self.assertFalse(policy.skill_gate_covers(name.split("_")[0] + "_*", name))
+        for name in ("context_edit", "context_retract", "context_instruct", "context_find_more", "personal_set",
+                     "personal_get_all"):
+            with self.subTest(tool=name):
+                self.assertTrue(policy.skill_gate_covers(name, name))
+                self.assertTrue(policy.skill_gate_covers(name.split("_")[0] + "_*", name))
 
     def test_map_comes_from_the_installed_skills_the_section_lists(self):
         space = Workspace(self).install(BROWSER, REMINDERS, PERSONAL,
@@ -139,6 +151,37 @@ class MapTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_lookups_pass_without_a_skill_read_but_writes_still_refuse(self):
+        space = Workspace(self).install(CONTEXT, PERSONAL)
+        lookups = ("context_find", "context_object", "context_expand", "context_home", "personal_get")
+        for name in lookups:
+            with self.subTest(tool=name):
+                self.assertIsNone(hook.skill_gate(call(Q + name), space.registration, now=1))
+        self.assertEqual(space.record(), {})
+
+        for name, skill_name in (("context_edit", "qorqut-role-context-relationships"),
+                                 ("context_retract", "qorqut-role-context-relationships"),
+                                 ("context_instruct", "qorqut-role-context-relationships"),
+                                 ("context_other", "qorqut-role-context-relationships"),
+                                 ("personal_set", "qorqut-role-personal-record")):
+            with self.subTest(tool=name):
+                self.assertIn(f"`{name}` is covered by the skill {skill_name},",
+                              reason(hook.skill_gate(call(Q + name), space.registration, now=1)))
+
+    def test_lookups_in_a_batch_pass_but_a_write_still_refuses(self):
+        space = Workspace(self).install(CONTEXT, PERSONAL)
+
+        def batch(*operations):
+            entries = [{"id": str(index), "operation": operation, "arguments": {}}
+                       for index, operation in enumerate(operations)]
+            return {**call(Q + "operations_batch"), "tool_input": {"operations": entries}}
+
+        lookups = ("context_find", "context_object", "context_expand", "context_home", "personal_get")
+        self.assertIsNone(hook.skill_gate(batch(*lookups), space.registration, now=1))
+        self.assertEqual(space.record(), {})
+        self.assertIn("`context_edit` is covered by the skill qorqut-role-context-relationships,",
+                      reason(hook.skill_gate(batch(*lookups, "context_edit"), space.registration, now=1)))
+
     def test_unread_refuses_and_names_the_skill_then_a_read_lets_it_through(self):
         space = Workspace(self).install(BROWSER)
         text = reason(hook.skill_gate(call(Q + "browser_turn"), space.registration, now=100))
@@ -341,7 +384,7 @@ class RegistrationTests(PreparationFixture):
 
 
 class DefaultSkillTests(unittest.TestCase):
-    """Every backticked tool in a default skill's `read_for` names a real Qorqut tool, or the gate covers nothing."""
+    """Every backticked tool in a default skill's `read_for` names a real Qorqut tool."""
 
     def known_tools(self):
         from qorqut.agents import terminal_control
@@ -363,7 +406,7 @@ class DefaultSkillTests(unittest.TestCase):
             for token in policy.skill_gate_tools(skill_front_matter(text).get("read_for")):
                 checked += 1
                 with self.subTest(skill=where, token=token):
-                    self.assertTrue(any(policy.skill_gate_covers(token, name) for name in known))
+                    self.assertTrue(token in known or any(policy.skill_gate_covers(token, name) for name in known))
         self.assertGreaterEqual(checked, 18)
 
     def test_every_backticked_token_is_read_as_a_tool(self):

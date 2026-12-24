@@ -222,6 +222,17 @@ test('an open session reads starting, ready, working or disabled, in short plain
   assert.equal(runtime.placeholder(managed(), 'Ada', true), 'Message Ada…');
 });
 
+test('an open compaction reads above working and errors, while starting and offline keep precedence', () => {
+  const compaction = {id: 'compact-1', reason: 'owner', stage: 'asking', requested_at: '2026-12-11T00:00:00Z'};
+  assert.deepEqual(runtime.summary({...managed(), compaction}, 'Ada'), {key: 'compacting', line: 'Compacting Ada’s conversation…'});
+  assert.equal(runtime.summary({...managed({phase: 'working'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({last_turn_status: 'error', turn_error: 'failed'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({}, {reason: 'capture_disabled'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({phase: 'starting'}), compaction}, 'Ada').key, 'starting');
+  assert.equal(runtime.summary({...managed({}, {state: 'offline', can_send: false}), compaction}, 'Ada').key, 'offline');
+  assert.equal(runtime.summary({...closedSession(), compaction}, 'Ada').key, 'closed');
+});
+
 test('Stop is shown only while the agent works, and only when the server says it can stop', () => {
   const ui = bar(), stop = () => ui.el.querySelector('.mchat-stop');
   for (const [phase, can, shown] of [['idle', true, false], ['starting', true, false], ['closing', true, false], ['working', true, true], ['blocked', true, true], ['working', false, false]]) {
@@ -681,7 +692,7 @@ function shell({session}) {
   const cleanups = [], banners = [], loads = [], sent = [];
   const state = {session, finished: false};
   const sync = new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'state', 'contextStatus', 'view',
-    `let managedBar = null; let session = state.session; let finished = false;
+    `let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
      ${between('  const runtimeSend =', '  // The session line says what the empty')}
      return {syncManaged, bar: () => managedBar, set: value => { session = value; }, finish: () => { finished = true; }};`)(
     runtime, 'Ada', sessionLine, () => state.session?.binding, () => {}, () => loads.push(1), t => banners.push(t), cleanups, r => r, async (url, body) => { sent.push([url, body]); return {}; }, '/chat', state, null, null);

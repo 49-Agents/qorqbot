@@ -74,7 +74,7 @@ GET_DESCRIPTION = (
     "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it partly or "
     "remaining or gave it no status, what that handoff said. Messages marked done or on_tasks are not listed again. Changes nothing.")
 FILE_DESCRIPTION = (
-    "File your handoff when you are asked to because your conversation is nearly full: the conversation is "
+    "File your handoff when you are asked because your conversation is nearly full or the owner requested a compaction: the conversation is "
     "then closed and a fresh one opened for you from what you file. Write from memory, without looking anything up. "
     "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly, "
     "remaining or on_tasks), note (one or two lines on what was done so far, written afresh for a message that was already "
@@ -206,7 +206,7 @@ class CompactionHandoff:
         """``(the row waiting to be opened or None, the last one opened or None)``."""
         def newest(condition, order):
             found = uow.connection.execute(f"SELECT id FROM {TABLE} WHERE agent_id=? AND opened_at IS {condition} "
-                                           f"ORDER BY {order} DESC, id DESC LIMIT 1", (agent_id,)).fetchone()
+                                           f"ORDER BY {order} DESC, requested_at DESC, rowid DESC LIMIT 1", (agent_id,)).fetchone()
             return uow.repository(TABLE).get(found["id"]) if found else None
         return newest("NULL", "requested_at"), newest("NOT NULL", "opened_at")
 
@@ -502,8 +502,9 @@ class CompactionHandoff:
     # ----- the host's side: asking for a handoff and opening the next conversation -----------------------------------
 
     def ask(self, ctx, uow, *, reason="context", context=None):
-        """Ask for a handoff: fix the period it answers for and return ``(row id, the request to send the agent)``. The row
-        waiting to be opened is reused, so asking again asks for the same handoff. The caller owns the write transaction."""
+        """Ask for a handoff for context or at the owner's request: fix the period it answers for and return
+        ``(row id, the request to send the agent)``. The row waiting to be opened is reused, so asking again asks for the same
+        handoff. The caller owns the write transaction."""
         ctx = self.agent(ctx, uow)
         waiting, _ = self.rows(uow, ctx.principal_id)
         now = stamp(self.clock())
@@ -521,8 +522,15 @@ class CompactionHandoff:
         none = "(none in this period: give an empty list for messages)"
         public = host_public_ids.names(uow, [("task", message["open"]["task"]["id"]) for message in listed
                                              if (message["open"] or {}).get("task")])
-        return identity, ASK.format(messages="\n".join(self.line(message, public) for message in listed) or none,
-                                    holds=HOLDS_COORDINATOR if self.is_coordinator(uow, ctx.principal_id) else HOLDS_AGENT)
+        request = ASK
+        if reason == "owner":
+            first = "The owner asked to compact this conversation now (/compact)."
+            request = request.replace("Your context is nearly full.", first, 1)
+            note = (context or {}).get("note")
+            if note:
+                request = request.replace(first, first + f"\nThe owner's note for this handoff: «{note}»", 1)
+        return identity, request.format(messages="\n".join(self.line(message, public) for message in listed) or none,
+                                        holds=HOLDS_COORDINATOR if self.is_coordinator(uow, ctx.principal_id) else HOLDS_AGENT)
 
     def opening(self, ctx, uow, *, tail=""):
         """What the fresh conversation starts with after its instructions, from the row waiting to be opened:
@@ -543,7 +551,11 @@ class CompactionHandoff:
         # The public ids the opening reads out: every Task the filed handoff names, and every owner message it quotes or
         # cuts (the cut names the id the rest is read by).
         public = host_public_ids.names(uow, task_ids(filing) + [("record", message["id"]) for message in (*listed, *later)])
-        parts = [OPENING]
+        opening_text = OPENING
+        if waiting["reason"] == "owner":
+            opening_text = opening_text.replace("Your previous conversation was closed because its context was nearly full,",
+                                                "Your previous conversation was closed because the owner compacted it (/compact),", 1)
+        parts = [opening_text]
         rules = self.rules(uow, ctx.principal_id)
         if rules:
             parts.append("RULES THE OWNER STATED TO YOU. They are in force: follow them. You filed each for the Learning Applier's "
@@ -596,17 +608,32 @@ class CompactionHandoff:
         uow.repository(TABLE).update(identity, {"opened_at": stamp(self.clock()), "opened_json": {
             "unanswered": list(unanswered), "closed": closed, "session": session}})
 
+    def cleared(self, uow, agent_id, key, closed, session):
+        """Record an owner-cleared conversation as an already-opened lineage row. An unasked filing still waiting to open is
+        superseded without a link, so the next form starts at the clear. The caller owns the write transaction."""
+        now = stamp(self.clock())
+        waiting, _ = self.rows(uow, agent_id)
+        if waiting is not None and waiting["reason"] == "agent":
+            self.opened(uow, waiting["id"], (), closed=None, session=None)
+        identity = new_id()
+        row = {"id": identity, "agent_id": agent_id, "reason": "clear", "requested_at": now,
+               "request_json": {"key": key, "session_id": closed}, "listed_from": now, "listed_until": now,
+               "filed_at": None, "filing_json": None, "opened_at": now,
+               "opened_json": {"closed": closed, "session": session, "unanswered": []}}
+        uow.repository(TABLE).insert(row)
+        return uow.repository(TABLE).get(identity)
+
     @staticmethod
     def continued(uow, agent_id, conversation_id):
-        """The conversation that was closed to open ``conversation_id`` for this agent: ``{conversation_id, at}`` with when
-        the fresh one was opened, or None when no compaction opened it. Read from the newest opened row that names both; a
+        """The conversation that was closed to open ``conversation_id`` for this agent: ``{conversation_id, at, reason}`` with when
+        the fresh one was opened, or None when no recorded replacement opened it. Read from the newest opened row that names both; a
         row opened without the ids names neither."""
         found = uow.connection.execute(
-            f"SELECT json_extract(opened_json,'$.closed') AS closed, opened_at FROM {TABLE} WHERE agent_id=? "
+            f"SELECT json_extract(opened_json,'$.closed') AS closed, opened_at, reason FROM {TABLE} WHERE agent_id=? "
             "AND opened_at IS NOT NULL AND json_extract(opened_json,'$.session')=? AND json_type(opened_json,'$.closed')='text' "
             "AND json_extract(opened_json,'$.closed') NOT IN ('', ?) ORDER BY opened_at DESC, id DESC LIMIT 1",
             (agent_id, conversation_id, conversation_id)).fetchone()
-        return {"conversation_id": found["closed"], "at": found["opened_at"]} if found else None
+        return {"conversation_id": found["closed"], "at": found["opened_at"], "reason": found["reason"]} if found else None
 
     @staticmethod
     def quoted(message, entry, *, pending=True, cap=True, public=None):

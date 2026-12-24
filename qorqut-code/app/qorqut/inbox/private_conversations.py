@@ -16,7 +16,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 import json
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import DomainError, Principal, new_id, plain
 from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp, utc_clock
 from qorqut_operations.conversations import SUMMARY, author, normalize_summary, participants
 from qorqut_operations.discussion.threads import RELAY, attribution, read_attribution, save_attribution
@@ -29,6 +29,8 @@ from qorqut.management.identity import installation_owner, private_participants
 AUDIENCE = 'owner_ordubashy'
 EVENT_SOURCE = 'owner_conversations'
 EVENT_SUMMARY = 'Private message from the owner'
+SIGNOFF_MESSAGE = 'signoff_owner_message_v1'
+DELIVERY_BATCH = 100
 SOURCE = schema({'type': {'enum': ['task', 'signoff', 'reference', 'project', 'table']},
                  'id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                  'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
@@ -508,23 +510,72 @@ class PrivateConversations:
                                       now, 'owner-conversation:' + message['id'],
                                       attention=self.app.ordubashy_attention)
         if role == 'owner':
-            self.deliver(ctx, row, source, sequence, now, uow)
+            if source['type'] == 'signoff' and message['attribution']['kind'] == 'self':
+                self.app.authority.hold_private_comment(ctx, source, message['id'], uow)
+            self.deliver(ctx, row, source, message['id'], sequence, now, uow)
         message.pop('conversation_id')
         return {'message': author({**message, 'sequence': sequence}, uow),
                 'conversation': {'id': row['id'], 'agent_id': None, 'revision': row['revision'] + 1,
                                  'latest_sequence': sequence, 'message_count': message_count(uow, row['id'])}}
 
-    def deliver(self, ctx, row, source, sequence, now, uow):
-        """One delivery to the coordinator. No body, summary or source title."""
+    def deliver(self, ctx, row, source, message_id, sequence, now, uow):
+        """One private inbox event, with no body, summary or source title.
+
+        New Signoff comments keep that event even when there is no eligible
+        recipient. The immutable event and immutable message are committed
+        together; only the per-agent delivery is recoverable/readdressable.
+        """
         _, coordinator = private_participants(uow)
-        if not coordinator:
+        recoverable = source['type'] == 'signoff'
+        if not coordinator and not recoverable:
             return
+        visibility = {'source': source}
+        if recoverable:
+            visibility[SIGNOFF_MESSAGE] = {'id': message_id, 'sequence': sequence}
         event = uow.connection.execute('INSERT INTO inbox_events'
             '(project_id,source_type,source_id,source_revision,actor_id,event_type,summary,visibility_json,created_at)'
             ' VALUES(?,?,?,?,?,?,?,?,?)',
             (source['project_id'], EVENT_SOURCE, row['id'], row['revision'] + 1, ctx.principal_id,
-             'private_message', EVENT_SUMMARY, json.dumps({'source': source}), now)).lastrowid
-        uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (coordinator, event))
+             'private_message', EVENT_SUMMARY, json.dumps(visibility), now)).lastrowid
+        if coordinator:
+            uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (coordinator, event))
+
+    def reconcile_signoff_deliveries(self, uow, context_for):
+        """Readdress only unsettled new Signoff comments, through their same event.
+
+        A previously acknowledged private notice is not reissued. A revoked or
+        retired peer is never addressed, and source access is rechecked before
+        transferring an outstanding delivery. No legacy history is backfilled.
+        """
+        owner, coordinator = private_participants(uow)
+        if not owner or not coordinator:
+            return 0
+        pending = uow.connection.execute('''SELECT e.id,e.source_id FROM inbox_events e
+            JOIN owner_conversations c ON c.id=e.source_id AND c.project_id IS e.project_id
+            JOIN owner_conversation_messages m ON m.conversation_id=c.id AND m.created_by=e.actor_id
+              AND m.author_role='owner' AND m.id=CASE WHEN json_valid(e.visibility_json)
+                THEN json_extract(e.visibility_json,?) END
+            WHERE e.source_type=? AND e.event_type='private_message' AND e.actor_id=?
+              AND c.source_type='signoff' AND c.peer_agent_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM inbox_deliveries d WHERE d.agent_id=? AND d.event_id=e.id)
+              AND e.id NOT IN (SELECT event_id FROM inbox_deliveries WHERE acknowledged_at IS NOT NULL)
+            ORDER BY e.id''', ('$.' + SIGNOFF_MESSAGE + '.id', EVENT_SOURCE, owner, coordinator))
+        ctx, delivered = None, 0
+        for event in pending:
+            if ctx is None:
+                ctx = context_for(Principal(coordinator, 'agent'))
+            if not self.readable(ctx, event['source_id'], uow):
+                continue
+            uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)',
+                                   (coordinator, event['id']))
+            # Never clear an acknowledged receipt. Remove stale, unsettled
+            # addressing so switching back cannot resurrect the handled event.
+            uow.connection.execute('DELETE FROM inbox_deliveries WHERE event_id=? AND agent_id<>? '
+                                   'AND acknowledged_at IS NULL', (event['id'], coordinator))
+            delivered += 1
+            if delivered == DELIVERY_BATCH:
+                break
+        return delivered
 
     def prepare_mark(self, ctx, args, options, uow):
         role, _ = self.resolve(ctx, args, uow)

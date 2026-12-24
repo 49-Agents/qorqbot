@@ -42,7 +42,7 @@ class Harness(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.db = Database(Path(temporary.name) / 'operations.sqlite3',
+        self.db = Database(Path(temporary.name).resolve() / 'operations.sqlite3',
                            assembly=host_assembly(ChangeFeed())).initialize_target()
         self.addCleanup(self.db.close)
         self.owner, self.lead, self.worker, self.applier = (str(uuid4()) for _ in range(4))

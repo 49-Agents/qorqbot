@@ -137,6 +137,7 @@ extensions/<id>/
   README.md                 what it does, what it sends to outside services, what it stores
   plugin/                   the plugin part (section 7); leave out when there is none
     skills/<skill>/SKILL.md
+    skills/<skill>/examples/
     instructions/<name>.md
     workflows/<name>.yaml
     hooks.yaml              hooks and nudges (section 8)
@@ -262,6 +263,10 @@ gives agents nothing of that extension, and the extension shows as `needs_attent
   `content_blob_*`.
 - Every tool of the extension is covered by one skill. Qorqbot refuses a covered tool until the agent has read the skill.
 - Tool descriptions name only skills managed by Qorqbot; an agent's own installed skills can still be enforced by the gate without appearing in a description.
+- A skill may hold an `examples/` folder directly inside its own folder for a few finished pieces that agents read before
+  making a new one. Files there may also be source code (`.html`, `.css`, `.js`, `.mjs`, `.ts`, `.tsx`, `.jsx`, `.py`,
+  `.svg`, `.srt`, `.woff2`) and are only read, never run (no executable bit and no symbolic links). Each file is at most
+  1,000,000 bytes.
 
 **Instructions**
 

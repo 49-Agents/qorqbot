@@ -332,9 +332,10 @@ class SessionOpener:
 
     # ----- replacing a conversation (Qorqbot's own compaction) --------------------------------------------------------
 
-    def replace(self, profile: dict, closing: str, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
+    def replace(self, profile: dict, closing: str | None, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
         """Close the agent's conversation ``closing`` and open a fresh one whose next message after its instructions is the text
-        ``compose()`` returns. Returns the fresh conversation's id. The callers are ``native_chat/compaction.py`` and
+        ``compose()`` returns. ``closing`` is None when there is no current conversation to close. Returns the fresh conversation's id.
+        The callers are ``native_chat/compaction.py`` and
         ``experience/runs.py`` (a scheduled workflow run starts in a fresh conversation). ``handoff`` says the text is the staged
         handoff opening itself (compaction): an ordinary replacement is refused while such an opening still waits for its successor.
 
@@ -357,7 +358,7 @@ class SessionOpener:
             running = self._conversation(agent_id)
             if running == "":
                 raise DomainError(*SESSION_OPENING, retryable=True)      # a host that has no conversation yet: not ours to close
-            if running == closing:
+            if running is not None and running == closing:
                 managed.close(agent_id, "graceful")
                 gone = self._clock() + close_seconds
                 while self._conversation(agent_id) is not None:

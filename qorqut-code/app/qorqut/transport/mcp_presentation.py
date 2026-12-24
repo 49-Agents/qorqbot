@@ -20,7 +20,7 @@ from qorqut_operations.contracts import DomainError
 TASK_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_comment", "tasks_delegate"})
 SIGNOFF_COMPLETION_WRITES = frozenset({
     "signoffs_reject", "signoffs_input_cancel", "signoffs_input_answer_delegated"})
-RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create"})
+RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit"})
 INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_activity_list",
     "agents_messages_list", "agents_message_recipients", "broadcast_recipients", "tables_rows_list",
     "tasks_get", "tasks_notes_list", "operations_describe"})
@@ -530,7 +530,7 @@ def description(name):
         return instruction_text('mcp-presentation-returns-a-short-decision-execution-receipt-approval')
     if name == "agents_message_send":
         return instruction_text('mcp-presentation-returns-a-delivery-receipt-message-thread-event')
-    if name == "signoffs_input_create":
+    if name in {"signoffs_input_create", "brief_submit"}:
         return instruction_text('mcp-presentation-returns-the-created-signoff-s-status-index')
     if name in SUMMARY_OPERATIONS:
         return instruction_text('mcp-presentation-compact-index-by-default-response-detail-summary')
@@ -781,7 +781,7 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
                          for task in data["tasks"]]
     elif name == "agents_message_send" and isinstance(data.get("message"), dict):
         data["message"] = select(data["message"], MESSAGE_RECEIPT_FIELDS)
-    elif name == "signoffs_input_create" and isinstance(data.get("signoff"), dict):
+    elif name in {"signoffs_input_create", "brief_submit"} and isinstance(data.get("signoff"), dict):
         data["signoff"] = select(data["signoff"], SIGNOFF_FIELDS)
     elif name == "tables_rows_write" and isinstance(data.get("rows"), list):
         data["rows"] = [select(row, ("id", "table_id", "revision", "created_by", "updated_by")) for row in data["rows"]]

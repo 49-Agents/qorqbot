@@ -20,10 +20,26 @@ class CatalogTest(unittest.TestCase):
     def test_built_ins_per_client_say_where_their_result_appears(self):
         claude = {item["name"]: item["where"] for item in commands.catalog("claude")["commands"]}
         codex = {item["name"]: item["where"] for item in commands.catalog("codex")["commands"]}
-        self.assertEqual((claude["/compact"], claude["/model"], claude["/resume"]), ("chat", "unavailable", "unavailable"))
-        self.assertEqual((codex["/new"], codex["/model"]), ("unavailable", "chat"))
-        self.assertNotIn("/clear", codex)
+        self.assertEqual((claude["/compact"], claude["/clear"], claude["/model"], claude["/resume"]),
+                         ("qorqbot", "qorqbot", "unavailable", "unavailable"))
+        self.assertEqual((codex["/compact"], codex["/clear"], codex["/new"], codex["/model"]),
+                         ("qorqbot", "qorqbot", "unavailable", "chat"))
+        names = {item["name"]: item for item in commands.catalog("codex")["commands"]}
+        self.assertEqual(names["/compact"]["description"],
+                         "Compact the conversation: the agent files its handoff and continues in a fresh conversation. Add a note to say what matters.")
+        self.assertEqual(names["/clear"]["description"], "Start a fresh conversation. Nothing from this one is carried over.")
         self.assertEqual(commands.catalog("bash"), {"client": None, "commands": []})
+
+    def test_terminal_catalog_is_unchanged(self):
+        self.assertEqual(commands.catalog("claude", managed=False)["commands"], [
+            {"name": name, "description": description, "where": where, "source": "built-in"}
+            for name, description, where in commands.BUILT_IN_TERMINAL["claude"]])
+
+    def test_session_command_reads_only_the_first_complete_word(self):
+        for text, expected in (("/compact", "/compact"), ("/compact keep x", "/compact"), (" /CLEAR note", "/clear"),
+                               ("/compacting", None), ("/clear/x", None), ("hello /clear", None), ("", None)):
+            with self.subTest(text=text):
+                self.assertEqual(commands.session_command(text), expected)
 
     def test_the_owners_commands_and_skills_are_added_for_claude(self):
         self.write(self.home / ".claude/commands/standup.md", "---\ndescription: Write my standup\n---\nDo it")
@@ -57,7 +73,7 @@ class CodexBuiltinTest(unittest.TestCase):
 
     def test_other_text_is_not_a_command(self):
         for text in ("", "   ", "/", "/tmp/foo", "/tmp/foo /compact", "/model/x", "/compact:x", "/compactly", "//compact", "/ compact",
-                     "hello /compact", "please /new", "/clear", "/security-review", "~/compact", "compact"):
+                     "hello /compact", "please /new", "/security-review", "~/compact", "compact"):
             self.assertIsNone(commands.codex_builtin(text), text)
 
     def test_it_reads_only_the_catalog_in_memory(self):

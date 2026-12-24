@@ -205,6 +205,7 @@ class BrowserActionTests(unittest.TestCase):
         for key, choice, notes in (('one', 'done', ''), ('two', 'not_done', 'The code never came.')):
             with self.subTest(choice=choice):
                 signoff = self.posted(key=key)['signoff']
+                self.refused(self.respond(signoff, talk_first=True), 'validation_error')
                 for wrong in (['yes'], ['done', 'not_done']):
                     self.refused(self.respond(signoff, selected_choices=wrong), 'validation_error')
                 before = self.tabs.views

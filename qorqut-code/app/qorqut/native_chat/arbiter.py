@@ -17,8 +17,9 @@ Delivery rules, in order of precedence:
 * Chat inputs wait (durably, in order) for the same conversation to be ready; every other producer attempts once, now, and is
   told ``deferred`` when the session is not ready.
 * A session has no terminal: an owner Chat input that is a command only a terminal can show (``commands.unrunnable``: a menu
-  command of Claude, or a Codex built-in other than ``/compact``, ``/model <name>`` and ``/exit``) is refused (``managed_command``)
-  before anything is stored or sent.
+  command of Claude, or a Codex built-in other than ``/model <name>`` and ``/exit``) is refused (``managed_command``) before
+  anything is stored or sent. Qorqbot's ``/compact`` and ``/clear`` session commands are refused before admission and guarded again
+  by the managed adapter.
 * An asleep agent that is on (``opener.py``) is opened by the producers that attempt once (Telegram owner input, broadcast,
   direct message) instead of being reported closed: Telegram's attempt starts the open in the background and is told
   ``session_starting``, and asks again on its own schedule; a broadcast or direct message waits for the open and is then delivered

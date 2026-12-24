@@ -31,6 +31,19 @@ const slashCommands = (() => {
   // The refusal for a command the agent cannot run; the one call the composer makes.
   const refusal = (session, item, label) => unavailableRefusal(item, label);
 
+  // These two built-ins run through Qorqbot's conversation endpoints rather than the agent's client.
+  function sessionCommand(item) {
+    if (!item || item.where !== 'qorqbot' || typeof item.name !== 'string') return null;
+    const name = item.name.toLowerCase();
+    return name === '/compact' ? 'compact' : name === '/clear' ? 'clear' : null;
+  }
+
+  // Read the first word even while the catalog is unknown; the composer uses this only as a managed-session fallback.
+  function sessionCommandByName(text) {
+    const name = /^(\/[\S]+)/.exec(String(text ?? '').trim())?.[1]?.toLowerCase();
+    return name === '/compact' ? 'compact' : name === '/clear' ? 'clear' : null;
+  }
+
   // `options.commands()` returns the current catalog (or null while unknown).
   function attach({input, form, commands}) {
     const menu = document.createElement('div');
@@ -48,7 +61,7 @@ const slashCommands = (() => {
       active = Math.min(active, shown.length - 1);
       menu.innerHTML = shown.map((item, i) => `<div class="slash-item" role="option" id="${menu.id}-${i}" aria-selected="${i === active}" data-index="${i}">
         <span class="slash-name">${esc(item.name)}</span><span class="slash-desc">${esc(item.description)}</span>
-        ${item.where === 'unavailable' ? '<span class="slash-tag" title="Not available when Qorqbot runs the agent">Not available</span>' : item.where === 'terminal' ? '<span class="slash-tag" title="Opens a menu you finish in the agent’s Terminal">Terminal</span>' : item.source !== 'built-in' ? `<span class="slash-tag">${item.source === 'skill' ? 'Skill' : 'Yours'}</span>` : ''}</div>`).join('');
+        ${item.where === 'qorqbot' ? '<span class="slash-tag" title="Qorqbot runs this itself">Qorqbot</span>' : item.where === 'unavailable' ? '<span class="slash-tag" title="Not available when Qorqbot runs the agent">Not available</span>' : item.where === 'terminal' ? '<span class="slash-tag" title="Opens a menu you finish in the agent’s Terminal">Terminal</span>' : item.source !== 'built-in' ? `<span class="slash-tag">${item.source === 'skill' ? 'Skill' : 'Yours'}</span>` : ''}</div>`).join('');
       menu.hidden = false;
       input.setAttribute('aria-expanded', 'true'); input.setAttribute('aria-activedescendant', `${menu.id}-${active}`);
       menu.querySelector('[aria-selected="true"]')?.scrollIntoView({block: 'nearest'});
@@ -86,6 +99,6 @@ const slashCommands = (() => {
       },
     };
   }
-  return {match, command, unavailableRefusal, refusal, attach, MAX_SHOWN};
+  return {match, command, unavailableRefusal, refusal, sessionCommand, sessionCommandByName, attach, MAX_SHOWN};
 })();
 if (typeof module !== 'undefined') module.exports = slashCommands;

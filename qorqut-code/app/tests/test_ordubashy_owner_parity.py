@@ -16,6 +16,8 @@ from qorqut.composition.policy import ORDUBASHY_WITHHELD, resolve_operation_poli
 OWNER_ONLY = frozenset({
     # Approving, reviewing and retrying a proposal: the coordinator cannot approve its own work.
     'signoffs_review', 'signoffs_retry_apply',
+    # Only the owner can confirm, waive, or reopen a named required Task outcome.
+    'tasks_outcome_decide',
     # Who the coordinator is.
     'management_coordinator_set',
     # The owner's private conversations.

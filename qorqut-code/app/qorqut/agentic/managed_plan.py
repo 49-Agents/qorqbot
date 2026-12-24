@@ -22,7 +22,7 @@ from qorqut.private_files import read_private_file
 from qorqut_system import private_files
 from .support import digest
 from .upgrade import (read_binding, history_directory, history_snapshot, _installed_selection,
-                      _requested_selection, _missing_selected_components, _profile_grants)
+                      _requested_selection, _profile_grants)
 
 _AREAS = ('roles', 'operations', 'overseer', 'plugins', 'user-preferences')
 
@@ -195,18 +195,11 @@ def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=
         if selected != installed and not (install_extensions is True and set(installed) < set(selected)):
             raise DomainError('operation_conflict', 'Changing the installed extension selection requires a separate operation',
                               details={'selected_extensions': installed, 'requested_extensions': selected})
-    try:
-        # A recorded selection, or the smaller one a retirement defines, is not a new selection request: the export may
-        # still carry sources of an id the code table retires, and keeping another retired id until its own retirement
-        # must stay possible.
-        prepared = prepare_installation(export_root, selected,
-                                        _historical=selected_extensions is None or retired is not None)
-    except DomainError as exc:
-        missing = _missing_selected_components(export_root, selected)
-        if missing:
-            raise DomainError('agentic_installation_invalid', 'The export lacks selected extension sources',
-                              details={'missing_components': missing, 'selected_extensions': installed}) from exc
-        raise
+    # A recorded selection, or the smaller one a retirement defines, is not a new selection request: the export may
+    # still carry sources of an id the code table retires, and keeping another retired id until its own retirement
+    # must stay possible.
+    prepared = prepare_installation(export_root, selected,
+                                    _historical=selected_extensions is None or retired is not None)
     if not isinstance(record.get('inventory'), dict) or record['inventory'].get('schema_version') != 2:
         raise DomainError('agentic_installation_invalid', 'A current schema-2 layout is a separate prerequisite')
     # The lock implementation opens an existing lock only; it never creates an invalid instance.

@@ -17,7 +17,7 @@ _LIFETIME_SECONDS = 15 * 60
 
 
 class InventoryCursors:
-    """Bounded cache of positions; handles carry no authority and expire on restart."""
+    """Bounded cache of positions and their scope directory; handles carry no authority and expire on restart."""
 
     def __init__(self, *, clock=time.monotonic, max_handles=_MAX_HANDLES,
                  lifetime_seconds=_LIFETIME_SECONDS):
@@ -39,9 +39,9 @@ class InventoryCursors:
             if self._by_position.get(position_key) == token:
                 self._by_position.pop(position_key, None)
 
-    def issue(self, binding, positions):
+    def issue(self, binding, positions, scopes):
         now = self._clock()
-        position_key = (binding, json.dumps(positions, sort_keys=True, separators=(",", ":")))
+        position_key = (binding, json.dumps([positions, scopes], sort_keys=True, separators=(",", ":")))
         with self._lock:
             self._prune(now)
             existing = self._by_position.get(position_key)
@@ -51,7 +51,8 @@ class InventoryCursors:
             token = "i" + secrets.token_urlsafe(12)[:15]
             while token in self._entries:
                 token = "i" + secrets.token_urlsafe(12)[:15]
-            self._entries[token] = ((binding, deepcopy(positions)), now + self._lifetime_seconds, position_key)
+            self._entries[token] = ((binding, deepcopy(positions), deepcopy(scopes)), now + self._lifetime_seconds,
+                                    position_key)
             self._by_position[position_key] = token
             self._prune(now)
         return token
@@ -64,12 +65,12 @@ class InventoryCursors:
             if entry is None:
                 raise DomainError("inventory_cursor_expired",
                     "Inventory continuation expired or is unavailable; restart with inventory=true and no inventory_after")
-            (saved_binding, positions), _, _ = entry
+            (saved_binding, positions, scopes), _, _ = entry
             if saved_binding != binding:
                 raise DomainError("validation_error", "Inventory cursor does not match this agent or scope")
             # Keep handles replayable for their fixed lifetime; access does not extend expiry.
             self._entries.move_to_end(token)
-            return deepcopy(positions)
+            return deepcopy(positions), deepcopy(scopes)
 
 
 inventory_cursors = InventoryCursors()

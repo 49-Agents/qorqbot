@@ -358,17 +358,18 @@
 
 /* The list behind a queue chip: one row per pending Signoff of the kind, oldest first. Rules sit under `.agfocus .focus-queue-list`
    to outrank app.css's bordered-pill look for every Focus button (`.agfocus button:not(.btn)`). */
-.focus-queue-list{display:flex;flex-direction:column;gap:6px}
-.agfocus .focus-queue-list .focus-queue-row{position:relative;display:flex;align-items:center;gap:10px;width:100%;height:42px;min-height:42px;min-width:0;box-sizing:border-box;padding:0 12px;margin:0;background:var(--wash);border:1px solid var(--line);border-radius:var(--r);color:var(--fg);font:400 13px/1.4 var(--sans);text-align:left;cursor:pointer;transform:none}
-.agfocus .focus-queue-list .focus-queue-row:hover{background:var(--hover);border-color:var(--line-2);color:var(--fg);transform:none}
+/* Rows look like Task rows (css/tasks.css .trow): no box, a light title, a faint wash on hover. */
+.focus-queue-list{display:flex;flex-direction:column;gap:1px}
+.agfocus .focus-queue-list .focus-queue-row{position:relative;display:flex;align-items:center;gap:12px;width:100%;height:auto;min-height:48px;min-width:0;box-sizing:border-box;padding:2px 12px;margin:0;background:transparent;border:0;border-radius:14px;color:var(--fg);font:300 13px/1.4 var(--sans);letter-spacing:-.025em;text-align:left;cursor:pointer;transform:none;transition:background .15s ease}
+.agfocus .focus-queue-list .focus-queue-row:hover{background:rgba(255,255,255,.03);color:var(--fg);transform:none}
 .agfocus .focus-queue-list .focus-queue-row:active{transform:none}
 .agfocus .focus-queue-list .focus-queue-row:focus-visible{outline:2px solid var(--fg-2);outline-offset:2px}
-.agfocus .focus-queue-list .focus-queue-row[data-blocking="true"]{border-color:transparent;background:rgba(118,18,30,.38)}
-.agfocus .focus-queue-list .focus-queue-row[data-blocking="true"]:hover{border-color:transparent;background:rgba(118,18,30,.55)}
+/* A blocking Signoff keeps the plain row and carries a thin red bar at its left edge. */
+.agfocus .focus-queue-list .focus-queue-row[data-blocking="true"]::before{content:"";position:absolute;left:2px;top:12px;bottom:12px;width:3px;border-radius:2px;background:var(--danger)}
 .focus-queue-row .attention-signoff{flex:none;display:grid;place-items:center;width:18px;height:18px;border:0;border-radius:0;color:var(--fg-2)}
 .focus-queue-row .attention-signoff svg{width:15px;height:15px}
 .focus-queue-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:12px}
+.focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:12px;letter-spacing:0}
 /* A message or email row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
 .focus-queue-meta,.focus-queue-dot{transition:opacity .18s ease}
 .focus-queue-item{position:relative;min-width:0}

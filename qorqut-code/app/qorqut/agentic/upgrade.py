@@ -26,7 +26,7 @@ import sqlite3
 from qorqut_agentic import AgenticLayer
 from qorqut_operations.contracts import DomainError
 
-from .installation import (MAX_RECORD, OPTIONAL, OVERSEER_REFS, RECORD, RETIRED, SOURCES, _open_record, _seed_provenance,
+from .installation import (MAX_RECORD, OVERSEER_REFS, RECORD, RETIRED, _open_record, _seed_provenance,
                            current_seed_files, digest, open_installation, prepare_installation)
 from .plans import apply_import_plan, build_import_plan
 from .support import relative
@@ -292,23 +292,6 @@ def _requested_selection(selected_extensions):
     return selected
 
 
-def _missing_selected_components(export_root, selected):
-    """Exported components this explicit export lacks for the installed selection."""
-    required = {SOURCES[source] for owner in selected if owner in OPTIONAL for source in OPTIONAL[owner]["sources"]}
-    if not required:
-        return []
-    from qorqut.source_snapshot import validate_export
-    try:
-        manifest, _ = validate_export(export_root)
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
-    present = {component.get("name") for component in manifest["components"]}
-    host = next((component for component in manifest["components"] if component.get("name") == "qorqut-code"), None)
-    if host is not None and (Path(export_root) / host["destination"] / "extensions" / "fastmail" / "code").is_dir():
-        required.discard("qorqut-fastmail")      # the host component carries Fastmail's contract folder
-    return sorted(required - present)
-
-
 def prepare_upgrade(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, retire_extensions=None):
     """Read-only plan. Unsupported/conflicting state is recorded, never repaired.
 
@@ -336,19 +319,8 @@ def prepare_upgrade(paths, export_root, selected_extensions=None, *, acknowledge
                               f"{installed!r}; refusing {selected!r}. Changing installed optional content requires a "
                               "separate explicit installation/update.",
                               details={"selected_extensions": installed, "requested_extensions": selected})
-    try:
-        # This path preserves a recorded selection, including an id retired after the binding was made.
-        prepared = prepare_installation(export_root, selected, _historical=True)
-    except DomainError as exc:
-        missing = _missing_selected_components(export_root, selected)
-        if missing:
-            raise DomainError("agentic_installation_invalid",
-                              "The explicit export does not contain the installed optional-extension sources "
-                              f"{missing!r}; this offline upgrade preserves {installed!r}. Changing installed optional "
-                              "content requires a separate explicit installation/update.",
-                              details={"missing_components": missing,
-                                       "selected_extensions": installed}) from exc
-        raise
+    # This path preserves a recorded selection, including an id retired after the binding was made.
+    prepared = prepare_installation(export_root, selected, _historical=True)
     if isinstance(inventory, dict) and inventory.get("schema_version") == 1:
         from .layout_upgrade import prepare_layout
         return prepare_layout(paths, record, record_sha256, prepared)

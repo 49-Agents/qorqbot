@@ -936,6 +936,22 @@ class HTTPAPI:
                     raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
+            if request.method == "POST" and (parts == ["root", "operations", "tasks_outcome_decide"] or
+                    (len(parts) == 4 and parts[0] == "project" and parts[2:] == ["operations", "tasks_outcome_decide"])):
+                # This records a human's own verification/waiver/reopen decision, not an agent or integration's
+                # report. Do not let the generic project operation path accept a bearer for this owner UI write.
+                context = self.require_installation_owner(request, actor, headers="Outcome decisions are for the owner's dashboard",
+                                                          others="Only the installation owner can decide an outcome")
+                scope = "global" if parts[0] == "root" else "project"
+                if scope == "project":
+                    context, _ = self.context(actor, parts[1])
+                args, options = split_options(await read_json(request, limit=8192))
+                if options.project_id is not None or options.review_project_id is not None or args.get("scope", scope) != scope:
+                    raise DomainError("forbidden", "The body cannot change the Task's dashboard scope")
+                args["scope"] = scope
+                result = await anyio.to_thread.run_sync(
+                    lambda: self.runtime.application.invoke(context, "tasks_outcome_decide", args, options))
+                return response(result, statuses=self.statuses)
             if parts == ["root", "operations", "agent_terminal_start"] and request.method == "POST":
                 # Chat's Start button in Terminals mode: the owner's own start of one Global agent, through the normal operation,
                 # policy and durable terminal dispatch. Only a single target is accepted here; batches stay with
@@ -1477,7 +1493,7 @@ class HTTPAPI:
         if request.method == "POST" and len(tail) == 3 and tail[2] == "respond":
             body = await read_json(request)
             required = {"proposal_revision", "payload_hash", "expected_status_revision", "idempotency_key"}
-            checked_fields(body, required | {"notes", "selected_choices", "draft_values", "answers"}, required)
+            checked_fields(body, required | {"notes", "selected_choices", "draft_values", "answers", "talk_first"}, required)
             return response(await anyio.to_thread.run_sync(partial(self.runtime.signoffs.respond, context, tail[1], **body)))
         if request.method == "POST" and len(tail) == 3 and tail[2] in {"approve", "reject", "retry"}:
             body = await read_json(request)

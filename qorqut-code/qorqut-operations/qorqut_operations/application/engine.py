@@ -13,6 +13,7 @@ from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.records import public_inputs
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
 from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts
+from qorqut_operations.authority import AuthorityGate, AuthorityLedger, worker_claim
 from .delegation import authorize_delegation, creation_groups
 from .registry import OperationRegistry
 from .review import ReviewScopeException, review_scope
@@ -27,8 +28,9 @@ class ApprovalBinding:
 class Application:
     def __init__(self, database, registry: OperationRegistry, *, policy=None, signoffs=None,
                  context_resolver=None, file_executor=None, writer_admission=None,
-                 delegation=None, review_exceptions=(), delegated_creation_groups=()):
+                 delegation=None, review_exceptions=(), delegated_creation_groups=(), authority_adapters=()):
         self.database, self.registry = database, registry
+        self.authority = AuthorityGate(database, authority_adapters)
         self.policy, self.signoffs = policy, signoffs
         self.context_resolver, self.file_executor = context_resolver, file_executor
         self.writer_admission = writer_admission
@@ -252,6 +254,8 @@ class Application:
                               else "Operation is denied by the active policy")
         if decision.mode == "signoff" and not descriptor.supports_signoff:
             raise DomainError("invalid_policy", "Operation cannot stage its exact effects")
+        # Also covers composed effects and trusted transport bridges that authorize before their own dispatch.
+        self.authority.guard(context, descriptor, uow)
         return decision
 
     def authorize_delegation(self, context, descriptor, targets, uow, *, namespace=None, arguments=None):
@@ -478,12 +482,16 @@ class Application:
         if plan.encoding_version == 2 and plan.review_scope != self._review_scope(context, plan):
             raise DomainError("invalid_plan", "Prepared review destination differs from target ownership")
         descriptor.validate(plan.arguments)
+        self.authority.guard(context, descriptor, uow, plan=plan)
         if self.policy is not None and hasattr(self.policy, "validate_plan"):
             self.policy.validate_plan(context, descriptor, plan, uow)
         decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=plan.target_namespace)
-        if not self._binding_matches(self._binding(context, decisions), plan.policy_binding):
+        binding = self.authority.check_proposal(context, descriptor, plan, uow)
+        if not self._binding_matches(self._binding(context, decisions), binding):
             raise DomainError("revision_conflict", "Authority configuration changed after preparation")
-        if require_approval and (descriptor.signoff_category == "platform_action" or any(decision.mode == "signoff" for decision in decisions.values())):
+        if require_approval and (descriptor.signoff_category == "platform_action"
+                or any(decision.mode == "signoff" for decision in decisions.values())
+                or self.authority.needs_owner_signoff(context, descriptor, uow)):
             self._check_approval(plan, approval, uow)
         if require_approval and any(change.kind == "file" for change in plan.changes) and not receipt_id:
             raise DomainError("apply_incomplete", "File effects require a verified durable application receipt")
@@ -500,10 +508,17 @@ class Application:
         uow.require_write()
         context, descriptor = self.validate_prepared(context, plan, uow, approval=approval, receipt_id=receipt_id,
                                                      _writes_checked=_writes_checked)
+        effect_id = self.authority.admit_plan(context, descriptor, plan, uow,
+            signoff_id=approval.signoff_id if isinstance(approval, ApprovalBinding) else None)
         result = self.result(context, descriptor.apply(context, plan, uow))
         if result.status in ("error", "signoff_required"):
             raise DomainError("invalid_result", "An apply handler must complete or enqueue its exact prepared effects")
-        return descriptor.validate_output(result)
+        result = descriptor.validate_output(result)
+        if effect_id is not None:
+            AuthorityLedger.finish(uow, effect_id, claim=worker_claim(context), state="succeeded",
+                                   receipt={"kind": "transaction_committed", "operation": descriptor.name,
+                                            "apply_receipt_id": receipt_id, "payload_hash": plan.payload_hash})
+        return result
 
     def invoke_or_raise(self, context, operation_name, arguments=None, options=None):
         """Run mutations under the installed recovery admission gate."""
@@ -547,6 +562,7 @@ class Application:
                 context = self._options_context(context, options)
             self.authorize(context, descriptor, (), uow, namespace=namespace,
                            arguments=arguments if context.delegation_assignment_id is not None else None)
+            self.authority.guard(context, descriptor, uow, arguments=arguments)
             if descriptor.effect_kind == "read":
                 if descriptor.read_outside is None:
                     return descriptor.validate_output(self.result(context, descriptor.read(context, arguments, options, uow)))
@@ -569,11 +585,14 @@ class Application:
                             or plan.target_namespace != namespace or canonical_hash(plan.arguments) != canonical_hash(arguments)):
                         raise DomainError("invalid_plan", "Prepare handler returned an incorrectly bound change set")
                     self._scope_plan(context, plan)
+                    self.authority.guard(context, descriptor, uow, plan=plan)
                     if (context.delegation_assignment_id is not None
                             and any(change.kind == "file" for change in plan.changes)):
                         raise DomainError("forbidden", "Delegated workers are limited to transactionally receipted record effects")
                     decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
-                    needs_signoff = descriptor.signoff_category == "platform_action" or any(decision.mode == "signoff" for decision in decisions.values())
+                    needs_signoff = (descriptor.signoff_category == "platform_action"
+                        or any(decision.mode == "signoff" for decision in decisions.values())
+                        or self.authority.needs_owner_signoff(context, descriptor, uow))
                     if options.supersedes_signoff_id and not needs_signoff:
                         raise DomainError("validation_error", "Replacing a signoff requires the current policy to stage a new proposal; policy now permits immediate execution")
                     review_project = namespace.removeprefix("project:") if namespace.startswith("project:") else None

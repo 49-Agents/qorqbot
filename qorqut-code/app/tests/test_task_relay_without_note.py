@@ -87,6 +87,33 @@ class TaskRelayWithoutNoteTests(Fixture):
                 if message:
                     self.assertIn(message, failure.error['message'])
 
+    def test_a_relay_of_the_wrong_shape_names_the_field_and_the_shape(self):
+        owner = '{"relay": {"kind": "explicit_owner_statement", "text": "what the owner said"}}'
+        report = ('{"relay": {"kind": "agent_report", "text": "what the agent reported", '
+                  '"agent_id": "the reporting agent\'s id"}}')
+        task = self.task(self.lead, 'A comment')
+        for relay, message in (
+                ({'kind': 'explicit_owner_statement'},
+                 'relay.text is required for an explicit_owner_statement relay: ' + owner),
+                ({'kind': 'agent_report', 'agent_id': self.worker}, 'relay.text is required for an agent_report relay: ' + report),
+                ({'text': 'The owner said so'},
+                 'relay.kind is required (explicit_owner_statement, owner_intent or agent_report): ' + owner),
+                ({'kind': 'nonsense', 'text': 'x'},
+                 'relay.kind is not one of explicit_owner_statement, owner_intent or agent_report: ' + owner),
+                # The call that was failing: the words under a field the relay does not have.
+                ({'kind': 'explicit_owner_statement', 'quote': 'The owner said so'},
+                 'relay.text is required for an explicit_owner_statement relay; relay.quote is not a relay field: ' + owner)):
+            with self.subTest(relay=relay):
+                for operation, arguments in (('tasks_create', {'title': 'A refused relay'}),
+                                             ('tasks_comment', {'task_id': task['id'], 'text': 'A note'})):
+                    failure = self.invoke(self.lead, operation, {**arguments, 'relay': relay})
+                    self.assertEqual((failure.status, failure.error['code']), ('error', 'validation_error'), failure.to_dict())
+                    self.assertEqual(failure.error['message'], message)
+        # A refusal that is not the relay's keeps the operation's own message, field path and all.
+        title = self.invoke(self.lead, 'tasks_create', {'title': '', 'relay': self.owner_relay('Owner words')})
+        self.assertEqual(title.error['message'], 'Operation arguments are invalid')
+        self.assertIn('title', title.error['field_errors'])
+
     def test_a_relay_in_the_earlier_shape_from_a_prepared_plan_still_attributes(self):
         from qorqut_operations.discussion import threads
         self.assertEqual(threads.relay_text({'kind': 'agent_report', 'report_text': 'Old report'}), 'Old report')

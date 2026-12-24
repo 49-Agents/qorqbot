@@ -11,8 +11,8 @@ is sent. After the checkpoint every outcome other than an explicit ``deferred`` 
   replace an existing draft. It never starts or resumes a client.
 * ``ManagedAdapter`` sends to the one verified host of an agent (``managed_runtime``) over its control socket. The host dedupes by
 message uuid, so an unanswered send is resolved by asking the host (``lookup`` with a fence) instead of guessing. It never opens a
-session. A Codex session takes ``/compact`` and ``/model <name>`` through the host's ``command`` operation, because its app-server
-reads them as plain text (``commands.codex_command``); every other text is a message.
+session. A Codex session takes ``/model <name>`` through the host's ``command`` operation, because its app-server reads it as
+plain text (``commands.codex_command``); every other text is a message.
 """
 
 from __future__ import annotations
@@ -90,6 +90,9 @@ class ManagedAdapter:
     def submit(self, profile: dict, session: dict, text: str, *, steer: bool, echo: bool, checkpoint,
                replace_composer=False) -> OwnerInputOutcome:
         # ``echo`` and ``replace_composer`` are kept for the arbiter's call; a headless session has no composer.
+        from .commands import session_command
+        if session_command(text) is not None:
+            return OwnerInputOutcome(FAILED, "session_command")
         from qorqut.managed_runtime import clients, manager as hosts
         client = clients.by_provider(session.get("provider"))
         if client is None:
@@ -198,8 +201,8 @@ class ManagedAdapter:
 
     @staticmethod
     def _command(hosts, host, named, name, arguments) -> OwnerInputOutcome:
-        """``/compact`` or ``/model`` of a Codex session, through the host (``thread/compact/start``, ``thread/settings/update``).
-        Nothing is replayed after the request may have been written."""
+        """The Codex ``/model`` command through the host (``thread/settings/update``). Nothing is replayed after the request may
+        have been written."""
         receipt = {"client": named, "transport": "managed", "command": name}
         try:
             reply = host.client.command(name, **arguments)

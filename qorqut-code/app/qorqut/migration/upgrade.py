@@ -17,7 +17,11 @@ agents), ``delta_proposal_targets`` (where a delta proposal's change lands: core
 runs of saved workflows by agents, and the schedules that make them), ``attention_state`` (the focus revision
 and the last reminded board key), ``flares`` (the flare queue and its item and observation links),
 ``calendar_event_tasks`` (the host-only links from calendar events to their Tasks), ``public_ids`` (the six-character
-public name of each record, kept for good) and ``watcher_runs`` (the Watcher's hourly runs and the items of their reports).
+public name of each record, kept for good), ``watcher_runs`` (the Watcher's hourly runs and the items of their reports),
+``signoff_submissions`` (canonical owner submissions and handling state), ``ordubashy_authority`` (the scoped owner-authority
+ledger), ``task_outcomes`` (per-outcome acceptance and evidence), and ``signoff_submission_tasks`` (stable source-to-Task
+follow-up bindings). These additive Ordubashy transforms start empty:
+old cards, approvals and Tasks are never replayed or upgraded into fresh input, authority or evidence.
 
 Run ``python -m qorqut.migration.upgrade COMMAND --instance-root ROOT`` with the
 target component selection and optional --extensions-config.
@@ -32,7 +36,8 @@ leaves the store exactly as it was.
 ``revert --to STATE`` requires the same ownership and walks back to ``base`` (no
 transform applied) or to a named transform (that one stays applied), also in
 one transaction. It refuses to drop rows a transform holds unless
-``--discard-rows`` is given.
+``--discard-rows`` is given. Safety ledgers can refuse even with that flag:
+retained authority and required-outcome evidence must not disappear on rollback.
 
 A store that matches no state of the chain is refused unchanged, with the
 differences from each state by name. Normal service startup never runs this
@@ -59,7 +64,7 @@ from qorqut.composition.extension_tables import recorded
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
-                              public_ids, watcher_runs)
+                              public_ids, watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -69,7 +74,7 @@ from qorqut.service.ownership import InstanceOwnership
 # the definition of an existing object also names it in CHANGED.
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
               delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids,
-              watcher_runs)
+              watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 
@@ -185,7 +190,7 @@ def revert(connection, extensions=NO_EXTENSIONS, *, to, discard_rows=False):
             dropped[transform.NAME] = transform.held_rows(connection)
             if dropped[transform.NAME] and not discard_rows:
                 raise DomainError('validation_error', f'Reverting {transform.NAME} would drop {dropped[transform.NAME]} '
-                                  'rows it holds; pass --discard-rows to accept that. No changes made',
+                                  'rows it holds. No changes made; --discard-rows permits removal only when the transform allows it',
                                   details={'held_rows': {transform.NAME: dropped[transform.NAME]}})
             transform.backward(connection)
             _settle(connection, states, position - 1)
@@ -205,7 +210,7 @@ def main(argv=None):
     add_instance_arguments(parser)
     parser.add_argument('--extensions-config', type=Path)
     parser.add_argument('--to', choices=STATES, help='revert only: the state to return to')
-    parser.add_argument('--discard-rows', action='store_true', help='revert only: drop the rows a reverted transform holds')
+    parser.add_argument('--discard-rows', action='store_true', help='revert only: allow dropping ordinary retained rows; safety ledgers still refuse')
     options = parser.parse_args(argv)
     try:
         if options.command == 'revert' and options.to is None:

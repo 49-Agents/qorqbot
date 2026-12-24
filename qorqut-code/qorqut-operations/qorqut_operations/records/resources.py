@@ -103,6 +103,9 @@ class RelatedResources:
             if kind == "action_logs":
                 # The action's true storage identity; a Global-stored action is a read-only Global reference.
                 builder.expect(ref(kind, row["id"], row["project_id"], None if row["project_id"] else "global"), row)
+            elif kind == "signoffs":
+                # A Signoff is pinned in its review scope; a Global one is a read-only Global reference.
+                builder.expect(ref(kind, identity, ctx.project_id, None if ctx.project_id else "global"), row)
             else:
                 builder.expect(ref(kind, identity, ctx.project_id), row)
         metadata = row.get("metadata_json", {})

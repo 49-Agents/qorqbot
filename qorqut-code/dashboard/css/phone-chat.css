@@ -1,0 +1,71 @@
+/* Compact agent chat: keep the feed scrollable while the composer remains in flow. */
+.agent-workspace-app .agsplit.phone-compact .global-agent-session,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .chat.agentchat,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-view-host,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .chat-view,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .chat-view-feed {
+  min-width: 0;
+  min-height: 0;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .chat.agentchat {
+  padding: var(--ag-header-inset) 10px 8px;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-log,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-pending-list { padding-left: 44px; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-log > .gchat-notice:not(.gchat-activity-marker) { margin-left: -44px; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .chat-view .gchat-copy {
+  width: 44px; height: 44px; min-height: 44px; right: 100%; top: 0;
+  opacity: .75; visibility: visible;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px; border-radius: 20px;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer textarea {
+  flex: 1 0 100%; width: 100%; min-height: 44px;
+  max-height: min(140px, 20vh); max-height: min(140px, 20dvh);
+  font-size: 16px; line-height: 24px;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-attachments:not([hidden]) {
+  flex: 1 0 100%; min-width: 0; max-height: 20vh; max-height: 20dvh;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-file-choice button,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-attach,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-mic,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-convo,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-send {
+  width: 44px; height: 44px; min-height: 44px; flex: none;
+}
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-send:not(.gchat-icon-send) { width: auto; min-width: 44px; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-model-wrap { flex: 1 1 50px; min-width: 0; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-model { min-height: 44px; height: 44px; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-older,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-jump,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-pending-actions button,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-entry-actions button,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-takeover-back,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-thread-details { min-height: 44px; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .slash-menu,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-model-menu,
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-convo-menu {
+  max-height: 35vh; max-height: 35dvh; overscroll-behavior: contain;
+}
+/* Preserve explicit hidden states despite the compact layout overrides. */
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer[hidden],
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-copy[hidden] { display: none; }
+/* ChatView maintains its own bottom anchor when rotation reflows messages. */
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-scroll { overflow-anchor:none; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer .gchat-send { margin-inline-start:auto; }
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-file-choice button { width:44px; height:44px; }
+/* A plain draft leaves room for Attach and Send on the same row. */
+.agent-workspace-app .agsplit.phone-compact .global-agent-session .gchat-composer:not(.gchat-composer-expanded):not(:has(.gchat-model-wrap,.gchat-convo,.gchat-mic:not([hidden]),.gchat-attachments:not([hidden]))) textarea {
+  flex:1 1 0; width:auto;
+}
