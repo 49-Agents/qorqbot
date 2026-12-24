@@ -899,6 +899,17 @@ class CreatingPrivateFolders(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(private_files.mode_of(path.stat()), private_files.DIRECTORY_MODE)
 
+    def test_a_closed_folder_is_opened_for_its_owner_and_can_be_emptied(self):
+        closed = self.root / "closed"
+        closed.mkdir()
+        (closed / "held").write_text("held")
+        closed.chmod(0o555)
+        private_files.reopen_folder(closed)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(closed.stat().st_mode), private_files.DIRECTORY_MODE)
+        (closed / "held").unlink()
+        closed.rmdir()
+
     def test_a_missing_parent_is_not_created_unless_asked(self):
         with self.assertRaises(FileNotFoundError):
             private_files.make_private_directory(self.root / "gone" / "calls")

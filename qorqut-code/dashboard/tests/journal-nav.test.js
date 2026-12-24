@@ -26,7 +26,9 @@ const NOTES = [
   note('old', 'Last winter', '2025-12-03T10:00:00Z'),
 ];
 
-async function fixture(t, {rows = NOTES, selected = null} = {}) {
+const north = {slug: 'north', id: '11111111-1111-4111-8111-111111111111'};
+const south = {slug: 'south', id: '22222222-2222-4222-8222-222222222222'};
+async function fixture(t, {rows = NOTES, selected = null, scope = '/root', focus = false} = {}) {
   const page = await browser.newPage({viewport: {width: 1200, height: 800}});
   t.after(() => page.close());
   const errors = [];
@@ -39,11 +41,23 @@ async function fixture(t, {rows = NOTES, selected = null} = {}) {
   for (const file of ['app.css', 'css/writing.css', 'css/status-ball.css', 'css/notes.css']) await page.addStyleTag({path: path.join(dashboard, file)});
   await page.addStyleTag({content: 'body{margin:0}#host{height:100vh;display:flex}#host>.tbody{flex:1}'});
   await page.addScriptTag({content: `
-    const state = {scope:'global', session:{is_owner:true}, projects:[]};
+    const state = {scope:'global', session:{is_owner:true}, projects:${JSON.stringify([north, south])}};
     let tView = 'globalNotes';
     const stored = new Map(), posts = [], requests = [];
     window.rows = ${JSON.stringify(rows)};
     const ls = (k,v) => v === undefined ? stored.get(k) : stored.set(k,v);
+    // Pause one request while the test types into the real editor.
+    const hold = (url, start) => {
+      window.gate = {url, ...Promise.withResolvers()};
+      if (start) window.pending = start();
+    };
+    const pause = url => {
+      if (window.gate?.url !== url) return;
+      if (gate.reads) return gate.reads.shift()?.promise;
+      if (gate.started && !gate.repeat) return;
+      gate.started = true;
+      return gate.promise;
+    };
     // The server's page order and its cursors: pinned first, then the newest edit, ties by id.
     window.order = () => {
       const by = (a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0) || String(a.id).localeCompare(String(b.id));
@@ -51,44 +65,61 @@ async function fixture(t, {rows = NOTES, selected = null} = {}) {
     };
     const api = async url => {
       requests.push(url);
-      const single = /\\/root\\/notes\\/([^/?]+)$/.exec(url);
+      const single = /\\/notes\\/([^/?]+)/.exec(url);
       if (single) {
-        const row = window.rows.find(r => r.id === decodeURIComponent(single[1]));
+        const row = structuredClone(window.rows.find(r => r.id === decodeURIComponent(single[1])));
+        const reply = await pause(url);
+        if (reply) return reply;
         if (!row) throw {error: 'Not found', httpStatus: 404};
-        return structuredClone(row);
+        return row;
       }
       const query = new URLSearchParams(url.split('?')[1] || ''), order = window.order();
       const at = Number(query.get('cursor') || 0), limit = Number(query.get('limit') || 30);
-      return {items: order.slice(at, at + limit).map(r => structuredClone(r)),
+      const snapshot = {items: order.slice(at, at + limit).map(r => structuredClone(r)),
         next_cursor: at + limit < order.length ? String(at + limit) : null, total: order.length};
+      return await pause(url) ?? snapshot;
     };
     const post = async (url, body) => {
       posts.push({url, body});
-      const single = /\\/root\\/notes\\/([^/]+)$/.exec(url);
+      const target = window.rows;
+      await pause(url);
+      const single = /\\/notes\\/([^/]+)$/.exec(url);
       if (single) {
-        const row = window.rows.find(r => r.id === decodeURIComponent(single[1]));
+        if (window.refuseWrite) return {error: 'Conflict'};
+        const row = target.find(r => r.id === decodeURIComponent(single[1]));
         if (!row) return {error: 'Not found'};
-        const {expected_revision, expected_content_hash, ...fields} = body;   // the client's preconditions
+        const {expected_revision, expected_content_hash, target_project_id, ...fields} = body;
+        const project = state.projects.find(p => url.startsWith('/project/' + p.slug + '/'));
+        if (target_project_id !== project?.id || row.revision !== expected_revision || row.content_hash !== expected_content_hash)
+          return {error: 'Conflict', httpStatus: 409};
         Object.assign(row, fields, {revision: (row.revision || 1) + 1});
+        if (project) row.content_hash = project.slug + '-' + row.id + '-' + row.revision;
+        else if ('content' in fields) row.content_hash = 'h' + row.revision;
         return structuredClone(row);
       }
+      if (window.rejectCreate) return {error: 'Temporarily unavailable'};
       const made = {id: 'made-' + posts.length, title: body.title, content: '', revision: 1, content_hash: 'n',
         date: '2026-11-20', createdAt: '2026-11-20T12:00:00Z', updatedAt: '2026-11-20T12:00:00Z', pinned: false,
         statuses: {}, filerSubmissions: []};
-      window.rows.unshift(made);
+      target.unshift(made);
       return structuredClone(made);
     };
-    const toast = () => {}, onChange = () => {}, modal = () => {}, ctxMenu = () => {};
+    const notices = [], toast = text => { notices.push(text); }, onChange = () => {}, modal = () => {};
+    const ctxMenu = (x, y, items) => { window.menu = items; };
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-20');
     const sjToday=()=> '2026-11-20', sjDate=s=>s.slice(0,10);
     const esc = s => String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
     const ICO_PLUS='<svg viewBox="0 0 24 24"></svg>', ICO_UPLOAD='', ICO_PIN='', ICO_PENCIL='', SVG_TINBOX='', aicon=()=>'', agentGlyph=()=>'';
     const srcActive=()=>false, srcFilingLine=()=>'', workRelatedChips=()=>{}, newRequestId=()=>'r';
     window.requests = requests; window.posts = posts;
-    window.openJournal = sel => { if (sel) ls('nt:/root', sel); window.mount = journalMount(document.querySelector('#host'), {scope:'/root'}); };
+    window.openJournal = (sel, scope = '/root') => {
+      if (sel) ls('nt:' + scope, sel);
+      window.mount = journalMount(document.querySelector('#host'), {scope});
+    };
   `});
   for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
-  await page.evaluate(sel => openJournal(sel), selected);
+  if (focus) await page.addScriptTag({path: path.join(dashboard, 'js/focus-journal.js')});
+  await page.evaluate(([sel, scope]) => openJournal(sel, scope), [selected, scope]);
   await page.waitForSelector('#ntdoc');
   return page;
 }
@@ -300,3 +331,1044 @@ test('with the navigation hidden the text sits at the left edge and no stray bor
   assert.equal(m.border, '0px');
   assert.ok(m.left <= 14, `text starts at the left edge (${m.left}px)`);
 });
+
+test('a failed create leaves the previous Journal page writable', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  await page.evaluate(async () => {
+    window.rejectCreate = true;
+    await ntCreateNew(true);
+  });
+  await page.locator('#ntdoc').fill('After a failed create');
+  const result = await page.evaluate(async () => ({
+    saved: await ntSaveNow(),
+    stored: window.rows.find(row => row.id === 'plan').content,
+    writes: window.posts.map(request => request.url),
+  }));
+  assert.equal(result.saved, true);
+  assert.equal(result.stored, 'After a failed create');
+  assert.deepEqual(result.writes, ['/root/notes', '/root/notes/plan']);
+});
+
+const waiting = page => page.waitForFunction(() => gate.started);
+const resume = page => page.evaluate(() => { gate.resolve(); return pending; });
+async function slowCreate(page, url = '/root/notes') {
+  await page.evaluate(url => hold(url, () => ntCreateNew(true)), url);
+  await waiting(page);
+}
+async function reopenPlan(page, text) {
+  await page.evaluate(async () => { await mount.select('morning'); await mount.fetch(); await mount.select('plan'); });
+  assert.equal(await page.locator('#ntdoc').innerText(), text);
+}
+
+for (const failure of ['returned error', 'rejection']) {
+  for (const dirty of [false, true]) {
+    test(`create ${failure} with a ${dirty ? 'dirty' : 'clean'} page preserves edits on save and reopen`, browserOnly, async t => {
+      const page = await fixture(t, {selected: 'plan'});
+      if (dirty) await page.locator('#ntdoc').fill('Before creating');
+      await slowCreate(page);
+      await page.evaluate(failure => {
+        if (failure === 'rejection') gate.reject(new TypeError('Offline'));
+        else { window.rejectCreate = true; gate.resolve(); }
+        return pending;
+      }, failure);
+      await page.locator('#ntdoc').fill('Still on the plan');
+      assert.equal(await page.evaluate(() => mount.dirty()), true);
+      assert.equal(await page.evaluate(() => ntSaveNow()), true);
+      const writes = await page.evaluate(() => posts.map(({url, body}) => [url, body.content, body.expected_revision]));
+      assert.deepEqual(writes, [
+        ...(dirty ? [['/root/notes/plan', 'Before creating', 1]] : []),
+        ['/root/notes', undefined, undefined], ['/root/notes/plan', 'Still on the plan', dirty ? 2 : 1],
+      ]);
+      await reopenPlan(page, 'Still on the plan');
+    });
+  }
+}
+
+for (const [phase, url] of [['creation', '/root/notes'], ['list refresh', '/root/notes?limit=30']]) {
+  test(`typing during ${phase} saves to the original page before opening the new title`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    await page.locator('#ntdoc').fill('Before creating');
+    await slowCreate(page, url);
+    await page.locator('#ntdoc').fill('During creation');
+    await resume(page);
+    assert.equal(await page.locator('.ntrow.on').getAttribute('data-id'), 'made-2');
+    assert.equal(await page.locator('.ntrow.on .ntrttl-in').count(), 1);
+    assert.deepEqual(await page.evaluate(() => posts.map(({url, body}) => [url, body.content, body.expected_revision])), [
+      ['/root/notes/plan', 'Before creating', 1], ['/root/notes', undefined, undefined], ['/root/notes/plan', 'During creation', 2],
+    ]);
+    await reopenPlan(page, 'During creation');
+  });
+}
+
+for (const first of ['save', 'list']) {
+  test(`a keyboard save survives a stale create refresh when the ${first} returns first`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    await slowCreate(page, '/root/notes?limit=30');
+    await page.locator('#ntdoc').fill('Saved during refresh');
+    if (first === 'list') await page.evaluate(() => { window.list = gate; hold('/root/notes/plan'); });
+    await page.locator('#ntdoc').press('Control+s');
+    if (first === 'list') {
+      await waiting(page);
+      await page.evaluate(() => list.resolve());
+      assert.equal(await page.evaluate(() => ntSel), 'plan', 'wait for the pending write');
+    } else {
+      await page.waitForFunction(() => !mount.dirty());
+      assert.equal(await page.evaluate(() => rows.find(r => r.id === 'plan').content), 'Saved during refresh');
+    }
+    await resume(page);
+    assert.equal(await page.evaluate(() => ntSel), 'made-1');
+    await page.evaluate(() => mount.select('plan')); // Reopen directly from the refreshed list.
+    const reopened = [await page.locator('#nttitle').inputValue(), await page.locator('#ntdoc').innerText()];
+    await page.locator('#ntdoc').fill('Next edit');
+    const next = await page.evaluate(async () => { await ntSaveNow(); return posts.at(-1); });
+    assert.deepEqual([...reopened, next.url, next.body.expected_revision, next.body.expected_content_hash],
+      ['The plan', 'Saved during refresh', '/root/notes/plan', 2, 'h2']);
+  });
+}
+
+test('a failed late write blocks navigation and leaving until the original page is saved', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  await slowCreate(page);
+  await page.locator('#ntdoc').fill('Keep for retry');
+  await page.evaluate(() => { window.refuseWrite = true; });
+  await resume(page);
+  assert.equal(await page.locator('.ntrow.on').getAttribute('data-id'), 'plan');
+  assert.equal(await page.locator('#ntdoc').innerText(), 'Keep for retry');
+  assert.equal(await page.evaluate(() => mount.flush()), false);
+  assert.equal(await page.evaluate(() => mount.dirty()), true);
+  assert.equal(await page.evaluate(() => { window.refuseWrite = false; return mount.flush(); }), true);
+  assert.equal(await page.evaluate(() => ntEditState), null, 'successful leave detaches the editor');
+  assert.equal(await page.evaluate(() => rows.find(r => r.id === 'plan').content), 'Keep for retry');
+});
+
+test('Save cannot acknowledge an edit made during the write', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  await page.locator('#ntdoc').fill('First edit');
+  await page.evaluate(() => hold('/root/notes/plan', () => ntSaveNow()));
+  await waiting(page);
+  await page.locator('#ntdoc').fill('Latest edit');
+  assert.equal(await resume(page), false);
+  assert.equal(await page.evaluate(() => mount.dirty()), true);
+  assert.equal(await page.evaluate(() => ntSaveNow()), true);
+  await reopenPlan(page, 'Latest edit');
+});
+
+for (const found of [true, false]) {
+  test(`a slow page read saves late edits before opening ${found ? 'the selected page' : 'the missing-page fallback'}`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    await page.evaluate(found => {
+      if (found) rows.push({...rows[0], id: 'older', title: 'Older page'});
+      hold('/root/notes/older', () => mount.select('older'));
+    }, found);
+    await waiting(page);
+    await page.locator('#ntdoc').fill('While reading');
+    await resume(page);
+    assert.equal(await page.evaluate(() => ntSel), found ? 'older' : null);
+    assert.equal(await page.evaluate(() => rows.find(r => r.id === 'plan').content), 'While reading');
+    await reopenPlan(page, 'While reading');
+  });
+}
+
+for (const id of ['morning', 'plan']) {
+  test(`a delayed creation cannot replace ${id === 'plan' ? 'a reopened editor' : 'a newer selection'}`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    await slowCreate(page);
+    await page.evaluate(async id => { await mount.select('morning'); await mount.select(id); }, id);
+    await page.locator('#ntdoc').fill('New editor');
+    await resume(page);
+    assert.equal(await page.locator('.ntrow.on').getAttribute('data-id'), id);
+    assert.equal(await page.evaluate(() => mount.dirty()), true);
+  });
+}
+
+for (const action of ['create', 'read']) {
+  test(`a late ${action} cannot replace the editor after switching projects`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    if (action === 'create') await slowCreate(page);
+    else {
+      await page.evaluate(() => hold('/root/notes/older', () => mount.select('older')));
+      await waiting(page);
+    }
+    await page.evaluate(() => {
+      mount.dispose();
+      state.projects = [{slug: 'south', id: 'south-id'}];
+      window.rows = [{...rows[0], id: 'plan', title: 'South', revision: 8, content_hash: 'south-hash'}];
+      ls('nt:south', 'plan');
+      window.mount = journalMount(document.querySelector('#host'), {scope: 'south'});
+    });
+    await page.locator('#ntdoc').fill('New project draft');
+    await resume(page);
+    assert.deepEqual(await page.evaluate(() => [ntSel, ntEditState.project, ntEditState.revision, ntEditState.content_hash,
+      mount.dirty(), requests.filter(url => url.startsWith('/project/')).length]), ['plan', 'south', 8, 'south-hash', true, 1]);
+    assert.equal(await page.locator('#ntdoc').innerText(), 'New project draft');
+  });
+}
+
+test('pinning a different Journal page preserves the open page revision', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  await page.evaluate(() => ntTogglePin(ntById('morning')));
+  await page.locator('#ntdoc').fill('After a pin');
+  const requests = await page.evaluate(async () => {
+    await ntSaveNow();
+    return window.posts.map(({url, body}) => [url, body.expected_revision]);
+  });
+  assert.deepEqual(requests, [['/root/notes/morning', 1], ['/root/notes/plan', 1]]);
+});
+
+const projectRows = (slug, pinned = false) => NOTES.slice(0, 2).map(n => ({
+  ...n, pinned: n.id === 'morning' && pinned, content_hash: `${slug}-${n.id}-1`,
+}));
+const openPlan = (t, pinned) => fixture(t, {selected: 'plan', scope: 'north', rows: projectRows('north', pinned)});
+const projectWrite = (project, id, revision, fields) => ({
+  url: `/project/${project.slug}/notes/${id}`,
+  body: {target_project_id: project.id, expected_revision: revision, expected_content_hash: `${project.slug}-${id}-${revision}`, ...fields},
+});
+
+async function changeRow(page, action, {id = 'plan', title = 'Renamed', wait} = {}) {
+  await page.evaluate(({action, id, title, wait}) => {
+    const start = () => {
+      if (action !== 'rename') return ntTogglePin(ntById(id));
+      ntStartRename(id);
+      document.querySelector('.ntrttl-in').value = title;
+      return ntFinishRename(true);
+    };
+    if (!wait) return start();
+    hold(wait === 'refresh' ? ntPageUrl(ntScope()) : ntEndpoint() + '/' + id, start);
+  }, {action, id, title, wait});
+  if (wait) await waiting(page);
+}
+
+async function savePlan(page, project, revision, title, content, success = true) {
+  const result = await page.evaluate(async () => ({
+    saved: await ntSaveNow(), request: posts.at(-1), dirty: mount.dirty(), stored: rows.find(r => r.id === 'plan').content,
+  }));
+  assert.deepEqual(result.request, projectWrite(project, 'plan', revision, {title, content, statuses: {}}));
+  assert.equal(result.saved, success);
+  assert.equal(result.dirty, !success);
+  assert.equal(await page.locator('#ntdoc').innerText(), content);
+  assert.equal(await page.locator('#nttitle').inputValue(), title);
+  if (success) assert.equal(result.stored, content);
+}
+
+for (const action of ['pin', 'unpin', 'rename']) {
+  test(`${action} on a different row preserves the open project's page, revision and hash`, browserOnly, async t => {
+    const page = await openPlan(t, action === 'unpin');
+    await changeRow(page, action, {id: 'morning'});
+    await page.locator('#ntdoc').fill('For the plan');
+    await savePlan(page, north, 1, 'The plan', 'For the plan');
+    const fields = action === 'rename' ? {title: 'Renamed'} : {pinned: action === 'pin'};
+    assert.deepEqual(await page.evaluate(() => posts[0]), projectWrite(north, 'morning', 1, fields));
+    assert.equal(await page.evaluate(() => rows.find(r => r.id === 'morning').revision), 2);
+  });
+}
+
+test('pin, unpin and rename on the open page advance each subsequent write without losing a draft', browserOnly, async t => {
+  const page = await openPlan(t);
+  await page.locator('#ntdoc').fill('Draft before the pin');
+  for (const action of ['pin', 'unpin', 'rename']) await changeRow(page, action);
+  assert.deepEqual(await page.evaluate(() => posts), [
+    projectWrite(north, 'plan', 1, {pinned: true}), projectWrite(north, 'plan', 2, {pinned: false}),
+    projectWrite(north, 'plan', 3, {title: 'Renamed'}),
+  ]);
+  await savePlan(page, north, 4, 'Renamed', 'Draft before the pin');
+});
+
+for (const action of ['pin', 'rename']) {
+  for (const stale of ['revision', 'hash']) {
+    test(`${action} from a newer list keeps the editor's stale ${stale} so the draft conflicts`, browserOnly, async t => {
+      const page = await openPlan(t);
+      await page.locator('#ntdoc').fill('Uncommitted draft');
+      await page.evaluate(async stale => {
+        const remote = rows.find(r => r.id === 'plan');
+        remote.content = 'Unseen text';
+        if (stale === 'revision') remote.revision++;
+        else remote.content_hash = 'different';
+        await mount.fetch();
+      }, stale);
+      await changeRow(page, action);
+      await savePlan(page, north, 1, 'The plan', 'Uncommitted draft', false);
+      const remote = await page.evaluate(() => rows.find(r => r.id === 'plan'));
+      assert.equal(remote.content, 'Unseen text');
+      assert.equal(remote.revision, stale === 'revision' ? 3 : 2);
+      assert.equal(action === 'rename' ? remote.title : remote.pinned, action === 'rename' ? 'Renamed' : true);
+    });
+  }
+
+  for (const wait of ['write', 'refresh']) {
+    test(`a delayed ${action} ${wait} cannot reach a different project with the same page ID`, browserOnly, async t => {
+      const page = await openPlan(t);
+      await changeRow(page, action, {wait});
+      await page.evaluate(next => {
+        mount.dispose();
+        window.rows = next;
+        openJournal('plan', 'south');
+      }, projectRows('south'));
+      await page.locator('#ntdoc').fill('South draft');
+      const reads = await page.evaluate(() => requests.length);
+      await resume(page);
+      assert.equal(await page.evaluate(() => requests.length), reads, 'no follow-up fetch in the new project');
+      assert.equal(await page.evaluate(() => mount.dirty()), true);
+      await savePlan(page, south, 1, 'The plan', 'South draft');
+    });
+
+    test(`a delayed ${action} ${wait} cannot change a reopened editor for the same page`, browserOnly, async t => {
+      const page = await openPlan(t);
+      await changeRow(page, action, {wait});
+      await page.evaluate(async wait => {
+        await mount.select('morning');
+        // A pending refresh already has a snapshot. Reopen from a more recent one.
+        if (wait === 'refresh') {
+          Object.assign(rows.find(r => r.id === 'plan'), {title: 'Latest', revision: 3, content_hash: 'north-plan-3'});
+          await mount.fetch();
+        }
+        await mount.select('plan');
+      }, wait);
+      await page.locator('#ntdoc').fill('Second editor');
+      const reads = await page.evaluate(() => requests.length);
+      await resume(page);
+      assert.equal(await page.evaluate(() => requests.length), reads);
+      assert.equal(await page.evaluate(() => mount.dirty()), true);
+      if (wait === 'write') {
+        await savePlan(page, north, 1, 'The plan', 'Second editor', false);
+        const remote = await page.evaluate(() => rows.find(r => r.id === 'plan'));
+        assert.equal(remote.revision, 2);
+        assert.equal(remote.content, 'One two three four.');
+      } else {
+        assert.equal(await page.locator('.ntrow.on .ntrttl').innerText(), 'Latest');
+        await savePlan(page, north, 3, 'Latest', 'Second editor');
+      }
+    });
+  }
+}
+
+for (const first of ['save', 'refresh']) {
+  test(`an accepted rename reaches the next save when the ${first} finishes first`, browserOnly, async t => {
+    const page = await openPlan(t);
+    if (first === 'refresh') await page.locator('#ntdoc').fill('Draft during rename');
+    await changeRow(page, 'rename', {wait: 'refresh'});
+    assert.equal(await page.locator('.ntrow.on .ntrttl').innerText(), 'Renamed');
+    assert.equal(await page.locator('#nttitle').inputValue(), 'Renamed');
+    if (first === 'save') await page.locator('#ntdoc').fill('Draft during rename');
+    if (first === 'refresh') {
+      await page.evaluate(() => {
+        window.list = gate;
+        hold('/project/north/notes/plan');
+        window.write = ntSaveNow();
+      });
+      await waiting(page);
+      await page.evaluate(() => { list.resolve(); return pending; });
+      assert.equal(await page.evaluate(() => { gate.resolve(); return write; }), true);
+    } else {
+      assert.equal(await page.evaluate(() => ntSaveNow()), true);
+      await resume(page);
+    }
+    assert.deepEqual(await page.evaluate(() => posts.at(-1)),
+      projectWrite(north, 'plan', 2, {title: 'Renamed', content: 'Draft during rename', statuses: {}}));
+    assert.deepEqual(await page.evaluate(() => {
+      const row = ntById('plan');
+      return [row.title, row.revision, row.content_hash, row.content, mount.dirty()];
+    }), ['Renamed', 3, 'north-plan-3', 'Draft during rename', false]);
+    await page.locator('#ntdoc').fill('Follow-up');
+    await savePlan(page, north, 3, 'Renamed', 'Follow-up');
+    await reopenPlan(page, 'Follow-up');
+  });
+}
+
+test('an older rename refresh cannot undo a later title or its save preconditions', browserOnly, async t => {
+  const page = await openPlan(t);
+  await changeRow(page, 'rename', {wait: 'refresh'});
+  await changeRow(page, 'rename', {title: 'Later title'});
+  await page.locator('#ntdoc').fill('New draft');
+  await resume(page);
+  assert.equal(await page.locator('.ntrow.on .ntrttl').innerText(), 'Later title');
+  await savePlan(page, north, 3, 'Later title', 'New draft');
+});
+
+test('Focus retains a saved Journal page across projects while the next list reads are pending', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan', focus: true});
+  await page.locator('#ntdoc').fill('Confirmed edit');
+  assert.equal(await page.evaluate(() => ntSaveNow()), true);
+  await page.evaluate(next => {
+    mount.dispose();
+    window.rootRows = rows;
+    window.rows = next;
+    openJournal('plan', 'south');
+  }, projectRows('south'));
+  await page.waitForSelector('#ntdoc');
+  assert.equal(await page.evaluate(() => ntEditState.project), 'south');
+  await page.evaluate(() => {
+    mount.dispose();
+    window.rows = rootRows;
+    const host = document.querySelector('#host');
+    host.classList.add('agfocus-notes');
+    localStorage.setItem('qorqbot.notesCarried.test', '1');
+    hold('/root/notes?limit=30');
+    gate.repeat = true; // Both the Journal mount and Focus request a fresh list.
+    window.closeFocus = focusJournal.mount({view: 'focus', focusMount: host, agentId: 'test'}, document.body);
+  });
+  await waiting(page);
+  assert.deepEqual(await page.evaluate(() => [ntScope(), ntSel, document.querySelector('#ntdoc').innerText,
+    ntEditState.revision, ntEditState.content_hash]), ['/root', 'plan', 'Confirmed edit', 2, 'h2']);
+  await page.locator('#ntdoc').fill('Next edit in Focus');
+  assert.equal(await page.evaluate(() => ntSaveNow()), true);
+  assert.deepEqual(await page.evaluate(() => posts.at(-1)), {url: '/root/notes/plan',
+    body: {title: 'The plan', content: 'Next edit in Focus', statuses: {}, expected_revision: 2, expected_content_hash: 'h2'}});
+  await page.evaluate(() => { closeFocus(); gate.resolve(); });
+});
+
+async function checkOpenPage(page, scope, row) {
+  const {id, content, title, revision, content_hash} = row;
+  assert.equal(await page.locator('#ntdoc').innerText(), content);
+  assert.equal(await page.locator('#nttitle').inputValue(), title);
+  assert.equal(await page.locator('.ntrow.on .ntrttl').innerText(), title || 'Untitled');
+  assert.deepEqual(await page.evaluate(() => {
+    const s = ntEditState;
+    return [ntScope(), ntSel, s.project, s.id, s.revision, s.content_hash, s.dirty, s.saving,
+      ntById(ntSel), rows.find(r => r.id === ntSel)];
+  }), [scope, id, scope, id, revision, content_hash, false, false, row, row]);
+}
+
+async function saveFromPage(page, project, row, content) {
+  await page.locator('#ntdoc').fill(content);
+  return saveDraft(page, project, row, content);
+}
+
+async function saveDraft(page, project, row, content) {
+  const {id, title, revision, content_hash} = row;
+  await page.locator('#ntdoc').press('Control+s');
+  await page.waitForFunction(() => !ntEditState.saving);
+  const fields = {title, content, statuses: {}};
+  assert.deepEqual(await page.evaluate(() => posts.at(-1)), project ? projectWrite(project, id, revision, fields) : {
+    url: '/root/notes/' + id, body: {expected_revision: revision, expected_content_hash: content_hash, ...fields},
+  });
+  const saved = {...row, content, revision: revision + 1,
+    content_hash: project ? `${project.slug}-${id}-${revision + 1}` : 'h' + (revision + 1)};
+  await checkOpenPage(page, project?.slug || '/root', saved);
+  return saved;
+}
+
+// Both the Journal mount and Focus take a snapshot on entry. Release them separately
+// while the editor stays mounted, allowing other reads and saves to finish in between.
+async function focusWithHeldReads(page, saved) {
+  await page.evaluate(next => {
+    mount.dispose();
+    window.rootRows = rows;
+    window.rows = next;
+    openJournal('plan', 'south');
+  }, projectRows('south'));
+  await page.waitForFunction(() => ntEditState?.project === 'south');
+  await page.evaluate(() => {
+    mount.dispose();
+    window.rows = rootRows;
+    const host = document.querySelector('#host');
+    host.classList.add('agfocus-notes');
+    localStorage.setItem('qorqbot.notesCarried.test', '1');
+    hold('/root/notes?limit=30');
+    window.entry = [Promise.withResolvers(), Promise.withResolvers()];
+    gate.reads = entry.slice();
+    window.closeFocus = focusJournal.mount({view: 'focus', focusMount: host, agentId: 'test'}, document.body);
+  });
+  await page.waitForFunction(() => !gate.reads.length);
+  await checkOpenPage(page, '/root', saved);
+}
+const releaseEntry = (page, index) => page.evaluate(i => entry[i].resolve(), index);
+
+for (const [before, first] of [['no refresh', 0], ['an unchanged list', 1], ['pinning B', 0], ['renaming A', 1]]) {
+  test(`Focus keeps both confirmed edits after ${before} and two late entry reads`, browserOnly, async t => {
+    // B already sorts first, so pinning it doesn't change the order on refresh.
+    let plan = {...NOTES[1], pinned: false};
+    const page = await fixture(t, {selected: 'plan', rows: [NOTES[0], plan], focus: true});
+    if (before === 'an unchanged list') assert.equal(await page.evaluate(() => mount.fetch()), false);
+    if (before === 'pinning B') await changeRow(page, 'pin', {id: 'morning'});
+    if (before === 'renaming A') {
+      await changeRow(page, 'rename');
+      plan = {...plan, title: 'Renamed', revision: 2};
+    }
+    const root = await saveFromPage(page, null, plan, 'Saved before switching');
+    await focusWithHeldReads(page, root);
+    const focused = await saveFromPage(page, null, root, 'Saved inside Focus');
+    for (const index of [first, 1 - first]) {
+      await releaseEntry(page, index);
+      await checkOpenPage(page, '/root', focused);
+    }
+    await saveFromPage(page, null, focused, 'After both reads');
+  });
+}
+
+for (const first of ['remote', 'entry']) {
+  test(`Focus preserves the remote row and conflicts on a private draft with the ${first} read first`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan', focus: true});
+    const root = await saveFromPage(page, null, NOTES[1], 'First save');
+    await focusWithHeldReads(page, root);
+    const saved = await saveFromPage(page, null, root, 'Second save');
+    await page.locator('#ntdoc').fill('Private draft');
+    const remote = {...saved, title: 'Remote title', content: 'Remote text', revision: 4, content_hash: 'h4'};
+    const readRemote = () => page.evaluate(row => {
+      Object.assign(rows.find(r => r.id === row.id), row);
+      return ntFetch();
+    }, remote);
+    if (first === 'remote') await readRemote();
+    await releaseEntry(page, 0);
+    await releaseEntry(page, 1);
+    if (first === 'entry') await readRemote();
+    assert.equal(await page.evaluate(() => ntSaveNow()), false);
+    assert.deepEqual(await page.evaluate(() => posts.at(-1)), {url: '/root/notes/plan',
+      body: {title: 'The plan', content: 'Private draft', statuses: {}, expected_revision: 3, expected_content_hash: 'h3'}});
+    assert.equal(await page.locator('#ntdoc').innerText(), 'Private draft');
+    assert.equal(await page.locator('#nttitle').inputValue(), 'The plan');
+    assert.deepEqual(await page.evaluate(() => [ntSel, ntEditState.project, ntEditState.revision, ntEditState.content_hash,
+      ntEditState.dirty, ntById('plan'), rows.find(r => r.id === 'plan')]), ['plan', '/root', 3, 'h3', true, remote, remote]);
+  });
+}
+
+for (const {project, id, action, stale} of [
+  {id: 'plan', action: 'rename'},
+  {id: 'morning', action: 'rename'},
+  {project: north, id: 'morning', action: 'pin'},
+  {project: north, id: 'plan', action: 'rename', stale: true},
+]) {
+  for (const first of ['sidebar', 'creation']) {
+    test(`create and ${action} ${stale ? 'newer ' : ''}${id} with the ${first} list first`, browserOnly, async t => {
+      const scope = project?.slug || '/root';
+      const initial = project ? projectRows(scope) : NOTES.slice(0, 2);
+      initial[0] = {...initial[0], revision: 4, content_hash: scope + '-morning-4'};
+      const page = await fixture(t, {selected: 'plan', scope, rows: initial});
+      await slowCreate(page, project ? `/project/north/notes?limit=30&target_project_id=${north.id}` : '/root/notes?limit=30');
+      await page.evaluate(() => { window.creation = {gate, pending}; });
+      let base = initial.find(r => r.id === id);
+      if (stale) {
+        base = {...base, content: 'Unseen contribution', revision: 2, content_hash: 'north-plan-2'};
+        await page.evaluate(row => { Object.assign(rows.find(r => r.id === row.id), row); return mount.fetch(); }, base);
+      }
+      await changeRow(page, action, {id, wait: 'refresh'});
+      const fields = action === 'pin' ? {pinned: true} : {title: 'Renamed'};
+      const confirmed = {...base, ...fields, revision: base.revision + 1,
+        content_hash: project ? `north-${id}-${base.revision + 1}` : base.content_hash};
+      assert.deepEqual(await page.evaluate(() => posts.at(-1)), project ? projectWrite(project, id, base.revision, fields) : {
+        url: '/root/notes/' + id, body: {expected_revision: base.revision, expected_content_hash: base.content_hash, ...fields},
+      });
+      assert.deepEqual(await page.evaluate(id => ntById(id), id), confirmed);
+      if (stale) {
+        assert.equal(await page.locator('#ntdoc').innerText(), initial[1].content);
+        assert.deepEqual(await page.evaluate(() => [ntEditState.revision, ntEditState.content_hash]), [1, 'north-plan-1']);
+      }
+      if (first === 'sidebar') await resume(page);
+      await page.evaluate(() => { creation.gate.resolve(); return creation.pending; });
+      if (first === 'creation') await resume(page);
+      assert.equal(await page.locator('.ntrow.on').getAttribute('data-id'), 'made-1');
+      await page.locator('.ntrttl-in').press('Escape');
+      assert.deepEqual(await page.evaluate(id => ntById(id), id), confirmed);
+      await page.locator(`.ntrow[data-id="${id}"] .ntrttl`).click();
+      await checkOpenPage(page, scope, confirmed);
+      await saveFromPage(page, project, confirmed, 'After reopening');
+    });
+  }
+}
+
+test('an overlapping sidebar refresh keeps a newer remote row alongside a later local save', browserOnly, async t => {
+  const page = await openPlan(t);
+  const [morning, plan] = projectRows('north');
+  const remote = {...morning, content: 'Remote text', revision: 2, content_hash: 'north-morning-2'};
+  await page.evaluate(row => Object.assign(rows[0], row), remote);
+  await changeRow(page, 'rename', {wait: 'refresh'});
+  const renamed = {...plan, title: 'Renamed', revision: 2, content_hash: 'north-plan-2'};
+  const saved = await saveFromPage(page, north, renamed, 'Local save');
+  await resume(page);
+  await checkOpenPage(page, 'north', saved);
+  await page.evaluate(() => mount.select('morning'));
+  await checkOpenPage(page, 'north', remote);
+  await saveFromPage(page, north, remote, 'Edited after reading');
+});
+
+test('an older list cannot restore a removed row or roll back a hash-only change', browserOnly, async t => {
+  const page = await openPlan(t);
+  await page.evaluate(() => hold(ntPageUrl('north'), () => mount.fetch()));
+  await waiting(page);
+  await page.locator('#ntdoc').fill('Private draft');
+  await page.evaluate(() => {
+    rows.splice(0, 1);
+    Object.assign(rows[0], {content: 'Changed outside Journal', content_hash: 'external'});
+    return mount.fetch();
+  });
+  await resume(page);
+  await savePlan(page, north, 1, 'The plan', 'Private draft', false);
+  assert.deepEqual(await page.evaluate(() => [ntNotes, ntTotal, ntNext]), [
+    [{...projectRows('north')[1], content: 'Changed outside Journal', content_hash: 'external'}], 1, null]);
+});
+
+test('a denied list still clears the cache after a local save', browserOnly, async t => {
+  const page = await openPlan(t);
+  await changeRow(page, 'pin', {id: 'morning', wait: 'refresh'});
+  await saveFromPage(page, north, projectRows('north')[1], 'Saved while waiting');
+  await assert.rejects(page.evaluate(() => {
+    gate.resolve({httpStatus: 403, error: 'Access denied'});
+    return pending;
+  }), /Access denied/);
+  assert.deepEqual(await page.evaluate(() => [ntNotes, ntLoadedScope, ntTotal, ntLoadedPages, ntNext]), [[], null, null, 0, null]);
+});
+
+const pins = Array.from({length: 29}, (_, i) => note('pin' + i, 'Pinned ' + i, '2025-10-10T10:00:00Z', {pinned: true}));
+
+// A pin moves the open page to position 31. Hold its individual reads after
+// the first 30 rows land, while the cached editor still accepts keyboard saves.
+async function offPageSave(t, project) {
+  const scope = project?.slug || '/root';
+  const [morning, plan] = project ? projectRows(scope) : NOTES;
+  const page = await fixture(t, {scope, selected: 'morning', focus: !project, rows: [morning, {...plan, pinned: false}, ...pins]});
+  const first = await saveFromPage(page, project, morning, 'Before the pin');
+  const pinned = {...plan, pinned: true, revision: 2, content_hash: project ? 'north-plan-2' : 'plan-2'};
+  await page.evaluate(row => Object.assign(rows[1], row), pinned);
+  if (!project) await focusWithHeldReads(page, first);
+  const url = project ? '/project/north/notes/morning?target_project_id=' + project.id : '/root/notes/morning';
+  await page.evaluate(({url, scope}) => {
+    hold(url);
+    gate.repeat = true;
+    window.lookup = gate;
+    if (scope === '/root') entry.forEach(read => read.resolve());
+    else openJournal('morning', scope);
+  }, {url, scope});
+  await page.waitForFunction(n => requests.filter(u => u === lookup.url).length === n, project ? 1 : 2);
+  assert.deepEqual(await page.evaluate(() => {
+    lookup.repeat = false;
+    return [ntScope(), ntSel, ntEditState.revision, ntNotes.length, ntTotal, ntNext, ntLoadedPages,
+      ntNotes.every((r, i) => r.id === order()[i].id)];
+  }), [scope, 'morning', 2, 30, 31, '30', 1, true]);
+  const content = 'Saved during lookup';
+  await page.locator('#ntdoc').fill(content);
+  await page.locator('#ntdoc').press('Control+s');
+  const saved = {...first, content, revision: 3, content_hash: project ? 'north-morning-3' : 'h3'};
+  assert.deepEqual(await page.evaluate(() => [ntEditState.revision, ntEditState.content_hash, ntEditState.dirty, rows[0]]),
+    [3, saved.content_hash, false, saved]);
+  return {page, scope, saved, pinned};
+}
+const releaseLookup = page => page.evaluate(() => lookup.resolve());
+
+async function checkDraftConflict(page, project, saved, remote) {
+  await page.locator('#ntdoc').press('Control+s');
+  const fields = {title: saved.title, content: 'Private draft', statuses: {}};
+  assert.deepEqual(await page.evaluate(() => posts.at(-1)), project ? projectWrite(project, 'morning', saved.revision, fields) : {
+    url: '/root/notes/morning', body: {expected_revision: saved.revision, expected_content_hash: saved.content_hash, ...fields},
+  });
+  assert.deepEqual(await page.evaluate(() => [ntSel, document.querySelector('#ntdoc').innerText,
+    document.querySelector('#nttitle').value, ntEditState.revision, ntEditState.content_hash, ntEditState.dirty,
+    !!ntEditState.error, ntById('morning'), rows[0]]),
+    ['morning', 'Private draft', saved.title, saved.revision, saved.content_hash, true, true, remote, remote]);
+}
+
+for (const project of [null, north]) {
+  const label = project ? 'project Notes' : 'Focus';
+  test(`off-page save in ${label} survives entry replies and paging`, browserOnly, async t => {
+    const {page, scope, saved} = await offPageSave(t, project);
+    await releaseLookup(page);
+    await checkOpenPage(page, scope, saved);
+    await saveFromPage(page, project, saved, 'Next edit');
+    const paging = () => page.evaluate(() => [ntTotal, ntNext, ntLoadedPages, ntNotes.length,
+      ntNotes.map(n => n.id).sort(), rows.map(n => n.id).sort()]);
+    const [total, cursor, loaded, count, ids, all] = await paging();
+    assert.deepEqual([total, cursor, loaded, count, ids], [31, '30', 1, 31, all]);
+    await page.evaluate(() => ntLoadMore());
+    assert.deepEqual(await paging(), [31, null, 2, 31, all, all]);
+    assert.equal(await rows(page), 31);
+  });
+
+  test(`off-page save in ${label} survives a switch, a draft and a save on the other page`, browserOnly, async t => {
+    const {page, scope, saved, pinned} = await offPageSave(t, project);
+    await page.locator('.ntrow[data-id="plan"] .ntrttl').click();
+    await page.locator('#ntdoc').fill('Plan draft');
+    await page.evaluate(() => { window.planEditor = ntEditor; });
+    await releaseLookup(page);
+    assert.deepEqual(await page.evaluate(() => [ntEditor === planEditor, ntSel, ntEditState.dirty,
+      document.querySelector('#ntdoc').innerText, ntEditState.revision, ntEditState.content_hash]),
+      [true, 'plan', true, 'Plan draft', 2, pinned.content_hash]);
+    await saveFromPage(page, project, pinned, 'Plan draft');
+    await page.evaluate(() => ntSelect('morning'));
+    await checkOpenPage(page, scope, saved);
+    await saveFromPage(page, project, saved, 'After reopening');
+  });
+
+  for (const first of ['older', 'newer']) {
+    test(`off-page conflict in ${label} keeps the draft and remote row when the ${first} reply lands first`, browserOnly, async t => {
+      const {page, saved} = await offPageSave(t, project);
+      await page.locator('#ntdoc').fill('Private draft');
+      const remote = {...saved, title: 'Remote title', content: 'Remote text', revision: 4,
+        content_hash: project ? 'north-morning-4' : 'h4'};
+      await page.evaluate(row => {
+        Object.assign(rows[0], row);
+        hold(lookup.url, () => ntFetch());
+      }, remote);
+      await waiting(page);
+      if (first === 'older') await releaseLookup(page);
+      await resume(page);
+      if (first === 'newer') await releaseLookup(page);
+      await checkDraftConflict(page, project, saved, remote);
+    });
+  }
+}
+
+for (const reopen of [true, false]) {
+  test(`off-page row updated by the next cursor ${reopen ? 'opens at the new version' : 'keeps a live draft on its original base'}`, browserOnly, async t => {
+    const [morning, plan] = projectRows('north');
+    const page = await fixture(t, {scope: 'north', selected: 'morning', rows: [morning, {...plan, pinned: true}, ...pins]});
+    const saved = await saveFromPage(page, north, morning, 'Confirmed edit');
+    if (!reopen) await page.locator('#ntdoc').fill('Private draft');
+    const remote = {...saved, title: 'Remote title', content: 'Remote text', revision: 3, content_hash: 'north-morning-3'};
+    const order = await page.evaluate(() => ntNotes.map(n => n.id));
+    await page.evaluate(row => { Object.assign(rows[0], row); return ntLoadMore(); }, remote);
+    assert.deepEqual(await page.evaluate(() => [requests.at(-1), ntNotes.map(n => n.id), ntSel, ntTotal, ntNext, ntLoadedPages]),
+      [`/project/north/notes?limit=30&target_project_id=${north.id}&cursor=30`, order, 'morning', 31, null, 2]);
+    if (!reopen) return checkDraftConflict(page, north, saved, remote);
+    await page.evaluate(async () => { await mount.select('plan'); await mount.select('morning'); });
+    await checkOpenPage(page, 'north', remote);
+    await saveFromPage(page, north, remote, 'After paging');
+  });
+}
+
+test('off-page entry cannot repaint a different editor for the same page', browserOnly, async t => {
+  const {page, saved} = await offPageSave(t, north);
+  await page.evaluate(async () => {
+    await mount.select('plan');
+    await mount.select('morning');
+    window.reopened = ntEditor;
+  });
+  await releaseLookup(page);
+  assert.equal(await page.evaluate(() => ntEditor === reopened), true);
+  await saveFromPage(page, north, saved, 'Reopened editor');
+});
+
+test('off-page entry cannot populate another project after its mount is retired', browserOnly, async t => {
+  const {page} = await offPageSave(t, north);
+  const next = projectRows('south');
+  await page.evaluate(next => { window.rows = next; openJournal('morning', 'south'); }, next);
+  await page.waitForFunction(() => ntEditState?.project === 'south');
+  await releaseLookup(page);
+  await checkOpenPage(page, 'south', next[0]);
+  await saveFromPage(page, south, next[0], 'South only');
+});
+
+test('off-page entry cannot repopulate the list after access is denied', browserOnly, async t => {
+  const {page} = await offPageSave(t, north);
+  await assert.rejects(page.evaluate(() => {
+    hold(ntPageUrl('north'), () => mount.fetch());
+    gate.resolve({httpStatus: 403, error: 'Access denied'});
+    return pending;
+  }), /Access denied/);
+  await releaseLookup(page);
+  assert.deepEqual(await page.evaluate(() => [ntNotes, ntLoadedScope, ntNext, ntTotal, ntLoadedPages]), [[], null, null, null, 0]);
+});
+
+for (const status of [404, 403]) {
+  for (const first of ['success', 'failure']) {
+    test(`off-page lookup respects a newer ${status} with the ${first} first and allows a fresh read`, browserOnly, async t => {
+      const page = await openPlan(t);
+      await page.locator('#ntdoc').fill('Plan draft');
+      await page.evaluate(() => {
+        rows.push({...rows[0], id: 'older', title: 'Old title'});
+        const url = ntEndpoint() + '/older?target_project_id=' + ntProjectId('north');
+        hold(url, () => ntEnsurePage('older'));
+        window.lookup = gate;
+        window.earlier = pending;
+        hold(url, () => ntEnsurePage('older'));
+      });
+      await waiting(page);
+      if (first === 'success') await releaseLookup(page);
+      assert.equal(await page.evaluate(code => {
+        const reply = {httpStatus: code, error: code === 404 ? 'Not found' : 'Access denied'};
+        if (code === 404) gate.reject(reply);
+        else gate.resolve(reply);
+        return pending;
+      }, status), false);
+      if (first === 'failure') await releaseLookup(page);
+      assert.deepEqual(await page.evaluate(async () => {
+        await earlier;
+        return [!!ntById('older'), ntSel, ntEditState.dirty, document.querySelector('#ntdoc').innerText];
+      }), [false, 'plan', true, 'Plan draft']);
+      await saveFromPage(page, north, projectRows('north')[1], 'Plan draft');
+      await page.evaluate(() => { rows[2].title = 'Available again'; return mount.select('older'); });
+      assert.equal(await page.locator('#nttitle').inputValue(), 'Available again');
+    });
+  }
+}
+
+test('off-page lookup still accepts a successful reply after a temporary network failure', browserOnly, async t => {
+  const page = await openPlan(t);
+  assert.deepEqual(await page.evaluate(async () => {
+    rows.push({...rows[0], id: 'older'});
+    const url = ntEndpoint() + '/older?target_project_id=' + ntProjectId('north');
+    hold(url);
+    const first = ntEnsurePage('older'), earlier = gate;
+    hold(url);
+    const retry = ntEnsurePage('older');
+    gate.reject(new TypeError('Offline'));
+    const failed = await retry;
+    earlier.resolve();
+    return [failed, await first, ntById('older')?.id];
+  }), [false, true, 'older']);
+});
+
+async function draftOnPlan(page) {
+  await page.evaluate(async () => { await mount.select('plan'); window.planEditor = ntEditor; });
+  await page.locator('#ntdoc').fill('Unrelated draft');
+}
+
+async function savePlanDraft(page, plan) {
+  assert.deepEqual(await page.evaluate(() => [ntEditor === planEditor, ntSel, ntEditState.id, ntEditState.project,
+    ntEditState.revision, ntEditState.content_hash, ntEditState.dirty, !!ntEditState.error,
+    document.querySelector('#nttitle').value, document.querySelector('#ntdoc').innerText]),
+    [true, 'plan', 'plan', 'north', plan.revision, plan.content_hash, true, false, plan.title, 'Unrelated draft']);
+  await saveDraft(page, north, plan, 'Unrelated draft');
+}
+
+// Pinning the plan remotely moves morning to position 31. Hold a successful
+// lookup, remove morning, then hold a second lookup while the selection changes.
+async function pendingMorningReads(t) {
+  const [morning, initial] = projectRows('north');
+  const plan = {...initial, pinned: true, revision: 2, content_hash: 'north-plan-2'};
+  const page = await fixture(t, {scope: 'north', selected: 'morning', rows: [morning, initial, ...pins]});
+  const url = '/project/north/notes/morning?target_project_id=' + north.id;
+  await page.evaluate(({plan, url}) => {
+    Object.assign(rows[1], plan);
+    hold(url, () => mount.fetch());
+  }, {plan, url});
+  await waiting(page);
+  await page.evaluate(() => {
+    window.earlier = {gate, pending};
+    rows.shift();
+    hold(gate.url, () => mount.fetch());
+  });
+  await waiting(page);
+  await draftOnPlan(page);
+  return {page, plan, url, restored: {...morning, title: 'Available again', content: 'Authorized text',
+    revision: 3, content_hash: 'north-morning-3'}};
+}
+
+for (const status of [403, 404]) {
+  for (const first of ['success', 'denial']) {
+    test(`Journal response ${status} after a refresh omitting morning with the ${first} first`, browserOnly, async t => {
+      const {page, plan, url, restored} = await pendingMorningReads(t);
+      const list = '/project/north/notes?limit=30&target_project_id=' + north.id;
+      assert.deepEqual(await page.evaluate(async () => {
+        await mount.fetch();
+        return [requests.slice(-5), ntNotes.length, ntTotal, ntNext, !!ntById('morning'), !!ntById('plan')];
+      }), [[list, url, list, url, list], 30, 30, null, false, true]);
+      const cached = await page.evaluate(async ({status, first}) => {
+        const success = async () => { earlier.gate.resolve(); await earlier.pending; };
+        if (first === 'success') await success();
+        // A missing row throws 404 in the fixture. Access denial is a returned error.
+        gate.resolve(status === 403 ? {httpStatus: 403, error: 'Access denied'} : undefined);
+        await pending;
+        if (first === 'denial') await success();
+        return !!ntById('morning');
+      }, {status, first});
+      await savePlanDraft(page, plan);
+      const unavailable = await page.evaluate(async () => {
+        gate.repeat = true;
+        await mount.select('morning');
+        gate.repeat = false;
+        return [ntSel, !!document.querySelector('#ntdoc'), requests.filter(u => u === gate.url).length];
+      });
+      await page.evaluate(async row => {
+        await mount.select('plan');
+        rows.unshift(row);
+        await mount.fetch();
+        await mount.select('morning');
+      }, restored);
+      await checkOpenPage(page, 'north', restored);
+      await saveFromPage(page, north, restored, 'After recovery');
+      t.diagnostic(JSON.stringify({cached, unavailable, ...await page.evaluate(() => ({requests, posts}))}));
+      assert.deepEqual([cached, unavailable], [false, [null, false, 3]]);
+      assert.deepEqual(await page.evaluate(() => requests.slice(-3)), [url, list, url]);
+    });
+  }
+}
+
+test('Journal response keeps a newer list row despite an older lookup denial', browserOnly, async t => {
+  const {page, plan, restored} = await pendingMorningReads(t);
+  const confirmed = {...restored, pinned: true};
+  await page.evaluate(async row => {
+    rows.unshift(row);
+    await mount.fetch();
+    earlier.gate.resolve();
+    await earlier.pending;
+    gate.resolve({httpStatus: 403, error: 'Access denied'});
+    await pending;
+  }, confirmed);
+  await savePlanDraft(page, plan);
+  assert.deepEqual(await page.evaluate(() => ntById('morning')), confirmed);
+  await page.evaluate(() => mount.select('morning'));
+  await checkOpenPage(page, 'north', confirmed);
+  await saveFromPage(page, north, confirmed, 'After confirmation');
+});
+
+const morningGroup = page => page.evaluate(() => {
+  let label = document.querySelector('.ntrow[data-id="morning"]');
+  while (label && !label.classList.contains('ntgroup')) label = label.previousElementSibling;
+  return label?.textContent || null;
+});
+
+const rejectPin = page => page.evaluate(async () => {
+  window.refuseWrite = true;
+  gate.resolve();
+  await pending;
+  window.refuseWrite = false;
+  return {row: ntById('morning'), notices};
+});
+
+for (const [action, scenario, notice] of [
+  ['pin', 'visible row', 'Couldn’t pin Morning pages. Try again.'],
+  ['unpin', 'visible row', 'Couldn’t unpin Morning pages. Try again.'],
+  ['pin', 'refreshed title', 'Couldn’t pin <Today> & tomorrow. Try again.'],
+  ['unpin', 'empty title', 'Couldn’t unpin the page. Try again.'],
+  ['pin', 'filtered row'],
+  ['pin', 'newer accepted pin'],
+  ['pin', 'server-confirmed pin'],
+]) {
+  test(`Journal response to a rejected ${action} after switching pages (${scenario})`, browserOnly, async t => {
+    const [initial, base] = projectRows('north', action === 'unpin');
+    const plan = {...base, revision: 4, content_hash: 'north-plan-4'};
+    if (scenario === 'empty title') initial.title = '';
+    const page = await fixture(t, {scope: 'north', selected: 'morning', rows: [initial, plan]});
+    await changeRow(page, action, {id: 'morning', wait: 'write'});
+    assert.equal(await morningGroup(page), initial.pinned ? 'This month' : 'Pinned');
+    await draftOnPlan(page);
+    let current = initial;
+    if (scenario === 'refreshed title' || scenario === 'server-confirmed pin') {
+      const fields = scenario === 'refreshed title' ? {title: '<Today> & tomorrow'} : {pinned: true};
+      current = {...initial, ...fields, revision: 2, content_hash: 'north-morning-2'};
+      await page.evaluate(async row => { Object.assign(rows[0], row); await mount.fetch(); ntPatchSidebar(); }, current);
+    } else if (scenario === 'newer accepted pin') {
+      await page.evaluate(() => mount.fetch());
+      await changeRow(page, 'pin', {id: 'morning'});
+      current = {...initial, pinned: true, revision: 2, content_hash: 'north-morning-2'};
+    } else if (scenario === 'filtered row') {
+      await page.locator('#ntsearch').fill('The plan');
+      await page.waitForSelector('.ntrow[data-id="morning"]', {state: 'detached'});
+    }
+    const result = await rejectPin(page);
+    const group = await morningGroup(page);
+    await savePlanDraft(page, plan);
+    if (scenario === 'filtered row') {
+      await page.locator('#ntsearch').fill('');
+      await page.waitForSelector('.ntrow[data-id="morning"]');
+    }
+    await page.evaluate(() => mount.select('morning'));
+    const reopened = await page.evaluate(() => ntById('morning'));
+    await saveFromPage(page, north, current, 'After reopening');
+    const posts = await page.evaluate(() => window.posts);
+    t.diagnostic(JSON.stringify({group, notices: result.notices, posts}));
+    assert.deepEqual(posts[0], projectWrite(north, 'morning', 1, {pinned: !initial.pinned}));
+    assert.deepEqual(result.row, current);
+    assert.deepEqual(reopened, current);
+    assert.equal(group, scenario === 'filtered row' ? null : current.pinned ? 'Pinned' : 'This month');
+    assert.deepEqual(result.notices, notice ? [notice] : []);
+  });
+}
+
+for (const project of [north, south]) {
+  test(`Journal response to a rejected pin stays silent after remounting in ${project.slug}`, browserOnly, async t => {
+    const page = await openPlan(t);
+    await changeRow(page, 'pin', {id: 'morning', wait: 'write'});
+    const next = projectRows(project.slug, true);
+    await page.evaluate(({next, scope}) => {
+      mount.dispose();
+      window.rows = next;
+      openJournal('plan', scope);
+    }, {next, scope: project.slug});
+    await page.waitForFunction(scope => ntEditState?.project === scope, project.slug);
+    assert.deepEqual(await rejectPin(page), {row: next[0], notices: []});
+    assert.equal(await morningGroup(page), 'Pinned');
+    await saveFromPage(page, project, next[1], 'After remount');
+  });
+}
+
+test('Journal response to a rejected pin leaves a newer pending toggle alone', browserOnly, async t => {
+  const [morning, plan] = projectRows('north');
+  const page = await fixture(t, {scope: 'north', selected: 'morning', rows: [morning, plan]});
+  await changeRow(page, 'pin', {id: 'morning', wait: 'write'});
+  await draftOnPlan(page);
+  await page.evaluate(() => { window.earlier = {gate, pending}; });
+  await changeRow(page, 'unpin', {id: 'morning', wait: 'write'});
+  assert.deepEqual(await page.evaluate(async () => {
+    earlier.gate.reject(new TypeError('Offline'));
+    await earlier.pending;
+    return [ntById('morning').pinned, notices];
+  }), [false, []]);
+  await resume(page);
+  await savePlanDraft(page, plan);
+  await page.evaluate(() => mount.select('morning'));
+  await saveFromPage(page, north, {...morning, revision: 2, content_hash: 'north-morning-2'}, 'After unpin');
+});
+
+test('Journal response to a rejected pin on the open page keeps the existing wording', browserOnly, async t => {
+  const page = await openPlan(t);
+  await changeRow(page, 'pin', {wait: 'write'});
+  await rejectPin(page);
+  assert.deepEqual(await page.evaluate(() => [ntById('plan').pinned, notices, ntEditState.error]),
+    [false, ["Couldn't save. Try again"], "Couldn't save. Try again"]);
+});
+
+// Invoke the action offered by the row menu. Each held write has its own reply.
+async function toggleMorning(page, wait = false) {
+  await page.locator('.ntrow[data-id="morning"] .ntrttl').click({button: 'right'});
+  return page.evaluate(async wait => {
+    const {label, onClick} = window.menu.find(item => ['Pin', 'Unpin'].includes(item.label));
+    window.menu = null;
+    if (wait) {
+      hold('/project/north/notes/morning', onClick);
+      window.toggles ??= {};
+      window.toggles[label] = {gate, pending};
+    } else await onClick();
+    return label;
+  }, wait);
+}
+
+for (const [first, last] of [['Pin', 'Unpin'], ['Unpin', 'Pin']]) {
+  for (const order of [[first, last], [last, first]]) for (const acceptPin of [false, true]) {
+    test(`Journal toggle ${first} then ${last}, ${order[0]} replies first, ${acceptPin ? 'pin accepted' : 'both rejected'}`, browserOnly, async t => {
+      const [initial, base] = projectRows('north', first === 'Unpin');
+      const plan = {...base, revision: 4, content_hash: 'north-plan-4'};
+      const page = await fixture(t, {scope: 'north', selected: 'morning', rows: [initial, plan]});
+      const group = pinned => pinned ? 'Pinned' : 'This month';
+      for (const action of [first, last]) {
+        assert.equal(await toggleMorning(page, true), action);
+        assert.equal(await morningGroup(page), group(action === 'Pin'));
+      }
+      await draftOnPlan(page);
+      const replies = [];
+      for (const action of order) {
+        const result = await page.evaluate(async ({action, acceptPin}) => {
+          const {gate, pending} = toggles[action];
+          window.refuseWrite = !(acceptPin && action === 'Pin');
+          gate.resolve();
+          await pending;
+          window.refuseWrite = false;
+          return {row: ntById('morning'), stored: rows[0], notices};
+        }, {action, acceptPin});
+        replies.push({action, group: await morningGroup(page), ...result});
+      }
+      await savePlanDraft(page, plan);
+      const afterSave = await morningGroup(page);
+      const next = await toggleMorning(page);
+      const result = await page.evaluate(() => ({posts, stored: rows[0], row: ntById('morning')}));
+      t.diagnostic(JSON.stringify({replies, afterSave, next, ...result}));
+
+      if (order[0] === first) {
+        assert.equal(replies[0].group, group(last === 'Pin'), 'keep the later intent while pending');
+        assert.deepEqual(replies[0].notices, []);
+      }
+      const confirmed = acceptPin ? {...initial, pinned: true, revision: 2, content_hash: 'north-morning-2'} : initial;
+      const notice = `Couldn’t ${last.toLowerCase()} Morning pages. Try again.`;
+      assert.deepEqual(replies[1].notices, acceptPin && last === 'Pin' ? [] : [notice]);
+      assert.deepEqual([replies[1].row, replies[1].stored], [confirmed, confirmed]);
+      assert.deepEqual([replies[1].group, afterSave, next],
+        [group(confirmed.pinned), group(confirmed.pinned), confirmed.pinned ? 'Unpin' : 'Pin']);
+      assert.deepEqual(result.posts, [
+        projectWrite(north, 'morning', 1, {pinned: !initial.pinned}),
+        projectWrite(north, 'morning', 1, {pinned: initial.pinned}),
+        projectWrite(north, 'plan', 4, {title: plan.title, content: 'Unrelated draft', statuses: {}}),
+        projectWrite(north, 'morning', confirmed.revision, {pinned: !confirmed.pinned}),
+      ]);
+      assert.deepEqual(result.row, result.stored);
+      assert.equal(result.stored.pinned, !confirmed.pinned);
+    });
+  }
+}

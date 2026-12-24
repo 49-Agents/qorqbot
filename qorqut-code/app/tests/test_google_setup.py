@@ -19,6 +19,7 @@ import unittest
 
 import httpx
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.extension_private import PrivateFolder
 from qorqut_operations.contracts import DomainError
 

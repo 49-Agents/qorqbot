@@ -27,6 +27,50 @@ recovery; authoring/commit mutations require recovery first. Ordinary filesystem
 readers can see an interrupted partial batch until recovery; the journal does
 not make multiple filesystem renames a single OS transaction.
 
+### Recovery from the command, with the host stopped
+
+The library calls and the command differ here. `recovery_status()` and
+`recover()` cover authoring changes only, so a running host gains nothing from
+them: it finishes a publication through the application's own admitted recovery.
+The command's `lifecycle.recovery_status` and `lifecycle.recover` also cover
+interrupted Overseer publications (the Python methods are
+`stopped_recovery_status()` and `recover_stopped()`). Each pending entry has its
+`kind`; a publication has `overseer_publication`, the actor whose change it is,
+its application and its stage.
+
+To finish a pending publication, `lifecycle.recover` needs three options. All
+missing ones are named at once, and nothing is changed without them.
+
+- `--overseer-worktrees` and `--overseer-states`: the folders the host
+  configured for application drafts and their state. They must exist. The saved
+  publication has to match them; they are never guessed from it.
+- `--instance-lock`: the lock file that the host holds for as long as it runs.
+  The command takes it until its answer is written, so that the two never run
+  together, and answers `instance_in_use` while the host holds it. The command
+  never creates this file: a path that is not an existing plain file that can be
+  locked is refused.
+
+A publication is finished by the same `recover` as in a running host, under an
+operation ID made from the saved change, so a repeat changes nothing. The saved
+operation `offline-recovery:<change_id>` shows that a recovery finished it; the
+change event names the actor of the admitted run, with `caller_supplied` trust.
+A publication that was cut off inside `git merge` is finished too. Each of its
+files, and the index, must hold exactly the old or the new approved version, and
+nothing else may differ; otherwise nothing is changed. `index.lock`, `HEAD.lock`
+and the branch's lock are removed only then, and only when they are at least 10
+minutes old (a time in the future counts as too young). Before that the answer
+asks the owner to wait. Age is no proof: a Git process that hangs longer than 10
+minutes after its host was killed is not noticed.
+
+Publications are finished before authoring changes, because a publication needs a
+clean worktree. An authoring conflict is found first and nothing is changed. If
+an authoring change fails after a publication was finished, the error says so and
+lists `finished_change_ids`. A refused publication changes
+no file, ref or state, but may add one diagnostic to the publication. With any of
+these options, a successful answer has a `message` for the owner, and so has the
+answer when the recovery itself failed: there it stands beside `error`. Without
+them and with no publication pending, the answer is as before.
+
 ## Command envelope and configuration
 
 ```sh
@@ -49,6 +93,8 @@ set to true. Only already-present explicit `operation_completed` and
 never inferred from an error. Inspect state/receipts before retrying a mutation.
 
 Both paths are required command-line flags; no home-directory lookup is used.
+`--overseer-worktrees`, `--overseer-states` and `--instance-lock` are optional and
+used by `lifecycle.recover` (see above).
 Optional `--git-executable` names an absolute executable. Runtime objects can be
 injected into Python. CLI subprocess execution is opt-in using an absolute
 `--runtime-config` JSON file owned by the trusted launcher:
@@ -286,6 +332,7 @@ object. The following codes are exported as `ERROR_CODES`:
 | `verification_blocked` | A configured verifier could not produce a verdict; the step is not verified. |
 | `store_not_initialized` | No initialized state exists at the given path; open never creates one. |
 | `already_initialized` | The state path already holds an initialized store. |
+| `installation_owned` | `lifecycle.initialize` was asked for the folders of a Qorqbot installation; nothing was changed. |
 | `invalid_root` | The authoring root is missing, not a dedicated Git working tree, or overlaps the state path. |
 | `invalid_state_path` | The state path is unusable (inside the root, or a non-empty foreign directory). |
 | `state_mismatch` | The state store is bound to a different authoring root or has an unsupported version. |
@@ -293,6 +340,7 @@ object. The following codes are exported as `ERROR_CODES`:
 | `git_failed` | A Git command failed; bounded stderr is included. |
 | `git_identity_required` | A commit needs an author identity, which was neither supplied nor configured locally. |
 | `nothing_to_commit` | The selected paths have no changes to commit. |
+| `instance_in_use` | The host that owns this store is running; stop it first. |
 | `lock_timeout` | The authoring lock could not be acquired in time. |
 | `limit_exceeded` | A size, count or output limit was exceeded. |
 | `internal_error` | An unexpected failure; the exception type and message are included. |

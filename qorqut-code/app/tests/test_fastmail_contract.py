@@ -17,6 +17,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_connections, extension_contract as contract, extension_registry as registry
 from qorqut.bootstrap import fastmail_carry_over, google_carry_over
 from qorqut.agentic.installation import IDENTITY

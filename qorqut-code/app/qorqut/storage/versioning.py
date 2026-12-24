@@ -24,7 +24,8 @@ from qorqut_operations.storage.executor import application_claim
 from qorqut_operations.storage.paths import registered_path
 from qorqut_operations.storage.safe_io import atomic_write
 from .exports import build_exports, publish_exports
-from .recovery import BackupStore, ROOT_AUTHORED, SKIP_DIRECTORIES, _identity
+from .installation_parts import omissions_message
+from .recovery import BackupStore, ROOT_AUTHORED, SKIP_DIRECTORIES, _identity, _private_snapshot
 
 
 HISTORY_REF = "refs/heads/qorqut-history"
@@ -66,7 +67,7 @@ class GitVersioner:
 
     def version(self, generation, metadata, bundle, state, save, control):
         generation = Path(generation)
-        manifest = json.loads((generation / "authored/manifest.json").read_text())
+        manifest = json.loads((generation / "authored/manifest.json").read_text(encoding="utf-8"))
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env.update(GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Qorqut", GIT_COMMITTER_NAME="Qorqut",
                    GIT_AUTHOR_EMAIL="qorqut@localhost", GIT_COMMITTER_EMAIL="qorqut@localhost",
@@ -144,11 +145,12 @@ class GitVersioner:
 
 class NightlyMaintenance:
     def __init__(self, database, paths, *, locks, extensions, backup_destination=None, git_enabled=False,
-                 git_runner=None, clock=utc_now, wall_clock=time.time):
+                 git_runner=None, clock=utc_now, wall_clock=time.time, check_place=lambda: None):
+        """``check_place`` refuses a backup whose place is not right (``backup_place``), before anything is stopped for it."""
         if type(git_enabled) is not bool:
             raise ValueError("Git versioning must be explicitly enabled or disabled")
         self.database, self.paths, self.root = database, paths, paths.operations
-        self.locks = locks
+        self.locks, self.check_place = locks, check_place
         self.backups = BackupStore(database, paths, backup_destination, extensions=extensions, clock=clock)
         self.git_enabled = git_enabled
         self.versioner = GitVersioner(self.root, runner=git_runner)
@@ -170,7 +172,7 @@ class NightlyMaintenance:
 
     def receipt_directory(self):
         directory = registered_path(self.root, ".runtime/maintenance")
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_files.make_private_folders(directory)
         return directory
 
     def receipt_path(self, generation):
@@ -181,7 +183,7 @@ class NightlyMaintenance:
         receipt = self.receipt_path(generation)
         if not receipt.exists():
             return None
-        state = json.loads(receipt.read_text())
+        state = json.loads(receipt.read_text(encoding="utf-8"))
         if state.get("schema_version") != 1 or state.get("generation_id") != generation:
             raise DomainError("invalid_backup", "Nightly recovery receipt has a different identity")
         return state
@@ -221,8 +223,10 @@ class NightlyMaintenance:
             raise DomainError("invalid_backup", "The captured nightly generation is missing")
         if self.wall_clock() >= capture["request"]["deadline_at"]:
             error = DomainError("timeout", "The nightly backup capture did not complete within its time limit")
-            capture.update(state="failed", error=error.to_dict())
+            capture.update(state="failed", error=error.to_dict(), ended_at=self.wall_clock())
             save()
+            if self.maintenance_capture is not None:
+                self.maintenance_capture.tell(generation, capture["request"])
             raise error
         return ProgramPending(retry_after=PENDING_SECONDS)
 
@@ -240,7 +244,13 @@ class NightlyMaintenance:
                 raise DomainError("configuration_changed", "Resume this nightly job with its original configuration; new settings cannot expand its effects")
 
             def save():
-                self.write_receipt(generation, state)
+                try:
+                    self.write_receipt(generation, state)
+                except OSError as error:
+                    if self.maintenance_capture is not None:     # the owner is told of a backup that could not even be asked for
+                        request = (state.get("capture") or {}).get("request") or {"requested_at": self.wall_clock()}
+                        self.maintenance_capture.tell(generation, request, error)
+                    raise
 
             save()
             control.check()
@@ -248,7 +258,8 @@ class NightlyMaintenance:
             if isinstance(metadata, ProgramPending):
                 return metadata
             saved = self.backups.destination / generation
-            bundle = build_exports(saved / "state.sqlite3", self.paths)
+            with _private_snapshot(saved, metadata["database"]["checksum"]) as snapshot:
+                bundle = build_exports(snapshot, self.paths)
             if bundle.fingerprint != metadata["exports"]["fingerprint"]:
                 raise DomainError("invalid_backup", "Saved operational exports do not match their generation")
             control.check()
@@ -259,7 +270,12 @@ class NightlyMaintenance:
             removed = self.backups.prune()
             result = {"generation": generation, "checksum": metadata["database"]["checksum"],
                 "exports": {key: value for key, value in exports.items() if key != "changed"},
-                "versioning": versioning, "retention": {"daily": 7, "weekly": 4, "removed": removed}}
+                "versioning": versioning, "retention": {"daily": 7, "weekly": 4, "removed": removed},
+                **{key: metadata[key] for key in ("complete", "left_out", "not_recognised", "not_saved", "working")}}
+            message = omissions_message(metadata["not_recognised"], metadata["not_saved"], "The job's result",
+                                        metadata["working"])
+            if message:
+                result["stdout"] = message
             state["result"] = result
             save()
             return ProgramResult(data=result)

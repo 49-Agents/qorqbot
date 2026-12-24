@@ -681,7 +681,14 @@ function mountChatView(host, options = {}) {
   function tuck() {
     if (disposed) return;
     const open = !hoverDevice || pointerOver || form.contains(document.activeElement) || !!mic?.busy;
-    if (form.classList.contains('gchat-composer-tucked') === open) { form.classList.toggle('gchat-composer-tucked', !open); if (open) resizeComposer(); }
+    if (form.classList.contains('gchat-composer-tucked') !== open) return;
+    // With reduced motion the feed changes its height with the line in one step. A scroll event in the same moment would see the new
+    // distance and count as leaving the end, so a reader at the end is kept there at once. A reader who had scrolled up is not at the
+    // end, even where the folded line leaves less than the limit below; `lastTop` tells a move down that has no scroll event yet.
+    const height = scroller.clientHeight, end = shown() && nearBottom() && (atBottom || scroller.scrollTop > lastTop);
+    form.classList.toggle('gchat-composer-tucked', !open);
+    if (open) resizeComposer();
+    if (end && scroller.clientHeight !== height) { scroller.scrollTop = scroller.scrollHeight; lastTop = scroller.scrollTop; }
   }
   if (hoverDevice) {
     // Entering either part, or leaving one for the other, keeps the line out; leaving both (or the window) tucks it.

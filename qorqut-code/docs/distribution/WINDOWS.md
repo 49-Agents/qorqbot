@@ -45,9 +45,17 @@ For later starts, open Ubuntu and run `cd ~/qorqbot && ./qorqbot`, or run
 `./qorqbot install-command` once and then just `qorqbot` from any folder. It writes
 `~/.local/bin/qorqbot`; Ubuntu adds that folder to PATH for new terminals once it exists. All application
 state stays under that Linux folder, including `instance/operations/`. Keep it
-at the same path after setup. Back up the stopped folder before updates/removal.
+at the same path after setup. Make a backup before updates and removal.
 Do not unregister the WSL distro as an application-uninstall method: that would
 delete other Linux data too.
+
+Keep a backup outside the Qorqbot folder. [The backup guide](../BACKUP-AND-RESTORE.md)
+says how to make one and how to bring Qorqbot back after a loss. A backup is
+restored with the same version of Qorqbot that made it.
+
+A copy of the whole stopped folder is a backup too. To put it back after the
+folder is gone, do not only copy it: use `./qorqbot restore --copy`, as the guide
+says.
 
 Qorqbot downloads the Linux Claude Code and Codex clients **inside Ubuntu** itself;
 you sign in from the dashboard. Optional desktop tools used by agents must be

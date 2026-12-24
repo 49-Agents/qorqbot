@@ -1,7 +1,6 @@
 """The installation-wide runtime setting (``managed_runtime/mode.py``) and the tmux check (``terminal_support.py``).
 
 Nothing here starts a service, a host or tmux."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import json
 import os

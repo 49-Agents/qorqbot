@@ -9,6 +9,7 @@ import unittest
 
 import yaml
 
+import no_real_clients  # noqa: F401 - before every product import
 from private_thread_runtime import build_runtime
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.composition.policy import HOST_POLICY_RULES, resolve_operation_policy

@@ -228,3 +228,47 @@ browserTest('rotation keeps the newest reply visible without pulling readers out
     await page.close();
   }
 });
+
+browserTest('a file tapped in Chat shows at once, and Close or Back returns to the chat', async browser => {
+  const {page, errors} = await fixture(browser);
+  try {
+    const source = fs.readFileSync(path.join(root, 'js/agent-workspace.js'), 'utf8');
+    const start = source.indexOf('async function agentFilePreviewOpen'), end = source.indexOf('// Exact record links', start);
+    assert.ok(start >= 0 && end > start);
+    await page.evaluate(code => {
+      document.querySelector('#agpad').innerHTML = '<section class="agfocus-surface"><button type="button" data-surface-close>Close</button><div data-host></div></section>';
+      window.embeddedAgentPane = false;
+      window.toast = () => {};
+      // As in agentpane.js: Close lets go of the mounted content, and what it registered, in a microtask of its own click handler.
+      window.focusExpansion = {async open(spec) {
+        const host = document.querySelector('[data-host]'), cleanups = [];
+        let live = true;
+        const session = {isCurrent: () => live, addHeaderAction() {}, onDispose: fn => cleanups.push(fn),
+          async close() { if (!live) return false; live = false; cleanups.splice(0).forEach(fn => fn()); return true; }};
+        document.querySelector('[data-surface-close]').onclick = () => { Promise.resolve().then(() => session.close()); };
+        session.onDispose(spec.mount(host, session));
+        return session;
+      }};
+      (0, eval)(code);
+    }, source.slice(start, end));
+    const open = () => page.evaluate(() => agentFilePreviewOpen({href: 'x', title: 'clip.mp4'}));
+    await page.evaluate(() => { window.chatViewReferenceTarget = () => ({viewer: true, url: {pathname: '/files/view', href: 'about:blank', search: ''}}); });
+    const session = page.locator('.global-agent-session'), preview = page.locator('.agent-file-preview');
+    for (const leave of [() => page.locator('[data-surface-close]').tap(), () => page.goBack()]) {
+      assert.equal(await open(), true);
+      assert.equal(await preview.isVisible(), true, 'the file is on screen, not in the hidden pane');
+      await leave();
+      await session.waitFor({state: 'visible'});
+      await preview.waitFor({state: 'detached'});
+    }
+    await page.locator('[data-phone-work]').tap();
+    await open();
+    await page.locator('[data-surface-close]').tap();
+    await preview.waitFor({state: 'detached'});
+    assert.equal(await page.locator('.agpad').isVisible(), true, 'a file opened from Work closes back to Work');
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => window.disposePhoneWorkspace?.());
+    await page.close();
+  }
+});

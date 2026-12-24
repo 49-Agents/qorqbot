@@ -86,14 +86,36 @@ browserTest('a note keeps the button names and moves the shortcut from Approve t
 });
 
 
+// The strip of waiting Signoffs, mounted above the open one.
+async function mountQueue(page) {
+  await page.addScriptTag({path:path.join(__dirname,'../js/attention-queue.js')});
+  await page.evaluate(()=>{const host=document.createElement('div');host.className='focus-signoff-queue';document.querySelector('.agfocus').prepend(host);attentionQueue.mountSignoffs(host);});
+}
+
+browserTest('rows of a Focus list keep their own look, not the one of every Focus button',async()=>{
+  const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
+  try {
+    const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(fixture);
+    await mountQueue(page);
+    await page.locator('[data-signoff-group="email"]').click();
+    await page.waitForSelector('.focus-queue-row[data-queue-id="long"]');
+    // app.css's grey bordered pill for every Focus button (`.agfocus button:not(.btn)`) does not reach them.
+    const look=await page.locator('.focus-queue-row').first().evaluate(row=>{const probe=document.createElement('span');probe.style.color='var(--fg)';row.parentNode.append(probe);
+      const fg=getComputedStyle(probe).color;probe.remove();const s=getComputedStyle(row);return {color:s.color,fg,height:s.height,weight:s.fontWeight};});
+    assert.equal(look.color,look.fg);assert.equal(look.height,'48px');assert.equal(look.weight,'300');
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();}
+});
+
 browserTest('attention selection survives refresh and advances at once on a decision, before the server answers',async()=>{
   const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
   try {
     const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
     await page.goto(fixture);
-    await page.addScriptTag({path:path.join(__dirname,'../js/attention-queue.js')});
-    await page.evaluate(()=>{const host=document.createElement('div');host.className='focus-signoff-queue';document.querySelector('.agfocus').prepend(host);attentionQueue.mountSignoffs(host);});
+    await mountQueue(page);
     const chip=id=>page.locator(id==='email'?'[data-signoff-group="email"]':`[data-signoff-key="${id}"]`);
     assert.equal(await chip('email').locator('.focus-group-count').textContent(),'2');
     await chip('email').click();
@@ -101,10 +123,6 @@ browserTest('attention selection survives refresh and advances at once on a deci
     await page.waitForSelector('.focus-queue-row[data-queue-id="long"]');
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Emails · 2');
     assert.deepEqual(await page.locator('.focus-queue-row').evaluateAll(rows=>rows.map(r=>r.dataset.queueId)),['long','short']);
-    // Rows keep their own look: app.css's grey bordered pill for every Focus button (`.agfocus button:not(.btn)`) does not reach them.
-    const look=await page.locator('.focus-queue-row').first().evaluate(row=>{const probe=document.createElement('span');probe.style.color='var(--fg)';row.parentNode.append(probe);
-      const fg=getComputedStyle(probe).color;probe.remove();const s=getComputedStyle(row);return {color:s.color,fg,height:s.height,weight:s.fontWeight};});
-    assert.equal(look.color,look.fg);assert.equal(look.height,'42px');assert.equal(look.weight,'400');
     // The list sits straight on the board: the Close bar is hidden and the body has no frame, fill or inset.
     const board=await page.evaluate(()=>{const b=getComputedStyle(document.querySelector('.agfocus-surface-body')),c=getComputedStyle(document.querySelector('.agfocus-expansion-content'));
       return {bar:getComputedStyle(document.querySelector('.agfocus-surface-bar')).display,border:b.borderTopWidth,fill:b.backgroundColor,pad:c.paddingTop+' '+c.paddingLeft};});

@@ -1210,6 +1210,12 @@ def set_private(target, *, mode=FILE_MODE):
     _apply_dacl(path, owner, inherit=os.path.isdir(_native(path)))
 
 
+def reopen_folder(path):
+    """Let a closed folder be moved, emptied or removed again. Only its read-only attribute closes a folder here; its access
+    rules stay as they are."""
+    os.chmod(_native(path), stat.S_IWRITE)
+
+
 def _apply_dacl(path, owner, *, inherit):
     """Set a protected access list with one owner and the two system principals, and nobody else.
 
@@ -1273,6 +1279,26 @@ def _make_folders(path, *, parents):
         os.makedirs(_native(path), exist_ok=True)
     else:
         os.mkdir(_native(path))
+
+
+def make_private_folders(path):
+    """Make ``path`` and every missing folder above it, each private.
+
+    Only a folder that this call makes gets rules: one that is there keeps its own, also one that another process made
+    in the same moment."""
+    missing = []
+    for folder in (Path(path), *Path(path).parents):
+        if os.path.isdir(_native(folder)):
+            break
+        missing.append(folder)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(_native(folder))
+        except FileExistsError:
+            if not os.path.isdir(_native(folder)):
+                raise
+            continue
+        _apply_dacl(folder, _user_sid(), inherit=True)
 
 
 def user_key():

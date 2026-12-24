@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,23 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("changes", Path(__file__).resolve().parents[1] / "changes.py")
 changes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(changes)
+
+REPOSITORY = Path(__file__).resolve().parents[4]
+
+
+def shared_files(root):
+    """The files outside the dashboard that its tests name, and the names among them that lead to no file."""
+    tests = root / "qorqut-code/dashboard/tests"
+    loaded, missing = set(), set()
+    for test in tests.glob("*.js"):
+        for name in re.findall(r"""['"`]((?:\.\./|qorqut-)[^'"`\s]+\.\w+)['"`]""", test.read_text(encoding="utf-8")):
+            # A test names a file from its own folder, the dashboard or the repository.
+            files = {path for base in (tests, tests.parent, root) if (path := (base / name).resolve()).is_file()}
+            outside = {path for path in files if root in path.parents and tests.parent not in path.parents}
+            loaded.update(path.relative_to(root).as_posix() for path in outside)
+            if not files and re.match(r"(\.\./)*(app|extensions|tools|services|qorqut-[\w-]+)/", name):
+                missing.add(f"{test.name}: {name}")
+    return loaded, missing
 
 
 class ChangeSelection(unittest.TestCase):
@@ -18,6 +36,8 @@ class ChangeSelection(unittest.TestCase):
         self.assertEqual(self.enabled("qorqut-code/dashboard/app.css"), {"dashboard"})
         self.assertEqual(self.enabled("qorqut-code/app/qorqut/agents/attention.py"), {"backend"})
         self.assertEqual(self.enabled("qorqut-code/app/qorqut/service/web.py"), {"backend", "dashboard"})
+        self.assertEqual(self.enabled("qorqut-code/tools/run_tests.py"), {"backend", "dashboard"})
+        self.assertEqual(self.enabled("qorqut-code/app/qorqut/browser/cookie_banners.js"), {"backend", "dashboard"})
 
     def test_the_system_layer_runs_the_backend_and_builds_the_installer(self):
         for path in ("qorqut-system/src/qorqut_system/locks.py",
@@ -103,6 +123,45 @@ class ChangeSelection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
                 self.assertEqual(changes.connector_selection([path]), "none")
+
+    def test_each_kind_of_suite_input_selects_its_checks(self):
+        installer = {"backend", "distribution"}
+        for path, checks in (
+                ("services/email-engine/engine_email/http.py", installer | {"connectors"}),
+                ("services/email-engine/tests/test_accounts_support.py", installer | {"connectors"}),
+                ("qorqut-code/extensions/telegram/tests/telegram_store.py", installer),
+                ("qorqut-code/extensions/telegram/plugin/instructions/setup.md", installer),
+                ("qorqut-code/extensions/whatsapp/extension.yaml", installer),
+                ("qorqut-code/qorqut-context/qorqut_context/prompts/propagator.md", {"backend"}),
+                ("qorqut-agentic/src/qorqut_agentic/resources/defaults/user-preferences/SKILL.md", {"backend"}),
+                ("qorqut-code/app/qorqut/outbound_files/sources.py", {"backend"})):
+            with self.subTest(path=path):
+                self.assertTrue((REPOSITORY / path).is_file())
+                self.assertEqual(self.enabled(path), checks)
+
+    def test_files_the_dashboard_tests_load_run_the_dashboard(self):
+        loaded, missing = shared_files(REPOSITORY)
+        self.assertEqual(missing, set())
+        self.assertIn("qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/assets/whatsapp.js", loaded)
+        self.assertIn("qorqut-code/app/qorqut/extension_connections.py", loaded)
+        for path in sorted(loaded):
+            with self.subTest(path=path):
+                self.assertLessEqual({"backend", "dashboard"}, self.enabled(path))
+
+    def test_a_shared_file_that_does_not_exist_is_noticed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            tests = root / "qorqut-code/dashboard/tests"
+            tests.mkdir(parents=True)
+            (root / "qorqut-code/app").mkdir()
+            (root / "qorqut-code/app/real.py").touch()
+            (tests / "sample.test.js").write_text(
+                "read('../app/real.py'); read('../app/misspelt.py'); read(`../../app/${name}.js`);\n"
+                "read('qorqut-code/extensions/gone/assets/gone.js'); read('../js/removed.js'); read('../app.js');\n")
+            loaded, missing = shared_files(root)
+        self.assertEqual(loaded, {"qorqut-code/app/real.py"})
+        self.assertEqual(missing, {"sample.test.js: ../app/misspelt.py", "sample.test.js: ../../app/${name}.js",
+                                   "sample.test.js: qorqut-code/extensions/gone/assets/gone.js"})
 
     def test_moves_keep_both_path_owners(self):
         with tempfile.TemporaryDirectory() as folder:

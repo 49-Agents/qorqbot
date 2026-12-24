@@ -74,7 +74,7 @@ async function workOpenLink(view, link) {
       const url=`/api/project/${encodeURIComponent(view.project)}/asset/${item.path.split('/').map(encodeURIComponent).join('/')}`;
       const media=item.metadata?.media_type || '';
       const preview=/^image\/(png|jpeg|webp|gif|avif)$/.test(media)?`<img class="work-asset-preview" src="${esc(url)}" alt="${esc(current.label)}">`:
-        /^video\/(mp4|webm|ogg)$/.test(media)?`<video class="work-asset-preview" src="${esc(url)}" controls></video>`:'';
+        /^video\/(mp4|webm|ogg)$/.test(media)?`<video class="work-asset-preview" src="${esc(url)}" controls playsinline></video>`:'';
       modal({title:esc(current.label),body:`${preview}<p>${esc(item.metadata?.notes || '')}</p><a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open file</a><div class="work-asset-associations"></div>`,
         onOpen:el=>workRelatedChips(el.querySelector('.work-asset-associations'),view.project,'uploads',link.resource_id)});return;
     }

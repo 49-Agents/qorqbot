@@ -3,7 +3,8 @@
 Owner-only, like the file viewer: the dashboard's own identity, and any `Authorization` header is refused. Everything is
 under `/api/root/expert-agents/`. Answers are `Cache-Control: private, no-store`; refusals carry the product's usual
 `{status: "error", error: {code, message}}` envelope and its status (`not_found` 404, `validation_error` 422,
-`idempotency_conflict` 409, `payload_too_large` 413, `file_unavailable` 503).
+`idempotency_conflict` 409, `payload_too_large` 413, `file_unavailable` 503). While the service stops or a backup has
+paused writes, every `POST` is refused with the retryable `maintenance`, and nothing of it was done.
 
 A **row** is the session's `index.json` entry, as the store returns it:
 `{id, uuid, class, name, name_by, summary, state, archived, provider, model, effort, conversation_id, created_at,

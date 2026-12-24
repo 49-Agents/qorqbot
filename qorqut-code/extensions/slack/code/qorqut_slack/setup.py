@@ -131,17 +131,24 @@ class SlackSetup(KeySetup):
                 return outcome                 # refused: nothing was saved
             store.save_identity(self.root, found)
             if self.listener.running():
-                self.listener.stop()
+                self._stop_listener()
                 self.listener.start()          # the keys it connects with are the new ones
             if previous is not None and previous["user_token"] != values["user_token"]:
                 self._revoke(previous["user_token"], "the replaced user key")
             LOG.info("Slack connected")
             return self.status()
 
+    def _stop_listener(self):
+        """For a set-up step, which goes on either way: the thread was told to end and will."""
+        try:
+            self.listener.stop()
+        except TimeoutError:
+            LOG.warning("The Slack listener is still ending")
+
     def disconnect(self) -> SetupStatus:
         with self.lock:
             previous = self._previous()        # an unreadable record cannot be revoked; it is still removed below
-            self.listener.stop()
+            self._stop_listener()
             if previous is not None:
                 self._revoke(previous["user_token"], "the user key")
             store.delete(self.root)

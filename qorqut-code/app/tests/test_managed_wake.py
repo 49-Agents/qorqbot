@@ -5,7 +5,6 @@ Runs over ``test_managed_chat_send``'s fakes: the real probe, registry, arbiter 
 ``ensure_open`` is called. Wakes run inline (the opener's ``spawn`` is replaced) so nothing here is timing dependent. The real host
 process is ``test_managed_end_to_end``.
 """
-import isolated_cli_environment  # noqa: F401 - before any Qorqbot import
 
 from pathlib import Path
 from types import SimpleNamespace

@@ -13,6 +13,7 @@ import shutil
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.agentic import installation, managed_plan, managed_update
 from qorqut.agentic.installation import STORED_REQUIRED_ROLES
 from qorqut.agentic.upgrade import read_binding

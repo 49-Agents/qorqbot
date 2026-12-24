@@ -24,6 +24,20 @@ AND (state IN ('prepared','applying') OR (state='failed'
      AND EXISTS (SELECT 1 FROM resource_claims WHERE apply_id=apply_receipts.id)))
 ORDER BY created_at,id LIMIT ?"""
 
+# What a start takes up besides RECOVER_PENDING: a change that failed for good by its saved error, but still holds its claims, so
+# its files are written and its records are not. The two never name the same change. The claims are few, so they are read first.
+RECOVER_AT_START = """SELECT id FROM apply_receipts
+WHERE id IN (SELECT apply_id FROM resource_claims) AND signoff_id IS NULL
+AND (state='conflicted' OR (state='failed' AND json_extract(error_json, '$.retryable') IS NOT 1))
+ORDER BY created_at,id"""
+
+# A change that failed, still holds its claims, and is taken up by nothing while Qorqbot runs: neither by RECOVER_PENDING nor, for
+# a change of a signoff, by the worker that applies approved ones. A start takes it up.
+HALF_DONE = """SELECT r.change_set,r.payload_hash,s.category FROM apply_receipts r LEFT JOIN signoffs s ON s.id=r.signoff_id
+WHERE r.state IN ('failed','conflicted') AND r.id IN (SELECT apply_id FROM resource_claims)
+AND CASE WHEN r.signoff_id IS NULL THEN r.state='conflicted' OR json_extract(r.error_json, '$.retryable') IS NOT 1
+    ELSE s.state IS NOT 'approved' END"""
+
 
 def storage_contribution():
     return StorageContribution(OWNER, {}, schema=SCHEMA,

@@ -5,10 +5,15 @@ API); nothing here reaches Telegram.
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock
+
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.repositories import UNSET, Repository

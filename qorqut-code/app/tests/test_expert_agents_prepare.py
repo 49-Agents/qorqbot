@@ -2,7 +2,6 @@
 
 Nothing here starts a client: only the files the session's client reads are written, and the checks are about what they hold.
 """
-import isolated_cli_environment  # noqa: F401 - keeps the real client homes out of these checks
 
 import json
 import os

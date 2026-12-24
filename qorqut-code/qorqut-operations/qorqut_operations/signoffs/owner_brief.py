@@ -5,15 +5,19 @@ from dataclasses import replace
 
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
-from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
+from qorqut_operations.contracts import ChangeSet, DomainError, canonical_hash, new_id, plain
 from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.records.references import Ref, References
 from qorqut_operations.storage.repositories import decode_row
 
+from .ports import ABSENT
 from .questions import TEXT
-from .sources import SOURCE
+from .sources import BRIEF_SUBMIT as NAME, SOURCE
 
-NAME = "brief_submit"
+KEY_PREFIX = "brief:"
+NOT_FOUND = "Proposal does not exist in this review scope"
+DEFAULT_ACCESS = "owner_must_attach"
+
 BRIEF_LIMIT = 20_000
 TASK = {**SOURCE, "properties": {**SOURCE["properties"], "type": {"const": "task"}}}
 LAYERS = {"operations": "Operations", "context": "Context"}
@@ -44,6 +48,41 @@ def _task_pointer(source):
         lookup["scope"] = "global"
     arguments = json.dumps(lookup, ensure_ascii=False).replace("`", "\\u0060")
     return f"Source Task · `tasks_get` `{arguments}`"
+
+
+def brief_key(args):
+    return KEY_PREFIX + canonical_hash([args["source"]["id"], args["request_key"]])
+
+
+def _original_arguments(row):
+    """Recover only arguments bound to this brief, its proposer and the original task and key."""
+    try:
+        plan = ChangeSet.from_bytes(row["change_set"], expected_hash=row["payload_hash"])
+        args = plan.arguments
+        source = args["source"]
+        if (plan.operation_name != NAME or plan.principal_id != row["proposer_principal_id"]
+                or source.get("type") != "task" or not isinstance(source["id"], str)
+                or brief_key(args) != row["request_key"]):
+            return None
+        return plain(args)
+    except (DomainError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        # A historical row can be readable even when its plan cannot establish request identity.
+        return None
+
+
+def _same_evidence(row, args):
+    # The display loses source field boundaries and strips each missing-source line.
+    saved = _original_arguments(row)
+    if saved is None or saved.get("missing_sources") != args["missing_sources"]:
+        return False
+    sources = saved.get("sources")
+    if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
+        return False
+
+    def with_access(items):
+        return [{"access": DEFAULT_ACCESS, **item} for item in items]
+
+    return with_access(sources) == with_access(args["sources"])
 
 
 def form_for(args, *, legacy=False, previous_text=None):
@@ -79,7 +118,7 @@ def form_for(args, *, legacy=False, previous_text=None):
         if not legacy and source["layer"] != previous_layer:
             previous_layer = source["layer"]
             lines.extend(["", "## " + LAYERS[previous_layer]])
-        access = source.get("access", "owner_must_attach")
+        access = source.get("access", DEFAULT_ACCESS)
         excerpt = source.get("excerpt")
         if excerpt and source["status"] != "inspected":
             raise DomainError("validation_error", "An uninspected source cannot carry a verified verbatim excerpt.")
@@ -144,27 +183,86 @@ class OwnerBrief:
     def validate_replay(self, ctx, args, result, uow):
         ctx = self.caller(ctx, args, uow)
         if result.data and result.data.get("signoff"):
-            self.service._row(ctx, result.data["signoff"]["id"], uow)
+            self.require_readable(ctx, result.data["signoff"]["id"], ctx.project_id, uow)
+
+    def require_readable(self, ctx, identity, project, uow):
+        # Check signoffs_get, the original audience and any host restrictions in the signoff's own scope.
+        if self.service.lookup.view(ctx, identity, project, uow) is None:
+            raise DomainError("not_found", NOT_FOUND)
+
+    def original(self, ctx, key, uow):
+        # Choose before checking access. A later, visible duplicate cannot replace an unreadable original.
+        row = uow.connection.execute(
+            "SELECT * FROM signoffs WHERE operation_name=? AND request_key=? ORDER BY created_at,id LIMIT 1",
+            (NAME, key)).fetchone()
+        if row:
+            self.require_readable(ctx, row["id"], row["review_project_id"], uow)
+        return decode_row(row)
+
+    def check_original_task(self, ctx, row, uow):
+        # An ordinary input can omit its source or name a different one. Links are editable, so recover
+        # the task from the immutable brief and check authority where that task lives today.
+        if self.service.ports.sources is ABSENT:
+            raise DomainError("not_found", NOT_FOUND)
+        args = _original_arguments(row)
+        if args is None:
+            raise DomainError("not_found", NOT_FOUND)
+        source = args["source"]
+        task = uow.connection.execute("SELECT project_id FROM tasks WHERE id=?", (source["id"],)).fetchone()
+        if task is None:
+            raise DomainError("not_found", NOT_FOUND)
+        try:
+            self.service.sources.check_source(ctx, {**source, "project_id": task["project_id"]}, uow)
+        except DomainError as error:
+            raise DomainError("not_found", NOT_FOUND) from error
+
+    def reject_input_collision(self, ctx, key, pending, uow):
+        # Plain ordinary keys keep their scoped lookup. Never return a legacy brief from that lookup.
+        if not key.startswith(KEY_PREFIX) and (not pending or pending["operation_name"] != NAME):
+            return
+        row = self.original(ctx, key, uow)
+        if row:
+            self.check_original_task(ctx, row, uow)
+            raise DomainError("request_conflict", "A handoff key can only be retried through brief_submit.")
+
+    def validate_input_replay(self, ctx, args, result, uow):
+        # Older ordinary creates could return a pending brief. Validate that individual receipt, even
+        # when several historical issuers used the same key. Ordinary input receipts are unaffected.
+        saved = result.data and result.data.get("signoff")
+        if not saved:
+            return
+        row = uow.connection.execute("SELECT * FROM signoffs WHERE id=? AND operation_name=?",
+                                     (saved["id"], NAME)).fetchone()
+        if not row and saved.get("operation_name") != NAME:
+            return
+        if not row or row["review_project_id"] != ctx.project_id or row["request_key"] != args["request_key"]:
+            raise DomainError("not_found", NOT_FOUND)
+        self.require_readable(ctx, row["id"], row["review_project_id"], uow)
+        self.check_original_task(ctx, row, uow)
 
     def prepare(self, ctx, args, options, uow):
         ctx = self.caller(ctx, args, uow)
-        # Use named Task identity, not title or body. All states count: an answered brief must not be reissued.
-        key = "brief:" + canonical_hash([args["source"]["id"], args["request_key"]])
-        row = decode_row(uow.connection.execute(
-            "SELECT * FROM signoffs WHERE proposer_principal_id=? AND request_key=? "
-            "ORDER BY created_at DESC LIMIT 1", (ctx.principal_id, key)).fetchone())
+        key = brief_key(args)
+        row = self.original(ctx, key, uow)
         if row and row["review_project_id"] != ctx.project_id:
             raise DomainError("request_conflict", "A brief already exists for this Task and key in its previous scope.")
+        # Preserve the proposer's existing conflict if an ordinary request occupied the stored key first.
+        if not row and uow.connection.execute("SELECT 1 FROM signoffs WHERE proposer_principal_id=? AND request_key=?",
+                                              (ctx.principal_id, key)).fetchone():
+            raise DomainError("request_conflict", "The same handoff key already names a different request.")
         previous = row["preview_json"].get("input") if row else None
         legacy = bool(previous and previous.get("explanation", "").startswith("## Owner request\n"))
         form = form_for(args, legacy=legacy, previous_text=previous.get("explanation") if previous else None)
-        if row and (row["operation_name"] != NAME or previous != form):
+        if row and (previous != form or not _same_evidence(row, args)):
             raise DomainError("request_conflict", "The same handoff key already names a different brief.")
         scope = {"kind": "project", "project_id": ctx.project_id} if ctx.project_id else {"kind": "global"}
         plan = PlanBuilder(ctx, NAME, args, "Submit an owner-only brief",
                            namespace="project:" + ctx.project_id if ctx.project_id else "global", affected_scope=scope)
         if row:
-            plan.record("signoffs", row["id"], row, {}, action="brief_replay")
+            # Pin existence here. The engine reports a stale target's revision before apply can check
+            # access, so compare the replay revision ourselves after authorizing the reader again.
+            plan.record("signoffs", row["id"], {"id": row["id"]},
+                        {"expected_status_revision": row["status_revision"]}, action="brief_replay")
         else:
             from .inputs import normalize_attention
             plan.record("signoffs", new_id(), None, {"form": form, "request_key": key,
@@ -174,8 +272,16 @@ class OwnerBrief:
     def apply(self, ctx, plan, uow):
         ctx = self.caller(ctx, plain(plan.arguments), uow)
         change = plan.changes[0]
+        # Under the writer lock, a winning insert still counts after an answer releases the pending index.
+        row = self.original(ctx, brief_key(plan.arguments), uow)
         if change.action == "brief_replay":
             # Do not reopen, renew notifications or resurrect a source link the owner has removed.
-            row = self.service._row(ctx, change.resource.resource_id, uow)
+            if not row or row["id"] != change.resource.resource_id:
+                raise DomainError("revision_conflict", "The prepared request changed")
+            if row["status_revision"] != change.values["expected_status_revision"]:
+                raise DomainError("revision_conflict", "Prepared target revision changed",
+                                  current_revision=row["status_revision"])
             return {"signoff": self.service._dto(row, uow, ctx=ctx), "replayed": True}
+        if row:
+            raise DomainError("revision_conflict", "The prepared request already exists")
         return self.inputs.apply(ctx, plan, uow)

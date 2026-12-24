@@ -4,6 +4,11 @@ The extension itself declares no tables any more (the contract-clean ``qorqut_te
 ``Telegram.tables`` returns none until it lands), so a test that needs the real store asks for today's declarations here, the
 way a selected extension of today's kind does. Every other part of these tests is the extension's own.
 """
+from pathlib import Path
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_telegram.extension import Telegram
 from qorqut_telegram.media_schema import storage_contribution as media_storage
 from qorqut_telegram.schema import storage_contribution

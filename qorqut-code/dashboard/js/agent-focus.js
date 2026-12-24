@@ -89,39 +89,6 @@ function agfocusPaint(p) {
   agfocusTextHost()?.paint(p);
 }
 
-// Open a record in the shared workspace (used by deep links and Chat references).
-async function agfocusOpenTarget(p,target,{root=true,paired,parentTable=null}={}) {
-  if (p.surface) { await agpadSurfaceClose(p); if (p.surface || _agpad !== p) return false; }
-  const record=rwRecordFromItem(target,{can_thread:target?.can_thread});
-  if(!record)throw new Error('This item is no longer available.');
-  // A record with a private thread keeps its details here; its thread button shows or hides the thread in the left chat.
-  if(paired===undefined)paired=target?._workKind==='crm' || (!!record.can_thread && agfocusLeftChatReady());
-  if(!await agfocusWorkspaceMode(p,paired))return false;
-  agfocusShowDock(p);
-  const opened=parentTable?.id ? await p.focusWorkspace?.navigate(record,{parentTable})
-    : await p.focusWorkspace?.open(record,{root,tab:record.can_thread?'chat':'dashboard'});
-  // A refused dashboard transition leaves the current record in place.
-  if(opened===false && !p.focusWorkspace?.isOpen?.())agfocusClearSelection(p);
-  return opened;
-}
-// Native Chat Task references preserve their canonical scope and open this record's private thread.
-async function agfocusOpenChatTask(agentId, reference) {
-  const pane=typeof _agpad==='undefined'?null:_agpad;
-  if(!pane || String(pane.agentId ?? '')!==String(agentId ?? ''))throw new Error('This agent is no longer open.');
-  if(!agpadFocusSurfaces(pane))throw new Error('This agent has no Focus view.');
-  if(!reference || reference.id==null)throw new Error('This Task is no longer available.');
-  const source={type:'task',id:reference.id,project_id:reference.project_id ?? null,project_slug:reference.project_slug || null,
-    label:reference.label || null,task_type:reference.task_type || null,state:reference.state || null};
-  const record=rwRecordFromItem({source,can_thread:true},{can_thread:true});
-  if(!record)throw new Error('This Task is no longer available.');
-  if(record.scopeMissing)throw new Error('That Task belongs to a Project that is not available here.');
-  if(pane.view!=='focus' || pane.surface)await agpadSetView(pane,'focus');
-  if(pane.view!=='focus' || !pane.focusMount?.isConnected)throw new Error('Focus is unavailable for this agent.');
-  const opened=await agfocusOpenTarget(pane,{source,can_thread:true},{root:true});
-  if(typeof _agpad==='undefined' || _agpad!==pane || String(pane.agentId ?? '')!==String(agentId ?? ''))throw new Error('This agent is no longer open.');
-  if(!pane.focusWorkspace?.isOpen?.())throw new Error('This Task could not be opened.');
-  return opened;
-}
 // The Chat area beside this pane can show a thread: the parent's when Focus runs in a frame, or this page's.
 function agfocusLeftChatReady() {
   if(window.parent!==window)return typeof window.parent.agentWorkspacePairedRecord==='function';

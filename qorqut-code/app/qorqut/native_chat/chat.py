@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+import time
 import uuid
 
 from qorqut_operations.contracts import DomainError, Principal
@@ -35,6 +36,7 @@ from .arbiter import AgentLocks, InputArbiter, MANAGED_COMMAND, SESSION_CLOSED, 
 from .commands import session_command, unrunnable
 from .captures import Indexer
 from .opener import SessionOpener, WAKE_TEXT
+from .session_work import SessionWork
 from .contracts import (InputRequest, NativeChatError, PROVIDER_RUNTIMES, PROVIDERS, RESULT_DEFERRED, RESULT_REJECTED, RUNTIME_PROVIDERS,
                         TYPE_CHAT)
 from .probe import (BINDING, ProbeResult, REASON_CAPTURE_DISABLED, REASON_CAPTURE_NOT_READY, REASON_LIVE, REASON_NO_MARKER,
@@ -127,11 +129,14 @@ class NativeChat:
         self.locks = getattr(arbiter, "locks", None) or AgentLocks()
         # The selected-conversation attachment of the agent's terminal (Terminals mode only; it refuses in managed mode).
         self.attachment = AttachmentService(runtime, probe, self.locks)
+        # Everything that opens, closes or replaces a session, counted until it ends (``session_work.py``): stopping waits for it.
+        self.session_work = self.backend.session_work = SessionWork()
         # The one opener of an agent's session, for the owner's message and for every other input source (``opener.py``);
         # the arbiter wakes an asleep agent through it, and so do the nudge pass, reminders and Telegram's retry.
         self.opener = SessionOpener(runtime, managed_of=lambda: self.managed, probe=probe, registry=registry, locks=self.locks,
                                     wake=lambda: self.backend.wake(), adopt=lambda profile: self.adopt_session(profile), failure=self._open_failure,
-                                    limits=lambda: (OPEN_TOTAL_SECONDS, OPEN_POLL_SECONDS, OPEN_RECORD_SECONDS))
+                                    limits=lambda: (OPEN_TOTAL_SECONDS, OPEN_POLL_SECONDS, OPEN_RECORD_SECONDS),
+                                    work=self.session_work)
         self.arbiter.opener = self.opener
         self.backend.adopt = self.adopt_session
         # What follows a change of account: the sessions of the product are restarted, one agent can move to the other product.
@@ -175,11 +180,37 @@ class NativeChat:
         if self.managed is not None:
             self.managed.start()
             from qorqut import agent_cli_sign_in
-            agent_cli_sign_in.set_completion_handler(self.account_switch.after_sign_in)
+            agent_cli_sign_in.set_completion_handler(self._after_sign_in)
         self.backend.start()
+        self.session_work.release("stop")        # a backup stops Chat and starts it again
+
+    def _after_sign_in(self, provider, entry) -> None:
+        """The sign-in's own thread ends here; the restarts run as counted work, after a hold that is set now."""
+        def restart():
+            try:
+                self.account_switch.after_sign_in(provider, entry)
+            except Exception:  # noqa: BLE001 - as the sign-in does for its handler: the view says the switch ended
+                LOG.warning("The sessions were not restarted after the sign-in", exc_info=True)
+                account_state.update_switch(provider, state="done")
+        self.session_work.later("account-restart", restart)
 
     def stop_observer(self, timeout: float = 5) -> None:
+        """Bounded by one deadline: no new session work, the pass ends, what is in flight ends, and how the starts of runs ended
+        is written. ``TimeoutError`` when something is still alive: the stop is unproved and can be asked for again."""
+        deadline = time.monotonic() + timeout
+        self.session_work.hold("stop")
         self.backend.stop_observer(timeout)
+        try:
+            self.session_work.wait(max(0.0, deadline - time.monotonic()))
+        finally:
+            for driver in self._run_drivers():
+                driver.settle()
+
+    def _run_drivers(self) -> list:
+        """The drivers that start runs in fresh conversations, each once."""
+        runs = [getattr(getattr(self.runtime, name, None), "runs", None) for name in ("experience", "watcher")]
+        found = [getattr(item, "driver", None) for item in (*runs, getattr(self.runtime, "workflow_runs", None))]
+        return list({id(driver): driver for driver in found if driver is not None}.values())
 
     # ----- authorization ---------------------------------------------------------------------------------------------
 

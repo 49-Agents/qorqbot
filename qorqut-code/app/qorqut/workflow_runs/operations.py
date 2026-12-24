@@ -153,10 +153,10 @@ class WorkflowRunOperations:
                 name, schema({**GLOBAL, **properties}, required), description=DESCRIPTIONS[name], effect_kind='read',
                 read=handler, exposure=shared, **base))
 
-        def write(name, properties, required, prepare, apply, exposure=shared, external=None):
+        def write(name, properties, required, prepare, apply, exposure=shared, external=None, replay_validator=None):
             registry.register(OperationDescriptor(
                 name, schema({**GLOBAL, **properties}, required), description=DESCRIPTIONS[name], effect_kind='records',
-                prepare=prepare, apply=apply, external=external, exposure=exposure, **base))
+                prepare=prepare, apply=apply, external=external, exposure=exposure, replay_validator=replay_validator, **base))
 
         write('workflow_run_request', {'workflow': WORKFLOW, 'agent_id': IDENTITY, 'arguments': ARGUMENTS,
                                        'session': {'enum': list(SESSIONS)}}, ('workflow', 'agent_id'),

@@ -31,6 +31,7 @@ from .arbiter import AgentLocks, InputArbiter
 from .captures import Indexer
 from .contracts import STATE_SUBMITTED
 from .probe import BINDING, MARKER, SessionProbe
+from .session_work import SessionWork
 from .sessions import SessionRegistry
 
 LOG = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class NativeBackend:
         self._recovered = False
         self._working = {}
         self.adopt = None
+        self.session_work = SessionWork()  # Chat's own replaces it (``NativeChat``)
         arbiter.wake = self.wake
 
     @property
@@ -125,6 +127,29 @@ class NativeBackend:
         retention = getattr(self.runtime, 'overseer_retention', None)
         if retention is not None:
             retention.drain.step()
+        # What starts session work is left out while a hold is set, as a whole: none of it may mark a run or a compaction as
+        # begun and then be refused the thread it needs.
+        with self.session_work.unless_held("chat-pass") as admitted:
+            if admitted:
+                self._start_session_work()
+        # The Trace: what is new in every agent's archived transcripts becomes events (``trace/indexer.py``). Bounded per pass,
+        # so the first build of a large installation proceeds in slices; a failure here never stops Chat.
+        trace = getattr(self.runtime, 'trace', None)
+        if trace is not None:
+            try:
+                if trace.step().more:
+                    self.wake()
+            except Exception:
+                LOG.debug("Trace indexing deferred", exc_info=True)
+
+        # Workflow runs (``workflow_runs/runs.py``): the engine calls the reconcile pass cannot make. Paced, and never a wait.
+        workflow_runs = getattr(self.runtime, 'workflow_runs', None)
+        if workflow_runs is not None:
+            with self.session_work.unless_held("chat-pass") as admitted:
+                if admitted:
+                    workflow_runs.step()
+
+    def _start_session_work(self) -> None:
         # Qorqut's own compaction of every agent's conversation (``compaction.py``): one stage per pass, never a wait.
         compaction = getattr(self.runtime, 'compaction', None)
         if compaction is not None:
@@ -139,20 +164,6 @@ class NativeBackend:
         watcher = getattr(self.runtime, 'watcher', None)
         if watcher is not None:
             watcher.runs.step()
-        # The Trace: what is new in every agent's archived transcripts becomes events (``trace/indexer.py``). Bounded per pass,
-        # so the first build of a large installation proceeds in slices; a failure here never stops Chat.
-        trace = getattr(self.runtime, 'trace', None)
-        if trace is not None:
-            try:
-                if trace.step().more:
-                    self.wake()
-            except Exception:
-                LOG.debug("Trace indexing deferred", exc_info=True)
-
-        # Workflow runs (``workflow_runs/runs.py``): the engine calls the reconcile pass cannot make. Paced, and never a wait.
-        workflow_runs = getattr(self.runtime, 'workflow_runs', None)
-        if workflow_runs is not None:
-            workflow_runs.step()
 
     def undeliver_ineligible(self) -> None:
         """Settle the waiting inputs of every recipient that is no longer an operating supported global as ``undelivered``

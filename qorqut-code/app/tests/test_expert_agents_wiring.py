@@ -8,7 +8,6 @@ wins over a name the model writes afterwards, and archiving closes the host.
 Only the launcher and the host client are stand-ins, and the client executable's lookup is stood in so that no client is
 installed or started; everything else is the code under test. The database and the application are made the way the expert
 tests make them. Needs the service extras (Starlette); without them the module is skipped."""
-import isolated_cli_environment  # noqa: F401 - keeps the real client homes out of the launch environment
 
 import json
 from pathlib import Path

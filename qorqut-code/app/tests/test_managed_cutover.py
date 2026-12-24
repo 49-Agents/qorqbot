@@ -690,6 +690,46 @@ class LeftoverProcesses(Installation):
         self.assertIn(KILL, self.signalled(bridge))
         self.assertEqual(forced['results'][0]['status'], 'done')
 
+    def test_a_pid_that_is_reused_before_its_own_forced_kill_is_not_signalled(self):
+        shell, client = self.live('agent-a', 'claude')
+        bridge = self.machine.add(shell + 5, 1, self.BRIDGE, comm='python', sid=shell)
+        self.machine.stubborn.update((client, bridge))
+        kill = self.machine.kill
+
+        def reused_meanwhile(pid):
+            kill(pid)
+            if pid == client:                                   # the helper ends, and its pid is another process at once
+                self.machine.add(bridge, 1, ['vim', 'notes.txt'], comm='vim', sid=bridge)
+                self.machine.procs[bridge]['start'] = 'later'
+        with mock.patch.object(self.machine, 'kill', reused_meanwhile):
+            result = self.apply(only='agent-a', term_wait=8.0, force=True)['results'][0]
+        self.assertEqual(result['status'], 'done')
+        self.assertIn(KILL, self.signalled(client))
+        self.assertEqual(self.signalled(bridge), [])
+        self.assertIn(bridge, self.machine.procs)
+        self.assertIn(f'SIGKILL to {[client]} (--force)', result['done'])
+
+    def test_a_leftover_helpers_pid_that_is_reused_before_its_own_forced_kill_is_not_signalled(self):
+        shell, client = self.live('agent-a', 'claude')
+        helpers = [self.machine.add(shell + number, 1, self.BRIDGE, comm='python', sid=shell) for number in (5, 6)]
+        self.machine.stubborn.update(helpers)
+        self.assertEqual(self.apply(only='agent-a', term_wait=8.0)['results'][0]['error']['code'], 'client_did_not_end')
+        self.assertNotIn(client, self.machine.procs)            # only its helpers are left for the second run
+        kill, killed = self.machine.kill, []
+
+        def reused_meanwhile(pid):
+            kill(pid)
+            killed.append(pid)
+            other = next(item for item in helpers if item != pid)
+            self.machine.add(other, 1, ['vim', 'notes.txt'], comm='vim', sid=other)
+            self.machine.procs[other]['start'] = 'later'
+        with mock.patch.object(self.machine, 'kill', reused_meanwhile):
+            result = self.apply(only='agent-a', term_wait=8.0, force=True)['results'][0]
+        self.assertEqual(result['status'], 'done')
+        self.assertEqual(len(killed), 1)
+        self.assertEqual([target for target, number in self.machine.signals if number == KILL], killed)
+        self.assertIn(f'SIGKILL to {killed} (--force)', result['done'])
+
     def daemon(self, parent=1):
         server = self.machine.add(700, parent, self.DAEMON, comm='codex', sid=700)
         updater = self.machine.add(701, parent, self.UPDATER, comm='codex', sid=701)

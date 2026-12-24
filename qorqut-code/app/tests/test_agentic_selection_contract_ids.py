@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.agentic.installation import OPTIONAL
 from qorqut.extensions import NO_EXTENSIONS, Extension, ExtensionSet
 from qorqut.instance_paths import InstancePaths

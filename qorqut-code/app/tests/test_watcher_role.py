@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+import no_real_clients  # noqa: F401 - before every product import
 import qorqut_agentic
 from qorqut_operations.contracts import InvocationOptions, new_id, plain
 from qorqut_operations.global_agents import REPEATABLE_GLOBAL_ROLES, SUPPORTED_GLOBAL_ROLES

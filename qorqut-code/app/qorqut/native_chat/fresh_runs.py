@@ -34,6 +34,12 @@ run its source lets start (``may_start``).
 The timings and attempt limits below are defaults. A source overrides the ones that belong to one run (``retry_seconds``,
 ``seen_seconds``, ``stall``, ``start_attempts``, ``run_attempts``) with attributes of those names; the pace of the pass is
 the driver's alone, since one pass serves every source.
+
+A start is counted as session work (``session_work.py``), so stopping Chat waits for it. It ends early at two points only
+while such a hold is set: before the old conversation is closed, and after it is closed but before the fresh one is opened
+(a finished run's replacement: only before). Nothing was sent at either, so the run goes back to waiting: the attempt stays
+counted, but a cancelled start never gives a run up and is not paced. ``settle`` writes the outcome of every ended start while
+the database is still open.
 """
 from __future__ import annotations
 
@@ -48,6 +54,7 @@ from qorqut.managed_runtime import mode
 from qorqut_operations.storage.database import labelled
 
 from . import store
+from .session_work import HELD
 
 LOG = logging.getLogger(__name__)
 
@@ -60,6 +67,10 @@ RUN_ATTEMPTS = 2                          # conversations a run gets before it i
 
 START_FAILED = 'A fresh conversation could not be started'
 CONVERSATION_ENDED = 'The conversation ended before the run was finished'
+
+
+class Cancelled(Exception):
+    """A start that ended at one of its two early points because a hold was set."""
 
 
 def stamp(moment: datetime) -> str:
@@ -163,9 +174,12 @@ class FreshRuns:
         self._flows: dict[str, dict] = {}               # per agent: the start in flight, its outcome once the thread is done
         self._closings: dict[tuple[str, str], int] = {}  # per (source, run): how many times replacing its conversation failed
 
-    @staticmethod
-    def _thread(target, *args) -> None:
-        threading.Thread(target=target, args=args, name='fresh-run-start', daemon=True).start()
+    def _thread(self, target, *args) -> None:
+        work = self._work_tracker()
+        if work is not None:
+            work.spawner('fresh-run-start')(target, *args)
+        else:
+            threading.Thread(target=target, args=args, name='fresh-run-start', daemon=True).start()
 
     @property
     def database(self):
@@ -198,6 +212,9 @@ class FreshRuns:
 
     def _opener(self):
         return getattr(getattr(self.runtime, 'native_chat', None), 'opener', None)
+
+    def _work_tracker(self):
+        return getattr(getattr(self.runtime, 'native_chat', None), 'session_work', None)
 
     def _step(self, tick) -> None:
         # An agent with a start in flight does nothing else on this pass: its outcome is recorded, or waited for.
@@ -306,6 +323,8 @@ class FreshRuns:
                 return
             if began >= moment(run['started_at']):
                 self._record(source, 'mark_opened', run, conversation, stamp(now))
+                LOG.warning('%s %s was running with no conversation recorded and now follows conversation %s; its first message '
+                            'may not have been delivered', source.label, run['id'], conversation)
                 return
             waited = False
         last = run['seen_at'] or run['started_at']
@@ -335,7 +354,9 @@ class FreshRuns:
         if profile is None:
             return
         now = stamp(self._clock())
-        with self.database.transaction(operation=f'{source.operation}-start') as uow:
+        # While writes are closed the start would be refused before it touched a session. The run waits unmarked instead, so it
+        # loses no attempt, and the first pass after they open starts it.
+        with opener.admitted(), self.database.transaction(operation=f'{source.operation}-start') as uow:
             self.runtime.application.ensure_writes_open(uow)
             if any(other.running(uow.connection, agent_id) is not None for other in self._sources):
                 return
@@ -349,19 +370,39 @@ class FreshRuns:
 
     def _open(self, opener, flow) -> None:
         """On a thread of its own: close the idle conversation and open the fresh one with the run's first message."""
-        run, source = flow['run'], flow['source']
+        run, source, work = flow['run'], flow['source'], self._work_tracker()
+
+        def unless_held():
+            if work is not None and work.held:
+                raise Cancelled
+
+        def compose():
+            if not flow['finished']:             # after a finished run's close only the open is left, and nothing would repeat it
+                unless_held()
+            return flow['compose']()
         try:
-            session = opener.replace(flow['profile'], flow['closing'], flow['compose'], flow['key'])
+            unless_held()
+            session = opener.replace(flow['profile'], flow['closing'], compose, flow['key'])
             flow['outcome'] = ('opened', session)
+        except Cancelled:
+            flow['outcome'] = ('cancelled', None)
         except Exception as error:  # noqa: BLE001 - reported to the pass, which decides whether to try again
             LOG.info('Starting %s %s failed', source.label.lower(), run['id'], exc_info=True)
-            flow['outcome'] = ('failed', str(getattr(error, 'code', None) or type(error).__name__))
+            code = str(getattr(error, 'code', None) or type(error).__name__)
+            # Writes closed since the run was marked refuse the open before a session exists: no more its failure than a cancel.
+            flow['outcome'] = ('cancelled', None) if code == HELD[0] else ('failed', code)
 
     def _started(self, agent_id) -> None:
         """Record how a start ended. The flow is let go only once that is written: a write refused now is made on a later pass."""
         flow = self._flows[agent_id]
         outcome, run, source = flow['outcome'], flow['run'], flow['source']
         if outcome is None:
+            return
+        if outcome[0] == 'cancelled':
+            if not flow['finished']:
+                self._record(source, 'mark_waiting', run)
+            LOG.info('%s %s: its start was cancelled before a conversation was opened', source.label, run['id'])
+            del self._flows[agent_id]
             return
         if flow['finished']:
             self._closed(agent_id, flow)
@@ -377,6 +418,20 @@ class FreshRuns:
         if outcome[0] != 'opened':
             self._retry_at[agent_id] = self._monotonic() + source.retry_seconds
         del self._flows[agent_id]
+
+    def settle(self) -> None:
+        """Once the pass has ended and the starts were waited for: write how each one ended, while the database is open. One
+        that cannot be written, or that has not ended, is named in the log; the run is then found running by a later service."""
+        for agent_id, flow in list(self._flows.items()):
+            source, run = flow['source'], flow['run']
+            if flow['outcome'] is None:
+                LOG.warning('%s %s: its start had not ended when Chat was stopped; its first message may not have been delivered',
+                            source.label, run['id'])
+                continue
+            try:
+                self._started(agent_id)
+            except Exception:  # noqa: BLE001 - stopping goes on
+                LOG.warning('%s %s: how its start ended could not be recorded', source.label, run['id'], exc_info=True)
 
     # ----- after a run is finished ------------------------------------------------------------------------------------
 

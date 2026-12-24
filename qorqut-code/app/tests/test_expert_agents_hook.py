@@ -3,7 +3,6 @@
 The hook reads the session's row from the installation's ``index.json`` and the class's ``message-hook.md``; it calls nothing
 and needs no credential. Every fault answers with nothing, so the owner's message is never held.
 """
-import isolated_cli_environment  # noqa: F401 - the hook reads nothing outside the installation it is given
 
 import io
 import json

@@ -3,7 +3,6 @@
 Nothing here starts a client or reads the live installation: the coordinator, its composed mandatory context and the live
 snapshot are answered by fakes, and the project directory is a throwaway database.
 """
-import isolated_cli_environment  # noqa: F401 - keeps the real client homes out of these checks
 
 import asyncio
 from contextlib import contextmanager

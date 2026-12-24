@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.quiescence import QuiescenceProof
 from qorqut.managed_runtime import manager as hosts

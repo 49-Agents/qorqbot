@@ -23,6 +23,7 @@ ERROR_CODES: dict[str, str] = {
     "verification_blocked": "A configured verifier could not produce a verdict; the step is not verified.",
     "store_not_initialized": "No initialized state exists at the given path; open never creates one.",
     "already_initialized": "The state path already holds an initialized store.",
+    "installation_owned": "The folders belong to an installation; a new layer there would not be its own.",
     "invalid_root": "The authoring root is missing, not a dedicated Git working tree, or overlaps the state path.",
     "invalid_state_path": "The state path is unusable (inside the root, or a non-empty foreign directory).",
     "state_mismatch": "The state store is bound to a different authoring root or has an unsupported version.",
@@ -38,6 +39,7 @@ ERROR_CODES: dict[str, str] = {
     "git_failed": "A Git command failed; bounded stderr is included.",
     "git_identity_required": "A commit needs an author identity, which was neither supplied nor configured locally.",
     "nothing_to_commit": "The selected paths have no changes to commit.",
+    "instance_in_use": "The host that owns this store is running; stop it first.",
     "lock_timeout": "The authoring lock could not be acquired in time.",
     "limit_exceeded": "A size, count or output limit was exceeded.",
     "internal_error": "An unexpected failure; the exception type and message are included.",
@@ -48,6 +50,7 @@ class AgenticError(Exception):
     """Base error. ``code`` is one of :data:`ERROR_CODES`; ``details`` is JSON-able."""
 
     code = "internal_error"
+    owner_message: str | None = None    # what the command says to the owner of a stopped host, beside the error
 
     def __init__(self, message: str, *, code: str | None = None, details: dict[str, Any] | None = None):
         super().__init__(message)

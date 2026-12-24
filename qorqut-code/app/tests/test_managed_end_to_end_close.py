@@ -1,6 +1,5 @@
 """The second half of ``test_managed_end_to_end``: the close route, the idle close, the refusals before anything starts, and a start
 that fails. Split off so each module runs well under a minute; the stack, the fake host and every helper are the first module's."""
-import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
 import unittest
 from unittest import mock

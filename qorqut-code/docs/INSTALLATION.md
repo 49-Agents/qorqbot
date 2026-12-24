@@ -164,6 +164,26 @@ separate from this one: the Fastmail extension's mail never goes through it. Onl
 of your own manages through Fastmail's route client reach such an engine, when `external-engine.json` in Fastmail's
 private folder names it.
 
+The running engine writes `owner.json` beside `endpoint.json`: which installation folder, which start and which process it
+belongs to, with no token. After a crash the service uses it to recognise its own earlier engine, asks that engine to stop and
+starts a new one. When it cannot prove whose engine is there, it starts and stops nothing, changes no file, and mail stays
+unavailable. The service log then has one of these lines:
+
+- `mail is unavailable because the ownership record is damaged.`
+- `mail is unavailable because ownership could not be confirmed.`
+- `mail is unavailable because the ownership record belongs to another instance folder.`
+
+*Damaged record or ownership not confirmed.* Start Qorqbot again first. If the line comes back:
+
+1. Stop Qorqbot.
+2. Restart the computer. Do not skip this: it is what makes sure that no earlier engine still runs.
+3. Delete `endpoint.json` and `owner.json` in `<instance>/private/extensions/mail/`. Leave the database and every other file.
+4. Start Qorqbot.
+
+*Record of another folder.* This installation folder was copied or moved. The original and its copy must never run with the same
+mail accounts. Decide first which of the two is to run, and keep the other one stopped for good or disconnect its mail accounts.
+Then follow the four steps above in the folder that is to run.
+
 **Fastmail (shipped in the downloads).** The `fastmail` extension (source in `qorqut-code/extensions/fastmail`, a built-in
 extension folder like Google's) gives the `fastmail_*` operations and Fastmail CalDAV. Nothing selects it and no wheel carries it:
 the owner makes an API token in Fastmail and asks Ordubashy to connect it (or types it on the card in Settings > Connections), and

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, Principal, new_id, plain
 from qorqut_operations.storage.database import unit_memo
 

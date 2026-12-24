@@ -83,7 +83,7 @@ test('the row model, the ball’s cycle and the bodies the routes take', () => {
     {class: 'business-planner'});
 });
 
-async function fixture(browser) {
+async function fixture(browser, {pane = false} = {}) {
   const page = await browser.newPage({viewport: {width: 1100, height: 700}});
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -181,18 +181,163 @@ async function fixture(browser) {
       throw new Error('Unexpected write: ' + url);
     };
   });
+  if (pane) await preparePane(page);
   // The Files script registers its own tab on load; only its icon helpers and classes are reused here. The Explorer's
   // script carries the work folder's tree/reader divider (`agentSplitMount`), which the tab reuses.
   await page.addScriptTag({path: path.join(root, 'js/agent-files.js')});
   await page.addScriptTag({path: path.join(root, 'js/agent-explorer.js')});
   await page.addScriptTag({path: path.join(root, 'js/expert-agents.js')});
-  await page.evaluate(() => {
+  await page.evaluate(pane => {
+    if (pane) return agpadMount('Ordubashy', $('#agpad'), {
+      agentId: 'agent-1', workspaceRole: 'ordubashy', initialView: 'expert_agents', isCurrent: () => window.currentAgent,
+    });
     window.p = {workspaceRole: 'ordubashy', el: document.querySelector('#agpad'), view: 'expert_agents'};
     expertAgentsMount(p);
-  });
+  }, pane);
   await page.locator('.xa-row').first().waitFor();
   return {page, errors};
 }
+
+// Stop time before agentpane.js registers its interval. Keep the pane's own mount, view changes and visibility checks.
+async function preparePane(page) {
+  await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.evaluate(() => {
+    document.body.classList.add('agsplit');
+    window.state = {scope: 'global', project: null};
+    window.currentAgent = true;
+    window.tHead = () => '<div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div>';
+    window.tWireHead = window.moveTInd = window.agfocusMount = () => {};
+    window.focusTicks = 0;
+    window.agfocusTick = () => { window.focusTicks++; };
+    const schedule = window.setInterval.bind(window);
+    window.intervals = [];
+    window.setInterval = (fn, ms, ...args) => {
+      intervals.push(ms);
+      return schedule(fn, ms, ...args);
+    };
+    const read = window.api, write = window.post;
+    window.start = Date.now();
+    window.sessionReads = [];
+    window.api = async url => {
+      if (url === '/root/extensions') return {status: 'ok', data: {extensions: []}};
+      if (url === '/root/expert-agents/sessions') sessionReads.push(Date.now() - start);
+      return read(url);
+    };
+    window.post = async (url, body) => url === '/root/operations/workspace_types'
+      ? {status: 'ok', data: {types: WORKSPACE_SEED}} : write(url, body);
+  });
+  // The tab shows only in Testing mode.
+  await page.evaluate(() => { window.testingModeEnabled = () => true; });
+  await page.addScriptTag({path: path.join(root, 'js/agentpane.js')});
+}
+
+async function paneFixture(browser, t) {
+  const {page, errors} = await fixture(browser, {pane: true});
+  const advance = async (ms, expected) => {
+    await page.clock.runFor(ms);
+    const {time, reads} = await page.evaluate(() => ({time: Date.now() - start, reads: sessionReads}));
+    t.diagnostic(`At ${time} ms, GET /root/expert-agents/sessions at [${reads.join(', ')}] ms`);
+    assert.deepEqual(reads, expected, `session reads at ${time} ms`);
+  };
+  return {page, errors, advance};
+}
+
+test('the pane timer refreshes visible Expert agents rows every ten seconds and stops on disposal', {skip: !available}, async t => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors, advance} = await paneFixture(browser, t);
+    const title = page.locator('.xa-row[data-id="s1"] .ntrttl');
+    assert.ok(await title.isVisible());
+    await page.evaluate(() => { sessions[0].name = 'Changed elsewhere'; });
+    await advance(9999, [0]);
+    assert.equal(await title.textContent(), 'Growth plan');
+    assert.equal(await page.evaluate(() => focusTicks), 10); // Mount and nine shared ticks.
+    await advance(1, [0, 10000]);
+    assert.equal(await title.textContent(), 'Changed elsewhere');
+    const first = [0, 10000, 20000];
+    await advance(10000, first);
+
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', {configurable: true, value: true}); });
+    await advance(20000, first);
+    await page.evaluate(() => { delete document.hidden; });
+    const resumed = [...first, 41000];
+    await advance(1000, resumed);
+    await page.evaluate(() => { window.currentAgent = false; });
+    await advance(10000, resumed);
+    await page.evaluate(() => { window.currentAgent = true; _agpad.open = false; agpadVisibility(_agpad); });
+    await advance(10000, resumed);
+    await page.evaluate(() => { _agpad.open = true; agpadVisibility(_agpad); _agpad.el.remove(); });
+    await advance(10000, resumed);
+    await page.evaluate(() => { document.body.append(_agpad.el); agpadSetView(_agpad, 'focus'); });
+    assert.equal(await title.count(), 0);
+    await advance(10000, resumed);
+
+    await page.evaluate(() => agpadSetView(_agpad, 'expert_agents'));
+    const remounted = [...resumed, 81000];
+    await advance(9999, remounted);
+    assert.ok(await title.isVisible());
+    await advance(1, [...remounted, 91000]);
+
+    // Hold a scheduled answer until the pane is disposed, with its old DOM still connected.
+    await page.evaluate(() => {
+      sessions[0].name = 'Late answer';
+      const read = window.api;
+      window.api = async url => {
+        const answer = read(url);
+        if (url === '/root/expert-agents/sessions') await new Promise(resolve => { window.release = resolve; });
+        return answer;
+      };
+    });
+    const last = [...remounted, 91000, 101000];
+    await advance(10000, last);
+    await page.evaluate(() => { agpadDispose(); release(); });
+    await advance(20000, last);
+    assert.equal(await title.textContent(), 'Changed elsewhere');
+    assert.deepEqual(await page.evaluate(() => intervals), [1000]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('the pane timer counts ten seconds from the immediate refresh when chat marks a reply seen', {skip: !available}, async t => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors, advance} = await paneFixture(browser, t);
+    // Use the chat controller's own seen timer and callback with a finished reply at the bottom of the view.
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('afterbegin', '<div id="global-agent-chat"><div class="gchat-view-host"></div></div>');
+      window.globalAgentViewActive = {};
+      window.mountChatView = () => ({render() {}, isAtBottom: () => true, getDraft: () => '', setDraft() {}, dispose() {}});
+      window.evUrl = url => url;
+      window.EventSource = class extends EventTarget { close() {} };
+      const read = window.api;
+      window.api = async url => {
+        if (url === '/root/expert-agents/classes') return {status: 'ok', data: {classes: []}};
+        if (url === '/root/expert-agents/sessions/s1/chat?limit=30')
+          return {status: 'ok', data: {entries: [{key: 'reply', speaker: 'agent', partial: false, text: 'Ready'}]}};
+        return read(url);
+      };
+      window.post = async (url, body) => {
+        writes.push([url, body]);
+        if (url !== '/root/expert-agents/sessions/s1/seen') throw new Error('Unexpected write: ' + url);
+        sessions[0].unread = false;
+        return {status: 'ok', data: {}};
+      };
+    });
+    await page.addScriptTag({path: path.join(root, 'js/expert-chat.js')});
+    const row = page.locator('.xa-row[data-id="s1"]');
+    await advance(4600, [0]);
+    await row.dispatchEvent('click');
+    await advance(399, [0]);
+    assert.equal(await row.getAttribute('data-unread'), 'true');
+    await advance(1, [0, 5000]);
+    assert.equal(await row.getAttribute('data-unread'), null);
+    await advance(9999, [0, 5000]);
+    await advance(1, [0, 5000, 15000]);
+    assert.deepEqual(await page.evaluate(() => writes), [['/root/expert-agents/sessions/s1/seen', {}]]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
 
 test('the nav lists sessions with the ball, the name, one summary line and the unread dot', {skip: !available}, async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});

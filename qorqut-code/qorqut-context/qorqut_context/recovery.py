@@ -129,7 +129,8 @@ def _pair(repository, runtime, labels=("repository", "runtime")):
 
 
 def _git(root):
-    return Git(root)
+    # Capture and restore make files with Git: only the child process gets the private umask.
+    return Git(root, private=True)
 
 
 def _read_git(root, *args, data=None, env=None, code="source_invalid"):
@@ -175,10 +176,11 @@ def _entries(base, label, *, skip=frozenset()):
             info = os.lstat(path)
             relative = path.relative_to(base).as_posix()
             if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                raise RecoveryError("unclassified_authority", f"{label} contains a link or special file: {relative}")
+                raise RecoveryError("unclassified_authority",
+                                    f"{label} contains a link or special file: {relative}") from next(iter(failure), None)
             result[relative] = info
     if failure:
-        raise RecoveryError("source_unreadable", f"{label} cannot be read completely: {failure[0]}")
+        raise RecoveryError("source_unreadable", f"{label} cannot be read completely: {failure[0]}") from failure[0]
     return result
 
 
@@ -496,7 +498,7 @@ def _copy_stable(source, destination, mode):
     """Copy one file, refusing if it changes while being read; returns ``(bytes, sha256)``."""
     before = os.lstat(source)
     digest = hashlib.sha256()
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_files.make_private_folders(destination.parent)
     with open(source, "rb") as reader, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                                                           | getattr(os, "O_BINARY", 0), mode), "wb") as writer:
         for block in iter(lambda: reader.read(1 << 20), b""):
@@ -778,7 +780,7 @@ def verify(directory, *, expected_manifest_sha256):
 
 def _materialize_git(directory, manifest, repository, *, checkout):
     """Build the captured Git state in ``repository`` (a new empty directory): objects, refs, logs, optional checkout."""
-    repository.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_files.make_private_folders(repository)
     git = _git(repository)
     try:
         git.run("init", "-b", "main")
@@ -796,8 +798,10 @@ def _materialize_git(directory, manifest, repository, *, checkout):
     shutil.rmtree(logs, ignore_errors=True)
     for item in manifest["git"]["logs"]:
         target = logs / item["path"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(directory / LOG_ROOT / item["path"], target)
+        private_files.make_private_folders(target.parent)
+        with open(directory / LOG_ROOT / item["path"], "rb") as reader, \
+                os.fdopen(private_files.create_file(target.parent, target.name), "wb") as writer:
+            shutil.copyfileobj(reader, writer)
     if checkout:
         try:
             git.checkout(None, manifest["git"]["checkout_revision"])
@@ -960,7 +964,7 @@ class _Restore:
             _empty_target(self.repository, "repository")      # refuse before anything is written
             _empty_target(self.runtime, "runtime")
         for path in (self.repository.parent, self.runtime.parent):
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_files.make_private_folders(path)
         with self._locked():
             return self._run()
 
@@ -1024,10 +1028,10 @@ class _Restore:
         _materialize_git(self.directory, self.manifest, repository, checkout=True)
         runtime.mkdir(mode=0o700)
         for item in self.manifest["runtime"]["directories"]:
-            (runtime / item["path"]).mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_files.make_private_folders(runtime / item["path"])
         for item in self.manifest["runtime"]["files"]:
             target = runtime / item["path"]
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_files.make_private_folders(target.parent)
             size, sha = _copy_stable(self.directory / RUNTIME_ROOT / item["path"], target, item["mode"] or 0o600)
             if (size, sha) != (item["bytes"], item["sha256"]):
                 raise RecoveryError("invalid_capture", f"A captured runtime file changed during restore: {item['path']}")
@@ -1052,6 +1056,7 @@ class _Restore:
         if self.repository == self.runtime or _inside(self.repository, self.runtime) or _inside(self.runtime, self.repository):
             raise RecoveryError("invalid_target", "The targets are not a separate repository and runtime")
         repository, runtime = self.staging["repository"], self.staging["runtime"]
+        private_files.make_private_folders((repository / MARKERS["repository"]).parent)  # not under the umask
         atomic_write(repository / MARKERS["repository"], encode({"runtime_root": str(self.runtime)}))
         atomic_write(runtime / MARKERS["runtime"], encode({"context_root": str(self.repository)}))
         bound = _runtime_digest(runtime)

@@ -797,13 +797,14 @@ function lnCardHtml(item, people) {
   }
   const notes = _ln.notes[it.id] || "";
   const noteBox = `<textarea class="lnnote" placeholder="Note (required to reject)" spellcheck="false" ${_ln.noteOpen[it.id] || notes ? "" : "hidden"}>${esc(notes)}</textarea>`;
+  const failed = it.intake_failed && !it.intake_pending ? `<p class="lnpending">Your approval could not be completed. This learning is still open. Please approve or reject it again.</p>` : "";
   return `<div class="mkcard lncard" tabindex="0" data-id="${esc(it.id)}" data-tag="${esc(it.tag || "")}">
     <div class="mkhead">${bucketIco}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span><span class="lnpick">${pick}</span>${touches}
       <span class="who">${esc(lnWho(obs.agent))}</span><span class="sp"></span>${votes}<span class="ago">${esc(lnRel(it.created))}</span></div>
     <div class="mkt">${esc(it.text || "")}</div>
     ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}${moreEv}${variants}</div>${noteBox}
     ${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-    <div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
+    ${failed}<div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
       ${it.intake_pending ? `<span class="lnpending">Context handoff interrupted</span><button class="mka" type="button" data-act="resume-intake">Resume handoff</button>` : `<button class="mka reject" type="button" data-act="reject">Reject</button>
       <button class="mka approve" type="button" data-act="approve">Approve</button>`}
     </div></div></div>`;

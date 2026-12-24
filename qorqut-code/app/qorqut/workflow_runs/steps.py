@@ -30,7 +30,8 @@ from qorqut_operations.application.plans import ref, timestamp
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.tasks.types import TARGET_LIMITS
 
-from qorqut.agents.step_runner import AWAITING, FINISHED, Home, Sides, StepRunner, TASK_WORDS, hand, run_views
+from qorqut.agents.step_runner import (AWAITING, FINISHED, Home, Sides, StepRunner, TASK_WORDS, hand, run_views, skip_warning,
+                                       unknown_outcome)
 from qorqut.management.identity import configured_ordubashy
 
 from . import access, inbox
@@ -180,6 +181,10 @@ class WorkflowRunSteps:
 
     def register(self, write) -> None:
         """Register the four operations through ``write``, the registration helper of ``WorkflowRunOperations``."""
+        def current(name):
+            # A saved answer goes only to a caller who may still take the action, however far the run has got since.
+            return lambda ctx, args, saved, uow: self.caller(name, ctx, args, uow, running=False)
+
         write('workflow_step_done',
               {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
                'note': {'type': 'string', 'maxLength': 1000, 'description': 'What came of the step, in a sentence.'},
@@ -187,24 +192,28 @@ class WorkflowRunSteps:
                                          'JSON.'},
                'evidence': EVIDENCE},
               ('run_id', 'step_id'), lambda ctx, args, options, uow: self.prepare('workflow_step_done', ctx, args, uow),
-              self.apply, external=self.external)
+              self.apply, external=self.external,
+              replay_validator=current('workflow_step_done'))
         write('workflow_step_confirm',
               {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
                'approved': {'type': 'boolean', 'description': 'true finishes the step; false sends it back to the agent.'},
                'feedback': {**TEXT, 'description': 'What is missing, for the agent. Required when approved is false.'}},
               ('run_id', 'step_id', 'approved'), lambda ctx, args, options, uow: self.prepare('workflow_step_confirm', ctx, args, uow),
-              self.apply, external=self.external)
+              self.apply, external=self.external,
+              replay_validator=current('workflow_step_confirm'))
         write('workflow_step_skip',
               {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
                'reason': {**TEXT, 'description': 'Why the step is not needed.'}},
               ('run_id', 'step_id', 'reason'), lambda ctx, args, options, uow: self.prepare('workflow_step_skip', ctx, args, uow),
-              self.apply, external=self.external)
+              self.apply, external=self.external,
+              replay_validator=current('workflow_step_skip'))
         write('workflow_run_supply',
               {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100},
                'arguments': {'type': 'object', 'minProperties': 1, 'maxProperties': 50,
                              'description': 'Each argument name with its value, or with a record {value, note?, confirmed?}.'}},
               ('run_id', 'arguments'), lambda ctx, args, options, uow: self.prepare('workflow_run_supply', ctx, args, uow),
-              self.supply_apply, external=self.supply_external)
+              self.supply_apply, external=self.supply_external,
+              replay_validator=current('workflow_run_supply'))
 
     # -- authority ---------------------------------------------------------------------------------------------------
 
@@ -294,7 +303,7 @@ class WorkflowRunSteps:
                   'finished': answer['plan_finished']}
         if 'notes' in answer:
             result['notes'] = answer['notes']
-        hint = self.hint(uow, run, outcome, following, lead)
+        hint = ' '.join(filter(None, (skip_warning(outcome), self.hint(uow, run, outcome, following, lead))))
         if hint:
             result['hint'] = hint
         return result
@@ -305,11 +314,14 @@ class WorkflowRunSteps:
         if following is None:
             return finish_hint(now, lead=lead)
         step = following['id']
+        if unknown_outcome(outcome):
+            return (f'Step {outcome.checked} is not finished: its check tool may have run, but what came of it is unknown '
+                    f'({outcome.blocked}), so it is not run again. Tell Ordubashy what you know of it; he can skip the step.')
         if outcome.blocked:
-            return (f'Step {step} could not be checked, so it is not finished: the check tool could not give a verdict '
+            return (f'Step {outcome.checked} could not be checked, so it is not finished: the check tool could not give a verdict '
                     f'({outcome.blocked}). Mark the step done again to have it checked again, or ask Ordubashy to skip it.')
         if outcome.verdict:
-            return (f"Step {step} is not finished: its check tool did not pass it. Feedback: "
+            return (f"Step {outcome.checked} is not finished: its check tool did not pass it. Feedback: "
                     f"{outcome.verdict[1] or 'none given'} Fix what it names and mark the step done again.")
         if following.get('awaiting_review'):
             handed = next((attempt['operation_id'] for item in now['steps'] if item['id'] == step

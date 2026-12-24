@@ -27,7 +27,6 @@ const crmConflict = error => /conflict|stale|revision|precondition/i.test(String
 const crmIsCrm = table => table?.table_kind === 'crm';
 const crmValue = value => value == null ? '' : Array.isArray(value) ? value.join(', ') : typeof value === 'object' ? JSON.stringify(value) : String(value);
 const crmStageName = (table, id) => id == null ? '' : (table?.crm_config?.stages || []).find(stage => stage.id === id)?.name || id;
-const crmScopeKey = ref => ref ? `${ref.type}:${ref.project_id ?? 'global'}:${ref.id}` : '';
 const crmActor = actor => !actor ? '' : typeof actor === 'string' ? actor : actor.display_name || actor.name || actor.id || '';
 const crmDate = value => { try { return value ? sjDateTime(value) : ''; } catch (_) { return String(value || ''); } };
 function crmNode(tag, className, text) {
@@ -338,82 +337,4 @@ function crmRecordForm(project, task, onRecorded) {
     } finally { busy = false; form.querySelectorAll('button,input,select,textarea').forEach(node => { node.disabled = false; }); }
   };
   return {el: details, dispose() {}, reset() { form.reset(); error.hidden = true; done.hidden = true; attempt = null; }, dirty: () => [...form.querySelectorAll('input:not([type=hidden]),textarea')].some(node => node.value.trim())};
-}
-
-// ---------------------------------------------------------------- scope-aware existing-record picker
-// Choose existing Tasks (any subtype) from Global or any accessible Project. The held scope defaults to the Table's own and
-// is changed only by the owner's explicit selection: it is never inferred from the current screen. Every selection keeps its
-// full reference {type, id, project_id}.
-function crmScopeChoices() {
-  return [{value: 'global', label: 'Global', project_id: null, slug: null},
-    ...(state.projects || []).filter(b => b && b.slug).map(b => ({value: 'p:' + (b.id || b.project_id), label: typeof workspaceProjectLabel === 'function' ? workspaceProjectLabel(b) : b.name || b.slug, project_id: b.id || b.project_id, slug: b.slug}))];
-}
-function crmChooseRecords({scopeId = null, selected = [], onChange, onRevoke = null}) {
-  const chosen = new Map(selected.map(item => [crmScopeKey(item.ref), item]));
-  const choices = crmScopeChoices();
-  let held = choices.find(choice => choice.project_id === (scopeId ?? null)) || null;   // an unresolvable Table scope is never replaced by Global
-  const dialog = modal({stack: true, title: 'Choose existing records', width: 640,
-    body: `<label>Scope<select class="inp" data-crm-scope aria-label="Records from"></select></label>
-      <input class="inp" data-crm-find aria-label="Find records" placeholder="Find records" autocomplete="off">
-      <div class="work-association-list crm-pick-list" aria-label="Matching records"></div>
-      <h4>Selected</h4><ul class="crm-chosen crm-picked" aria-label="Selected records"></ul>
-      <div class="ferr" role="alert" hidden></div>`,
-    actions: [{label: 'Cancel', onClick: close => close()}, {label: 'Use selected records', primary: true, onClick: close => { onChange([...chosen.values()]); close(); }}],
-    onOpen: el => {
-      const select = el.querySelector('[data-crm-scope]'), find = el.querySelector('[data-crm-find]'), list = el.querySelector('.crm-pick-list');
-      const picked = el.querySelector('.crm-picked'), error = el.querySelector('.ferr');
-      let generation = 0, cursor = null;
-      select.replaceChildren(...(held ? [] : [new Option('Choose a scope', '')]), ...choices.map(choice => new Option(choice.label, choice.value)));
-      select.value = held ? held.value : '';
-      const paintPicked = () => {
-        picked.replaceChildren(...[...chosen.values()].map(item => {
-          const li = crmNode('li', '', `${item.title} · ${taskTypeLabel(item)} · ${item.scope_label}`);
-          const remove = crmButton(`Remove ${item.title} from selection`, 'quiet', 'Remove');
-          remove.onclick = () => { chosen.delete(crmScopeKey(item.ref)); paintPicked(); for (const box of list.querySelectorAll('input[data-key]')) if (box.dataset.key === crmScopeKey(item.ref)) box.checked = false; };
-          li.append(' ', remove); return li;
-        }));
-        if (!chosen.size) picked.replaceChildren(crmNode('li', 'muted', 'Nothing selected yet.'));
-      };
-      const load = async (more = false) => {
-        const own = ++generation, scope = held;
-        if (!scope) { list.replaceChildren(crmNode('p', 'muted', 'Choose a scope to search.')); return; }
-        try {
-          const data = await crmCall(scope.slug, 'tasks_list', {search: find.value, include_closed: true, snooze_filter: 'all', limit: 50, ...(more && cursor ? {cursor} : {})});
-          // The held scope, not the current screen, validates the result.
-          if (!el.isConnected || own !== generation || held !== scope) return;
-          error.hidden = true;
-          if (!more) list.replaceChildren();
-          list.querySelector('.work-association-more')?.remove();
-          const shown = new Set([...list.querySelectorAll('input[data-key]')].map(box => box.dataset.key));
-          for (const task of data.tasks || []) {
-            const ref = {type: 'task', id: task.id, project_id: scope.project_id}, key = crmScopeKey(ref);
-            if (shown.has(key)) continue;
-            shown.add(key);
-            const row = crmNode('label', 'work-association-choice');
-            const box = crmNode('input'); box.type = 'checkbox'; box.dataset.key = key; box.checked = chosen.has(key);
-            box.onchange = () => { if (box.checked) chosen.set(key, {ref, title: task.title || task.id, task_type: task.task_type || 'task', record_type: task.record_type ?? null, scope_label: scope.label}); else chosen.delete(key); paintPicked(); };
-            const text = crmNode('span', '', task.title || task.id);
-            text.append(crmNode('small', '', ` ${taskTypeLabel(task)} · ${scope.label}`));
-            row.append(box, text); list.append(row);
-          }
-          cursor = data.next_cursor || null;
-          if (cursor) { const more = crmButton('More records', 'quiet work-association-more', 'More records'); more.onclick = () => load(true); list.append(more); }
-          if (!list.children.length) list.replaceChildren(crmNode('p', 'muted', 'No matching records.'));
-        } catch (failure) {
-          if (!el.isConnected || own !== generation || held !== scope) return;
-          list.replaceChildren();
-          if (accessLost(failure) || sourceGone(failure)) {
-            // Selections made from a scope that is no longer readable are dropped, titles included, and cannot be submitted.
-            for (const [key, item] of [...chosen]) if ((item.ref.project_id ?? null) === scope.project_id) chosen.delete(key);
-            paintPicked(); try { onRevoke?.(scope.project_id); } catch (_) { /* the parent keeps its own state */ }
-            error.textContent = 'This scope is unavailable. Records chosen from it were removed from the selection.';
-          } else error.textContent = uiFailure(failure, {load: true});
-          error.hidden = false;
-        }
-      };
-      select.onchange = () => { held = choices.find(choice => choice.value === select.value) || null; cursor = null; ++generation; list.replaceChildren(); void load(); };
-      find.oninput = () => { cursor = null; void load(); };
-      paintPicked(); void load();
-    }});
-  return dialog;
 }

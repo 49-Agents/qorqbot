@@ -7,9 +7,10 @@ instead of 0. Whoever started the service starts it again on that code: the nati
 (``tools/distribution/native_launch.py`` ``run_service``), and a service manager does when it is told to treat the code
 as a restart. Qorqbot itself never starts a second copy of the service.
 
-The code is sysexits' ``EX_TEMPFAIL`` (75). The service otherwise exits with 0, 1 (configuration refused) or 3 (never
-started), and the launcher reports a signal as 128 plus its number, so 75 means nothing else to either. Windows' os
-module does not define the sysexits constants, so the same number is used there, where the name is missing.
+The code is sysexits' ``EX_TEMPFAIL`` (75). The service otherwise exits with 0, 1 (configuration refused), 3 (never
+started) or 74 (the disk took no write, ``no_room.py``), and the launcher reports a signal as 128 plus its number, so 75
+means nothing else to either. Windows' os module does not define the sysexits constants, so the same number is used there,
+where the name is missing.
 """
 
 from __future__ import annotations

@@ -18,7 +18,7 @@ _EXPORTS = {
     "DIRECTORY_ACTION": ("directory_layout", "ACTION"), "directory_values": "directory_layout", "layout_hash": "directory_layout",
     "FileApplier": "files", "RegisteredFileTarget": "files", "file_values": "files",
     "LockPaths": "locks",
-    "BoundedWriter": "quiescence", "DatabaseIdentity": "quiescence", "KnownZeroWriters": "quiescence",
+    "BoundedWriter": "quiescence", "DatabaseIdentity": "database", "KnownZeroWriters": "quiescence",
     "QuiescenceProof": "quiescence", "RecoveryBarrierProof": "quiescence", "RecoveryQuiescer": "quiescence",
     "UnprovenStop": "quiescence", "void_stop": "quiescence",
     "ApplyReceipts": "receipts", "IdempotencyReceipts": "receipts",

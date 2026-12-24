@@ -61,3 +61,9 @@
 }
 .agent-workspace-app .agsplit.phone-compact .agpad .agwork-card-foot { flex-wrap:wrap; }
 .agent-workspace-app .agsplit.phone-compact .agpad .agwork-card-foot .tdl { width:auto; padding:0; font-size:11px; }
+
+/* A file open on a phone held sideways: the shortcuts above it step aside so the file gets the height. */
+@media (max-height:500px) {
+  .agent-workspace-app .agsplit.phone-compact .agpad .tbody:has(> .agfocus .agent-file-preview) { padding:4px 12px; }
+  .agent-workspace-app .agsplit.phone-compact .agpad .agfocus:has(.agent-file-preview) > .attention-queue { display:none; }
+}

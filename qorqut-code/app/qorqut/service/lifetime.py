@@ -134,6 +134,8 @@ class ServiceLifetime:
     steps: tuple[ServiceStep, ...]
     stop_order: tuple[str, ...]
     state: LifetimeState
+    # What a start does with the owned instance before the target is validated (undoing a cut-off backup's closure).
+    before: Callable[[], object] = lambda: None
 
     @property
     def running(self):
@@ -188,6 +190,7 @@ class ServiceLifetime:
             state.ownership.acquire()
             started = []
             try:
+                self.before()
                 self._admit()
                 for prepare in self.prepare:
                     prepare()

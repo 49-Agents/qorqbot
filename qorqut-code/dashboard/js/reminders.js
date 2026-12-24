@@ -1,5 +1,5 @@
-// Shared reminders: one API wrapper, one detail view and one editor for the owner strip (Focus and Attention),
-// the Reminders button's upcoming list and the record reader. Mutations carry the fetched revision and occurrence.
+// Shared reminders: one API wrapper, one detail view and one editor for the owner strip (Focus and Attention)
+// and the record reader. Mutations carry the fetched revision and occurrence.
 const REM_STATES = {scheduled: 'Scheduled', due: 'Due', dismissed: 'Dismissed', cancelled: 'Cancelled'};
 const REM_WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const REM_TEXT_MAX = 240;
@@ -704,75 +704,4 @@ const reminderNotifications = (() => {
 if (typeof embeddedAgentPane === 'undefined' || !embeddedAgentPane) {
   reminderNotifications.start();
   onTabBack(() => void reminderNotifications.start(), {focus: false});
-}
-
-// The Reminders button: the owner's upcoming reminders with creation and per-reminder controls.
-function remindersOpenUpcoming(opts = {}) {
-  let rows = [], cursor = null, loading = false, failed = '', host, session, detail, generation = 0;
-  const changed = () => opts.onChange?.();
-  async function load(append = false) {
-    if (loading || !host?.isConnected) return;
-    loading = true; const own = ++generation;
-    if (!append) { cursor = null; rows = []; }
-    failed = ''; paint();
-    try {
-      const data = await remindersOwnerList(['scheduled'], append ? cursor : null, 50);
-      if (own !== generation || !host?.isConnected) return;
-      const next = (data.reminders || []).map(remNormalize);
-      rows = append ? [...new Map([...rows, ...next].map(r => [r.reminder_id, r])).values()] : next;
-      cursor = data.next_cursor || null;
-    } catch (failure) { if (own === generation) failed = uiFailure(failure, {load: true}); }
-    finally { if (own === generation) { loading = false; if (host?.isConnected) paint(); } }
-  }
-  let showingList = true;
-  function paint() {
-    if (!showingList) return;
-    host.replaceChildren();
-    const bar = document.createElement('div'); bar.className = 'rem-toolbar';
-    const add = document.createElement('button'); add.type = 'button'; add.className = 'primary'; add.textContent = 'New reminder';
-    add.onclick = () => { showingList = false; remindersEditor(null, {host, session, onCancel: showList, onSaved: () => { showList(); void load(); changed(); }}); };
-    bar.append(add); host.append(bar);
-    if (failed) {
-      const message = document.createElement('p'); message.className = 'ferr'; message.setAttribute('role', 'alert'); message.textContent = failed;
-      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'quiet'; retry.textContent = 'Retry'; retry.onclick = () => void load();
-      host.append(message, retry);
-    }
-    if (!rows.length) { const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = loading ? 'Loading reminders…' : failed ? '' : 'No upcoming reminders.'; host.append(empty); }
-    const list = document.createElement('div'); list.className = 'rem-list';
-    for (const r of rows) {
-      const row = document.createElement('button'); row.type = 'button'; row.className = 'rem-row';
-      row.setAttribute('aria-label', `${r.text}, ${remFormatTime(r.at, r.recurrence?.timezone)}`);
-      const title = document.createElement('span'); title.className = 'rem-row-text'; title.textContent = r.text;
-      const meta = document.createElement('span'); meta.className = 'rem-row-meta muted';
-      meta.textContent = [remFormatTime(r.next_at || r.at, r.recurrence?.timezone), r.recurrence ? remRecurrenceText(r.recurrence) : '', r.time_critical ? 'Time-critical' : ''].filter(Boolean).join(' · ');
-      row.append(title, meta);
-      row.onclick = () => showDetail(r);
-      list.append(row);
-    }
-    host.append(list);
-    if (cursor) {
-      const more = document.createElement('button'); more.type = 'button'; more.className = 'quiet'; more.textContent = 'More'; more.disabled = loading; more.onclick = () => void load(true);
-      host.append(more);
-    }
-  }
-  function showList() {
-    detail?.dispose(); detail = null; showingList = true;
-    session.setTitle('Reminders'); session.setBeforeLeave(async () => true);
-    paint();
-  }
-  function showDetail(reminder) {
-    showingList = false; session.setTitle('Reminder'); host.replaceChildren();
-    const back = document.createElement('button'); back.type = 'button'; back.className = 'quiet'; back.textContent = 'Back to reminders';
-    back.onclick = () => { if (!detail.isBusy()) { showList(); void load(); } };
-    host.append(back);
-    detail = remindersDetailMount(host, reminder, {onChange: changed, onEdit: (item, editOpts) => {
-      detail.dispose(); detail = null;
-      remindersEditor(item, {...editOpts, host, session, onCancel: () => showDetail(item), onSaved: saved => { changed(); showDetail(saved || item); }});
-    }});
-    session.setBeforeLeave(async () => !detail.isBusy());
-  }
-  return window.focusExpansion.open({title:'Reminders',mount(element, currentSession) {
-    host=element; session=currentSession; paint(); void load();
-    return () => { generation++; detail?.dispose(); host=null; changed(); };
-  }});
 }

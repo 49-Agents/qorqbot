@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 class TimelineDelivery:
     def __init__(self, runtime):
         self.database = runtime.database
+        self.timeline = getattr(runtime, "timeline", None)
 
     def start(self, agent_id, conversation_id, event, last_effective_config_id):
         """The conversation's start hook reported ``event``. A new context (startup, clear, compact, fork) or a recovering
@@ -70,7 +71,7 @@ class TimelineDelivery:
         return levels + chain[::-1] + [({"type": "task", "id": task["id"], "project_id": project}, task["title"])]
 
     @staticmethod
-    def level(uow, agent, conversation, item, title):
+    def level(uow, agent, conversation, item, title, *, timeline=None, ctx=None):
         """``(text, revision or None)``: the level as it is sent now, and the revision to record when it is sent in full."""
         connection = uow.connection
         held = timeline_state.state(connection, item)
@@ -87,7 +88,10 @@ class TimelineDelivery:
         if timeline_state.empty(held):
             # Everything filed here was removed: say so, or the conversation keeps believing what it was told before.
             return f"{timeline_state.heading(held, title)} — nothing holds now (revision {revision})", revision
-        return timeline_state.render(held, title, Timeline.further_reading(item, uow), Timeline.state_names(uow, held)), revision
+        # An agent ID alone cannot distinguish a direct call from a delegation.
+        briefs = timeline.visible_briefs(ctx, item, uow) if timeline and ctx and item["type"] == "task" else []
+        further = Timeline.further_reading(item, uow, briefs=briefs)
+        return timeline_state.render(held, title, further, Timeline.state_names(uow, held)), revision
 
     def record(self, agent, conversation, sent):
         if not conversation or not sent:
@@ -102,13 +106,13 @@ class TimelineDelivery:
                     "DO UPDATE SET revision=excluded.revision, delivered_at=excluded.delivered_at",
                     (agent, conversation, item["type"], item["id"], item["project_id"] or "", revision, now))
 
-    def build(self, agent, conversation, task):
+    def build(self, agent, conversation, task, *, ctx=None):
         """``(lines, sent)``: the text of each level above and including ``task`` and the ``(item, revision)`` pairs sent in
         full, which are what a record must hold. Reads only."""
         sent, lines = [], []
         with self.database.read() as uow:
             for item, title in self.levels(task, uow):
-                text, revision = self.level(uow, agent, conversation, item, title)
+                text, revision = self.level(uow, agent, conversation, item, title, timeline=self.timeline, ctx=ctx)
                 lines.append(text)
                 if revision is not None:
                     sent.append((item, revision))
@@ -123,16 +127,16 @@ class TimelineDelivery:
             logger.exception("Timeline delivery record failed for agent %s", agent)
         return "\n\n".join(lines)
 
-    def chain(self, agent, conversation, task):
+    def chain(self, agent, conversation, task, ctx=None):
         """The text of the levels above and including ``task`` (a Task read's ``{id, project_id, parent_id, title}``)."""
-        lines, sent = self.build(agent, conversation, task)
+        lines, sent = self.build(agent, conversation, task, ctx=ctx)
         return self.deliver(agent, conversation, lines, sent)
 
-    def chain_if_changed(self, agent, conversation, task):
+    def chain_if_changed(self, agent, conversation, task, ctx=None):
         """The chain for a read that came back ``not_modified``: the Task itself is unchanged, but a parent Task or the Project
         may not be. ``None`` when this conversation already holds every level as it is now, so the short result stays
         short; the full chain when the conversation is unknown, as for an ordinary read."""
-        lines, sent = self.build(agent, conversation, task)
+        lines, sent = self.build(agent, conversation, task, ctx=ctx)
         if conversation and not sent:
             return None
         return self.deliver(agent, conversation, lines, sent)

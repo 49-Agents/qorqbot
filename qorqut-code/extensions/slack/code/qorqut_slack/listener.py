@@ -87,7 +87,8 @@ class Listener:
             self._thread.start()
 
     def stop(self, timeout=5) -> None:
-        """Ask the thread to end, close its socket and wait at most ``timeout`` seconds for it."""
+        """Ask the thread to end, close its socket and wait at most ``timeout`` seconds for it. ``TimeoutError`` when it is
+        still alive then: the host counts only a thread that has ended as a stop."""
         self._stop.set()
         with self._lock:
             socket = self._socket
@@ -96,6 +97,8 @@ class Listener:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+            if thread.is_alive():
+                raise TimeoutError("The Slack listener did not stop")
 
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()

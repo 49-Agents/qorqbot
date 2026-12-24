@@ -61,6 +61,7 @@ class Base(unittest.TestCase):
             directory = tempfile.TemporaryDirectory()
             self.addCleanup(directory.cleanup)
             self.rt = runtime(Path(directory.name), self.host)
+            self.addCleanup(self.rt.database.close)      # before the folder goes: Windows keeps an open file
         else:
             self.rt = bare(self.host)
         self.ops = self.rt.operations

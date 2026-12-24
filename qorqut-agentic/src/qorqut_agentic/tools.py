@@ -15,6 +15,7 @@ import json
 import shutil
 import sqlite3
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -89,18 +90,21 @@ class Tools:
         selection: dict[str, Any] | None = None,
         expected_definition_revision: str | None = None,
         expected_code_revision: str | None = None,
+        admit: Callable[[sqlite3.Connection], None] | None = None,
     ) -> dict[str, Any]:
         """Run a tool once. The same ``invocation_id`` always returns the same receipt.
 
         Argument or schema problems raise ``validation_failed`` (nothing ran); a
         missing runtime raises ``runtime_unavailable`` (nothing ran, no receipt).
         Once dispatched, the outcome, including failure, is the receipt's status.
+        ``admit`` is called in the transaction that saves the receipt; what it raises
+        is raised here, and then nothing ran and no receipt exists.
         """
         return {"receipt": self._invoke(ref, arguments, invocation_id, actor, selection,
-                                        expected_definition_revision, expected_code_revision, "invoke")}
+                                        expected_definition_revision, expected_code_revision, "invoke", admit)}
 
     def _invoke(self, ref, arguments, invocation_id, actor, selection, expected_definition, expected_code,
-                purpose) -> dict[str, Any]:
+                purpose, admit=None) -> dict[str, Any]:
         ctx = self.ctx
         check_operation_id(invocation_id, "invocation_id")
         actor = normalize_actor(actor)
@@ -151,6 +155,8 @@ class Tools:
             started = ctx.now()
             try:
                 with ctx.store.transaction() as conn:
+                    if admit is not None:
+                        admit(conn)
                     conn.execute(
                         "INSERT INTO invocations(invocation_id, tool_ref, purpose, actor, request_sha256,"
                         " definition_revision, code_revision, status, effect_state, started_at, runner, limits)"
@@ -318,6 +324,11 @@ class Tools:
         package_id = row["tool_ref"].split("/", 1)[0]
         if chosen.package_ids is not None and package_id not in chosen.package_ids:
             raise UnavailableError("invocation package is not allowed by this selection")
+
+    def recorded(self, conn: sqlite3.Connection, invocation_id: str) -> dict[str, Any] | None:
+        """The receipt as it is stored, read in the caller's transaction, or ``None``."""
+        row = conn.execute("SELECT * FROM invocations WHERE invocation_id = ?", (invocation_id,)).fetchone()
+        return None if row is None else self._receipt(row)
 
     def _fetch(self, invocation_id: str, *, actor=None, selection=None) -> sqlite3.Row | None:
         with self.ctx.store.reader() as conn:

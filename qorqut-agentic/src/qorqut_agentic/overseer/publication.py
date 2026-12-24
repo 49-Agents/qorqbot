@@ -3,11 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from pathlib import Path
+import stat
+import time
+
+from qorqut_system import platform as _platform
 
 from ..errors import AgenticError
 from ..history import GitRunner
 from ..util import check_operation_id
 from .records import canonical
+
+# A Git lock file this old is taken as left behind. Age is no proof: a Git process may hang longer after its host was killed.
+GIT_LOCK_AGE = 600
+GIT_AT_WORK = "Git is still finishing an earlier step. Nothing was changed. Wait 10 minutes, then run this command again."
 
 
 class PublicationExecutor:
@@ -274,6 +284,8 @@ class PublicationExecutor:
         from .runs import admitted_run
         git = GitRunner(self.ctx.git_executable, self.ctx.root, self.ctx.store.scratch_dir / 'git-home')
         base, candidate = execution['integration_base'], execution['candidate_commit']
+        if recovery_operation:
+            self._finish_cut_off_merge(git, base, candidate, files)
         head = git.text(['rev-parse', '--verify', 'HEAD^{commit}']).strip()
         dirty = git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout
         if head == base:
@@ -348,6 +360,101 @@ class PublicationExecutor:
             Changes(self.ctx).scan_locked(dict(EXTERNAL_ATTRIBUTION))
         return result
 
+    @staticmethod
+    def _git_locks(git):
+        """The lock files a fast-forward takes that exist now, as ``{path: what lstat says}``."""
+        folder = Path(git.text(['rev-parse', '--absolute-git-dir']).rstrip('\n'))
+        branch = git.text(['symbolic-ref', '--quiet', 'HEAD'], check=False).strip()
+        found = {}
+        for name in ('index.lock', 'HEAD.lock', *([branch + '.lock'] if branch.startswith('refs/heads/') else [])):
+            try:
+                found[folder / name] = os.lstat(folder / name)
+            except FileNotFoundError:
+                pass
+        return found
+
+    def _finish_cut_off_merge(self, git, base, candidate, files):
+        """Finish a fast-forward that ended inside Git, or refuse it with nothing changed.
+
+        It is finished only when the index and the worktree hold nothing but the old or the new approved version of each
+        file. The steps leave such a state after each of them, so a command that is cut off here can be run again.
+        """
+        def refuse(reason, **details):
+            raise AgenticError(f'active worktree changed before publication: {reason}', code='publication_recovery_required',
+                               details=details)
+
+        def names(raw):
+            return {name for name in raw.decode('utf-8', 'surrogateescape').split('\0') if name}
+
+        def versions(revision):
+            found = {}
+            for record in git.run(['ls-tree', '-r', '-z', revision, '--', *paths]).stdout.split(b'\0'):
+                if record:
+                    meta, _, name = record.partition(b'\t')
+                    mode, _, oid = meta.decode().split(' ')
+                    found[name.decode()] = (mode, oid)
+            return found
+
+        locks = self._git_locks(git)
+        head = git.text(['rev-parse', '--verify', 'HEAD^{commit}']).strip()
+        status = git.run(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']).stdout
+        if head not in (base, candidate) or not (locks or head == base and status):
+            return      # nothing of a cut-off merge is left, or it is not this one's
+        now = time.time()
+        for path, info in locks.items():
+            if not stat.S_ISREG(info.st_mode):
+                refuse('a Git lock is not a plain file', lock=path.name)
+            if now - info.st_mtime < GIT_LOCK_AGE:      # a time in the future is too young as well
+                error = AgenticError('a Git lock file is too young to be taken as left behind', code='publication_recovery_required',
+                                     details={'lock': path.name})
+                error.owner_message = GIT_AT_WORK
+                raise error
+
+        paths = [item['path'] for item in files]
+        other = {entry[3:] for entry in names(status)} - set(paths)
+        if head == base and other:
+            refuse('another file differs', paths=sorted(other)[:20])
+        old, new = versions(base), versions(candidate)
+        modes = _platform.family() != 'windows' and git.text(['config', '--type=bool', '--get', 'core.fileMode'], check=False).strip() != 'false'
+        pending = []
+        for item in files:
+            path, kind = item['path'], self.ctx.tree.kind(item['path'])
+            if kind not in ('file', 'missing'):
+                refuse('a file is of another kind', path=path)
+            content = self.ctx.tree.digest(path).sha256 if kind == 'file' else None
+            runs = kind == 'file' and bool(self.ctx.tree.mode(path) & 0o100)
+            known = [revision for revision, digest in ((old, item['before_sha256']), (new, item['after_sha256']))
+                     if digest == content and (content is None or not modes or runs == (revision[path][0] == '100755'))]
+            if not known:
+                refuse('a file holds neither the old nor the new version', path=path)
+            if new not in known:
+                pending.append((path, content))
+        staged = git.run(['diff-index', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z', head]).stdout
+        fields = staged.decode('utf-8', 'surrogateescape').split('\0')
+        for meta, path in zip(fields[::2], fields[1::2]):
+            _, mode, _, oid, _ = meta.split(' ')
+            if head == base and path not in paths or path in paths and (None if mode == '000000' else (mode, oid)) != new.get(path):
+                refuse('the index holds another version', path=path)
+
+        for path, seen in locks.items():
+            info = os.lstat(path)
+            if (info.st_ino, info.st_mtime_ns, info.st_size) != (seen.st_ino, seen.st_mtime_ns, seen.st_size):
+                refuse('a Git lock changed meanwhile', lock=path.name)
+            os.unlink(path)
+        if head == candidate:
+            return
+        for path, seen in pending:
+            current = self.ctx.tree.digest(path)
+            if (current.sha256 if current is not None else None) != seen:
+                refuse('a file changed meanwhile', path=path)
+            if path in new:
+                self.ctx.tree.write_atomic(path, git.run(['cat-file', 'blob', new[path][1]]).stdout,
+                                           mode=0o755 if new[path][0] == '100755' else 0o644)
+            else:
+                self.ctx.tree.delete(path)
+        git.run(['read-tree', '-m', '-i', candidate])     # the index only, whatever the files are
+        git.run(['update-ref', '-m', 'publication finished by recovery', 'HEAD', candidate, base])
+
     def recovery_status(self, application_id):
         from . import validation as v
         v.uuid(application_id, 'application_id')
@@ -370,6 +477,57 @@ class PublicationExecutor:
             return {'application_id': application_id, 'recovery_required': False,
                     'stage': execution['stage'] if execution else app['phase'], 'execution': execution,
                     'diagnostics': [], 'allowed_actions': []}
+
+    def pending_publications(self):
+        """Every interrupted publication, with whose change it is. Reads only; needs no runtime configuration."""
+        from .runs import admitted_run
+        result = []
+        with self.ctx.store.reader() as conn:
+            rows = conn.execute("""SELECT p.application_id,p.change_id,p.stage,p.file_hashes,p.observed_errors,
+                                          a.delta_id,a.run_id,a.revision
+                                   FROM overseer_publications p JOIN delta_applications a ON a.id=p.application_id
+                                   WHERE p.stage NOT IN ('prepared','merged','complete','superseded')
+                                   ORDER BY p.operation_id""").fetchall()
+            for row in rows:
+                admission = admitted_run(conn, row['run_id'], 'application')
+                files = []
+                for item in json.loads(row['file_hashes']):
+                    kind = self.ctx.tree.kind(item['path'])
+                    current = self.ctx.tree.digest(item['path']).sha256 if kind == 'file' else None
+                    state = ('conflict' if kind not in ('file', 'missing') else
+                             'applied' if current == item['after_sha256'] else
+                             'pending' if current == item['before_sha256'] else 'conflict')
+                    files.append({'path': item['path'], 'action': item['action'], 'state': state, 'current_sha256': current,
+                                  'before_sha256': item['before_sha256'], 'after_sha256': item['after_sha256']})
+                result.append({'change_id': row['change_id'], 'kind': 'overseer_publication',
+                               'actor_id': admission['invocation']['executor']['actor_id'] if admission else None,
+                               'application_id': row['application_id'], 'application_revision': row['revision'],
+                               'delta_id': row['delta_id'], 'stage': row['stage'], 'files': files,
+                               'diagnostics': json.loads(row['observed_errors'])})
+        return result
+
+    def recover_pending(self):
+        """Finish every pending publication through :meth:`recover`; return the finished entries.
+
+        The operation ID comes from the saved change, so a repeated or cut-off call asks ``recover`` for the same
+        operation again.
+        """
+        finished = []
+        for item in self.pending_publications():
+            try:
+                self.recover(item['application_id'], expected_revision=item['application_revision'],
+                             operation_id='offline-recovery:' + item['change_id'])
+            except Exception as exc:
+                done = [entry['change_id'] for entry in finished]
+                error = AgenticError(
+                    f"the interrupted publication {item['change_id']} could not be finished and stays pending: {exc}",
+                    code=getattr(exc, 'code', 'internal_error'),
+                    details={**getattr(exc, 'details', {}), 'application_id': item['application_id'],
+                             'change_id': item['change_id'], 'finished_change_ids': done})
+                error.owner_message = getattr(exc, 'owner_message', None)
+                raise error from exc
+            finished.append(item)
+        return finished
 
     def recover(self, application_id, *, expected_revision, operation_id):
         self._configured()

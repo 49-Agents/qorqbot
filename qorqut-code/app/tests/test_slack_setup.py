@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 
 # The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.

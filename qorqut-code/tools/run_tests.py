@@ -8,9 +8,9 @@ process builds stay warm for all the files it runs. One worker loads its files w
 own loader with the suite folder as the top-level directory (imports work exactly as with
 ``unittest discover``) and runs them in one ``TextTestRunner``.
 
-    python3 qorqut-code/tools/run_tests.py [--suite app|system|tools|distribution|context|ci|dashboard|all]
+    python3 qorqut-code/tools/run_tests.py [--suite app|system|tools|distribution|context|ci|email|telegram|dashboard|all]
         [--jobs N] [--changed [BASE]] [--list] [-k PATTERN] [--serial] [--per-file] [--no-cache] [--python PATH]
-        [--installed]
+        [--installed] [--require-browser]
 
 Options:
   --suite     Which suite to run (default: app). ``all`` runs every suite in turn.
@@ -18,17 +18,25 @@ Options:
   --changed   Only the test files affected by the change under test: ``git diff --name-only
               BASE...HEAD`` plus uncommitted (staged, unstaged and untracked) changes. BASE
               defaults to ``origin/dev`` and may be given as ``--changed BASE``. A changed test
-              file selects itself; a changed first-party module (qorqut, qorqut_operations,
-              qorqut_context, qorqut_agentic, qorqut_system, qorqut_docs_versioning and the
+              file selects itself and, for email and telegram tests that double as helpers, its
+              importers;
+              a changed first-party module (qorqut, qorqut_operations, qorqut_context,
+              qorqut_agentic, qorqut_system, qorqut_docs_versioning, engine_email and the
               built-in extension packages, or a helper module of a suite folder) selects the test
-              files whose static import closure reaches it; other changes map by a small table
+              files whose static import closure reaches it; a changed engine_email module also
+              selects the whole email suite and the host's mail tests, because the host launches
+              the engine by name, not by import; a changed qorqut_telegram module also selects
+              the whole telegram suite, because the host loads the extension's code folder and
+              calls it by name; other changes map by a small table
               (``qorqut-code/dashboard/**`` to the dashboard Node tests, ``qorqut-agentic
               .../resources/defaults/**`` to test files with skill/role/catalog/agentic in their
               name, docs-only and CI configuration to nothing, this runner itself to its own unit
               tests, another suite's test file to nothing for the suites not being run), and any
               change the table does not know selects every file of the suite, because an
               unclassified change must get coverage, not silently skip it (tools/ci/changes.py
-              follows the same rule).
+              follows the same rule). Limit: a changed app test file does not select the other app
+              tests that import it, for example test_mail_engine_arrivals.py, which
+              test_mail_carry_over.py imports.
   --list      Print the selection with reasons and exit without running anything.
   -k PATTERN  Keep only the selected files whose name matches PATTERN (glob or substring,
               case-insensitive). May be repeated.
@@ -43,16 +51,24 @@ Options:
               PYTHON* variable is ignored for their own imports, and no PYTHONPATH comes from
               source_paths(). The inherited environment is otherwise kept: tests that start host
               processes hand it on, and CI sets PYTHONPATH to the tests folder for exactly that.
+  --require-browser
+              Fail the dashboard suite (exit 1) when Playwright with its Chromium or a command-line
+              Chrome is missing or broken, when a case was skipped for lack of a browser, or when no
+              dashboard file was selected. Off by default: without it such cases only skip. It needs
+              --suite dashboard or all, and --list ignores it.
 
-Each worker writes a machine-readable result file (per test: id, outcome, seconds; per file:
+Each worker writes a machine-readable result file (per test: file, id, outcome, seconds; per file:
 seconds) into the run directory under ``~/.cache/qorqut-tests/runs/<UTC timestamp>/``; the parent
-merges them, records per-file seconds back into times.json and prints a summary with the totals,
-the wall time, every failure with its first error line and the slowest files and tests. Exit
-status: 1 when any test failed or errored, 2 on a usage or environment error, else 0.
+merges them and caches positive times for successful files that ran tests. The summary lists the
+totals, wall time, every failure with its first error line and the slowest files and tests. Exit
+status: 1 when a test failed, the run was incomplete or errored, or a suite run without --changed
+and -k has no test file at all; 2 on a usage or environment error, else 0. Live reports are
+provisional until the worker result or TAP totals arrive.
 
 The dashboard suite runs ``node --test --test-concurrency=<jobs>`` on
 qorqut-code/dashboard/tests/*.test.js (or the selection) and reports its failures from the TAP
-stream. The test caches (QORQUT_TEST_NO_TEMPLATE, QORQUT_TEST_NO_DB_TEMPLATE,
+stream. It counts the cases skipped for lack of a browser: those whose skip gives no reason or names
+Playwright, Chromium, Chrome or a browser. The test caches (QORQUT_TEST_NO_TEMPLATE, QORQUT_TEST_NO_DB_TEMPLATE,
 QORQUT_DISABLE_LOAD_CACHE) and every other environment variable are passed to the workers
 unchanged; only the source mode replaces the PYTHON* variables (see --installed above).
 """
@@ -60,12 +76,16 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import deque
+from collections import Counter, deque
 import fnmatch
+import functools
+import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import statistics
 import subprocess
@@ -79,9 +99,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CACHE_HOME = Path.home() / ".cache" / "qorqut-tests"
 TIMES_PATH = CACHE_HOME / "times.json"
 IMPORTS_PATH = CACHE_HOME / "imports.json"
+IMPORTS_FORMAT = 3  # 1 lacked the engine_email package root; 2 did not record the set of scanned files.
 RUNS_DIR = CACHE_HOME / "runs"
 PYCACHE_DIR = CACHE_HOME / "pycache"
-VENV_PYTHON = CACHE_HOME / "venv" / "bin" / "python"
 
 SUITES = {  # suite name -> (test folder relative to the repository root, kind)
     "app": ("qorqut-code/app/tests", "python"),
@@ -90,22 +110,53 @@ SUITES = {  # suite name -> (test folder relative to the repository root, kind)
     "distribution": ("qorqut-code/tools/distribution/tests", "python"),
     "context": ("qorqut-code/qorqut-context/tests", "python"),
     "ci": ("qorqut-code/tools/ci/tests", "python"),
+    "email": ("services/email-engine/tests", "python"),
+    "telegram": ("qorqut-code/extensions/telegram/tests", "python"),
     "dashboard": ("qorqut-code/dashboard/tests", "node"),
 }
-SUITE_ORDER = ("app", "system", "tools", "distribution", "context", "ci", "dashboard")
+SUITE_ORDER = ("app", "system", "tools", "distribution", "context", "ci", "email", "telegram", "dashboard")
 TEST_PATTERN = "test*.py"      # unittest discover's default pattern
 NODE_PATTERN = "*.test.js"
+EMAIL_PACKAGE = "services/email-engine/engine_email"
+# Host tests of the engine's contract. The last two start the whole service, which launches the engine.
+# A host test that starts the whole service with no visible sign of the engine is not found by
+# test_host_test_lists.py.
+EMAIL_HOST_TESTS = ("test_mail_", "test_fastmail_", "test_google_gmail_", "test_google_contract.py",
+                    "test_google_setup.py", "test_extension_contract_parts.py",
+                    "test_server_first_start.py", "test_managed_retire_contract_retired.py")
+TELEGRAM_PACKAGE = "qorqut-code/extensions/telegram/code/qorqut_telegram"
+# Host tests that load the Telegram extension by name while they run, so no import edge reaches them.
+# Observed one file at a time: each of these loads qorqut_telegram during its run, and a Telegram code
+# edit would miss them. A test may load the extension and unload it again, so it need not be present in
+# sys.modules at the end. Same form as EMAIL_HOST_TESTS; tests that only mention the name are not here.
+# A test outside the observed set, or one that loads Telegram only in an isolated child process, would
+# not be found.
+TELEGRAM_HOST_TESTS = ("test_managed_retire_contract_retired.py", "test_retired_storage.py",
+                       "test_server_first_start.py", "test_telegram_carry_over.py",
+                       "test_telegram_history_composition.py", "test_telegram_retained.py",
+                       "test_telegram_tables.py", "test_telegram_tables_migration.py",
+                       "test_trace_records.py")
 AGENTIC_DEFAULTS = "qorqut-agentic/src/qorqut_agentic/resources/defaults/"
 AGENTIC_NAME_WORDS = ("skill", "role", "catalog", "agentic")
 PROGRESS_TAG = "@file "
+CHROME_COMMANDS = ("google-chrome", "chromium", "chromium-browser")  # the names the dashboard tests try
+BROWSER_SKIP = re.compile(r"playwright|chromium|chrome|browser", re.IGNORECASE)
+# The dashboard tests load Playwright and find its browser in this way.
+PLAYWRIGHT_CHECK = """
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright')
+const browser = process.env.CHROME_PATH || chromium.executablePath()
+if (!require('fs').existsSync(browser)) throw Error('no browser at ' + browser)
+"""
 MAX_PRINTED_FAILURES = 50
 
 TOOLS_DIR = Path(__file__).resolve().parent
+CLIENT_GUARD = "qorqut-code/app/tests/no_real_clients.py"  # every python worker loads it first
 RUNNER_FILE = Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
+DASHBOARD_FILE_SECONDS = 300   # the slowest file takes under a minute; a file that never ends must not stop the suite
 
 
-def _load_source_paths():
-    """``source_paths`` from tools/test_env.py.
+def _load_test_env():
+    """Load the shared source and interpreter helpers from tools/test_env.py.
 
     The tools folder goes on sys.path only for this import: workers started with ``-I`` (--installed) do not
     have their script directory there, and the runner's unit tests import this file from another folder.
@@ -114,14 +165,15 @@ def _load_source_paths():
     if added:
         sys.path.insert(0, str(TOOLS_DIR))
     try:
-        from test_env import source_paths as imported
+        import test_env
     finally:
         if added:
             sys.path.remove(str(TOOLS_DIR))
-    return imported
+    return test_env
 
 
-_test_env_source_paths = _load_source_paths()
+_test_env = _load_test_env()
+_test_env_source_paths = _test_env.source_paths
 
 
 class RunnerError(Exception):
@@ -139,11 +191,26 @@ def default_jobs():
     return max(1, min(6, (os.cpu_count() or 2) - 2))
 
 
+def measured_seconds(value):
+    """Accept legacy numeric strings. Use zero for an unknown duration in a file report."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return seconds if seconds > 0 and math.isfinite(seconds) else 0.0
+
+
+def positive_times(times):
+    return {name: seconds for name, value in times.items() if (seconds := measured_seconds(value)) > 0}
+
+
 def load_times():
     try:
         data = json.loads(TIMES_PATH.read_text())
         if isinstance(data, dict) and isinstance(data.get("files"), dict):
-            return {name: float(seconds) for name, seconds in data["files"].items()}
+            return positive_times(data["files"])
     except (OSError, ValueError):
         pass
     return {}
@@ -200,6 +267,7 @@ def closure_roots(repo_root):
         "qorqut_agentic": root / "qorqut-agentic" / "src" / "qorqut_agentic",
         "qorqut_system": root / "qorqut-system" / "src" / "qorqut_system",
         "qorqut_docs_versioning": root / "dependencies" / "document-history" / "src" / "qorqut_docs_versioning",
+        "engine_email": root / EMAIL_PACKAGE,
     }
     extensions = root / "qorqut-code" / "extensions"
     if extensions.is_dir():
@@ -234,7 +302,8 @@ class ImportScan:
     dotted names; the suite folders resolve top-level module names, the way unittest discover
     imports test files and their helper modules. Parsed edges are cached under
     ``~/.cache/qorqut-tests/imports.json`` by each file's mtime and size, so a second run only
-    parses what changed.
+    parses what changed. An added, removed or renamed file can change what an unchanged import
+    resolves to, so the cache counts only for exactly the same set of scanned files.
     """
 
     def __init__(self, repo_root, suite_names, use_cache=True):
@@ -255,7 +324,8 @@ class ImportScan:
                     self._known.add(path.as_posix())
                     self._keys[path] = relpath(path, self.repo)
                     files.append(path)
-        cached = self._load_cache() if use_cache else {}
+        scanned = sorted(self._keys.values())
+        cached = self._load_cache(scanned) if use_cache else {}
         changed = False
         for path in files:
             key = self._keys[path]
@@ -274,10 +344,13 @@ class ImportScan:
             self._save_cache(cached)
 
     @staticmethod
-    def _load_cache():
+    def _load_cache(scanned):
         try:
             data = json.loads(IMPORTS_PATH.read_text())
-            if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            if (isinstance(data, dict) and data.get("format") == IMPORTS_FORMAT
+                    and isinstance(data.get("files"), dict) and sorted(data["files"]) == scanned
+                    and all(isinstance(entry, list) and len(entry) == 3 and isinstance(entry[2], list)
+                            for entry in data["files"].values())):
                 return data["files"]
         except (OSError, ValueError):
             pass
@@ -288,7 +361,7 @@ class ImportScan:
         try:
             CACHE_HOME.mkdir(parents=True, exist_ok=True)
             temporary = IMPORTS_PATH.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"format": 1, "files": files}, sort_keys=True))
+            temporary.write_text(json.dumps({"format": IMPORTS_FORMAT, "files": files}, sort_keys=True))
             temporary.replace(IMPORTS_PATH)
         except OSError:
             pass
@@ -412,9 +485,20 @@ class ImportScan:
         return False
 
 
+@functools.cache
+def _documentation_paths():
+    """Load CI's allowlist only for change selection, independent of the worker import path."""
+    changes = TOOLS_DIR / "ci" / "changes.py"
+    if not changes.is_file():
+        # A standalone copy of the runner cannot safely exclude any documentation.
+        return (), ()
+    rules = runpy.run_path(str(changes))
+    return rules["DOC_FILES"], rules["DOCS"]
+
+
 def is_document(path):
-    """Markdown files and files inside a docs/ folder are documentation, not build input."""
-    return path.endswith(".md") or "/docs/" in path or path.startswith("docs/")
+    files, directories = _documentation_paths()
+    return path in files or path.startswith(directories)
 
 
 def all_suite_files(repo_root):
@@ -426,6 +510,15 @@ def all_suite_files(repo_root):
         except RunnerError:
             continue
     return files
+
+
+def email_consumers(scan, candidates):
+    """The supervisor launches python -m engine_email. Host contracts also use stand-ins."""
+    hosts = ["qorqut-code/app/qorqut/mail_engine/supervisor.py"]
+    hosts.extend(name for name in candidates if name.startswith(SUITES["app"][0] + "/")
+                 and file_name(name).startswith(EMAIL_HOST_TESTS))
+    reached = scan.importers_of(hosts)
+    return [name for name in candidates if name.startswith(SUITES["email"][0] + "/") or name in reached]
 
 
 def select_for_changed(changed, repo_root, suite_names, use_cache=True):
@@ -451,6 +544,9 @@ def select_for_changed(changed, repo_root, suite_names, use_cache=True):
             continue                # documentation and CI configuration are not inputs of any test
         if path in candidate_set:
             select("changed test file", [path])
+            if any(path.startswith(SUITES[name][0] + "/") for name in ("email", "telegram")):
+                # Some test*.py files provide fixtures, with or without tests of their own.
+                select("imports %s" % path, candidate_set & scan.importers_of([path]))
         elif path in other_suites:
             continue                # a test file of a suite this run does not include
         elif path == RUNNER_FILE:
@@ -464,6 +560,15 @@ def select_for_changed(changed, repo_root, suite_names, use_cache=True):
                 continue
             reached = scan.importers_of([key])
             select("imports %s" % path, sorted(name for name in candidates if name in reached))
+            if key.startswith(EMAIL_PACKAGE + "/"):
+                select("email engine change: %s" % path, email_consumers(scan, candidates))
+            if key.startswith(TELEGRAM_PACKAGE + "/"):
+                # The host loads the extension's code folder and calls the package by name, not by import:
+                # the static graph above cannot see every user, so the whole telegram suite runs, and the
+                # app tests observed to load the package are kept even when no import edge reaches them.
+                select("telegram extension change: %s" % path,
+                       [name for name in candidates if name.startswith(SUITES["telegram"][0] + "/")
+                        or file_name(name) in TELEGRAM_HOST_TESTS])
         elif path.startswith("qorqut-code/dashboard/"):
             select("dashboard change",
                    [name for name in candidates if name.startswith(SUITES["dashboard"][0] + "/")])
@@ -499,21 +604,23 @@ def git_changed_paths(base, repo_root=REPO_ROOT):
 
 # --------------------------------------------------------------------------- sharding
 
+def estimated_times(files, times):
+    """Use the selected files' positive median, then the global median, then equal weights."""
+    known = positive_times(times)
+    selected = [known[name] for name in files if name in known]
+    median = statistics.median(selected or known.values()) if known else 1.0
+    return {name: known.get(name, median) for name in files}
+
+
 def plan_shards(files, times, jobs):
     """Spread files over jobs workers: cached seconds, longest first, greedy to the least loaded.
 
-    Files without a cached time get the median of the known times of the selection (or of the
-    whole cache, or 0 when nothing is known). Each worker's files stay in alphabetical order,
-    the order ``unittest discover`` uses.
+    Each worker's files stay in alphabetical order, the order ``unittest discover`` uses.
     """
     if not files:
         return []
     jobs = max(1, min(jobs, len(files)))
-    known = [times[name] for name in files if name in times]
-    if not known and times:
-        known = list(times.values())
-    median = statistics.median(known) if known else 0.0
-    estimate = {name: times.get(name, median) for name in files}
+    estimate = estimated_times(files, times)
     order = sorted(files, key=lambda name: (-estimate[name], name))
     loads = [0.0] * jobs
     groups = [[] for _ in range(jobs)]
@@ -533,6 +640,36 @@ class RecordingResult(unittest.TextTestResult):
         super().__init__(stream, descriptions, verbosity)
         self.records = []
         self._current = None
+        self.pending_files = []
+        self._reported_records = 0
+        self.client_starts = None  # file -> the clients it tried to start
+
+    def _fail_client_starts(self, filename):
+        names = self.client_starts(filename) if self.client_starts else []
+        if not names:
+            return
+        test = _client_start(Path(filename).stem)
+        detail = "tried to start %s while this file ran, or in the set-up of the next file (arguments left out)" % ", ".join(sorted(set(names)))
+        self.failures.append((test, detail + "\n"))
+        self.records.append({"id": test.id(), "outcome": "failed", "seconds": 0.0, "detail": detail})
+
+    def _report_files(self):
+        # The enclosing suite can tear down the last class/module at the start of another
+        # file or at the end of the run. Wait for the next setup/test before closing a file.
+        # Any further files already queued were empty, so only the first gets these records.
+        for record, on_complete in self.pending_files:
+            self._fail_client_starts(record["file"])
+            rows = self.records[self._reported_records:]
+            for row in rows:
+                row["file"] = record["file"]  # Two files may collect the very same test ID.
+            record.update(python_outcomes(rows))
+            self._reported_records = len(self.records)
+            on_complete(record)
+        self.pending_files.clear()
+
+    def stopTestRun(self):
+        self._report_files()
+        super().stopTestRun()
 
     @staticmethod
     def first_line(exc_type, exc_value):
@@ -540,6 +677,7 @@ class RecordingResult(unittest.TextTestResult):
         return text.splitlines()[0] if text else (exc_type.__name__ if exc_type else "error")
 
     def startTest(self, test):
+        self._report_files()
         super().startTest(test)
         self._current = {"id": test.id(), "outcome": "passed", "seconds": 0.0, "detail": None,
                          "_start": time.monotonic()}
@@ -553,12 +691,18 @@ class RecordingResult(unittest.TextTestResult):
 
     def _mark(self, test, outcome, err=None):
         if self._current is not None:
+            # Keep the first failure for this parent. TextTestResult still gets every event
+            # (including later subtests and cleanups) for the full tracebacks in the log.
+            if self._current["outcome"] in ("failed", "error", "unexpected_success"):
+                return
             self._current["outcome"] = outcome
             if err is not None:
                 self._current["detail"] = self.first_line(err[0], err[1])
         else:
             # Class and module level errors never pass through startTest/stopTest.
             identifier = test.id() if hasattr(test, "id") else str(test)
+            if not identifier.startswith(("tearDownClass (", "tearDownModule (")):
+                self._report_files()  # setup failed or skipped before the first test
             detail = self.first_line(err[0], err[1]) if err is not None else None
             self.records.append({"id": identifier, "outcome": outcome, "seconds": 0.0,
                                  "detail": detail})
@@ -591,8 +735,7 @@ class RecordingResult(unittest.TextTestResult):
         super().addSubTest(test, subtest, err)
         if err is not None and self._current is not None and self._current["id"] == test.id():
             outcome = "failed" if issubclass(err[0], test.failureException) else "error"
-            self._current["outcome"] = outcome
-            self._current["detail"] = self.first_line(err[0], err[1])
+            self._mark(test, outcome, err)
 
 
 def worker_streams():
@@ -600,7 +743,7 @@ def worker_streams():
     protocol_fd = os.dup(1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    return os.fdopen(protocol_fd, "w", buffering=1)
+    return os.fdopen(protocol_fd, "w", buffering=1, encoding="utf-8")
 
 
 def load_file_suite(loader, module_name):
@@ -610,6 +753,14 @@ def load_file_suite(loader, module_name):
     except Exception as error:      # a file that fails to load must not take the worker down
         message = RecordingResult.first_line(type(error), error)
         return unittest.TestSuite(), message
+
+
+def python_outcomes(records):
+    """Count each parent once. Fixture records add errors or skips without starting a test."""
+    outcomes = Counter(record["outcome"] for record in records)
+    return {"failures": outcomes["failed"], "errors": outcomes["error"], "skipped": outcomes["skipped"],
+            "expected_failures": outcomes["expected_failure"],
+            "unexpected_successes": outcomes["unexpected_success"]}
 
 
 class TimedFileSuite(unittest.TestSuite):
@@ -624,22 +775,30 @@ class TimedFileSuite(unittest.TestSuite):
     def run(self, result, debug=False):
         started = time.monotonic()
         before_tests = result.testsRun
-        before_records = len(result.records)
         try:
             return super().run(result, debug)
         finally:
-            outcomes = [record["outcome"] for record in result.records[before_records:]]
             self.record = {
                 "file": self.filename,
                 "seconds": round(time.monotonic() - started, 3),
                 "tests": result.testsRun - before_tests,
-                "failures": outcomes.count("failed"),
-                "errors": outcomes.count("error"),
-                "skipped": outcomes.count("skipped"),
-                "expected_failures": outcomes.count("expected_failure"),
-                "unexpected_successes": outcomes.count("unexpected_success"),
             }
-            self.on_complete(self.record)
+            result.pending_files.append((self.record, self.on_complete))
+
+
+def load_client_guard():
+    """Protect this worker from real Claude and Codex clients, before any product module and any test file."""
+    early = sorted(name for name in sys.modules if name.startswith("qorqut") or name.split(".")[0] == "engine_email")
+    if early:
+        raise RunnerError("the client guard comes too late: %s already loaded" % ", ".join(early))
+    path = REPO_ROOT / CLIENT_GUARD
+    if not path.is_file():
+        raise RunnerError("no client guard at %s; tests do not run without it" % CLIENT_GUARD)
+    spec = importlib.util.spec_from_file_location("no_real_clients", path)
+    guard = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = guard  # a test file's own import line finds this one
+    spec.loader.exec_module(guard)
+    return guard
 
 
 def run_worker(plan_path):
@@ -656,6 +815,7 @@ def run_worker(plan_path):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
+    guard = load_client_guard()
     loader = unittest.TestLoader()
     runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=RecordingResult)
     file_records = []
@@ -665,26 +825,53 @@ def run_worker(plan_path):
         protocol.write("%s%s\n" % (PROGRESS_TAG, json.dumps(record)))
 
     file_suites = []
+    started_on_load = {}
     for name in plan["files"]:
         module_name = Path(name).stem
         suite, load_error = load_file_suite(loader, module_name)
         if load_error is not None:
             suite = unittest.TestSuite([_load_failure(module_name, load_error)])
+        started_on_load[name] = guard.attempts()
         file_suites.append(TimedFileSuite(name, suite, file_done))
+
+    def client_starts(name):
+        # A process that outlives its test can write its call later: it then counts for the file running by then.
+        return started_on_load.pop(name, []) + guard.attempts()
+
+    def make_result(*arguments):
+        result = RecordingResult(*arguments)
+        result.client_starts = client_starts
+        return result
+
+    runner.resultclass = make_result
     result = runner.run(unittest.TestSuite(file_suites))
-    totals = {key: sum(record[key] for record in file_records)
-              for key in ("tests", "failures", "errors", "skipped", "expected_failures",
-                          "unexpected_successes")}
     payload = {"format": 1, "worker": plan["worker"], "suite": plan["suite"], "folder": plan["folder"],
-               "files": file_records, "tests": result.records, "totals": totals,
-               "ok": totals["failures"] == 0 and totals["errors"] == 0
-                     and totals["unexpected_successes"] == 0}
+               "files": file_records, "tests": result.records,
+               "totals": {"tests": result.testsRun, **python_outcomes(result.records)},
+               "ok": result.wasSuccessful()}
     result_path = Path(plan["result"])
     temporary = result_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, indent=1))
     temporary.replace(result_path)
     protocol.close()
     return 0
+
+
+class _client_start(unittest.TestCase):
+    """Stands for a test file that tried to start a Claude or Codex client."""
+
+    def __init__(self, module_name):
+        super().__init__("test_client_start")
+        self._module_name = module_name
+
+    def id(self):
+        return "%s (client start)" % self._module_name
+
+    def __str__(self):
+        return self.id()
+
+    def test_client_start(self):
+        raise AssertionError("not run: the runner adds the failure itself")
 
 
 class _load_failure(unittest.TestCase):
@@ -714,6 +901,7 @@ class Progress:
         self.tests = 0
         self.failures = 0
         self.errors = 0
+        self.tap_points = 0
         self.started = time.monotonic()
         self.lock = threading.Lock()
         self._terminal = sys.stderr.isatty()
@@ -721,22 +909,31 @@ class Progress:
         self._last_percent = -10
         self._drawn = False
 
-    def update(self, done=0, tests=0, failures=0, errors=0):
+    def update(self, done=0, tests=0, failures=0, errors=0, tap_points=0):
         with self.lock:
+            self.tap_points += tap_points
             self.done += done
             self.tests += tests
             self.failures += failures
             self.errors += errors
             self._draw()
 
-    def _draw(self):
+    def _draw(self, final=False):
         elapsed = int(time.monotonic() - self.started)
-        line = "%d/%d %s, %d tests, %d failed, %d errors, %ds" % (
-            self.done, self.total, self.label, self.tests, self.failures, self.errors, elapsed)
+        # A worker can send every progress event and still die before saving its result.
+        if not final and self.tap_points:
+            line = "%d/%d %s, %d TAP results received, %ds" % (
+                self.done, self.total, self.label, self.tap_points, elapsed)
+        elif not final and (self.done or self.tests):
+            line = "unconfirmed: %d file reports, %d tests, %d failed, %d errors, %ds" % (
+                self.done, self.tests, self.failures, self.errors, elapsed)
+        else:
+            line = "%d/%d %s, %d tests, %d failed, %d errors, %ds" % (
+                self.done, self.total, self.label, self.tests, self.failures, self.errors, elapsed)
         if not self._terminal:
             # A CI log keeps every line: report every tenth of the files instead of one giant \r line.
             percent = self.done * 100 // self.total if self.total else 100
-            if self.done < self.total and percent < self._last_percent + 10:
+            if not final and percent < self._last_percent + 10:
                 return
             self._last_percent = percent
             sys.stderr.write(line + "\n")
@@ -747,8 +944,14 @@ class Progress:
         self._last_line_length = len(line)
         self._drawn = True
 
-    def close(self):
+    def close(self, merged):
         with self.lock:
+            totals = merged["totals"]
+            self.done = len(merged["files"])
+            self.tests = totals["tests"]
+            self.failures = totals["failures"]
+            self.errors = totals["errors"]
+            self._draw(final=True)
             if self._drawn:
                 sys.stderr.write("\n")
                 sys.stderr.flush()
@@ -761,9 +964,9 @@ class WorkerHandle:
         self.name = name
         self.files = files
         self.progress = progress
-        self.log = open(run_dir / ("worker-%s.log" % name), "w")
+        self.log = open(run_dir / ("worker-%s.log" % name), "w", encoding="utf-8")
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.log,
-                                        env=env, cwd=str(REPO_ROOT), text=True)
+                                        env=env, cwd=str(REPO_ROOT), encoding="utf-8")
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -818,6 +1021,7 @@ def run_suite_files(suite_name, files, jobs, python, cache, installed, run_dir, 
     progress.update()
     env = child_environment(installed, REPO_ROOT)
     results = {}
+    exit_codes = {}
     worker_files = {"%s-%d" % (suite_name, index + 1): group for index, group in enumerate(groups)}
     pending = deque(worker_files.items())
     active = []
@@ -840,6 +1044,7 @@ def run_suite_files(suite_name, files, jobs, python, cache, installed, run_dir, 
             for handle in finished:
                 active.remove(handle)
                 code = handle.harvest()
+                exit_codes[handle.name] = code
                 try:
                     results[handle.name] = json.loads(
                         (run_dir / ("result-%s.json" % handle.name)).read_text())
@@ -857,35 +1062,91 @@ def run_suite_files(suite_name, files, jobs, python, cache, installed, run_dir, 
             except subprocess.TimeoutExpired:
                 handle.process.kill()
         raise
-    progress.close()
-    merged = merge_results(results, worker_files)
+    merged = merge_results(results, worker_files, exit_codes)
+    progress.close(merged)
     merged["wall_seconds"] = time.monotonic() - started
     return merged
 
 
-def merge_results(worker_results, worker_files):
+def run_error(name, detail):
+    return {"id": name, "outcome": "error", "seconds": 0.0, "detail": detail}
+
+
+def minimum_passes(totals):
+    """Legacy counts may include fixture errors and skips without corresponding tests."""
+    return max(0, totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+               - totals["expected_failures"] - totals["unexpected_successes"])
+
+
+def worker_timings(result, planned, reported):
+    """Use only reported files when the worker status and failure counts agree."""
+    # A failed test from a missing file can explain the worker status. It still
+    # earns no credit in the merged results or the timing cache.
+    keys = {"failed": "failures", "error": "errors", "unexpected_success": "unexpected_successes"}
+    failures = Counter((row.get("file"), keys[row["outcome"]])
+                       for row in result["tests"] if row["outcome"] in keys)
+    failed_files = {name for name, _ in failures}
+    if result["ok"] != (not failures) or not failed_files.issubset(planned):
+        return {}
+    totals = result.get("totals") or {}
+    for key in keys.values():
+        if totals.get(key, 0) != sum(failures[name, key] for name in failed_files):
+            return {}
+        if any(record[key] != failures[name, key] for name, record in reported.items()):
+            return {}
+
+    # A fixture skip can increase skipped without increasing testsRun. Older records
+    # have no per-test file names, so only their file counts can establish work.
+    ran = {row.get("file") for row in result["tests"] if row["outcome"] in ("passed", "expected_failure")}
+    return {name: record["seconds"] for name, record in reported.items()
+            if name not in failed_files and record["seconds"] > 0 and record["tests"] > 0
+            and (name in ran or record["tests"] > record["skipped"])}
+
+
+def merge_results(worker_results, worker_files, exit_codes=None):
     """Merge worker result files; a worker that died becomes errors on its unreported files."""
-    files, tests = [], []
+    files, tests, errors = [], [], []
+    timings = {}
+    passed = 0
+    ok = True
     for name in sorted(worker_files):
         result = worker_results.get(name)
-        reported = {record["file"]: record for record in result["files"]} if result else {}
+        code = (exit_codes or {}).get(name)
+        planned = set(worker_files[name])
+        reported = {}
         if result:
-            files.extend(result["files"])
-            tests.extend(result["tests"])
+            ok = ok and result["ok"]
+            reported = {row["file"]: dict(row, seconds=measured_seconds(row.get("seconds")))
+                        for row in result["files"] if row["file"] in planned}
+            files.extend(reported.values())
+            complete = planned == reported.keys()
+            rows = [row for row in result["tests"]
+                    if row.get("file") in reported or (complete and "file" not in row)]
+            tests.extend(rows)
+            passed += sum(row["outcome"] == "passed" for row in rows)
+            if not complete and not any("file" in row for row in result["tests"]):
+                # Older workers have no per-test file names. Only file totals are attributable.
+                passed += sum(minimum_passes(row) for row in reported.values())
+            if code:
+                errors.append(run_error("worker %s" % name, "exited with code %d after writing results" % code))
+            else:
+                timings.update(worker_timings(result, planned, reported))
         for file_name in worker_files[name]:
             if file_name in reported:
                 continue
             message = ("worker %s exited without a result file" % name if result is None
                        else "worker %s left no result for this file" % name)
-            files.append({"file": file_name, "seconds": 0.0, "tests": 1, "failures": 0, "errors": 1,
-                          "skipped": 0, "expected_failures": 0, "unexpected_successes": 0})
-            tests.append({"id": file_name, "outcome": "error", "seconds": 0.0, "detail": message})
+            if result is None and code is not None:
+                message += " (exit code %d)" % code
+            errors.append(run_error(file_name, message))
     totals = {key: sum(record[key] for record in files)
               for key in ("tests", "failures", "errors", "skipped", "expected_failures",
                           "unexpected_successes")}
-    failures = [record for record in tests
-                if record["outcome"] in ("failed", "error", "unexpected_success")]
-    return {"files": files, "tests": tests, "totals": totals, "failures": failures}
+    totals["errors"] += len(errors)
+    failures = errors + [record for record in tests
+                         if record["outcome"] in ("failed", "error", "unexpected_success")]
+    return {"files": files, "tests": tests, "totals": totals, "failures": failures, "timings": timings,
+            "passed": passed, "ok": ok and not failures}
 
 
 # --------------------------------------------------------------------------- dashboard suite
@@ -896,39 +1157,106 @@ def _unquote(text):
     return text.splitlines()[0] if text else ""
 
 
+class _TapScope:
+    """Immediate results at one level of Node's TAP output."""
+
+    def __init__(self, indent):
+        self.indent = indent
+        self.points = 0
+        self.failed = False
+        self.planned = False
+
+
 class TapReader:
     """Reads node --test's TAP stream: failing tests with their first error line, and totals."""
+
+    counts = ("tests", "pass", "fail", "cancelled", "skipped", "todo")
+    cancellation_types = ("cancelledByParent", "testTimeoutFailure", "testAborted")
 
     def __init__(self, progress):
         self.progress = progress
         self.failures = []
+        self.nested_failures = []
+        self.browser_skips = []
         self.totals = {}
+        self._observed = Counter()
+        self._top_level = _TapScope(0)
+        self._scopes = [self._top_level]
+        self._failed_child = False
+        self._file_number = False
+        self._invalid = None
+        self._outcome = None
+        self._yaml_indent = None
         self._failure = None
         self._in_stack = False
 
-    def feed(self, line):
-        stripped = line.rstrip("\n")
-        top_level = not stripped[:1].isspace()
-        if top_level and stripped.startswith("not ok"):
-            name = stripped[6:].strip()
-            name = name.split(" ", 2)[-1] if re.match(r"^\d+ - ", name) else name
-            self._failure = {"id": name, "outcome": "failed", "seconds": 0.0, "detail": None}
-            self.failures.append(self._failure)
-            self._in_stack = False
-            self.progress.update(tests=1, failures=1)
-        elif top_level and stripped.startswith("ok"):
-            self._failure = None
-            self._in_stack = False
-            self.progress.update(tests=1)
-        elif stripped.startswith("# "):
-            field, _, value = stripped[2:].partition(" ")
-            if field in ("tests", "pass", "fail", "skipped", "todo", "cancelled"):
-                try:
-                    self.totals[field] = int(value)
-                except ValueError:
-                    pass
-        elif self._failure is not None:
-            body = stripped.strip()
+    def _point(self, raw, body, indent):
+        # Node prints children and their plan four spaces deeper than the
+        # following parent point. The first point can be several levels deep.
+        scope = self._scopes[-1]
+        self._failed_child = False
+        if self._file_number:
+            self._invalid = "out-of-order TAP results"
+        if indent < scope.indent:
+            if not scope.planned or scope.indent != indent + 4:
+                self._invalid = "missing nested TAP plan or parent result"
+            self._failed_child = self._scopes.pop().failed
+            scope = self._scopes[-1]
+        if scope.planned:
+            self._invalid = "result after TAP plan"
+        if indent > scope.indent:
+            scope = _TapScope(indent)
+            self._scopes.append(scope)
+        scope.points += 1
+        number = re.match(r"(?:not ok|ok) ([0-9]+)(?: |$)", body)
+        if not number or number[1] != str(scope.points):
+            # Node numbers a file that reached --test-timeout by its place among the files. Its failure type confirms it.
+            self._file_number = bool(number) and not indent and re.match(r"not ok [0-9]+ - .*\.test\.js$", body) is not None
+            if not self._file_number:
+                self._invalid = "out-of-order TAP results"
+        directive = re.search(r" # (SKIP|TODO)(?: |$)", body, re.IGNORECASE)
+        if directive:
+            self._outcome = "todo" if directive[1].lower() == "todo" else "skipped"
+        else:
+            self._outcome = "fail" if body.startswith("not ok") else "pass"
+        self._observed[self._outcome] += 1
+        if self._outcome == "skipped":
+            reason = body[directive.end():].strip()
+            if not reason or BROWSER_SKIP.search(reason):
+                name = re.sub(r"^ok \d+ - ", "", body[:directive.start()])
+                self.browser_skips.append("%s — %s" % (name, reason or "no reason given"))
+        self._failure = None
+        self._in_stack = False
+        if self._outcome == "fail":
+            scope.failed = True
+            name = re.sub(r"^\d+ - ", "", body[6:].strip())
+            self._failure = {"id": name, "outcome": "failed", "seconds": 0.0,
+                             "detail": None, "raw": raw}
+            (self.nested_failures if indent else self.failures).append(self._failure)
+        self.progress.update(tap_points=1)
+
+    def _diagnostic(self, body, indent):
+        if indent == self._yaml_indent:
+            key, _, value = body.partition(":")
+            if body == "...":
+                self._yaml_indent = None
+                if (self._failure and self._failure.get("suite")
+                        and self._failure.get("type") == "subtestsFailed" and not self._failed_child):
+                    self._invalid = "failed suite without a failed child"
+            elif key == "type" and _unquote(value.strip()) == "suite" and self._outcome:
+                # Node includes nested tests in the counts, but excludes describe wrappers.
+                self._observed[self._outcome] -= 1
+                self._observed["suites"] += 1
+                self._outcome = None
+                if self._failure:
+                    self._failure["suite"] = True
+            elif key == "failureType" and self._failure:
+                self._failure["type"] = _unquote(value.strip())
+                if self._failure["type"] == "testTimeoutFailure":
+                    self._file_number = False
+                if self._failure["type"] in self.cancellation_types:
+                    self._failure["outcome"] = "error"
+        if self._failure is not None:
             if body.startswith("error:") and self._failure["detail"] is None:
                 value = body.split(":", 1)[1].strip()
                 if value in ("|", "|-", "|+", ">", ">-", ">+"):
@@ -942,6 +1270,112 @@ class TapReader:
                 self._failure["detail"] = body
                 self._in_stack = False
 
+    def feed(self, line):
+        raw = line.rstrip("\r\n")
+        body = raw.strip()
+        indent = len(raw) - len(raw.lstrip())
+        if self._yaml_indent is not None:
+            # Multiline errors may contain literal points, plans or bailouts.
+            self._diagnostic(body, indent)
+            return
+        if raw.startswith("# "):
+            # Console output can look exactly like the final counts.
+            if not self._top_level.planned:
+                return
+            field, _, value = raw[2:].partition(" ")
+            if field in self.counts or field == "suites":
+                try:
+                    if field in self.totals or not re.fullmatch(r"[0-9]+", value):
+                        raise ValueError
+                    self.totals[field] = int(value)
+                except ValueError:
+                    self._invalid = "invalid or duplicate %s count" % field
+                return
+            if field == "duration_ms":
+                return
+        if self._top_level.planned and body:
+            self._invalid = "unexpected output after TAP plan"
+        if body.startswith("Bail out!"):
+            self._invalid = body
+        elif re.match(r"[+-]?[0-9]+\s*\.\.", body):
+            scope = self._scopes[-1]
+            if scope.planned or scope.indent != indent or raw[indent:] != "1..%d" % scope.points:
+                self._invalid = "plan disagrees with TAP results"
+            scope.planned = True
+        elif body == "---" and indent:
+            self._yaml_indent = indent
+        elif re.match(r"^(?:not ok|ok)(?: |$)", body):
+            self._point(raw, body, indent)
+        elif self._failure:
+            self._diagnostic(body, indent)
+
+    def problem(self):
+        """Only a complete terminal report earns credit. Each plan counts its immediate points."""
+        if self._invalid or self._file_number:
+            return self._invalid or "out-of-order TAP results"
+        if not self._top_level.planned:
+            return "missing top-level TAP plan"
+        missing = [key for key in self.counts if key not in self.totals]
+        if missing:
+            return "missing %s" % ", ".join(missing)
+        totals = self.totals
+        if not totals["tests"] or not self._top_level.points:
+            return "no tests reported"
+        if self._yaml_indent is not None:
+            return "unterminated TAP diagnostics"
+        if totals["tests"] != sum(totals[key] for key in self.counts[1:]):
+            return "inconsistent test totals"
+        if (any(totals[key] != self._observed[key] for key in ("pass", "skipped", "todo"))
+                or totals["fail"] + totals["cancelled"] != self._observed["fail"]
+                or ("suites" in totals and totals["suites"] != self._observed["suites"])):
+            return "totals disagree with TAP results"
+        known = Counter(record["outcome"] for record in self.failures + self.nested_failures
+                        if not record.get("suite") and "type" in record)
+        if known["error"] > totals["cancelled"] or known["failed"] > totals["fail"]:
+            return "failure details disagree with cancellation counts"
+        return None
+
+
+def node_error(group, code, log_path, problem, observed):
+    message = "node --test exited with status %d" % code
+    if problem:
+        message = "incomplete TAP (%s), %s" % (problem, message)
+    if not observed:
+        output = log_path.read_text(encoding="utf-8", errors="replace")
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        detail = next((line for line in lines if "error" in line.lower() or "exception" in line.lower()),
+                      lines[0] if lines else "")
+        if detail:
+            message += ": " + detail
+    return run_error(", ".join(group), message)
+
+
+def browser_problems():
+    """One line for each browser tool of the dashboard tests that is missing or broken."""
+    problems = []
+    node = shutil.which("node")
+    if node is None:
+        raise RunnerError("node is not on PATH; the dashboard suite needs it")
+    try:
+        check = subprocess.run([node, "-e", PLAYWRIGHT_CHECK], cwd=str(REPO_ROOT / SUITES["dashboard"][0]),
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        if check.returncode:
+            detail = next((line.strip() for line in check.stderr.splitlines() if re.match(r"\w*Error\b", line)),
+                          "node exited with status %d" % check.returncode)
+            problems.append("Playwright with Chromium is missing or broken: %s" % detail)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        problems.append("Playwright with Chromium is missing or broken: %s" % error)
+    for command in CHROME_COMMANDS:
+        try:
+            if subprocess.run([command, "--version"], capture_output=True, timeout=60).returncode == 0:
+                break
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        problems.append("command-line Chrome is missing or broken: none of %s answers --version"
+                        % ", ".join(CHROME_COMMANDS))
+    return problems
+
 
 def run_dashboard_files(files, jobs, run_dir, serial, per_file):
     """Run the dashboard suite with node --test; failures and totals come from the TAP stream."""
@@ -952,50 +1386,69 @@ def run_dashboard_files(files, jobs, run_dir, serial, per_file):
         groups = [[name] for name in files]
     else:
         groups = [sorted(files)] if files else []
-    results, failures = [], []
+    completed, errors, failures, unconfirmed, browser_skips = [], [], [], [], []
+    totals = Counter()
     started = time.monotonic()
+    progress = Progress(len(files), "files" if len(files) > 1 else "file")
+    progress.update()
     for index, group in enumerate(groups):
-        progress = Progress(len(group), "files" if len(group) > 1 else "file")
-        progress.update()
         reader = TapReader(progress)
         command = [node, "--test", "--test-reporter=tap",
                    "--test-concurrency=%d" % (1 if serial or per_file else jobs)]
+        command.append("--test-timeout=%d" % (DASHBOARD_FILE_SECONDS * 1000))
         command.extend(str(REPO_ROOT / name) for name in group)
-        log = open(run_dir / ("worker-dashboard-%d.log" % (index + 1)), "w")
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log,
-                                   cwd=str(REPO_ROOT), text=True)
-        for line in process.stdout:
-            log.write(line)
-            reader.feed(line)
-        process.stdout.close()
-        code = process.wait()
-        log.close()
-        if code != 0 and not reader.failures:
-            output = (run_dir / ("worker-dashboard-%d.log" % (index + 1))).read_text(errors="replace")
-            lines = [line.strip() for line in output.splitlines() if line.strip()]
-            detail = next((line for line in lines
-                           if "error" in line.lower() or "exception" in line.lower()
-                           or line.startswith("not ok")), None)
-            detail = detail or "node --test exited with status %d%s" % (
-                code, ": " + lines[0] if lines else "")
-            reader.failures.append({"id": "node --test", "outcome": "error", "seconds": 0.0,
-                                    "detail": detail})
-            progress.update(errors=1)
+        log_path = run_dir / ("worker-dashboard-%d.log" % (index + 1))
+        invalid_utf8 = False
+        with open(log_path, "wb", buffering=0) as log, subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=log, cwd=str(REPO_ROOT)) as process:
+            # Binary lines keep split writes together and preserve the original bytes on abort.
+            for data in process.stdout:
+                log.write(data)
+                try:
+                    line = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    invalid_utf8 = True
+                    line = data.decode("utf-8", errors="backslashreplace")
+                reader.feed(line)
+            code = process.wait()
+        if invalid_utf8:
+            raw_path = log_path.with_suffix(".raw")
+            log_path.replace(raw_path)
+            with raw_path.open("rb") as raw, log_path.open("w", encoding="utf-8", newline="") as log:
+                for data in raw:
+                    log.write(data.decode("utf-8", errors="backslashreplace"))
+        browser_skips.extend(reader.browser_skips)
+        observed = reader.failures + reader.nested_failures
+        problem = "invalid UTF-8" if invalid_utf8 else reader.problem()
+        if problem:
+            unconfirmed.extend(observed)
+            errors.append(node_error(group, code, log_path, problem, observed))
+            continue
+
+        totals.update(reader.totals)
+        completed.extend({"file": name, "seconds": 0.0} for name in group)
+        before = len(errors) + len(failures)
+        for record in observed:
+            if record.get("suite"):
+                # A suite may simply repeat its children's failures, or fail in its own hook.
+                if record.get("type") != "subtestsFailed":
+                    detail = "%s (node --test status %d)" % (record["detail"] or "suite failed", code)
+                    errors.append(run_error(record["id"], detail))
+            elif record["outcome"] == "error" or not reader.totals["fail"]:
+                failures.append(run_error(record["id"], "cancelled: %s" % (record["detail"] or "no detail")))
+            else:
+                failures.append(record)
+        if code and len(errors) + len(failures) == before:
+            errors.append(node_error(group, code, log_path, None, observed))
         progress.update(done=len(group))
-        progress.close()
-        results.append({"files": [{"file": name, "seconds": 0.0} for name in group],
-                        "totals": dict(reader.totals), "code": code})
-        failures.extend(reader.failures)
-    totals = {key: sum(result["totals"].get(key, 0) for result in results)
-              for key in ("tests", "pass", "skipped", "todo", "cancelled")}
-    errors = sum(record["outcome"] == "error" for record in failures)
-    test_failures = len(failures) - errors
-    ok = not failures and all(result["code"] == 0 for result in results)
-    return {"files": [record for result in results for record in result["files"]],
-            "totals": {"tests": totals.get("tests", 0), "failures": test_failures, "errors": errors,
-                       "skipped": totals.get("skipped", 0), "expected_failures": 0,
-                       "unexpected_successes": 0},
-            "failures": failures, "ok": ok, "wall_seconds": time.monotonic() - started}
+    merged = {"files": completed, "passed": totals["pass"], "cancelled": totals["cancelled"],
+              "totals": {"tests": totals["tests"], "failures": totals["fail"],
+                         "errors": len(errors) + totals["cancelled"], "skipped": totals["skipped"],
+                         "expected_failures": totals["todo"], "unexpected_successes": 0},
+              "failures": errors + failures, "unconfirmed": unconfirmed, "browser_skips": browser_skips,
+              "ok": not errors and not failures, "wall_seconds": time.monotonic() - started}
+    progress.close(merged)
+    return merged
 
 
 # --------------------------------------------------------------------------- summary
@@ -1011,20 +1464,41 @@ def format_seconds(seconds):
 
 def format_summary(suite_name, merged, wall, jobs, interpreter, run_dir, slowest_tests=()):
     totals = merged["totals"]
+    passed = merged.get("passed")
+    if passed is None:
+        passed = minimum_passes(totals)
     lines = ["suite %s: %d files, %d tests" % (suite_name, len(merged["files"]), totals["tests"]),
              "  passed %d, failed %d, errors %d, skipped %d, expected failures %d, unexpected successes %d"
-             % (totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
-                - totals["expected_failures"] - totals["unexpected_successes"],
-                totals["failures"], totals["errors"], totals["skipped"],
+             % (passed, totals["failures"], totals["errors"], totals["skipped"],
                 totals["expected_failures"], totals["unexpected_successes"]),
              "  wall %s, %d %s, %s" % (format_seconds(wall), jobs, "job" if jobs == 1 else "jobs", interpreter)]
     failures = merged["failures"]
+    if "browser_skips" in merged:
+        lines.append("  skipped for lack of a browser: %d" % len(merged["browser_skips"]))
+    if "browser_problems" in merged:
+        problems = list(merged["browser_problems"])
+        if merged["browser_skips"]:
+            problems.append("%d cases were skipped for lack of a browser:" % len(merged["browser_skips"]))
+            problems.extend("  " + skip for skip in merged["browser_skips"][:MAX_PRINTED_FAILURES])
+        if problems:
+            lines.append("browser requirement NOT met:")
+            lines.extend("  " + problem for problem in problems)
+        else:
+            lines.append("browser requirement met: Playwright and Chrome found, no case skipped for lack of a browser")
+    if merged.get("cancelled"):
+        lines.append("  cancelled %d (included in errors)" % merged["cancelled"])
+    if merged.get("unconfirmed"):
+        lines.append("unconfirmed failures from incomplete TAP:")
+        for record in merged["unconfirmed"][:MAX_PRINTED_FAILURES]:
+            lines.append("  %s — %s" % (record["raw"], record.get("detail") or "no detail"))
     if failures:
         lines.append("failures (%d):" % len(failures))
         for record in failures[:MAX_PRINTED_FAILURES]:
             lines.append("  %s — %s" % (record["id"], record.get("detail") or "no detail"))
         if len(failures) > MAX_PRINTED_FAILURES:
             lines.append("  ... and %d more" % (len(failures) - MAX_PRINTED_FAILURES))
+    elif not merged.get("ok", True):
+        lines.append("worker reported failure without a failing test record")
     else:
         lines.append("no failures")
     slowest_files = sorted(merged["files"], key=lambda record: -record["seconds"])[:15]
@@ -1062,12 +1536,16 @@ def parse_args(argv=None):
     parser.add_argument("--installed", action="store_true",
                         help="the packages are installed in the interpreter's environment: workers run with -I "
                              "and get no checkout PYTHONPATH")
+    parser.add_argument("--require-browser", action="store_true",
+                        help="fail the dashboard suite when a browser tool is missing or a browser case was skipped")
     parser.add_argument("--local", action="store_true",
                         help="run on this machine even when ~/.config/qorqut-tests/remote.json names a test machine")
     parser.add_argument("--_worker", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.serial and args.per_file:
         parser.error("--serial and --per-file are mutually exclusive")
+    if args.require_browser and args.suite not in ("dashboard", "all"):
+        parser.error("--require-browser needs --suite dashboard or all")
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be at least 1")
     if args.jobs is None:
@@ -1080,8 +1558,9 @@ def resolve_python(args):
         return args.python
     if os.environ.get("QORQUT_TEST_PYTHON"):
         return os.environ["QORQUT_TEST_PYTHON"]
-    if VENV_PYTHON.is_file():
-        return str(VENV_PYTHON)
+    python = _test_env.venv_python(_test_env.default_venv())
+    if python.is_file():
+        return str(python)
     return sys.executable
 
 
@@ -1122,15 +1601,27 @@ def _run(args):
         selection = select_for_changed(git_changed_paths(args.changed), REPO_ROOT, suite_names)
     else:
         selection = {}
+        empty = []
         for name in suite_names:
-            for file_name in suite_files(name, REPO_ROOT):
-                selection[file_name] = None
+            folder = SUITES[name][0]
+            whole = not args.patterns and not args.list
+            files = [] if whole and not (REPO_ROOT / folder).is_dir() else suite_files(name, REPO_ROOT)
+            if whole and not files:
+                empty.append("run_tests: suite %s has no test file in %s" % (name, folder))
+            selection.update(dict.fromkeys(files))
+        if empty:
+            print("\n".join(empty), file=sys.stderr)
+            return 1
     selection = dict(sorted(keep_matching(selection, args.patterns).items()))
     if args.list:
         return list_selection(selection, suite_names, args.changed)
+    failed = 0
+    if args.require_browser and not any(name.startswith(SUITES["dashboard"][0] + "/") for name in selection):
+        print("run_tests: browser requirement NOT met: no dashboard test file selected", file=sys.stderr)
+        failed = 1
     if not selection:
         print("no test files selected; nothing to run")
-        return 0
+        return failed
 
     run_dir = RUNS_DIR / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-%d" % os.getpid())
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1140,21 +1631,24 @@ def _run(args):
         PYCACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     times = load_times()
-    failed = 0
     summaries = []
     for suite_name in suite_names:
         files = [name for name in selection if name.startswith(SUITES[suite_name][0] + "/")]
         if not files:
             continue
         if SUITES[suite_name][1] == "node":
+            problems = browser_problems() if args.require_browser else None
             merged = run_dashboard_files(files, args.jobs, run_dir, args.serial, args.per_file)
+            if problems is not None:
+                merged["browser_problems"] = problems
+                if problems or merged["browser_skips"]:
+                    failed = 1
             slowest = ()
         else:
             merged = run_suite_files(suite_name, files, args.jobs, python, cache, args.installed,
                                      run_dir, args.serial, args.per_file)
             slowest = merged["tests"]
-            for record in merged["files"]:
-                times[record["file"]] = record["seconds"]
+            times.update(merged["timings"])
             save_times(times)
         wall = merged.get("wall_seconds", sum(record["seconds"] for record in merged["files"]))
         interpreter = ("node --test" if SUITES[suite_name][1] == "node"
@@ -1166,7 +1660,7 @@ def _run(args):
         if (not merged.get("ok", True) or merged["totals"]["failures"] or merged["totals"]["errors"]
                 or merged["totals"]["unexpected_successes"]):
             failed = 1
-    (run_dir / "summary.txt").write_text("\n\n".join(summaries) + "\n")
+    (run_dir / "summary.txt").write_text("\n\n".join(summaries) + "\n", encoding="utf-8")
     (run_dir / "run.json").write_text(json.dumps(
         {"format": 1, "suite": args.suite, "base": args.changed, "python": python, "jobs": args.jobs,
          "installed": args.installed, "selection": selection}, indent=1))
@@ -1174,4 +1668,7 @@ def _run(args):
 
 
 if __name__ == "__main__":
+    # The CLI emits summaries on stdout and workers send test output to stderr.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())

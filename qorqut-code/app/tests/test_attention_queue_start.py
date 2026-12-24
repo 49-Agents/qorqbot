@@ -1,6 +1,7 @@
 """The service's real start registers the tables the owner's attention tags follow, so the first request already has them."""
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 import qorqut.attention_queue as attention_queue
 import qorqut.reply_notifications as reply_notifications
 

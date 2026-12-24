@@ -16,6 +16,10 @@ import time
 from types import SimpleNamespace as NS
 import unittest
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.contracts import DomainError
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import SetupStart, SetupStatus

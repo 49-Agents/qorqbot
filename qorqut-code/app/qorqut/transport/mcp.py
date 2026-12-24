@@ -957,7 +957,7 @@ class MCPTransport:
                         # A not_modified re-read gets the chain only when some level changed for this conversation.
                         send = delivery.chain_if_changed if presented["data"].get("not_modified") else delivery.chain
                         chain = await anyio.to_thread.run_sync(send, actor.principal.id,
-                            conversation_id(request.request.headers, request.meta), task)
+                            conversation_id(request.request.headers, request.meta), task, context)
                         if chain is not None:
                             presented = {**presented, "data": {**presented["data"], "timeline": chain}}
                 except Exception:

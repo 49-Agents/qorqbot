@@ -15,6 +15,7 @@ import time
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_connections, extension_contract as contract, extension_registry as registry
 from qorqut.agentic.installation import IDENTITY
 from qorqut.agents.resolver import contract_tools_in_effect

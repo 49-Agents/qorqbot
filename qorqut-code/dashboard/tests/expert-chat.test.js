@@ -4,6 +4,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {openChatInput} = require('./chat-input');
 const vm = require('node:vm');
 let chromium;
 try { ({chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright')); } catch (_) { /* Browser checks are optional. */ }
@@ -390,6 +391,7 @@ test('a session’s chat replaces Ordubashy’s on the left, sends with its key,
     // A send carries a key of its own and shows at once, with the box emptied; a lost answer leaves it "Not sent" with
     // Resend, which goes again with that same key and text.
     await page.evaluate(() => { window.failSends = 1; });
+    await openChatInput(page, '.xchat');
     await page.locator('.xchat .gchat-composer textarea').fill('Plan the quarter');
     await page.locator('.xchat .gchat-composer textarea').press('Enter');
     await page.waitForFunction(() => requests.some(([method, url]) => method === 'POST' && url === '/root/expert-agents/sessions/s1/chat/messages'));
@@ -456,6 +458,7 @@ test('another session’s chat replaces the one shown, and Stop, an attachment a
     await page.locator('.xchat').waitFor();
     await page.setInputFiles('.xchat .gchat-composer input[type="file"]', {name: 'notes.md', mimeType: 'text/markdown', buffer: Buffer.from('# Notes')});
     await page.locator('.xchat .gchat-file-card').waitFor();
+    await openChatInput(page, '.xchat');
     await page.locator('.xchat .gchat-composer textarea').fill('Read this');
     await page.locator('.xchat .gchat-composer textarea').press('Enter');
     await page.waitForFunction(() => requests.some(([method, url]) => method === 'POST' && url === '/root/expert-agents/sessions/s1/chat/attachments'));

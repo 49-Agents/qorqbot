@@ -39,7 +39,23 @@ class RetiredFactoryTests(unittest.TestCase):
             path.write_text(json.dumps({"extensions": entries}))
             return installed_selection(extensions_configuration(path))
 
+    def add_treg_code(self):
+        """Put the code folder of this checkout's treg extension on the import path until the test ends."""
+        path = list(sys.path)
+        modules = {name: module for name, module in sys.modules.items() if name.split(".")[0] == "qorqut_treg"}
+
+        def restore():
+            sys.path[:] = path
+            for name in [name for name in sys.modules if name.split(".")[0] == "qorqut_treg"]:
+                del sys.modules[name]
+            sys.modules.update(modules)
+        self.addCleanup(restore)
+        for name in modules:
+            del sys.modules[name]
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
+
     def test_an_old_entry_is_read_as_the_google_factory(self):
+        self.add_treg_code()
         self.assertEqual(validate_entries([OLD]), (("qorqut_google.extension", "create", {}),))
         selection = self.selected([OLD, TREG])
         self.assertEqual([extension.id for extension in selection.extensions].count("google"), 1)

@@ -117,9 +117,18 @@ function wireGlobalAgentNavOverlay(root) {
   // While the walkthrough points at something in the menu (globalAgentNavHold), leaving it does not close it.
   const close=()=>{clearTimeout(closeTimer);if(nav.dataset.held!==undefined)return;if(nav.matches(':popover-open'))nav.hidePopover();trigger.setAttribute('aria-expanded','false');};
   let keyboard=false;
+  // When Escape closes the menu over a resting pointer, the browser reports that pointer as entering the trigger below.
+  // Only a pointer that moved opens the menu.
+  let resting='';
+  const place=event=>event.clientX+' '+event.clientY;
   for(const host of [trigger,nav,timeline.panel]) {
-    host.onpointerenter=event=>{if(event.pointerType!=='touch'){keyboard=false;open();}};
-    host.onpointerleave=event=>{if(event.pointerType!=='touch' && !inside(event.relatedTarget)){clearTimeout(closeTimer);closeTimer=setTimeout(close,400);}};
+    host.onpointermove=event=>{resting=place(event);};
+    host.onpointerenter=event=>{
+      if(event.pointerType==='touch')return;
+      const moved=place(event)!==resting;resting=place(event);
+      if(moved || nav.matches(':popover-open')){keyboard=false;open();}
+    };
+    host.onpointerleave=event=>{if(event.pointerType!=='touch' && !inside(event.relatedTarget)){resting='';clearTimeout(closeTimer);closeTimer=setTimeout(close,400);}};
     host.addEventListener('focusout',event=>{if(keyboard && !inside(event.relatedTarget))close();});
     host.onkeydown=event=>{
       keyboard=true;

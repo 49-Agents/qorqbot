@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, Principal, new_id
 
 from qorqut.agents.activity import AgentActivity

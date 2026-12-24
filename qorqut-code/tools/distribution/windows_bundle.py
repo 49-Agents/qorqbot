@@ -9,6 +9,8 @@ import re
 import tarfile
 import zipfile
 
+import guides
+
 
 def add_edge(package, runtime_tar, playwright, helper_source):
     root = 'qorqbot/runtime/src/qorqut-code/app/tools/edge/'
@@ -56,7 +58,6 @@ def build(archive, expected, output, playwright=None, helper_source=None):
     if bool(playwright) != bool(helper_source):
         raise ValueError('The Edge package requires both Playwright and the bundled WhatsApp helper source')
     guide_name = 'WINDOWS-EDGE.md' if playwright else 'WINDOWS.md'
-    guide = Path(__file__).resolve().parents[2] / 'docs/distribution' / guide_name
     record = {'format': 1, 'platform': 'Windows 11 x64 + user-installed WSL2 Ubuntu 24.04',
               'linux_archive': archive.name, 'linux_sha256': actual, 'version': payload['version'],
               'windows_host_tested': False, 'installs_wsl': False, 'bundles_vm_image': False}
@@ -68,7 +69,9 @@ def build(archive, expected, output, playwright=None, helper_source=None):
                     with tarfile.open(archive) as tar:
                         record['edge'] = add_edge(package, tar, playwright, helper_source)
                 package.write(archive, archive.name)
-                package.writestr('README.txt', guide.read_text(encoding='utf-8').replace('qorqbot-VERSION-ubuntu24-x86_64.tar.gz', archive.name).replace('Qorqbot VERSION', 'Qorqbot ' + payload['version']))
+                package.writestr('README.txt', guides.package_guide(guide_name, 'BACKUP-AND-RESTORE.txt, beside this file').replace(
+                    'qorqbot-VERSION-ubuntu24-x86_64.tar.gz', archive.name).replace('Qorqbot VERSION', 'Qorqbot ' + payload['version']))
+                package.writestr('BACKUP-AND-RESTORE.txt', guides.backup_guide())
                 package.writestr('SHA256SUMS', actual + '  ' + archive.name + '\n')
                 package.writestr('PACKAGE.json', json.dumps(record, indent=2) + '\n')
         except BaseException:

@@ -1,6 +1,5 @@
 """What an agent is told when its session cannot open on its client (``native_chat/client_state.py``) and how the manager refuses
 before anything starts. No client is started: the status of each client is supplied."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import json
 import unittest

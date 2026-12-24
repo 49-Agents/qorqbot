@@ -4,7 +4,6 @@ because of them, and the owner-only routes ``GET/POST /api/root/agents/<id>/chat
 Nothing here starts a host or a CLI. The routes run through the real ``HTTPAPI`` dispatch and the real ``native_chat.http.route``
 with a stand-in for the Chat facade (as ``test_managed_http.py`` does); without the service extras they are skipped.
 """
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import json
@@ -30,6 +29,7 @@ except ImportError:  # the service extras are not installed
 
 from qorqut.managed_runtime import clients, models, options
 from qorqut.managed_runtime import manager as hosts
+from qorqut.native_chat.session_work import SessionWork
 
 import test_managed_manager as base
 
@@ -638,6 +638,7 @@ class FakeChat:
             yield SimpleNamespace()
         self.database = SimpleNamespace(read=read)
         self.paths = paths
+        self.session_work = SessionWork()
 
     def _target(self, uow, principal_id, agent_id):
         if principal_id != OWNER or not self.owner_ok:

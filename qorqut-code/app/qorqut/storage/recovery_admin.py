@@ -157,6 +157,31 @@ class RecoveryAdminConfig:
             raise DomainError("invalid_configuration", "Recovery administration configuration is invalid")
 
 
+def configured_store(database, config: RecoveryAdminConfig, *, extensions) -> FullRecoveryStore:
+    return FullRecoveryStore(
+        database, config.paths, extensions=extensions, repository=config.repository,
+        password_file=config.password_file, authority_staging=config.authority_staging,
+        restic=ResticBinary(config.restic_executable, config.restic_sha256),
+        initialize_repository=config.initialize_repository,
+        command_timeout_seconds=config.command_timeout_seconds,
+    )
+
+
+def stored_generations(store: FullRecoveryStore) -> list[dict[str, str]]:
+    """The full backups of this installation in the repository, the newest first."""
+    rows = []
+    for snapshot in store.restic.snapshots():
+        if not isinstance(snapshot, dict):
+            continue
+        generation = next((tag.removeprefix("qorqut-generation:") for tag in snapshot.get("tags", [])
+                           if isinstance(tag, str) and tag.startswith("qorqut-generation:")), None)
+        if generation is None or not isinstance(snapshot.get("short_id"), str):
+            continue
+        rows.append({"generation_id": generation, "snapshot_id": snapshot["short_id"],
+                     "created_at": snapshot.get("time", "") if isinstance(snapshot.get("time", ""), str) else ""})
+    return sorted(rows, key=lambda row: (row["created_at"], row["generation_id"]), reverse=True)
+
+
 class RecoveryAdministration:
     """Single-process local UDS server for create, verify, and list only.
 
@@ -189,13 +214,7 @@ class RecoveryAdministration:
             yield descriptor
 
     def _build_store(self) -> FullRecoveryStore:
-        return FullRecoveryStore(
-            self.database, self.config.paths, extensions=self.extensions, repository=self.config.repository,
-            password_file=self.config.password_file, authority_staging=self.config.authority_staging,
-            restic=ResticBinary(self.config.restic_executable, self.config.restic_sha256),
-            initialize_repository=self.config.initialize_repository,
-            command_timeout_seconds=self.config.command_timeout_seconds,
-        )
+        return configured_store(self.database, self.config, extensions=self.extensions)
 
     def start(self) -> None:
         require_descriptor_socket_paths()
@@ -303,24 +322,11 @@ class RecoveryAdministration:
     def _projection(result: dict[str, Any]) -> dict[str, str]:
         return {key: result[key] for key in ("generation_id", "snapshot_id", "created_at", "state") if isinstance(result.get(key), str)}
 
-    def _list(self) -> list[dict[str, str]]:
-        assert self._store is not None
-        rows = []
-        for snapshot in self._store.restic.snapshots():
-            if not isinstance(snapshot, dict):
-                continue
-            generation = next((tag.removeprefix("qorqut-generation:") for tag in snapshot.get("tags", [])
-                               if isinstance(tag, str) and tag.startswith("qorqut-generation:")), None)
-            if generation is None or not isinstance(snapshot.get("short_id"), str):
-                continue
-            rows.append({"generation_id": generation, "snapshot_id": snapshot["short_id"],
-                         "created_at": snapshot.get("time", "") if isinstance(snapshot.get("time", ""), str) else ""})
-        return sorted(rows, key=lambda row: (row["created_at"], row["generation_id"]), reverse=True)
-
     def _dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         action = request.get("action")
         if action == "list" and set(request) == {"action"}:
-            return {"snapshots": self._list()}
+            assert self._store is not None
+            return {"snapshots": stored_generations(self._store)}
         if action not in {"create", "verify"} or set(request) != {"action", "generation_id"}:
             raise DomainError("validation_error", "Invalid recovery administration request")
         generation = _uuid(request["generation_id"])
@@ -393,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=instruction_text('recovery-admin-local-encrypted-recovery-administration-client'))
     add_instance_arguments(parser)
     parser.add_argument("--config", required=True, help="private host recovery-admin JSON")
-    parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--timeout", type=float, help="seconds to wait for the answer; by default long enough for the action")
     commands = parser.add_subparsers(dest="action", required=True)
     for name in ("create", "verify"):
         command = commands.add_parser(name)
@@ -404,8 +410,11 @@ def main(argv: list[str] | None = None) -> int:
     request: dict[str, Any] = {"action": args.action}
     if args.action in {"create", "verify"}:
         request["generation_id"] = args.generation_id
-    print(json.dumps(client_request(config, request, timeout=args.timeout), sort_keys=True))
-    return 0
+    # A backup or a check runs at most twelve restic commands, and each has the configured limit.
+    timeout = args.timeout or (30.0 if args.action == "list" else 12.0 * config.command_timeout_seconds)
+    answer = client_request(config, request, timeout=timeout)
+    print(json.dumps(answer, sort_keys=True))
+    return 0 if answer["ok"] else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

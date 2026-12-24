@@ -5,6 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 import qorqut.attention_queue as attention_queue
 import qorqut.reply_notifications as reply_notifications
 from qorqut.extensions import NO_EXTENSIONS

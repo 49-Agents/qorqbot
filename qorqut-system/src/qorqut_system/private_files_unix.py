@@ -318,6 +318,12 @@ def set_private(target, *, mode=FILE_MODE):
         os.fchmod(_descriptor(target), mode)
 
 
+def reopen_folder(path):
+    """Give the owner of a closed folder all rights on it again, and nobody else any, so that it can be moved, emptied or
+    removed. A link is followed, so the caller looks first."""
+    os.chmod(path, DIRECTORY_MODE)
+
+
 @contextmanager
 def private_umask(mode=0o077):
     """Make everything created inside the block private, whatever the caller's own mask is.
@@ -490,6 +496,26 @@ def open_child_folder(folder, name, *, create=False, mode=DIRECTORY_MODE, sync=T
 def make_folder_path(path, *, mode=DIRECTORY_MODE, parents=False):
     """Make the folder at ``path`` when it is missing, with the mode the caller asked for and no other step."""
     Path(path).mkdir(mode=mode, parents=parents, exist_ok=True)
+
+
+def make_private_folders(path):
+    """Make ``path`` and every missing folder above it, each private.
+
+    Only a folder that this call makes gets rights: one that is there keeps its own, also one that another process made
+    in the same moment. A link in the path is followed, as ``Path.mkdir`` follows it."""
+    missing = []
+    for folder in (Path(path), *Path(path).parents):
+        if folder.is_dir():
+            break
+        missing.append(folder)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder, DIRECTORY_MODE)
+        except FileExistsError:
+            if not folder.is_dir():
+                raise
+            continue
+        os.chmod(folder, DIRECTORY_MODE)  # an unusual umask may take the owner's own rights
 
 
 def make_folder(folder, name, *, mode=DIRECTORY_MODE):

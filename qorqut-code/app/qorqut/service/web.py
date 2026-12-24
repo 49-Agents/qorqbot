@@ -242,7 +242,11 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     @asynccontextmanager
     async def lifespan(app):
         if manage_lifecycle:
-            await anyio.to_thread.run_sync(runtime.start)
+            try:
+                await anyio.to_thread.run_sync(runtime.start)
+            except Exception as error:
+                app.state.start_error = error       # for the exit code; the server itself only says that it did not start
+                raise
         try:
             async with AsyncExitStack() as stack:
                 await stack.enter_async_context(mcp.manager.run())

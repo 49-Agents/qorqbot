@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from qorqut_operations.contracts import canonical_bytes, canonical_hash
+from qorqut_operations.crm import TABLES as CRM_TABLES
 from qorqut_operations.storage.files import RegisteredFileTarget
 from qorqut_operations.projects.links import TABLES as PROJECT_LINK_TABLES
 from qorqut_operations.storage.specs import CORE_TABLES
@@ -18,12 +19,13 @@ from qorqut.composition.locations import project_root
 # Every table exists in a target store: the version-gated skips of the migrated v1 databases are gone.
 # The engine's operational-record tables (Tasks, threads, tags, Actions, the Context queue) are specified by their owners.
 TABLES = {**CORE_TABLES, **TABLE_SPECS, **PROJECT_LINK_TABLES,
+          "crm_entries": CRM_TABLES["crm_entries"],
           **{name: spec for part in record_contributions() for name, spec in part.tables.items()}}
 EXPORT_VERSION = 1
 # ``crm_entries`` (a CRM Table's memberships and local cells) joins the table stores. ``crm_activity_events`` - recorded email
 # and message observations - is deliberately absent from every broad export: external bodies stay in the database and in the
 # separately protected history, never in these Git projections.
-PROJECT_TABLES = ("relationships", "context_reviews", "context_review_states", "context_entities", "data_tables", "data_rows", "crm_entries", "table_versions", "project_configs", "agent_profiles", "tasks", "thread_messages", "item_tags",
+PROJECT_TABLES = ("relationships", "context_reviews", "context_review_states", "context_entities", "data_tables", "data_rows", "crm_entries", "table_versions", "project_configs", "tasks", "thread_messages", "item_tags",
     "documents", "action_logs", "action_revisions",
     "learning_candidates", "learning_decisions", "learning_history", "learning_runs",
     "routines", "routine_runs",
@@ -103,13 +105,15 @@ def build_exports(snapshot, paths):
         connection.close()
     hashes = {name: hashlib.sha256(body).hexdigest() for name, body in sorted(files.items())}
     fingerprint = canonical_hash(hashes)
-    directories = {str(Path(name).parent) for name in files}
+    # Manifest keys use the same slash-separated bundle paths as the projections on every host.
+    directories = {Path(name).parent.as_posix() for name in files}
     for directory in sorted(directories):
-        owned = {name.rsplit("/", 1)[1]: count for name, count in counts.items() if str(Path(name).parent) == directory}
+        owned = {name.rsplit("/", 1)[1]: count for name, count in counts.items()
+                 if Path(name).parent.as_posix() == directory}
         files[directory + "/manifest.json"] = canonical_bytes({"schema_version": EXPORT_VERSION, "generated": True,
             "authority": "sqlite", "notice": PROJECTION_NOTICE, "record_counts": owned,
             "content_hashes": {name.rsplit("/", 1)[1]: hashes[name] for name in sorted(hashes)
-                               if str(Path(name).parent) == directory}}) + b"\n"
+                               if Path(name).parent.as_posix() == directory}}) + b"\n"
     return ExportBundle(files, counts, fingerprint)
 
 

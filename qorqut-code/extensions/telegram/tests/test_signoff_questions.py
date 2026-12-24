@@ -3,6 +3,11 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+import sys
+from pathlib import Path
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.signoffs.inputs import validate_form
 from qorqut_telegram.signoffs import SignoffBridge, form_of
 

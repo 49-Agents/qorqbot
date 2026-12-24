@@ -4,6 +4,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {openChatInput} = require('./chat-input');
 let chromium;
 try { ({chromium} = require('playwright')); } catch (_) { /* Optional local browser. */ }
 const executable = process.env.CHROME_PATH || chromium?.executablePath();
@@ -52,6 +53,7 @@ test('a Task thread takes over the Chat area and "Chat" brings the main chat bac
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
     const {page, errors} = await fixture(browser);
+    await openChatInput(page);
     await page.locator('.gchat-composer textarea').fill('Unsent main draft');
     assert.equal(await page.evaluate(() => openThread('pricing')), true);
     assert.deepEqual(await takeover(page), {kind: 'paired', title: 'pricing', body: 'pricing body', chat: false});

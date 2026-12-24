@@ -50,7 +50,8 @@ def build(runtime_parts, *, endpoint=None) -> ExpertHttp:
         startup_context=lambda class_def: startup.startup_text(runtime_parts.application, runtime_parts.resolver),
         defaults=defaults,
     )
-    return ExpertHttp(store=store, runtime=sessions, classes_root=root, providers=_providers(runtime_parts))
+    return ExpertHttp(store=store, runtime=sessions, classes_root=root, providers=_providers(runtime_parts),
+                      session_work=getattr(runtime_parts.native_chat, "session_work", None))
 
 
 def defaults(provider: str):

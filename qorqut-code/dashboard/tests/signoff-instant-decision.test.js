@@ -7,10 +7,12 @@ const {browserTest,open,sleep}=require('./signoff-speed-harness');
 
 const APPROVE='.sg-detail-footer [data-sg="approve"]:not([disabled])';
 const chip=id=>`[data-signoff-key="${id}"]`;
+// Questions share one chip. With one question waiting it opens that question at once, not a list.
+const questions='[data-signoff-group="question"]';
 const two=rig=>{rig.add(rig.make.approval('s1'));rig.add(rig.make.approval('s2'));};
-async function openCard(page,id,ready=APPROVE) {
-  await page.waitForSelector(chip(id));
-  await page.click(chip(id));
+async function openCard(page,id,ready=APPROVE,at=chip(id)) {
+  await page.waitForSelector(at);
+  await page.click(at);
   await page.waitForSelector(ready);
 }
 const toasts=page=>page.evaluate(()=>[...document.querySelectorAll('#toasts .toast')].map(t=>t.querySelector('.reply-name')?.textContent));
@@ -150,16 +152,16 @@ browserTest('an auth refusal brings the chip back with the card\'s own error tex
 browserTest('a refused questionnaire answer brings the chip back; reopening shows the field errors and the typed answers',async()=>{
   const {page,errors,close}=await open(rig=>{rig.add(rig.make.questionnaire('q1'));rig.add(rig.make.approval('s2'));});
   try {
-    await openCard(page,'q1','[data-question-choice="a"]');
+    await openCard(page,'q1','[data-question-choice="a"]',questions);
     await page.click('[data-question-choice="a"]');
     await page.fill('.sg-question-notes[data-question-notes="q2"]','Some words');
     await page.evaluate(()=>rig.fail('POST',/q1\/respond$/,422,'validation_error','Fix the form.',{field_errors:{q1:'Choose a different option.'}},1));
     await page.waitForSelector('.sg-detail-footer [data-sg="respond"]:not([disabled])');
     await page.click('.sg-detail-footer [data-sg="respond"]');
-    await page.waitForSelector(`${chip('q1')}[data-not-saved="true"]`);
+    await page.waitForSelector(`${questions}[data-not-saved="true"]`);
     await sleep(150);
     assert.deepEqual(await toasts(page),[],'no pop-up: the chip carries Not saved');
-    await page.click(chip('q1'));
+    await page.click(questions);
     await page.waitForSelector('[data-question-choice="a"]');
     assert.equal(await page.locator('.sg-question[data-question-id="q1"] .sg-question-error').textContent(),'Choose a different option.');
     assert.equal(await page.locator('[data-question-choice="a"]').getAttribute('aria-checked'),'true');

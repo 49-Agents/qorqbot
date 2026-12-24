@@ -36,6 +36,7 @@ from pathlib import Path
 
 import uvicorn
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.bootstrap.preparation import MINIMUM_CLAUDE_VERSION
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.main import assemble

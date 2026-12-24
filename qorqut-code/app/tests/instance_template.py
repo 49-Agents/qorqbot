@@ -25,6 +25,8 @@ id, the history repositories' commit ids, UUIDs, timestamps, the attention key a
 files with random names — differs between two fresh seeds too, so a copy keeps the template's
 values and stays internally consistent. Setting ``QORQUT_TEST_NO_TEMPLATE=1`` builds each
 instance afresh at its own root from the same stable export.
+
+The rights of the folders do not depend on the caller's umask: the seeding runs under the private one, as the installer's does.
 """
 from __future__ import annotations
 
@@ -38,7 +40,7 @@ import shutil
 import sqlite3
 import stat
 
-FORMAT = 2  # the template layout and the copy's rebind rules; raise to rebuild every cache
+FORMAT = 3  # the template layout and the copy's rebind rules; raise to rebuild every cache
 RECORD = "created.json"
 READY = "ready"
 
@@ -157,13 +159,21 @@ def _class_export(seed_export, export_root, removed):
 
 
 def _seed(instance_root, export_root, selected_extensions, selection, owner_name):
-    """The original per-class seeding: prepare and initialize the instruction layer, then seed."""
+    """The original per-class seeding: prepare and initialize the instruction layer, then seed, with the installer's umask."""
     from qorqut.agentic.installation import initialize_installation, prepare_installation
     from qorqut.bootstrap.initialize import seed_instance
+    from qorqut_system import private_files
 
     paths = _paths(instance_root, export_root)
-    initialize_installation(paths, prepare_installation(export_root, selected_extensions))
-    return seed_instance(paths, export_root, selection, owner_name)
+    with private_files.private_umask():
+        initialize_installation(paths, prepare_installation(export_root, selected_extensions))
+        return seed_instance(paths, export_root, selection, owner_name)
+
+
+def _kept(final, marker) -> bool:
+    """Whether a complete template is in place and its private root is private; any other is built again."""
+    root = final / "instance" / "operations"
+    return marker.is_file() and root.is_dir() and not stat.S_IMODE(root.stat().st_mode) & 0o077
 
 
 def _cached_export(repository, commit, source_export=None) -> Path:
@@ -227,10 +237,10 @@ def _template(repository, commit, export, selected_extensions, selection, owner_
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = root / key
     marker = root / (key + "." + READY)
-    if marker.is_file() and final.is_dir():
+    if _kept(final, marker):
         return final
     with _exclusive(root / (key + ".lock")):
-        if marker.is_file() and final.is_dir():
+        if _kept(final, marker):
             return final
         marker.unlink(missing_ok=True)
         if final.exists():
@@ -280,6 +290,8 @@ def _exporter(repository):
 def _remove_tree(path):
     """Remove a tree of files Git marked read-only, as the tests' own ``remove_tree`` does."""
     def clear(function, name, error):
+        if os.name != "nt":      # elsewhere this mark does not prevent a removal, and the new mode would lock a folder
+            raise error
         os.chmod(name, stat.S_IWRITE)
         function(name)
     shutil.rmtree(path, onexc=clear)

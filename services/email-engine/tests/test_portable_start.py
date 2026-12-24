@@ -3,6 +3,7 @@ keep ``python -m engine_email`` working, now also without a Fastmail credential.
 stand-in ``msvcrt``; the real start is a child process on a loopback port that never talks to any provider."""
 import ast
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -110,33 +111,82 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def child_environment(parent, database, port):
+    env = {"PATH": parent.get("PATH", ""), "PYTHONPATH": str(ENGINE), "EMAIL_HOST": "127.0.0.1",
+        "EMAIL_DATABASE": database, "EMAIL_READ_TOKEN": "r" * 40, "EMAIL_SEND_TOKEN": "s" * 40,
+        "EMAIL_ADMIN_TOKEN": ADMIN, "EMAIL_PORT": str(port)}
+    if "SYSTEMROOT" in parent:
+        env["SYSTEMROOT"] = parent["SYSTEMROOT"]
+    return env
+
+
+class ChildEnvironmentTests(unittest.TestCase):
+    def test_only_path_and_optional_systemroot_are_inherited(self):
+        parent = {"PATH": "test-bin", "PYTHONPATH": "ignored", "HOME": "ignored", "EMAIL_HOST": "ignored"}
+        keys = {"PATH", "PYTHONPATH", "EMAIL_HOST", "EMAIL_PORT", "EMAIL_DATABASE",
+            "EMAIL_READ_TOKEN", "EMAIL_SEND_TOKEN", "EMAIL_ADMIN_TOKEN"}
+        for extra in ({}, {"SYSTEMROOT": r"C:\Test Windows"}):
+            with self.subTest(systemroot=bool(extra)):
+                env = child_environment({**parent, **extra}, "engine.sqlite3", 1234)
+                self.assertEqual(set(env), keys | extra.keys())
+                self.assertEqual(env.get("SYSTEMROOT"), extra.get("SYSTEMROOT"))
+                self.assertEqual(env["PATH"], parent["PATH"])
+                self.assertEqual(env["PYTHONPATH"], str(ENGINE))
+                self.assertEqual(env["EMAIL_HOST"], "127.0.0.1")
+
+
 class RealStartTests(unittest.TestCase):
     """``python -m engine_email`` with no Fastmail credential: it starts, idles, answers, refuses a second copy."""
 
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ENGINE), "EMAIL_HOST": "127.0.0.1",
-            "EMAIL_DATABASE": os.path.join(directory.name, "engine.sqlite3"), "EMAIL_READ_TOKEN": "r" * 40,
-            "EMAIL_SEND_TOKEN": "s" * 40, "EMAIL_ADMIN_TOKEN": ADMIN, "EMAIL_PORT": str(free_port())}
+        self.env = child_environment(os.environ, os.path.join(directory.name, "engine.sqlite3"), free_port())
         self.http = httpx.Client(trust_env=False, timeout=3)
         self.addCleanup(self.http.close)
 
     def spawn(self):
+        lock = Path(self.env["EMAIL_DATABASE"] + ".lock")
         process = subprocess.Popen([sys.executable, "-B", "-m", "engine_email"], env=self.env, cwd=str(ENGINE),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        def stop():
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            if process.stdout:
-                process.stdout.close()
-        self.addCleanup(stop)
+        self.addCleanup(self.stop, process, lock)
         return process
+
+    def stop(self, process, lock):
+        with process.stdout:
+            status = process.poll()
+            if status is not None:
+                self.fail(f"engine exited before explicit stop (status {status})")
+            try:
+                # Recheck this file after stop and stream closure, before directory cleanup.
+                self.addCleanup(self.check_released, lock, lock.stat())
+                with self.assertRaises((BlockingIOError, PermissionError), msg="running engine did not hold its lock"):
+                    instance_lock.release(instance_lock.acquire(lock))
+            finally:
+                self.terminate_and_wait(process)
+        self.assertTrue(process.stdout.closed, "engine output stream is still open")
+
+    def terminate_and_wait(self, process):
+        try:
+            process.terminate()
+            status = process.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            process.kill()
+            status = process.wait(timeout=10)
+            self.fail(f"engine stop failed with {type(error).__name__}, forced kill returned {status}")
+        # Popen.terminate uses exit code 1 on Windows and SIGTERM on POSIX.
+        self.assertIn(status, (0, 1 if os.name == "nt" else -signal.SIGTERM), "unexpected engine exit after stop")
+
+    def check_released(self, lock, held):
+        # acquire can create a missing file. Require the existing one.
+        self.assertTrue(lock.is_file(), "database lock disappeared during shutdown")
+        handle = instance_lock.acquire(lock)
+        try:
+            self.assertTrue(os.path.samestat(held, os.fstat(handle)), "database lock was replaced")
+        finally:
+            instance_lock.release(handle)
+        with self.assertRaises(OSError):
+            os.fstat(handle)
 
     def url(self, path):
         return "http://127.0.0.1:%s%s" % (self.env["EMAIL_PORT"], path)
@@ -146,7 +196,7 @@ class RealStartTests(unittest.TestCase):
         deadline, live = time.monotonic() + 30, None
         while time.monotonic() < deadline and live is None:
             if process.poll() is not None:
-                self.fail("engine exited early: " + (process.stdout.read() or "")[-1500:])
+                self.fail(f"engine exited before health (status {process.returncode})")
             try:
                 live = self.http.get(self.url("/health/live"))
             except httpx.HTTPError:
@@ -165,14 +215,15 @@ class RealStartTests(unittest.TestCase):
             capture_output=True, text=True, timeout=30)
         self.assertNotEqual(second.returncode, 0)
         self.assertTrue(any(name in second.stderr for name in ("BlockingIOError", "PermissionError", "OSError")),
-            second.stderr[-1500:])
+            f"expected a lock refusal from the second engine (status {second.returncode})")
 
     def test_the_engine_still_refuses_to_start_with_bad_tokens(self):
         self.env["EMAIL_READ_TOKEN"] = "short"
         done = subprocess.run([sys.executable, "-B", "-m", "engine_email"], env=self.env, cwd=str(ENGINE),
             capture_output=True, text=True, timeout=30)
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("distinct read and send tokens", done.stderr)
+        self.assertTrue("distinct read and send tokens" in done.stderr,
+            f"expected a settings refusal from the engine (status {done.returncode})")
 
 
 if __name__ == "__main__":

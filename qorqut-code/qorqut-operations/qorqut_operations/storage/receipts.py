@@ -6,6 +6,21 @@ from qorqut_operations.contracts import ChangeSet, DomainError, OperationResult,
 from .directory_layout import ACTION as DIRECTORY_ACTION
 
 
+# The only background program that a half-done change may still queue when a start finishes it: it files the uploaded text.
+FINISHED_WITH_JOB = frozenset({"context.file"})
+
+
+def stays_inside(plan: ChangeSet):
+    """Whether a start may finish a prepared change: it only writes files and records of this installation.
+
+    A message, a mail and every other background program are queued as a record in ``jobs``, so that record starts something.
+    One new job of ``FINISHED_WITH_JOB`` is the exception."""
+    others = [change for change in plan.changes
+              if change.kind != "file" and (change.kind != "record" or change.resource.resource_type == "jobs")]
+    return not others or (len(others) == 1 and others[0].kind == "record" and others[0].action == "insert"
+                          and others[0].values.get("kind") in FINISHED_WITH_JOB)
+
+
 class IdempotencyReceipts:
     def __init__(self, uow):
         self.uow = uow
@@ -144,9 +159,27 @@ class ApplyReceipts:
         if verified_before != expected:
             raise DomainError("apply_incomplete", "Every file must be verified unchanged before releasing claims")
         self.fail(receipt_id, error)
+        self._release(receipt_id, plan)
+        return self.get(receipt_id)
+
+    def give_up(self, receipt_id):
+        """End a half-done change that can never be finished: its claims are released and the receipt says that it is not done.
+        The receipt keeps the prepared content. The files stay as they are and may differ from their records, like files
+        that were edited outside."""
+        row = self.get(receipt_id)
+        if row["state"] not in ("failed", "conflicted"):
+            raise DomainError("apply_incomplete", "Only a failed change can be given up")
+        plan = ChangeSet.from_bytes(row["change_set"], expected_hash=row["payload_hash"])
+        error = row["error_json"] or {}
+        row = self.repo.update(receipt_id, {"error_json": {**error, "retryable": False,
+                                                           "details": {**(error.get("details") or {}), "outcome": "not done"}}},
+                               expected_revision=row["revision"])
+        self._release(receipt_id, plan)
+        return row
+
+    def _release(self, receipt_id, plan):
         for change in plan.changes:
             lifecycle = self._lifecycle(change.resource)
             if lifecycle is not None:
                 lifecycle.released(self.uow, change.resource)
         self.uow.connection.execute("DELETE FROM resource_claims WHERE apply_id = ?", (receipt_id,))
-        return self.get(receipt_id)

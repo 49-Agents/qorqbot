@@ -384,6 +384,12 @@ class HostAgenticView:
             raise DomainError("agentic_skill_unavailable", "Plugin has no active host-owned binding")
         return binding["package_id"]
 
+    def native_skill_ids(self, kind, native_id) -> frozenset:
+        """The ids of the skills the installed layer has for a native package: one canonical entry each."""
+        binding = self._bindings.get((kind, native_id)) or {}
+        ids = [skill["native_skill_id"] for skill in binding.get("skills", ())]
+        return frozenset(name for name in ids if ids.count(name) == 1)
+
     def skill_files(self, kind, native_package, native_skill_id, *, selection) -> dict[str, bytes]:
         if kind != native_package.kind:
             _invalid("Native package kind does not match its requested binding")

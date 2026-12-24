@@ -11,6 +11,7 @@ from unittest import mock
 
 from jsonschema import Draft202012Validator
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_agentic.behavior.tool_help import defaults as instruction_defaults
 from qorqut_context import Pipeline
 from qorqut_context.engine import Context

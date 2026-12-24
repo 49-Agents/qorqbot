@@ -21,7 +21,6 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from uuid import UUID as UUIDValue, uuid5
-import re
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import (DATE, IDENTITY, PAGE, TEXT, UUID, PlanBuilder, apply_records, page,

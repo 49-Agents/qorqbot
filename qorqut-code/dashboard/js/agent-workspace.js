@@ -566,6 +566,14 @@ async function agentFilePreviewOpen(reference) {
         media.onerror=()=>{if(session.isCurrent())content.textContent='This image could not be displayed.';};
       }else{media.setAttribute('aria-label',(reference.title || 'File')+' preview');media.src=target.url.href;}
       content.append(media);host.append(reader);
+      // On a phone Chat covers the pane: show the file, and let Close and Back both return to the chat it was opened from.
+      const back=host.closest('.agsplit')?.phoneOpenWork?.();
+      if(back){
+        const close=host.closest('.agfocus-surface').querySelector('[data-surface-close]'),left=()=>{void session.close();};
+        // Capture: Close's own handler lets go of this preview, and this listener with it, before a later listener would run.
+        close?.addEventListener('click',back,true);window.addEventListener('popstate',left);
+        session.onDispose(()=>{close?.removeEventListener('click',back,true);window.removeEventListener('popstate',left);});
+      }
       return ()=>{media.onerror=null;if(media.tagName==='IFRAME')media.src='about:blank';media.remove();reader.remove();};
     }});
     return !!session;

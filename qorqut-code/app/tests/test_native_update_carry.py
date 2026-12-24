@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.agentic.installation import open_installation
 from qorqut.agentic.provisioning import apply as provision
 from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
@@ -260,23 +261,12 @@ class RealCarryTests(CarryFixture):
         database.close()
 
 
-class ExtensionSettingTests(CarryFixture):
-    """An update of an installation with a linked WhatsApp, a set-up Slack and an Ordubashy who may send on WhatsApp.
 
-    The saved list, the save, the launcher's move, the steps and the way back are the real ones; only the start of each
-    carry-over as a program is replaced by a call in this process. All accounts are made up."""
-    MOVED = ('config/whatsapp-personal.json', 'private/whatsapp-personal-send.key', 'private/whatsapp-setup.json',
-             'private/whatsapp/session.sqlite3', 'private/whatsapp/messages.sqlite3', 'private/slack/connection.json')
-    NEW = ('whatsapp/binding.json', 'whatsapp/send.key', 'whatsapp/linking.json', 'whatsapp/data/session.sqlite3',
-           'whatsapp/data/messages.sqlite3', 'slack/setup.json', 'slack/connection.json')
-    # What Python reports (``sys.audit``) when code starts a program or a thread, or uses the network.
-    OUTSIDE = ('socket.connect', 'socket.bind', 'socket.sendto', 'socket.getaddrinfo', 'socket.gethostbyname', 'subprocess.Popen',
-               'os.fork', 'os.forkpty', 'os.exec', 'os.posix_spawn', 'os.system', '_thread.start_new_thread')
+class ExtensionSettingTests(CarryFixture):
+    """The agents step of the packaged app knows the tools of the extensions, as the service does."""
 
     def setUp(self):
         super().setUp()
-        from whatsapp_runtime import Instance
-        self.whatsapp = Instance(self, self.paths.instance_root)
         # The extensions' code is the export's; another test file may have imported this checkout's.
         path, names = list(sys.path), {name for name in sys.modules if name.split('.')[0] == 'qorqut_whatsapp'}
         kept = {name: sys.modules.pop(name) for name in names}
@@ -290,54 +280,23 @@ class ExtensionSettingTests(CarryFixture):
         extensions = (REPOSITORY / 'qorqut-code/extensions').resolve()
         sys.path[:] = [entry for entry in path if extensions not in Path(entry).resolve().parents]
 
-    def profile(self):
+    def profile(self, role='ordubashy'):
         with closing(sqlite3.connect(self.paths.database)) as connection:
             return next(profile for value, in connection.execute("SELECT profile_json FROM agent_profiles WHERE status='active'")
-                        if (profile := json.loads(value))['role']['id'] == 'ordubashy')
+                        if (profile := json.loads(value))['role']['id'] == role)
 
-    def grant(self):
-        """The owner's setting for WhatsApp on Ordubashy, in a profile that the agents step still has to change."""
-        profile = self.profile()
-        profile['plugins'] = [plugin for plugin in profile['plugins'] if plugin['id'] != 'agent-terminal-control']
-        profile['tool_policy'].setdefault('overrides', {})['whatsapp_send'] = 'signoff'
+    def store(self, profile):
         with closing(sqlite3.connect(self.paths.database)) as connection, connection:
             connection.create_function('inbox_actor', 0, lambda: None)   # the triggers of the store call it
-            connection.execute("UPDATE agent_profiles SET profile_json=? WHERE json_extract(profile_json, '$.role.id')='ordubashy'",
-                               (json.dumps(profile),))
-        return profile
+            connection.execute("UPDATE agent_profiles SET profile_json=? WHERE json_extract(profile_json, '$.role.id')=?",
+                               (json.dumps(profile), profile['role']['id']))
 
-    def old_installation(self):
-        """The store, the grant and the files as the version before the extension contract left them."""
-        from qorqut.bootstrap.context_repository import provision_context_repository
-        from test_slack_carry_over import RECORD, SLACK_FACTORY
-        profile = self.grant()
-        self.base_store()
-        provision_context_repository(self.paths)
-        self.whatsapp.old_layout(marker=True)
-        self.whatsapp.put(self.paths.instance_root / 'private/slack/connection.json', json.dumps(RECORD).encode())
-        self.whatsapp.put(self.paths.instance_root / 'config/extensions.json', json.dumps(
-            {'extensions': [{'factory': factory, 'config': {}} for factory in ('qorqut_whatsapp.extension:create', SLACK_FACTORY)]}).encode())
-        return profile
-
-    def save_and_move(self):
-        """What the updater does before the first step."""
-        sys.path.insert(0, str(FILES.parent))
-        import native_launch
-        status, lines = self.cli('plan')
-        self.assertEqual(status, 0, lines)
-        paths = self.carry._backup(self.root, lines[-1]['result']['backup'])
-        receipt = self.root / native_launch.INITIALIZATION_RECEIPT
-        receipt.parent.mkdir(parents=True, exist_ok=True)
-        receipt.write_text(json.dumps({'state': 'initialized', 'instance_root': str(self.paths.instance_root), 'components': {}}))
-        said = io.StringIO()
-        with mock.patch.object(native_launch, '_run_carry_over', lambda _root, instance, _env, name, _failure:
-                               importlib.import_module(name).carry_over(instance)), redirect_stderr(said):
-            native_launch.migrate_instance(self.root, {})
-        self.assertEqual(said.getvalue(), '')
-        instance = self.paths.instance_root
-        self.assertEqual([name for name in self.MOVED if (instance / name).exists()], [])
-        self.assertEqual([name for name in self.NEW if not (instance / 'private/extensions' / name).is_file()], [])
-        return {'carry': {'backup': self.carry.BACKUP, 'paths': [str(path) for path in paths]}}
+    def adopt(self):
+        owner = InstanceOwnership(self.paths).acquire()
+        try:
+            return module._adopt(self.paths, self.old / 'src', module._selection(self.paths), owner)
+        finally:
+            owner.release()
 
     def without_code(self):
         """The agents step when no extension's code is loaded: nobody knows the extensions' tools."""
@@ -346,76 +305,63 @@ class ExtensionSettingTests(CarryFixture):
         return mock.patch.object(service, 'build_runtime',
                                  lambda *args, **options: build(*args, **{**options, 'extension_code': False}))
 
-    def test_a_failure_at_each_step_gives_back_the_files_that_were_there(self):
-        self.old_installation()
-        before, step = instance_files(self.paths.instance_root), module._step
-        self.assertLessEqual(set(self.MOVED), set(before))
-        for failing in ('before the first step', 'database', 'instructions', 'agents', 'verify', 'after the last step'):
-            def fail(name, failing=failing):
-                if name == failing:
-                    raise RuntimeError('a made-up failure')
-                step(name)
+    def make_tables(self):
+        from qorqut.service import runtime as service
+        # The tables of the extensions are in the store, as the service's start makes them.
+        runtime = service.build_runtime(self.old / 'src', paths=self.paths, make_tables=True)
+        self.assertTrue(runtime.registry.known('whatsapp_send'))
+        runtime.domains.shared_context.close()
+        runtime.database.close()
 
-            with self.subTest(failing=failing):
-                record = self.save_and_move()
-                if failing != 'before the first step':
-                    with mock.patch.object(module, '_step', fail), redirect_stderr(io.StringIO()):
-                        status, lines = self.cli('apply')
-                    self.assertEqual(status, 0 if failing == 'after the last step' else 1, lines)
-                self.assertNotEqual(instance_files(self.paths.instance_root), before)
-                self.carry.restore(self.root, record)
-                after = instance_files(self.paths.instance_root)
-                self.assertEqual({path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}, set())
-                shutil.rmtree(self.root / self.carry.BACKUP)
-
-    def test_the_update_keeps_the_setting_for_a_tool_of_an_extension(self):
-        profile = self.old_installation()
-        record = self.save_and_move()
-        # Without the code the step refuses the profile of an Ordubashy who may send on WhatsApp.
-        with self.without_code(), redirect_stderr(io.StringIO()):
-            status, lines = self.cli('apply')
-        self.assertEqual((status, [line.get('step') for line in lines[:-1]]), (1, ['database', 'instructions', 'agents']), lines)
-        self.assertEqual(self.profile()['tool_policy'], profile['tool_policy'])
-        self.carry.restore(self.root, record)
-        shutil.rmtree(self.root / self.carry.BACKUP)
-        self.save_and_move()
-        status, lines = self.cli('apply')
-        self.assertEqual((status, lines[-1]), (0, {'ok': True, 'result': {'needed': True}}), lines)
+    def test_a_setting_for_a_tool_of_an_extension_passes_the_agents_step(self):
+        self.make_tables()
+        # Ordubashy as an earlier version left him: without a plugin that the step adds, and with the owner's setting.
+        profile = self.profile()
+        profile['plugins'] = [plugin for plugin in profile['plugins'] if plugin['id'] != 'agent-terminal-control']
+        profile['tool_policy'].setdefault('overrides', {})['whatsapp_send'] = 'signoff'
+        self.store(profile)
+        # Without the code Ordubashy cannot be started: the step stops, also when there is nothing to change in his profile.
+        stopped = r'The update was stopped, because Ordubashy cannot be started with this release: .*whatsapp_send.*\.$'
+        with self.without_code(), self.assertRaisesRegex(module.Refused, stopped):
+            self.adopt()
+        self.assertEqual(self.profile(), profile)
+        self.assertEqual([item['name'] for item in self.adopt()['profiles']], ['ordubashy'])
         after = self.profile()
         self.assertIn('agent-terminal-control', {plugin['id'] for plugin in after['plugins']})
         self.assertEqual(after['tool_policy'], profile['tool_policy'])
-        private = self.paths.instance_root / 'private/extensions'
-        self.assertEqual([name for name in self.NEW if stat.S_IMODE((private / name).stat().st_mode) != 0o600], [])
-
-    def test_the_agents_step_starts_nothing_and_contacts_nobody(self):
-        from qorqut.extension_setup import GatedService
-        self.old_installation()
-        self.save_and_move()
-        adopt, seen, watching = module._adopt, set(), []
-
-        def heard(event, args):
-            if not watching or event not in self.OUTSIDE:
-                return
-            if event == 'subprocess.Popen':
-                seen.add(Path(os.fsdecode(args[0])).name)
-            else:
-                seen.add(getattr(getattr(args[0], '__self__', None), 'name', event) if event.startswith('_thread') else event)
-
-        def watched(*args):
-            watching.append(True)
-            try:
-                return adopt(*args)
-            finally:
-                self.assertIn('qorqut_whatsapp.extension', sys.modules)
-                watching.clear()
-        sys.addaudithook(heard)
-        with mock.patch.object(module, '_adopt', watched), mock.patch.object(GatedService, '_reconcile') as service:
+        # The whole update ends with the same sentence, and the updater shows it to the owner.
+        log = io.StringIO()
+        with self.without_code(), redirect_stderr(log):
             status, lines = self.cli('apply')
-        self.assertEqual(status, 0, lines)
-        # Git reads the instruction files. A change of an agent has each extension's service look whether it should run (a
-        # thread each), and it runs only after the service's own start.
-        self.assertLessEqual(seen, {'git', 'extension-gate'})
-        service.assert_not_called()
+        self.assertEqual((status, [line.get('step') for line in lines[:-1]]), (1, ['database', 'instructions', 'agents']), lines)
+        self.assertRegex(self.carry._message(lines[-1]), '^' + stopped)
+        self.assertIn('whatsapp_send', log.getvalue())
+        self.assertEqual(self.profile(), after)
+
+    def test_the_same_setting_of_another_agent_is_named_and_the_step_goes_on(self):
+        self.make_tables()
+        profile, helper = self.profile(), self.profile('learning-applier')
+        profile['plugins'] = [plugin for plugin in profile['plugins'] if plugin['id'] != 'agent-terminal-control']
+        helper['tool_policy'].setdefault('overrides', {})['whatsapp_send'] = 'signoff'
+        self.store(profile)
+        self.store(helper)
+        with self.without_code():
+            done = self.adopt()
+        named, = done['named']
+        self.assertRegex(named, r'^The agent learning-applier cannot be started with this release: .*whatsapp_send.*\. '
+                                r'The update went on\.$')
+        self.assertEqual([item['name'] for item in done['profiles']], ['ordubashy'])
+        self.assertEqual(self.profile('learning-applier'), helper)
+
+    def test_the_log_of_the_update_names_what_stayed_of_an_owners_role(self):
+        from test_role_adoption import GONE, owner_publishes
+        owner_publishes(self.paths, self.old / 'src', 'ordubashy', '2.0.0', rules={'tasks_comment': 'deny'}, gone_skill=True)
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.adopt()
+        self.assertEqual(self.profile()['role']['version'], '2.0.1')
+        self.assertIn('agent ordubashy: kept: tools tasks_comment\n', log.getvalue())
+        self.assertIn(f"agent ordubashy: could not be kept: skills {GONE['id']}\n", log.getvalue())
 
 
 if __name__ == '__main__':

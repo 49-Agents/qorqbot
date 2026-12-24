@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, Principal, new_id, plain
 
 import private_thread_runtime as chats

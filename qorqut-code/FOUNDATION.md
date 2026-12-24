@@ -212,7 +212,8 @@ idempotency completion, and signoff finalization. Finish releases claims and
 restores document readiness. If authority changes with no file effects,
 `FileApplier.release_unchanged(id, error)` proves all before bytes still exist
 before releasing claims. Empty progress is not proof: a crash may already have
-replaced a file. Unknown/partial effects retain claims for reconciliation.
+replaced a file. Unknown/partial effects retain claims until the next start finishes or
+gives up the change (`docs/INTERRUPTED-DOCUMENT-RECOVERY.md`).
 
 ## Backups
 

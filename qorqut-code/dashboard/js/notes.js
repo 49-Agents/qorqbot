@@ -12,6 +12,8 @@ let ntNext = null;                  // cursor of the next navigation page (null:
 let ntTotal = null;                 // pages the server counts, when it has told us
 let ntLoadedPages = 0;              // pages of NT_PAGE held now: a refresh reloads as many as were scrolled to
 let ntPageRequest = null;           // the page request in flight (one at a time)
+let ntRead = 0, ntAppliedRead = 0;   // list order belongs to the newest refresh that has landed
+const ntPageReads = new Map();       // result order only while lookups for the same page overlap
 let ntRenaming = null;              // the row being renamed in place: {id, value, start, end, focused, toBody}
 let ntLastRowClick = null;          // {id, at} of the last row click: a second one is a double-click even
                                     // when the first repainted the list out from under the second one
@@ -49,6 +51,7 @@ const ntTargetMissing = slug => !!slug && slug !== '/root' && !ntProjectId(slug)
 // Only the owner writes from this dashboard; other humans read.
 const ntReadOnly = () => ntProjectScope() && state.session?.is_owner === false;
 const ntListKey = () => ntScope();
+const ntPageKey = id => JSON.stringify([ntGeneration, ntScope(), id]);
 const ntKey = () => `nt:${ntListKey()}`;
 function ntSetSel(id) {
   ntSel = id;
@@ -94,10 +97,24 @@ function ntPageDate(n) {
 const ntPageUrl = (project, cursor = null) => `${ntEndpoint(project)}?limit=${NT_PAGE}`
   + (project !== '/root' ? `&target_project_id=${encodeURIComponent(ntProjectId(project))}` : '')
   + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
-async function ntFetch() {
+// Keep membership and order from the newer list. A save or a concurrent read can
+// already have a higher revision for an individual page. Keep that whole row.
+function ntMergeRevisions(list, other) {
+  const byId = new Map(other.map(row => [row.id, row]));
+  return list.map(row => {
+    const newer = byId.get(row.id);
+    return newer?.revision > row.revision ? newer : row;
+  });
+}
+function ntPublishList(list) {
+  ntNotes = list;
+  if (ntScope() === '/root' && typeof focusJournal !== 'undefined') focusJournal.remember(list);
+}
+async function ntFetch(current = () => true) {
   if (!ntScope()) { ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null; return; }
   const key = ntListKey(), project = ntScope(), owner = ntMount, generation = ntGeneration;
   if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
+  const read = ++ntRead, before = ntNotes;
   // The first page, then as many further pages as the owner had already scrolled through: a refresh after an
   // edit leaves the list as far as it was, instead of jumping back to the newest page.
   const wanted = Math.max(1, ntLoadedPages);
@@ -107,9 +124,13 @@ async function ntFetch() {
     const r = await api(ntPageUrl(project, cursor));
     // The read belongs to the editor that started it: once that mount is gone the response can neither
     // replace this list nor be painted into a later mount (both mounts read the same Global scope).
-    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key) return;
+    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key || !current()) return;
     if (!Array.isArray(r?.items)) {
-      if ([401, 403].includes(r?.httpStatus)) { ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null; }
+      if ([401, 403].includes(r?.httpStatus)) {
+        ntAppliedRead = ntRead; // no in-flight snapshot can repopulate a denied list
+        ntPageReads.clear();
+        ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null;
+      }
       throw new Error(r?.error || "Couldn't load notes.");
     }
     for (const row of r.items) if (!seen.has(row.id)) { seen.add(row.id); rows.push(row); }
@@ -118,9 +139,23 @@ async function ntFetch() {
     cursor = next;
     if (!cursor) break;
   }
-  const changed = ntLoadedScope !== key || JSON.stringify(ntNotes) !== JSON.stringify(rows);
-  ntNotes = rows; ntLoadedScope = key; ntNext = next; ntTotal = total; ntLoadedPages = loaded;
-  if (project === '/root' && changed && typeof focusJournal !== 'undefined') focusJournal.remember(rows);
+  const superseded = read <= ntAppliedRead;
+  if (superseded && ntLoadedScope !== key) return;
+  let list = rows;
+  if (superseded) list = ntMergeRevisions(ntNotes, rows);
+  else if (ntLoadedScope === key && ntNotes !== before) list = ntMergeRevisions(rows, ntNotes);
+  const changed = ntLoadedScope !== key || JSON.stringify(ntNotes) !== JSON.stringify(list);
+  if (!superseded) {
+    ntAppliedRead = read;
+    ntLoadedScope = key; ntNext = next; ntTotal = total; ntLoadedPages = loaded;
+    // A refresh confirms only the pages it returned. An omitted page can
+    // still have overlapping lookups after the selection changes.
+    if (ntPageReads.size) for (const id of seen) {
+      const reads = ntPageReads.get(ntPageKey(id));
+      if (reads) reads.found = Math.max(reads.found, read);
+    }
+  }
+  if (changed) ntPublishList(list);
   // The open page can be older than the loaded pages: a refresh keeps it in the list instead of dropping it.
   if (ntSel && !ntById(ntSel)) await ntEnsurePage(ntSel);
   return changed;
@@ -133,14 +168,38 @@ async function ntEnsurePage(id) {
   if (!project || !id) return false;
   if (ntById(id)) return true;
   if (ntTargetMissing(project)) return false;
+  const edit = ntEditState, read = ++ntRead, page = ntPageKey(id);
+  const reads = ntPageReads.get(page) || {pending: 0, found: 0, missing: 0};
+  ntPageReads.set(page, reads);
+  reads.pending++;
+  let r;
   try {
-    const r = await api(`${ntEndpoint(project)}/${encodeURIComponent(id)}`
+    r = await api(`${ntEndpoint(project)}/${encodeURIComponent(id)}`
       + (project !== '/root' ? `?target_project_id=${encodeURIComponent(ntProjectId(project))}` : ''));
-    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key) return false;
-    if (!r || r.error || !r.id) return false;
-    if (!ntById(r.id)) ntNotes = [r, ...ntNotes];
-    return true;
-  } catch (_) { return false; }
+  } catch (error) { r = {error: true, httpStatus: error?.httpStatus}; }
+  if (ntPageReads.get(page) !== reads) return false; // list access was denied
+  if (--reads.pending === 0) ntPageReads.delete(page);
+  if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key || read < reads.missing) return false;
+  // Only an explicit missing or denied result invalidates earlier successes.
+  // A later authorized lookup, list or write can still confirm this page.
+  const latest = read > reads.found;
+  if ([401, 403, 404].includes(r?.httpStatus)) {
+    reads.missing = read;
+    if (latest && ntById(id)) ntPublishList(ntNotes.filter(n => n.id !== id));
+    return false;
+  }
+  if (r?.error || r?.id !== id) return false;
+  reads.found = Math.max(reads.found, read);
+  // The list may have dropped the row while its editor remained writable.
+  // Use that editor's acknowledgement even if another page is now selected.
+  const saved = edit?.project === project && edit.id === id ? edit.lastSaved : null;
+  const row = saved?.id === id && saved.revision > r.revision ? {...saved} : r;
+  const cached = ntById(id);
+  if (!cached) ntPublishList([row, ...ntNotes]);
+  else if (row.revision > cached.revision || (latest && row.revision === cached.revision)) {
+    ntPublishList(ntNotes.map(n => n.id === id ? row : n));
+  }
+  return true;
 }
 // The next navigation page, appended: one request at a time, and a failed one is simply tried again on the next
 // scroll (nothing is toasted). The list is re-painted around the position it was scrolled to.
@@ -153,6 +212,8 @@ async function ntLoadMore() {
     if (!live()) return;
     if (!Array.isArray(r?.items)) throw new Error(r?.error || "Couldn't load more pages.");
     const seen = new Set(ntNotes.map(n => n.id));
+    // A retained page keeps its position, but this cursor may have a newer copy.
+    if (r.items.some(n => seen.has(n.id))) ntPublishList(ntMergeRevisions(ntNotes, r.items));
     ntNotes = [...ntNotes, ...r.items.filter(n => !seen.has(n.id))];
     ntNext = r.next_cursor || null;
     if (Number.isFinite(r.total)) ntTotal = r.total;
@@ -181,22 +242,46 @@ async function ntCreate(fields, project = ntScope()) {
   if (r && r.error) { toast("Couldn't save. Try again"); return null; }
   return r;
 }
-async function ntPatch(project, id, fields) {
+async function ntPatch(project, id, fields, current = () => true, pin) {
   const before = ntById(id) || {}, editing = ntEditState;
+  const reads = ntPageReads.get(ntPageKey(id)), lastRead = ntRead;
+  const body = {expected_revision: before.revision, expected_content_hash: before.content_hash, ...ntTarget(project), ...fields};
   let r;
   try {
     if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
-    r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}`, {expected_revision:before.revision,expected_content_hash:before.content_hash,...ntTarget(project),...fields});
+    r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}`, body);
   }
   catch(error) { r={error:error.message || 'Could not save this page.'}; }
-  if (r && r.error) {
-    toast("Couldn't save. Try again");
-    if (editing && ntEditState===editing && editing.project===project && editing.id===id) {editing.error="Couldn't save. Try again";ntPaintSaveState();}
+  const active = current();
+  if (r?.error || (!r && pin)) {
+    const message = pin ? pin.rejected(active) : active && "Couldn't save. Try again";
+    if (!message) return null;
+    toast(message);
+    if (active && editing && ntEditState === editing && editing.project === project && editing.id === id
+        && editing.revision === body.expected_revision && editing.content_hash === body.expected_content_hash) {
+      editing.error = message; ntPaintSaveState();
+    }
     return null;
   }
-  const baseRevision=fields.expected_revision ?? before.revision;
-  if (editing && ntEditState===editing && editing.revision===baseRevision) {editing.revision=r.revision;editing.content_hash=r.content_hash;}
-  if (ntScope()===project && before.id===id) Object.assign(before,r);
+  // A pin belongs to its mounted row even after the editor has changed.
+  const row = ntScope() === project && ntById(id);
+  if (!active && !(row && pin?.live())) return null;
+  // A successful write confirms the row against lookups started before it.
+  if (reads && ntScope() === project && r?.id === id) reads.found = Math.max(reads.found, lastRead);
+  // Publish the acknowledged row to Focus too, even if it came from a later
+  // navigation page. A new list identity lets pending reads detect the write.
+  if (row && r?.id === id && row.revision < r.revision) {
+    const later = pin && ntPendingPins.get(pin.page);
+    const keepIntent = later !== pin && ntPinMatchesRow(later, row);
+    Object.assign(row, r);
+    if (keepIntent) {
+      // The earlier write succeeded. Keep its version under the later toggle.
+      later.confirmed = r;
+      row.pinned = later.pinned;
+    }
+    ntPublishList(ntNotes.slice());
+    if (!active) ntRenderPin(id);
+  }
   return r;
 }
 async function ntDeleteReq(id, version = ntById(id) || {}, project = ntScope()) {
@@ -246,24 +331,26 @@ function ntOpenView() {
   // Until the session lands the owner is assumed; repaint if this viewer only reads.
   if (ntProjectScope() && !state.session && typeof loadSession === "function")
     loadSession().then(() => { if (current() && ntLoadedScope === key && ntReadOnly() && !ntEditState?.dirty) ntRender(); }).catch(() => {});
+  const entry = ntCaptureView();
   ntFetch().then(async changed => {
-    if (!current()) return;
+    if (!current() || ntLoadedScope !== key) return;
+    if (entry.edit && !entry.current()) { ntPatchSidebar(); return; }
     if (wanted) {
+      const selected = ntSel;
       const landed = await ntEnsurePage(wanted);
-      if (!current()) return;
+      if (!current() || ntLoadedScope !== key || ntSel !== selected) return;
       if (landed || ntById(wanted)) ntSetSel(wanted); else ntSel = null;   // gone: no selection, as before
     }
     if ((changed || wanted) && !ntEditState?.dirty && !ntEditState?.saving) ntRender();
   }).catch(() => { if (current()) ntLoadError(); });
 }
-// force-save whatever's dirty in the open editor, reading the DOM/model before it's torn down by a
-// repaint; used when the tab is left or the project/selection changes (tasks.js's tSetView/interval)
-async function ntFlush() {
+// Leaving the view releases the editor. Navigation inside it keeps accepting edits until the next page is ready.
+async function ntFlush({detach = true} = {}) {
   const s = ntEditState; if (!s) return true;
   ntClearTimers();
   if ((s.dirty || s.saving) && !await ntSaveNow()) return false;
-  if (s.dirty) return false;
-  if (ntEditState === s) ntEditState = null;
+  if (ntEditState !== s || s.dirty || s.saving) return false;
+  if (detach) ntEditState = null;
   return true;
 }
 
@@ -740,7 +827,7 @@ function ntCountdown(n) {
   ntTickT = setTimeout(() => ntCountdown(n - 1), 1000);
 }
 async function ntSaveNow() {
-  const s = ntEditState; if (!s) return true;
+  const s = ntEditState; if (!s) return false;
   if (s.saving) {
     await s.savePromise;
     if (ntEditState !== s || s.error) return false;
@@ -758,13 +845,14 @@ async function ntSaveNow() {
   if (ntEditState !== s) return;   // navigated away while saving
   s.saving = false;
   if (r) {
+    s.lastSaved = r;
     s.title0 = title; s.title = title; s.lines0 = content.split('\n'); s.statuses0 = statusesJson; s.revision=r.revision; s.content_hash=r.content_hash;
     s.dirty = titleEl.value!==title || s.lines.join('\n')!==content || JSON.stringify(s.statuses)!==statusesJson; s.countdown = null;
     if(s.dirty)ntSchedule();
     ntPatchMeta(); ntPatchSidebar();
   }
   ntPaintSaveState();
-  return !!r;
+  return !!r && !s.dirty;
 }
 // revert to the last-saved snapshot, cancel any pending autosave, rebuild the lines column and repaint
 // the save pill back to idle; a no-op (button stays disabled) while there's nothing unsaved to drop
@@ -782,36 +870,113 @@ function ntDiscard() {
 }
 
 // ---- selection / navigation / create
-async function ntSelect(id) {
-  if (id === ntSel) return;
-  if(!await ntFlush())return;
+function ntSelect(id) { return ntNavigate({id}); }
+function ntCreateNew(rename = false) {
+  return ntNavigate({create: {title: ntProjectScope() ? 'Project note' : 'Daily'}, rename});
+}
+function ntCaptureView() {
+  const project = ntScope(), generation = ntGeneration, selected = ntSel, edit = ntEditState, editor = ntEditor;
+  const current = () => ntActive() && ntGeneration === generation && ntScope() === project
+    && ntSel === selected && ntEditState === edit && ntEditor === editor;
+  return {project, selected, edit, current};
+}
+async function ntNavigate({id, create, rename}) {
+  if (!create && id === ntSel) return;
+  const {project, selected, edit, current} = ntCaptureView();
+  if (!await ntFlush({detach: false}) || !current()) return;
+  if (create) {
+    try {
+      const made = await ntCreate(create, project);
+      if (!current() || !made?.id) return;
+      id = made.id;
+      await ntFetch(current);
+    } catch (_) {
+      if (current()) toast(id ? "Couldn't refresh notes. Try again." : "Couldn't save. Try again");
+      return;
+    }
+    if (!current()) return;
+  }
   // A page opened from elsewhere can be older than the loaded pages: read it, or open nothing.
-  if (id && !ntById(id) && !await ntEnsurePage(id)) { ntSetSel(null); ntRender(); return; }
+  if (id && !ntById(id) && !await ntEnsurePage(id)) id = null;
+  // Save typing during creation or loading against the original page. Only detach at the synchronous handoff.
+  if (!current()) return;
+  if ((edit?.dirty || edit?.saving) && !await ntSaveNow()) return;
+  if (!current() || edit?.dirty || edit?.saving) return;
+  // The create refresh can replace the row before or after a keyboard save finishes.
+  // Keep the acknowledged version for reopening, without overwriting a newer server row.
+  if (edit?.lastSaved && edit.project === project && edit.id === selected) {
+    const row = ntById(selected);
+    if (row && row.revision < edit.lastSaved.revision) Object.assign(row, edit.lastSaved);
+  }
+  ntEditState = null;
   ntSetSel(id);
   ntRender();
+  // The "+" opens the new page's navigation row for renaming straight away.
+  if (id && rename) ntStartRename(id, {toBody: true});
 }
 const ntGoHome = () => ntSelect(null);
-async function ntCreateNew(rename = false) {
-  if(!await ntFlush())return;
-  const r = await ntCreate({title: ntProjectScope() ? 'Project note' : 'Daily'});
-  if (!r) return;
-  await ntFetch();
-  ntSetSel(r.id);
-  ntRender();
-  // The "+" opens the new page's navigation row for renaming straight away; its title is the only headline.
-  if (rename) ntStartRename(r.id, {toBody: true});
-}
 
 // ---- pin / rename / delete
-function ntTogglePin(n) {
-  const next = !n.pinned;
-  n.pinned = next;
-  ntRenderCurrent();
-  return ntPatch(ntScope(), n.id, { pinned: next }).then(async r => {
-    if (!r) { n.pinned = !next; ntRenderCurrent(); return; }
-    await ntFetch();
-    ntRenderCurrent();
-  });
+const ntPendingPins = new Map();
+function ntPinMatchesRow(pin, row) {
+  return pin?.row === row && pin.pinned === row.pinned
+    && pin.confirmed.revision === row.revision && pin.confirmed.content_hash === row.content_hash;
+}
+function ntRenderPin(id) {
+  if (!ntSel || ntSel === id) ntRenderCurrent();
+  else ntPatchSidebar();
+}
+async function ntTogglePin(n) {
+  const {id, pinned, revision, content_hash} = n;
+  const page = ntPageKey(id), previous = ntPendingPins.get(page);
+  // A second toggle sees the first one's optimistic flag. Both roll back to the confirmed row.
+  const confirmed = ntPinMatchesRow(previous, n) ? previous.confirmed : {pinned, revision, content_hash};
+  const pin = {page, row: n, pinned: !pinned, confirmed, live: () => ntActive() && ntPageKey(id) === page};
+  ntPendingPins.set(page, pin);
+  n.pinned = pin.pinned;
+  ntRenderPin(id);
+  pin.rejected = current => {
+    if (!pin.live() || ntPendingPins.get(page) !== pin) return;
+    ntPendingPins.delete(page);
+    const row = ntById(id);
+    if (!row) return;
+    // Only undo our own optimistic change. A refresh may already have
+    // restored the flag, changed the title or confirmed the requested pin.
+    if (row.pinned === pin.pinned) {
+      if (!ntPinMatchesRow(pin, row)) return;
+      row.pinned = pin.confirmed.pinned;
+    }
+    ntRenderPin(id);
+    if (ntSel && !nt$(`#ntside:not([hidden]) .ntrow[data-id="${CSS.escape(id)}"]`)) return;
+    if (!ntSel || ntSel === id) return current && "Couldn't save. Try again";
+    return `Couldn’t ${pin.pinned ? 'pin' : 'unpin'} ${row.title?.trim() || 'the page'}. Try again.`;
+  };
+  try { await ntUpdateRow(n, {pinned: pin.pinned}, pin); }
+  finally { if (ntPendingPins.get(page) === pin) ntPendingPins.delete(page); }
+}
+async function ntUpdateRow(n, fields, pin) {
+  const {project, selected, edit, current} = ntCaptureView();
+  const {id, revision, content_hash} = n;
+  const request = {...fields, expected_revision: revision, expected_content_hash: content_hash};
+  const r = await ntPatch(project, id, request, current, pin);
+  if (!current() || !r) return;
+  // A sidebar row can be newer than the draft. Only advance the editor that saw
+  // this exact base, and apply a rename together with its version before the next save.
+  if (edit && selected === id && edit.id === id && edit.project === project && r.id === id
+      && edit.revision === revision && edit.content_hash === content_hash) {
+    edit.lastSaved = r;
+    edit.revision = r.revision; edit.content_hash = r.content_hash;
+    if ('title' in fields) {
+      edit.title0 = edit.title = r.title;
+      const field = nt$("#nttitle");
+      if (field) { field.value = r.title; ntGrow(field); }
+    }
+  }
+  if ('title' in fields) ntPatchSidebar();
+  // A refresh from an earlier toggle must not replace a later pending choice.
+  const refresh = () => current() && (!pin || ntPendingPins.get(pin.page) === pin);
+  if (refresh()) await ntFetch(refresh);
+  if (current()) ntRenderCurrent();
 }
 // Rename in place, in the navigation itself: a double-click on a row (or the menu's Rename) turns its title into
 // an input with the text selected. Enter or leaving the field saves, Escape cancels, and an empty title is saved
@@ -837,16 +1002,7 @@ async function ntFinishRename(save, moveToBody = false) {
   ntPatchSidebar();                                       // the stored title is back until the save answers
   if (moveToBody) requestAnimationFrame(() => { try { ntEditor?.focusLine(0, 0); } catch (_) { /* no open page */ } });
   if (!save || !n || value === (n.title || "").trim()) return;
-  const project = ntScope();
-  const r = await ntPatch(project, n.id, {title: value, expected_revision: n.revision, expected_content_hash: n.content_hash});
-  if (!r) return;                                         // refused: the old title stays
-  await ntFetch();
-  if (ntSel === n.id) {
-    ntPatchMeta();
-    const field = nt$("#nttitle"); if (field) { field.value = value; ntGrow(field); }
-    if (ntEditState && ntEditState.id === n.id) { ntEditState.title0 = value; ntEditState.title = value; ntEditState.revision = r.revision; ntEditState.content_hash = r.content_hash; }
-  }
-  ntPatchSidebar();
+  return ntUpdateRow(n, {title: value});
 }
 // Kept callable under its old name: the page menu's Rename now starts the in-place rename.
 function ntRenameFlow(n) { ntStartRename(n.id); }
@@ -893,10 +1049,7 @@ async function ntPickDay(date) {
   const existing = ntNotes.find(n => String(n.date || n.createdAt || "").slice(0, 10) === date);
   if (existing) return ntSelect(existing.id);
   if (ntReadOnly()) return;
-  const project = ntScope(), n = await ntCreate({date, ...(ntProjectScope() ? {title: 'Project note'} : {})}, project);
-  if (!n || ntScope() !== project) return;
-  await ntFetch();
-  if (ntScope() === project && ntActive()) ntSelect(n.id);
+  return ntNavigate({create: {date, ...(ntProjectScope() ? {title: 'Project note'} : {})}});
 }
 function ntUploadButton(n) {
   const dirty = ntEditState?.id === n.id && ntEditState.dirty;

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import logging
 import os
@@ -93,7 +94,7 @@ class RequestTiming:
     No SQL text, operation name, argument or row content is kept.
     """
     __slots__ = ('started', 'db_seconds', 'units', 'db_wait_seconds', 'db_read_seconds', 'db_write_seconds',
-                 'read_units', 'write_units', '_lock')
+                 'read_units', 'write_units', 'begun', '_lock')
 
     def __init__(self):
         self.started = time.monotonic()
@@ -104,8 +105,14 @@ class RequestTiming:
         self.db_write_seconds = 0.0
         self.read_units = 0
         self.write_units = 0
+        self.begun = False    # see ``mark_begun``
         # Units of one request may finish on different worker threads; `+=` on an attribute is not atomic.
         self._lock = threading.Lock()
+
+    @property
+    def untouched(self):
+        """Nothing was changed for this request: no unit that can write was opened, and nothing called ``mark_begun``."""
+        return not self.begun and not self.write_units
 
     def record(self, *, writable, wait, held):
         """Add one finished unit: its transaction-open wait and its hold time, both in seconds."""
@@ -119,6 +126,15 @@ class RequestTiming:
             else:
                 self.read_units += 1
                 self.db_read_seconds += held
+
+
+def mark_begun():
+    """The current HTTP request, if there is one, may have changed something from here on: a later refusal must not say that
+    nothing was done. Admission calls it for every writer unit it lets in; whatever acts without admission and outside the
+    database calls it before it acts, if its request can still be refused after that."""
+    timing = REQUEST_TIMING.get()
+    if timing is not None:
+        timing.begun = True
 
 
 # The write units of a process tell the change feed which of its watched tables a commit changed (see ``Database._unit``).
@@ -326,6 +342,20 @@ def storage_error(exc: sqlite3.Error) -> DomainError:
     return DomainError("storage_error", "Operational storage failed")
 
 
+# SQLite's answers when the disk did not take a write: it is full, or a write, a sync or the shared-memory file failed.
+_NOT_WRITTEN = frozenset({sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_IOERR_FSYNC, sqlite3.SQLITE_IOERR_DIR_FSYNC,
+                          sqlite3.SQLITE_IOERR_TRUNCATE, sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE,
+                          sqlite3.SQLITE_IOERR_SHMMAP})
+
+
+def could_not_write(exc: BaseException | None) -> bool:
+    """True for a ``storage_error`` that means only that the disk did not take the write, which can pass by itself. A busy or
+    damaged store, a read that failed and a refusal are not that."""
+    cause = exc.__cause__ if isinstance(exc, DomainError) and exc.code == "storage_error" else None
+    code = getattr(cause, "sqlite_errorcode", 0) if isinstance(cause, sqlite3.Error) else 0
+    return code & 0xFF == sqlite3.SQLITE_FULL or code in _NOT_WRITTEN
+
+
 # ``DomainError`` codes that always stand for the store failing, not for the operation refusing. ``storage_error`` is
 # SQLite's generic failure; ``busy`` is also raised without a cause when a nested unit gives up waiting for the writer.
 _STORAGE_CODES = frozenset({"busy", "storage_error", "storage_configuration"})
@@ -443,6 +473,30 @@ def labelled(database, name):
     return database.observe(name)
 
 
+@dataclass(frozen=True)
+class DatabaseIdentity:
+    """A database file as the operating system identifies it: canonical path, device and inode."""
+    path: Path
+    device: int
+    inode: int
+
+    @classmethod
+    def of(cls, path):
+        try:
+            resolved = Path(path).resolve(strict=True)
+            info = resolved.stat()
+        except (OSError, TypeError, ValueError):
+            raise DomainError("recovery_not_quiescent", "Recovery database identity is unavailable") from None
+        return cls(resolved, info.st_dev, info.st_ino)
+
+    def replaced(self):
+        """Whether another file, or none, is under this path now."""
+        try:
+            return DatabaseIdentity.of(self.path) != self
+        except DomainError:
+            return True
+
+
 class Database:
     # anyio's default worker pool plus the background threads that open units
     # (see docs/perf/... Stage 2 report); a bounded LIFO pool this size covers
@@ -462,8 +516,11 @@ class Database:
         self._columns: dict[str, frozenset[str]] = {}
         self._compiled: CompiledTarget | None = None
         self._pool: deque = deque()
-        self._pool_lock = threading.Lock()
+        self._pool_lock = threading.Condition()
         self._closed = False
+        # The file this process serves, from ``enable_wal`` on. When somebody puts another file in its place, the open
+        # connections still work on this one, and no connection is opened to the other: see ``_connect``.
+        self.served: DatabaseIdentity | None = None
         # Write units of this process take SQLite's writer in arrival order (see ``WriterQueue``).
         self._writers = WriterQueue()
         # The resolved name of the unit holding this store's writer, with a token that tells this store's own
@@ -473,6 +530,8 @@ class Database:
         self._holder: tuple[object, str] | None = None
 
     def _connect(self):
+        if self.served is not None and self.served.replaced():
+            raise DomainError("storage_error", "The database file was replaced while it was in use")
         connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False,
                                      factory=_Connection)
         connection.row_factory = sqlite3.Row
@@ -506,6 +565,11 @@ class Database:
         with self._pool_lock:
             if self._pool:
                 return self._pool.pop()
+        if self.served is not None and self.served.replaced():
+            # Only the connections that are open still see the served file; a unit waits its turn for one of them.
+            with self._pool_lock:
+                if self._pool_lock.wait_for(lambda: self._pool, self.busy_timeout):
+                    return self._pool.pop()
         return self._connect()
 
     def _release(self, connection, *, healthy):
@@ -518,6 +582,7 @@ class Database:
             with self._pool_lock:
                 if not self._closed and len(self._pool) < self.POOL_SIZE:
                     self._pool.append(connection)
+                    self._pool_lock.notify()
                     return
         connection.close()
 
@@ -667,6 +732,7 @@ class Database:
             raise DomainError("storage_configuration", "Cannot enable SQLite WAL mode") from exc
         finally:
             connection.close()
+        self.served = DatabaseIdentity.of(self.path)
         return self
 
     def _watch(self, connection):
@@ -743,9 +809,11 @@ class Database:
                 remaining = max(self.busy_timeout - (time.monotonic() - started), .05)
         try:
             connection = self._acquire()
-        except BaseException:
+        except BaseException as exc:
             if queued:
                 self._writers.leave()
+            if isinstance(exc, sqlite3.Error):
+                raise storage_error(exc) from exc
             raise
         catalog_token = ACTIVE_ASSEMBLY.set(self.assembly)
         memo_token = UNIT_MEMO.set({})
@@ -965,7 +1033,7 @@ class Database:
 
     def _publish_snapshot(self, source, destination, *, timeout=60.0):
         destination = Path(destination).absolute()
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        private_files.make_private_folders(destination.parent)
         if destination.exists():
             raise DomainError("backup_exists", "Snapshot destination already exists")
         fd, name = private_files.make_temporary_file(destination.parent, prefix=".snapshot-", suffix=".sqlite3")

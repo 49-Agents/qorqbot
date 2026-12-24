@@ -111,7 +111,8 @@ class AccountSwitch:
             return "continued" if text is not None else "restarted"
 
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="account-restart") as pool:
-            for outcome in pool.map(one, sessions):
+            # The pool's threads do this thread's counted work: a stop that begins now waits for all of it.
+            for outcome in pool.map(self.chat.session_work.carry(one), sessions):
                 if outcome == "failed":
                     counts["failed"] += 1
                 else:

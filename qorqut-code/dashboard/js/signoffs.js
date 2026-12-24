@@ -611,21 +611,23 @@ async function sgPrefetchNext() {
   try {
     while (sgPrefetchQueue.length) {
       const job = sgPrefetchQueue.shift();
-      if (sgDetails.has(job.id)) continue;
+      if (!job.isCurrent() || sgDetails.has(job.id)) continue;
       const base = job.slug && job.slug !== 'scope:global' ? `/project/${encodeURIComponent(job.slug)}/signoffs` : '/root/signoffs';
-      try { await sgReadSignoff(base, job.id, () => false); } catch (_) { /* Opening it reads it again and shows the failure then. */ }
+      try { await sgReadSignoff(base, job.id, () => false, job.isCurrent); } catch (_) { /* Opening it reads it again and shows the failure then. */ }
     }
   } finally { sgPrefetchBusy = false; }
 }
-window.sgPrefetch = (slug, id, projectId = null) => {
-  if (!id || sgDetails.has(id) || sgPrefetchQueue.some(job => job.id === id)) return;
-  sgPrefetchQueue.push({slug, id, projectId});
+window.sgPrefetch = (slug, id, projectId = null, isCurrent = () => true) => {
+  // A reopened list can queue the same rows while an old read is still finishing.
+  if (!id || sgDetails.has(id) || sgPrefetchQueue.some(job => job.id === id && job.isCurrent())) return;
+  sgPrefetchQueue.push({slug, id, projectId, isCurrent});
   void sgPrefetchNext();
 };
 window.sgForget = () => { sgDetails.clear(); sgPrefetchQueue.length = 0; };
 // One Signoff by id, following the owner's edits of a message to its current revision while `follow` allows.
-async function sgReadSignoff(base, id, follow = () => true) {
+async function sgReadSignoff(base, id, follow = () => true, isCurrent = () => true) {
   if(typeof extensionsLoad === "function")await extensionsLoad();
+  if (!isCurrent()) return;
   const read = async key => coreData(await api(`${base}/${encodeURIComponent(key)}`)).signoff;
   let s=await read(id);
   if(!s || s.id!==id)throw new Error('The proposal did not match this reference.');
@@ -638,7 +640,8 @@ async function sgReadSignoff(base, id, follow = () => true) {
     if(next.preview?.owner_edit?.previous_id!==s.id)break;
     seen.add(next.id);s=next;
   }
-  sgDetails.set(s.id, sgClone(s));
+  // A recipient or open card sharing this GET can still save its own copy after the list closes.
+  if (isCurrent()) sgDetails.set(s.id, sgClone(s));
   return s;
 }
 function sgCreateView(options) {

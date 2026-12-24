@@ -9,6 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.storage.database import Database
 from qorqut.composition.assembly import host_assembly

@@ -11,6 +11,8 @@ reinterprets either:
   public text. For an Action it is the revision's own scope and provenance; for a GENERAL source it is the input's
   namespace with the queue's own facts (input id, submitter, queue time). An Action's frozen ``action_metadata`` is not
   part of it: it is submitted as ``private_context``, which only the interpreting model receives and nothing publishes.
+  A row an early version queued with that metadata inside ``provenance`` would publish it, so it is refused before
+  an attempt. So is a row whose Action has a later revision in a published digest: its old text would become current again.
 * The source is bound to the input's scope (``context_filing``) in the transaction that starts the attempt, before any
   Context work. A source of another scope, or one nobody owns, blocks the input with an ownership error; that refused
   attempt is recorded in the same transaction and never reaches Context or a model.
@@ -81,6 +83,7 @@ from qorqut_context import Conflict, ContextError, Pipeline, PropagationError, g
 from qorqut_context import input_modes as modes
 from qorqut_context.integration import filing as context_filing
 from qorqut_context.integration import graph_edits as context_graph_edits
+from qorqut_context.integration.action_digest import newer_revision_filed
 from qorqut_context.integration.filing import completion
 from qorqut_context.integration.graph_edits.graph_edit import GraphEditRefused, MergeConflict, plan_on
 from qorqut_context.integration.queue import transitions
@@ -388,6 +391,7 @@ class ContextQueueDriver:
             snapshot, pending = self.context.snapshot(), self.context.pending()
             self._refuse_broken_edit(head)
             event_id = self._event_id_for(head, persisted, snapshot, pending)
+            self._refuse_old_action(head, event_id, snapshot)
             exists = self._source_exists(head, snapshot)
             self._gate_edit(head, event_id, snapshot, pending)
         except Exception as error:
@@ -453,6 +457,23 @@ class ContextQueueDriver:
     def _refuse_broken_edit(self, head: dict) -> None:
         if head.get("edit_error") is not None:
             raise GraphEditRefused(head["edit_error"]["code"], head["edit_error"]["message"], "integrity")
+
+    def _refuse_old_action(self, head: dict, event_id: str, snapshot) -> None:
+        """Refuse an old Action row that must not be filed any more: its model-only metadata lies in its provenance, which is
+        published, or a published digest already carries a later revision of the Action, whose text this row would replace.
+        The row is frozen, so no retry helps: it stays blocked until it is discarded. Digests are published by this same
+        driver, one input at a time under its lock, so none appears between this check and the filing. An event that is
+        already published is recorded as usual."""
+        if head["input_kind"] != "action" or event_id in snapshot.events:
+            return
+        if ACTION_METADATA in (head["payload"].get("provenance") or {}):
+            raise ContextError("An older version queued this Action with private evidence in the part that is published, so it "
+                               "is not filed. A retry does not help; this entry can be discarded")
+        with self.database.read() as uow:
+            newer = newer_revision_filed(uow, head["item_id"], head["revision"])
+        if newer:
+            raise ContextError("A newer version of this Action is already filed, so this older one is not. A retry does not "
+                               "help; this entry can be discarded")
 
     def _gate_edit(self, head: dict, event_id: str, snapshot, pending) -> None:
         """The gate before a fresh execution or explicit retry of a graph edit, once its event ID is known.

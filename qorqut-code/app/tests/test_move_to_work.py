@@ -1,5 +1,6 @@
 """Moved-file redirects and the notes-to-work maintenance tool."""
 import asyncio
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -39,7 +40,7 @@ class Fixture(unittest.TestCase):
         self.notes = self.root / 'projects/alpha/notes'
         self.notes.mkdir(parents=True)
         self.dbpath = self.root / '.runtime/operations.sqlite3'
-        with sqlite3.connect(self.dbpath) as db:
+        with closing(sqlite3.connect(self.dbpath)) as db, db:
             db.executescript('''
                 CREATE TABLE projects(id TEXT, slug TEXT, folder TEXT, archived_at TEXT);
                 INSERT INTO projects VALUES ('p', 'alpha', NULL, NULL);
@@ -66,7 +67,7 @@ class Fixture(unittest.TestCase):
         return move.make_plan(self.instance, listed, all_non_md)
 
     def register(self, path, identity='doc'):
-        with sqlite3.connect(self.dbpath) as db:
+        with closing(sqlite3.connect(self.dbpath)) as db, db:
             db.execute('INSERT INTO documents VALUES (?, ?, ?, ?)', (identity, 'p', path, '{}'))
 
     def map_entry(self, source, dest):
@@ -196,7 +197,7 @@ class MoveTests(Fixture):
         self.create('projects/alpha/notes/folder/image.png', b'png')
         doc = self.create('projects/alpha/notes/registered.md', (old + '\n').encode())
         self.register('notes/registered.md')
-        with sqlite3.connect(self.dbpath) as db:
+        with closing(sqlite3.connect(self.dbpath)) as db, db:
             db.execute('INSERT INTO tasks VALUES (?, ?)', ('ref', ' '.join((old, str(self.root / old), move.LEGACY_ROOT + '/' + old))))
             db.execute('INSERT INTO thread_messages VALUES (?, ?)', ('task', old))
             db.execute('INSERT INTO thread_messages VALUES (?, ?)', ('other', old))
@@ -316,7 +317,7 @@ class MoveTests(Fixture):
             result = move.apply_plan(self.instance, plan)
         self.assertEqual(attempts, [('maintenance', True)])
         self.assertEqual(result['moved'], [old])
-        with sqlite3.connect(self.dbpath) as db:
+        with closing(sqlite3.connect(self.dbpath)) as db, db:
             self.assertEqual(db.execute('SELECT count(*) FROM documents').fetchone()[0], 0)
 
     def test_symlink_source_is_a_conflict_and_never_followed(self):

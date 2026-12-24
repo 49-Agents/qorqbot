@@ -167,6 +167,7 @@ class MainTests(unittest.TestCase):
             with self.subTest(terminal=terminal), mock.patch.object(native_launch, 'require_platform'), \
                     mock.patch.object(native_launch, 'active', return_value=running), \
                     mock.patch.object(native_launch, '__file__', '/tmp/q/runtime/launch.py'), \
+                    mock.patch.object(native_launch, 'running_notices', return_value=[]), \
                     mock.patch.object(Path, 'mkdir'), mock.patch('builtins.print') as printed:
                 self.assertEqual(native_launch.main(['status']), 0)
                 printed.assert_called_with(expected)

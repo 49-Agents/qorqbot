@@ -21,3 +21,10 @@ def effective_entries(entries):
         return entries
     return [entry for entry in entries
             if not (isinstance(entry, dict) and isinstance(entry.get('factory'), str) and entry['factory'] in LEGACY_FACTORIES)]
+
+
+def effective_selection(path):
+    """The extension selection of an installation, from its ``config/extensions.json`` at ``path``."""
+    from qorqut.extensions import installed_selection
+    from qorqut.installation import extensions_configuration
+    return installed_selection({"extensions": effective_entries(extensions_configuration(path)["extensions"])})

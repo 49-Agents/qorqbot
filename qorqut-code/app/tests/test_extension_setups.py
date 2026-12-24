@@ -7,12 +7,14 @@ import json
 import logging
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import sys
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from qorqut import connectors, extension_connections
 from qorqut.extension_private import PrivateFolder
@@ -39,6 +41,23 @@ def _load_keyed_example():
 
 keyed = _load_keyed_example()
 OWNER = SetupStart("owner")
+
+
+class KeyedImportTest(unittest.TestCase):
+    def test_setup_import_preserves_existing_package_and_duplicate_paths(self):
+        package = ModuleType("qorqut_keyed")
+        package.__path__ = []
+        extension = package.extension = ModuleType("qorqut_keyed.extension")
+        code = str(KEYED / "code")
+        incoming = [code, *sys.path, code]
+        with patch.object(sys, "path", incoming.copy()), patch.dict(
+                sys.modules, {"qorqut_keyed": package, "qorqut_keyed.extension": extension}):
+            example = runpy.run_path(__file__)["keyed"]
+            self.assertEqual(sys.path, incoming)
+            self.assertIs(sys.modules["qorqut_keyed"], package)
+            self.assertIs(sys.modules["qorqut_keyed.extension"], extension)
+            self.assertIs(package.extension, extension)
+            self.assertEqual(example.create().status(), {"token_saved": False})
 
 
 class Spy:

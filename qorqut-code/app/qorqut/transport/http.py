@@ -22,9 +22,10 @@ from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.records.locate import RecordLookup
 from qorqut_operations.storage.database import REQUEST_TIMING, RequestTiming
 from qorqut_operations.storage.repositories import decode_row
+from qorqut.storage import backup_notices
 from .auth import AuthenticatedPrincipal
 from .mcp import own_project, split_options
-from .results import failure, response
+from .results import PAUSE, failure, response
 
 # Set when the service has been asked to stop (``service/main.py``): an event stream ends at its next turn of the loop instead of
 # keeping the server waiting for a browser tab that never closes it.
@@ -411,6 +412,7 @@ class HTTPAPI:
         # Each HTTP request is its own asyncio Task with an isolated context,
         # so this never needs a matching reset.
         REQUEST_TIMING.set(RequestTiming())
+        PAUSE.set(partial(backup_notices.refusal, self.runtime))
         try:
             self.origins.validate(request)
             parts = request.path_params.get("path", "").strip("/").split("/")
@@ -432,7 +434,9 @@ class HTTPAPI:
                 self.origins.validate(request, mutation=True)
             if parts == ["session"] and request.method in {"GET", "POST"}:
                 return response(OperationResult.ok(self.session_data(actor), request_id=request_id))
-            await anyio.to_thread.run_sync(self.runtime.require_authority)
+            # Why changes are paused must stay readable while they are, also when the saved gate is the reason.
+            if not (request.method == "GET" and parts == ["root", "backup-notices"] and backup_notices.readable(self.runtime)):
+                await anyio.to_thread.run_sync(self.runtime.require_authority)
             if parts == ["root", "extensions"] and request.method == "GET":
                 # The enabled UI assets of the selected extensions only: no configuration, path or secret.
                 return response(OperationResult.ok(self.runtime.selection.shell_assets(), request_id=request_id))
@@ -531,6 +535,25 @@ class HTTPAPI:
                     raise DomainError("forbidden", "Only the installation owner can read these settings")
                 from qorqut import owner_settings
                 data = await anyio.to_thread.run_sync(partial(owner_settings.about_view, runtime_directory=self.runtime.paths.runtime))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
+            if parts == ["root", "backup-notices"] and request.method in {"GET", "POST"}:
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "Backup notices are for the owner's dashboard")
+                context, _ = self.context(actor)
+                with self.runtime.database.read() as uow:
+                    owner = uow.repository("installation").get("service")
+                if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
+                    raise DomainError("forbidden", "Only the installation owner is told about backups")
+                call = partial(backup_notices.view, self.runtime)
+                if request.method == "POST":
+                    body = await read_json(request, limit=1024)
+                    checked_fields(body, {"close"}, {"close"})
+                    if not isinstance(body["close"], str) or not 0 < len(body["close"]) <= 64:
+                        raise DomainError("validation_error", "Name the notice to close")
+                    call = partial(backup_notices.close, self.runtime, body["close"])
+                data = await anyio.to_thread.run_sync(call)
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result

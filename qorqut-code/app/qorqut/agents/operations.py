@@ -486,7 +486,7 @@ class AgentOperations:
             changes.append(PreparedChange("record", resource, "profile_effect", {"field": field, "before": prior, "after": after}, operation_name=child))
         preview_resource = PreviewResource("agent_profiles", identity, profile.data["display_name"])
         fields = [FieldChange(key, old_data.get(key), value) for key, value in profile.to_dict().items() if old_data.get(key) != value]
-        fields.append(FieldChange("effective_permissions", effective_tool_policy(before, self.resolver.catalog.get("role", before.data["role"]), self.resolver.registry, contract=contract_tools_in_effect(getattr(self.resolver, "extensions", None), before, connection=uow.connection)) if before else None, effective.to_dict()["tools"] if effective else None))
+        fields.append(FieldChange("effective_permissions", self._tools_before(before, uow) if before else None, effective.to_dict()["tools"] if effective else None))
         if profile.data["status"] != "active":
             fields.append(FieldChange("credentials", "active scoped credentials", "revoked; history and documents preserved"))
         previews = [StructuredPreview(preview_resource, tuple(fields))]
@@ -503,6 +503,16 @@ class AgentOperations:
                 {"kind": "global", "project_ids": []}, tuple(resources), tuple(previews),
                 ("Current database profile changes only when applied. Project preparation reconciles generated files without launching a session.",)),
             review_project_id=options.review_project_id or ctx.review_project_id, proposer_agent_id=ctx.agent_id)
+
+    def _tools_before(self, before, uow):
+        """The tools the profile gives before the change, for the preview. None when its role no longer loads: that agent has
+        no tools, and a change that gives it a role that loads is its repair."""
+        try:
+            role = self.resolver.catalog.get("role", before.data["role"])
+        except DomainError:
+            return None
+        return effective_tool_policy(before, role, self.resolver.registry, contract=contract_tools_in_effect(
+            getattr(self.resolver, "extensions", None), before, connection=uow.connection))
 
     def validate_targets(self, ctx, plan, uow):
         from qorqut.catalog.packages import content_hash, relative_path

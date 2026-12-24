@@ -50,6 +50,14 @@ RETIRED = frozenset({"content", "paper"})
 IDENTITY = {"name": "Qorqut", "email": "qorqut@localhost"}
 
 
+class _RecoveryPending(ValueError):
+    """The layer is sound apart from an interrupted change, which the portable command can finish."""
+
+
+class RecoveryPendingError(DomainError):
+    """The refusal of an installation with an interrupted change; its text names the command that finishes it."""
+
+
 def _failure(message, *, details=None):
     return DomainError("agentic_installation_invalid",
                        message + "; an existing installation requires an explicit offline upgrade", details=details)
@@ -501,6 +509,14 @@ def open_installation(paths, selected_extensions):
     try:
         with _validated_installed_binding(paths, timeout=10) as record:
             return _open_validated_record(paths, record, selected_extensions)
+    except _RecoveryPending as exc:
+        from .recovery_command import recovery_command
+        raise RecoveryPendingError(
+            "agentic_installation_invalid",
+            "Qorqbot cannot start: an interrupted change must be finished first. No data needs to be repaired by hand. "
+            f"Make sure that Qorqbot is stopped, then run:\n{recovery_command(paths)}\nAfter that, start Qorqbot again. "
+            "If this command has already failed, do what its message says. If the message does not tell you to run it again, "
+            "save it and ask for help.") from exc
     except Exception as exc:
         raise _failure("Cannot open installed agentic layer: " + str(exc)) from exc
 
@@ -528,7 +544,9 @@ def _validate_open_layer(paths, record, selected_extensions, layer):
         raise ValueError("Wrong agentic module instance")
     if not layer.history.status()["head"]:
         raise ValueError("The initialized agentic Git repository has no usable HEAD commit")
-    if layer.recovery_required or not layer.catalog.validate()["valid"]:
+    if layer.recovery_required:
+        raise _RecoveryPending("Agentic state requires recovery or catalog correction")
+    if not layer.catalog.validate()["valid"]:
         raise ValueError("Agentic state requires recovery or catalog correction")
     for ref in ("agentic-management/bootstrap", "agentic-management/manage", "user-preferences/preferences", *OVERSEER_REFS):
         layer.catalog.read_entry(ref)

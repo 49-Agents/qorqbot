@@ -5,7 +5,6 @@ Runs over ``test_managed_chat_send``'s fakes with the real probe, registry and a
 test's own temporary runtime folder; the terminal backend is never reached (the probe's process check is a stand-in that says the
 marker's process sits in the agent's pane). Nothing starts tmux or a CLI.
 """
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import json
@@ -20,6 +19,7 @@ from qorqut.native_chat import chat as chat_module, commands, launch_options, st
 from qorqut.native_chat.arbiter import TERMINAL_OFFLINE
 from qorqut.native_chat.contracts import OwnerInputOutcome, STATE_WAITING
 from qorqut.native_chat.probe import ProbeResult
+from qorqut.native_chat.session_work import SessionWork
 
 try:
     from starlette.applications import Starlette
@@ -379,6 +379,8 @@ class RouteTests(unittest.TestCase):
         calls = self.calls
 
         class Chat:
+            session_work = SessionWork()
+
             def check_events(self, principal_id, agent_id):
                 calls.append(("check_events", agent_id))
 

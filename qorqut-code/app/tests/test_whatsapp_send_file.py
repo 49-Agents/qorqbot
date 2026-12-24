@@ -3,7 +3,9 @@ caption-only revision, the approval targets, and the program that hands over exa
 
 The connector is the in-memory stand-in of ``whatsapp_runtime``; no file reaches WhatsApp and nothing contacts it. The files
 are made here: a small image, a text file and an OGG/Opus header."""
+from contextlib import contextmanager
 from dataclasses import replace
+import errno
 import hashlib
 import io
 import json
@@ -12,15 +14,17 @@ import stat
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest import mock
 
 from qorqut.agents.resolver import effective_tool_policy
 from qorqut.instance_paths import InstancePaths
 from qorqut_operations.background.programs import ProgramPending, ProgramResult
 from qorqut_operations.contracts import ChangeSet, DomainError, new_id, plain
+from qorqut_system import anchored_files
 
 from private_thread_runtime import Policy
 from whatsapp_runtime import CHAT, REF, Env, request_id
-from qorqut_whatsapp import binding, media, media_send
+from qorqut_whatsapp import binding, file_operations, media, media_send
 from qorqut_whatsapp.client import UnknownOutcome, media_fingerprint
 from qorqut_whatsapp.extension import policy, read_policy
 from qorqut_whatsapp.file_operations import OPERATION, WhatsAppFileOperations
@@ -152,6 +156,112 @@ class AccessTest(unittest.TestCase):
                          "not_found")
         self.assertEqual(env.world["media"], [])
         self.assertFalse(binding.outbox_path(env.root).exists() and any(binding.outbox_path(env.root).iterdir()))
+
+
+class FreezeTest(unittest.TestCase):
+    def setUp(self):
+        self.env = FileEnv(self)
+        self.data = b"a plain report\n"
+        self.source = self.env.put("report.txt", self.data)
+        self.outbox = binding.outbox_path(self.env.root)
+        self.descriptors = []
+        create = self.env.files.outbox.temporary
+
+        def record(folder):
+            name, fd = create(folder)
+            self.descriptors.append((fd, os.fstat(fd)))
+            return name, fd
+
+        self.env.files.outbox.temporary = record
+
+    def freeze(self, expected=None):
+        with self.env.rt.database.read() as uow:
+            return self.env.files._freeze(self.env.coordinator, {"source": self.source}, "document",
+                                          digest(self.data) if expected is None else expected, "", uow)
+
+    def fail_fdopen(self, module, error):
+        # Fail just the requested stream setup, leaving the other end of the copy and the runtime alone.
+        class LocalOS:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+        local = LocalOS()
+        local.fdopen = mock.Mock(side_effect=error)
+        self.enterContext(mock.patch.object(module, "os", local))
+        return local.fdopen
+
+    def assert_outbox(self, created, *names):
+        # An unlinked file can still be open. Only close a leak if the descriptor still identifies that file.
+        live = []
+        for fd, original in self.descriptors:
+            try:
+                current = os.fstat(fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                if os.path.samestat(original, current):
+                    live.append(fd)
+                    os.close(fd)
+        entries = [path.name for path in self.outbox.iterdir()] if self.outbox.exists() else []
+        self.assertEqual(entries, list(names))
+        self.assertEqual(live, [], "Temporary snapshot still open")
+        self.assertEqual(len(self.descriptors), created)
+        self.assertEqual(self.outbox.exists(), bool(created))
+        self.assertEqual(self.env.world["media"], [])
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires a descriptor walk to reach the missing file")
+    def test_missing_source_never_starts_the_outbox(self):
+        (self.env.exports / "report.txt").unlink()
+        with self.assertRaises(DomainError) as raised:
+            self.freeze()
+        self.assertEqual(raised.exception.code, "not_found")
+        self.assert_outbox(0)
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires a descriptor walk to reach source stream setup")
+    def test_late_unsupported_open_never_starts_the_outbox(self):
+        opening = self.fail_fdopen(anchored_files, OSError(errno.ENOTSUP, "unsupported"))
+        with self.assertRaises(DomainError) as raised:
+            self.freeze()
+        opening.assert_called_once()
+        self.assertEqual(raised.exception.code, "source_unsupported")
+        self.assert_outbox(0)
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires an open workspace source to reach output stream setup")
+    def test_output_stream_setup_failure_closes_and_discards_the_temporary(self):
+        self.fail_fdopen(file_operations, OSError("cannot wrap output"))
+        with self.assertRaisesRegex(OSError, "cannot wrap output"):
+            self.freeze()
+        self.assert_outbox(1)
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires an open workspace source to exercise source close")
+    def test_source_close_failure_cannot_seal_the_copy(self):
+        open_source = self.env.files.sources.open_source
+
+        @contextmanager
+        def fail_close(authorized):
+            with open_source(authorized) as opened:
+                yield opened
+            raise OSError("source close failed")
+
+        with mock.patch.object(self.env.files.sources, "open_source", fail_close), \
+                self.assertRaisesRegex(OSError, "source close failed"):
+            self.freeze()
+        self.assert_outbox(1)
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires an open workspace source for the hashed copy")
+    def test_checksum_mismatch_closes_and_discards_the_temporary(self):
+        with self.assertRaises(DomainError) as raised:
+            self.freeze("0" * 64)
+        self.assertEqual(raised.exception.code, "checksum_mismatch")
+        self.assert_outbox(1)
+
+    @unittest.skipUnless(anchored_files.supported(), "Requires a descriptor walk to seal a real workspace file")
+    def test_success_closes_the_descriptor_and_keeps_only_the_sealed_file(self):
+        result = self.freeze()
+        sha256 = digest(self.data)
+        self.assertEqual(result["sha256"], sha256)
+        self.assert_outbox(1, sha256)
+        self.assertEqual(self.env.snapshot(sha256).read_bytes(), self.data)
 
 
 class PrepareTest(unittest.TestCase):

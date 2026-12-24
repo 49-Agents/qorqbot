@@ -7,6 +7,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 import base64
 from contextlib import nullcontext
 import json
+import logging
 from dataclasses import replace
 from threading import Event, RLock, Thread
 from time import monotonic
@@ -15,13 +16,13 @@ from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.global_agents import is_coordinator
-from qorqut_operations.project_lifecycle import owner_may_act
+from qorqut_operations.project_lifecycle import is_installation_owner, owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
                                          OperationResult, Principal, canonical_bytes, canonical_hash, new_id, plain, utc_now)
 from qorqut_operations.storage.assembly import AssemblyError, StorageContribution
-from qorqut_operations.storage.executor import application_claim
+from qorqut_operations.storage.executor import LASTING, application_claim
 from qorqut_operations.storage.locks import LockPaths
-from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts
+from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts, stays_inside
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.storage.specs import TableSpec
 from .inputs import ACKNOWLEDGE_SQL, InputRequests, acknowledges, browser_action, validate_response
@@ -34,10 +35,11 @@ from .notifications import SignoffNotifications
 from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection
 from .reports import ReportTasks
-from .sources import SignoffSources
+from .sources import BRIEF_SUBMIT, SignoffSources
 from .submissions import Submissions, TABLES as SUBMISSION_TABLES, SCHEMA as SUBMISSION_SCHEMA
 from .task_followups import SubmissionTaskFollowups, TABLES as FOLLOWUP_TABLES, SCHEMA as FOLLOWUP_SCHEMA
 
+LOGGER = logging.getLogger(__name__)
 CATEGORIES = ("internal_change", "platform_action", "input_request")
 
 # Even a page made entirely of JSON surrogate pairs (12 characters each) leaves
@@ -73,7 +75,7 @@ def _job_note_text(row, job):
 SIGNOFF_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in ("signoffs_list", "signoffs_get", "signoffs_notes_list")),
     *(CatalogEntry(name, False, "records") for name in (
-        "signoffs_comment", "signoffs_reject", "signoffs_input_create", "brief_submit", "signoffs_input_cancel",
+        "signoffs_comment", "signoffs_reject", "signoffs_input_create", BRIEF_SUBMIT, "signoffs_input_cancel",
         "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink",
         "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle", "signoffs_submission_block", "signoffs_submission_track")),
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}), True)
@@ -240,6 +242,15 @@ class SignoffService:
             "WHERE json_extract(t.value, '$.resource.project_id') IS NOT NULL "
             f"AND json_extract(t.value, '$.resource.project_id') NOT IN ({project_marks}))")
         params=[*scope_params, *caps, *projects]
+        # Apply the same audience before counting, paging or returning a saved response. The immutable
+        # proposer identifies the original coordinator even when an old brief has no structured evidence.
+        if (context.principal_kind == "agent" and context.delegation_assignment_id is None
+                and is_coordinator(uow.connection, context.principal_id)):
+            clause += " AND (s.operation_name <> ? OR s.proposer_principal_id = ?)"
+            params.extend((BRIEF_SUBMIT, context.principal_id))
+        elif context.principal_kind != "human" or not is_installation_owner(uow.connection, context.principal_id):
+            clause += " AND s.operation_name <> ?"
+            params.append(BRIEF_SUBMIT)
         email = self.ports.email
         if email is not ABSENT:
             extra,values=email.visibility(context,uow)
@@ -1016,6 +1027,10 @@ class SignoffService:
         except DomainError as exc:
             return OperationResult.failure(exc, request_id=context.request_id)
 
+    def end_approved(self, signoff_id, error):
+        """End an approval that was not applied, for a caller that runs while the service is stopped."""
+        self._record_failure(signoff_id, error)
+
     def _record_failure(self, signoff_id, error):
         with self.database.read() as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
@@ -1121,6 +1136,64 @@ class SignoffService:
                 break
             self.run_one(signoff_id)
         return len(ids)
+
+    def recover_at_start(self):
+        """Once per start, before the worker: take up every approved change that was written in part and then failed.
+
+        It goes back to the worker, or is given up when it can never be finished. Nothing new is approved, and a change with an
+        effect outside this installation is never touched. No change stops the start or keeps the others from their turn."""
+        if self.file_applier is None:
+            return
+        with self.database.read() as uow:
+            ids = [row[0] for row in uow.connection.execute(
+                """SELECT r.id FROM apply_receipts r JOIN signoffs s ON s.id=r.signoff_id
+                   WHERE r.id IN (SELECT apply_id FROM resource_claims) AND r.state IN ('failed','conflicted')
+                   AND s.state IN ('failed','conflicted') AND s.category='internal_change' ORDER BY r.created_at,r.id""")]
+        for signoff_id in ids:
+            try:
+                with application_claim(self.locks, signoff_id):
+                    self._take_up(signoff_id)
+            except Exception as exc:  # noqa: BLE001 - whatever it is, the change keeps its claims for the next start
+                LOGGER.warning("The half-done change of Signoff %s stays for the next start: %r", signoff_id, exc)
+
+    def _take_up(self, signoff_id):
+        with self.database.read() as uow:
+            row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
+            receipt = ApplyReceipts(uow).get(signoff_id)
+        plan = ChangeSet.from_bytes(receipt["change_set"], expected_hash=receipt["payload_hash"])
+        if not stays_inside(plan):
+            return
+        states = [self.file_applier.effect_state(signoff_id, change) for change in plan.changes if change.kind == "file"]
+        if all(unchanged for unchanged, _ in states):
+            # Nothing of it is written (any more): it stays failed, and only its claims go.
+            failure = receipt["error_json"] or {}
+            self.file_applier.release_unchanged(signoff_id, DomainError(
+                failure.get("code", "operation_failed"), failure.get("message", "Prepared application failed")))
+            return
+        reason = None if all(recognized for _, recognized in states) else "a file holds other content"
+        if reason is None:
+            try:
+                return self._approve_again(row, plan)
+            except DomainError as exc:
+                if exc.code not in LASTING:
+                    raise
+                reason = exc.code
+        with self.database.transaction(operation="signoffs_apply.give_up") as uow:
+            ApplyReceipts(uow).give_up(signoff_id)
+            self._update(row, {"error_json": {**(row["error_json"] or {}), "retryable": False}}, uow)
+        LOGGER.warning("The half-done change of Signoff %s is given up, and its files stay as they are: %s", signoff_id, reason)
+
+    def _approve_again(self, row, plan):
+        """What the owner's own retry does, for exactly the content that the owner approved."""
+        decision = row["decision_json"] or {}
+        if (row["state"] != "failed" or decision.get("kind") != "approve" or row["superseded_by_id"]
+                or row["payload_hash"] != plan.payload_hash or row["legacy_evidence_json"] is not None):
+            raise DomainError("revision_conflict", "The proposal was replaced or decided again")
+        with self.database.transaction(operation="signoffs_apply.take_up") as uow:
+            self.app.validate_prepared(self._proposer_context(plan, uow), plan, uow, receipt_id=row["id"],
+                                       allow_unverified_files=True, require_approval=False)
+            self._update(row, {"state": "approved", "error_json": None}, uow)
+        LOGGER.info("The half-done change of Signoff %s is taken up again", row["id"])
 
     def _recover_pending_files(self, *, limit=50):
         """Retry retained file applications while the service worker is alive.

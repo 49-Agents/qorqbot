@@ -68,7 +68,8 @@ class Application:
         if self.fail_with:
             raise self.fail_with
         self.calls.append((operation, arguments, options.idempotency_key, options.expected_revision))
-        return SimpleNamespace(status="refused" if operation == self.refuse else "ok", error="no", data={})
+        return SimpleNamespace(status="refused" if operation == self.refuse else "ok", data={},
+                               error={"code": "refused", "message": "no"})
 
 
 class ApplyTest(unittest.TestCase):
@@ -110,6 +111,17 @@ class ApplyTest(unittest.TestCase):
             adoption.apply(SimpleNamespace(application=Application(refuse="agents_update")), object(), self.PLAN)
         self.assertEqual(stopped.exception.code, "adoption_failed")
 
+    def test_a_refused_change_of_ordubashy_stops_the_run_with_his_sentence(self):
+        sentence = "The update was stopped, because Ordubashy cannot be started with this release: "
+        with self.assertRaises(DomainError) as stopped:
+            adoption.apply(SimpleNamespace(application=Application(refuse="agents_update")), object(), self.PLAN, {"a1"}, "a1")
+        self.assertEqual(stopped.exception.message, sentence + "the check of its profile and instructions failed (refused).")
+        packages_only = {**self.PLAN, "packages": []}
+        with self.assertRaises(DomainError) as stopped:
+            adoption.apply(SimpleNamespace(application=Application(fail_with=ValueError("private"))), object(), packages_only, {"a1"}, "a1")
+        self.assertEqual(stopped.exception.message, sentence + "the installed instructions do not match this release.")
+        self.assertIn("run the instruction update before this step", stopped.exception.details["reason"])
+
     def test_instructions_that_do_not_match_the_code_are_named(self):
         with self.assertRaises(DomainError) as stopped:
             adoption.apply(SimpleNamespace(application=Application(fail_with=ValueError("Tool instruction IDs do not match"))), object(), self.PLAN)
@@ -118,17 +130,25 @@ class ApplyTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
-    def runtime(self, artifacts, profiles):
+    def runtime(self, artifacts, profiles, coordinator=None):
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row
         connection.execute("CREATE TABLE artifacts(kind TEXT, artifact_id TEXT, version TEXT, digest TEXT)")
         connection.execute("CREATE TABLE agent_profiles(agent_id TEXT, name TEXT, revision INTEGER, status TEXT, profile_json TEXT)")
+        connection.execute("CREATE TABLE projects(id TEXT)")
+        connection.execute("CREATE TABLE installation(id TEXT, management_coordinator_id TEXT)")
+        connection.execute("CREATE TABLE principals(id TEXT, kind TEXT, active INTEGER)")
+        connection.execute("INSERT INTO installation VALUES('service', ?)", (coordinator,))
+        if coordinator is not None:
+            connection.execute("INSERT INTO principals VALUES(?, 'agent', 1)", (coordinator,))
         connection.executemany("INSERT INTO artifacts VALUES(?,?,?,?)", artifacts)
         connection.executemany("INSERT INTO agent_profiles VALUES(?,?,?,?,?)", profiles)
 
         @contextmanager
         def read():
-            yield SimpleNamespace(connection=connection)
+            yield SimpleNamespace(connection=connection, repository=lambda table: SimpleNamespace(
+                get=lambda key, required=False: {"id": "service", "management_coordinator_id": coordinator}
+                if table == "installation" and key == "service" else None))
         return SimpleNamespace(database=SimpleNamespace(read=read), registry=object())
 
     def plan(self, runtime, refs=None):

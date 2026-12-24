@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 
 from qorqut.attention_queue import queue

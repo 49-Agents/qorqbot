@@ -104,7 +104,8 @@ class LearningOperations(LearningReview):
 
     def list(self, ctx, args, options, uow):
         decisions = {x["candidate_id"]: x for x in rows(uow, "learning_decisions", ctx.project_id)}
-        values = [self.item(x, decisions.get(x["id"])) for x in rows(uow, "learning_candidates", ctx.project_id)]
+        candidates = rows(uow, "learning_candidates", ctx.project_id)
+        values = [self.item(x, decisions.get(x["id"])) for x in candidates]
         pending = {row["resource_id"]: {"state": row["state"]} for row in uow.connection.execute(
             "SELECT c.resource_id, r.state FROM resource_claims c JOIN apply_receipts r ON r.id=c.apply_id "
             "WHERE c.target_namespace=? AND c.resource_type='learning_candidates' AND r.operation_name IN ('learnings_review','learnings_edit','learnings_decide')",
@@ -113,6 +114,12 @@ class LearningOperations(LearningReview):
             if value["id"] in pending:
                 value["intake_pending"] = pending[value["id"]]
         values = [x for x in values if not x["filing"] and not x.get("reconciled_into")]
+        waiting = [x for x in values if x["state"] == "open" and x.get("bucket") == "context" and "intake_pending" not in x]
+        if waiting:
+            failed, changed = self.failed_intakes(ctx, uow), {x["id"]: x["updated_at"] for x in candidates}
+            for value in waiting:
+                if value["id"] in failed and failed[value["id"]]["at"] >= changed[value["id"]]:
+                    value["intake_failed"] = failed[value["id"]]
         # Active/default agendas, states and badges are factual Context candidates only. A historical delta remains
         # reachable only through the explicit bucket selection the specification allows.
         if "bucket" not in args:
@@ -126,6 +133,21 @@ class LearningOperations(LearningReview):
         items, cursor = page(values, {**args, "_factual": "context-only-v2"}, ctx.project_id, "learnings_list",
                              key=lambda x: (x.get("created", ""), x["id"]))
         return {"items": items, "counts": counts, "next_cursor": cursor}
+
+    @staticmethod
+    def failed_intakes(ctx, uow):
+        """The newest accept of each learning that ended without being applied: its state and time, never its content.
+        Every decision and edit moves the learning's own ``updated_at`` on, so a later one is newer than the failure."""
+        failed = {}
+        # The namespace and the operation stand first: a receipt of anything else is passed over before its large plan.
+        for row in uow.connection.execute(
+                "SELECT state, updated_at, change_set FROM apply_receipts WHERE target_namespace=? "
+                "AND operation_name IN ('learnings_review','learnings_decide') AND state IN ('failed','conflicted') "
+                "ORDER BY updated_at", (namespace(ctx),)):
+            for change in json.loads(row["change_set"])["changes"]:
+                if change["resource"]["resource_type"] == "learning_decisions" and change["values"].get("state") == "accepted":
+                    failed[change["resource"]["resource_id"]] = {"state": row["state"], "at": row["updated_at"]}
+        return failed
 
     def get(self, ctx, args, options, uow):
         row = uow.repository("learning_candidates", project_id=ctx.project_id).get(args["learning_id"], required=True)

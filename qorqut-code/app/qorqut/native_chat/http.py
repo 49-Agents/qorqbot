@@ -91,6 +91,10 @@ async def route(runtime, request, principal_id, parts, request_id):
     thread_upload = parts == ["root", "thread-attachments"]
     chat = runtime.native_chat
     run = anyio.to_thread.run_sync
+    if request.method != "GET":
+        # A change the owner asks for is counted until it has written its result (``session_work.py``): stopping waits for it.
+        async def run(call):
+            return await anyio.to_thread.run_sync(partial(chat.session_work.during, "owner-request", call))
     if thread_upload:
         if request.method != "POST":
             raise DomainError("not_found", "Attachment endpoint is not registered")

@@ -13,7 +13,7 @@ secret spool lives beside it and shares nothing with it.
 Public surface (all plain values; no path, storage name or byte ever leaves this module):
 
 ``stage(principal_id=, request_key=, arguments_hash=, source_binding=, expected_sha256=, filename=, send_as=, opener=,
-validate_snapshot=)``
+validate_snapshot=, source_kind=, existing_request=)``
     Outside any transaction. Reserves the durable request identity, quota and a copy lease, copies ``opener()`` (a zero-argument
     context-manager factory yielding a binary source) through a streaming SHA-256 with a limit+1 read, requires the hash to equal
     ``expected_sha256``, runs ``validate_snapshot(stream, send_as=, size=, filename=)`` on a read-only seekable view of the copy,
@@ -23,6 +23,8 @@ validate_snapshot=)``
     ``idempotency_conflict``. Any failure after the reservation spends the key (``staging_failed`` on retry). A failure the
     running attempt itself observes removes its partial copy at once; an attempt that merely disappears (a crash) keeps its
     record, bytes and reservation until its 24 hour ``expires_at``, and only then, with its lease also expired, is it cleaned up.
+    For a document source, ``existing_request`` reports the caller's latest lookup for the initial file checks. The reservation
+    transaction still decides whether the request is new.
 ``inspect(uow, payload_id)`` / ``find(uow, principal_id, request_key)`` / ``for_message(uow, message_id)`` / ``attach(uow, payload_id, message_id=, outbox_id=)``
     Short-transaction reads (a payload by id, by its durable request identity, or by the message it is attached to; ``None`` when
     there is none) and the one-way binding of a ready payload to its queued send (idempotent for the same pair).
@@ -54,6 +56,7 @@ import unicodedata
 
 from qorqut.private_files import fsync_directory, require_private_directory
 from qorqut_operations.contracts import DomainError, canonical_bytes, plain
+from qorqut_system import anchored_files
 from . import store
 from .media_schema import MAX_BYTES, OPERATION_NAME, TABLE
 
@@ -114,6 +117,15 @@ def validate_filename(name):
     return name
 
 
+def _require_document_access(*, copy):
+    if not anchored_files.private_entry_supported():
+        raise DomainError("source_unsupported",
+                          "This system cannot safely check the private file snapshot without following links")
+    if copy and not anchored_files.supported():
+        raise DomainError("source_unsupported",
+                          "This system cannot safely open an outbound file without following symbolic links")
+
+
 class MediaPayloads:
     # Contract limits. Instance attributes of the same name are the test seams; production never changes them.
     TOTAL_BYTES = 1 << 30
@@ -134,10 +146,14 @@ class MediaPayloads:
     # ----- public: staging ---------------------------------------------------------------------------------
 
     def stage(self, *, principal_id, request_key, arguments_hash, source_binding, expected_sha256, filename, send_as, opener,
-              validate_snapshot):
+              validate_snapshot, source_kind=None, existing_request=False):
         request = self._request(principal_id, request_key, arguments_hash, source_binding, expected_sha256, filename, send_as)
         if not callable(opener) or not callable(validate_snapshot):
             raise DomainError("validation_error", "opener and validate_snapshot must be callable")
+        if source_kind == "document":
+            # Rechecking document authority needs no file access. A retained key never reopens the source.
+            _require_document_access(copy=not existing_request)
+            request["source_kind"] = source_kind
         try:
             directory = self._directory_fd(create=True)
         except _Directory as exc:
@@ -190,6 +206,9 @@ class MediaPayloads:
                 f"SELECT * FROM {TABLE} WHERE installation_id=? AND principal_id=? AND operation_name=? AND request_key=?", identity).fetchone()
             if found is not None:
                 return self._repeated(uow, store.decode(found), request, now)
+            # The reservation's lookup decides whether a new copy can start, even if the earlier read saw a row.
+            if request.get("source_kind") == "document":
+                _require_document_access(copy=True)
             self._require_capacity(uow, request, now)
             row = uow.repository(TABLE).insert({
                 "id": secrets.token_hex(16), "installation_id": identity[0], "principal_id": request["principal_id"],

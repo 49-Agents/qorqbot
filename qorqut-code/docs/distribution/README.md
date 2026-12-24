@@ -43,6 +43,89 @@ Keep the terminal window open while you use Qorqbot. Press Ctrl+C in it to stop
 Qorqbot. To start again, open a terminal in the same folder and run `./qorqbot`.
 Your records stay in that folder; keep it where it is.
 
+## If Qorqbot does not start
+
+Qorqbot says why. Read the last lines in the window where you started it. If
+they only name the log, open `instance/logs/application.log` in the Qorqbot
+folder. The reason is near its end.
+
+Does a service manager start Qorqbot on your server? Then there is no window,
+and the reason is in the log of that service. With systemd, read it with
+`journalctl -u NAME`. NAME is the unit that you made.
+
+### An interrupted change must be finished first
+
+This can happen after a crash, a power cut or a full disk. You do not repair any
+data by hand.
+
+1. Stop Qorqbot.
+2. Near the end of the log you find the message, with one command on a line of
+   its own.
+3. Copy that whole line, run it in the terminal, and wait for the answer.
+4. Start Qorqbot again.
+
+The command finishes only what was already approved and saved. It refuses to run
+while Qorqbot is running. It has this form:
+
+```sh
+printf '%s\n' '{"operation":"lifecycle.recover","arguments":{}}' | PYTHON -I -B -m qorqut_agentic \
+  --root AUTHORED_FOLDER --state STATE_FOLDER --instance-lock LOCK_FILE \
+  --overseer-worktrees DRAFT_FOLDER --overseer-states DRAFT_STATE_FOLDER
+```
+
+Do not type this form yourself. The words in capitals are placeholders. The
+command that Qorqbot shows already has the right paths.
+
+If the command says that Git is still finishing an earlier step, wait 10 minutes
+and run it again.
+
+If the command says that it could not finish the change, do not repeat it. Your
+data is kept. Save its message, do not delete anything in the Qorqbot folder, and
+ask for help with the message.
+
+### Qorqbot is closed
+
+Qorqbot stays closed after a restore, and after a backup by an older version
+that did not finish. Make sure that Qorqbot is stopped, then run:
+
+```sh
+./qorqbot reopen
+```
+
+After that, start Qorqbot again. `reopen` may first ask you about the database
+file; its message says what to do. If it cannot open Qorqbot, it says why.
+Qorqbot stays closed, and the database is not changed. `./qorqbot status` says why
+Qorqbot is closed. You find more in
+[the backup guide](../BACKUP-AND-RESTORE.md#if-changes-stay-paused).
+
+### The database file was replaced
+
+Stop Qorqbot before you replace its database file or copy over it. Otherwise
+changes can be lost. Qorqbot notices it only at the next backup, so up to a day
+later.
+
+The database is three files in `instance/operations/.runtime/`:
+`operations.sqlite3`, `operations.sqlite3-wal` and `operations.sqlite3-shm`. They
+belong together. Do not put one of them back alone.
+
+If the old three files were only moved aside, the changes are still in them.
+Stop Qorqbot and put the old files back, instead of going on with the new one:
+move the new files away first, then move all three old files back under their
+old names. Then start Qorqbot.
+
+If Qorqbot says that the database file is not the one that it closed, restore a
+backup:
+
+1. Stop Qorqbot.
+2. Move the whole folder aside: `mv instance/operations instance/operations.old`
+3. Restore a backup. All further steps are in
+   [the backup guide](../BACKUP-AND-RESTORE.md).
+
+### The disk is full
+
+Free some space, then start Qorqbot again. If Qorqbot was running and paused
+changes because the disk was full, they open again by themselves.
+
 # Details
 
 ## Requirements
@@ -132,7 +215,15 @@ It does not install vendor programs, log into accounts, or send provider work.
 
 ## Backup, update and removal
 
-Back up the whole folder while Qorqbot and its agents are stopped. Update with:
+Keep a backup outside the Qorqbot folder. [The backup guide](../BACKUP-AND-RESTORE.md)
+says how to make one and how to bring Qorqbot back after a loss. A backup is
+restored with the same version of Qorqbot that made it.
+
+A copy of the whole stopped folder is a backup too. To put it back after the
+folder is gone, do not only copy it: use `./qorqbot restore --copy`, as the guide
+says.
+
+Update with:
 
 ```sh
 ./qorqbot update /path/to/qorqbot-VERSION-ubuntu24-x86_64.tar.gz --sha256 VERIFIED_HASH

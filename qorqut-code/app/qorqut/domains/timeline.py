@@ -29,6 +29,7 @@ from qorqut_operations.application.plans import PlanBuilder, ref, schema, timest
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
 from qorqut_operations.records.references import Ref, References
 from qorqut_operations.signoffs.prefix import SIGNOFF_ID, complete_signoff_id
+from qorqut_operations.signoffs.sources import BRIEF_SUBMIT, hidden_briefs
 from qorqut_operations.tasks.scope import task_namespace
 from qorqut_operations.timeline import filing, state as timeline_state
 from qorqut_operations.timeline.schema import ENTRIES, ITEM_TYPES, KINDS, QUESTIONS
@@ -117,6 +118,8 @@ FILE_SCHEMA = schema({"scope": {"const": "global"}, "item": ITEM,
 ANSWER_SCHEMA = schema({"scope": {"const": "global"}, "signoff_id": SIGNOFF_ID,
                        "kind": {"enum": ["decision", "fact"]}, "text": TEXT, "item": ITEM}, ("signoff_id", "kind", "text"))
 ANSWER_REF = "signoff:"
+# Keep ordinary approvals on the timeline. Filter private ones before counting or taking the first page.
+VISIBLE_APPROVAL = "(s.operation_name<>? OR s.id IN (SELECT value FROM json_each(?)))"
 LINKS_LIMIT = 50
 NOT_READABLE = "This item does not exist or you may not read it"
 CLOSED = {"forbidden", "policy_denied", "not_found", "invalid_principal", "record_moved"}
@@ -200,27 +203,51 @@ class Timeline:
             raise
         return task["title"]
 
+    def visible_briefs(self, ctx, item, uow):
+        """Brief links require the Signoff's own read in its original review scope."""
+        rows = uow.connection.execute(
+            "SELECT l.signoff_id,s.review_project_id FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
+            "WHERE l.source_type=? AND l.source_id=? AND l.source_project_id IS ? AND s.operation_name=?",
+            (item["type"], item["id"], item["project_id"], BRIEF_SUBMIT)).fetchall()
+        if not rows or self.app.signoffs is None:
+            return []
+        return list(self.app.signoffs.sources.readable(ctx, rows, uow))
+
+    def history(self, ctx, item, uow, limit, cursor):
+        """Keep each filing, but withhold the source copied by timeline_file_answer when its brief is private."""
+        entries, after = timeline_state.history(uow.connection, item, limit, cursor)
+        def brief_id(source):
+            ref = source.get("ref") if isinstance(source, dict) else None
+            return ref[len(ANSWER_REF):] if isinstance(ref, str) and ref.startswith(ANSWER_REF) else None
+        ids = {identity for entry in entries for source in entry["sources"] if (identity := brief_id(source))}
+        hidden = hidden_briefs(self.app.signoffs, ctx, ids, uow)
+        if hidden:
+            for entry in entries:
+                entry["sources"] = [source for source in entry["sources"] if brief_id(source) not in hidden]
+        return entries, after
+
     @staticmethod
-    def further_reading(item, uow):
+    def further_reading(item, uow, *, briefs=()):
         """``{subtasks, approvals, reports}`` counts for a Task; empty for a Project."""
         if item["type"] != "task":
             return {}
         connection, project, identity = uow.connection, item["project_id"], item["id"]
-        count = lambda sql: connection.execute(sql, (project, identity)).fetchone()[0]
+        count = lambda sql, *params: connection.execute(sql, (project, identity, *params)).fetchone()[0]
         return {"subtasks": count("SELECT COUNT(*) FROM tasks WHERE project_id IS ? AND parent_id=?"),
-                "approvals": count("SELECT COUNT(*) FROM signoff_source_links WHERE source_project_id IS ? AND source_type='task' AND source_id=?"),
+                "approvals": count("SELECT COUNT(*) FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
+                                   f"WHERE l.source_project_id IS ? AND l.source_type='task' AND l.source_id=? AND {VISIBLE_APPROVAL}",
+                                   BRIEF_SUBMIT, json.dumps(briefs)),
                 "reports": count("SELECT COUNT(*) FROM signoff_report_tasks WHERE task_project_id IS ? AND task_id=?")}
 
     def trusted(self, ctx, uow):
-        """Whether the caller is the installation owner or the configured coordinator in person: the two who may read every
-        approval, and so the only ones shown approval and report titles or the filings waiting for review."""
+        """The owner and the direct coordinator see titles on the links they may read and filings awaiting review."""
         current = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         if current.principal_kind == "human":
             return current.principal_id == installation_owner(uow)
         return current.delegation_assignment_id is None and current.principal_id == configured_ordubashy(uow)
 
     @staticmethod
-    def links(item, uow, titles=True):
+    def links(item, uow, titles=True, *, briefs=()):
         """The subtasks, approvals and reports of a Task as one-line links read from their own records. An approval's title
         can carry what its own read would hide (an email subject, a Global proposal), so ``titles`` false leaves the titles
         of approvals and reports out; a subtask's title is what the Task read already lists."""
@@ -230,8 +257,8 @@ class Timeline:
         title = "json_extract(s.preview_json,'$.title')"
         approvals = connection.execute(
             f"SELECT s.id, {title} AS title, s.state FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
-            "WHERE l.source_project_id IS ? AND l.source_type='task' AND l.source_id=? ORDER BY s.created_at LIMIT ?",
-            (project, identity, LINKS_LIMIT)).fetchall()
+            f"WHERE l.source_project_id IS ? AND l.source_type='task' AND l.source_id=? AND {VISIBLE_APPROVAL} "
+            "ORDER BY s.created_at LIMIT ?", (project, identity, BRIEF_SUBMIT, json.dumps(briefs), LINKS_LIMIT)).fetchall()
         reports = connection.execute(
             f"SELECT s.id, {title} AS title, s.state FROM signoff_report_tasks r JOIN signoffs s ON s.id=r.signoff_id "
             "WHERE r.task_project_id IS ? AND r.task_id=? ORDER BY s.created_at LIMIT ?", (project, identity, LINKS_LIMIT)).fetchall()
@@ -262,20 +289,22 @@ class Timeline:
         cursor = int(args["cursor"]) if args.get("cursor") else 0
         # The coordinator and the owner also see what already waits for the owner's review, so nothing is filed twice.
         waiting = self.waiting(ctx, item, uow) if not cursor else []
+        show_links = item["type"] == "task" and (not args.get("history") or not cursor)
+        briefs = self.visible_briefs(ctx, item, uow) if show_links else []
         if waiting:
             result["waiting_for_review"] = waiting
         if not args.get("history"):
             names = self.state_names(uow, held, waiting)
-            text = timeline_state.render(held, title, self.further_reading(item, uow), names)
+            text = timeline_state.render(held, title, self.further_reading(item, uow, briefs=briefs), names)
             if waiting:
                 text += "\nFilings waiting for the owner's review (already submitted; do not file them again):\n" + "\n".join(
                     f"- [{names.get(row['id'], row['id'])}] " + "; ".join(self.sentence(line) for line in row["changes"])
                     for row in waiting)
             return {**result, "state": held, "text": text}
-        entries, after = timeline_state.history(uow.connection, item, args.get("limit", 50), cursor)
+        entries, after = self.history(ctx, item, uow, args.get("limit", 50), cursor)
         return {**result, "entries": entries, "next_cursor": str(after) if after else None,
                 **({"closed_questions": timeline_state.closed_questions(uow.connection, item, LINKS_LIMIT),
-                    "links": self.links(item, uow, self.trusted(ctx, uow))} if not cursor else {})}
+                    "links": self.links(item, uow, self.trusted(ctx, uow), briefs=briefs)} if not cursor else {})}
 
     # -- filing ----------------------------------------------------------------------------------------------------
 
@@ -405,9 +434,9 @@ class Timeline:
         return f"Drop question: {line['question']}"
 
     def apply(self, ctx, plan, uow):
-        return self.file(plan.principal_id, plan.arguments, uow)
+        return self.file(plan.principal_id, plan.arguments, uow, ctx=ctx)
 
-    def file(self, principal_id, args, uow):
+    def file(self, principal_id, args, uow, *, ctx=None):
         """Append a filing's changes as ``principal_id`` and return the item's new state. The item must still exist, and every
         removal, answer and drop must still find its target standing."""
         self.permit(principal_id, uow)
@@ -421,8 +450,10 @@ class Timeline:
         self.current(item, uow)
         made = filing.write(uow.connection, item, args["changes"], args.get("sources", []), created_by=principal_id, at=timestamp())
         held = timeline_state.state(uow.connection, item)
+        briefs = self.visible_briefs(ctx, item, uow) if ctx and item["type"] == "task" else []
+        further = self.further_reading(item, uow, briefs=briefs)
         result = {"item": held["item"], "revision": held["revision"], "filed": made, "state": held,
-                  "text": timeline_state.render(held, title, self.further_reading(item, uow), self.state_names(uow, held))}
+                  "text": timeline_state.render(held, title, further, self.state_names(uow, held))}
         size = timeline_state.standing_size(held, title)
         if size > timeline_state.WARNING_CHARACTERS:
             result["warning"] = (f"This item's standing state is now {size} characters; about {timeline_state.WARNING_CHARACTERS} "
@@ -503,4 +534,4 @@ class Timeline:
         args = plain(plan.arguments)
         row, item, title, quote = self.answered(ctx, args, uow)
         return self.file(plan.principal_id, {"item": item, "changes": [{"action": "add", "kind": args["kind"], "text": args["text"]}],
-                                             "sources": [{"quote": quote, "ref": ANSWER_REF + row["id"]}]}, uow)
+                                             "sources": [{"quote": quote, "ref": ANSWER_REF + row["id"]}]}, uow, ctx=ctx)

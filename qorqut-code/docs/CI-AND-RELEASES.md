@@ -7,8 +7,8 @@ triggers. There is one authoritative copy of each workflow in `.github/workflows
 | --- | --- |
 | Documentation in the explicit documentation directories | Secret scan and CI selection tests |
 | Dashboard | Node dashboard tests |
-| Application/engine code and managed instructions | Current backend tests |
-| HTTP/service interfaces | Backend and dashboard tests |
+| Application/engine code and managed instructions | Backend tests: app, email, context and telegram suites, each with its own result |
+| HTTP/service interfaces, browser support, dashboard parts of extensions and the test runner | At least backend and dashboard tests |
 | Installer, packaging, shared installation contracts or dependency metadata | Backend tests and downloadable archive qualification |
 | A built-in extension folder | Backend tests and the download qualification that carries it |
 | CI rules or unclassified inputs | All checks |
@@ -31,9 +31,10 @@ python3 qorqut-code/tools/run_tests.py --suite ci
 The runner and its options are described in [Running tests](../README.md#running-tests).
 
 Backend CI installs the current first-party sources and runs the current
-`app/tests`, preparation tests and distribution unit tests. Dashboard CI uses
-Node's test runner; tests that explicitly require an unavailable local browser
-report skips. Browser/provider sign-in acceptance remains a separate check.
+`app/tests`, preparation tests and distribution unit tests. Dashboard CI
+installs Playwright with its Chromium and runs the dashboard suite with
+`--require-browser`: a missing browser, or a test skipped for lack of one, fails
+the job. Browser/provider sign-in acceptance remains a separate check.
 No live installation, account, native conversation or provider is a test fixture.
 
 ## Download releases

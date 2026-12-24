@@ -34,6 +34,10 @@ start, as does a value set while the host is closed (the row's own values are wh
 The parts this drives are the ``SessionStore`` and the ``ExpertRuntime``, both supplied by ``service.build``: nothing
 here imports them, so a fake of each covers every route. ``start``/``stop`` run the runtime's ``tick`` on one service
 thread, started with the other service threads (``service/runtime.py``).
+
+Every POST is counted as session work until it has written its result (``native_chat/session_work.py``), as the agent
+chat's are: the service's stop waits for it, and refuses a new one. A client that runs already is not counted: its host
+outlives the service on purpose.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ from starlette.responses import StreamingResponse
 
 from qorqut.native_chat import uploads
 from qorqut.native_chat.contracts import PROVIDERS
+from qorqut.native_chat.session_work import SessionWork
 from qorqut.file_viewer.paths import escape_label, viewer_url
 from qorqut.managed_runtime import models, options as stored_options
 from qorqut.managed_runtime.state import now_iso
@@ -85,8 +90,9 @@ class ExpertHttp:
     (``service.py`` reads it from the existing client code); ``classes_root`` is ``<operations>/expert-agents``, whose
     ``loaded-classes`` the class loader reads and whose parent is the operations root the file viewer serves."""
 
-    def __init__(self, *, store, runtime, classes_root, providers):
+    def __init__(self, *, store, runtime, classes_root, providers, session_work=None):
         self.store, self.runtime = store, runtime
+        self.session_work = session_work or SessionWork()     # Chat's own in the service: its stop waits for what is counted
         self.classes_root, self.providers = Path(classes_root), providers
         self.stop_event, self.thread = Event(), None
         self.interval = TICK_SECONDS
@@ -132,6 +138,12 @@ class ExpertHttp:
 
     # ----- one request -----------------------------------------------------------------------------------------------
 
+    async def _change(self, call):
+        """Run the whole of one change the owner asks for in a worker thread, counted until it has written its result
+        (``native_chat/session_work.py``): stopping the service waits for it. One change is one call, so the refusal while
+        writes are closed always means that nothing was done."""
+        return await anyio.to_thread.run_sync(partial(self.session_work.during, "expert-request", call))
+
     async def route(self, request, tail, request_id):
         """Answer one request; ``tail`` is the path after ``/api/root/expert-agents/``, already split.
 
@@ -174,30 +186,34 @@ class ExpertHttp:
             if provider not in PROVIDERS:
                 raise DomainError("validation_error", "provider must be claude or codex")
             name = _text(body["name"], "name", empty=True) if body.get("name") is not None else None
-            return self._answer(await run(partial(self.store.create, _text(body["class"], "class"), provider, name)), request_id)
+            return self._answer(await self._change(partial(self.store.create, _text(body["class"], "class"), provider, name)), request_id)
         if len(tail) >= 2 and tail[0] == "sessions":
             session_id, rest = tail[1], tail[2:]
             if not rest:
                 body = await read_json(request, limit=MAX_BODY)
                 checked_fields(body, {"name", "state"})
-                row = None
-                if "name" in body:
-                    row = await run(partial(self.store.rename, session_id, _text(body["name"], "name", empty=True)))
-                if "state" in body:
-                    row = await run(partial(self.store.set_state, session_id, _text(body["state"], "state")))
-                return self._answer(row if row is not None else await run(partial(self.store.get, session_id)), request_id)
+
+                def edit():
+                    row = None
+                    if "name" in body:
+                        row = self.store.rename(session_id, _text(body["name"], "name", empty=True))
+                    if "state" in body:
+                        row = self.store.set_state(session_id, _text(body["state"], "state"))
+                    return row if row is not None else self.store.get(session_id)
+                return self._answer(await self._change(edit), request_id)
             if rest == ["archive"]:
-                # Its host is closed first: an archived session leaves nothing running behind it.
-                await run(partial(self.runtime.close, session_id))
-                return self._answer(await run(partial(self.store.archive, session_id)), request_id)
+                def archive():
+                    self.runtime.close(session_id)      # first: an archived session leaves nothing running behind it
+                    return self.store.archive(session_id)
+                return self._answer(await self._change(archive), request_id)
             if rest == ["seen"]:
-                return self._answer(await run(partial(self.store.mark_seen, session_id, _now())), request_id)
+                return self._answer(await self._change(partial(self.store.mark_seen, session_id, _now())), request_id)
             if rest == ["chat", "options"]:
                 return await self._change_options(request, session_id, request_id)
             if rest == ["chat", "messages"]:
                 return await self._message(request, session_id, request_id)
             if rest == ["chat", "interrupt"]:
-                await run(partial(self.runtime.interrupt, session_id))
+                await self._change(partial(self.runtime.interrupt, session_id))
                 status = await run(partial(self._status, session_id))
                 return self._answer({"stopped": True, "working": bool(status.get("turn_running"))}, request_id)
             if rest == ["chat", "attachments"]:
@@ -277,7 +293,7 @@ class ExpertHttp:
         """Store the owner's model and/or effort, hand a set value to an open host, and answer the options view."""
         body = await read_json(request, limit=MAX_BODY)
         checked_fields(body, OPTION_FIELDS)
-        return self._answer(await anyio.to_thread.run_sync(partial(self._set_options, session_id, body)), request_id)
+        return self._answer(await self._change(partial(self._set_options, session_id, body)), request_id)
 
     def _set_options(self, session_id, body) -> dict:
         """The session's stored model and/or effort (``null`` clears one), validated as the agent chat's options route
@@ -340,16 +356,19 @@ class ExpertHttp:
             raise DomainError("validation_error", "A message needs its text")
         if not isinstance(key, str) or not _KEY.fullmatch(key):
             raise DomainError("validation_error", "An idempotency key of 8-120 characters is required")
-        run = anyio.to_thread.run_sync
-        # The session is named by the path: one this installation does not know is not found before anything opens.
-        await run(partial(self.store.get, session_id))
         # The same key in the same session names the same message, so a retried request is not sent twice by the client.
         message_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([session_id, key], separators=(",", ":"))))
-        opened = not (await run(partial(self._status, session_id))).get("open")
-        if opened:
-            await run(partial(self.runtime.open, session_id))
-        await run(partial(self.runtime.send, session_id, text, message_uuid))
-        answer = await run(partial(self._chat_state, session_id))
+
+        def deliver():
+            # The session is named by the path: one this installation does not know is not found before anything opens.
+            self.store.get(session_id)
+            opened = not self._status(session_id).get("open")
+            if opened:
+                self.runtime.open(session_id)
+            self.runtime.send(session_id, text, message_uuid)
+            return opened
+        opened = await self._change(deliver)
+        answer = await anyio.to_thread.run_sync(partial(self._chat_state, session_id))
         return self._answer({**answer, "message_uuid": message_uuid, "created": opened}, request_id)
 
     async def _attachment(self, request, session_id, request_id):
@@ -374,7 +393,7 @@ class ExpertHttp:
             if size > uploads.MAX_BYTES:
                 raise DomainError("payload_too_large", "Files must be 25 MB or smaller")
             body.append(chunk)
-        return self._answer(await run(partial(self._save, session_id, key, name, b"".join(body))), request_id)
+        return self._answer(await self._change(partial(self._save, session_id, key, name, b"".join(body))), request_id)
 
     def _save(self, session_id, key, name, data) -> dict:
         """Save one attachment into ``work/<class>/<id>/uploads/`` and answer what the composer appends."""

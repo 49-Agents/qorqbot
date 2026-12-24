@@ -6,12 +6,18 @@ unchanged preview. This never reads transcripts or reruns a provider/job.
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
 
+from qorqut.composition.assembly import host_assembly
+from qorqut.composition.extension_tables import recorded
+from qorqut.extensions import NO_EXTENSIONS, select
+from qorqut.installation import extensions_configuration
+from qorqut.service.changes import ChangeFeed
 from qorqut_operations.contracts import DomainError, canonical_hash, utc_now
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.repositories import decode_row
@@ -88,9 +94,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database", type=Path)
     parser.add_argument("--apply-plan", type=Path, help="Apply this previously reviewed JSON preview during closed maintenance")
+    parser.add_argument("--extensions-config", type=Path, help="The extension configuration the store was made with")
     args = parser.parse_args(argv)
     if args.apply_plan:
-        result = apply(Database(args.database).open_existing(), json.loads(args.apply_plan.read_text()))
+        plan = json.loads(args.apply_plan.read_text())
+        selection = NO_EXTENSIONS
+        if args.extensions_config is not None:
+            selection = select(extensions_configuration(args.extensions_config)["extensions"])
+        assembly = host_assembly(ChangeFeed(), selection, tables=recorded(args.database))
+        with closing(Database(args.database, assembly=assembly).open_existing()) as database:
+            result = apply(database, plan)
     else:
         result = preview(args.database)
     print(json.dumps(result, ensure_ascii=False, indent=2))

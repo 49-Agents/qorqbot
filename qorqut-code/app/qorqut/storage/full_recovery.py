@@ -12,7 +12,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut_system import programs
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -23,14 +23,19 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 from typing import Protocol
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError, utc_now
-from qorqut_system import private_files
-from qorqut.migration.snapshots import _fsync_directory, restore_snapshot, verify_snapshot
+from qorqut_system import platform, private_files
+from qorqut.migration.snapshots import (_fsync_directory, folder_modes, restore_snapshot, set_folder_modes,
+                                        verify_snapshot)
 from qorqut_context.integration.recovery import CAPTURE_DIRECTORY, ContextRecovery
-from qorqut.storage.recovery import BackupStore, require_target_projects, snapshot_database
+from qorqut.storage import installation_parts
+from qorqut.storage.maintenance_gate import FULL_RESTORE_MESSAGE
+from qorqut.storage.recovery import (BackupStore, _restore_publication, _verification_copy, require_target_projects,
+                                     snapshot_database)
 
 
 RESTIC_VERSION = "0.19.1"
@@ -150,6 +155,11 @@ def _validate_linked_gitdir(git_file: Path, root_git: Path) -> None:
             raise DomainError("backup_incomplete", "Registered project Git common directory is not the installation Git directory")
 
 
+def _private_child() -> dict:
+    """What makes a child process create only private files, without touching this process's umask."""
+    return {} if platform.family() == "windows" else {"umask": 0o077}
+
+
 def _regular_secret_file(path: Path) -> None:
     try:
         mode = path.lstat().st_mode
@@ -164,6 +174,11 @@ def _regular_secret_file(path: Path) -> None:
 def _digest(path: Path) -> str:
     with path.open("rb") as stream:
         return sha256(stream.read()).hexdigest()
+
+
+def _block(metadata: dict) -> dict:
+    """What a generation holds, as ``create``, ``verify`` and ``restore`` name it."""
+    return {key: metadata[key] for key in ("complete", "contents", "left_out", "not_recognised", "not_saved", "working")}
 
 
 def _restic_time(value: str) -> str:
@@ -204,10 +219,12 @@ class ResticBinary:
 
 
 class _Restic:
-    def __init__(self, binary: ResticBinary, repository: Path, password_file: Path, *, timeout_seconds: int, installation_tag: str):
+    def __init__(self, binary: ResticBinary, repository: Path, password_file: Path, *, timeout_seconds: int, installation_tag: str,
+                 earlier_tag: str):
         self.binary, self.repository, self.password_file = binary, repository, password_file
         self.timeout_seconds = timeout_seconds
-        self.installation_tag = installation_tag
+        # New snapshots carry ``installation_tag``. Those under ``earlier_tag`` are still read and pruned, on their own.
+        self.installation_tag, self.earlier_tag = installation_tag, earlier_tag
         self._checked_binary = False
 
     def _run(self, arguments: list[str], *, json_output: bool = False) -> str:
@@ -224,11 +241,14 @@ class _Restic:
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
-                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
+                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds,
+                                       **_private_child())
         except subprocess.TimeoutExpired:
-            raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True) from None
+            raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True,
+                              details={"owner_message": installation_parts.RESTIC_DID_NOT_FINISH}) from None
         except OSError as exc:
-            raise DomainError("backup_incomplete", "Pinned restic command could not run", retryable=True) from exc
+            raise DomainError("backup_incomplete", "Pinned restic command could not run", retryable=True,
+                              details={"owner_message": installation_parts.RESTIC_DID_NOT_FINISH}) from exc
         finally:
             shutil.rmtree(cache, ignore_errors=True)
         if completed.returncode:
@@ -256,10 +276,14 @@ class _Restic:
         self._run(["init"])
 
     def snapshots(self, generation: str | None = None) -> list[dict]:
-        tags = [_FULL_TAG, self.installation_tag]
-        if generation:
-            tags.append(_GENERATION_TAG + generation)
-        output = self._run(["snapshots", "--tag", ",".join(tags)], json_output=True)
+        arguments = ["snapshots"]
+        # Each ``--tag`` is one set of tags that must all be there; a snapshot of either set is listed.
+        for installation_tag in (self.installation_tag, self.earlier_tag):
+            tags = [_FULL_TAG, installation_tag]
+            if generation:
+                tags.append(_GENERATION_TAG + generation)
+            arguments += ["--tag", ",".join(tags)]
+        output = self._run(arguments, json_output=True)
         try:
             result = json.loads(output)
         except (TypeError, ValueError) as exc:
@@ -280,9 +304,13 @@ class _Restic:
     def restore(self, snapshot_id: str, target: Path) -> None:
         self._run(["restore", snapshot_id, "--target", str(target), "--overwrite", "never"])
 
+    def dump(self, snapshot_id: str, path: Path) -> str:
+        return self._run(["dump", snapshot_id, str(path)])
+
     def forget(self, *, daily: int, weekly: int) -> None:
-        self._run(["forget", "--tag", _FULL_TAG + "," + self.installation_tag, "--group-by", "host",
-                   "--keep-daily", str(daily), "--keep-weekly", str(weekly), "--prune"])
+        for installation_tag in (self.installation_tag, self.earlier_tag):
+            self._run(["forget", "--tag", _FULL_TAG + "," + installation_tag, "--group-by", "host",
+                       "--keep-daily", str(daily), "--keep-weekly", str(weekly), "--prune"])
 
 
 @dataclass(frozen=True)
@@ -345,8 +373,10 @@ class FullRecoveryStore:
             self.database_relative = _absolute(database.path).relative_to(self.root)
         except (AttributeError, ValueError) as exc:
             raise DomainError("invalid_configuration", "Database must be located under the operations root") from exc
+        installation = sha256(str(self.root).encode()).hexdigest()
         self.restic = _Restic(restic, self.repository, self.password_file, timeout_seconds=command_timeout_seconds,
-                              installation_tag="qorqut-installation:" + sha256(str(self.root).encode()).hexdigest())
+                              installation_tag="qorqut-installation-v3:" + installation,
+                              earlier_tag="qorqut-installation:" + installation)
         self.clock = clock
         self.context = ContextRecovery(paths.context, paths.context_runtime, paths.operations)
 
@@ -373,8 +403,6 @@ class FullRecoveryStore:
         if root_git is not None and not stat.S_ISDIR(root_git_mode):
             raise DomainError("backup_incomplete", "Installation Git metadata is not a contained directory")
         paths = [authority]
-        if root_git is not None:
-            paths.append(root_git)
         for project in projects:
             try:
                 folder = Path(project["root"])
@@ -439,12 +467,13 @@ class FullRecoveryStore:
             if snapshots:
                 existing = self._snapshot(generation_id)
         if existing is not None:
-            self.restic.verify()
-            return FullRecoveryGeneration(generation_id, existing["short_id"], existing.get("time", ""), str(self.root),
-                                          tuple(existing.get("paths", ()))).to_dict()
-        self.repository.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # An earlier attempt stored it and ended, or failed its check, before the row could say so.
+            result, saved = self._verified(generation_id, existing)
+            self._authority_store()._remember(generation_id, "complete", metadata=saved, path=self.repository)
+            return result
+        private_files.make_private_folders(self.repository)
         private_files.set_private(self.repository, mode=0o700)
-        self.authority_staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_files.make_private_folders(self.authority_staging)
         private_files.set_private(self.authority_staging, mode=0o700)
         authority = self._authority_source(generation_id)
         if authority.exists():
@@ -452,34 +481,61 @@ class FullRecoveryStore:
         try:
             with quiescence as barrier:
                 # The yielded value is the actual recovery barrier proof; the authority generation is captured under it.
-                authority_store = BackupStore(self.database, self.paths, destination=self.authority_staging,
-                                              extensions=self.extensions, clock=self.clock)
-                authority_store.create(generation_id, barrier=barrier)
-                paths = self._runtime_sources(authority)
-                if not self.restic.initialized():
-                    if not self.initialize_repository or self._repository_preexisted and any(self.repository.iterdir()):
-                        raise DomainError("invalid_configuration", "Recovery repository must be explicitly initialized before capture")
-                    self.restic.init()
-                timestamp = self.clock()
-                self.restic.backup(paths, generation_id, _restic_time(timestamp), excludes=())
-                snapshot = self._snapshot(generation_id)
-                self.restic.verify()
+                authority_store = self._authority_store()
+                saved = authority_store.create(generation_id, barrier=barrier)
+                # The row says ``complete`` only once the snapshot is found and checked, still under the barrier.
+                try:
+                    paths = self._runtime_sources(authority)
+                    if not self.restic.initialized():
+                        if not self.initialize_repository or self._repository_preexisted and any(self.repository.iterdir()):
+                            raise DomainError("invalid_configuration",
+                                              "Recovery repository must be explicitly initialized before capture")
+                        self.restic.init()
+                    timestamp = self.clock()
+                    self.restic.backup(paths, generation_id, _restic_time(timestamp), excludes=())
+                    snapshot = self._snapshot(generation_id)
+                    self.restic.verify()
+                except Exception as error:
+                    failure = error if isinstance(error, DomainError) else DomainError(
+                        "backup_incomplete", "Private backup could not be completed")
+                    if failure is not error:
+                        failure.__cause__ = error
+                    authority_store._record_failure(generation_id, failure, authority, path=self.repository)
+                    if isinstance(error, OSError):
+                        raise failure  # so that the caller reads why, also when the cause is lack of space
+                    raise
+                authority_store._remember(generation_id, "complete", metadata=saved, path=self.repository)
             result = FullRecoveryGeneration(generation_id, snapshot["short_id"], snapshot.get("time", timestamp), str(self.root),
                                             tuple(str(path) for path in paths))
             # A failed capture never reaches retention.  The new encrypted generation
             # has already passed a full data read before older snapshots are pruned.
             self.restic.forget(daily=daily, weekly=weekly)
-            return result.to_dict()
+            return {**result.to_dict(), **_block(saved)}
         finally:
             # Plaintext authority generations exist only while restic is capturing them.
             shutil.rmtree(authority, ignore_errors=True)
 
     def verify(self, generation_id: str) -> dict:
         generation_id = _uuid(generation_id)
-        snapshot = self._snapshot(generation_id)
+        return self._verified(generation_id, self._snapshot(generation_id))[0]
+
+    def _authority_store(self) -> BackupStore:
+        """The store of the generation inside a full backup."""
+        return BackupStore(self.database, self.paths, destination=self.authority_staging, extensions=self.extensions,
+                           clock=self.clock, full=True)
+
+    def _verified(self, generation_id: str, snapshot: dict) -> tuple[dict, dict]:
+        """``(result, generation metadata)``: restic's own check proves the bytes; ``generation.json`` says what they
+        hold."""
         self.restic.verify()
-        return FullRecoveryGeneration(generation_id, snapshot["short_id"], snapshot.get("time", ""), str(self.root),
-                                      tuple(snapshot.get("paths", ()))).to_dict()
+        output = self.restic.dump(snapshot["short_id"], self._authority_source(generation_id) / "generation.json")
+        try:
+            saved = installation_parts.described(json.loads(output))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DomainError("invalid_backup", "Authority snapshot has no valid generation record") from exc
+        result = FullRecoveryGeneration(generation_id, snapshot["short_id"], snapshot.get("time", ""), str(self.root),
+                                        tuple(snapshot.get("paths", ())))
+        return {**result.to_dict(), **_block(saved)}, saved
 
     def _restore_destination(self, destination: Path | str) -> Path:
         destination = _absolute(destination)
@@ -512,7 +568,7 @@ class FullRecoveryStore:
             if source.exists() or source.is_symlink():
                 if destination.exists() or destination.is_symlink():
                     raise DomainError("invalid_restore", "Restored project code tree conflicts")
-                destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                private_files.make_private_folders(destination.parent)
                 if destination.parent.is_symlink():
                     raise DomainError("invalid_restore", "Restored project code parent is not safe")
                 os.rename(source, destination)
@@ -521,7 +577,7 @@ class FullRecoveryStore:
             if git_source.exists() or git_source.is_symlink():
                 if git_destination.exists() or git_destination.is_symlink():
                     raise DomainError("invalid_restore", "Restored project Git metadata conflicts with authority data")
-                git_destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                private_files.make_private_folders(git_destination.parent)
                 if git_destination.parent.is_symlink():
                     raise DomainError("invalid_restore", "Restored project Git parent is not safe")
                 os.rename(git_source, git_destination)
@@ -531,12 +587,12 @@ class FullRecoveryStore:
                 continue
             if destination.exists() or destination.is_symlink():
                 raise DomainError("invalid_restore", "Restored runtime tree conflicts with authority data")
-            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_files.make_private_folders(destination.parent)
             if destination.parent.is_symlink():
                 raise DomainError("invalid_restore", "Restored runtime parent is not safe")
             os.rename(source, destination)
 
-    def _restore_authority(self, authority: Path, generation_id: str, target: Path) -> tuple[dict, Path]:
+    def _restore_authority(self, authority: Path, generation_id: str, target: Path) -> tuple[dict, Path, dict, dict]:
         """Restore verified storage bytes without consulting the currently-live root.
 
         This parallels :meth:`BackupStore.restore` so original-path recovery can
@@ -546,7 +602,7 @@ class FullRecoveryStore:
         """
         try:
             metadata = json.loads((authority / "generation.json").read_text(encoding="utf-8"))
-            if (metadata["schema_version"] != 2 or metadata["generation_id"] != generation_id
+            if (metadata["schema_version"] not in (2, 3) or metadata["generation_id"] != generation_id
                     or metadata["database_relative_path"] != self.database_relative.as_posix()
                     or metadata["state"] != "complete"):
                 raise ValueError
@@ -559,51 +615,91 @@ class FullRecoveryStore:
             if manifest.root != self.root:
                 raise ValueError
             require_target_projects(manifest, authority / "state.sqlite3", self.paths)
+            modes = folder_modes(metadata["authored"].get("folders", ()), [item["path"] for item in manifest.data["files"]])
             restore_snapshot(authority / "authored", target)
             saved = snapshot_database(self.database, self.extensions, authority / "state.sqlite3")
             restored = saved.restore(authority / "state.sqlite3", target / self.database_relative,
                                      expected_checksum=metadata["database"]["checksum"])
-            with restored.transaction() as uow:
-                repo, row = uow.repository("maintenance_state"), uow.repository("maintenance_state").get("service")
-                values = {"state": "closed", "message": "Full isolated restore; original root bindings retained. Do not activate here."}
-                if row:
-                    repo.update("service", values, expected_revision=row["revision"])
-                else:
-                    repo.insert({"id": "service", **values})
+            try:
+                with restored.transaction() as uow:
+                    repo, row = uow.repository("maintenance_state"), uow.repository("maintenance_state").get("service")
+                    values = {"state": "closed", "message": FULL_RESTORE_MESSAGE}
+                    if row:
+                        repo.update("service", values, expected_revision=row["revision"])
+                    else:
+                        repo.insert({"id": "service", **values})
+            except BaseException as error:
+                try:
+                    restored.close()
+                except Exception:
+                    error.add_note("The restored database could not be closed.")
+                raise
+            # Its files must not stay open while the staged root that holds them is renamed.
+            restored.close()
             parity = saved.validate_snapshot(restored.path)
             expected = dict(metadata["database"]["record_counts"])
             expected["maintenance_state"] = max(1, expected["maintenance_state"])
             if parity["record_counts"] != expected:
                 raise ValueError
+            if metadata["schema_version"] == 3:
+                component = authority / installation_parts.FOLDER
+                parts = installation_parts.place(component, installation_parts.verify(
+                    component, metadata["installation"], _verification_copy), target)
+                # Both may record a folder: it gets no right that one of the two records lacks.
+                modes.update({path: mode & modes.get(path, mode) for path, mode in parts.items()})
+                installation_parts.keep_closed(target, metadata["not_saved"])
             _fsync_directory(target)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError) as exc:
             raise DomainError("invalid_restore", "Restored authority bytes do not pass generation verification") from exc
-        return context, self.context.mark_incomplete(target, generation_id)
+        return (context, self.context.mark_incomplete(target, generation_id),
+                _block(installation_parts.described(metadata)), modes)
 
     def _restore(self, generation_id: str, destination: Path) -> dict:
+        result, modes = self._rebuild(generation_id, destination)
+        return {**result, "kept_private": set_folder_modes(destination, modes),
+                "whatsapp_closed": (installation_parts.closed_notice(installation_parts.closed_file(destination))
+                                    if installation_parts.choices_lost(result["not_saved"]) else None)}
+
+    def restore_in_place(self, generation_id: str, select, prepare) -> tuple[dict, dict]:
+        """As ``BackupStore.restore_in_place``. ``select(generation)`` gives the extension selection that the restored
+        generation is composed with, because the installation's own list is lost too."""
+        return self._rebuild(_uuid(generation_id), self.root, select, prepare)
+
+    def _rebuild(self, generation_id: str, destination: Path, select=None, prepare=lambda folder: None) -> tuple[dict, dict]:
         snapshot = self._snapshot(generation_id)
         self.restic.verify()
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        raw = Path(private_files.make_temporary_folder(folder=destination.parent, prefix=".full-recovery-"))
-        try:
-            self.restic.restore(snapshot["short_id"], raw)
-            raw_root = self._raw_path(raw, self.root)
-            raw_authority = self._raw_path(raw, self._authority_source(generation_id))
-            if not raw_root.is_dir() or not raw_authority.is_dir():
-                raise DomainError("invalid_restore", "Encrypted snapshot omitted the recovery root or authority generation")
-            staging = raw / "rehearsal-root"
-            context, marker = self._restore_authority(raw_authority, generation_id, staging)
-            self._merge_runtime(raw_root, staging, raw_authority)
-            if destination.exists():
-                destination.rmdir()
-            os.rename(staging, destination)
-            # The Context pair is restored last, where it will live; until then the root carries its incomplete marker.
-            restored = self.context.restore(raw_authority / CAPTURE_DIRECTORY, context, destination,
-                                            marker=destination / marker.relative_to(staging))
-        finally:
-            shutil.rmtree(raw, ignore_errors=True)
+        private_files.make_private_folders(destination.parent)
+        with _restore_publication(destination, ".full-recovery-") as (raw, publish):
+            try:
+                self.restic.restore(snapshot["short_id"], raw)
+                raw_root = self._raw_path(raw, self.root)
+                raw_authority = self._raw_path(raw, self._authority_source(generation_id))
+                if not raw_authority.is_dir():
+                    raise DomainError("invalid_restore", "Encrypted snapshot omitted the authority generation")
+                # A snapshot names what it was made of: project code and project repositories too.
+                for path in snapshot.get("paths", ()):
+                    restored_path = self._raw_path(raw, Path(path))
+                    if not (restored_path.exists() or restored_path.is_symlink()):
+                        raise DomainError("invalid_restore", f"The restored backup lacks {path}", details={"path": path})
+                if select is not None:
+                    self.extensions = select(raw_authority)
+                staging = raw / "rehearsal-root"
+                context, marker, block, modes = self._restore_authority(raw_authority, generation_id, staging)
+                original = self.context.marker_identity(marker)
+                self._merge_runtime(raw_root, staging, raw_authority)
+                prepare(staging)
+                publish(staging.name)
+                # The Context pair is restored last, where it will live; until then the root carries its incomplete marker.
+                restored = self.context.restore(raw_authority / CAPTURE_DIRECTORY, context, destination,
+                                                marker=destination / marker.relative_to(staging), original=original)
+            finally:
+                # The rehearsal in it can be deeper than ``rmtree`` goes, whose failure would hide the real one.
+                with suppress(OSError):
+                    installation_parts.empty_tree(raw)
+                shutil.rmtree(raw, ignore_errors=True)
         return {"generation_id": generation_id, "snapshot_id": snapshot["short_id"], "destination": str(destination),
-                "activation_root": str(self.root), "state": "closed", "scope": "full_installation", "context": restored}
+                "activation_root": str(self.root), "state": "closed", "scope": "installation_without_secrets",
+                "context": restored, **block}, modes
 
     def restore(self, generation_id: str, destination: Path | str) -> dict:
         """Rehearse one complete installation generation into an isolated empty root.

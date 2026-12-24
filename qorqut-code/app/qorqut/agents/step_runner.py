@@ -160,6 +160,21 @@ def verdict(step, operation_id):
     return attempt['status'] == 'failed', attempt.get('feedback') or ''
 
 
+def unknown_outcome(outcome):
+    """The attempt of a blocked check whose tool may have run without anybody knowing what came of it, or ``None``."""
+    attempt = next((item for step in outcome.run['steps'] for item in step.get('attempts', ())
+                    if item['operation_id'] == outcome.operation_id), None)
+    return attempt if outcome.blocked and attempt is not None and attempt['details'].get('unresolved') else None
+
+
+def skip_warning(outcome):
+    """What the caller of a skip is told when a check of the skipped step may have run its tool, or ``''``."""
+    step = next((event['payload']['step_id'] for event in outcome.run.get('events', ()) if event['type'] == 'step_skipped'
+                 and event['payload']['operation_id'] == outcome.operation_id and event['payload'].get('unresolved')), None)
+    return '' if step is None else (f'Step {step} is skipped, but its check tool may have run: what came of it is unknown, '
+                                    'and the skip does not settle that.')
+
+
 def texts(step):
     """The texts the step's hooks handed to the agent side, oldest first, as ``{event, action, text}``.
 
@@ -452,7 +467,9 @@ class Home:
 class Outcome:
     """What ``act`` did, handed to ``apply``: the run as the operation left it and as it stands now, the engine operation,
     the notices to write (``told``), and what the step's hooks did that is left to tell (``fired``), in the order the
-    hooks ran: ``{type: notify}`` entries, one inbox event each, and ``{type: text}`` entries, texts to hand over."""
+    hooks ran: ``{type: notify}`` entries, one inbox event each, and ``{type: text}`` entries, texts to hand over.
+    ``verdict`` and ``blocked`` say what a check came to, and ``checked`` names the step it was made on: the step in hand
+    may be another one by now."""
     run: dict
     now: dict
     operation_id: str
@@ -460,6 +477,7 @@ class Outcome:
     fired: list = field(default_factory=list)
     verdict: tuple | None = None
     blocked: str | None = None
+    checked: str | None = None
 
 
 class StepRunner:
@@ -659,6 +677,7 @@ class StepRunner:
         waiting = step is not None and step['verification'] == AWAITING
         finished = step is not None and step['state'] in FINISHED
         output, engine, given = None, None, arguments.get('output')
+        unready = lambda: home.refusal(StateConflictError(f"step {step['id']!r} is not ready"), name, arguments, before)
         if action == 'done' and kind == 'review':
             # A worker only ever hands a review step in, also after it was sent back; the coordinator or the owner finishes
             # it, which for a step that waits is its approval. A step that was finished by its approval is asked of the
@@ -673,8 +692,9 @@ class StepRunner:
             elif kind is not None:
                 # The check is looked up before the run is touched, whatever the step's state: a step that cannot be
                 # marked now is refused here, so no later change of the run lets it through unchecked.
-                if not step['ready']:
-                    raise home.refusal(StateConflictError(f"step {step['id']!r} is not ready"), name, arguments, before)
+                # An open tool check is let through further down, for the very action that opened it.
+                if not step['ready'] and kind != 'tool':
+                    raise unready()
                 output = {'check': 'tool'} if kind == 'tool' else self.verify(home, ctx, arguments, step)
         else:
             engine = {'add': 'add', 'skip': 'skip', 'confirm': 'review'}[action]
@@ -694,6 +714,15 @@ class StepRunner:
         # A repeated request reaches this stage again before its saved receipt is found, so the engine key is made from
         # what was said, not from the request: saying the same thing twice changes the run once.
         operation_id = 'step-' + hashlib.sha256(json.dumps([name, home.key, said], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:48]
+        if action == 'done' and kind == 'tool':
+            # A check that was cut short is taken up again only by the same action of the same caller. The engine then goes
+            # by the check's receipt: it runs the tool only when there is none.
+            opened = next((item for item in step['attempts'] if item['status'] == 'verifying'
+                           and item['operation_id'] == operation_id and item['actor'] == actor), None)
+            if opened is not None:
+                output = opened['output']
+            elif not finished and not step['ready']:
+                raise unready()
         if not home.begins and starting(before, operation_id):
             # The first step is the step in hand from the start of the run.
             self.begin(workflows, home, run_id, before['steps'][0]['id'], fired)
@@ -720,7 +749,11 @@ class StepRunner:
         except AgenticError as error:
             raise home.refusal(error, name, arguments) from None
         if blocked is None and step is not None and kind == 'tool':
-            outcome_verdict = verdict(next(item for item in run['steps'] if item['id'] == step['id']), operation_id)
+            current = next(item for item in run['steps'] if item['id'] == step['id'])
+            if engine == 'complete' and any(item['status'] == 'verifying' for item in current['attempts']):
+                # Another call is still running the check. That is no answer to keep for this request.
+                raise unready()
+            outcome_verdict = verdict(current, operation_id)
         # ``run`` is the run as this operation left it, also when the engine answered a repeated operation.
         told = notices(home.title, run, operation_id, home.confirm_tool, home.words['go_on'], home.words['read_in_full'])
         if finished:
@@ -743,8 +776,18 @@ class StepRunner:
                 now = home.read(workflows) or now
             except AgenticError:
                 pass
+        if blocked is not None or outcome_verdict is not None:
+            # The check did not finish the step. ``run`` is from the moment it ended, maybe in an identical call. The answer
+            # is about the step as it is now; when that cannot be read, about the step as it was then.
+            current = next(item for item in now['steps'] if item['id'] == step['id'])
+            if current['state'] in FINISHED:
+                raise home.refusal(StateConflictError(f"step {step['id']!r} is already {current['state']}"), name, arguments, now)
+            if current['attempts'][-1]['operation_id'] != operation_id:
+                raise home.refusal(StateConflictError(
+                    f"step {step['id']!r} was marked done again by another call; see where the step stands before you go on"),
+                    name, arguments, now)
         return Outcome(run=run, now=now, operation_id=operation_id, told=told, fired=fired, verdict=outcome_verdict,
-                       blocked=blocked)
+                       blocked=blocked, checked=step['id'] if step else None)
 
     # -- context and hooks -----------------------------------------------------------------------------------------
 

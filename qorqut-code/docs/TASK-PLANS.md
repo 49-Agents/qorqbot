@@ -11,7 +11,7 @@ host starts on the first step action, under a key made from the Task and its pla
 | --- | --- | --- |
 | `tasks_step_done(task_id, step_id, note?, evidence?)` | the Task's worker, the coordinator, the owner | Marks a step done, or hands it in when its check is `review`. |
 | `tasks_step_add(task_id, text, after?, notify?, check?, context?, hooks?)` | the same | Adds a step after `after` (default: the end). |
-| `tasks_step_skip(task_id, step_id, reason)` | the coordinator, the owner | Closes a step without doing it. |
+| `tasks_step_skip(task_id, step_id, reason)` | the coordinator, the owner | Closes a step without doing it. Refused while the step's check tool runs, as long as nobody has settled its receipt and the process that started it is alive or nobody can tell whether it is. Once that process is gone, the skip is accepted and says that the tool may have run. After a hard stop of Qorqut the tool itself may still be running, with no time limit, so look at its work before you go on. |
 | `tasks_step_confirm(task_id, step_id, approved, feedback?)` | the coordinator, the owner | Decides a step that waits for confirmation. |
 
 Each answers `{task_id, plan_steps, next_step, plan_finished, hint?}`. `plan_steps` lists every step with its state, the
@@ -36,6 +36,27 @@ A plan that names an entry of the instruction store (a tool check, a context `re
 is checked when it is written: the entries must resolve under the catalog selection the host gives the Task's first
 recorded worker, or the coordinator when the Task has no worker. A reference that does not resolve refuses the hand-over with
 the engine's message (`Workflows.check_plan`).
+
+A tool check can be cut short, for example when the process ends. The engine's rules are in
+`qorqut-agentic/docs/WORKFLOWS.md`, "Completion and verification":
+
+- While the check is open, the identical `tasks_step_done` (same caller, step, note and evidence) takes it up again. The
+  tool runs only when the check has no receipt. Another note or caller is refused as not ready.
+- When two identical calls overlap and one closes the check, the other starts nothing. Its answer is about the step as it
+  is by then: unfinished, already completed or skipped, or marked done again by another call.
+- When the outcome is unknown, the step stays unfinished and the tool is not run again. Only the agent or owner whose check
+  it was, while still allowed on the Task, is given the invocation id and how to settle it; a workflow run gives no id.
+  If that answer was lost, the next call is refused without the id, and the coordinator skips the step.
+- Until the receipt is reconciled, a new check is refused. Reconciliation does not finish the step: a new
+  `tasks_step_done` after it checks the step again. If the check is still open, the identical call first closes it,
+  without running the tool.
+- A skip is refused while the step's check tool runs, as long as nobody has settled its receipt and the process that
+  started it is alive or nobody can tell whether it is. Once that process is gone, the skip is accepted and says that the
+  tool may have run. After a hard stop of Qorqut the tool itself may still be running, with no time limit, so look at its
+  work before you go on.
+- A refused skip stores nothing and may be repeated once the check has ended (`qorqut-agentic/docs/WORKFLOWS.md`, "A check
+  that does not end by itself", if it never ends). Otherwise the skip closes the open check. A skipped step never counts as
+  verified.
 
 What the worker sees: the step in hand (`next_step` and its `plan_steps` entry; the compact `tasks_get` keeps it as
 `plan.current`) carries `context`, the

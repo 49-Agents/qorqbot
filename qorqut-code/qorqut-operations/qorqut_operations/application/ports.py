@@ -32,6 +32,8 @@ class FileExecutor(Protocol):
 
     def recover_pending(self, application, *, limit: int = 50) -> Sequence: ...
 
+    def recover_at_start(self, application) -> Sequence: ...
+
 
 class DelegationProvider(Protocol):
     """Stored-row access, role support and committed-action recording for delegated workers.

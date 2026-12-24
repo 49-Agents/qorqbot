@@ -363,10 +363,7 @@ class OwnerInputs:
         bridge = self.bridge
         message = store.message(uow, row["message_id"])
         if row["sensitive"]:
-            store.enqueue_cleanup(uow, message["id"], "secret_" + row["state"], now=now)
-            prompt = store.message(uow, message["reply_to_id"]) if message["reply_to_id"] else None
-            if prompt is not None and prompt["input_mode"] == "secret":
-                store.enqueue_cleanup(uow, prompt["id"], "secret_" + row["state"], now=now)
+            store.cleanup_secret(uow, message, row["state"], now=now)
         if row["purpose"] != "owner_message" or row["state"] not in ("uncertain", "failed", "expired"):
             return
         label = LABELS.get(message["chat_name"], "agent")
