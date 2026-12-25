@@ -503,7 +503,7 @@ class RunTest(unittest.TestCase):
         command = call.args[0]
         self.assertEqual(command[1], "--config")
         self.assertEqual(command[3], "--session")
-        self.assertEqual(command[5:8], ["--cdp", "http://127.0.0.1:1", "tab"])
+        self.assertEqual(command[5:10], ["--idle-timeout", "30m", "--cdp", "http://127.0.0.1:1", "tab"])
 
     def test_a_refused_command_never_reaches_the_tool(self):
         for args in (["read", "https://example.com"], ["cookies"], ["get", "cdp-url"], ["wait", "99999"]):
@@ -673,8 +673,8 @@ class ValidationIsCompleteTest(VocabularyCase):
             command = agent_browser.command("tool", "session", "http://cdp", directory, ["read"])
             self.assertEqual([path.name for path in Path(directory).iterdir()], ["agent-browser.json"])
         self.assertEqual(command[0], "tool")
-        self.assertEqual(command[3:7], ["--session", "session", "--cdp", "http://cdp"])
-        self.assertEqual(command[7:], ["batch", "--json", "--bail"])
+        self.assertEqual(command[3:9], ["--session", "session", "--idle-timeout", "30m", "--cdp", "http://cdp"])
+        self.assertEqual(command[9:], ["batch", "--json", "--bail"])
 
     def test_existing_forms_still_translate_as_before(self):
         self.assertEqual(translated(["click", "e12"]), ["click", "@e12"])

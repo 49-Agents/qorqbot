@@ -30,6 +30,14 @@ inspection are explicitly unsupported; use ordinary controls or scoped page eval
 Do not load the upstream unrestricted skill as a replacement for the role skill.
 The command vocabulary, `read` and the refusals are in BROWSER-CONTROL.md.
 
+Each session has a background helper process of its own. The adapter passes
+`--idle-timeout 30m` with every command, so a helper ends after 30 minutes without
+one. The backend's default limit does not apply to a Chrome it did not start, so
+without the flag helpers would stay until the host restarts. When a helper ends, its
+tab, the page and typed text stay, and the next command starts a helper on the same
+tab. Refs from before are unknown to it (`Unknown ref`): take a new `snapshot`. The
+time is that of unloading an idle tab (`idle_tabs.IDLE_LIMIT`).
+
 For a Shared target the adapter adds `--pin-tab`, so each session keeps to its own
 tab. When that tab is gone the backend's `tab_gone` report is kept, but its advice
 (which names `agent-browser` commands and offers another open tab) is replaced by
