@@ -32,14 +32,14 @@ jobs:
           cache: pip
           cache-dependency-path: |
             **/pyproject.toml
-            **/*constraints.txt
+            **/requirements.txt
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.cache/qorqbot/wheels
           key: ${{ runner.os }}-${{ runner.arch }}-qorqbot-wheels-v1-${{ github.sha }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-qorqbot-wheels-v1-
       - name: Install build dependencies
-        run: python -m pip install packaging
+        run: python -m pip install -r qorqut-code/tools/requirements.txt
       - name: Export, build and check the exact commit
         env:
           RELEASE_WORK: ${{ runner.temp }}/qorqbot-release

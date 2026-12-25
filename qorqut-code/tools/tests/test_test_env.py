@@ -43,12 +43,13 @@ class CheckoutCase(unittest.TestCase):
                 place.write_text("")
         return root
 
-    def constraints(self, root, text="# constraints\n"):
-        """The constraints file a ``create`` test reads, written into the checkout at ``root``."""
-        place = root / "qorqut-code" / "app" / "service-constraints.txt"
-        place.parent.mkdir(parents=True, exist_ok=True)
-        place.write_text(text)
-        return place
+    def locks(self, root, text="# lock\n"):
+        """The locks a ``create`` test reads, written into the checkout at ``root``."""
+        places = [root / lock for lock in test_env.LOCKS]
+        for place in places:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text(text)
+        return places
 
     def ready_venv(self):
         """A throwaway virtualenv whose interpreter file exists, so ``create`` never builds one."""
@@ -132,12 +133,12 @@ class Commands(unittest.TestCase):
 
 
 class Create(CheckoutCase):
-    def test_an_unchanged_constraints_digest_installs_nothing(self):
+    def test_an_unchanged_digest_installs_nothing(self):
         root = self.checkout(FULL)
-        constraints = self.constraints(root)
+        locks = self.locks(root)
         venv = self.ready_venv()
-        (venv / test_env.STATE_NAME).write_text(json.dumps({"constraints_sha256":
-                                                            test_env.constraints_digest(constraints)}))
+        (venv / test_env.STATE_NAME).write_text(json.dumps({"locks_sha256":
+                                                            test_env.locks_digest(locks)}))
         out = io.StringIO()
         with mock.patch.object(test_env.subprocess, "run") as run, contextlib.redirect_stdout(out):
             self.assertFalse(test_env.create(root, venv=venv))
@@ -146,9 +147,9 @@ class Create(CheckoutCase):
 
     def test_a_changed_digest_installs_the_ci_way(self):
         root = self.checkout(FULL)
-        constraints = self.constraints(root)
+        locks = self.locks(root)
         venv = self.ready_venv()
-        (venv / test_env.STATE_NAME).write_text(json.dumps({"constraints_sha256": "0" * 64}))
+        (venv / test_env.STATE_NAME).write_text(json.dumps({"locks_sha256": "0" * 64}))
         calls = []
 
         def run(command, *rest, **keywords):
@@ -159,18 +160,16 @@ class Create(CheckoutCase):
         with mock.patch.object(test_env.subprocess, "run", run), contextlib.redirect_stdout(out):
             self.assertTrue(test_env.create(root, venv=venv))
         self.assertIn("holds the third-party packages", out.getvalue())
-        self.assertEqual(calls[0], [str(test_env.venv_python(venv)), "-m", "pip", "install",
-                                    "setuptools>=77.0.3", "wheel", "psutil>=7,<8"])
-        self.assertEqual(calls[1][:7], [str(test_env.venv_python(venv)), "-m", "pip", "install",
-                                        "--no-build-isolation", "-c", str(constraints)])
-        self.assertEqual(calls[1][7:], [str(root / name) for name in (*test_env.LOCAL_PACKAGES,
-                                                                       "qorqut-code/app[service]")])
+        pip = [str(test_env.venv_python(venv)), "-m", "pip", "install"]
+        self.assertEqual(calls, [*([*pip, "--no-deps", "-r", str(lock)] for lock in locks),
+                                 [*pip, "--no-build-isolation", "--no-deps",
+                                  *(str(root / name) for name in (*test_env.LOCAL_PACKAGES, "qorqut-code/app[service]"))]])
         self.assertEqual(json.loads((venv / test_env.STATE_NAME).read_text()),
-                         {"constraints_sha256": test_env.constraints_digest(constraints)})
+                         {"locks_sha256": test_env.locks_digest(locks)})
 
     def test_a_failed_install_leaves_no_state_behind(self):
         root = self.checkout(FULL)
-        self.constraints(root)
+        self.locks(root)
         venv = self.ready_venv()
 
         def run(command, *rest, **keywords):
@@ -180,7 +179,7 @@ class Create(CheckoutCase):
             test_env.create(root, venv=venv)
         self.assertFalse((venv / test_env.STATE_NAME).exists())
 
-    def test_create_needs_the_constraints_file(self):
+    def test_create_needs_the_locks(self):
         root = self.checkout(FULL)
         venv = self.ready_venv()
         with self.assertRaises(SystemExit):

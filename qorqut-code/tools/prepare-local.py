@@ -131,7 +131,7 @@ WHATSAPP_HELPER = "qorqut_whatsapp/bin/whatsapp-personal"
 PAPER_SERVICE = ("paper-service", "services/paper-service")
 PAPER_BRIDGE = ("qorqut-paper", "extensions/qorqut-paper")
 
-REQUIRED = ["qorqut-agentic/pyproject.toml", "qorqut-system/pyproject.toml", "qorqut-code/app/pyproject.toml", "qorqut-code/app/service-constraints.txt", "qorqut-code/app/package-sources.json",
+REQUIRED = ["qorqut-agentic/pyproject.toml", "qorqut-system/pyproject.toml", "qorqut-code/app/pyproject.toml", "qorqut-code/app/requirements.txt", "qorqut-code/app/package-sources.json",
             "qorqut-code/qorqut-operations/pyproject.toml", "qorqut-code/qorqut-context/pyproject.toml", "qorqut-code/dashboard/index.html",
             "qorqut-agentic/src/qorqut_agentic/resources/defaults/roles/imported-roles", "dependencies/document-history/pyproject.toml",
             "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml",
@@ -160,6 +160,8 @@ class PrepareError(Exception):
 
 
 FIRST_PARTY = re.compile(r"qorqut-")
+# The build tools, each held to one version and its checksums (tools/python_lock.py writes it).
+TOOLS_LOCK = Path(__file__).with_name("requirements.txt")
 HOST_EXTRAS = ("service",)
 # The only pip settings taken from the ambient environment: index, network and cache selection for third-party packages.
 PIP_KEEP = {"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_CERT", "PIP_CLIENT_CERT", "PIP_PROXY", "PIP_CACHE_DIR",
@@ -176,6 +178,7 @@ class Preparer:
         self.whatsapp = whatsapp                       # the helper build's qorqut-whatsapp wheel, or None
         self.wheel_cache = wheel_cache
         self.wheel_inputs, self.reused = {}, set()
+        self.build_python = None                       # made by the first wheel that has to be built
         self.src, self.wheels, self.logs = output / "src", output / "wheels", output / "logs"
         self.work, self.tmp = output / "build", output / "build" / "tmp"
         self.built, self.meta, self.step = {}, {}, 0
@@ -246,12 +249,13 @@ class Preparer:
         self.run(f"create {directory.name}", [sys.executable, "-m", "venv", directory])
         return directory / "bin" / "python"
 
-    def build(self, python, key, relative):
+    def build(self, key, relative):
         # Hash bytes/modes/links, not Git SHA or timestamps: an unrelated commit
         # must not rebuild this package, and a changed resource must invalidate it.
         inputs = {"source": _snapshot.snapshot_sha256(self.src / relative),
                   "python": sys.version, "platform": sysconfig.get_platform(),
                   "builder": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                  "tools": hashlib.sha256(TOOLS_LOCK.read_bytes()).hexdigest(),
                   "snapshot": hashlib.sha256(Path(_spec.origin).read_bytes()).hexdigest()}
         fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         self.wheel_inputs[key] = fingerprint
@@ -262,7 +266,7 @@ class Preparer:
             shutil.copy2(cached, wheel)
             self.reused.add(key)
         else:
-            wheel = self.build_wheel(python, key, relative)
+            wheel = self.build_wheel(key, relative)
             self.cache_wheel(fingerprint, wheel)
         self.built[key] = wheel
         with zipfile.ZipFile(wheel) as archive:
@@ -398,11 +402,16 @@ class Preparer:
         except OSError:
             pass
 
-    def build_wheel(self, python, key, relative):
+    def build_wheel(self, key, relative):
+        if self.build_python is None:                  # only when some wheel is not in the cache
+            python = self.make_environment(self.work / "build-venv")
+            self.run("install build tools", [python, "-m", "pip", "install", "-r", TOOLS_LOCK])
+            self.build_python = python
         build_source = self.work / "sources" / key
         shutil.copytree(self.src / relative, build_source, symlinks=True)
         before = set(self.wheels.iterdir())
-        self.run(f"build wheel {key}", [python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", self.wheels, build_source])
+        self.run(f"build wheel {key}", [self.build_python, "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
+                                         "--wheel-dir", self.wheels, build_source])
         new = [path for path in set(self.wheels.iterdir()) - before if path.suffix == ".whl"]
         if len(new) != 1:
             raise PrepareError(f"building {relative} produced {len(new)} wheels; expected exactly one")
@@ -465,7 +474,7 @@ class Preparer:
         venv, paper_venv = (self.output / name for name in ("venv", "paper-service-venv"))
         python = self.make_environment(venv)
         for key, relative in self.wheel_sources():
-            self.build(python, key, relative)
+            self.build(key, relative)
 
         # Every environment's first-party set is fixed and checked here, before any install can reach for a package.
         wheel = self.built
@@ -477,9 +486,12 @@ class Preparer:
             self.check_first_party("paper-service-venv", ["paper-service"])
             self.check_lock(lock)
 
-        constraints = self.src / "qorqut-code/app/service-constraints.txt"
-        self.run("install host environment", [python, "-m", "pip", "install", "-c", constraints, *(wheel[key] for key in host),
+        # The lock first: exact files only. Then our own wheels, which may not bring anything the lock does not hold.
+        lock = self.src / "qorqut-code/app/requirements.txt"
+        self.run("install locked packages", [python, "-m", "pip", "install", "--no-deps", "-r", lock])
+        self.run("install host environment", [python, "-m", "pip", "install", "--no-deps", *(wheel[key] for key in host),
                                               f"{wheel['host']}[{','.join(HOST_EXTRAS)}]"])
+        self.run("check host environment", [python, "-m", "pip", "check"])
         environments = {"venv": self.inventory(python)}
 
         if self.paper:

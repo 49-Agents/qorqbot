@@ -32,7 +32,7 @@ jobs:
           cache: pip
           cache-dependency-path: |
             **/pyproject.toml
-            **/*constraints.txt
+            **/requirements.txt
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ~/.cache/qorqbot/wheels
@@ -59,7 +59,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           brew install librsvg
-          python -m pip install packaging
+          python -m pip install -r qorqut-code/tools/requirements.txt
       - name: Install the Go toolchain the WhatsApp helper is built with
         run: |
           set -euo pipefail

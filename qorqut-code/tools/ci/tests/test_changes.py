@@ -73,7 +73,7 @@ class ChangeSelection(unittest.TestCase):
         for path in ("qorqut-code/app/qorqut/extensions.py",
                      "qorqut-code/app/qorqut/bootstrap/extension_install.py",
                      "qorqut-code/app/qorqut/composition/assembly.py",
-                     "qorqut-code/app/service-constraints.txt",
+                     "qorqut-code/app/requirements.txt",
                      "qorqut-code/qorqut-operations/pyproject.toml",
                      "qorqut-code/tools/prepare-local.py"):
             with self.subTest(path=path):

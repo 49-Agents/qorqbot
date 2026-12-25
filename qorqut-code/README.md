@@ -23,7 +23,7 @@ Contracts that apply to the retained product are collected in [docs/v1.2](docs/v
 qorqut-code/
   app/                        host application (distribution qorqut-core)
     qorqut/                 host package and retained domain integrations (package resources included)
-    tests/  scripts/  tools/  templates/  plugins/  pyproject.toml  service-constraints.txt  package-sources.json
+    tests/  scripts/  tools/  templates/  plugins/  pyproject.toml  requirements.txt  package-sources.json
   tools/                      committed export, environment preparation and native distribution tools
   qorqut-operations/          Operations engine component
   qorqut-context/             shared Context engine component
@@ -135,14 +135,16 @@ The release worker and its installation contract are in the [release guide](docs
 ## Development
 
 Python 3.12 or later, with the ordinary component directories described above. Run host commands from `app/` and install from its own declarations and constraints
-(`app/pyproject.toml`, `app/service-constraints.txt`):
+(`app/pyproject.toml`, `app/requirements.txt`):
 
 ```sh
 cd app
 python3 -m venv .venv
 # First-party wheels come from a prepared output (docs/INSTALLATION.md): by file path, not from an index or Git URL.
 .venv/bin/python -m pip install --no-deps /absolute/prepared/wheels/qorqut_{operations,context,docs_versioning,agentic}-*.whl
-.venv/bin/python -m pip install -c service-constraints.txt -e '.[service,test]'
+.venv/bin/python -m pip install -r ../tools/requirements.txt
+.venv/bin/python -m pip install --no-deps -r requirements.txt
+.venv/bin/python -m pip install --no-build-isolation --no-deps -e '.[service]'
 ```
 
 Keep the code checkout and interpreter as explicit absolute paths; do not reuse a live interpreter.

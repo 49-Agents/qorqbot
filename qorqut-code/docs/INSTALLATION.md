@@ -81,10 +81,10 @@ environment are ignored (index, proxy, certificate and cache settings are kept f
    requirement that is a URL, has no wheel among the selected sources, is satisfied only by a wheel built for a different
    environment (for example the Paper service's FastAPI closure), or does not match the local version is reported as an
    integration error, as is the same distribution built twice;
-3. installs `prepared/venv` in one `pip install` with the complete first-party set as explicit wheel files (Operations,
+3. installs the locked third-party packages of `app/requirements.txt` into `prepared/venv` (exact versions and checksums, which
+   include the calendar parser the built-in Fastmail extension needs), then the complete first-party set as explicit wheel files (Operations,
    Context, document history, the email engine (`qorqut-engine-email`, always), any selected content library/adapter, Paper host
-   bridge and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (which also pins the calendar parser
-   the built-in Fastmail extension needs); third-party dependencies come from the package index;
+   bridge and the host as `qorqut_core-….whl[service]`) without dependencies, and `pip check` confirms that nothing is missing;
 4. (a preparation made before Fastmail became a built-in extension folder also made `prepared/email-engine-venv`; none is made now:
    the engine in `prepared/venv` is started by the service itself, see below);
 5. with `--with-paper`, creates `prepared/paper-service-venv` from the service's hash-locked

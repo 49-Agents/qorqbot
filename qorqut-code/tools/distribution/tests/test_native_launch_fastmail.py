@@ -226,9 +226,9 @@ class NoFastmailWheelTests(unittest.TestCase):
             self.assertIsNone(runtime_source.exclusion('qorqut-code', path[len('qorqut-code/'):]), path)
 
     def test_the_host_carries_the_calendar_parser_the_extension_needs(self):
-        constraints = (REPOSITORY / 'qorqut-code/app/service-constraints.txt').read_text().splitlines()
-        self.assertIn('icalendar==7.3.0', constraints)
-        self.assertIn('python-dateutil==4.0.0', constraints)
+        lock = (REPOSITORY / 'qorqut-code/app/requirements.txt').read_text()
+        self.assertIn('\nicalendar==7.', lock)
+        self.assertIn('\npython-dateutil==', lock)
         project = (REPOSITORY / 'qorqut-code/app/pyproject.toml').read_text()
         self.assertIn('"icalendar>=7.2,<8"', project)
         self.assertFalse((REPOSITORY / 'qorqut-code/extensions/fastmail/code/constraints.txt').exists())

@@ -78,7 +78,7 @@ REQUIRED_RUNTIME_ASSETS = {
                  "qorqut-code/app/qorqut/storage/full_recovery.py",
                  "qorqut-code/qorqut-context/qorqut_context/recovery.py"),
     "templates-and-schemas": ("qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/templates/plugins/basic/plugin.yaml",
-                              "qorqut-code/app/package-sources.json", "qorqut-code/app/service-constraints.txt"),
+                              "qorqut-code/app/package-sources.json", "qorqut-code/app/requirements.txt"),
     "native-helpers": ("qorqut-code/app/qorqut/bootstrap/browser_init.cjs", "qorqut-code/app/tools/browser/desktop_session.py",
                        "qorqut-code/app/tools/browser/run-agent-browser", "qorqut-code/app/tools/browser/package.json",
                        "qorqut-code/dashboard/index.html", "qorqut-code/dashboard/pty_broker.py"),

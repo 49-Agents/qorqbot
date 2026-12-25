@@ -34,6 +34,9 @@ import zipfile
 import guides
 import payload_signing
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import python_lock
+
 
 def sha(path):
     h = hashlib.sha256()
@@ -375,20 +378,18 @@ def main(argv=None):
         if sha(runtime / row['file']) != row['sha256']:
             raise ValueError('First-party wheel checksum mismatch: ' + row['file'])
     python = prepared / 'venv/bin/python'
-    packages = receipt['environments']['venv']['packages']
-    normalize = lambda value: value.lower().replace('_', '-').replace('.', '-')
-    own = {normalize(row['name']) for row in receipt['wheels']}
-    requirements = sorted(f'{name}=={version}' for name, version in packages.items()
-                          if normalize(name) not in own and normalize(name) not in {'pytest', 'pip'})
     download_options = []
     if platform_tag:
         download_options = ['--platform', platform_tag, '--python-version', '3.12', '--implementation', 'cp', '--abi', 'cp312']
-        if not any(normalize(name) == 'psutil' for name in packages):
-            requirements.append('psutil>=7.0,<8')
     downloads = report.parent / (report.stem + '-downloads')
     downloads.mkdir(parents=True, exist_ok=False)
-    subprocess.run([python, '-I', '-m', 'pip', 'download', '--only-binary=:all:', '--no-deps', '--dest', downloads,
-                    *download_options, *requirements], check=True)
+    # The packages come from the lock the prepared environment was installed from: pip takes no other version and no other file.
+    system, machine = ('linux', 'x86_64') if platform_tag is None else ('darwin', 'arm64' if platform_tag.endswith('arm64') else 'x86_64')
+    locked_packages = downloads.with_suffix('.txt')
+    locked_packages.write_text(python_lock.for_platform((source / 'qorqut-code/app/requirements.txt').read_text(encoding='utf-8'),
+                                                        system, machine), encoding='utf-8')
+    subprocess.run([python, '-I', '-m', 'pip', 'download', '--no-deps', '--dest', downloads, *download_options,
+                    '-r', locked_packages], check=True)
     (runtime / 'wheelhouse').mkdir()
     wheel_records = [strip_wheel(w, runtime / 'wheelhouse' / w.name, args.sign_identity) for w in sorted(downloads.glob('*.whl'))]
     shutil.copy2(Path(__file__).with_name('native_launch.py'), runtime / 'launch.py')

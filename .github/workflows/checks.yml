@@ -81,16 +81,18 @@ jobs:
           cache: pip
           cache-dependency-path: |
             **/pyproject.toml
-            **/*constraints.txt
+            **/requirements.txt
       - name: Install current source and test dependencies
         id: install
         run: |
           # psutil's macOS adapters also have portable mocked tests on Linux.
-          python -m pip install 'setuptools>=77.0.3' wheel 'psutil>=7,<8'
-          python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
+          python -m pip install -r qorqut-code/tools/requirements.txt
+          python -m pip install --no-deps -r qorqut-code/app/requirements.txt
+          python -m pip install --no-build-isolation --no-deps \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
             ./services/email-engine './qorqut-code/app[service]'
+          python -m pip check
       - name: Run system suite tests
         if: steps.install.outcome == 'success' && (success() || failure())
         run: python -I -B -m unittest discover -s qorqut-system/tests
@@ -153,15 +155,17 @@ jobs:
           cache: pip
           cache-dependency-path: |
             **/pyproject.toml
-            **/*constraints.txt
+            **/requirements.txt
       - name: Install current source and test dependencies
         id: install
         run: |
-          python -m pip install 'setuptools>=77.0.3' wheel 'psutil>=7,<8'
-          python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
+          python -m pip install -r qorqut-code/tools/requirements.txt
+          python -m pip install --no-deps -r qorqut-code/app/requirements.txt
+          python -m pip install --no-build-isolation --no-deps \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
             ./services/email-engine './qorqut-code/app[service]'
+          python -m pip check
       - name: Run system suite tests
         if: steps.install.outcome == 'success' && (success() || failure())
         env:
@@ -219,18 +223,20 @@ jobs:
           cache: pip
           cache-dependency-path: |
             **/pyproject.toml
-            **/*constraints.txt
+            **/requirements.txt
       - name: Keep system-specific calls in the system layer
         # Before anything is installed: an install leaves a build folder in the checkout, and the check reads every
         # file of the seven areas. The Linux job runs it in its own job, before any install.
         run: python qorqut-code/tools/ci/system_calls.py
       - name: Install current source and test dependencies
         run: |
-          python -m pip install 'setuptools>=77.0.3' wheel 'psutil>=7,<8'
-          python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
+          python -m pip install -r qorqut-code/tools/requirements.txt
+          python -m pip install --no-deps -r qorqut-code/app/requirements.txt
+          python -m pip install --no-build-isolation --no-deps \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
             ./services/email-engine './qorqut-code/app[service]'
+          python -m pip check
       # Each test step reports whether the one before it was green, so one run lists everything that is red here.
       - name: Run the system layer's tests
         if: success() || failure()
