@@ -80,6 +80,14 @@ The first `ensure` creates the Shared browser, a **headless managed browser**:
   does not say its version the browser starts as before and the supervisor's log says so. Chrome answers less to a page
   that asks for the details while this is set: the full version list, the full version and the architecture come back
   empty, and their `Sec-CH-UA-*` request headers are not sent. The brand list (`Sec-CH-UA`) is unchanged;
+* Chrome's own warnings about dangerous sites (Safe Browsing), as in a normal Chrome. Chrome fetches Google's lists of known
+  malware and phishing sites in the background, minutes after a new profile's first start, and shows "Dangerous site" in
+  place of a listed page. Older versions started the browser with `--disable-background-networking`, which kept the lists
+  empty, so such pages opened;
+* start options that reach a running browser once after an update. The supervisor writes a mark of its options in
+  `ready.json`. When the mark is missing or differs from the application's, automatic setup restarts the browser, at most
+  once per service start and only while it is healthy, no agent used a tab and the owner watched none for 30 minutes (the
+  idle-tab limit). The profile and its lasting sign-ins stay; open tabs close;
 * one profile at `operations/.runtime/agent-browsers/da69c2a4-cd9c-5aa7-9a94-176338b13618/profile`, kept private (`0700`).
   That fixed identifier is not an agent and cannot be managed by that identifier;
 * a CDP port from the reserved range **20400–21399** (project browsers use 19400–20399). The port is chosen *and* the

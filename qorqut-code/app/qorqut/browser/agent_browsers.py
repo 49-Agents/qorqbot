@@ -43,7 +43,8 @@ from qorqut_system import platform as _platform
 from qorqut_system import private_files as _private_files
 from qorqut_system import processes as _processes
 from qorqut_system.errors import UnsupportedSystem
-from .agent_supervisor import port_free
+from . import idle_tabs
+from .agent_supervisor import options_mark, port_free
 from .control import owns_listener, process_identity
 
 ACTIONS = ("status", "ensure", "repair", "restart", "stop")
@@ -324,6 +325,15 @@ def supervisor_state(directory, meta):
     except (KeyError, TypeError, OSError, ValueError):
         pass
     return {**base, "state": "unverified"}
+
+
+def restart_due(directory, now=None):
+    """Whether the running browser in ``directory`` was started with other options than this version's and can be restarted
+    unnoticed: no agent used a tab and the owner watched none within the limit after which an idle tab is unloaded."""
+    if (_read_json(directory / "ready.json") or {}).get("options") == options_mark():
+        return False
+    now = time.time() if now is None else now
+    return not idle_tabs.recent_uses(now) and not idle_tabs.recent_watches(now, directory / idle_tabs.WATCHED)
 
 
 class SystemctlAdapter:
@@ -656,6 +666,8 @@ class AgentBrowserManager:
             result["replayed"] = True
         if (s.directory / STOP_REQUEST_FILE).exists():
             result["stop_requested"] = True
+        if action == "status" and state == "healthy" and restart_due(s.directory):
+            result["restart_due"] = True      # automatic setup does it (``setup.ensure_all``)
         return result
 
     # -- ownership metadata ------------------------------------------------------------------------------------------------
