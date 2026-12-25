@@ -66,6 +66,8 @@ _CLOSED = canonical_bytes({"version": 0, "closed": "The WhatsApp chat privacy ch
 _SESSION_KEYS = (_WORK + ".expert/credential", _WORK + ".mcp.json", _WORK + ".codex/config.toml")
 _OWN_LOCKS = (_RUNTIME + "agentic/authoring.lock", "operations/expert-agents/index.lock",
               _RUNTIME + "dashboard-preferences/*.lock")
+# Left over from sharing a Windows Edge tab, which is gone. Not saved any more, but a backup made before may hold them.
+_RETIRED_SETTINGS = ("config/windows-edge-browser-agent", "config/windows-edge-default-agent")
 
 SAVED = (
     Part("agentic", ("operations/agentic",), needed=("operations/agentic",), git=("operations/agentic/.git",),
@@ -75,7 +77,7 @@ SAVED = (
     Part("settings", ("config/agentic-layer.json", "config/agentic-layer-history", "config/extensions.json",
                       "config/initialization-receipt.json", "config/global-agent-workspaces.json",
                       "config/operational-timezone", "config/own-client-homes", "config/installation.json",
-                      "config/backup.json", "config/windows-edge-browser-agent", "config/windows-edge-default-agent"),
+                      "config/backup.json"),
          needed=("config/agentic-layer.json",), owner="Settings"),
     Part("history", (_RUNTIME + "history.git", _RUNTIME + "history-status.json"), needed=(_RUNTIME + "history.git",),
          git=(_RUNTIME + "history.git",), owner="History of changes"),
@@ -165,7 +167,7 @@ LEFT_OUT = (
                            _RUNTIME + "restore-placed.json",
                            "config/agentic-copy-identity.json", "config/extension-install.json",
                            "config/extension-change.json", "config/.agentic-layer.pending",
-                           _HOSTS, _RUNTIME + "oncall", *_OWN_LOCKS),
+                           _HOSTS, _RUNTIME + "oncall", *_OWN_LOCKS, *_RETIRED_SETTINGS),
          reason="Belongs to the running process or to the old folders.", what_to_do="Nothing.",
          owner="Files of the running Qorqbot"),
     Part("overseer_worktrees", ("operations/.agentic-worktrees", _RUNTIME + "agentic-worktrees"),
@@ -1073,7 +1075,8 @@ def _check_manifest(manifest):
             except AuthorityError as error:
                 raise _unrestorable(path, "a path that is not allowed") from error
             part = parts.get(item["part"])
-            if part is None or not _covers(part, path) or item.get("store") and path not in part.stores:
+            retired = item["part"] == "settings" and path in _RETIRED_SETTINGS
+            if part is None or not (_covers(part, path) or retired) or item.get("store") and path not in part.stores:
                 raise _unrestorable(path, "a path that no saved part has")
             if path in kinds:
                 raise _unrestorable(path, "a path that is there twice")

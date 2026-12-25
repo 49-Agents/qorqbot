@@ -66,8 +66,6 @@ LINUX = unittest.skipUnless(sys.platform == "linux", "makes links, sockets and n
 FILES = {
     "config/extensions.json": b'{"extensions": []}\n',
     "config/operational-timezone": b"UTC\n",
-    "config/windows-edge-browser-agent": b"global-agent\n",
-    "config/windows-edge-default-agent": b"global-agent\n",
     "extensions/demo/extension.yaml": b"id: demo\n",
     "operations/extensions/demo/guidance.md": b"Ask before sending.\n",
     "operations/expert-agents/index.json": b'{"schema_version": 1, "sessions": []}\n',
@@ -320,6 +318,22 @@ class Content(Case):
         self.assertEqual(metadata["not_recognised"], unknown)
         held = b"".join(path.read_bytes() for path in (self.box / "backups").rglob("*") if path.is_file())
         self.assertNotIn(b"UNKNOWN-CONTENT", held)
+
+    def test_a_retired_setting_is_not_saved_and_an_older_backup_that_holds_it_is_restored(self):
+        for name in installation_parts._RETIRED_SETTINGS:
+            self.addCleanup(write(self.paths.instance_root, name, b"global-agent\n").unlink)
+        self.assertEqual(installation_parts.survey(self.paths), [])
+        older = tuple(part._replace(places=(*part.places, *installation_parts._RETIRED_SETTINGS))
+                      if part.name == "settings" else part for part in installation_parts.SAVED)
+        with mock.patch.object(installation_parts, "SAVED", older):
+            self.create(11)
+        self.create(12)
+        store = recovery.BackupStore(self.db, self.paths, self.box / "backups", extensions=NO_EXTENSIONS)
+        for number, held in ((11, True), (12, False)):
+            destination = self.box / f"rehearsal-{number}"
+            store.restore(uid(number), destination)
+            for name in installation_parts._RETIRED_SETTINGS:
+                self.assertIs(restored(destination, name).is_file(), held, (number, name))
 
     def test_the_table_knows_every_place_of_the_path_contract(self):
         paths = self.paths
