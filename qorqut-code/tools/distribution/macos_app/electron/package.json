@@ -18,5 +18,13 @@
   },
   "dependencies": {
     "semver": "7.8.6"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "plist": "5.2.1",
+    "tar": "8.1.8",
+    "minimatch@^10.2.5": "11.0.13",
+    "minimatch@^9.0.3": "11.0.13",
+    "semver@~7.7.3": "7.8.6"
   }
 }

@@ -71,6 +71,10 @@ and removed within days.
 | Go (WhatsApp helper) | `go.mod`, `go.sum` | `go get MODULE@VERSION`, after checking the version's date |
 | GitHub Actions | the commit in each workflow | the commit of a release at least a week old |
 
+The Mac app's `package.json` also lists `overrides`: fixed versions of packages that electron-builder itself still asks for in
+an older, vulnerable version. They only take part in building the app. When electron-builder is updated, remove each one it no
+longer needs.
+
 `python_lock.py` applies the week itself. Run it without arguments after a `pyproject.toml` changed; the other versions stay.
 A build installs the lock first and then Qorqbot's own packages without dependencies; `pip check` fails when the lock lacks one.
 A locked version never updates itself, so known holes are reported by GitHub's Dependabot alerts, which read these files on the
