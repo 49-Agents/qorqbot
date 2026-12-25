@@ -155,6 +155,29 @@ test('Escape pressed twice quickly leaves the picture, so Tab is the dashboardâ€
   } finally { await browser.close(); }
 });
 
+test('a phone types through the Keyboard button: words it composes and corrects, Backspace and Enter reach the page', skip, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await live(browser);
+    await page.locator('[data-live-keyboard]').dispatchEvent('click');
+    const typing = () => page.evaluate(() => document.activeElement === document.querySelector('[data-live-typer]'));
+    assert.equal(await typing(), true, 'a text field has the focus, so the phone shows its keyboard');
+    // An Android keyboard names no keys: the word is composed in the field, then replaced by its correction.
+    const phone = await page.context().newCDPSession(page);
+    for (const text of ['t', 'te', 'teh']) await phone.send('Input.imeSetComposition', {text, selectionStart: text.length, selectionEnd: text.length});
+    await phone.send('Input.insertText', {text: 'the '});
+    await page.keyboard.press('Enter');
+    // Tapping another place on the page keeps the keyboard, and Backspace works there though nothing was typed yet.
+    const box = await page.locator('[data-live-screen]').boundingBox();
+    await page.mouse.click(box.x + 50, box.y + 50);
+    assert.equal(await typing(), true);
+    await page.keyboard.press('Backspace');
+    await settle(page);
+    const sent = (await events(page)).filter(item => item.type === 'text' || (item.type === 'key' && item.action === 'down')).map(item => item.text || item.key);
+    assert.deepEqual(sent, ['t', 'e', 'h', 'Backspace', 'Backspace', 'he ', '\r', 'Backspace']);
+  } finally { await browser.close(); }
+});
+
 test('the wheel is the dashboardâ€™s until the picture is live, and then only over the picture', skip, async () => {
   const browser = await chromium.launch({headless: true});
   try {
