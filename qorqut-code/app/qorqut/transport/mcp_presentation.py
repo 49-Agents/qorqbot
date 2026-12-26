@@ -1236,6 +1236,14 @@ def task_receipt(name, task, arguments):
     return receipt
 
 
+def drop_handover_index(data):
+    """``data`` of a Task write's receipt without ``handover_notes``, by which a read picks among older notes: a receipt
+    shows none. The list stays where it names the note this call wrote, which says that it is a handover note."""
+    note = data["task"].get("note")
+    if not (isinstance(note, dict) and note.get("id") in data.get("handover_notes", ())):
+        data.pop("handover_notes", None)
+
+
 def row_text(value, limit=ROW_TEXT):
     return bounded_text(value, limit)[0]
 
@@ -1788,6 +1796,8 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
                              if isinstance(tool, dict) else tool for tool in data["tools"]]
     elif name in TASK_WRITES and isinstance(data.get("task"), dict):
         data["task"] = task_receipt(name, data["task"], arguments)
+        if data["task"] is not original["task"]:       # a receipt; a whole Task keeps the list beside its notes
+            drop_handover_index(data)
     elif name == "tasks_list" and isinstance(data.get("tasks"), list):
         data["tasks"] = [task_index(task) if isinstance(task, dict) else task for task in data["tasks"]]
     elif name == "inbox_resolve":

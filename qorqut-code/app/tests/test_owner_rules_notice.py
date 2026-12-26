@@ -9,11 +9,12 @@ import unittest
 from unittest import mock
 
 import no_real_clients  # noqa: F401 - before every product import
+from qorqut.agentic import skill_rules
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.bootstrap.activity_hook import skill_gate_record_path
 from qorqut.bootstrap.claude_session import run
 from qorqut.catalog.packages import content_hash
-from qorqut_agentic.behavior.instructions import from_catalog
+from qorqut_agentic.behavior.instructions import ALWAYS_SKILLS, from_catalog, render_skills_from_files
 from qorqut_operations.contracts import Principal
 
 from test_extension_runtime import REPOSITORY, _commit, remove_tree, stop_runtime
@@ -23,10 +24,25 @@ OWNER_INPUT = 'qorqut-role-owner-input'
 MAIL = 'qorqut-role-mail'
 EXTENSION = 'qorqut-plugin-video_studio.v2'
 CHANGED = "The owner's preferences changed."
+KEY = 'role/imported-role-skills/owner-input'
+BLOCK = '## Complete preferences for '
+# Two made-up preference lines.
+LINES = '- Answer in one short line.\n- Write dates as day and month.'
 
 
 def rule(body):
     return content_hash(body.encode())
+
+
+def skill_text(name):
+    """A skill with a preferences heading of its own, which a split on the heading would trip over."""
+    return f'---\nname: {name}\ndescription: Test.\n---\n# {name}\n\n## Owner preferences\nOwn section.\n\nSteps.\n'
+
+
+def block(preferences, name=OWNER_INPUT, key=KEY):
+    return (f'{BLOCK}{name}\nFrom user-preferences/scoped/skills/{key}.md\n'
+            "Replace this skill's earlier preferences. Keep every required step, permission and Signoff in the skill. "
+            f'If a preference conflicts with a step, ask the owner.\n\n{preferences}\n\nEnd of preferences for {name}.')
 
 
 class BrokenOnce(io.StringIO):
@@ -438,6 +454,187 @@ class OwnerRulesNoticeTests(unittest.TestCase):
         self.assertNotIn('Preferences ', output)
         self.assertEqual(target.read_text(), json.dumps({'rules': {CALENDAR: rule('calendar')}}))
         self.assertTrue(path.is_symlink())
+
+
+class StartPreferenceBlockTest(unittest.TestCase):
+    """Ordubashy on Claude gets the preferences of a skill its start file holds as their text, when a conversation starts."""
+
+    deliver = OwnerRulesNoticeTests.deliver
+    record_path = OwnerRulesNoticeTests.record_path
+
+    def setUp(self):
+        OwnerRulesNoticeTests.setUp(self)
+        self.registration['operational_intake_enabled'] = True
+        files = {f'.claude/skills/{name}/SKILL.md': skill_text(name).encode() for name in ALWAYS_SKILLS}
+        source = Path(__file__).resolve().parents[3] / 'qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/runtime-instructions'
+        instructions = from_catalog(lambda name: (source / name).read_text(encoding='utf-8'))
+        (self.root / 'AGENTS.md').write_text(
+            '# Agent\n\n' + render_skills_from_files(instructions, files) + '\n\n# Work loop\n')
+        for name in ALWAYS_SKILLS:
+            self.write_skill(name, skill_text(name).encode())
+        self.response['owner_rules'] = {OWNER_INPUT: self.install(LINES), CALENDAR: rule('calendar')}
+
+    def write_skill(self, name, body):
+        path = self.root / '.claude/skills' / name / 'SKILL.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+    def install(self, preferences, name=OWNER_INPUT, key=KEY, own=None):
+        """The installed skill as preparation writes it with these preferences; returns the applied hash."""
+        files, applied, problem = skill_rules.insert({'SKILL.md': (own or skill_text(name)).encode()}, key,
+                                                     preferences.encode())
+        self.assertIsNone(problem)
+        self.write_skill(name, files['SKILL.md'])
+        return applied['hash']
+
+    def pending_start(self, session):
+        ready, self.response = self.response, {'ready': False, 'error': {
+            'code': 'bootstrap_pending', 'message': 'Refreshing', 'retryable': True}}
+        self.assertIn('bootstrap_pending', self.deliver('SessionStart', session))
+        self.response = ready
+
+    def assert_todays_notice(self, output, prefix='Preferences apply in these skills: '):
+        self.assertIn(prefix + 'qorqut-role-owner-input, qorqut-role-calendar.', output)
+        self.assertNotIn(BLOCK, output)
+        self.assertNotIn('Answer in one short line', output)
+
+    def test_a_session_start_gives_the_lines_whole_and_no_longer_asks_to_open_that_skill(self):
+        gate = skill_gate_record_path(self.root, 'one')
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text(json.dumps({'read': [OWNER_INPUT, CALENDAR, MAIL]}))
+        output = self.deliver('SessionStart')
+        self.assertIn('Preferences apply in these skills: qorqut-role-calendar. Open the skill before working in its '
+                      'area.\n\n' + block(LINES), output)
+        self.assertEqual(json.loads(self.record_path().read_text()), {'rules': self.response['owner_rules']})
+        self.assertEqual(json.loads(gate.read_text())['read'], [MAIL])
+        self.assertNotIn(BLOCK, self.deliver('UserPromptSubmit'))
+        # No preference text is kept in the records, receipts or recovery state.
+        for path in (self.root / '.qorqut').rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'Answer in one short line', path.read_bytes(), path)
+        # Alone, the block is the whole notice, and its delivery is recorded and resets the gate all the same.
+        self.response['owner_rules'] = {OWNER_INPUT: self.response['owner_rules'][OWNER_INPUT]}
+        gate = skill_gate_record_path(self.root, 'alone')
+        gate.write_text(json.dumps({'read': [OWNER_INPUT]}))
+        output = self.deliver('SessionStart', 'alone')
+        self.assertIn(block(LINES), output)
+        self.assertNotIn('Preferences apply', output)
+        self.assertEqual(json.loads(self.record_path('alone').read_text()), {'rules': self.response['owner_rules']})
+        self.assertEqual(json.loads(gate.read_text())['read'], [])
+
+    def test_the_first_prompt_after_a_pending_start_gives_them_too(self):
+        self.pending_start('one')
+        output = self.deliver('UserPromptSubmit')
+        self.assertIn('Preferences changed in: qorqut-role-calendar. Open that skill again before acting in its area.'
+                      '\n\n' + block(LINES), output)
+        self.assertIn('Preparation has succeeded.', output)
+        self.assertEqual(json.loads(self.record_path().read_text()), {'rules': self.response['owner_rules']})
+        self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit'))
+        # An output that did not go out records nothing: the next prompt still gives the lines.
+        self.deliver('SessionStart', 'broken', stream=BrokenOnce())
+        self.assertFalse(self.record_path('broken').exists())
+        self.assertIn(block(LINES), self.deliver('UserPromptSubmit', 'broken'))
+        # A prompt without a record, but with no start that was pending, is an ordinary one.
+        self.assert_todays_notice(self.deliver('UserPromptSubmit', 'two'), 'Preferences changed in: ')
+
+    def test_ordinary_prompts_resumes_other_agents_and_codex_keep_the_line(self):
+        self.assert_todays_notice(self.deliver('SessionStart', 'resumed', source='resume'))
+        self.assert_todays_notice(self.deliver('SessionStart', 'codex', 'codex'))
+        self.registration['operational_intake_enabled'] = False
+        self.assert_todays_notice(self.deliver('SessionStart', 'worker'))
+        self.pending_start('other')
+        self.assert_todays_notice(self.deliver('UserPromptSubmit', 'other'), 'Preferences changed in: ')
+        self.registration['operational_intake_enabled'] = True
+        self.deliver('SessionStart', 'running')
+        self.response['owner_rules'][OWNER_INPUT] = self.install('- Answer in two short lines.')
+        changed = self.deliver('UserPromptSubmit', 'running')
+        self.assertIn('Preferences changed in: qorqut-role-owner-input.', changed)
+        self.assertNotIn(BLOCK, changed)
+        # A later failed prompt opens a recovery; a conversation that has its record stays an ordinary one.
+        self.response['owner_rules'][OWNER_INPUT] = self.install(LINES)
+        ready, self.response = self.response, {'ready': False, 'error': {'code': 'busy', 'message': 'Busy.'}}
+        self.deliver('UserPromptSubmit', 'running')
+        self.response = ready
+        self.assertNotIn(BLOCK, self.deliver('UserPromptSubmit', 'running'))
+
+    def test_anything_not_provably_whole_keeps_todays_notice(self):
+        own = skill_text(OWNER_INPUT)
+        applied = self.response['owner_rules'][OWNER_INPUT]
+        installed = (self.root / '.claude/skills' / OWNER_INPUT / 'SKILL.md').read_bytes()
+        start_file = (self.root / 'AGENTS.md').read_text()
+
+        def check(session):
+            with self.subTest(session):
+                self.assert_todays_notice(self.deliver('SessionStart', session))
+
+        # The same preference in a skill whose own text changed since preparation, longer or shorter.
+        for session, changed in (('longer', own + 'More.\n'), ('shorter', own.replace('\n\nSteps.\n', '\n'))):
+            self.install(LINES, own=changed)
+            check(session)
+        # Text after the preferences, or other preferences than the applied ones.
+        self.write_skill(OWNER_INPUT, installed + b'- Another line.\n')
+        check('appended')
+        self.write_skill(OWNER_INPUT, installed)
+        self.response['owner_rules'][OWNER_INPUT] = rule('other preferences')
+        check('other-hash')
+        self.response['owner_rules'][OWNER_INPUT] = applied
+        # The start file does not hold the skill, holds only its beginning, or holds it twice.
+        for session, text in (('omitted', start_file.replace(f'<skill name="{OWNER_INPUT}"', '<skill name="x"')),
+                              ('cut', start_file.replace(own.strip(), own.strip()[:-3])),
+                              ('twice', start_file + start_file)):
+            (self.root / 'AGENTS.md').write_text(text)
+            check(session)
+        (self.root / 'AGENTS.md').write_text(start_file)
+        (self.root / '.claude/skills' / OWNER_INPUT / 'SKILL.md').unlink()
+        check('missing')
+        self.write_skill(OWNER_INPUT, installed)
+        self.assertIn(block(LINES), self.deliver('SessionStart', 'whole-again'))
+
+    def test_a_rule_file_with_a_final_newline_counts_as_applied(self):
+        self.response['owner_rules'][OWNER_INPUT] = self.install(LINES + '\n')
+        self.assertIn(block(LINES), self.deliver('SessionStart'))
+
+    def test_a_block_is_given_whole_or_not_at_all_to_the_last_character(self):
+        self.response['extension_hooks'] = {'start': [
+            {'extension_id': 'notes', 'entry_id': 'n', 'name': 'Notes', 'text': 'A note of an extension.'}]}
+        # The general preferences follow the notice: they stay whole, so the block is what gives way.
+        general = 'Call meetings short.'
+        self.response['preferences'] = {'hash': rule(general), 'text': general}
+        with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', 90_000):
+            whole = self.deliver('SessionStart', 'measure')
+            self.pending_start('measure-prompt')
+            prompt = self.deliver('UserPromptSubmit', 'measure-prompt')
+        self.assertIn(block(LINES), whole)
+        self.assertIn('Preparation has succeeded.', prompt)
+        with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', len(whole)):
+            self.assertEqual(self.deliver('SessionStart', 'exact'), whole)
+        with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', len(whole) - 1):
+            output = self.deliver('SessionStart', 'short')
+            self.assert_todays_notice(output)
+            self.assertIn(general, output)
+            self.assertIn('A note of an extension.', output)  # The note is not moved to its file for a block.
+        # The line that ends a recovery is added after the start texts and counts as well.
+        for session, limit in (('prompt-exact', len(prompt)), ('prompt-short', len(prompt) - 1)):
+            self.pending_start(session)
+            with mock.patch('qorqut.bootstrap.claude_session.CLAUDE_HOOK_LIMIT', limit):
+                output = self.deliver('UserPromptSubmit', session)
+            if limit == len(prompt):
+                self.assertEqual(output, prompt)
+            else:
+                self.assert_todays_notice(output, 'Preferences changed in: ')
+
+    def test_a_removed_preference_is_named_and_a_compaction_gives_the_lines_again(self):
+        self.deliver('SessionStart')
+        again = self.deliver('SessionStart', source='compact')
+        self.assertIn(block(LINES), again)
+        self.assertNotIn('qorqut-role-calendar', again)
+        self.assertNotIn('Preferences ', self.deliver('UserPromptSubmit'))
+        self.write_skill(OWNER_INPUT, skill_text(OWNER_INPUT).encode())
+        del self.response['owner_rules'][OWNER_INPUT]
+        removed = self.deliver('SessionStart', source='compact')
+        self.assertIn('Preferences changed in: qorqut-role-owner-input. Open that skill again before acting in its area.',
+                      removed)
+        self.assertNotIn(BLOCK, removed)
 
 
 class ChangedPreferencesInstallationTest(unittest.TestCase):

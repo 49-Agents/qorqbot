@@ -34,7 +34,7 @@ from qorqut.native_chat.user_input import NAME as SHOW_OPERATION
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
-from . import batches, call_timing, lean, mcp_outcomes, mcp_presentation, mcp_reads, mcp_short
+from . import batches, call_timing, coordinator_view, lean, mcp_outcomes, mcp_presentation, mcp_reads, mcp_short
 
 logger = logging.getLogger(__name__)
 
@@ -743,6 +743,8 @@ class MCPTransport:
                 wire = mcp_outcomes.batch_index(wire, receipts=receipts_only)
                 if receipts_only:
                     wire = mcp_outcomes.batch_receipts(wire)
+            else:
+                wire = await self._coordinator_view(name, arguments, wire)
             blocks = self._content_blocks(wire)
             structured = None
             if (name == BATCH_NAME and not receipts_only and value["status"] == "error" and "operation_statuses" in wire
@@ -850,6 +852,19 @@ class MCPTransport:
                 return bool(is_coordinator(uow.connection, actor.principal.id))
         except Exception:  # noqa: BLE001 - listing the parameter costs tokens only; the call is still checked
             return None
+
+    async def _coordinator_view(self, name, arguments, wire):
+        """``wire`` in its last form for Ordubashy in person (``coordinator_view``); anyone else's answer, and one whose caller
+        cannot be told, goes out as it is."""
+        try:
+            operation = self.runtime.registry.get(name).name
+            if operation not in coordinator_view.FORMS or not isinstance(self.caller, RegisteredAgentCaller):
+                return wire
+            if await anyio.to_thread.run_sync(self._may_relay, self._request_actor(authority=False)) is not True:
+                return wire
+        except Exception:  # noqa: BLE001 - an unknown tool or caller: its answer is already made
+            return wire
+        return coordinator_view.shape(operation, arguments, wire)
 
     @staticmethod
     def _content_blocks(wire):
