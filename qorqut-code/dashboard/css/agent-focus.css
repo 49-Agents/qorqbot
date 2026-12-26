@@ -141,15 +141,10 @@
 .focus-signoff-chip svg{width:18px;height:18px}
 .focus-signoff-chip{position:relative}
 .focus-signoff-chip[data-unconfirmed="true"]{opacity:.45;pointer-events:none}
-/* While the strip has room each chip says its name (js/attention-queue.js fitChips); in a full row the icon stands alone. */
-.focus-chip-word{white-space:nowrap;font:500 var(--text-m)/1 var(--sans)}
-.agent-workspace-app .agfocus .focus-signoff-queue:not([data-tight]) .focus-signoff-chip{flex:0 0 auto;width:auto;padding:0 12px;gap:8px}
-.focus-signoff-queue[data-tight] .focus-chip-word{display:none}
-.focus-signoff-chip[data-not-saved="true"] .focus-chip-word{color:var(--danger)}
-.agfocus .focus-signoff-queue[data-tight] .focus-signoff-chip[data-not-saved="true"]{box-shadow:inset 0 0 0 1.5px var(--danger)}
+.agfocus .focus-signoff-queue .focus-signoff-chip[data-not-saved="true"]{box-shadow:inset 0 0 0 1.5px var(--danger)}
 .focus-queue-notsaved{flex:none;font-size:var(--text-xs);color:var(--danger);white-space:nowrap}
 .focus-group-count,.focus-filings-count{min-width:18px;height:18px;padding:0 4px;box-sizing:border-box;border-radius:9px;font:600 var(--text-xs)/18px var(--sans);text-align:center;font-variant-numeric:tabular-nums;color:var(--fg-2);background:rgba(255,255,255,.08);pointer-events:none}
-.focus-signoff-queue[data-tight] :is(.focus-group-count,.focus-filings-count){position:absolute;top:2px;right:2px}
+.focus-signoff-queue :is(.focus-group-count,.focus-filings-count){position:absolute;top:2px;right:2px}
 .focus-group-chip[data-unread="true"] .focus-group-count,.focus-filings-chip[data-unread="true"] .focus-filings-count{background:#fff;color:#111;box-shadow:0 0 0 1px #777}
 .focus-signoff-chip.focus-group-chip[data-unread="true"]::after,.focus-signoff-chip.focus-filings-chip[data-unread="true"]::after{display:none}
 .focus-signoff-chip[data-unread="true"]::after{content:"";position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777;pointer-events:none}

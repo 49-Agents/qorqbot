@@ -11,7 +11,7 @@ const said=(fields={})=>({preview:preview('whatsapp_account',{chat_id:'c',text:'
 const kinds={
   browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send',...said()},n),
   email:(id,n)=>sig(id,{operation_name:'email_send'},n), learning:(id,n)=>sig(id,{asks:'request',request_key:'agentic-delta-proposal:p:1'},n),
-  read:(id,n)=>sig(id,{to_read:true},n), approval:(id,n)=>sig(id,{},n), rule:(id,n)=>sig(id,{operation_name:'experience_rule_check'},n), filing:(id,n)=>sig(id,{operation_name:'timeline_file'},n),
+  read:(id,n)=>sig(id,{to_read:true},n), approval:(id,n)=>sig(id,{},n), preference:(id,n)=>sig(id,{operation_name:'preference_set'},n), filing:(id,n)=>sig(id,{operation_name:'timeline_file'},n),
   // A listed Signoff carries the input form, not a queue row's ``asks``: a question, or a historical brief_submit input request.
   question:(id,n)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question'}},n),
   historicalBrief:(id,n)=>sig(id,{category:'input_request',operation_name:'brief_submit',input:{kind:'request'}},n)};
@@ -54,17 +54,17 @@ function rig(list,extra={}){
 }
 
 test('every kind is one chip with its count (even one), in the fixed order; no Signoff has a chip of its own', async()=>{
-  const r=rig([kinds.read('r1',1),kinds.email('e1',2),kinds.question('q1',3),kinds.message('m1',4),kinds.message('m2',5),kinds.approval('a1',6),kinds.approval('a2',12),kinds.rule('ru1',13),kinds.rule('ru2',14),
+  const r=rig([kinds.read('r1',1),kinds.email('e1',2),kinds.question('q1',3),kinds.message('m1',4),kinds.message('m2',5),kinds.approval('a1',6),kinds.approval('a2',12),kinds.preference('ru1',13),kinds.preference('ru2',14),
     kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10),kinds.historicalBrief('br1',11)]);
   await tick();await tick();
   const order=r.chips().map(c=>c.match(/data-signoff-(?:group|key)="([^"]+)"/)[1]);
-  assert.deepEqual(order,['approval','request','rule','browser','message','email','learning','read','question']);
-  for(const [kind,count] of [['approval',2],['request',1],['rule',2],['browser',3],['message',2],['email',1],['learning',1],['read',1],['question',1]]){
+  assert.deepEqual(order,['approval','request','preference','browser','message','email','learning','read','question']);
+  for(const [kind,count] of [['approval',2],['request',1],['preference',2],['browser',3],['message',2],['email',1],['learning',1],['read',1],['question',1]]){
     const chip=r.group(kind);assert.ok(chip,kind);
     assert.match(chip,new RegExp(`<span class="focus-group-count">${count}</span>`));
     assert.match(chip,new RegExp(`aria-label="[^"]*· ${count}[ "·]`));
   }
-  assert.match(r.group('approval'),/aria-label="Signoffs · 2/);assert.match(r.group('request'),/aria-label="Requests · 1/);assert.match(r.group('rule'),/aria-label="Rules · 2/);
+  assert.match(r.group('approval'),/aria-label="Signoffs · 2/);assert.match(r.group('request'),/aria-label="Requests · 1/);assert.match(r.group('preference'),/aria-label="Preferences · 2/);
   assert.match(r.group('browser'),/aria-label="Browser actions · 3/);assert.match(r.group('read'),/title="To read \(1\)/);
   assert.match(r.group('question'),/aria-label="Questions · 1/);assert.equal(r.group('brief'),undefined);
   assert.doesNotMatch(r.host.innerHTML,/data-signoff-key=/);
@@ -247,13 +247,13 @@ test('plain approvals open from their list, step among themselves, and wear the 
   r.dispose();
 });
 
-test('the filings chip carries its count, a top-right badge once the strip is tight, and an unread mark', async()=>{
+test('the filings chip carries its count, a top-right badge, and an unread mark', async()=>{
   const f=(id,n)=>sig(id,{operation_name:'timeline_file'},n);
   const r=rig([f('f1',1),f('f2',2)]);await tick();await tick();
   const chip=r.host.innerHTML.match(/<button[^>]*data-filings-group[^>]*>.*?<\/button>/)[0];
   assert.match(chip,/data-unread="true"/);assert.match(chip,/<span class="focus-filings-count">2<\/span>/);
   const css=fs.readFileSync(path.join(__dirname,'../css/agent-focus.css'),'utf8');
-  assert.match(css,/\.focus-signoff-queue\[data-tight\] :is\(\.focus-group-count,\.focus-filings-count\)\{position:absolute;top:2px;right:2px\}/);
+  assert.match(css,/\.focus-signoff-queue :is\(\.focus-group-count,\.focus-filings-count\)\{position:absolute;top:2px;right:2px\}/);
   // The count's line is as tall as its badge, so the number stands in the middle of it.
   assert.match(css,/\.focus-group-count,\.focus-filings-count\{[^}]*;height:18px;[^}]*font:600 var\(--text-xs\)\/18px /);
   r.dispose();
