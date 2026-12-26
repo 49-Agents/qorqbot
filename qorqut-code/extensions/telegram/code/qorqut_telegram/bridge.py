@@ -97,6 +97,8 @@ class TelegramBridge:
         self.timings = {"backoff_base": 5.0, "backoff_cap": 900.0, "max_attempts": 12, "sweep_interval": 900.0,
                         "cleanup_attempts": 8, "spool_sweep_interval": 60.0, "media_sweep_interval": 300.0}
         self.media = MediaPayloads(self)
+        # Telegram's own word on the saved token (None before its first answer), and who is told when it changes.
+        self.token_refused, self.token_changed = None, lambda: None
         self.steps = []
         self.signoff_bridge = SignoffBridge(self)
         self.dispatcher, self.cleanup = Dispatcher(self), Cleanup(self)
@@ -152,6 +154,11 @@ class TelegramBridge:
 
     def recover_component(self, component):
         self._health.pop(component, None)
+
+    def token_answer(self, *, refused):
+        if refused != self.token_refused:
+            self.token_refused = refused
+            self.token_changed()
 
     def health(self):
         return dict(self._health)

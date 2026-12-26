@@ -52,6 +52,7 @@ UNREACHABLE = "Fastmail could not be checked. Try again in a moment."
 ACCESS_REQUIRED = ("This token must allow mail and sending and must not be read-only. Make a new token with that access in "
                    "Fastmail and hand it in again.")
 NO_IDENTITY = "Fastmail did not say which account this token belongs to."
+REFUSED = "Fastmail no longer accepts the saved token. Hand in a new one."
 NO_ORDUBASHY = "Fastmail is connected for the owner's Ordubashy, and there is none to connect it for yet."
 
 
@@ -79,8 +80,16 @@ class FastmailSetup(KeySetup):
             except DomainError:
                 return SetupStatus("needs_attention", SET_UP_AGAIN)
         if record is not None:
-            return SetupStatus("ready")
+            return SetupStatus("ready", REFUSED if self._refused(record) else "")
         return SetupStatus("needs_attention", SET_UP_AGAIN) if any(saved) else SetupStatus("not_set_up")
+
+    def _refused(self, record) -> bool:
+        """Whether Fastmail refuses the saved token, by the engine's own word; False when the engine cannot say (not running)."""
+        try:
+            states = {item.get("account_id"): item.get("state") for item in self.host.engine().accounts()}
+        except Exception:  # noqa: BLE001 - never an exception text, and status never fails because the engine does
+            return False
+        return states.get(store.registry_id(record["jmap_account_id"])) == "reconnect_required"
 
     def connection(self) -> dict | None:
         """The connected account's public record plus the engine's ``account_id`` for it, or None when nothing is connected

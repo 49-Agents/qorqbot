@@ -38,6 +38,8 @@ TOKEN_SAVED = "The bot token is saved. Start the pairing to link your Telegram."
 PAIRING = "Open the link on the device that has Telegram, and press Start there."
 EXPIRED = "The pairing code expired. Start again."
 READY = "Telegram is linked. Signoffs and urgent notices come to the same chat."
+TOKEN_REFUSED = ("Telegram no longer accepts the bot's token, so nothing comes in or goes out. Disconnect it here and set it up "
+                 "again with a new token.")
 READY_OWN_CHATS = "Telegram is linked. Signoffs and urgent notices come to the chats it was set up with."
 DISCONNECTED = "Telegram is disconnected. Set it up again to link it."
 DAMAGED = "The Telegram set-up files on this computer cannot be used."
@@ -146,6 +148,8 @@ class Setup:
         token, damaged = (None, False) if config or problem else self._saved_token()
         if problem or damaged:
             return _view("needs_attention", problem or DAMAGED)
+        if config and self.bridge.token_refused:
+            return _view("ready", TOKEN_REFUSED)  # still ready: the poller goes on, and notices a token that works again
         if config:
             return _view("ready", READY if config.shared_chat is not None else READY_OWN_CHATS)
         if self.pairing:
@@ -367,6 +371,16 @@ class RuntimeHost:
 
     def dashboard_origin(self):
         return next(iter(getattr(self.runtime, "service_origins", None) or ()), None)
+
+
+def refresh_card(runtime):
+    """Have the card show the status anew, on a thread of its own: the caller is the poller, which a set-up may be stopping."""
+    def refresh():
+        try:
+            runtime.extension_setups.kept("telegram")
+        except Exception as problem:  # noqa: BLE001 - the card is then brought up to date by the next change
+            LOG.warning("The Telegram card could not be brought up to date (%s)", type(problem).__name__)
+    _later(0, refresh)
 
 
 def tool_view(view: dict) -> dict:

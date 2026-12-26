@@ -95,6 +95,11 @@ def connected_note(addresses) -> str:
     return CONNECTED_NOTE if len(addresses) < 2 else CONNECTED_NOTE + " Accounts: " + ", ".join(addresses) + "."
 
 
+def refused_note(addresses) -> str:
+    """The card's note while Google refuses the saved access of ``addresses``."""
+    return "Google no longer accepts the saved access to " + ", ".join(addresses) + ". Ask Ordubashy to connect it again."
+
+
 CALENDAR_ONLY_NOTE = "Google Calendar is connected. Gmail is not: ask Ordubashy to connect Google to add it."
 ENGINE_LATER = " Gmail will be ready as soon as the mail engine is running."
 

@@ -154,10 +154,11 @@ class Setup:
             LOG.info("The Google status was not refreshed (%s)", getattr(problem, "code", type(problem).__name__))
 
     def file_status(self) -> SetupStatus:
-        """What the Connections card shows, from the files of the private folder alone: it asks nobody (not the engine, not
-        Google) and writes nothing. ``ready`` with a valid saved key or the Calendar-only marker, ``needs_attention`` when
-        a file cannot be used, ``setting_up`` while an approval or an unexpired connect is there, otherwise ``not_set_up``.
-        The engine's own word for the account is ``status``'s, the tool's."""
+        """What the Connections card shows. The state comes from the files of the private folder alone: ``ready`` with a valid
+        saved key or the Calendar-only marker, ``needs_attention`` when a file cannot be used, ``setting_up`` while an approval
+        or an unexpired connect is there, otherwise ``not_set_up``. An account whose access Google refuses, by the engine's
+        word, is named in the note only: the other accounts, and the tools that say what is wrong, go on. Google is not asked
+        and nothing is written."""
         with self.lock:
             try:
                 records = store.load_all(self.folder)
@@ -165,7 +166,9 @@ class Setup:
             except DomainError:
                 return SetupStatus("needs_attention", text.NOTES["needs_attention"])
             if records:
-                return SetupStatus("ready", text.connected_note([record["email"] for record in records]))
+                refused = [record["email"] for record in self._refused(records)]
+                return SetupStatus("ready", text.refused_note(refused) if refused
+                                   else text.connected_note([record["email"] for record in records]))
             if marker:
                 return SetupStatus("ready", text.CALENDAR_ONLY_NOTE)
             try:

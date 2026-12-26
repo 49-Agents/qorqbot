@@ -87,6 +87,15 @@ class Base(unittest.TestCase):
         self.fastmail.seen.clear()
 
 
+class RefusedTokenTest(Base):
+    def test_the_card_says_when_fastmail_refuses_the_saved_token(self):
+        self.connect()
+        account_id = self.setup.connection()["account_id"]
+        for state, note in (("reconnect_required", setup.REFUSED), ("ready", "")):
+            self.host.engine_ = NS(accounts=lambda: [{"account_id": account_id, "state": state}])
+            self.assertEqual((self.setup.status().state, self.setup.status().note), ("ready", note))
+
+
 class FreshTest(Base):
     def test_nothing_is_saved_or_contacted_before_a_token_is_handed_in(self):
         self.assertEqual((self.setup.status().state, self.setup.connection(), self.setup.accounts()), ("not_set_up", None, ()))

@@ -581,6 +581,14 @@ class SetupTest(Base):
         self.assertEqual((self.host.revokes, self.host.retired), ([(AGENT, ("manage_gmail",))], 1))
         self.assertEqual(sorted(os.listdir(self.folder.path)), [])
 
+    def test_the_card_names_an_account_google_refuses_and_stays_ready(self):
+        self.finished()
+        self.engine.state = "reconnect_required"
+        view = self.setup.file_status()
+        self.assertEqual((view.state, view.note), ("ready", text.refused_note([ADDRESS.lower()])))
+        self.engine.state = "ready"
+        self.assertEqual(self.setup.file_status().note, text.connected_note([ADDRESS.lower()]))
+
     def test_connecting_the_same_account_again_replaces_its_key(self):
         self.finished()
         self.google.token_body = {"access_token": ACCESS, "refresh_token": "fake-refresh-key-0002", "scope": " ".join(oauth.SCOPES),

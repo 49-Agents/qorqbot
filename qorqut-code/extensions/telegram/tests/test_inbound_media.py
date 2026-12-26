@@ -616,6 +616,22 @@ class StopDuringMediaTests(MediaFixture):
         with self.database.read() as uow:
             return store.get_state(uow)
 
+    def test_a_refused_token_is_told_once_and_again_when_it_works(self):
+        told = []
+        self.bridge.token_changed = lambda: told.append(self.bridge.token_refused)
+        works, answers = self.api.get_updates, [401, 401, None, 502, None]
+
+        def get_updates(offset, timeout):
+            code = answers.pop(0)
+            if code is not None:
+                raise TelegramApiError("refused" if code == 401 else "uncertain", "no", error_code=code)
+            return works(offset, timeout)
+
+        with patch.object(self.api, "get_updates", get_updates):
+            while answers:
+                poll_once(self.bridge)
+        self.assertEqual(told, [True, False])
+
     def test_a_stop_during_a_transcription_returns_within_the_allowance_and_stores_nothing(self):
         router = BlockingRouter()
         with_router(self.bridge, router)
