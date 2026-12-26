@@ -184,7 +184,7 @@ class NothingCopied(WindowCase):
         self.assert_back()
 
     def test_an_open_claim(self):
-        with mock.patch.object(self.quiescer, "_claims_clear", return_value=False):
+        with mock.patch.object(self.quiescer, "_require_clear_claims", side_effect=DomainError("recovery_not_quiescent", "claimed")):
             self.fails()
         self.assert_back()
 

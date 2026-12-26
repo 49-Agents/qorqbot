@@ -1,15 +1,3 @@
-"""Operator-controlled owner viewer bindings for Global agents' own browsers and desktops.
-
-`<operations>/.runtime/browser-surfaces.json` is deployment configuration,
-like each workspace's browser.json. It only selects which exact viewer URL the
-owner sees for a Global agent's own browsers and Desktop, or for a managed
-Global desktop. It grants no automation rights, and it never carries cookies,
-profile data, passwords, CDP endpoints or executable hooks. Schema 2 is the only
-accepted document; an older registry is converted by the explicit v1.2
-migration, never here. Projects have no browsers: a ``projects`` section an
-older file still carries is ignored, and the surfaces it names are dropped.
-"""
-
 import json
 import re
 import uuid
@@ -18,16 +6,8 @@ from qorqut.agents import roles
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage import safe_io
 
-FILENAME = "browser-surfaces.json"
-SCHEMA_VERSION = 2
-SURFACE_ID = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-KINDS = frozenset({"browser", "desktop"})
-MAX_BYTES = 65536
-MAX_SURFACES = 64
-MAX_AGENTS = 64
-MAX_LEGACY_PROJECTS = 64
-MAX_BROWSERS = 16
-# The supported Global roles whose registered agents may have own viewer surfaces.
+SURFACE_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
+MAX_ENTRIES = 64
 GLOBAL_ROLES = roles.SUPPORTED_GLOBAL_ROLES
 
 
@@ -35,106 +15,85 @@ def _invalid(message):
     return DomainError("invalid_configuration", "Browser surface configuration is invalid: " + message)
 
 
-def _text(value, name, limit):
-    if not isinstance(value, str) or not value.strip() or len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise _invalid(name + " must be short plain text")
-    return value
+def _require(valid, message):
+    if not valid:
+        raise _invalid(message)
 
 
-def _url(value, name):
-    from qorqut.inbox.focus import valid_desktop_url
-    if not isinstance(value, str) or len(value) > 2048 or not valid_desktop_url(value):
-        raise _invalid(name + " must be an absolute http(s) URL without credentials")
-    return value
-
-
-def _dimension(value, name):
-    if type(value) is not int or not 1 <= value <= 32768:
-        raise _invalid(name + " must be an integer from 1 to 32768")
-    return value
+def _bounded(value, kind=dict, limit=MAX_ENTRIES):
+    return isinstance(value, kind) and len(value) <= limit
 
 
 def _surface(identity, entry):
-    if not isinstance(entry, dict) or set(entry) - {"label", "kind", "viewer_url", "width", "height"}:
-        raise _invalid("surface " + identity + " has unsupported fields")
-    if entry.get("kind") not in KINDS:
-        raise _invalid("surface " + identity + " kind must be browser or desktop")
-    surface = {"id": identity, "label": _text(entry.get("label"), "surface " + identity + " label", 80),
-               "kind": entry["kind"], "viewer_url": _url(entry.get("viewer_url"), "surface " + identity + " viewer_url")}
-    if ("width" in entry) != ("height" in entry):
-        raise _invalid("surface " + identity + " needs both width and height, or neither")
-    if "width" in entry:
-        surface["width"] = _dimension(entry["width"], "surface " + identity + " width")
-        surface["height"] = _dimension(entry["height"], "surface " + identity + " height")
-    return surface
+    from qorqut.inbox.focus import valid_desktop_url
+    name = "surface " + identity
+    _require(isinstance(entry, dict) and set(entry) <= {"label", "kind", "viewer_url", "width", "height"},
+             name + " has unsupported fields")
+    kind, label, url = map(entry.get, ("kind", "label", "viewer_url"))
+    _require(kind in {"browser", "desktop"}, name + " kind must be browser or desktop")
+    _require(_bounded(label, str, 80) and label.strip() and not re.search(r"[\x00-\x1f\x7f]", label),
+             name + " label must be short plain text")
+    _require(_bounded(url, str, 2048) and valid_desktop_url(url),
+             name + " viewer_url must be an absolute http(s) URL without credentials")
+    sides = [side for side in ("width", "height") if side in entry]
+    _require(len(sides) != 1, name + " needs both width and height, or neither")
+    for side in sides:
+        _require(type(entry[side]) is int and 1 <= entry[side] <= 32768,
+                 f"{name} {side} must be an integer from 1 to 32768")
+    return {"id": identity, "label": label, "kind": kind, "viewer_url": url, **{side: entry[side] for side in sides}}
 
 
-def _identity(value, what):
+def _canonical_uuid(value):
     try:
-        if not isinstance(value, str) or str(uuid.UUID(value)) != value:
-            raise ValueError
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
     except ValueError:
-        raise _invalid(what + " keys must be canonical UUIDs") from None
-    return value
-
-
-def _legacy_project_surfaces(projects):
-    """The surface IDs an older file's ``projects`` section names; they are never offered as Global surfaces."""
-    if not isinstance(projects, dict) or len(projects) > MAX_LEGACY_PROJECTS:
-        raise _invalid("the legacy projects section must be a bounded object")
-    named = set()
-    for binding in projects.values():
-        if not isinstance(binding, dict) or not isinstance(binding.get("browser"), str):
-            raise _invalid("the legacy projects section is malformed")
-        named.add(binding["browser"])
-    return named
+        return False
 
 
 def parse(value):
-    """Validate one complete schema-2 document; any defect rejects all of it."""
-    if (not isinstance(value, dict) or not {"schema_version", "surfaces", "agents"} <= set(value)
-            or set(value) - {"schema_version", "surfaces", "agents", "projects"}
-            or value["schema_version"] != SCHEMA_VERSION):
-        raise _invalid("expected schema_version 2 with surfaces and agents; "
-                       "an older registry must be converted by the explicit migration")
-    surfaces, agents = value["surfaces"], value["agents"]
-    if (not isinstance(surfaces, dict) or len(surfaces) > MAX_SURFACES or not isinstance(agents, dict)
-            or len(agents) > MAX_AGENTS):
-        raise _invalid("surfaces and agents must be bounded objects")
-    dropped = _legacy_project_surfaces(value["projects"]) if "projects" in value else set()
-    parsed = {}
-    for identity, entry in surfaces.items():
-        if not isinstance(identity, str) or not SURFACE_ID.fullmatch(identity):
-            raise _invalid("surface IDs use lowercase letters, digits and hyphens")
-        surface = _surface(identity, entry)
-        if identity not in dropped:
-            parsed[identity] = surface
-    bindings = {}
-    for agent_id, binding in agents.items():
-        _identity(agent_id, "agent")
-        if not isinstance(binding, dict) or set(binding) - {"browsers", "desktop"} or "browsers" not in binding:
-            raise _invalid("agent " + agent_id + " binding needs a browsers list and optional desktop")
+    """Surfaces that a legacy ``projects`` section names are dropped, so an agent that refers to one is refused."""
+    keys = {"schema_version", "surfaces", "agents"}
+    _require(isinstance(value, dict) and keys <= set(value) <= keys | {"projects"} and value["schema_version"] == 2,
+             "expected schema_version 2 with surfaces and agents; "
+             "an older registry must be converted by the explicit migration")
+    _require(_bounded(value["surfaces"]) and _bounded(value["agents"]), "surfaces and agents must be bounded objects")
+    projects = value.get("projects", {})
+    _require(_bounded(projects), "the legacy projects section must be a bounded object")
+    _require(all(isinstance(binding, dict) and isinstance(binding.get("browser"), str) for binding in projects.values()),
+             "the legacy projects section is malformed")
+    surfaces = {}
+    for identity, entry in value["surfaces"].items():
+        _require(isinstance(identity, str) and SURFACE_ID.fullmatch(identity),
+                 "surface IDs use lowercase letters, digits and hyphens")
+        surfaces[identity] = _surface(identity, entry)
+    for binding in projects.values():
+        surfaces.pop(binding["browser"], None)
+
+    def known(identity, kind):
+        return isinstance(identity, str) and surfaces.get(identity, {}).get("kind") == kind
+
+    agents = {}
+    for agent_id, binding in value["agents"].items():
+        _require(_canonical_uuid(agent_id), "agent keys must be canonical UUIDs")
+        name = "agent " + agent_id
+        _require(isinstance(binding, dict) and {"browsers"} <= set(binding) <= {"browsers", "desktop"},
+                 name + " binding needs a browsers list and optional desktop")
         browsers, desktop = binding["browsers"], binding.get("desktop")
-        if (not isinstance(browsers, list) or len(browsers) > MAX_BROWSERS
-                or len(set(map(str, browsers))) != len(browsers)):
-            raise _invalid("agent " + agent_id + " browsers must be a unique bounded list")
-        for identity in browsers:
-            if not isinstance(identity, str) or parsed.get(identity, {}).get("kind") != "browser":
-                raise _invalid("agent " + agent_id + " refers to an unknown browser surface")
-        if desktop is not None and (not isinstance(desktop, str) or parsed.get(desktop, {}).get("kind") != "desktop"):
-            raise _invalid("agent " + agent_id + " refers to an unknown desktop surface")
-        bindings[agent_id] = {"browsers": list(browsers), "desktop": desktop}
-    return {"surfaces": parsed, "agents": bindings}
+        _require(_bounded(browsers, list, 16) and len(set(map(str, browsers))) == len(browsers),
+                 name + " browsers must be a unique bounded list")
+        _require(all(known(identity, "browser") for identity in browsers), name + " refers to an unknown browser surface")
+        _require(desktop is None or known(desktop, "desktop"), name + " refers to an unknown desktop surface")
+        agents[agent_id] = {"browsers": list(browsers), "desktop": desktop}
+    return {"surfaces": surfaces, "agents": agents}
 
 
 def surfaces_path(paths):
-    return paths.runtime / FILENAME
+    return paths.runtime / "browser-surfaces.json"
 
 
 def read(paths):
-    """The parsed registry, or None when the operator has not configured one."""
     try:
-        content = safe_io.read_bytes(surfaces_path(paths), limit=MAX_BYTES, private=True)
+        content = safe_io.read_bytes(surfaces_path(paths), limit=65536, private=True)
     except FileNotFoundError:
         return None
     except DomainError as error:
@@ -142,28 +101,24 @@ def read(paths):
     except OSError:
         raise DomainError("invalid_configuration", "Browser surface configuration cannot be read") from None
     try:
-        value = json.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        value = json.loads(content.decode())
+    except ValueError:
         raise _invalid("the file is not JSON") from None
     return parse(value)
 
 
 def agent_surfaces(registry, agent_id, *, desktop_allowed, fallback_desktop_url=None):
-    """Exactly the configured surfaces for one agent; never another agent's."""
-    binding = (registry or {"agents": {}})["agents"].get(agent_id)
-    browsers = [dict(registry["surfaces"][identity]) for identity in binding["browsers"]] if binding else []
+    surfaces, agents = (registry["surfaces"], registry["agents"]) if registry else ({}, {})
+    binding = agents.get(agent_id) or {"browsers": [], "desktop": None}
     desktop = None
-    if desktop_allowed:
-        if binding and binding["desktop"]:
-            desktop = dict(registry["surfaces"][binding["desktop"]])
-        elif fallback_desktop_url:
-            # The existing DESKTOP_CONTROL_URL remains Ordubashy's full desktop
-            # until an explicit desktop binding replaces it.
-            desktop = {"id": "desktop-control-url", "label": "Desktop", "kind": "desktop", "viewer_url": fallback_desktop_url}
-    return {"agent_id": agent_id, "configured": registry is not None, "browsers": browsers, "desktop": desktop}
+    if desktop_allowed and binding["desktop"]:
+        desktop = dict(surfaces[binding["desktop"]])
+    elif desktop_allowed and fallback_desktop_url:
+        desktop = {"id": "desktop-control-url", "label": "Desktop", "kind": "desktop", "viewer_url": fallback_desktop_url}
+    return {"agent_id": agent_id, "configured": registry is not None,
+            "browsers": [dict(surfaces[identity]) for identity in binding["browsers"]], "desktop": desktop}
 
 
 def global_profile(profile):
-    """A stored profile of one of the supported Global roles."""
     data = json.loads(profile) if isinstance(profile, str) else profile
     return isinstance(data, dict) and (data.get("role") or {}).get("id") in GLOBAL_ROLES

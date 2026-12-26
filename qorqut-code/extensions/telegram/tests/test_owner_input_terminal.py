@@ -19,7 +19,7 @@ from qorqut.native_chat.contracts import InputResult, RESULT_DEFERRED
 from qorqut_telegram import __main__ as cli
 from qorqut_telegram import owner_input
 from qorqut_telegram.owner_input import DEFERRALS, OwnerInputs
-from test_owner_input_managed import Writer
+from test_owner_input_managed import Writer, outcome
 
 
 class TerminalOwnerInputTests(unittest.TestCase):
@@ -41,7 +41,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
         worker, row = self.inputs()
         sent = []
         with patch.object(owner_input.store, "message", return_value={"chat_name": "ordubashy", "id": "m1"}), \
-             patch.object(owner_input, "notice", side_effect=lambda bridge, uow, message, text, key: sent.append(text)):
+             patch.object(owner_input, "enqueue_notice", side_effect=lambda bridge, uow, chat, text, key: sent.append(text)):
             worker._defer(row, reason, "2026-01-01T00:00:00Z")
         return sent[0]
 
@@ -51,7 +51,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
         row = {"id": "i1", "purpose": "owner_message", "sensitive": 0, "message_id": "m1", "state": state, "error_code": code,
                "receipt_json": receipt}
         with patch.object(owner_input.store, "message", return_value={"chat_name": "ordubashy", "id": "m1"}), \
-             patch.object(owner_input, "notice", side_effect=lambda bridge, uow, message, text, key: sent.append(text)):
+             patch.object(owner_input, "enqueue_notice", side_effect=lambda bridge, uow, chat, text, key: sent.append(text)):
             worker._after(NS(), row, "now")
         return sent[0]
 
@@ -64,8 +64,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
 
     def test_an_agent_with_no_running_terminal_is_deferred_and_the_owner_reads_about_a_terminal(self):
         self.assertEqual(DEFERRALS["terminal_offline"], "terminal_absent")
-        outcome = OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED, reason="terminal_offline"), terminal=True)
-        self.assertEqual((outcome.status, outcome.reason), ("deferred", "terminal_absent"))
+        self.assertEqual(outcome(InputResult(state=RESULT_DEFERRED, reason="terminal_offline"), terminal=True), ("deferred", "terminal_absent"))
         text = self.deliver("terminal_absent")
         self.assertIn("because its terminal is not running (nothing was started)", text)
         self.assertIn("will be typed into the terminal when the composer is free", text)
@@ -79,7 +78,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
                 text = self.deliver(reason)
                 self.assertIn("its terminal is busy or not ready for input", text)
                 self.assertIn("typed into the terminal when the composer is free", text)
-        self.assertEqual(OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED), terminal=True).reason, "terminal_unavailable")
+        self.assertEqual(outcome(InputResult(state=RESULT_DEFERRED), terminal=True), ("deferred", "terminal_unavailable"))
 
     def test_a_reason_only_a_session_reports_keeps_the_session_wording(self):
         text = self.deliver("session_closed")
@@ -112,7 +111,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
         worker.arbiter = lambda: None
         worker._load = lambda row, now: ("text", {}, None)
         reasons = []
-        worker._defer = lambda row, reason, now: reasons.append(reason)
+        worker._defer = lambda row, reason, now, **options: reasons.append(reason)
         worker.attempt({**row, "expires_at": None}, "now")
         self.mode.return_value = "managed"
         worker.attempt({**row, "expires_at": None}, "now")

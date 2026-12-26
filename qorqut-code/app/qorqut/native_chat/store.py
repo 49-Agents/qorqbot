@@ -1,79 +1,109 @@
-"""SQL for the native Chat metadata tables. Every function takes an open connection of a unit of work and never opens one.
-
-The transaction owner (the backend, the arbiter or the Chat service) decides what is atomic; this module only states the
-rows, the transitions and the counters once. Nothing here starts a process, reads a transcript or touches a terminal.
-"""
+"""Rows of the native Chat tables. Every function takes the open connection of a unit of work; the caller owns the transaction."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from datetime import timedelta, timezone
 import hashlib
 import json
 import threading
 
 from qorqut_operations.contracts import DomainError, new_id, utc_now
+from qorqut_operations.storage.database import labelled
 
 from qorqut.agents.global_scope import global_profile_data
 
 from .contracts import (FINAL_STATES, ORIGIN_OWNER, RUNTIME_PROVIDERS, STATE_SUBMITTED, STATE_SUBMITTING, STATE_UNCERTAIN,
-                        STATE_UNDELIVERED, STATE_WAITING, SessionBinding, TYPE_CHAT)
-from .projection import Lineage, ORIGIN_UNKNOWN
+                        STATE_UNDELIVERED, STATE_WAITING, SessionBinding, TYPE_CHAT, TYPE_TELEGRAM, aware_time)
+from .projection import Lineage, ORIGIN_UNKNOWN, digest as json_digest
 
 PREVIEW_CHARS = 180
+LOOKUP_CHUNK = 500
+# How long after a private input settled an unmatched user turn is still withheld as possibly that input.
+PRIVATE_MARGIN_SECONDS = 120
+
+
+@contextmanager
+def writes(runtime, operation):
+    """Refused while writes are closed (maintenance)."""
+    with runtime.database.transaction(operation=operation) as uow:
+        runtime.application.ensure_writes_open(uow)
+        yield uow
+
+
+@contextmanager
+def reads(database, label):
+    with labelled(database, "native_chat." + label), database.read() as uow:
+        yield uow
 
 
 def rows(cursor) -> list[dict]:
     return [dict(row) for row in cursor.fetchall()]
 
 
-# ----- identity -------------------------------------------------------------------------------------------------------
-
-# The eligibility facts read beside a profile row: the row's own status and its principal's kind and activity. They decide
-# whether the identity operates and are never part of the returned profile.
-ELIGIBILITY = ("profile_status", "principal_kind", "principal_active")
-PROFILE_ROWS = ("SELECT p.agent_id,p.name,p.workspace,p.profile_json,p.revision,"
-                "p.status AS profile_status,pr.kind AS principal_kind,pr.active AS principal_active "
-                "FROM agent_profiles p LEFT JOIN principals pr ON pr.id=p.agent_id ")
+def _one(conn, sql, *values) -> dict | None:
+    row = conn.execute(sql, values).fetchone()
+    return dict(row) if row else None
 
 
-def operating_global(row) -> bool:
-    """Only an active supported global operates natively (``global_scope.global_profile_data``): an active agent principal
-    whose profile row and stored profile are active, with a supported role. A malformed profile fails
-    closed."""
-    return global_profile_data({"status": row["profile_status"],
-                                "kind": row["principal_kind"], "active": row["principal_active"],
+def _all(conn, sql, *values) -> list[dict]:
+    return rows(conn.execute(sql, values))
+
+
+def _marks(values) -> str:
+    return ",".join("?" * len(values))
+
+
+def _insert(conn, table, **values) -> None:
+    conn.execute(f"INSERT INTO {table}({','.join(values)}) VALUES({_marks(values)})", tuple(values.values()))
+
+
+def _dump(value) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def _reason(text) -> str | None:
+    return (text or "")[:200] or None
+
+
+_ELIGIBILITY = "profile_status", "principal_kind", "principal_active"
+_PROFILES = ("SELECT p.agent_id,p.name,p.workspace,p.profile_json,p.revision,p.status AS profile_status,"
+             "pr.kind AS principal_kind,pr.active AS principal_active "
+             "FROM agent_profiles p LEFT JOIN principals pr ON pr.id=p.agent_id WHERE ")
+
+
+def _operates(row) -> bool:
+    return global_profile_data({"status": row["profile_status"], "kind": row["principal_kind"], "active": row["principal_active"],
                                 "profile_json": row["profile_json"]}) is not None
 
 
+def _without_eligibility(row) -> dict:
+    return {name: value for name, value in dict(row).items() if name not in _ELIGIBILITY}
+
+
 def _profile(row, paths) -> dict:
-    result = {key: value for key, value in dict(row).items() if key not in ELIGIBILITY}
+    profile = _without_eligibility(row)
     if paths is not None:
         from qorqut.composition.locations import agent_workspace_of
-        # The registered identity selects the workspace; the stored column never does.
-        result["workspace"] = str(agent_workspace_of(paths, result["agent_id"]))
-    return result
+        # The registered identity selects the workspace, never the stored column.
+        profile["workspace"] = str(agent_workspace_of(paths, profile["agent_id"]))
+    return profile
 
 
 def active_profile(conn, agent_id: str, paths=None, *, any_status: bool = False):
-    """The active profile row of this exact supported global agent, or None. ``any_status`` also returns a retired or
-    inactive profile, only for reading the conversations it captured while it was active; that reader
-    authorizes it separately and never needs active credentials."""
-    status = "" if any_status else " AND p.status='active'"
-    row = conn.execute(PROFILE_ROWS + "WHERE p.agent_id=?" + status, (agent_id,)).fetchone()
-    if not row or (not any_status and not operating_global(row)):
-        return None
-    return _profile(row, paths)
+    """``any_status`` includes retired profiles; the caller authorizes that."""
+    row = conn.execute(_PROFILES + "p.agent_id=?" + ("" if any_status else " AND p.status='active'"), (agent_id,)).fetchone()
+    return _profile(row, paths) if row and (any_status or _operates(row)) else None
 
 
 def observed_agents(conn, paths) -> list[dict]:
-    """Active registered agents the backend observes: the supported global agents only."""
-    found = conn.execute(PROFILE_ROWS + "WHERE p.status='active' ORDER BY p.agent_id")
-    return [_profile(row, paths) for row in found if operating_global(row)]
+    found = conn.execute(_PROFILES + "p.status='active' ORDER BY p.agent_id")
+    return [_profile(row, paths) for row in found if _operates(row)]
 
 
 def profile_runtime(profile) -> str | None:
-    data = json.loads(profile["profile_json"])
-    return data.get("runtime") if data.get("runtime") in RUNTIME_PROVIDERS else None
+    runtime = json.loads(profile["profile_json"]).get("runtime")
+    return runtime if runtime in RUNTIME_PROVIDERS else None
 
 
 def profile_label(profile) -> str:
@@ -81,117 +111,105 @@ def profile_label(profile) -> str:
     return data.get("display_name") or data.get("name") or profile["name"]
 
 
-# ----- counters and the visible-change revision -----------------------------------------------------------------------
-
-def ensure_counters(conn, agent_id: str):
-    conn.execute("INSERT OR IGNORE INTO native_agent_counters(agent_id,updated_at) VALUES(?,?)", (agent_id, utc_now()))
-    return conn.execute("SELECT * FROM native_agent_counters WHERE agent_id=?", (agent_id,)).fetchone()
-
-
-def counters(conn, agent_id: str) -> dict:
-    row = conn.execute("SELECT * FROM native_agent_counters WHERE agent_id=?", (agent_id,)).fetchone()
-    return dict(row) if row else {"agent_id": agent_id, "session_generation": 0, "completion_sequence": 0, "input_sequence": 0,
-                                  "work_sequence": 0, "user_sequence": 0, "revision": 0}
-
-
-# The agents whose counter this thread advanced since its last commit notice. A unit runs and commits on one thread, so the
-# notice that follows the commit (``stream_wake``) finds here whose Chat streams have something to read. A unit that rolled
-# back leaves its agents for the thread's next commit: one read that finds nothing.
+_COUNTERS = "SELECT * FROM native_agent_counters WHERE agent_id=?"
+# The agents this thread advanced since ``take_bumped``.
 _BUMPED = threading.local()
 
 
+def ensure_counters(conn, agent_id: str):
+    conn.execute("INSERT OR IGNORE INTO native_agent_counters(agent_id,updated_at) VALUES(?,?)", (agent_id, utc_now()))
+    return conn.execute(_COUNTERS, (agent_id,)).fetchone()
+
+
+def counters(conn, agent_id: str) -> dict:
+    return _one(conn, _COUNTERS, agent_id) or {"agent_id": agent_id, **dict.fromkeys(
+        ("session_generation", "completion_sequence", "input_sequence", "work_sequence", "user_sequence", "revision"), 0)}
+
+
+def _advance(conn, agent_id, name, also="") -> int:
+    ensure_counters(conn, agent_id)
+    return conn.execute(f"UPDATE native_agent_counters SET {name}={name}+1,{also}updated_at=? WHERE agent_id=? RETURNING {name}",
+                        (utc_now(), agent_id)).fetchone()[0]
+
+
 def take_bumped() -> set:
-    """The agents this thread advanced since it last asked, and forget them."""
-    agents = getattr(_BUMPED, "agents", None)
-    _BUMPED.agents = set()
+    agents, _BUMPED.agents = getattr(_BUMPED, "agents", None), set()
     return agents or set()
 
 
 def bump(conn, agent_id: str) -> int:
-    """Advance the agent's visible-change counter (the Chat stream position); every change a viewer can see calls this."""
-    ensure_counters(conn, agent_id)
-    agents = getattr(_BUMPED, "agents", None)
-    if agents is None:
-        agents = _BUMPED.agents = set()
-    agents.add(agent_id)
-    return conn.execute("UPDATE native_agent_counters SET revision=revision+1,updated_at=? WHERE agent_id=? RETURNING revision",
-                        (utc_now(), agent_id)).fetchone()[0]
+    """Advance the position of the agent's Chat stream, after every change a viewer can see."""
+    changed = _advance(conn, agent_id, "revision")
+    _BUMPED.agents = (getattr(_BUMPED, "agents", None) or set()) | {agent_id}
+    return changed
 
 
 def revision(conn, agent_id: str) -> int:
-    row = conn.execute("SELECT revision FROM native_agent_counters WHERE agent_id=?", (agent_id,)).fetchone()
-    return row[0] if row else 0
+    return counters(conn, agent_id)["revision"]
 
 
-# ----- session bindings -----------------------------------------------------------------------------------------------
+def newest_sequence(conn, agent_id: str) -> int:
+    return counters(conn, agent_id)["completion_sequence"]
+
+
+# ----- sessions
+
+_BINDING = "id", "agent_id", "provider", "conversation_id", "generation", "transport", "process_pid", "process_started", "owner"
+
 
 def binding_of(row) -> SessionBinding:
-    return SessionBinding(id=row["id"], agent_id=row["agent_id"], provider=row["provider"], conversation_id=row["conversation_id"],
-                          generation=row["generation"], transport=row["transport"], process_pid=row["process_pid"],
-                          process_started=row["process_started"], owner=row["owner"], transcript_path=row["transcript_path"])
+    return SessionBinding(*(row[name] for name in _BINDING), row["transcript_path"])
 
 
 def get_session(conn, session_id: str):
-    row = conn.execute("SELECT * FROM native_sessions WHERE id=?", (session_id,)).fetchone()
-    return dict(row) if row else None
+    return _one(conn, "SELECT * FROM native_sessions WHERE id=?", session_id)
 
 
 def public_bindings(conn, session_ids) -> dict[str, dict]:
-    """The public binding of each given session, ended or not. A binding row is never deleted and an input names its session
-    by an immutable foreign key, so an old input keeps resolving to the binding it was admitted for."""
-    wanted = sorted({session for session in session_ids if session})
+    wanted = sorted(set(filter(None, session_ids)))
     if not wanted:
         return {}
-    found = rows(conn.execute("SELECT * FROM native_sessions WHERE id IN (" + ",".join("?" * len(wanted)) + ")", wanted))
+    found = _all(conn, f"SELECT * FROM native_sessions WHERE id IN ({_marks(wanted)})", *wanted)
     return {row["id"]: binding_of(row).public() for row in found}
 
 
 def latest_session(conn, agent_id: str):
-    row = conn.execute("SELECT * FROM native_sessions WHERE agent_id=? ORDER BY generation DESC LIMIT 1", (agent_id,)).fetchone()
-    return dict(row) if row else None
+    return _one(conn, "SELECT * FROM native_sessions WHERE agent_id=? ORDER BY generation DESC LIMIT 1", agent_id)
 
 
 def live_session(conn, agent_id: str):
-    """The agent's open binding: its newest one while it has not ended."""
     row = latest_session(conn, agent_id)
     return row if row and row["ended_at"] is None else None
 
 
 def open_sessions(conn) -> list[dict]:
-    return rows(conn.execute("SELECT * FROM native_sessions WHERE ended_at IS NULL ORDER BY agent_id"))
+    return _all(conn, "SELECT * FROM native_sessions WHERE ended_at IS NULL ORDER BY agent_id")
 
 
 def unfinalized_sessions(conn) -> list[dict]:
-    return rows(conn.execute("SELECT * FROM native_sessions WHERE ended_at IS NOT NULL AND final_captured_at IS NULL "
-                             "ORDER BY agent_id,generation"))
+    return _all(conn, "SELECT * FROM native_sessions WHERE ended_at IS NOT NULL AND final_captured_at IS NULL "
+                "ORDER BY agent_id,generation")
 
 
 def same_session(row, observation) -> bool:
-    """Whether a saved binding is the observed one: same conversation and the same process (and, for Codex, thread writer).
-    The transcript path is capture metadata, not identity: it may appear after the binding is made."""
-    return (row["provider"] == observation.provider and row["conversation_id"] == observation.conversation_id
-            and row["process_pid"] == observation.pid and row["process_started"] == observation.started
-            and row["transport"] == observation.transport and row["owner"] == observation.owner)
+    """Leaves the transcript path out: it may appear later."""
+    names = {"provider": "provider", "conversation_id": "conversation_id", "transport": "transport", "process_pid": "pid",
+             "process_started": "started", "owner": "owner"}
+    return all(row[name] == getattr(observation, seen) for name, seen in names.items())
 
 
 def attach_transcript(conn, session: dict, path: str) -> None:
-    """Record the transcript path of a binding that was first observed without one (capture became visible later)."""
-    if session["transcript_path"] is None and path:
-        conn.execute("UPDATE native_sessions SET transcript_path=? WHERE id=? AND transcript_path IS NULL", (path, session["id"]))
+    conn.execute("UPDATE native_sessions SET transcript_path=? WHERE id=? AND transcript_path IS NULL", (path, session["id"]))
 
 
 def create_session(conn, observation, now: str) -> dict:
-    """A new binding for an observed conversation/process: the agent's generation advances by one."""
-    ensure_counters(conn, observation.agent_id)
-    generation = conn.execute("UPDATE native_agent_counters SET session_generation=session_generation+1,updated_at=? "
-                              "WHERE agent_id=? RETURNING session_generation", (now, observation.agent_id)).fetchone()[0]
-    identity = new_id()
-    conn.execute("INSERT INTO native_sessions(id,agent_id,provider,conversation_id,generation,transport,process_pid,process_started,"
-                 "owner,transcript_path,observed_at,verified_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (identity, observation.agent_id, observation.provider, observation.conversation_id, generation,
-                  observation.transport, observation.pid, observation.started, observation.owner, observation.transcript_path,
-                  now, now))
-    bump(conn, observation.agent_id)
+    agent_id, identity = observation.agent_id, new_id()
+    generation = _advance(conn, agent_id, "session_generation")
+    _insert(conn, "native_sessions", id=identity, agent_id=agent_id, provider=observation.provider,
+            conversation_id=observation.conversation_id, generation=generation, transport=observation.transport,
+            process_pid=observation.pid, process_started=observation.started, owner=observation.owner,
+            transcript_path=observation.transcript_path, observed_at=now, verified_at=now)
+    bump(conn, agent_id)
     return get_session(conn, identity)
 
 
@@ -200,25 +218,23 @@ def touch_session(conn, session_id: str, now: str) -> None:
 
 
 def end_session(conn, session_id: str, reason: str, now: str) -> bool:
-    """Close a binding and settle its inputs. An input claimed but not settled may have been typed, so it becomes uncertain and
-    is never replayed. Nothing that was waiting was typed: an owner Chat message keeps waiting for the agent's next session,
-    except ``/exit`` (it asked for this end); every other input was meant for this session and becomes undelivered. The Chat
-    message this session was opened with was given to its process directly, before it waited here: it is uncertain too."""
-    row = get_session(conn, session_id)
-    if row is None or row["ended_at"] is not None:
+    """Close a binding and settle its inputs: a claimed one, or the message the session was opened with, may have been typed
+    and becomes uncertain; a waiting Chat message waits for the next session, except ``/exit``; the rest is undelivered."""
+    session, reason = get_session(conn, session_id), reason[:120]
+    if session is None or session["ended_at"] is not None:
         return False
-    conn.execute("UPDATE native_sessions SET ended_at=?,end_reason=? WHERE id=? AND ended_at IS NULL", (now, reason[:120], session_id))
-    for item in rows(conn.execute("SELECT * FROM native_inputs WHERE session_id=? AND state IN ('waiting','submitting') ORDER BY sequence",
-                                  (session_id,))):
-        if item["state"] == STATE_WAITING and json.loads(item["metadata_json"]).get("opened_session"):
+    conn.execute("UPDATE native_sessions SET ended_at=?,end_reason=? WHERE id=? AND ended_at IS NULL", (now, reason, session_id))
+    evidence = {"session_end": reason}
+    for item in _all(conn, "SELECT * FROM native_inputs WHERE session_id=? AND state IN ('waiting','submitting') ORDER BY sequence",
+                     session_id):
+        if item["state"] == STATE_WAITING:
+            if not json.loads(item["metadata_json"]).get("opened_session"):
+                if item["input_type"] != TYPE_CHAT or (item["body"] or "").strip() == "/exit":
+                    settle_input(conn, item["id"], STATE_UNDELIVERED, "session_ended", evidence, (STATE_WAITING,))
+                continue
             settle_input(conn, item["id"], STATE_SUBMITTING, "claimed", {}, (STATE_WAITING,))
-        elif item["state"] == STATE_WAITING:
-            if item["input_type"] != TYPE_CHAT or (item["body"] or "").strip() == "/exit":
-                settle_input(conn, item["id"], STATE_UNDELIVERED, "session_ended", {"session_end": reason[:120]}, (STATE_WAITING,))
-            continue
-        settle_input(conn, item["id"], STATE_UNCERTAIN, "session_ended_during_submit", {"session_end": reason[:120]},
-                     (STATE_SUBMITTING,))
-    bump(conn, row["agent_id"])
+        settle_input(conn, item["id"], STATE_UNCERTAIN, "session_ended_during_submit", evidence, (STATE_SUBMITTING,))
+    bump(conn, session["agent_id"])
     return True
 
 
@@ -226,132 +242,128 @@ def mark_final_captured(conn, session_id: str, now: str) -> None:
     conn.execute("UPDATE native_sessions SET final_captured_at=? WHERE id=? AND final_captured_at IS NULL", (now, session_id))
 
 
-# ----- capture cursors ------------------------------------------------------------------------------------------------
+# ----- captures
+
+_CONVERSATION = "agent_id=? AND provider=? AND conversation_id=?"
+
 
 def get_capture(conn, agent_id: str, provider: str, conversation_id: str):
-    row = conn.execute("SELECT * FROM native_captures WHERE agent_id=? AND provider=? AND conversation_id=?",
-                       (agent_id, provider, conversation_id)).fetchone()
-    return dict(row) if row else None
+    return _one(conn, "SELECT * FROM native_captures WHERE " + _CONVERSATION, agent_id, provider, conversation_id)
 
 
 def ensure_capture(conn, session: dict) -> dict:
-    now = utc_now()
+    now, identity = utc_now(), (session["agent_id"], session["provider"], session["conversation_id"])
     conn.execute("INSERT OR IGNORE INTO native_captures(agent_id,provider,conversation_id,transcript_path,session_id,created_at,updated_at) "
-                 "VALUES(?,?,?,?,?,?,?)", (session["agent_id"], session["provider"], session["conversation_id"],
-                                           session["transcript_path"], session["id"], now, now))
-    return get_capture(conn, session["agent_id"], session["provider"], session["conversation_id"])
+                 "VALUES(?,?,?,?,?,?,?)", (*identity, session["transcript_path"], session["id"], now, now))
+    return get_capture(conn, *identity)
 
 
 def capture_changes(capture: dict, **values) -> dict:
-    """The part of ``values`` that is not already the stored state of ``capture``. The cursor state is compared as data, not as
-    text, so a re-serialisation of the same state is no change. Nothing is written here."""
-    changed = {}
-    for name, value in values.items():
-        if name == "index_state_json":
-            try:
-                same = json.loads(capture[name]) == json.loads(value)
-            except ValueError:
-                same = False
-        else:
-            same = capture[name] == value
-        if not same:
-            changed[name] = value
-    return changed
+    def same(name, value):
+        if name != "index_state_json":
+            return capture[name] == value
+        try:
+            return json.loads(capture[name]) == json.loads(value)
+        except ValueError:
+            return False
+    return {name: value for name, value in values.items() if not same(name, value)}
 
 
 def update_capture(conn, capture: dict, **values) -> None:
     values["updated_at"] = utc_now()
-    names = list(values)
-    conn.execute("UPDATE native_captures SET " + ",".join(f"{name}=?" for name in names)
-                 + " WHERE agent_id=? AND provider=? AND conversation_id=?",
-                 [values[name] for name in names] + [capture["agent_id"], capture["provider"], capture["conversation_id"]])
+    conn.execute(f"UPDATE native_captures SET {','.join(name + '=?' for name in values)} WHERE {_CONVERSATION}",
+                 (*values.values(), capture["agent_id"], capture["provider"], capture["conversation_id"]))
 
 
 def agent_captures(conn, agent_id: str) -> list[dict]:
-    return rows(conn.execute("SELECT * FROM native_captures WHERE agent_id=? ORDER BY created_at,conversation_id", (agent_id,)))
+    return _all(conn, "SELECT * FROM native_captures WHERE agent_id=? ORDER BY created_at,conversation_id", agent_id)
 
 
-# ----- inputs ---------------------------------------------------------------------------------------------------------
+# ----- inputs
 
 def chat_source_key(principal_id: str, key: str) -> str:
-    """The source key of an owner Chat input: the owner's own idempotency key, scoped to the owner."""
     return f"chat:{principal_id}:{key}"
 
 
-def chat_key(row: dict) -> str | None:
-    """The idempotency key the owner sent with a Chat input, or ``None`` for every other producer: their source keys (Telegram
-    updates, inbox episodes, relay ids) are internal and are never shown."""
-    if row["origin"] != ORIGIN_OWNER or row["input_type"] != TYPE_CHAT or not row["principal_id"]:
-        return None
+def _owner_key(row) -> str | None:
     prefix = chat_source_key(row["principal_id"], "")
     return row["source_key"][len(prefix):] if row["source_key"].startswith(prefix) else None
 
 
+def chat_key(row: dict) -> str | None:
+    """The idempotency key the owner sent; other producers' source keys are never shown."""
+    owned = row["origin"] == ORIGIN_OWNER and row["input_type"] == TYPE_CHAT and row["principal_id"]
+    return _owner_key(row) if owned else None
+
+
+def _body(request) -> str | None:
+    return None if request.sensitive else request.text if request.body is None else request.body
+
+
 def request_hash(request) -> str:
-    """What makes a repeated source key the same request: type, content and the explicit session pin, never the time. A private
-    payload is represented by its length only, so nothing derived from its text is stored."""
-    content = [len(request.text)] if request.sensitive else [request.body if request.body is not None else request.text, request.text]
-    value = [request.input_type, request.source_key, *content, request.principal_id, request.expected_binding,
-             bool(request.sensitive)]
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-
-
-def get_input(conn, input_id: str):
-    row = conn.execute("SELECT * FROM native_inputs WHERE id=?", (input_id,)).fetchone()
-    return dict(row) if row else None
-
-
-def input_by_key(conn, agent_id: str, source_key: str):
-    """The newest attempt for a source key (an attempt that never typed anything may be followed by another)."""
-    row = conn.execute("SELECT * FROM native_inputs WHERE agent_id=? AND source_key=? ORDER BY attempt DESC LIMIT 1",
-                       (agent_id, source_key)).fetchone()
-    return dict(row) if row else None
+    """Holds only the length of a private text."""
+    content = [len(request.text)] if request.sensitive else [_body(request), request.text]
+    return json_digest([request.input_type, request.source_key, *content, request.principal_id, request.expected_binding,
+                        bool(request.sensitive)])
 
 
 def held_request_hash(request) -> str:
-    """The held Chat identity ignores a conversation pin: it is the owner, key and exact text that may later be released."""
-    value = [request.input_type, request.source_key, request.text, request.principal_id]
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return json_digest([request.input_type, request.source_key, request.text, request.principal_id])
+
+
+def text_digest(text: str) -> str:
+    """Stripped, because a client may trim what it submits."""
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+def _metadata(request) -> str:
+    metadata = dict(request.metadata)
+    if request.origin == ORIGIN_OWNER and not request.sensitive:
+        metadata["text_sha256"] = text_digest(request.text)
+    return _dump(metadata)
+
+
+def get_input(conn, input_id: str):
+    return _one(conn, "SELECT * FROM native_inputs WHERE id=?", input_id)
+
+
+def input_by_key(conn, agent_id: str, source_key: str):
+    return _one(conn, "SELECT * FROM native_inputs WHERE agent_id=? AND source_key=? ORDER BY attempt DESC LIMIT 1", agent_id, source_key)
+
+
+def input_by_message_uuid(conn, agent_id: str, message_uuid: str):
+    return _one(conn, "SELECT * FROM native_inputs WHERE agent_id=? AND json_extract(evidence_json,'$.message_uuid')=? "
+                "ORDER BY sequence DESC LIMIT 1", agent_id, message_uuid)
 
 
 def held_input_by_key(conn, agent_id: str, source_key: str):
-    row = conn.execute("SELECT * FROM native_held_inputs WHERE agent_id=? AND source_key=?", (agent_id, source_key)).fetchone()
-    return dict(row) if row else None
+    return _one(conn, "SELECT * FROM native_held_inputs WHERE agent_id=? AND source_key=?", agent_id, source_key)
 
 
 def insert_held_input(conn, compaction_id: str, request) -> dict:
-    """Keep one owner Chat request off every native conversation while its compaction row is waiting."""
-    identity, now = new_id(), utc_now()
+    identity = new_id()
     sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM native_held_inputs WHERE agent_id=?",
                             (request.agent_id,)).fetchone()[0]
-    body = None if request.sensitive else (request.body if request.body is not None else request.text)
-    metadata = _input_metadata(request)
-    conn.execute("INSERT INTO native_held_inputs(id,agent_id,principal_id,compaction_id,source_key,request_hash,body,sensitive,"
-                 "metadata_json,sequence,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'held',?)",
-                 (identity, request.agent_id, request.principal_id, compaction_id, request.source_key, held_request_hash(request),
-                  body, 1 if request.sensitive else 0,
-                  json.dumps(metadata, separators=(",", ":"), sort_keys=True), sequence, now))
+    _insert(conn, "native_held_inputs", id=identity, agent_id=request.agent_id, principal_id=request.principal_id,
+            compaction_id=compaction_id, source_key=request.source_key, request_hash=held_request_hash(request),
+            body=_body(request), sensitive=int(bool(request.sensitive)), metadata_json=_metadata(request), sequence=sequence,
+            state="held", created_at=utc_now())
     bump(conn, request.agent_id)
-    return dict(conn.execute("SELECT * FROM native_held_inputs WHERE id=?", (identity,)).fetchone())
+    return _one(conn, "SELECT * FROM native_held_inputs WHERE id=?", identity)
 
 
 def settle_held_input(conn, held_id: str, state: str, reason: str | None = None, input_id: str | None = None) -> bool:
-    """Settle one held request once. ``released`` names the ordinary native input admitted for its fresh session."""
-    now = utc_now()
-    done = conn.execute("UPDATE native_held_inputs SET state=?,reason=?,input_id=?,settled_at=? "
-                        "WHERE id=? AND state='held'",
-                        (state, reason, input_id, now, held_id)).rowcount == 1
+    done = conn.execute("UPDATE native_held_inputs SET state=?,reason=?,input_id=?,settled_at=? WHERE id=? AND state='held'",
+                        (state, reason, input_id, utc_now(), held_id)).rowcount == 1
     if done:
-        row = conn.execute("SELECT agent_id FROM native_held_inputs WHERE id=?", (held_id,)).fetchone()
-        bump(conn, row[0])
+        bump(conn, conn.execute("SELECT agent_id FROM native_held_inputs WHERE id=?", (held_id,)).fetchone()[0])
     return done
 
 
 def held_inputs(conn, agent_id: str, limit: int = 30) -> list[dict]:
-    """The newest held or undelivered receipts, displayed in their original send order."""
-    return rows(conn.execute("SELECT * FROM (SELECT * FROM native_held_inputs WHERE agent_id=? "
-                             "AND state IN ('held','undelivered') ORDER BY sequence DESC LIMIT ?) ORDER BY sequence",
-                             (agent_id, limit)))
+    """The newest ``limit`` held or undelivered ones, oldest first."""
+    return _all(conn, "SELECT * FROM (SELECT * FROM native_held_inputs WHERE agent_id=? AND state IN ('held','undelivered') "
+                "ORDER BY sequence DESC LIMIT ?) ORDER BY sequence", agent_id, limit)
 
 
 def held_agents(conn) -> set[str]:
@@ -359,94 +371,58 @@ def held_agents(conn) -> set[str]:
 
 
 def held_input_view(row: dict) -> dict:
-    prefix = chat_source_key(row["principal_id"], "")
-    key = row["source_key"][len(prefix):] if row["source_key"].startswith(prefix) else None
-    return {"id": row["id"], "kind": "held", "sequence": row["sequence"], "origin": ORIGIN_OWNER,
-            "input_type": TYPE_CHAT, "state": row["state"], "reason": row["reason"], "body": row["body"],
-            "idempotency_key": key, "compaction_id": row["compaction_id"], "created_at": row["created_at"],
-            "settled_at": row["settled_at"]}
-
-
-def text_digest(text: str) -> str:
-    """The identity of one typed text. It lets a native user turn be matched to the input that typed it after the input's
-    own text is scrubbed. Surrounding whitespace is left out: a client may trim what it submits."""
-    return hashlib.sha256(text.strip().encode()).hexdigest()
-
-
-def _input_metadata(request) -> dict:
-    """The producer's metadata plus, for an owner input that is not private, the digest of the text that will be typed. A
-    private payload keeps the rule of ``request_hash``: nothing derived from its text is stored."""
-    metadata = dict(request.metadata)
-    if request.origin == ORIGIN_OWNER and not request.sensitive:
-        metadata["text_sha256"] = text_digest(request.text)
-    return metadata
+    shown = "id", "sequence", "state", "reason", "body", "compaction_id", "created_at", "settled_at"
+    return {**{name: row[name] for name in shown}, "kind": "held", "origin": ORIGIN_OWNER, "input_type": TYPE_CHAT,
+            "idempotency_key": _owner_key(row)}
 
 
 def insert_input(conn, session: dict, request, digest: str, *, state: str, marker: str | None = None, reason: str | None = None,
                  attempt: int = 1) -> dict:
-    ensure_counters(conn, request.agent_id)
-    sequence = conn.execute("UPDATE native_agent_counters SET input_sequence=input_sequence+1,updated_at=? WHERE agent_id=? "
-                            "RETURNING input_sequence", (utc_now(), request.agent_id)).fetchone()[0]
+    sequence = _advance(conn, request.agent_id, "input_sequence")
     identity, now = new_id(), utc_now()
-    body = None if request.sensitive else (request.body if request.body is not None else request.text)
-    conn.execute("INSERT INTO native_inputs(id,agent_id,session_id,origin,input_type,source_key,attempt,request_hash,principal_id,body,"
-                 "sensitive,steer,marker,metadata_json,state,reason,sequence,created_at,updated_at) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (identity, request.agent_id, session["id"], request.origin, request.input_type, request.source_key, attempt, digest,
-                  request.principal_id, body, 1 if request.sensitive else 0, 1 if request.steer else 0, marker,
-                  json.dumps(_input_metadata(request), separators=(",", ":"), sort_keys=True), state, reason, sequence, now, now))
-    record_input_event(conn, identity, state, reason, {})
+    _insert(conn, "native_inputs", id=identity, agent_id=request.agent_id, session_id=session["id"], origin=request.origin,
+            input_type=request.input_type, source_key=request.source_key, attempt=attempt, request_hash=digest,
+            principal_id=request.principal_id, body=_body(request), sensitive=int(bool(request.sensitive)),
+            steer=int(bool(request.steer)), marker=marker, metadata_json=_metadata(request), state=state, reason=reason,
+            sequence=sequence, created_at=now, updated_at=now)
+    _record_event(conn, identity, state, reason, {})
     bump(conn, request.agent_id)
     return get_input(conn, identity)
 
 
-def record_input_event(conn, input_id: str, state: str, reason: str | None, evidence: dict) -> None:
-    conn.execute("INSERT INTO native_input_events(input_id,state,reason,evidence_json,created_at) VALUES(?,?,?,?,?)",
-                 (input_id, state, (reason or "")[:200] or None, json.dumps(evidence, separators=(",", ":"), sort_keys=True), utc_now()))
+def _record_event(conn, input_id, state, reason, evidence) -> None:
+    _insert(conn, "native_input_events", input_id=input_id, state=state, reason=_reason(reason), evidence_json=_dump(evidence),
+            created_at=utc_now())
 
 
 def settle_input(conn, input_id: str, state: str, reason: str | None, evidence: dict, allowed: tuple[str, ...]) -> bool:
-    """Move one input to ``state`` only from a state in ``allowed`` (a compare-and-set); a final delivery scrubs its text,
-    because from then on the native conversation is the only copy of what was said."""
-    now = utc_now()
-    scrub = ", body=NULL" if state == STATE_SUBMITTED else ""
-    done = conn.execute("UPDATE native_inputs SET state=?,reason=?,evidence_json=?,updated_at=?,settled_at=?" + scrub
-                        + " WHERE id=? AND state IN (" + ",".join("?" * len(allowed)) + ")",
-                        (state, (reason or "")[:200] or None, json.dumps(evidence, separators=(",", ":"), sort_keys=True), now,
-                         now if state in FINAL_STATES else None, input_id, *allowed)).rowcount == 1
+    """A compare-and-set from one of the ``allowed`` states. ``submitted`` scrubs the text: the conversation then holds it."""
+    now, scrub = utc_now(), ",body=NULL" if state == STATE_SUBMITTED else ""
+    done = conn.execute(f"UPDATE native_inputs SET state=?,reason=?,evidence_json=?,updated_at=?,settled_at=?{scrub} "
+                        f"WHERE id=? AND state IN ({_marks(allowed)})",
+                        (state, _reason(reason), _dump(evidence), now, now if state in FINAL_STATES else None, input_id,
+                         *allowed)).rowcount == 1
     if done:
-        record_input_event(conn, input_id, state, reason, evidence)
+        _record_event(conn, input_id, state, reason, evidence)
         agent, input_type = conn.execute("SELECT agent_id,input_type FROM native_inputs WHERE id=?", (input_id,)).fetchone()
         if state == STATE_SUBMITTED and input_type == TYPE_CHAT:
-            # A direct Chat input the transport positively delivered: the inbox nudge's user-work checkpoint counter.
             conn.execute("UPDATE native_agent_counters SET user_sequence=user_sequence+1 WHERE agent_id=?", (agent,))
         bump(conn, agent)
     return done
 
 
 def annotate_input(conn, input_id: str, reason: str, evidence_patch: dict) -> bool:
-    """Record a fact about an input that is already ``submitted`` without settling it again: the reason and one evidence key are
-    set, one input event is written and the visible-change counter advances. The state stays ``submitted`` and the text
-    stays scrubbed; unlike ``settle_input`` this counts no user turn a second time. A compare-and-set on the state and the
-    evidence read: ``False`` when the input is not ``submitted``, already carries this reason, or changed meanwhile."""
+    """Only for a ``submitted`` input; False when it changed or already has this reason."""
     row = conn.execute("SELECT agent_id,state,reason,evidence_json FROM native_inputs WHERE id=?", (input_id,)).fetchone()
     if row is None or row["state"] != STATE_SUBMITTED or row["reason"] == reason[:200]:
         return False
-    evidence = {**json.loads(row["evidence_json"]), **evidence_patch}
+    evidence = _dump({**json.loads(row["evidence_json"]), **evidence_patch})
     done = conn.execute("UPDATE native_inputs SET reason=?,evidence_json=?,updated_at=? WHERE id=? AND state=? AND evidence_json=?",
-                        (reason[:200], json.dumps(evidence, separators=(",", ":"), sort_keys=True), utc_now(), input_id,
-                         STATE_SUBMITTED, row["evidence_json"])).rowcount == 1
+                        (reason[:200], evidence, utc_now(), input_id, STATE_SUBMITTED, row["evidence_json"])).rowcount == 1
     if done:
-        record_input_event(conn, input_id, STATE_SUBMITTED, reason, dict(evidence_patch))
+        _record_event(conn, input_id, STATE_SUBMITTED, reason, evidence_patch)
         bump(conn, row["agent_id"])
     return done
-
-
-def input_by_message_uuid(conn, agent_id: str, message_uuid: str):
-    """The agent's input a managed adapter delivered as this message uuid (the receipt's ``message_uuid``), or ``None``."""
-    row = conn.execute("SELECT * FROM native_inputs WHERE agent_id=? AND json_extract(evidence_json,'$.message_uuid')=? "
-                       "ORDER BY sequence DESC LIMIT 1", (agent_id, message_uuid)).fetchone()
-    return dict(row) if row else None
 
 
 def sender_of(conn, agent_id: str, input_id: str | None, key: str | None) -> str | None:
@@ -479,250 +455,179 @@ def derived_uuid(key: str) -> bool:
 
 
 def claim_input(conn, row: dict) -> bool:
-    """The durable crash boundary: waiting to submitting, only while no earlier waiting input of the agent is ahead of it.
-    From here this code never types the input again."""
+    """From here the input is never typed again. Refused while an earlier one is ahead."""
     ahead = conn.execute("SELECT 1 FROM native_inputs WHERE agent_id=? AND state IN ('waiting','submitting') AND sequence<? LIMIT 1",
                          (row["agent_id"], row["sequence"])).fetchone()
-    if ahead:
-        return False
-    return settle_input(conn, row["id"], STATE_SUBMITTING, "claimed", {}, (STATE_WAITING,))
+    return not ahead and settle_input(conn, row["id"], STATE_SUBMITTING, "claimed", {}, (STATE_WAITING,))
+
+
+_WAITING = "FROM native_inputs WHERE agent_id=? AND state='waiting'"
 
 
 def waiting_inputs(conn, agent_id: str) -> list[dict]:
-    return rows(conn.execute("SELECT * FROM native_inputs WHERE agent_id=? AND state='waiting' ORDER BY sequence", (agent_id,)))
+    return _all(conn, f"SELECT * {_WAITING} ORDER BY sequence", agent_id)
 
 
 def waiting_input_count(conn, agent_id: str) -> int:
-    return conn.execute("SELECT COUNT(*) FROM native_inputs WHERE agent_id=? AND state='waiting'", (agent_id,)).fetchone()[0]
+    return conn.execute(f"SELECT COUNT(*) {_WAITING}", (agent_id,)).fetchone()[0]
 
 
 def has_waiting_inputs(conn, agent_id: str) -> bool:
-    return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM native_inputs WHERE agent_id=? AND state='waiting')", (agent_id,)).fetchone()[0])
+    return bool(conn.execute(f"SELECT EXISTS(SELECT 1 {_WAITING})", (agent_id,)).fetchone()[0])
 
 
 def owner_input_pending(conn, agent_id: str) -> bool:
-    """Whether a message of the owner to this agent may still get its turn: waiting to be typed, or being typed now."""
-    return conn.execute("SELECT 1 FROM native_inputs WHERE agent_id=? AND origin=? AND state IN (?,?) LIMIT 1",
-                        (agent_id, ORIGIN_OWNER, STATE_WAITING, STATE_SUBMITTING)).fetchone() is not None
+    return conn.execute("SELECT 1 FROM native_inputs WHERE agent_id=? AND origin='owner' AND state IN ('waiting','submitting') LIMIT 1",
+                        (agent_id,)).fetchone() is not None
 
 
 def waiting_agents(conn) -> list[str]:
-    """Every agent with a waiting input, whether or not the backend observes it."""
     return [row[0] for row in conn.execute("SELECT DISTINCT agent_id FROM native_inputs WHERE state='waiting' ORDER BY agent_id")]
 
 
 def undeliver_waiting(conn, agent_id: str, reason: str) -> int:
-    """Settle this agent's waiting inputs as undelivered: none was typed. Only ``waiting`` rows move (a compare-and-set); the
-    input's identity, session, source, type, body and attribution are kept."""
     return sum(settle_input(conn, row["id"], STATE_UNDELIVERED, reason, {}, (STATE_WAITING,)) for row in waiting_inputs(conn, agent_id))
 
 
 def recover_claimed(conn) -> int:
-    """After a restart a claimed input may have been typed: it becomes uncertain and is never retyped."""
-    count = 0
-    for row in rows(conn.execute("SELECT * FROM native_inputs WHERE state='submitting'")):
-        count += settle_input(conn, row["id"], STATE_UNCERTAIN, "service_restarted", {}, (STATE_SUBMITTING,))
-    return count
+    return sum(settle_input(conn, row["id"], STATE_UNCERTAIN, "service_restarted", {}, (STATE_SUBMITTING,))
+               for row in _all(conn, "SELECT * FROM native_inputs WHERE state='submitting'"))
 
 
 def recent_inputs(conn, agent_id: str, limit: int = 30) -> list[dict]:
-    """The agent's latest ``limit`` inputs, newest first (descending sequence)."""
-    return rows(conn.execute("SELECT * FROM native_inputs WHERE agent_id=? ORDER BY sequence DESC LIMIT ?", (agent_id, limit)))
+    """Newest first."""
+    return _all(conn, "SELECT * FROM native_inputs WHERE agent_id=? ORDER BY sequence DESC LIMIT ?", agent_id, limit)
 
 
 def conversation_markers(conn, agent_id: str, provider: str, conversation_id: str, markers,
                          transcript_path: str | tuple[str, ...] | None = None) -> dict[str, dict]:
-    """The system inputs, among the given marker ids, that were admitted for exactly this agent's conversation. The lookup is
-    bounded by the markers a page actually shows (a unique index), never by how many inputs came later, and an input admitted
-    for another conversation, agent or provider is not found: a marker copied there proves nothing. A binding that names a
-    transcript source must name this conversation's source. After a verified archive relocation, Chat also supplies the
-    original capture path so historical system messages retain their provenance."""
-    wanted = sorted({marker for marker in markers if marker})
+    """The system inputs behind ``markers`` admitted for exactly this conversation; several paths name a relocated one."""
+    wanted = sorted(set(filter(None, markers)))
     if not wanted:
         return {}
     paths = transcript_path if isinstance(transcript_path, tuple) else (transcript_path,)
-    paths = tuple(dict.fromkeys(path for path in paths if path))
-    path_clause = "s.transcript_path IS NULL"
-    if paths:
-        path_clause += " OR s.transcript_path IN (" + ",".join("?" * len(paths)) + ")"
-    found = rows(conn.execute(
-        "SELECT i.* FROM native_inputs i JOIN native_sessions s ON s.id=i.session_id "
-        "WHERE i.origin='system' AND i.agent_id=? AND s.agent_id=? AND s.provider=? AND s.conversation_id=? "
-        "AND (" + path_clause + ") AND i.marker IN (" + ",".join("?" * len(wanted)) + ")",
-        (agent_id, agent_id, provider, conversation_id, *paths, *wanted)))
+    paths = tuple(dict.fromkeys(filter(None, paths)))
+    source = f" OR s.transcript_path IN ({_marks(paths)})" if paths else ""
+    found = _all(conn, "SELECT i.* FROM native_inputs i JOIN native_sessions s ON s.id=i.session_id "
+                 "WHERE i.origin='system' AND i.agent_id=? AND s.agent_id=? AND s.provider=? AND s.conversation_id=? "
+                 f"AND (s.transcript_path IS NULL{source}) AND i.marker IN ({_marks(wanted)})",
+                 agent_id, agent_id, provider, conversation_id, *paths, *wanted)
     return {row["marker"]: row for row in found}
 
 
 def input_events(conn, input_id: str) -> list[dict]:
-    return rows(conn.execute("SELECT state,reason,evidence_json,created_at FROM native_input_events WHERE input_id=? ORDER BY id",
-                             (input_id,)))
+    return _all(conn, "SELECT state,reason,evidence_json,created_at FROM native_input_events WHERE input_id=? ORDER BY id", input_id)
 
 
 def input_view(row: dict, binding: dict | None) -> dict:
-    """One input as the owner sees it: a delivery receipt, never a second transcript. ``binding`` is the public binding of the
-    session it was admitted for (see :func:`public_bindings`), kept after that session ends. Text is present only while the
-    native conversation does not yet hold it; the idempotency key only for the owner's own Chat inputs."""
-    evidence = json.loads(row["evidence_json"])
-    # Preserve the immutable transport outcome; later archive evidence proves arrival for Chat.
-    confirmed = (row["state"] == STATE_UNCERTAIN and row["input_type"] == "telegram"
-                 and row["reason"] == "transcript_confirmed" and evidence.get("native_input_observed") is True)
-    return {"id": row["id"], "kind": "input", "sequence": row["sequence"], "origin": row["origin"], "input_type": row["input_type"],
-            "state": STATE_SUBMITTED if confirmed else row["state"], "transport_state": row["state"], "reason": row["reason"], "body": row["body"], "session_id": row["session_id"],
-            "binding": binding, "idempotency_key": chat_key(row),
-            "evidence": evidence, "created_at": row["created_at"], "settled_at": row["settled_at"]}
+    """An uncertain Telegram input the archive confirmed is shown as submitted; ``transport_state`` keeps the stored state."""
+    evidence, state = json.loads(row["evidence_json"]), row["state"]
+    confirmed = (state == STATE_UNCERTAIN and row["input_type"] == TYPE_TELEGRAM and row["reason"] == "transcript_confirmed"
+                 and evidence.get("native_input_observed") is True)
+    shown = "id", "sequence", "origin", "input_type", "reason", "body", "session_id", "created_at", "settled_at"
+    return {**{name: row[name] for name in shown}, "kind": "input", "state": STATE_SUBMITTED if confirmed else state,
+            "transport_state": state, "binding": binding, "idempotency_key": chat_key(row), "evidence": evidence}
 
 
-# ----- outgoing agent messages ----------------------------------------------------------------------------------------
-
-LOOKUP_CHUNK = 500
-
+# ----- messages between agents
 
 def sent_messages(conn, agent_id: str, message_ids) -> dict[str, dict]:
-    """The agent-to-agent messages, among the given IDs, that this exact agent originally sent, each with its recipient as the
-    Chat marker shows it. The original sender and recipient are used, never the current routing participants; a message to a
-    human is not one, and no body is read. The recipient's minimal presentation comes from its stored profile, historical or
-    not; a missing profile leaves the principal's display name alone."""
-    wanted = sorted({identity for identity in message_ids if identity})
-    found = {}
+    """The recipient of each given message that this agent sent to an agent."""
+    wanted, found = sorted(set(filter(None, message_ids))), {}
     for start in range(0, len(wanted), LOOKUP_CHUNK):
         chunk = wanted[start:start + LOOKUP_CHUNK]
-        for row in rows(conn.execute(
-                "SELECT m.id,m.recipient_id,pr.display_name,ap.profile_json FROM agent_messages m "
-                "JOIN principals pr ON pr.id=m.recipient_id AND pr.kind='agent' "
-                "LEFT JOIN agent_profiles ap ON ap.agent_id=m.recipient_id "
-                "WHERE m.sender_id=? AND m.id IN (" + ",".join("?" * len(chunk)) + ")", (agent_id, *chunk))):
+        for row in _all(
+                conn, "SELECT m.id,m.recipient_id,pr.display_name,ap.profile_json FROM agent_messages m "
+                "JOIN principals pr ON pr.id=m.recipient_id AND pr.kind='agent' LEFT JOIN agent_profiles ap ON ap.agent_id=m.recipient_id "
+                f"WHERE m.sender_id=? AND m.id IN ({_marks(chunk)})", agent_id, *chunk):
             found[row["id"]] = _recipient(row)
     return found
 
 
 def agent_identity(conn, agent_id: str) -> dict | None:
-    """One registered agent as Chat names it in an outgoing-message marker (the same ``_recipient`` projection): its current
-    display name, role id and safe presentation, or ``None`` when no agent is registered under that identity."""
-    row = conn.execute("SELECT pr.id AS recipient_id,pr.display_name,ap.profile_json FROM principals pr "
-                       "LEFT JOIN agent_profiles ap ON ap.agent_id=pr.id WHERE pr.id=? AND pr.kind='agent'", (agent_id,)).fetchone()
-    return _recipient(dict(row)) if row else None
+    row = _one(conn, "SELECT pr.id AS recipient_id,pr.display_name,ap.profile_json FROM principals pr "
+               "LEFT JOIN agent_profiles ap ON ap.agent_id=pr.id WHERE pr.id=? AND pr.kind='agent'", agent_id)
+    return row and _recipient(row)
 
 
 def _recipient(row: dict) -> dict:
     try:
-        data = json.loads(row["profile_json"]) if row["profile_json"] else {}
+        data = json.loads(row["profile_json"] or "{}")
     except ValueError:
-        data = {}
+        data = None
     data = data if isinstance(data, dict) else {}
     recipient = {"agent_id": row["recipient_id"], "display_name": data.get("display_name") or row["display_name"]}
-    role = data.get("role")
-    if isinstance(role, dict) and isinstance(role.get("id"), str):
-        recipient["role"] = {"id": role["id"]}
-    presentation = data.get("presentation")
-    if isinstance(presentation, dict) and isinstance(presentation.get("icon"), str):
-        recipient["presentation"] = {"icon": presentation["icon"]}
+    for part, name in ("role", "id"), ("presentation", "icon"):
+        if isinstance(data.get(part), dict) and isinstance(data[part].get(name), str):
+            recipient[part] = {name: data[part][name]}
     return recipient
 
 
-# ----- reply completions ----------------------------------------------------------------------------------------------
+# ----- replies, user turns and read boundaries
 
 def insert_reply(conn, *, lineage: Lineage, kind: str, key: str, session_id: str | None, receipt_id: str, offset: int, length: int,
                  completed_at: str, preview: str, origin: str = ORIGIN_UNKNOWN, user_work: bool = False):
-    """One completion per logical reply of one conversation lineage. Returns the row, or ``None`` when that reply is already
-    completed. The same native id or raw offset in another conversation is a different reply. ``origin`` is who started the turn;
-    ``user_work`` is whether any genuine, non-notice user input took part in it, and only that advances the agent's work counter:
-    a reply to a nudge the owner then steered is work, a nudge's or another system input's own reply never is."""
+    """None when this reply is already stored."""
     identity = lineage.reply_id(kind, key)
     if conn.execute("SELECT 1 FROM native_replies WHERE id=?", (identity,)).fetchone():
         return None
-    ensure_counters(conn, lineage.agent_id)
-    sequence = conn.execute("UPDATE native_agent_counters SET completion_sequence=completion_sequence+1,work_sequence=work_sequence+?,"
-                            "updated_at=? WHERE agent_id=? RETURNING completion_sequence",
-                            (1 if user_work else 0, utc_now(), lineage.agent_id)).fetchone()[0]
-    conn.execute("INSERT INTO native_replies(id,agent_id,provider,conversation_id,archive_id,identity_kind,identity_key,"
-                 "completion_sequence,session_id,receipt_id,raw_offset,raw_length,completed_at,indexed_at,preview,origin,user_work) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (identity, lineage.agent_id, lineage.provider, lineage.conversation_id, lineage.archive_id, kind, key, sequence,
-                  session_id, receipt_id, offset, length, completed_at, utc_now(), preview[:PREVIEW_CHARS], origin,
-                  1 if user_work else 0))
+    sequence = _advance(conn, lineage.agent_id, "completion_sequence", "work_sequence=work_sequence+1," if user_work else "")
+    _insert(conn, "native_replies", id=identity, **vars(lineage), identity_kind=kind, identity_key=key, completion_sequence=sequence,
+            session_id=session_id, receipt_id=receipt_id, raw_offset=offset, raw_length=length, completed_at=completed_at,
+            indexed_at=utc_now(), preview=preview[:PREVIEW_CHARS], origin=origin, user_work=int(bool(user_work)))
     bump(conn, lineage.agent_id)
-    return dict(conn.execute("SELECT * FROM native_replies WHERE id=?", (identity,)).fetchone())
+    return _one(conn, "SELECT * FROM native_replies WHERE id=?", identity)
 
 
-# ----- native user turns ----------------------------------------------------------------------------------------------
-
-# How long after a private input settled a turn it cannot be told apart from is still withheld.
-PRIVATE_MARGIN_SECONDS = 120
-_DELIVERED = (STATE_SUBMITTING, STATE_SUBMITTED, STATE_UNCERTAIN)
-_CONVERSATION_INPUTS = ("FROM native_inputs i JOIN native_sessions s ON s.id=i.session_id WHERE i.agent_id=? AND s.provider=? "
-                        "AND s.conversation_id=? AND i.origin='owner' AND i.state IN (?,?,?) AND i.created_at<=? ")
+def utc_stamp(moment) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def insert_owner_turn(conn, *, lineage: Lineage, kind: str, key: str, session_id: str | None, receipt_id: str, offset: int,
                       length: int, occurred_at: str, digest: str, chars: int):
-    """One pointer per native user turn of one conversation lineage: where the turn's record starts in the archive payload and
-    when it was written. Returns the row, or ``None`` when that turn is already indexed. The text is never stored.
-
-    ``via`` is the type of the delivered owner input that typed this exact text into this conversation (the one delivered
-    as this message, else the oldest one not yet matched), or ``typed`` when there is none: text entered in the agent's own
-    terminal, or an input whose typed form differed.
-    A turn with no match that falls while a private input was being delivered may be that input, whose text must never be read
-    back, so it is stored ``redacted`` and without its length."""
+    """None when the turn is already stored. It is matched to an unmatched input of the same text, the one delivered as this message
+    before the oldest; an unmatched turn near a private input may be that input and is redacted."""
     identity = lineage.turn_id(kind, key)
     if conn.execute("SELECT 1 FROM native_owner_turns WHERE id=?", (identity,)).fetchone():
         return None
-    scope = (lineage.agent_id, lineage.provider, lineage.conversation_id, *_DELIVERED, occurred_at)
-    source = conn.execute(
-        "SELECT i.id,i.input_type " + _CONVERSATION_INPUTS + "AND i.sensitive=0 AND json_extract(i.metadata_json,'$.text_sha256')=? "
-        "AND NOT EXISTS (SELECT 1 FROM native_owner_turns t WHERE t.input_id=i.id) "
-        "ORDER BY COALESCE(json_extract(i.evidence_json,'$.message_uuid')=?,0) DESC,i.sequence LIMIT 1",
-        (*scope, digest, key)).fetchone()
+    delivered = ("FROM native_inputs i JOIN native_sessions s ON s.id=i.session_id WHERE i.agent_id=? AND s.provider=? "
+                 "AND s.conversation_id=? AND i.origin='owner' AND i.state IN ('submitting','submitted','uncertain') AND i.created_at<=? ")
+    scope = lineage.agent_id, lineage.provider, lineage.conversation_id, occurred_at
+    source = conn.execute(f"SELECT i.id,i.input_type {delivered}AND i.sensitive=0 AND json_extract(i.metadata_json,'$.text_sha256')=? "
+                          "AND NOT EXISTS (SELECT 1 FROM native_owner_turns t WHERE t.input_id=i.id) "
+                          "ORDER BY COALESCE(json_extract(i.evidence_json,'$.message_uuid')=?,0) DESC,i.sequence LIMIT 1",
+                          (*scope, digest, key)).fetchone()
     redacted = False
     if source is None:
-        earliest = (_moment(occurred_at) - timedelta(seconds=PRIVATE_MARGIN_SECONDS)).isoformat(timespec="microseconds").replace("+00:00", "Z")
-        redacted = conn.execute("SELECT 1 " + _CONVERSATION_INPUTS + "AND i.sensitive=1 AND COALESCE(i.settled_at,i.updated_at)>=? LIMIT 1",
+        earliest = utc_stamp(aware_time(occurred_at) - timedelta(seconds=PRIVATE_MARGIN_SECONDS))
+        redacted = conn.execute(f"SELECT 1 {delivered}AND i.sensitive=1 AND COALESCE(i.settled_at,i.updated_at)>=? LIMIT 1",
                                 (*scope, earliest)).fetchone() is not None
-    conn.execute("INSERT INTO native_owner_turns(id,agent_id,provider,conversation_id,archive_id,identity_kind,identity_key,session_id,"
-                 "receipt_id,raw_offset,raw_length,occurred_at,indexed_at,chars,input_id,via,redacted) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (identity, lineage.agent_id, lineage.provider, lineage.conversation_id, lineage.archive_id, kind, key, session_id,
-                  receipt_id, offset, length, occurred_at, utc_now(), 0 if redacted else chars, source["id"] if source else None,
-                  source["input_type"] if source else "typed", 1 if redacted else 0))
-    return dict(conn.execute("SELECT * FROM native_owner_turns WHERE id=?", (identity,)).fetchone())
-
-
-def _moment(stamp: str) -> datetime:
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-
-
-def reply_by_sequence(conn, agent_id: str, sequence: int):
-    row = conn.execute("SELECT * FROM native_replies WHERE agent_id=? AND completion_sequence=?", (agent_id, sequence)).fetchone()
-    return dict(row) if row else None
+    input_id, via = source or (None, "typed")
+    _insert(conn, "native_owner_turns", id=identity, **vars(lineage), identity_kind=kind, identity_key=key, session_id=session_id,
+            receipt_id=receipt_id, raw_offset=offset, raw_length=length, occurred_at=occurred_at, indexed_at=utc_now(),
+            chars=0 if redacted else chars, input_id=input_id, via=via, redacted=int(redacted))
+    return _one(conn, "SELECT * FROM native_owner_turns WHERE id=?", identity)
 
 
 def reply_end_before(conn, session: dict, moment: str) -> int:
-    """Where the conversation's last indexed reply before ``moment`` ends in its archive (0 when there is none): a record
-    boundary that everything written since lies behind."""
-    return conn.execute("SELECT COALESCE(MAX(raw_offset+raw_length),0) FROM native_replies WHERE agent_id=? AND provider=? "
-                        "AND conversation_id=? AND completed_at<?",
+    """An archive offset; 0 without a reply."""
+    return conn.execute(f"SELECT COALESCE(MAX(raw_offset+raw_length),0) FROM native_replies WHERE {_CONVERSATION} AND completed_at<?",
                         (session["agent_id"], session["provider"], session["conversation_id"], moment)).fetchone()[0]
 
 
 def replies_at(conn, agent_id: str, provider: str, conversation_id: str, offsets) -> list[dict]:
-    """The completions of one conversation whose completing record starts at one of ``offsets`` of its archive payload."""
     wanted = sorted(set(offsets))
-    if not wanted:
-        return []
-    return rows(conn.execute("SELECT * FROM native_replies WHERE agent_id=? AND provider=? AND conversation_id=? AND raw_offset IN ("
-                             + ",".join("?" * len(wanted)) + ")", (agent_id, provider, conversation_id, *wanted)))
+    return _all(conn, f"SELECT * FROM native_replies WHERE {_CONVERSATION} AND raw_offset IN ({_marks(wanted)})",
+                agent_id, provider, conversation_id, *wanted) if wanted else []
 
-
-# ----- owner read boundary --------------------------------------------------------------------------------------------
 
 def last_read(conn, agent_id: str, principal_id: str) -> int:
-    row = conn.execute("SELECT last_read_sequence FROM native_reads WHERE agent_id=? AND principal_id=?", (agent_id, principal_id)).fetchone()
-    return row[0] if row else 0
+    row = _one(conn, "SELECT last_read_sequence FROM native_reads WHERE agent_id=? AND principal_id=?", agent_id, principal_id)
+    return row["last_read_sequence"] if row else 0
 
 
 def mark_read(conn, agent_id: str, principal_id: str, sequence: int) -> int:
-    """Move the owner's boundary forward to an existing completion. A sequence that is no completion of this agent is refused;
-    a boundary behind the saved one changes nothing."""
-    if sequence != 0 and reply_by_sequence(conn, agent_id, sequence) is None:
+    if sequence and not _one(conn, "SELECT id FROM native_replies WHERE agent_id=? AND completion_sequence=?", agent_id, sequence):
         raise DomainError("invalid_read_boundary", "That is not a completed reply of this agent")
     current = last_read(conn, agent_id, principal_id)
     if sequence > current:
@@ -735,18 +640,13 @@ def mark_read(conn, agent_id: str, principal_id: str, sequence: int) -> int:
 
 
 def unread_replies(conn, principal_id: str) -> list[dict]:
-    """The newest completed reply of each operating supported global that is newer than the owner's boundary, with the
-    agent's scope. Replies of every other registration stay in the archive for history readers but are never unread."""
+    """At most one per operating agent: its newest."""
     found = conn.execute(
-        """SELECT r.*,a.profile_json,a.name AS agent_name,a.status AS profile_status,
-        pr.kind AS principal_kind,pr.active AS principal_active FROM native_replies r
-        JOIN agent_profiles a ON a.agent_id=r.agent_id LEFT JOIN principals pr ON pr.id=a.agent_id
-        LEFT JOIN native_reads n ON n.agent_id=r.agent_id AND n.principal_id=?
-        WHERE a.status='active' AND r.completion_sequence>COALESCE(n.last_read_sequence,0)
-        AND r.completion_sequence=(SELECT MAX(l.completion_sequence) FROM native_replies l WHERE l.agent_id=r.agent_id)
-        ORDER BY r.completed_at,r.id""", (principal_id,))
-    return [{key: value for key, value in dict(row).items() if key not in ELIGIBILITY} for row in found if operating_global(row)]
-
-
-def newest_sequence(conn, agent_id: str) -> int:
-    return counters(conn, agent_id)["completion_sequence"]
+        "SELECT r.*,a.profile_json,a.name AS agent_name,a.status AS profile_status,"
+        "pr.kind AS principal_kind,pr.active AS principal_active FROM native_replies r "
+        "JOIN agent_profiles a ON a.agent_id=r.agent_id LEFT JOIN principals pr ON pr.id=a.agent_id "
+        "LEFT JOIN native_reads n ON n.agent_id=r.agent_id AND n.principal_id=? "
+        "WHERE a.status='active' AND r.completion_sequence>COALESCE(n.last_read_sequence,0) "
+        "AND r.completion_sequence=(SELECT MAX(l.completion_sequence) FROM native_replies l WHERE l.agent_id=r.agent_id) "
+        "ORDER BY r.completed_at,r.id", (principal_id,))
+    return [_without_eligibility(row) for row in found if _operates(row)]

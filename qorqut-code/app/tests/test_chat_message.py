@@ -23,6 +23,7 @@ from qorqut.native_chat.projection import Lineage, Projector
 from qorqut.native_chat.reader import entry_view
 from qorqut.native_chat.user_input import NEXT, UserInput
 from qorqut.overseer.evidence import HostScanner
+from qorqut.overseer.transcript import capture_transcript
 from qorqut.transport import lean, mcp
 
 STAMP = '2026-12-06T12:00:00.000000Z'
@@ -216,15 +217,16 @@ class ChatMessageTests(unittest.TestCase):
             'message': {'role': 'user', 'content': [block]}})
         receipt = NS(archive_id='a1', receipt_id='r1', record_boundary=1)
         access = NS(authorize_source=lambda ref: None, resolve_selection=lambda selection: selection)
-        scanner = HostScanner(self.runtime, self.agent, access, NS(overseer_ids=frozenset()))
+        scanner = HostScanner(self.runtime, self.agent, access, NS(overseer_ids=frozenset(), deadline=None))
         saved = []
         with self.db.transaction() as uow:
             uow.connection.execute('INSERT INTO native_captures(agent_id,provider,conversation_id,receipt_id,captured_length,'
                                    "complete,created_at,updated_at,transcript_path) VALUES(?,'claude','s1','r1',1,1,?,?,'x')", (agent, STAMP, STAMP))
-        with self.db.read() as uow, patch.multiple(scanner, _settled=lambda *_: None, _resume=lambda *_: (None, None),
-                _settle=lambda *_, **__: None, _transcript_material=lambda *_: (NS(iter_records=lambda *_, **__: nullcontext([record])), receipt),
+        pre = {'namespace': {'kind': 'global', 'project_id': None}, 'locator': {}}
+        with self.db.read() as uow, patch.multiple(
+                scanner, _transcript_material=lambda *_: (NS(iter_records=lambda *_, **__: nullcontext([record])), receipt),
                 _save=lambda key, pre, content, **values: saved.append((content, values['original_refs']))):
-            scanner._transcript('k', {'kind': 'global', 'project_id': None}, (agent, 'claude', 's1'), uow)
+            capture_transcript(scanner, 'k', pre, NS(position=None, bound=None, save=lambda *_, **__: None), (agent, 'claude', 's1'), uow)
         ((content, (source,)),) = saved
         self.assertEqual((content['text'], content['references'], source['record_id']), (LINE, [('signoff', card, None)], card))
 

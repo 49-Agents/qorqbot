@@ -97,7 +97,7 @@ class QueueRowsTests(unittest.TestCase):
 
     def both(self, ctx):
         with self.runtime.database.read() as uow:
-            old = [shown(row) for row in self.notifications._rows(ctx, uow)[2]]
+            old = [shown(row) for row in self.notifications._cards(ctx, uow)[2]]
             new = [shown(row) for row in self.notifications.queue_rows(ctx, uow)]
         return old, new
 
@@ -119,8 +119,8 @@ class QueueRowsTests(unittest.TestCase):
     def test_all_items_keeps_the_managed_signoff_in_the_rich_list_only(self):
         self.management(True)
         with self.runtime.database.read() as uow:
-            default = self.notifications._rows(self.owner, uow)[2]
-            all_items = self.notifications._rows(self.owner, uow, include_managed=True)[2]
+            default = self.notifications._cards(self.owner, uow)[2]
+            all_items = self.notifications._cards(self.owner, uow, managed=True)[2]
             lean = self.notifications.queue_rows(self.owner, uow)
         default_ids = [row['id'] for row in default]
         self.assertEqual(default_ids, [row['id'] for row in lean])
@@ -140,7 +140,7 @@ class QueueRowsTests(unittest.TestCase):
         with self.runtime.database.read() as uow:
             for ctx in (self.runtime.worker, self.runtime.coordinator):
                 with self.assertRaises(DomainError) as old:
-                    self.notifications._rows(ctx, uow)
+                    self.notifications._cards(ctx, uow)
                 with self.assertRaises(DomainError) as new:
                     self.notifications.queue_rows(ctx, uow)
                 self.assertEqual((new.exception.code, str(new.exception)), (old.exception.code, str(old.exception)))
@@ -152,7 +152,7 @@ class QueueRowsTests(unittest.TestCase):
                 self.management(present)
                 now = queue(runtime, self.owner)
                 with patch.object(self.notifications, 'queue_rows', lambda ctx, uow: [
-                        {**row, 'input_kind': row.get('input_kind')} for row in self.notifications._rows(ctx, uow)[2]]):
+                        {**row, 'input_kind': row.get('input_kind')} for row in self.notifications._cards(ctx, uow)[2]]):
                     before = queue(runtime, self.owner)
                 self.assertEqual(now, before)
                 self.assertTrue({item['signoff_id'] for item in now['items'] if item['kind'] == 'signoff'} >= self.listed)

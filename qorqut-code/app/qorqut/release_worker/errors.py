@@ -1,19 +1,37 @@
-class ReleaseError(RuntimeError):
-    """A safe, operator-facing release failure.
+from contextlib import contextmanager
 
-    Errors intentionally contain paths, identifiers and remediation guidance,
-    but never command output.  Command output is redacted by ``io.py`` before
-    it is put in a record.
-    """
+
+class ReleaseError(RuntimeError):
+    """Shown to operators and recorded: names paths, identifiers and remedies, never command output."""
 
 
 class UnsupportedAdapter(ReleaseError):
-    """The manifest names a component without a supported deployment recipe."""
+    pass
 
 
 class ReconciliationRequired(ReleaseError):
-    """An interrupted external step must be reconciled before it can run again."""
+    pass
 
 
 class UncertainRemoteEffect(ReleaseError):
-    """A remote transport failure may have left the destination operation running."""
+    """The transport failed, so the destination operation may still be running."""
+
+
+def refuse(condition, message, error=ReleaseError):
+    if condition:
+        raise error(message)
+
+
+def refuse_component(component, condition, problem, error=ReleaseError):
+    """Reads the id only to refuse, so that a component without one still passes."""
+    if condition:
+        raise error(f"{component['id']}: {problem}")
+
+
+@contextmanager
+def explained(prefix, *others):
+    """Turn a ReleaseError, or one of the other types, into a ReleaseError that says what it was for."""
+    try:
+        yield
+    except (ReleaseError, *others) as exc:
+        raise ReleaseError(f"{prefix}: {exc}") from exc

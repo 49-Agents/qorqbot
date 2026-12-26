@@ -1,21 +1,10 @@
-"""Declarations of the inbox tables this module owns: DDL, table specifications and history classification.
+"""The host puts these runs of statements at their positions in its own ``inbox`` contribution, together with the SQL function
+``inbox_actor()``, by which the capture triggers name who writes."""
 
-They are blocks of the host's ``inbox`` owner, copied verbatim and kept in the order the host places them. The owner's statement
-list is not contiguous in them (the native session and private owner-conversation statements sit between), so the host splices
-each tuple at its existing position instead of receiving one contribution; the combined schema, and so its fingerprint, is
-unchanged. The positions in the owner's statement list are 0 (``CHANGE_SCHEMA``), 2-13 (``CAPTURE_SCHEMA``: Signoff,
-Signoff attention, agent profile and project person detail captures), 14-17 (``BROADCAST_SCHEMA``), 24-26
-(``PRINCIPAL_CAPTURE_SCHEMA``), 27-35 (``MESSAGE_SCHEMA``) and 37-39 (``RELATIONSHIP_CAPTURE_SCHEMA``). No new owner, immutable
-field or validator is declared. The capture triggers write ``inbox_changes`` through the host's ``inbox_actor()`` SQL function.
-``agent_messages`` keeps its own immutability triggers. The classifications repeat the existing exclusions: direct conversations
-and the delivery metadata of broadcasts never enter general history, and the transient capture table is technical."""
-
-from __future__ import annotations
-
-from qorqut_operations.history_exports import PRIVATE_EXCLUDED, TECHNICAL_EXCLUDED, TableClassification
-from qorqut_operations.storage.specs import TableSpec
-
-TABLE_NAMES = ("inbox_changes", "broadcasts", "broadcast_deliveries", "agent_messages")
+from qorqut_operations.history_exports import (PRIVATE_EXCLUDED, TECHNICAL_EXCLUDED, HistoryContribution, Integer, TableClassification,
+                                               TableExport, Text)
+from qorqut_operations.records.locate import marks
+from qorqut_operations.storage.specs import TableSpec, capture_triggers
 
 TABLE_SPECS = {
     "agent_messages": TableSpec(("id",), "project_id", False, None),
@@ -23,77 +12,20 @@ TABLE_SPECS = {
     "broadcast_deliveries": TableSpec(("broadcast_id", "occurrence", "recipient_id"), "project_id", revision_column=None),
     "inbox_changes": TableSpec(("id",), revision_column=None),
 }
-
-CHANGE_SCHEMA = (
-    """CREATE TABLE inbox_changes (
+CHANGE_SCHEMA = ("""CREATE TABLE inbox_changes (
  id INTEGER PRIMARY KEY AUTOINCREMENT, source_type TEXT NOT NULL,
  action TEXT NOT NULL, actor_id TEXT, before_json TEXT, after_json TEXT
-)""",
-)
+)""",)
 
 CAPTURE_SCHEMA = (
-    """CREATE TRIGGER inbox_capture_signoffs_insert AFTER INSERT ON signoffs
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoffs','insert',inbox_actor(),NULL,json_object('review_project_id',NEW.review_project_id,'id',NEW.id,'category',NEW.category,'proposer_agent_id',NEW.proposer_agent_id,'state',NEW.state,'decision_json',NEW.decision_json,'apply_result_json',NEW.apply_result_json,'error_json',NEW.error_json,'execution_json',NEW.execution_json,'preview_json',NEW.preview_json,'status_revision',NEW.status_revision)); END""",
-    """CREATE TRIGGER inbox_capture_signoffs_update AFTER UPDATE ON signoffs
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoffs','update',inbox_actor(),json_object('review_project_id',OLD.review_project_id,'id',OLD.id,'category',OLD.category,'proposer_agent_id',OLD.proposer_agent_id,'state',OLD.state,'decision_json',OLD.decision_json,'apply_result_json',OLD.apply_result_json,'error_json',OLD.error_json,'execution_json',OLD.execution_json,'preview_json',OLD.preview_json,'status_revision',OLD.status_revision),json_object('review_project_id',NEW.review_project_id,'id',NEW.id,'category',NEW.category,'proposer_agent_id',NEW.proposer_agent_id,'state',NEW.state,'decision_json',NEW.decision_json,'apply_result_json',NEW.apply_result_json,'error_json',NEW.error_json,'execution_json',NEW.execution_json,'preview_json',NEW.preview_json,'status_revision',NEW.status_revision)); END""",
-    """CREATE TRIGGER inbox_capture_signoffs_delete AFTER DELETE ON signoffs
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoffs','delete',inbox_actor(),json_object('review_project_id',OLD.review_project_id,'id',OLD.id,'category',OLD.category,'proposer_agent_id',OLD.proposer_agent_id,'state',OLD.state,'decision_json',OLD.decision_json,'apply_result_json',OLD.apply_result_json,'error_json',OLD.error_json,'execution_json',OLD.execution_json,'preview_json',OLD.preview_json,'status_revision',OLD.status_revision),NULL); END""",
-    """CREATE TRIGGER inbox_capture_signoff_attention_insert AFTER INSERT ON signoff_attention
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoff_attention','insert',inbox_actor(),NULL,json_object('signoff_id',NEW.signoff_id,'notify',NEW.notify,'urgent',NEW.urgent,'blocking',NEW.blocking,'reason',NEW.reason,'deadline',NEW.deadline,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_signoff_attention_update AFTER UPDATE ON signoff_attention
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoff_attention','update',inbox_actor(),json_object('signoff_id',OLD.signoff_id,'notify',OLD.notify,'urgent',OLD.urgent,'blocking',OLD.blocking,'reason',OLD.reason,'deadline',OLD.deadline,'revision',OLD.revision),json_object('signoff_id',NEW.signoff_id,'notify',NEW.notify,'urgent',NEW.urgent,'blocking',NEW.blocking,'reason',NEW.reason,'deadline',NEW.deadline,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_signoff_attention_delete AFTER DELETE ON signoff_attention
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('signoff_attention','delete',inbox_actor(),json_object('signoff_id',OLD.signoff_id,'notify',OLD.notify,'urgent',OLD.urgent,'blocking',OLD.blocking,'reason',OLD.reason,'deadline',OLD.deadline,'revision',OLD.revision),NULL); END""",
-    """CREATE TRIGGER inbox_capture_agent_profiles_insert AFTER INSERT ON agent_profiles
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('agent_profiles','insert',inbox_actor(),NULL,json_object('agent_id',NEW.agent_id,'name',NEW.name,'status',NEW.status,'profile_json',NEW.profile_json,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_agent_profiles_update AFTER UPDATE ON agent_profiles
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('agent_profiles','update',inbox_actor(),json_object('agent_id',OLD.agent_id,'name',OLD.name,'status',OLD.status,'profile_json',OLD.profile_json,'revision',OLD.revision),json_object('agent_id',NEW.agent_id,'name',NEW.name,'status',NEW.status,'profile_json',NEW.profile_json,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_agent_profiles_delete AFTER DELETE ON agent_profiles
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('agent_profiles','delete',inbox_actor(),json_object('agent_id',OLD.agent_id,'name',OLD.name,'status',OLD.status,'profile_json',OLD.profile_json,'revision',OLD.revision),NULL); END""",
-    """CREATE TRIGGER inbox_capture_project_person_details_insert AFTER INSERT ON project_person_details
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('project_person_details','insert',inbox_actor(),NULL,json_object('project_id',NEW.project_id,'principal_id',NEW.principal_id,'details_json',NEW.details_json,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_project_person_details_update AFTER UPDATE ON project_person_details
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('project_person_details','update',inbox_actor(),json_object('project_id',OLD.project_id,'principal_id',OLD.principal_id,'details_json',OLD.details_json,'revision',OLD.revision),json_object('project_id',NEW.project_id,'principal_id',NEW.principal_id,'details_json',NEW.details_json,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_project_person_details_delete AFTER DELETE ON project_person_details
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('project_person_details','delete',inbox_actor(),json_object('project_id',OLD.project_id,'principal_id',OLD.principal_id,'details_json',OLD.details_json,'revision',OLD.revision),NULL); END""",
-)
-
-PRINCIPAL_CAPTURE_SCHEMA = (
-    """CREATE TRIGGER inbox_capture_principals_insert AFTER INSERT ON principals
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('principals','insert',inbox_actor(),NULL,json_object('id',NEW.id,'kind',NEW.kind,'display_name',NEW.display_name,'active',NEW.active,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_principals_update AFTER UPDATE ON principals
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('principals','update',inbox_actor(),json_object('id',OLD.id,'kind',OLD.kind,'display_name',OLD.display_name,'active',OLD.active,'revision',OLD.revision),json_object('id',NEW.id,'kind',NEW.kind,'display_name',NEW.display_name,'active',NEW.active,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_principals_delete AFTER DELETE ON principals
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('principals','delete',inbox_actor(),json_object('id',OLD.id,'kind',OLD.kind,'display_name',OLD.display_name,'active',OLD.active,'revision',OLD.revision),NULL); END""",
-)
-
-RELATIONSHIP_CAPTURE_SCHEMA = (
-    """CREATE TRIGGER inbox_capture_relationships_delete AFTER DELETE ON relationships
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('relationships','delete',inbox_actor(),json_object('project_id',OLD.project_id,'id',OLD.id,'from_type',OLD.from_type,'from_id',OLD.from_id,'to_type',OLD.to_type,'to_id',OLD.to_id,'role',OLD.role,'context',OLD.context,'created_by',OLD.created_by,'revision',OLD.revision),NULL); END""",
-    """CREATE TRIGGER inbox_capture_relationships_insert AFTER INSERT ON relationships
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('relationships','insert',inbox_actor(),NULL,json_object('project_id',NEW.project_id,'id',NEW.id,'from_type',NEW.from_type,'from_id',NEW.from_id,'to_type',NEW.to_type,'to_id',NEW.to_id,'role',NEW.role,'context',NEW.context,'created_by',NEW.created_by,'revision',NEW.revision)); END""",
-    """CREATE TRIGGER inbox_capture_relationships_update AFTER UPDATE ON relationships
-BEGIN INSERT INTO inbox_changes(source_type,action,actor_id,before_json,after_json)
-VALUES('relationships','update',inbox_actor(),json_object('project_id',OLD.project_id,'id',OLD.id,'from_type',OLD.from_type,'from_id',OLD.from_id,'to_type',OLD.to_type,'to_id',OLD.to_id,'role',OLD.role,'context',OLD.context,'created_by',OLD.created_by,'revision',OLD.revision),json_object('project_id',NEW.project_id,'id',NEW.id,'from_type',NEW.from_type,'from_id',NEW.from_id,'to_type',NEW.to_type,'to_id',NEW.to_id,'role',NEW.role,'context',NEW.context,'created_by',NEW.created_by,'revision',NEW.revision)); END""",
-)
-
+    *capture_triggers("signoffs", "review_project_id id category proposer_agent_id state decision_json apply_result_json error_json "
+                                 "execution_json preview_json status_revision"),
+    *capture_triggers("signoff_attention", "signoff_id notify urgent blocking reason deadline revision"),
+    *capture_triggers("agent_profiles", "agent_id name status profile_json revision"),
+    *capture_triggers("project_person_details", "project_id principal_id details_json revision"))
+PRINCIPAL_CAPTURE_SCHEMA = capture_triggers("principals", "id kind display_name active revision")
+RELATIONSHIP_CAPTURE_SCHEMA = capture_triggers(
+    "relationships", "project_id id from_type from_id to_type to_id role context created_by revision", ("delete", "insert", "update"))
 BROADCAST_SCHEMA = (
     """CREATE TABLE broadcasts (
  id TEXT PRIMARY KEY,
@@ -118,9 +50,8 @@ BROADCAST_SCHEMA = (
  finished_at TEXT,
  PRIMARY KEY(broadcast_id,occurrence,recipient_id)
 )""",
-    """CREATE INDEX broadcast_delivery_pending ON broadcast_deliveries(state,created_at)""",
+    "CREATE INDEX broadcast_delivery_pending ON broadcast_deliveries(state,created_at)",
 )
-
 MESSAGE_SCHEMA = (
     """CREATE TABLE "agent_messages" (
  id TEXT PRIMARY KEY,
@@ -136,11 +67,8 @@ MESSAGE_SCHEMA = (
  current_sender_id TEXT NOT NULL REFERENCES principals(id),
  current_recipient_id TEXT NOT NULL REFERENCES principals(id)
 )""",
-    """CREATE INDEX agent_messages_sender ON agent_messages(sender_id,event_id)""",
-    """CREATE INDEX agent_messages_recipient ON agent_messages(recipient_id,event_id)""",
-    """CREATE INDEX agent_messages_thread ON agent_messages(thread_id,event_id)""",
-    """CREATE INDEX agent_messages_current_sender ON agent_messages(current_sender_id,event_id)""",
-    """CREATE INDEX agent_messages_current_recipient ON agent_messages(current_recipient_id,event_id)""",
+    *(f"CREATE INDEX agent_messages_{name} ON agent_messages({name}_id,event_id)"
+      for name in ("sender", "recipient", "thread", "current_sender", "current_recipient")),
     """CREATE TRIGGER agent_messages_immutable_update BEFORE UPDATE ON agent_messages
 WHEN NEW.id IS NOT OLD.id OR NEW.event_id IS NOT OLD.event_id OR NEW.project_id IS NOT OLD.project_id
  OR NEW.sender_id IS NOT OLD.sender_id OR NEW.recipient_id IS NOT OLD.recipient_id
@@ -150,13 +78,27 @@ WHEN NEW.id IS NOT OLD.id OR NEW.event_id IS NOT OLD.event_id OR NEW.project_id 
     """CREATE TRIGGER agent_messages_immutable_delete BEFORE DELETE ON agent_messages BEGIN
  SELECT RAISE(ABORT,'Agent messages are immutable'); END""",
 )
-
-
-_PRIVATE = 'Private direct conversations and their delivery/projection metadata remain excluded.'
 CLASSIFICATIONS = (
-    TableClassification('agent_messages', PRIVATE_EXCLUDED, _PRIVATE),
-    TableClassification('broadcasts', PRIVATE_EXCLUDED, _PRIVATE),
-    TableClassification('broadcast_deliveries', PRIVATE_EXCLUDED, _PRIVATE),
-    TableClassification('inbox_changes', TECHNICAL_EXCLUDED,
-                        'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-)
+    *(TableClassification(table, PRIVATE_EXCLUDED, "Private direct conversations and their delivery/projection metadata remain excluded.")
+      for table in ("agent_messages", "broadcasts", "broadcast_deliveries")),
+    TableClassification("inbox_changes", TECHNICAL_EXCLUDED, "Transient mutation, claim, scheduling and observer machinery; "
+                        "authoritative record state is exported separately."))
+
+# A closed list, so that a new source never exports private summaries by itself.
+_EXPORTED = ("task", "tasks", "action", "action_logs", "signoff", "signoffs", "table", "data_tables", "document", "documents",
+             "routine", "routines")
+_OF_ITEMS = f"source_type IN {marks(_EXPORTED)}"
+
+
+def _export(table, key, where, **columns):
+    return TableExport(table, columns, key, selector=lambda uow, request: request.select(uow, where, _EXPORTED))
+
+
+_TEXT, _OPTIONAL, _NUMBER = Text(), Text(nullable=True), Integer()
+HISTORY_CONTRIBUTION = HistoryContribution("host.inbox", exports=(
+    _export("inbox_events", ("id",), _OF_ITEMS, id=_NUMBER, project_id=_OPTIONAL, source_type=_TEXT, source_id=_TEXT,
+            source_revision=Integer(nullable=True), actor_id=_OPTIONAL, event_type=_TEXT, summary=_TEXT, created_at=_TEXT),
+    _export("inbox_deliveries", ("agent_id", "event_id"), f"event_id IN (SELECT id FROM inbox_events WHERE {_OF_ITEMS})",
+            agent_id=_TEXT, event_id=_NUMBER, acknowledged_at=_OPTIONAL, outcome=_OPTIONAL, required=_NUMBER),
+    _export("inbox_subscriptions", ("id",), _OF_ITEMS, id=_TEXT, agent_id=_TEXT, project_id=_OPTIONAL, source_type=_TEXT,
+            source_id=_TEXT, include_related=_NUMBER, created_at=_TEXT)))

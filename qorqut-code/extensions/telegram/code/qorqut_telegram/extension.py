@@ -1,50 +1,72 @@
-"""The Telegram extension: ``qorqut_telegram.extension:create``.
-
-Telegram follows the extension contract (``docs/EXTENSION-CONTRACT.md``): it is one built-in folder with a manifest, a
-plugin part and ``code/``, set up by pairing. Ordubashy makes the bot with @BotFather and hands the token in with
-``telegram_setup`` (or the owner pastes it on the card); the owner then opens the link the card shows and presses Start in
-Telegram. ``setup.py`` holds that whole life of it.
-
-It gives Qorqbot its tools (``telegram_send``, ``telegram_send_file``, ``telegram_history``, ``telegram_delivery_get``,
-``telegram_notify``, and the owner's own status and receipt routes), its ``telegram_setup`` tool, its install, its set-up
-handler, its one service (the bridge: poller, spool, Signoff posts, cleanup and the program gateway), and the parts that
-keep the owner's messages, reminders, reply cards and history working. The factory and ``install`` read no file, start
-nothing and contact nothing; the bridge runs only while Telegram is ready and in effect for an agent.
-"""
 from pathlib import Path
 
 from qorqut.extensions import Extension, OwnerRoute, ServiceDeclaration
 from qorqut_operations.application.catalog import CatalogContribution
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.application.registry import CatalogEntry
+from qorqut_operations.contracts import DomainError, PolicyDecision
+from qorqut_operations.global_agents import global_agent_ids
 
-from .catalog import ENTRIES
+from . import store
 from .notifications import OwnerNotifications
-from .policy import rule, setup_rule, TELEGRAM_AGENT_OPERATIONS
+
+ENTRIES = tuple(CatalogEntry("telegram_" + name, False, effect, frozenset(exposure), *owner_only) for name, effect, exposure, *owner_only in (
+    ("send", "records", ("mcp",)),
+    ("send_file", "records", ("mcp",)),
+    ("history", "read", ("mcp",)),
+    ("delivery_get", "read", ("mcp", "dashboard")),
+    ("notify", "records", ("dashboard", "worker")),
+    ("status", "read", ("dashboard",), True),
+    ("delivery_resolve", "records", ("dashboard",), True),
+    ("setup", "records", ("mcp",))))
 
 
 def guidance(*, agentic_view):
-    """The agent text the instruction layer's inventory reads from this file (``index.json``, ``source_site``): the layer
-    finds the one ``render`` call here to import the guidance that ``operation_guidance`` serves for ``telegram_send``."""
+    """The host finds the one ``render`` call of this file by reading its text."""
     from qorqut.agentic.text import render
     return render(agentic_view, "telegram", "qorqut_telegram/guidance.md")
 
 
+def _setup_rule(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """Asks the role alone: a rule that looked at ``scope`` would hide the tool at discovery. None leaves the owner's override."""
+    return None if role_id == "ordubashy" else PolicyDecision("deny", "telegram_setup_ordubashy_only")
+
+
+def _agent_rule(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    if role_id != "ordubashy":
+        return PolicyDecision("deny", "telegram_role")
+    if name in overrides:
+        return PolicyDecision(overrides[name], "agent_override")
+    return PolicyDecision(defaults.get(name, "deny"), "role_default")
+
+
+def _worker_rule(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """A registered worker carries no role."""
+    return PolicyDecision(defaults.get(name, "deny") if role_id is None else "deny", "telegram_worker")
+
+
+def _owner_route(name):
+    async def handle(api, request, actor, request_id):
+        import anyio
+        from qorqut.transport.http import read_json, response, split_options
+        ctx, _ = api.context(actor)
+        args, options = split_options(await read_json(request))
+        if options.project_id is not None:
+            raise DomainError("forbidden", "Telegram owner operations cannot select a project")
+        invoke = api.runtime.application.invoke
+        return response(await anyio.to_thread.run_sync(lambda: invoke(ctx, name, args, options)))
+    return OwnerRoute("POST", ("root", "extensions", "telegram", name), handle)
+
+
 class Telegram(Extension):
-    id = 'telegram'
+    id = "telegram"
+    # What ``reply_notifications`` reads, the last two through ``global_agent_ids``.
+    reply_notification_tables = frozenset({"telegram_messages", "agent_profiles", "principals"})
 
     def __init__(self):
         self.runtime = self.bridge = self.operations = self.setup = self.setup_tool = self.handler = None
         self.notifications = OwnerNotifications(self)
 
     def tables(self):
-        """The extension's own nine tables, contract-clean (``qorqut_telegram.tables``), made at a start like any other
-        extension's. A store made while Telegram was a host extension keeps them as frozen storage until the offline
-        adoption (``python -m qorqut.migration.telegram_tables``) records them.
-
-        The tables are recorded extension tables, which the store's record already classifies and keeps out of the history
-        export (``qorqut.composition.extension_tables.history``), and before the adoption Telegram's frozen storage gives
-        that classification (``qorqut.composition.retired_storage``). Telegram therefore declares no ``history()``: its
-        own classification would name the same nine tables a second time, which the history composition refuses."""
         from .tables import contribution
         return (contribution(),)
 
@@ -52,70 +74,56 @@ class Telegram(Extension):
         return (CatalogContribution(self.id, entries=ENTRIES),)
 
     def policy_rules(self):
-        return {name: rule for name in (*TELEGRAM_AGENT_OPERATIONS, 'telegram_notify')} | {'telegram_setup': setup_rule}
+        agent = ("telegram_send", "telegram_send_file", "telegram_history", "telegram_delivery_get")
+        return {**dict.fromkeys(agent, _agent_rule), "telegram_notify": _worker_rule, "telegram_setup": _setup_rule}
 
     def operation_guidance(self):
         return {"telegram_send": lambda view: guidance(agentic_view=view)}
 
     def owner_input_sources(self):
         from . import evidence_source
-        return {'telegram': evidence_source}
+        return {self.id: evidence_source}
 
     def owner_notifications(self):
         return self.notifications
 
-    # The reply hook reads its messages and, to know which agents are current globals, their profiles and principals.
-    reply_notification_tables = frozenset({'telegram_messages', 'agent_profiles', 'principals'})
-
     def reply_notifications(self, uow):
-        from .reply_notifications import replies
-        return replies(uow)
+        agents = global_agent_ids(uow.connection)
+        rows = store.query(uow, "SELECT * FROM telegram_messages WHERE direction='outbound' AND purpose='reply' AND sensitive=0 "
+                           f"AND body_redacted=0 AND agent_id IN ({','.join('?' * len(agents))}) ORDER BY created_at DESC LIMIT 30", *agents)
+        return [{"id": "telegram:" + row["id"], "kind": "global", "agent_id": row["agent_id"], "agent_name": row["chat_name"],
+                 "text": (row["body"] or "")[:180], "body": row["body"], "created_at": row["created_at"]} for row in rows]
 
     def install(self, runtime):
-        from . import setup as setup_module
+        """Reads no file and starts nothing. The private files are in the extension's own folder; spool, media and lock stay in
+        the instance's."""
+        from . import setup
         from .bridge import TelegramBridge
         from .operations import TelegramOperations
-        self.runtime = runtime
-        # Everything private is in the extension's own folder; the spool, the outbound media and the poller lock stay in
-        # the instance's extension folder they always used.
-        folder = runtime.extension_private(self.id)
-        self.bridge = TelegramBridge(runtime, authority_check=runtime.require_authority,
-            config_path=Path(folder.path) / setup_module.CONFIG_FILE,
-            state_dir=Path(runtime.paths.instance_root) / 'extensions' / self.id)
+        self.runtime, folder = runtime, runtime.extension_private(self.id)
+        self.bridge = TelegramBridge(runtime, config_path=Path(folder.path) / setup.CONFIG_FILE, authority_check=runtime.require_authority,
+                                     state_dir=Path(runtime.paths.instance_root) / "extensions" / self.id)
         self.operations = TelegramOperations(runtime, self.bridge).register()
-        self.setup = setup_module.Setup(folder, self.bridge, setup_module.RuntimeHost(runtime))
-        self.setup_tool = setup_module.SetUpTool(runtime.application, self.setup).register(runtime.registry)
-        self.handler = setup_module.Handler(self.setup)
-        self.bridge.admit_hooks['reminder_occurrence'] = self.notifications.admit
+        self.bridge.admit_hooks["reminder_occurrence"] = self.notifications.admit
+        self.setup = setup.Setup(folder, self.bridge, setup.RuntimeHost(runtime))
+        self.setup_tool = setup.SetUpTool(runtime.application, self.setup).register(runtime.registry)
+        self.handler = setup.Handler(self.setup)
 
     def services(self):
         if self.setup is None:
             return ()
-        # The bridge is a child of this one service step, which the host runs only while Telegram is ready and in effect.
-        return (ServiceDeclaration('telegram', self.setup, start_before='broadcast_dispatcher',
-                                   stop_before='broadcast_dispatcher', timeout=35),)
+        place = "broadcast_dispatcher"
+        return (ServiceDeclaration(self.id, self.setup, start_before=place, stop_before=place, timeout=35),)
 
     def setup_handler(self):
         return self.handler
 
     def owner_routes(self):
-        return tuple(OwnerRoute('POST', ('root', 'extensions', self.id, name), operation_route(name))
-                     for name in ('telegram_status', 'telegram_delivery_get', 'telegram_delivery_resolve', 'telegram_notify'))
-
-
-def operation_route(name):
-    async def handle(api, request, actor, request_id):
-        import anyio
-        from qorqut.transport.http import read_json, response, split_options
-        ctx, _ = api.context(actor)
-        args, options = split_options(await read_json(request))
-        if options.project_id is not None:
-            raise DomainError('forbidden', 'Telegram owner operations cannot select a project')
-        return response(await anyio.to_thread.run_sync(lambda: api.runtime.application.invoke(ctx, name, args, options)))
-    return handle
+        return tuple(map(_owner_route, ("telegram_status", "telegram_delivery_get", "telegram_delivery_resolve", "telegram_notify")))
 
 
 def create(config=None):
-    if config is not None and (not isinstance(config, dict) or config):
-        raise DomainError('invalid_installation', 'Telegram extension takes an empty configuration; its private binding is configured separately')
+    if config not in (None, {}):
+        raise DomainError("invalid_installation",
+                          "Telegram extension takes an empty configuration; its private binding is configured separately")
     return Telegram()

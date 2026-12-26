@@ -189,7 +189,7 @@ class TaskChangeRecordTests(unittest.TestCase):
                               revision=held['revision']).data['task']
         later = datetime.now(timezone.utc) + timedelta(days=2)
         overview = TaskOverview(NS(clock=lambda: later, project_input=lambda ctx, tasks, uow: tasks),
-                                NS(authorize=lambda *a, **k: None))
+                                NS(authorize=lambda *a, **k: None, registry=NS(get=lambda name: None)))
         ctx = self.worker
         with self.db.read() as uow:
             owner = uow.repository('principals').get(self.owner)

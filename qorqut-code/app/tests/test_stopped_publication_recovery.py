@@ -808,7 +808,8 @@ class CutOffMergeTest(unittest.TestCase):
         self.write(self.NEW)
         (self.root / "user-preferences/run.sh").chmod(0o755)
         self.candidate = self.commit()
-        self.work = SimpleNamespace(ctx=SimpleNamespace(tree=SafeTree(self.root)), _git_locks=PublicationExecutor._git_locks)
+        self.work = PublicationExecutor.__new__(PublicationExecutor)
+        self.work.ctx = SimpleNamespace(tree=SafeTree(self.root))
         self.files = PublicationExecutor._publication_files(self.work, self.git, self.base, self.candidate)
 
     def write(self, texts, names=None):

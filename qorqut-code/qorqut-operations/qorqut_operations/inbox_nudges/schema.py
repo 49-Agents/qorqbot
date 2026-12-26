@@ -1,29 +1,7 @@
-"""The typed storage contribution of the inbox nudge engine: one durable need per registered agent, immutable attempts and
-their append-only evidence.
-
-The engine reads the host's inbox rows (``inbox_events`` and ``inbox_deliveries``, named as required tables) but owns only
-the three tables below. None of them is a message store: a need and an attempt carry event ids, a binding and a state, never
-an event summary, a body or the typed text."""
-
 from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
-
-OWNER = "inbox-nudges"
-REQUIRED_TABLES = frozenset({"inbox_events", "inbox_deliveries"})
-
-TABLE_SPECS = {
-    "inbox_nudge_needs": TableSpec(("agent_id",), revision_column=None),
-    "inbox_nudge_attempts": TableSpec(("id",), revision_column=None),
-    "inbox_nudge_evidence": TableSpec(("attempt_id", "evidence_hash"), mutable=False, revision_column=None),
-}
-
-IMMUTABLE_FIELDS = {
-    "inbox_nudge_needs": frozenset({"agent_id", "opened_at_first"}),
-    "inbox_nudge_attempts": frozenset({"id", "agent_id", "cycle", "sequence", "kind", "binding_json", "session_key",
-                                       "event_ids_json", "progress_json", "prepared_at"}),
-}
 
 SCHEMA = (
     """CREATE TABLE inbox_nudge_needs (
@@ -59,7 +37,6 @@ SCHEMA = (
     UNIQUE(agent_id, sequence)
 ) STRICT""",
     """CREATE INDEX inbox_nudge_attempts_cycle ON inbox_nudge_attempts(agent_id, cycle, sequence)""",
-    # One reservation at a time per agent: a second prepare cannot slip in while one is unsettled.
     """CREATE UNIQUE INDEX inbox_nudge_attempts_reserved ON inbox_nudge_attempts(agent_id) WHERE state = 'prepared'""",
     """CREATE TABLE inbox_nudge_evidence (
     attempt_id TEXT NOT NULL REFERENCES inbox_nudge_attempts(id),
@@ -106,5 +83,12 @@ END""",
 
 
 def storage_contribution() -> StorageContribution:
-    """The engine's storage requirements, for the host's assembly. The host owns ``inbox_events`` and ``inbox_deliveries``."""
-    return StorageContribution(OWNER, TABLE_SPECS, IMMUTABLE_FIELDS, SCHEMA, required_tables=REQUIRED_TABLES)
+    return StorageContribution("inbox-nudges", {
+        "inbox_nudge_needs": TableSpec(("agent_id",), revision_column=None),
+        "inbox_nudge_attempts": TableSpec(("id",), revision_column=None),
+        "inbox_nudge_evidence": TableSpec(("attempt_id", "evidence_hash"), mutable=False, revision_column=None),
+    }, {
+        "inbox_nudge_needs": {"agent_id", "opened_at_first"},
+        "inbox_nudge_attempts": {"id", "agent_id", "cycle", "sequence", "kind", "binding_json", "session_key", "event_ids_json",
+                                 "progress_json", "prepared_at"},
+    }, SCHEMA, required_tables=frozenset({"inbox_events", "inbox_deliveries"}))

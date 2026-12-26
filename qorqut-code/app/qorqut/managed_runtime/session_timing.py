@@ -1,58 +1,47 @@
-"""One log line per session start: the time from ``sessions_start`` applying (``sessions.started_at``) to the driver's
-``turn_started`` event and to the first model response (the first ``usage`` or ``assistant`` event).
-
-    session_start_timing session=<id> to_turn_started_ms=<n> to_first_response_ms=<n>
-
-Nothing is stored and no signal is added: it reads the events the runtime already reads from the host."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 
 LOG = logging.getLogger(__name__)
-FIRST_RESPONSE = ("usage", "assistant")
 
 
 def _seconds(text):
-    if not isinstance(text, str):
-        return None
     try:
-        value = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
         return None
-    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
 
 
 class StartTiming:
-    """``load(agent_id)`` returns the session's ``started_at`` text, or None for anything that is not a session start still to be
-    timed. It is asked once per agent."""
+    """``load(agent_id)`` is asked once: the ``started_at`` text of a session whose start is still to be timed, else None."""
 
     def __init__(self, load, log=None):
-        self._load, self._log = load, log or LOG.info
-        self._state: dict[str, dict | None] = {}
+        self._load = load
+        self._log = log or LOG.info
+        self._starts: dict = {}     # agent id -> [started, turn started] in epoch seconds; None: nothing (more) to time
 
     def feed(self, agent_id, events):
-        state = self._state.get(agent_id, False)
-        if state is None or not events:
+        if not events:
             return
-        if state is False:
+        if agent_id not in self._starts:
             try:
                 started = _seconds(self._load(agent_id))
-            except Exception:  # noqa: BLE001 - timing never disturbs the runtime
+            except Exception:
                 started = None
-            state = self._state[agent_id] = None if started is None else {"start": started, "turn": None}
-            if state is None:
-                return
-        for event in events:
-            event = event.get("event") if isinstance(event.get("event"), dict) else event
-            at, kind = _seconds(event.get("ts")), event.get("type")
+            self._starts[agent_id] = None if started is None else [started, None]
+        times = self._starts[agent_id]
+        for event in events if times else ():
+            if isinstance(event.get("event"), dict):
+                event = event["event"]
+            at = _seconds(event.get("ts"))
             if at is None:
                 continue
-            if kind == "turn_started" and state["turn"] is None:
-                state["turn"] = at
-            elif kind in FIRST_RESPONSE:
-                turn = state["turn"] if state["turn"] is not None else at
-                self._log("session_start_timing session=%s to_turn_started_ms=%d to_first_response_ms=%d" % (
-                    agent_id, round((turn - state["start"]) * 1000), round((at - state["start"]) * 1000)))
-                self._state[agent_id] = None
+            if event.get("type") == "turn_started" and times[1] is None:
+                times[1] = at
+            elif event.get("type") in ("usage", "assistant"):
+                turn, response = (round((moment - times[0]) * 1000) for moment in (at if times[1] is None else times[1], at))
+                self._starts[agent_id] = None
+                self._log(f"session_start_timing session={agent_id} to_turn_started_ms={turn} to_first_response_ms={response}")
                 return

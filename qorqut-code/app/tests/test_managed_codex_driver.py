@@ -911,7 +911,7 @@ class InterruptTests(DriverCase):
                     session._on_message({"id": sent[-1]["id"], "error": {"code": -32600, "message": "not now"}})
                 else:
                     session._inflight[first] = "accepted"
-                    session._orphans()
+                    session._drop_orphans()
                 self.assertFalse(session.busy)
                 self.send(session, "two")
                 session._on_message({"id": sent[-1]["id"], "result": {"turn": {"id": "turn-2"}}})

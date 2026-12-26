@@ -1,29 +1,41 @@
-"""Typed host ports for the extracted Signoff machinery.
+"""What only the host knows of Signoffs. A port presents, names or narrows; none can grant authority or change a prepared plan.
 
-The deployed v1 Signoff code reached into platform-action, email, Task, Focus, management and identity
-modules by import or by optional attributes of the application. Every such reach is one small typed port here,
-named after the v1 function it replaces and keeping that function's arguments and results. The engine keeps the
-scope, decision and application checks itself: a port supplies presentation, vocabulary, an additional *narrowing*
-filter or an identity lookup, and cannot grant authority or rewrite a prepared plan.
-
-``SignoffPorts`` is built once by trusted assembly code and handed to ``SignoffService``. A required port that is
-missing or incomplete fails when ``SignoffPorts`` is constructed. A domain that is genuinely not installed is
-declared with ``ABSENT``; the operations that need it then fail with ``operation_unavailable`` (or, where v1 already
-treated the domain as optional, behave exactly as v1 did without it) instead of returning an invented default.
-The source-to-port call map is in docs/EXTRACTION.md."""
+* ``execution``: ``execution_state(row, uow=None)`` is one of ``execution_states`` for a stored row, ``execution_sql(alias)`` the same as
+  fixed SQL, ``job_state(job)`` the one that an ended job leaves. ``outcome(row, uow, *, detail)`` is optional: a view of the work that
+  an approval started, or None.
+* ``peers``: ``configured_ordubashy(uow)`` is the id of the coordinator, or None when it cannot act.
+* ``tasks``: ``open_assigned_count(uow, project_id, principal_id, now)`` counts the open, not snoozed Tasks of a person.
+* ``references``: ``targets`` maps each kind of note reference, in order, to its ``ReferenceTarget``; ``task_namespace(context, arguments)``.
+* ``platform``: ``staging_values(context, plan, old, uow)`` returns ``id`` and ``execution_job_id`` before the insert, ``staged(context,
+  row, plan, old, uow)`` runs after it and ``transition(row, updated, uow)`` after every update of a ``platform_action``;
+  ``replaceable_after_cancel(old, uow)``, ``view(row, uow=None)``, ``is_email_submission(plan)``.
+* ``email``: ``visibility(context, uow)`` returns SQL over ``s``, empty or with its own leading `` AND ``, and its parameters;
+  ``email_context(row, uow)``.
+* ``management``: ``managed_input_sql`` over ``s``, ``coordinator(uow)``, ``routing_for(uow, signoff_id)``.
+* ``focus``: ``release_signoff(row, updated, uow)`` runs after every update.
+* ``narrowing``: ``narrow(context, uow)`` returns what ``checked_narrowing`` takes; it holds for every reader.
+* ``sources``: ``check(application, context, source, uow)`` raises where the caller may not use the source.
+* ``tabs``: ``check(application, context, tab_id, uow)`` returns ``title`` and ``url`` of an open tab or raises; ``view(tab_id, uow)``
+  never raises."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from itertools import accumulate
+import re
+from typing import Any
 
-from qorqut_operations.contracts import ChangeSet, DomainError, InvocationContext
-from qorqut_operations.storage.assembly import AssemblyError
+from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.assembly import require
+
+ExecutionPresentation = PeerIdentities = OwnerTaskAttention = ReferenceVocabulary = PlatformActions = EmailDecisions = Any
+ManagementQueries = FocusAttention = VisibilityNarrowing = SourceAuthority = BrowserTabs = Any
+PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 
 
 class Absent:
-    """The explicit declaration that an optional host domain is not installed. A single instance, ``ABSENT``."""
+    """``ABSENT``, its one instance, declares that the host has no such domain."""
 
     _instance = None
 
@@ -42,184 +54,32 @@ class Absent:
 ABSENT = Absent()
 
 
-# -- required ports -----------------------------------------------------------------------------------------------
-
-class ExecutionPresentation(Protocol):
-    """Execution-state vocabulary of a proposal (v1 ``platform_actions.proposals``).
-
-    ``execution_states`` -> ``EXECUTION_STATES`` (the ``signoffs_list`` filter enum, in order).
-    ``execution_state(row, uow=None)`` -> one of those names for a stored Signoff row.
-    ``execution_sql("s")`` -> a fixed SQL expression over alias ``s`` that mirrors ``execution_state`` for filtering;
-    the engine only embeds it (never caller values) and only to narrow a listing.
-    ``job_state(job)`` -> the one of those names that the ended background job of an approved change leaves on it.
-    ``outcome(row, uow, *, detail)`` (optional) -> a bounded read model of the asynchronous work an approval started, or
-    ``None``; ``detail`` is true for a detail read and false for a list row, which carries only the bounded summary.
-    It is called only for a Signoff the caller's scope and visibility already admitted, so it must read nothing wider than
-    the records linked to that row; it only presents and never decides or changes anything."""
-
-    execution_states: Sequence[str]
-
-    def execution_state(self, row: Mapping[str, Any], uow=None) -> str: ...
-
-    def execution_sql(self, alias: str) -> str: ...
-
-    def job_state(self, job: Mapping[str, Any]) -> str: ...
-
-
-class PeerIdentities(Protocol):
-    """The exact current identity lookup behind the standing-authority check (v1 ``management.identity``).
-
-    ``configured_ordubashy(uow)`` -> the one configured coordinator principal id, or ``None``
-    when it cannot act. The engine decides what this answer authorizes and re-checks it before execution."""
-
-    def configured_ordubashy(self, uow) -> str | None: ...
-
-
-class OwnerTaskAttention(Protocol):
-    """Task/snooze knowledge for the owner attention overview (v1 ``tasks.models.DEFAULT_CONFIG`` and
-    ``tasks.snooze.ACTIVE_SQL`` inside ``SignoffNotifications.overview``).
-
-    ``open_assigned_count(uow, project_id, principal_id, now)`` -> the number of non-archived, non-closed,
-    not-snoozed tasks assigned to that person in that project (``None`` is the Global workspace). ``now`` is the
-    normalized UTC stamp the engine compares against."""
-
-    def open_assigned_count(self, uow, project_id: str | None, principal_id: str, now: str) -> int: ...
-
-
 @dataclass(frozen=True)
 class ReferenceTarget:
-    """How one note-reference kind is read: the read operation and the argument that names the record."""
-
     operation: str
-    argument: str
+    argument: str  # the one that names the record
 
 
-class ReferenceVocabulary(Protocol):
-    """The conversation reference schema and its exact scoped lookup (v1 ``tasks.operations.NOTE_REFS`` and the
-    kind table inside ``SignoffNotes.references``).
-
-    ``targets`` is ordered, e.g. ``{"task": ReferenceTarget("tasks_get", "task_id"), ...}``; the note-reference
-    schema is derived from its keys. The engine performs the lookup itself: it resolves the named read
-    operation, authorizes it for the actor in the actor's namespace and then calls the descriptor's read handler,
-    so a reference never reads something the actor could not read directly. ``task_namespace(context,
-    arguments)`` is the host's scoped-namespace rule used by delegated management answers."""
-
-    targets: Mapping[str, ReferenceTarget]
-
-    def task_namespace(self, context: InvocationContext, arguments: Mapping[str, Any]) -> str: ...
-
-
-# -- optional domains ---------------------------------------------------------------------------------------------
-
-class PlatformActions(Protocol):
-    """The platform-action domain (v1 ``app.platform_actions`` and ``platform_actions.proposals``).
-
-    Called inside the writing transaction, in the same order as v1: ``staging_values`` before the Signoff insert,
-    ``staged`` after it, ``transition`` after every status update of a ``platform_action`` row,
-    ``replaceable_after_cancel`` while checking supersession. ``view`` is v1 ``platform_view`` and
-    ``is_email_submission`` the v1 ``Application._email_submission`` classification of a prepared plan. Staging
-    itself is a host contribution: ``staging_values`` returns ``{"id", "execution_job_id"}`` bound to the prepared plan; it cannot change the
-    plan the engine stores."""
-
-    def staging_values(self, context: InvocationContext, plan: ChangeSet, old, uow) -> Mapping[str, Any]: ...
-
-    def staged(self, context: InvocationContext, row: Mapping[str, Any], plan: ChangeSet, old, uow) -> None: ...
-
-    def transition(self, row: Mapping[str, Any], updated: Mapping[str, Any], uow) -> None: ...
-
-    def replaceable_after_cancel(self, old: Mapping[str, Any], uow) -> bool: ...
-
-    def view(self, row: Mapping[str, Any], uow=None) -> Mapping[str, Any]: ...
-
-    def is_email_submission(self, plan: ChangeSet) -> bool: ...
-
-
-class EmailDecisions(Protocol):
-    """Email proposal presentation (v1 ``domains.email.decisions``): ``visibility(context, uow)`` -> ``(sql, params)``
-    and ``email_context(row, uow)`` -> the email context of an input request, or ``None``.
-
-    The ``visibility`` string is appended *verbatim* to the engine's own visibility predicate: the engine adds no
-    ``AND`` and no parentheses. A nonempty fragment therefore includes its own leading `` AND `` (an empty string is
-    allowed), is written over alias ``s`` with ``?`` placeholders bound by ``params``, and, if it combines predicates
-    with ``OR``, parenthesizes them itself. It can only narrow the engine's visibility predicate, never replace it."""
-
-    def visibility(self, context: InvocationContext, uow) -> tuple[str, Sequence[Any]]: ...
-
-    def email_context(self, row: Mapping[str, Any], uow) -> Mapping[str, Any] | None: ...
-
-
-class VisibilityNarrowing(Protocol):
-    """An additional, host-owned narrowing of who may read a Signoff (no v1 counterpart; opt-in, default ``ABSENT``).
-
-    ``narrow(context, uow)`` -> ``(sql, params)``: a fixed SQL fragment over alias ``s`` with ``?`` placeholders bound by
-    ``params``, appended after every other visibility fragment of ``_visibility`` and therefore applied to every Signoff
-    reader (get, list, notes, owner attention, decisions, rejection and input answers). The fragment is either empty or
-    ONE parenthesized predicate with its own leading `` AND `` (for example `` AND (s.operation_name <> ? OR ...)``);
-    the engine refuses anything else, so a port can only remove proposals from a reader's view, never add them."""
-
-    def narrow(self, context: InvocationContext, uow) -> tuple[str, Sequence[Any]]: ...
-
-
-class ManagementQueries(Protocol):
-    """Management routing knowledge (v1 ``management.service`` and ``management.identity``).
-
-    ``managed_input_sql`` is v1 ``MANAGED_INPUT_SQL`` over alias ``s``. ``coordinator(uow)`` is
-    ``ManagementService._coordinator`` (raises ``management_unavailable`` exactly as v1). ``routing_for(uow,
-    signoff_id)`` returns the stored routing row of a Signoff (v1 queried ``management_routing`` directly) or
-    ``None``."""
-
-    managed_input_sql: str
-
-    def coordinator(self, uow) -> str: ...
-
-    def routing_for(self, uow, signoff_id: str) -> Mapping[str, Any] | None: ...
-
-
-class FocusAttention(Protocol):
-    """Focus/Task attention surfaces (v1 ``inbox.attention``).
-    ``release_signoff(row, updated, uow)`` is ``AttentionBoard.release_signoff`` called after each status update."""
-
-    def release_signoff(self, row: Mapping[str, Any], updated: Mapping[str, Any], uow) -> None: ...
-
-
-class SourceAuthority(Protocol):
-    """Authorize a dependency's source through the host's read and write gates."""
-
-    def check(self, application, context: InvocationContext, source: Mapping[str, Any], uow) -> None: ...
-
-
-class BrowserTabs(Protocol):
-    """The open tabs of the host's browser, for a browser-action request that names the tab the owner acts in.
-
-    Whether a tab is open is a fact only the host's browser knows, so the engine never decides it. ``check(application,
-    context, tab_id, uow)`` -> ``{"title", "url"}`` of the tab as the browser lists it now, read through the caller's own read
-    of the tab's agent; it raises an unavailable ``DomainError`` for a closed tab, a browser that does not answer or an agent
-    the caller may not read. ``view(tab_id, uow)`` -> ``{"id", "agent_id", "tab_id", "available", "label", "agent_label"}``
-    for the owner's detail read of a Signoff already admitted to them; it never raises, and a tab it cannot list is
-    ``available: False`` with null labels. ``label`` is short page text (the title, else the host), never the address."""
-
-    def check(self, application, context: InvocationContext, tab_id: str, uow) -> Mapping[str, Any]: ...
-
-    def view(self, tab_id: str, uow) -> Mapping[str, Any]: ...
-
-
-# -- the assembled set --------------------------------------------------------------------------------------------
-
-def _check(value, label: str, methods: Sequence[str] = (), attributes: Sequence[str] = ()) -> None:
-    missing = [name for name in methods if not callable(getattr(value, name, None))]
-    missing += [name for name in attributes if getattr(value, name, None) is None]
-    if missing:
-        raise AssemblyError(f"Signoff port {label} must provide {', '.join(missing)}")
+# By port: its methods, then the attributes that it must have.
+REQUIRED = {
+    "execution": (("execution_state", "execution_sql", "job_state"), ("execution_states",)),
+    "peers": (("configured_ordubashy",), ()),
+    "tasks": (("open_assigned_count",), ()),
+    "references": (("task_namespace",), ("targets",)),
+}
+OPTIONAL = {
+    "platform": (("staging_values", "staged", "transition", "replaceable_after_cancel", "view", "is_email_submission"), ()),
+    "email": (("visibility", "email_context"), ()),
+    "management": (("coordinator", "routing_for"), ("managed_input_sql",)),
+    "focus": (("release_signoff",), ()),
+    "narrowing": (("narrow",), ()),
+    "sources": (("check",), ()),
+    "tabs": (("check", "view"), ()),
+}
 
 
 @dataclass(frozen=True)
 class SignoffPorts:
-    """All host ports of one Signoff service. ``execution``, ``peers``, ``tasks`` and ``references`` are required;
-    ``platform``, ``email``, ``management`` and ``focus`` are optional domains that must be declared,
-    either with an implementation or with ``ABSENT``. ``narrowing`` is an optional extension that defaults to ``ABSENT``
-    (visibility exactly as before); so are ``sources`` (no source-linked requests) and ``tabs`` (no browser-action
-    requests)."""
-
     execution: ExecutionPresentation
     peers: PeerIdentities
     tasks: OwnerTaskAttention
@@ -233,68 +93,48 @@ class SignoffPorts:
     tabs: BrowserTabs | Absent = ABSENT
 
     def __post_init__(self):
-        for name, value in (("execution", self.execution), ("peers", self.peers), ("tasks", self.tasks),
-                            ("references", self.references)):
-            if value is None or value is ABSENT:
-                raise AssemblyError(f"Required Signoff port missing: {name}")
-        _check(self.execution, "execution", ("execution_state", "execution_sql", "job_state"), ("execution_states",))
-        _check(self.peers, "peers", ("configured_ordubashy",))
-        _check(self.tasks, "tasks", ("open_assigned_count",))
-        _check(self.references, "references", ("task_namespace",), ("targets",))
+        for name in REQUIRED:
+            port = getattr(self, name)
+            require(port is not None and port is not ABSENT, f"Required Signoff port missing: {name}")
+        for name, needed in REQUIRED.items():
+            self._check(name, *needed)
         targets = self.references.targets
-        if (not isinstance(targets, Mapping) or not targets
-                or any(type(item) is not ReferenceTarget for item in targets.values())):
-            raise AssemblyError("Signoff port references must name ReferenceTarget values")
-        for name, methods, attributes in (
-                ("platform", ("staging_values", "staged", "transition", "replaceable_after_cancel", "view",
-                              "is_email_submission"), ()),
-                ("email", ("visibility", "email_context"), ()),
-                ("management", ("coordinator", "routing_for"), ("managed_input_sql",)),
-                ("focus", ("release_signoff",), ()),
-                ("narrowing", ("narrow",), ()),
-                ("sources", ("check",), ()),
-                ("tabs", ("check", "view"), ())):
-            value = getattr(self, name)
-            if value is None:
-                raise AssemblyError(f"Optional Signoff domain {name} must be declared: pass a port or ABSENT")
-            if value is not ABSENT:
-                _check(value, name, methods, attributes)
+        require(isinstance(targets, Mapping) and targets and all(type(target) is ReferenceTarget for target in targets.values()),
+                "Signoff port references must name ReferenceTarget values")
+        for name, needed in OPTIONAL.items():
+            port = getattr(self, name)
+            require(port is not None, f"Optional Signoff domain {name} must be declared: pass a port or ABSENT")
+            if port is not ABSENT:
+                self._check(name, *needed)
+
+    def _check(self, name, methods, attributes):
+        port = getattr(self, name)
+        missing = [method for method in methods if not callable(getattr(port, method, None))]
+        missing += [attribute for attribute in attributes if getattr(port, attribute, None) is None]
+        require(not missing, f"Signoff port {name} must provide {', '.join(missing)}")
 
     def require(self, name: str, message: str | None = None):
-        """The installed optional port, or the explicit ``operation_unavailable`` refusal."""
-        value = getattr(self, name)
-        if value is ABSENT:
+        port = getattr(self, name)
+        if port is ABSENT:
             raise DomainError("operation_unavailable", message or f"The {name} domain is not installed")
-        return value
+        return port
 
 
 def checked_narrowing(sql, params) -> tuple[str, list]:
-    """The only accepted shape of a narrowing fragment: empty, or `` AND (<one balanced predicate>)`` whose placeholders
-    match its parameters. Literals are skipped while balancing; anything else could widen the engine's own predicate."""
-    if not isinstance(sql, str) or isinstance(params, (str, bytes)) or not hasattr(params, "__iter__"):
-        raise AssemblyError("A Signoff narrowing port must return (sql, params)")
-    params = list(params)
-    if sql == "":
-        if params:
-            raise AssemblyError("An empty Signoff narrowing cannot bind parameters")
+    """Admits only an empty text or `` AND (<one balanced predicate>)`` with a parameter for each ``?``: anything else could widen what
+    the engine shows."""
+    require(isinstance(sql, str) and isinstance(params, Iterable) and not isinstance(params, (str, bytes)),
+            "A Signoff narrowing port must return (sql, params)")
+    params = [*params]
+    if not sql:
+        require(not params, "An empty Signoff narrowing cannot bind parameters")
         return sql, params
-    prefix = " AND ("
-    if not sql.startswith(prefix) or not sql.endswith(")"):
-        raise AssemblyError("A Signoff narrowing must be one parenthesized predicate with a leading AND")
-    depth, quoted, marks = 1, False, 0
-    for index, char in enumerate(sql[len(prefix):], len(prefix)):
-        if char == "'":
-            quoted = not quoted
-        elif quoted:
-            continue
-        elif char == "?":
-            marks += 1
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0 and index != len(sql) - 1:
-                raise AssemblyError("A Signoff narrowing must be one parenthesized predicate")
-    if depth != 0 or quoted or marks != len(params) or any(c in sql for c in (";", "--", "/*")):
-        raise AssemblyError("A Signoff narrowing is unbalanced or binds the wrong parameters")
+    opening = " AND ("
+    require(sql.startswith(opening) and sql.endswith(")"), "A Signoff narrowing must be one parenthesized predicate with a leading AND")
+    # Without its literals; what follows a quote that never ends counts as one.
+    code, unended, _ = re.sub("'[^']*'", "", sql.removeprefix(opening)).partition("'")
+    *depths, last = accumulate(({"(": 1, ")": -1}.get(char, 0) for char in code), initial=1)
+    require(0 not in depths and not (unended and last == 0), "A Signoff narrowing must be one parenthesized predicate")
+    require(last == 0 and not unended and code.count("?") == len(params) and not re.search(r";|--|/\*", sql),
+            "A Signoff narrowing is unbalanced or binds the wrong parameters")
     return sql, params

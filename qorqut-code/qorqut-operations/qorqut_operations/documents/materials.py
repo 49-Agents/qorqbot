@@ -1,23 +1,25 @@
-"""Material classification, independent of file layout and access policy."""
-
 MATERIAL_TYPES = ("conversation", "document", "excerpt", "post", "note", "mixed", "content")
-DOCUMENT_KINDS = {"context_note", "context", "pillar", "content", "context_upload", "context_dump", "email_message"}
 RAW_KINDS = {"context_upload", "context_dump"}
+DEFAULT_TYPES = {**dict.fromkeys(("context_note", "context", "pillar"), "document"), **dict.fromkeys(RAW_KINDS, "mixed"),
+                 "content": "content", "email_message": "conversation"}
 TAG = {"type": "string", "minLength": 1, "maxLength": 100, "pattern": r"\S"}
 TAGS = {"type": "array", "items": TAG, "maxItems": 50, "uniqueItems": True}
-FILTERS = {"material_type": {"enum": list(MATERIAL_TYPES)}, "origin": {"type": "string", "maxLength": 100}, "tag": TAG}
+FILTERS = {"material_type": {"enum": [*MATERIAL_TYPES]}, "origin": {"type": "string", "maxLength": 100}, "tag": TAG}
 
 
 def classification(row, resource="documents"):
-    if resource != "documents" or row.get("kind") not in DOCUMENT_KINDS or row.get("owning_agent_id") \
-            or not (row.get("project_id") or row.get("namespace") == "global"):
+    """Empty for a record that is no material: one of an agent, or neither of a project nor Global."""
+    kind = row.get("kind")
+    shared = row.get("project_id") or row.get("namespace") == "global"
+    if resource != "documents" or kind not in DEFAULT_TYPES or row.get("owning_agent_id") or not shared:
         return {}
-    kind, meta = row["kind"], row.get("metadata_json", {})
-    default_type = "mixed" if kind in RAW_KINDS else "content" if kind == "content" else "conversation" if kind == "email_message" else "document"
-    origin = "upload" if kind in RAW_KINDS or any(source.get("resource_type") == "documents" for source in row.get("source_refs_json", [])) else "email" if kind == "email_message" else "authored"
-    return {"material_type": meta.get("material_type", default_type), "origin": meta.get("origin", origin), "tags": list(meta.get("tags", []))}
+    metadata, origin = row.get("metadata_json", {}), "email" if kind == "email_message" else "authored"
+    if kind in RAW_KINDS or any(source.get("resource_type") == "documents" for source in row.get("source_refs_json", [])):
+        origin = "upload"
+    return {"material_type": metadata.get("material_type", DEFAULT_TYPES[kind]), "origin": metadata.get("origin", origin),
+            "tags": [*metadata.get("tags", [])]}
 
 
 def matches(value, args):
-    return (all(value.get(key) == args[key] for key in ("material_type", "origin") if key in args)
+    return (all(name not in args or value.get(name) == args[name] for name in ("material_type", "origin"))
             and ("tag" not in args or args["tag"] in value.get("tags", [])))

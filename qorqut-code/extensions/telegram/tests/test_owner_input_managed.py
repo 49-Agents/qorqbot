@@ -33,6 +33,14 @@ class Writer:
         return False
 
 
+def outcome(result, terminal=False):
+    """What the worker makes of the arbiter's ``result``: ``(state, code[, receipt])``."""
+    worker, row = OwnerInputs(NS()), {"id": "i1", "agent_id": "a1", "sensitive": 0, "purpose": "owner_message"}
+    with patch.object(worker, "_load", return_value=("text", {}, None)), patch.object(worker, "terminal", return_value=terminal), \
+         patch.object(worker, "arbiter", return_value=NS(submit=lambda *args, **options: result)):
+        return worker._submit(row, None, [])
+
+
 class ManagedOwnerInputTests(unittest.TestCase):
     def inputs(self, row=None):
         row = {"id": "i1", "agent_id": "a1", "state": "queued", "attempts": 0, "revision": 1, "purpose": "owner_message",
@@ -46,29 +54,26 @@ class ManagedOwnerInputTests(unittest.TestCase):
         worker, row = self.inputs()
         sent = []
         with patch.object(owner_input.store, "message", return_value={"chat_name": "ordubashy", "id": "m1"}), \
-             patch.object(owner_input, "notice", side_effect=lambda bridge, uow, message, text, key: sent.append(text)):
+             patch.object(owner_input, "enqueue_notice", side_effect=lambda bridge, uow, chat, text, key: sent.append(text)):
             worker._defer(row, reason, "2026-01-01T00:00:00Z")
         return sent[0] if sent else None
 
     # what the arbiter says
     def test_a_closed_managed_session_is_a_deferral_with_its_own_code(self):
         result = InputResult(state=RESULT_DEFERRED, reason="session_closed")
-        outcome = OwnerInputs._outcome(result)
-        self.assertEqual((outcome.status, outcome.reason), ("deferred", "session_closed"))
+        self.assertEqual(outcome(result), ("deferred", "session_closed"))
         self.assertEqual(DEFERRALS["session_closed"], "session_closed")
 
     def test_the_legacy_arbiter_codes_still_map(self):
-        for arbiter, worker in (("unsupported_target", "terminal_unsupported"),):
-            outcome = OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED, reason=arbiter))
-            self.assertEqual((outcome.status, outcome.reason), ("deferred", worker))
-        self.assertEqual(OwnerInputs._outcome(InputResult(state=RESULT_REJECTED, reason="unsupported_runtime")).status, "failed")
+        # The legacy code of an unreachable target: the arbiter defers it, the worker gives it up.
+        self.assertEqual(outcome(InputResult(state=RESULT_DEFERRED, reason="unsupported_target")), ("failed", "terminal_unsupported"))
+        self.assertEqual(outcome(InputResult(state=RESULT_REJECTED, reason="unsupported_runtime"))[0], "failed")
 
     def test_every_deferral_a_managed_session_reports_stays_queued(self):
         for reason in ("session_closed", "session_starting", "session_closing", "turn_running", "host_busy", "host_unverified",
                        "host_never_received", "host_rejected", "checkpoint_failed", "stale_session"):
             with self.subTest(reason=reason):
-                outcome = OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED, reason=reason))
-                self.assertEqual((outcome.status, outcome.reason), ("deferred", reason))
+                self.assertEqual(outcome(InputResult(state=RESULT_DEFERRED, reason=reason)), ("deferred", reason))
 
     def test_the_notices_wait_behind_an_input_still_being_tried_and_behind_no_other(self):
         conn = sqlite3.connect(":memory:")
@@ -86,10 +91,8 @@ class ManagedOwnerInputTests(unittest.TestCase):
 
     def test_a_submitted_input_is_submitted_and_keeps_its_receipt(self):
         receipt = {"adapter": "managed", "client": "claude", "transport": "managed", "message_uuid": "u1", "queued": True}
-        outcome = OwnerInputs._outcome(InputResult(state=STATE_SUBMITTED, reason="queued_mid_turn", evidence=receipt))
-        self.assertEqual((outcome.status, outcome.reason, outcome.receipt), ("submitted", "queued_mid_turn", receipt))
-        outcome = OwnerInputs._outcome(InputResult(state=STATE_UNCERTAIN, reason="host_timeout", evidence=receipt))
-        self.assertEqual((outcome.status, outcome.reason), ("uncertain", "host_timeout"))
+        self.assertEqual(outcome(InputResult(state=STATE_SUBMITTED, reason="queued_mid_turn", evidence=receipt)), ("submitted", None, receipt))
+        self.assertEqual(outcome(InputResult(state=STATE_UNCERTAIN, reason="host_timeout", evidence=receipt)), ("uncertain", "host_timeout", receipt))
 
     # what the owner reads
     def test_a_closed_session_says_it_could_not_be_opened_and_not_that_a_composer_is_involved(self):
@@ -105,8 +108,7 @@ class ManagedOwnerInputTests(unittest.TestCase):
         for reason, words in (("cli_unavailable", "Claude Code is not installed"), ("resume_unavailable", "its file is missing"),
                               ("open_busy", "several sessions are starting"), ("session_starting", "still starting")):
             with self.subTest(reason=reason):
-                outcome = OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED, reason=reason))
-                self.assertEqual((outcome.status, outcome.reason), ("deferred", reason))
+                self.assertEqual(outcome(InputResult(state=RESULT_DEFERRED, reason=reason)), ("deferred", reason))
                 self.assertIn(words, self.deliver(reason))
                 self.assertNotIn("composer", self.deliver(reason))
 
@@ -132,7 +134,7 @@ class ManagedOwnerInputTests(unittest.TestCase):
     def test_the_notice_comes_once_per_queue_episode(self):
         worker, row = self.inputs({"notice_sent_at": "2026-01-01T00:00:00Z"})
         with patch.object(owner_input.store, "message", return_value={"chat_name": "ordubashy"}), \
-             patch.object(owner_input, "notice") as notice:
+             patch.object(owner_input, "enqueue_notice") as notice:
             worker._defer(row, "session_closed", "2026-01-01T00:00:00Z")
         notice.assert_not_called()
         self.assertEqual(self.writer.updates[0]["deferral_reason"], "session_closed")
@@ -144,7 +146,7 @@ class ManagedOwnerInputTests(unittest.TestCase):
         row = {"id": "i1", "purpose": "owner_message", "sensitive": 0, "message_id": "m1", "state": state, "error_code": code,
                "receipt_json": receipt}
         with patch.object(owner_input.store, "message", return_value={"chat_name": "ordubashy", "id": "m1"}), \
-             patch.object(owner_input, "notice", side_effect=lambda bridge, uow, message, text, key: sent.append(text)):
+             patch.object(owner_input, "enqueue_notice", side_effect=lambda bridge, uow, chat, text, key: sent.append(text)):
             worker._after(NS(), row, "now")
         return sent[0]
 

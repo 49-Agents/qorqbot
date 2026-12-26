@@ -1,87 +1,63 @@
-"""Automatic Action writebacks over the engine's Action writer.
-
-Actions (their rows, immutable revisions, tags, discussion and the admission of each revision) are the engine's. A host's delivery
-paths record a confirmed external result as one automatic project-operational Action inside the receipt transaction;
-this adapter owns the one-source-one-Action idempotency key. The caller's applying operation must settle the plan
-(``qorqut_operations.actions.settle`` with the composition's ``on_revision``) so the revision is admitted and announced in
-the same transaction.
-
-Import this module directly (``qorqut_operations.actions.writeback``): the ``actions`` package initializer does not
-load it, so the writer never imports it back."""
-
 from __future__ import annotations
 
-import re
-
 from qorqut_operations import local_time
-from qorqut_operations.actions import links, models, new_action, reader_scope, visible
 from qorqut_operations.application.plans import ref
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.tags.catalog import distinct_labels
+from . import models
+from .scope import find, links, reader_scope, visible
+from .writer import new_action
 
 
 class ActionWriteback:
+    """Records a confirmed external result as an Action. The operation that applies the plan must ``settle`` it."""
+
     def __init__(self, *, clock):
         self.clock = clock
 
     def append_to_plan(self, builder, uow, *, text, tag, refs=None, operation_name=None, source_key=None, occurred_at=None):
-        """One project-operational Action; a retried confirmed ``source_key`` records it once.
-
-        ``text`` is the concise result, ``tag`` its ordinary label and ``refs`` the named evidence strings."""
-        refs = refs or {}
-        [tag] = distinct_labels([tag])
-        if any(not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) or not isinstance(value, str) or not value for key, value in refs.items()):
-            raise DomainError("validation_error", "Activity references must be named non-empty strings")
+        """The planned Action, or the stored one when a retried ``source_key`` already has it."""
+        tags = distinct_labels([tag])
+        refs = models.named_references(refs or {}, "Activity", float("inf"))
         project_id = builder.ctx.project_id
         if project_id is None:
             raise DomainError("scope_required", "Activity entries belong to a selected project")
-        if refs.get("task"):
+        if "task" in refs:
             task = uow.repository("tasks", project_id=project_id).get(refs["task"], required=True)
             builder.expect(ref("tasks", task["id"], project_id), task)
         identity = None
         if source_key is not None:
             identity = models.source_identity(project_id, source_key)
-            existing = uow.repository("action_logs", project_id=project_id).get(identity)
-            if existing is not None:
-                return existing                      # A retried confirmed source already has its one Action.
-        occurrence = (local_time.recorded_time(builder.at) if not occurred_at
-                      else {**local_time.recorded_time(occurred_at), "occurred_at": occurred_at})
+            if existing := uow.repository("action_logs", project_id=project_id).get(identity):
+                return existing
         origin = models.origin_for(builder.ctx)
-        return new_action(builder, uow, text=models.concise(text) if origin == "automatic" else text,
-                          category="project-operational", projects=[project_id], occurrence=occurrence, origin=origin,
-                          refs=refs, tags=[tag], operation_name=operation_name, identity=identity)
+        return new_action(builder, uow, text=models.concise(text) if origin == "automatic" else text, category="project-operational",
+                          projects=[project_id], occurrence=local_time.recorded_time(occurred_at or builder.at), origin=origin, refs=refs,
+                          tags=tags, operation_name=operation_name, identity=identity)
 
 
 def linked_action(ctx, uow, identity):
-    """Resolve an Action item for the invocation's workspace, or None when it is not visible there.
-
-    A project sees the Actions linked to it, wherever they are stored; a Global context sees the Global-stored
-    Actions its Action scope allows. The row keeps its true storage namespace."""
-    row = decode_row(uow.connection.execute("SELECT * FROM action_logs WHERE id=?", (identity,)).fetchone())
+    """The Action as an item of the selected workspace, or None: a project has the Actions linked to it, wherever they are stored, and
+    Global has its own that the caller may read."""
+    row = find(uow, identity)
     if row is None:
         return None
-    row_links = links(uow, row["id"])
+    row_links = links(uow, identity)
     if ctx.project_id is not None:
         return row if ctx.project_id in row_links else None
     try:
-        scope = reader_scope(ctx, uow)
+        shown = row["project_id"] is None and visible(reader_scope(ctx, uow), row, row_links)
     except DomainError:
         return None
-    return row if row["project_id"] is None and visible(scope, row, row_links) else None
+    return row if shown else None
 
 
 def linked_action_items(ctx, uow, maximum=20000):
-    """Ids of the Actions a project can link: those linked to it; a Global context's own Global rows."""
-    if ctx.project_id is None:
-        found = uow.connection.execute("SELECT id FROM action_logs WHERE project_id IS NULL LIMIT ?", (maximum + 1,)).fetchall()
-    else:
-        found = uow.connection.execute(
-            "SELECT a.id FROM action_logs a JOIN action_projects m ON m.action_id=a.id WHERE m.project_id=? LIMIT ?",
-            (ctx.project_id, maximum + 1)).fetchall()
+    """Their ids, not yet authorized."""
+    selection, values = "action_logs WHERE project_id IS NULL", ()
+    if ctx.project_id is not None:
+        selection, values = "action_logs JOIN action_projects m ON m.action_id=id WHERE m.project_id=?", (ctx.project_id,)
+    found = uow.connection.execute(f"SELECT id FROM {selection} LIMIT ?", (*values, maximum + 1)).fetchall()
     if len(found) > maximum:
         raise DomainError("result_too_large", "Narrow the query period or filters")
-    return [row[0] for row in found]
-
-
-__all__ = ["ActionWriteback", "linked_action", "linked_action_items"]
+    return [identity for identity, in found]

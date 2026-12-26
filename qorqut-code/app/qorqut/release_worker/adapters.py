@@ -1,53 +1,48 @@
-"""Component deployment recipes.
-
-The orchestration and approval rules live in ``worker.py``.  Adapters only
-describe component-specific effects, which keeps adding a recipe small and
-prevents every repository from growing a second release workflow.
-"""
-
 from __future__ import annotations
 
-from dataclasses import dataclass
-from contextlib import contextmanager
-import hashlib
-import json
 import base64
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+import json
 from pathlib import Path
 import shlex
 import shutil
 import stat
 import subprocess
 import threading
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
-from . import artifact_placement, local_integration
-from .errors import ReleaseError, UncertainRemoteEffect, UnsupportedAdapter
-from .io import atomic_write, digest, file_digest
 from qorqut_system import private_files
 
+from . import artifact_placement, local_integration
+from .errors import ReleaseError, UncertainRemoteEffect, UnsupportedAdapter, explained, refuse, refuse_component
+from .io import LeaseCheckedExecutor, atomic_write, digest, file_digest, text_digest
+from .manifest import SHELL_SYNTAX, check_engine_recipe, is_repository_path
 
-class Executor(Protocol):
-    def run(self, argv: list[str], *, check: bool = True) -> str: ...
 
-    def write_file(self, path: Path, data: bytes, *, mode: int = 0o600) -> None: ...
+def _entry(path, relative):
+    status = path.lstat()
+    mode = stat.S_IMODE(status.st_mode)
+    if stat.S_ISLNK(status.st_mode):
+        return [relative, "symlink", private_files.read_link(path)]
+    if stat.S_ISREG(status.st_mode):
+        return [relative, "file", mode, file_digest(path)]
+    refuse(not stat.S_ISDIR(status.st_mode), f"unsupported artifact entry type: {path}")
+    return [relative, "directory", mode]
 
-    def copy_tree(self, source: Path, destination: Path) -> None: ...
 
-    def tree_digest(self, root: Path) -> str: ...
+def tree_digest(root):
+    names = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+    return digest([_entry(root / name, name) for name in names])
 
-    def file_digest(self, path: Path) -> str: ...
 
-    def read_file(self, path: Path) -> bytes: ...
-
-    def entry_digest(self, path: Path, relative: str = "") -> str: ...
-
-    def entry_exists(self, path: Path) -> bool: ...
+_tree_digest = tree_digest  # the name that plugin-adoption code of other calls imports
 
 
 class SubprocessExecutor:
-    def run(self, argv: list[str], *, check: bool = True) -> str:
+    def run(self, argv: list[str], *, check: bool=True) -> str:
         result = subprocess.run(argv, text=True, capture_output=True, check=False)
-        if check and result.returncode:
+        if check and result.returncode:  # argv may hold paths, which only a failure would have to join
             raise ReleaseError(f"command failed ({result.returncode}): {' '.join(argv[:3])}")
         return result.stdout.strip()
 
@@ -55,12 +50,12 @@ class SubprocessExecutor:
         atomic_write(path, data, mode=mode)
 
     def copy_tree(self, source: Path, destination: Path) -> None:
-        destination = Path(destination)
-        self.run(["mkdir", "-p", str(destination)])
-        self.run(["cp", "-a", str(source) + "/.", str(destination)])
+        destination = str(Path(destination))
+        self.run(["mkdir", "-p", destination])
+        self.run(["cp", "-a", f"{source}/.", destination])
 
     def tree_digest(self, root: Path) -> str:
-        return _tree_digest(root)
+        return tree_digest(root)
 
     def file_digest(self, path: Path) -> str:
         return file_digest(path)
@@ -68,212 +63,151 @@ class SubprocessExecutor:
     def read_file(self, path: Path) -> bytes:
         return Path(path).read_bytes()
 
-    def entry_digest(self, path: Path, relative: str = "") -> str:
-        return digest([_artifact_entry(Path(path), relative)])
+    def entry_digest(self, path: Path, relative: str="") -> str:
+        return digest([_entry(Path(path), relative)])
 
     def entry_exists(self, path: Path) -> bool:
-        path = Path(path)
-        return path.exists() or path.is_symlink()
+        return Path(path).exists() or Path(path).is_symlink()
+
+
+# Remote hosts run these exact bytes. The base64 payload keeps the arguments out of the remote login shell.
+_BOOTSTRAP = "import base64,json,os,sys; argv=json.loads(base64.urlsafe_b64decode(sys.argv[1])); os.execvp(argv[0],argv)"
+_OWNED_BOOTSTRAP = """\
+import base64,fcntl,json,os,socket,sys,time,uuid
+payload=json.loads(base64.urlsafe_b64decode(sys.argv[1]))
+argv=payload['argv']; directory=payload['directory']; token=payload['token']; command=payload['command']
+owner_path=os.path.join(directory,'owner.json'); lock_path=os.path.join(directory,'owner.lock')
+def process_start(pid):
+    try: return open(f'/proc/{pid}/stat').read().rsplit(')',1)[1].split()[19]
+    except (OSError,IndexError): return None
+try:
+    with open(lock_path,'a+') as lock:
+        fcntl.flock(lock.fileno(),fcntl.LOCK_EX)
+        with open(owner_path,encoding='utf-8') as stream: owner=json.load(stream)
+        now=time.time()
+        if owner.get('owner') != token or float(owner.get('heartbeat_at',0))+float(owner.get('lease_seconds',0)) <= now: raise RuntimeError('owner-lost')
+        active=owner.get('active_command')
+        if not isinstance(active,dict) or active.get('id') != command or active.get('state') != 'pending_launch': raise RuntimeError('launch-cancelled')
+        owner['heartbeat_at']=now
+        owner['active_command']={'id':command,'state':'running','pid':os.getpid(),'host':socket.gethostname(),'process_start':process_start(os.getpid()),'started_at':active.get('started_at',now),'expires_at':now+600.0}
+        temporary=owner_path+'.tmp-'+uuid.uuid4().hex
+        with open(temporary,'w',encoding='utf-8') as stream:
+            json.dump(owner,stream,sort_keys=True,separators=(',',':')); stream.flush(); os.fsync(stream.fileno())
+        os.replace(temporary,owner_path)
+except (OSError,ValueError,RuntimeError) as exc:
+    print(str(exc) or 'owner-lost')
+    raise SystemExit(75)
+os.execvp(argv[0],argv)
+"""
+_WRITE_FILE = (
+    "import base64,json,pathlib,sys; p,encoded,mode=json.loads(base64.urlsafe_b64decode(sys.argv[1])); "
+    "p=pathlib.Path(p); p.parent.mkdir(parents=True, exist_ok=True); "
+    "p.write_bytes(base64.b64decode(encoded)); p.chmod(int(mode, 8))")
+_READ_FILE = "import base64,pathlib,sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode())"
+_ENTRY_EXISTS = (
+    "import pathlib,sys; p=pathlib.Path(sys.argv[1]); print('present' if p.exists() or p.is_symlink() else 'missing')")
+_TREE_DIGEST = r"""import hashlib,json,pathlib,stat,sys,os; root=pathlib.Path(sys.argv[1]); values=[]; 
+for p in sorted(root.rglob('*'), key=lambda x: str(x.relative_to(root))):
+ s=p.lstat(); rel=str(p.relative_to(root)); mode=stat.S_IMODE(s.st_mode)
+ if stat.S_ISLNK(s.st_mode): values.append([rel,'symlink',os.readlink(p)])
+ elif stat.S_ISREG(s.st_mode): values.append([rel,'file',mode,'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()])
+ elif stat.S_ISDIR(s.st_mode): values.append([rel,'directory',mode])
+ else: raise SystemExit('unsupported artifact entry: '+rel)
+raw=(json.dumps(values,sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\n').encode(); print('sha256:'+hashlib.sha256(raw).hexdigest())"""
+_ENTRY_DIGEST = (
+    "import hashlib,json,os,pathlib,stat,sys; "
+    "p=pathlib.Path(sys.argv[1]); rel=sys.argv[2]; s=p.lstat(); mode=stat.S_IMODE(s.st_mode); "
+    "entry=([rel,'symlink',os.readlink(p)] if stat.S_ISLNK(s.st_mode) else "
+    "[rel,'file',mode,'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()] if stat.S_ISREG(s.st_mode) else "
+    "[rel,'directory',mode] if stat.S_ISDIR(s.st_mode) else None)\n"
+    "if entry is None:\n raise SystemExit('unsupported artifact entry')\n"
+    "raw=(json.dumps([entry],sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\\n').encode(); "
+    "print('sha256:'+hashlib.sha256(raw).hexdigest())")
+
+
+def _payload(value):
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).decode("ascii")
+
 
 class SSHExecutor(SubprocessExecutor):
-    """Run installation commands on a host through an encoded argv boundary.
-
-    OpenSSH passes its command portion through the remote login shell.  A
-    base64 JSON payload keeps user-controlled argv values out of that shell;
-    only the fixed bootstrap and an alphanumeric payload are parsed remotely.
-    """
-
     def __init__(self, host: str):
         self.host = host
-        self._owner_context = threading.local()
-
-    @staticmethod
-    def _plain_bootstrap() -> str:
-        return "import base64,json,os,sys; argv=json.loads(base64.urlsafe_b64decode(sys.argv[1])); os.execvp(argv[0],argv)"
-
-    @staticmethod
-    def _owner_bootstrap() -> str:
-        return (
-            "import base64,fcntl,json,os,socket,sys,time,uuid\n"
-            "payload=json.loads(base64.urlsafe_b64decode(sys.argv[1]))\n"
-            "argv=payload['argv']; directory=payload['directory']; token=payload['token']; command=payload['command']\n"
-            "owner_path=os.path.join(directory,'owner.json'); lock_path=os.path.join(directory,'owner.lock')\n"
-            "def process_start(pid):\n"
-            "    try: return open(f'/proc/{pid}/stat').read().rsplit(')',1)[1].split()[19]\n"
-            "    except (OSError,IndexError): return None\n"
-            "try:\n"
-            "    with open(lock_path,'a+') as lock:\n"
-            "        fcntl.flock(lock.fileno(),fcntl.LOCK_EX)\n"
-            "        with open(owner_path,encoding='utf-8') as stream: owner=json.load(stream)\n"
-            "        now=time.time()\n"
-            "        if owner.get('owner') != token or float(owner.get('heartbeat_at',0))+float(owner.get('lease_seconds',0)) <= now: raise RuntimeError('owner-lost')\n"
-            "        active=owner.get('active_command')\n"
-            "        if not isinstance(active,dict) or active.get('id') != command or active.get('state') != 'pending_launch': raise RuntimeError('launch-cancelled')\n"
-            "        owner['heartbeat_at']=now\n"
-            "        owner['active_command']={'id':command,'state':'running','pid':os.getpid(),'host':socket.gethostname(),'process_start':process_start(os.getpid()),'started_at':active.get('started_at',now),'expires_at':now+600.0}\n"
-            "        temporary=owner_path+'.tmp-'+uuid.uuid4().hex\n"
-            "        with open(temporary,'w',encoding='utf-8') as stream:\n"
-            "            json.dump(owner,stream,sort_keys=True,separators=(',',':')); stream.flush(); os.fsync(stream.fileno())\n"
-            "        os.replace(temporary,owner_path)\n"
-            "except (OSError,ValueError,RuntimeError) as exc:\n"
-            "    print(str(exc) or 'owner-lost')\n"
-            "    raise SystemExit(75)\n"
-            "os.execvp(argv[0],argv)\n"
-        )
-
-    def _encoded_remote(self, argv: list[str], *, owner: tuple[str, str, str] | None = None) -> str:
-        payload_value: Any = [str(item) for item in argv]
-        bootstrap = self._plain_bootstrap()
-        if owner is not None:
-            directory, token, command = owner
-            payload_value = {
-                "argv": [str(item) for item in argv],
-                "directory": directory,
-                "token": token,
-                "command": command,
-            }
-            bootstrap = self._owner_bootstrap()
-        payload = base64.urlsafe_b64encode(json.dumps(payload_value).encode()).decode("ascii")
-        return f"python3 -I -c {shlex.quote(bootstrap)} {payload}"
+        self._local = threading.local()
 
     @contextmanager
     def owner_context(self, directory: str, token: str, command: str):
-        previous = getattr(self._owner_context, "value", None)
-        self._owner_context.value = (directory, token, command)
+        """Commands of this thread first claim the launch that the lock's owner record announces."""
+        previous = getattr(self._local, "owner", None)
+        self._local.owner = {"directory": directory, "token": token, "command": command}
         try:
             yield
         finally:
-            self._owner_context.value = previous
+            self._local.owner = previous
 
-    def run(self, argv: list[str], *, check: bool = True) -> str:
-        return self._run(argv, check=check)
+    def _remote_command(self, argv):
+        argv, owner = [str(item) for item in argv], getattr(self._local, "owner", None)
+        bootstrap, value = (_OWNED_BOOTSTRAP, {"argv": argv, **owner}) if owner else (_BOOTSTRAP, argv)
+        return f"python3 -I -c {shlex.quote(bootstrap)} {_payload(value)}"
 
-    def _run(self, argv: list[str], *, check: bool = True) -> str:
-        remote = self._encoded_remote(argv, owner=getattr(self._owner_context, "value", None))
-        result = subprocess.run(
-            ["ssh", "--", self.host, remote],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if check and result.returncode:
-            # OpenSSH uses 255 for a transport/setup failure.  The remote
-            # command may already have been exec'd when the response is lost,
-            # so callers must reconcile its destination-side effect before
-            # allowing the lock to be released or the operation retried.
-            if result.returncode == 255:
-                raise UncertainRemoteEffect(f"remote command transport failed on {self.host}")
-            raise ReleaseError(f"remote command failed ({result.returncode}) on {self.host}")
+    def run(self, argv: list[str], *, check: bool=True) -> str:
+        result = subprocess.run(["ssh", "--", self.host, self._remote_command(argv)],
+                                text=True, capture_output=True, check=False)
+        if check:
+            # ssh itself failed: the command may have started before the connection was lost.
+            refuse(result.returncode == 255, f"remote command transport failed on {self.host}", UncertainRemoteEffect)
+            refuse(result.returncode, f"remote command failed ({result.returncode}) on {self.host}")
         return result.stdout.strip()
 
+    def _python(self, program, *arguments):
+        return self.run(["python3", "-I", "-c", program, *map(str, arguments)])
+
     def write_file(self, path: Path, data: bytes, *, mode: int = 0o600) -> None:
-        payload = base64.urlsafe_b64encode(json.dumps([str(path), base64.b64encode(data).decode("ascii"), oct(mode)[2:]]).encode()).decode("ascii")
-        code = (
-            "import base64,json,pathlib,sys; "
-            "p,encoded,mode=json.loads(base64.urlsafe_b64decode(sys.argv[1])); "
-            "p=pathlib.Path(p); p.parent.mkdir(parents=True, exist_ok=True); "
-            "p.write_bytes(base64.b64decode(encoded)); p.chmod(int(mode, 8))"
-        )
-        self.run(["python3", "-I", "-c", code, payload])
+        self._python(_WRITE_FILE, _payload([str(path), base64.b64encode(data).decode("ascii"), oct(mode)[2:]]))
 
-    def copy_tree(
-        self,
-        source: Path,
-        destination: Path,
-        *,
-        launch_context: Callable[[str], Any] | None = None,
-    ) -> None:
-        if launch_context is None:
+    def copy_tree(self, source: Path, destination: Path, *,
+                  launch_context: Callable[[str], Any] | None = None) -> None:
+        launch = launch_context or (lambda command: nullcontext())
+        with launch("copy-mkdir"):
             self.run(["mkdir", "-p", str(destination)])
-        else:
-            with launch_context("copy-mkdir"):
-                self.run(["mkdir", "-p", str(destination)])
+        uncertain = f"artifact transfer to {self.host}:{destination} has an uncertain result"
         tar = subprocess.Popen(["tar", "-C", str(source), "-cf", "-", "."], stdout=subprocess.PIPE)
-        assert tar.stdout is not None
-        result: subprocess.CompletedProcess[bytes] | None = None
         try:
-            def extract() -> None:
-                nonlocal result, tar_returncode
-                owner = getattr(self._owner_context, "value", None)
-                if owner is not None:
-                    remote = self._encoded_remote(["tar", "-C", str(destination), "-xf", "-"], owner=owner)
-                else:
-                    remote = f"tar -C {shlex.quote(str(destination))} -xf -"
+            with launch("copy-extract"):
+                remote = f"tar -C {shlex.quote(str(destination))} -xf -"
+                if getattr(self._local, "owner", None):
+                    remote = self._remote_command(["tar", "-C", destination, "-xf", "-"])
                 try:
-                    result = subprocess.run(
-                        ["ssh", "--", self.host, remote],
-                        stdin=tar.stdout,
-                        text=False,
-                        capture_output=True,
-                        check=False,
-                    )
+                    result = subprocess.run(["ssh", "--", self.host, remote], stdin=tar.stdout,
+                                            capture_output=True, check=False)
                 except OSError as exc:
-                    raise UncertainRemoteEffect(
-                        f"artifact transfer to {self.host}:{destination} has an uncertain result"
-                    ) from exc
+                    raise UncertainRemoteEffect(uncertain) from exc
                 tar.stdout.close()
-                tar_returncode = tar.wait()
-                if tar_returncode or result.returncode:
-                    raise UncertainRemoteEffect(
-                        f"artifact transfer to {self.host}:{destination} has an uncertain result"
-                    )
-
-            if launch_context is None:
-                extract()
-            else:
-                with launch_context("copy-extract"):
-                    extract()
+                refuse(tar.wait() or result.returncode, uncertain, UncertainRemoteEffect)
         finally:
             tar.stdout.close()
-            tar_returncode = tar.wait()
-        assert result is not None
+            tar.wait()
 
     def tree_digest(self, root: Path) -> str:
-        code = (
-            "import hashlib,json,pathlib,stat,sys,os; "
-            "root=pathlib.Path(sys.argv[1]); values=[]; "
-            "\n"
-            "for p in sorted(root.rglob('*'), key=lambda x: str(x.relative_to(root))):\n"
-            " s=p.lstat(); rel=str(p.relative_to(root)); mode=stat.S_IMODE(s.st_mode)\n"
-            " if stat.S_ISLNK(s.st_mode): values.append([rel,'symlink',os.readlink(p)])\n"
-            " elif stat.S_ISREG(s.st_mode): values.append([rel,'file',mode,'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()])\n"
-            " elif stat.S_ISDIR(s.st_mode): values.append([rel,'directory',mode])\n"
-            " else: raise SystemExit('unsupported artifact entry: '+rel)\n"
-            "raw=(json.dumps(values,sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\\n').encode(); "
-            "print('sha256:'+hashlib.sha256(raw).hexdigest())"
-        )
-        return self.run(["python3", "-I", "-c", code, str(root)])
+        return self._python(_TREE_DIGEST, root)
 
     def file_digest(self, path: Path) -> str:
         return "sha256:" + self.run(["sha256sum", str(path)]).split()[0]
 
-    def entry_digest(self, path: Path, relative: str = "") -> str:
-        code = (
-            "import hashlib,json,os,pathlib,stat,sys; "
-            "p=pathlib.Path(sys.argv[1]); rel=sys.argv[2]; s=p.lstat(); mode=stat.S_IMODE(s.st_mode); "
-            "entry=([rel,'symlink',os.readlink(p)] if stat.S_ISLNK(s.st_mode) else "
-            "[rel,'file',mode,'sha256:'+hashlib.sha256(p.read_bytes()).hexdigest()] if stat.S_ISREG(s.st_mode) else "
-            "[rel,'directory',mode] if stat.S_ISDIR(s.st_mode) else None)\n"
-            "if entry is None:\n raise SystemExit('unsupported artifact entry')\n"
-            "raw=(json.dumps([entry],sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\\n').encode(); "
-            "print('sha256:'+hashlib.sha256(raw).hexdigest())"
-        )
-        return self.run(["python3", "-I", "-c", code, str(path), relative])
+    def entry_digest(self, path: Path, relative: str="") -> str:
+        return self._python(_ENTRY_DIGEST, path, relative)
 
     def read_file(self, path: Path) -> bytes:
-        code = "import base64,pathlib,sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode())"
-        encoded = self.run(["python3", "-I", "-c", code, str(path)])
+        encoded = self._python(_READ_FILE, path)
         try:
             return base64.b64decode(encoded, validate=True)
         except ValueError as exc:
             raise ReleaseError(f"remote file read returned invalid data: {path}") from exc
 
     def entry_exists(self, path: Path) -> bool:
-        code = (
-            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
-            "print('present' if p.exists() or p.is_symlink() else 'missing')"
-        )
-        return self.run(["python3", "-I", "-c", code, str(path)]) == "present"
+        return self._python(_ENTRY_EXISTS, path) == "present"
+
+
+Executor = SubprocessExecutor | LeaseCheckedExecutor
 
 
 @dataclass
@@ -291,424 +225,269 @@ class AdapterContext:
 
 def executor_for_installation(installation: dict[str, Any]) -> Executor:
     host = str(installation.get("host", "localhost"))
-    if host not in {"localhost", "127.0.0.1", "::1"}:
-        return SSHExecutor(host)
-    return SubprocessExecutor()
+    return SubprocessExecutor() if host in {"localhost", "127.0.0.1", "::1"} else SSHExecutor(host)
 
 
-def executor_for_component(
-    component: dict[str, Any],
-    installation: dict[str, Any],
-    fallback: Executor | None = None,
-    *,
-    action: str | None = None,
-) -> Executor:
-    """Select a component's frozen destination, never the dashboard host by inference."""
+def destination_for(component, installation, action):
+    """The installation with the host, release root and lock path of the action's recipe."""
+    def recipe(name):
+        value = component.get(name)
+        return value if isinstance(value, dict) else {}
 
-    recipe_field = {
-        "adopt": "adoption_recipe",
-        "deploy": "deployment_recipe",
-        "inspect": "deployment_recipe",
-        "recover": "recovery_recipe",
-    }.get(action or "deploy", "deployment_recipe")
-    recipe = component.get(recipe_field, {})
-    if not isinstance(recipe, dict):
-        recipe = {}
-    host = recipe.get("host")
-    if action == "recover" and not host:
-        deployment_recipe = component.get("deployment_recipe", {})
-        if isinstance(deployment_recipe, dict):
-            host = deployment_recipe.get("host")
-    if not host or str(host) == str(installation.get("host", "localhost")):
-        return fallback or executor_for_installation(installation)
-    return executor_for_installation({"host": str(host)})
+    deployment = recipe("deployment_recipe")
+    own = recipe({"adopt": "adoption_recipe", "recover": "recovery_recipe"}.get(action, "deployment_recipe"))
+    selected = {"lock_path": own.get("lock_path") or deployment.get("lock_path")}
+    for key in ("host", "release_root"):
+        selected[key] = own.get(key) or (deployment.get(key) if action == "recover" else None)
+    return {**installation, **{key: str(value) for key, value in selected.items() if value}}
 
 
-def _tree_digest(root: Path) -> str:
-    values = []
-    for path in sorted(root.rglob("*"), key=lambda item: str(item.relative_to(root))):
-        values.append(_artifact_entry(path, str(path.relative_to(root))))
-    return digest(values)
+def executor_for_component(component: dict[str, Any], installation: dict[str, Any], fallback: Executor | None = None,
+                           *, action: str | None = None) -> Executor:
+    destination = destination_for(component, installation, action)
+    own_host = str(destination.get("host", "localhost")) == str(installation.get("host", "localhost"))
+    return fallback if own_host and fallback else executor_for_installation(destination)
 
 
-def _artifact_entry(path: Path, relative: str) -> list[Any]:
-    metadata = path.lstat()
-    mode = stat.S_IMODE(metadata.st_mode)
-    if stat.S_ISLNK(metadata.st_mode):
-        return [relative, "symlink", private_files.read_link(path)]
-    if stat.S_ISREG(metadata.st_mode):
-        return [relative, "file", mode, file_digest(path)]
-    if stat.S_ISDIR(metadata.st_mode):
-        return [relative, "directory", mode]
-    raise ReleaseError(f"unsupported artifact entry type: {path}")
+def observed_run(executor, argv):
+    return {"argv": argv, "output_digest": text_digest(executor.run(argv))}
 
 
-def _path_digest(path: Path) -> str:
-    if path.is_dir() and not path.is_symlink():
-        return _tree_digest(path)
-    return digest([_artifact_entry(path, "")])
+def _present(path):
+    return path.exists() or path.is_symlink()
 
 
-def _build_output_paths(component: dict[str, Any]) -> list[Path]:
-    raw = component.get("build_outputs", [])
-    if not isinstance(raw, list):
-        raise UnsupportedAdapter(f"{component['id']}: build_outputs must be a list of repository-relative paths")
-    repo = Path(component["repository"]).resolve()
-    paths: list[Path] = []
-    for item in raw:
-        value = item.get("path") if isinstance(item, dict) else item
-        if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
-            raise UnsupportedAdapter(f"{component['id']}: build_outputs must contain safe relative paths")
-        path = repo / value
-        if path not in paths:
-            paths.append(path)
-    return paths
+def _path_digest(path):
+    return tree_digest(path) if path.is_dir() and not path.is_symlink() else digest([_entry(path, "")])
 
 
-def _capture_build_outputs(component: dict[str, Any]) -> list[dict[str, str]]:
-    outputs = []
-    repo = Path(component["repository"]).resolve()
-    for path in _build_output_paths(component):
-        if not path.exists() and not path.is_symlink():
-            raise ReleaseError(f"{component['id']}: declared build output is missing: {path.relative_to(repo)}")
-        outputs.append({"path": str(path.relative_to(repo)), "digest": _path_digest(path)})
-    return outputs
-
-
-def _remove_path(path: Path) -> None:
+def _remove(path):
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
-    elif path.exists() or path.is_symlink():
-        path.unlink()
+    else:
+        path.unlink(missing_ok=True)
 
 
-def _copy_path(source: Path, destination: Path) -> None:
+def _capture_outputs(component):
+    declared = component.get("build_outputs", [])
+    refuse_component(component, not isinstance(declared, list),
+                     "build_outputs must be a list of repository-relative paths", UnsupportedAdapter)
+    repo = Path(component["repository"]).resolve()
+    names = [item.get("path") if isinstance(item, dict) else item for item in declared]
+    refuse_component(component, not all(map(is_repository_path, names)),
+                     "build_outputs must contain safe relative paths", UnsupportedAdapter)
+    outputs = {}
+    for name in names:
+        name = str(Path(name))
+        refuse_component(component, not _present(repo / name), f"declared build output is missing: {name}")
+        outputs[name] = {"path": name, "digest": _path_digest(repo / name)}
+    return list(outputs.values())
+
+
+def _copy_output(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() or destination.is_symlink():
-        _remove_path(destination)
+    _remove(destination)
     if source.is_symlink():
         private_files.make_link(private_files.read_link(source), destination)
     elif source.is_dir():
         shutil.copytree(source, destination, symlinks=True)
     else:
-        shutil.copy2(source, destination, follow_symlinks=False)
+        shutil.copy2(source, destination)
 
 
-def _build_output_evidence(component: dict[str, Any]) -> dict[str, Any]:
-    return {"build_outputs": _capture_build_outputs(component)}
-
-
-def _archive_source(
-    component: dict[str, Any],
-    destination: Path,
-    *,
-    build_evidence: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+def _archive_source(component, destination, outputs):
+    label, commit, repo = component["id"], component["source_commit"], Path(component["repository"])
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     for child in destination.iterdir():
-        _remove_path(child)
-    repo = Path(component["repository"])
+        _remove(child)
     try:
-        archive = subprocess.check_output(["git", "-C", str(repo), "archive", component["source_commit"]])
+        archive = subprocess.check_output(["git", "-C", str(repo), "archive", commit])
     except subprocess.CalledProcessError as exc:
-        raise ReleaseError(f"cannot archive {component['id']} at {component['source_commit']}") from exc
-    temporary = destination.with_name(destination.name + ".tmp")
-    temporary.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        subprocess.run(["tar", "-x", "-f", "-", "-C", str(temporary)], input=archive, check=True)
-        for child in temporary.iterdir():
-            target = destination / child.name
-            if target.exists():
-                shutil.rmtree(target) if target.is_dir() else target.unlink()
-            shutil.move(str(child), target)
-        repo = Path(component["repository"]).resolve()
-        for output in (build_evidence or {}).get("build_outputs", []):
-            if not isinstance(output, dict) or not isinstance(output.get("path"), str) or not isinstance(output.get("digest"), str):
-                raise ReleaseError(f"{component['id']}: build output evidence is invalid")
-            source = repo / output["path"]
-            if not source.exists() and not source.is_symlink():
-                raise ReleaseError(f"{component['id']}: declared build output disappeared before staging: {output['path']}")
-            if _path_digest(source) != output["digest"]:
-                raise ReleaseError(f"{component['id']}: build output changed after build: {output['path']}")
-            _copy_path(source, destination / output["path"])
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
-    return {"artifact": str(destination), "source_commit": component["source_commit"], "tree_digest": _tree_digest(destination)}
+        raise ReleaseError(f"cannot archive {label} at {commit}") from exc
+    subprocess.run(["tar", "-x", "-f", "-", "-C", str(destination)], input=archive, check=True)
+    for output in outputs:
+        refuse(not isinstance(output, dict) or any(not isinstance(output.get(key), str) for key in ("path", "digest")),
+               f"{label}: build output evidence is invalid")
+        name, source = output["path"], repo.resolve() / output["path"]
+        refuse(not _present(source), f"{label}: declared build output disappeared before staging: {name}")
+        refuse(_path_digest(source) != output["digest"], f"{label}: build output changed after build: {name}")
+        _copy_output(source, destination / name)
+    return {"artifact": str(destination), "source_commit": commit, "tree_digest": tree_digest(destination)}
 
 
-def _stage_record(context: AdapterContext, component_id: str) -> dict[str, Any]:
-    evidence = (context.stage_evidence or {}).get(component_id)
-    if not evidence or not evidence.get("tree_digest"):
-        raise ReleaseError(f"{component_id}: staged artifact evidence is missing from the durable record")
-    return evidence
+def _staged(component, context):
+    """The staged artifact and its recorded tree digest."""
+    label, artifact = component["id"], context.artifact_root / component["id"]
+    refuse(not artifact.is_dir(), f"{label}: stage the immutable artifact before deployment")
+    recorded = ((context.stage_evidence or {}).get(label) or {}).get("tree_digest")
+    refuse(not recorded, f"{label}: staged artifact evidence is missing from the durable record")
+    refuse(tree_digest(artifact) != recorded, f"{label}: staged artifact changed after its recorded stage evidence")
+    return artifact, recorded
 
 
-def _verify_staged_artifact(component: dict[str, Any], context: AdapterContext) -> Path:
-    artifact = context.artifact_root / component["id"]
-    if not artifact.is_dir():
-        raise ReleaseError(f"{component['id']}: stage the immutable artifact before deployment")
-    expected = _stage_record(context, component["id"])["tree_digest"]
-    actual = _tree_digest(artifact)
-    if actual != expected:
-        raise ReleaseError(f"{component['id']}: staged artifact changed after its recorded stage evidence")
-    return artifact
+def _transfer(component, context, artifact, release, what):
+    executor = context.executor
+    executor.run(["test", "!", "-e", release])
+    executor.run(["mkdir", "-p", release])
+    refuse(not hasattr(executor, "copy_tree"), f"{component['id']}: executor cannot transfer {what} artifact")
+    executor.copy_tree(artifact, Path(release))
 
 
-def _verify_destination(executor: Executor, source: Path, destination: Path, expected: str) -> str:
-    actual = executor.tree_digest(destination)
-    if actual != expected:
-        raise ReleaseError(f"artifact transfer changed {source} before runtime assembly")
-    return actual
+def _check_transfer(context, artifact, release, expected):
+    refuse(context.executor.tree_digest(Path(release)) != expected,
+           f"artifact transfer changed {artifact} before runtime assembly")
 
 
-def _recipe_values(
-    component: dict[str, Any],
-    context: AdapterContext,
-    *,
-    release: str | None = None,
-    artifact: str | None = None,
-) -> dict[str, str]:
-    return {
-        "component": component["id"],
-        "source_commit": component["source_commit"],
-        "plan_digest": context.plan["plan_digest"],
-        "release": release or "",
-        "artifact": artifact or "",
-        "agents": ",".join(sorted(component.get("adoption", {}).get("agents", [])))
-        if isinstance(component.get("adoption"), dict)
-        else "",
-    }
+def _expand(text, component, context, release, artifact):
+    adoption = component.get("adoption")
+    agents = adoption.get("agents", []) if isinstance(adoption, dict) else []
+    values = {"component": component["id"], "source_commit": component["source_commit"],
+              "plan_digest": context.plan["plan_digest"], "release": release, "artifact": artifact,
+              "agents": ",".join(sorted(agents))}
+    text = str(text)
+    for name, value in values.items():
+        text = text.replace(f"{{{name}}}", value)
+    return text
 
 
-def _recipe_argv(
-    component: dict[str, Any],
-    recipe: dict[str, Any],
-    field: str,
-    *,
-    context: AdapterContext | None = None,
-    release: str | None = None,
-    artifact: str | None = None,
-) -> list[str]:
+def _recipe_argv(component, context, recipe, field, release, artifact):
     raw = recipe.get(field)
-    if not isinstance(raw, list) or not raw or any(not isinstance(item, (str, int, float)) for item in raw):
-        raise UnsupportedAdapter(f"{component['id']}: recipe.{field} must be a non-empty argv list")
-    values = _recipe_values(component, context, release=release, artifact=artifact) if context else {
-        "component": component["id"],
-        "source_commit": component["source_commit"],
-        "plan_digest": "",
-        "release": release or "",
-        "artifact": artifact or "",
-        "agents": ",".join(sorted(component.get("adoption", {}).get("agents", [])))
-        if isinstance(component.get("adoption"), dict)
-        else "",
-    }
-    argv = [_expand_placeholders(str(item), values) for item in raw]
-    if any(item in {";", "&&", "||", "|", ">", "<"} for item in argv):
-        raise UnsupportedAdapter(f"{component['id']}: recipe.{field} must contain direct argv, not shell syntax")
+    refuse(not isinstance(raw, list) or not raw or any(not isinstance(item, (str, int, float)) for item in raw),
+           f"{component['id']}: recipe.{field} must be a non-empty argv list", UnsupportedAdapter)
+    argv = [_expand(item, component, context, release, artifact) for item in raw]
+    refuse(not SHELL_SYNTAX.isdisjoint(argv),
+           f"{component['id']}: recipe.{field} must contain direct argv, not shell syntax", UnsupportedAdapter)
     return argv
 
 
-def _expand_placeholders(value: str, values: dict[str, str]) -> str:
-    for key, replacement in values.items():
-        value = value.replace("{" + key + "}", replacement)
-    return value
+def _check_bound_experiences(component, context, receipt):
+    from .experience_binding import contract_format, dataset_marker, expected_receipt
+    executor, selected = context.executor, component["experience_binding"]
+
+    def read(path):
+        return json.loads(executor.read_file(Path(path)))
+
+    expected = expected_receipt(context.plan, component)
+    refuse(receipt.get("experience_binding") != expected, "adoption receipt is missing the exact experience binding receipt")
+    refuse(read(selected["receipt_path"]) != expected, "experience binding receipt changed or belongs to another plan")
+    refuse(executor.run(["readlink", "-f", expected["binding_path"]]).strip() != selected["dataset_path"],
+           "experience binding target changed")
+    marker = read(Path(selected["dataset_path"]).parent / "dataset.json")
+    contract = Path(selected["source_view"], "experiences/contract.json")
+    session_format = contract_format(read(contract), component["id"], "unsupported installed experience contract")
+    refuse(marker != dataset_marker(selected, session_format), "experience dataset marker changed")
+    refuse(executor.file_digest(contract) != "sha256:" + selected["contract_sha256"], "installed experience contract changed")
 
 
-def _receipt_path(
-    component: dict[str, Any],
-    context: AdapterContext,
-    recipe: dict[str, Any],
-    *,
-    release: str | None = None,
-    artifact: str | None = None,
-) -> str:
+def _observe_receipt(component, context, recipe, operation, release, **more):
+    """more are the fields that this operation's receipt needs beside the common ones."""
+    label = component["id"]
+    refuse("receipt_path" not in recipe, f"{label}: receipt_path is required for effect verification", UnsupportedAdapter)
+    path = _expand(recipe["receipt_path"], component, context, release, release)
     try:
-        raw = recipe["receipt_path"]
-    except KeyError as exc:
-        raise UnsupportedAdapter(f"{component['id']}: receipt_path is required for effect verification") from exc
-    return _expand_placeholders(
-        str(raw), _recipe_values(component, context, release=release, artifact=artifact)
-    )
-
-
-def _run_receipt_recipe(
-    component: dict[str, Any],
-    context: AdapterContext,
-    recipe: dict[str, Any],
-    field: str,
-    *,
-    command_field: str = "command",
-    operation: str,
-    release: str | None = None,
-    artifact: str | None = None,
-    artifact_digest: str | None = None,
-    agents: list[str] | None = None,
-) -> dict[str, Any]:
-    argv = _recipe_argv(component, recipe, command_field, context=context, release=release, artifact=artifact)
-    output = context.executor.run(argv)
-    observed = _observe_receipt(
-        component,
-        context,
-        recipe,
-        operation=operation,
-        release=release,
-        artifact=artifact,
-        artifact_digest=artifact_digest,
-        agents=agents,
-    )
-    return {"command": argv, "command_output_digest": hashlib.sha256(output.encode()).hexdigest(), **observed}
-
-
-def _observe_receipt(
-    component: dict[str, Any],
-    context: AdapterContext,
-    recipe: dict[str, Any],
-    *,
-    operation: str,
-    release: str | None = None,
-    artifact: str | None = None,
-    artifact_digest: str | None = None,
-    agents: list[str] | None = None,
-) -> dict[str, Any]:
-    receipt = _receipt_path(component, context, recipe, release=release, artifact=artifact)
-    try:
-        raw = context.executor.read_file(Path(receipt))
-        value = json.loads(raw)
+        receipt = json.loads(context.executor.read_file(Path(path)))
     except (OSError, ValueError, ReleaseError) as exc:
-        raise ReleaseError(f"{component['id']}: effect receipt is missing or invalid: {receipt}") from exc
-    if not isinstance(value, dict):
-        raise ReleaseError(f"{component['id']}: effect receipt is not an object: {receipt}")
-    expected = {
-        "schema_version": 1,
-        "operation": operation,
-        "release_id": context.plan["release_id"],
-        "plan_digest": context.plan["plan_digest"],
-        "component": component["id"],
-        "source_commit": component["source_commit"],
-        "outcome": "succeeded",
-    }
-    if release is not None:
-        expected["release"] = release
-    if artifact_digest is not None:
-        expected["artifact_digest"] = artifact_digest
-    if agents is not None:
-        expected["agents"] = sorted(agents)
-    mismatches = [key for key, expected_value in expected.items() if value.get(key) != expected_value]
-    if mismatches:
-        raise ReleaseError(f"{component['id']}: effect receipt is not bound to this {operation} action ({', '.join(mismatches)})")
+        raise ReleaseError(f"{label}: effect receipt is missing or invalid: {path}") from exc
+    refuse(not isinstance(receipt, dict), f"{label}: effect receipt is not an object: {path}")
+    expected = {"schema_version": 1, "operation": operation, "release_id": context.plan["release_id"],
+                "plan_digest": context.plan["plan_digest"], "component": label,
+                "source_commit": component["source_commit"], "outcome": "succeeded", "release": release, **more}
+    differing = ", ".join(key for key, value in expected.items() if receipt.get(key) != value)
+    refuse(differing, f"{label}: effect receipt is not bound to this {operation} action ({differing})")
     if component.get("experience_binding") and operation == "adopt":
-        from .experience_binding import expected_receipt
-        selected = component["experience_binding"]
-        binding_expected = expected_receipt(context.plan, component)
-        if value.get("experience_binding") != binding_expected:
-            raise ReleaseError("adoption receipt is missing the exact experience binding receipt")
-        binding_actual = json.loads(context.executor.read_file(Path(selected["receipt_path"])))
-        if binding_actual != binding_expected:
-            raise ReleaseError("experience binding receipt changed or belongs to another plan")
-        bound_target = context.executor.run(["readlink", "-f", binding_expected["binding_path"]]).strip()
-        if bound_target != selected["dataset_path"]:
-            raise ReleaseError("experience binding target changed")
-        marker = json.loads(context.executor.read_file(Path(selected["dataset_path"]).parent / "dataset.json"))
-        contract = json.loads(context.executor.read_file(Path(selected["source_view"]) / "experiences/contract.json"))
-        session_format = contract.get("session_format") if isinstance(contract, dict) else None
-        if type(session_format) is not int or session_format not in (2, 3) or contract != {"schema_version": 1, "channel_id": component["id"], "session_format": session_format, "binding": "experiences/sessions", "dataset_layout": f"plugin-experiences/{component['id']}/sessions"}:
-            raise ReleaseError("unsupported installed experience contract")
-        if marker != {"schema_version": 1, "dataset_id": selected["dataset_id"], "channel_id": component["id"], "session_format": session_format}:
-            raise ReleaseError("experience dataset marker changed")
-        contract_digest = context.executor.file_digest(Path(selected["source_view"]) / "experiences/contract.json")
-        if contract_digest != "sha256:" + selected["contract_sha256"]:
-            raise ReleaseError("installed experience contract changed")
-    receipt_digest = context.executor.file_digest(Path(receipt))
-    return {"receipt": receipt, "receipt_digest": receipt_digest, "receipt_fields": expected}
+        _check_bound_experiences(component, context, receipt)
+    return {"receipt": path, "receipt_digest": context.executor.file_digest(Path(path)), "receipt_fields": expected}
+
+
+def _run_recipe(component, context, recipe, operation, release, field="command", **more):
+    argv = _recipe_argv(component, context, recipe, field, release, release)
+    output = context.executor.run(argv)
+    return {"command": argv, "command_output_digest": text_digest(output),
+            **_observe_receipt(component, context, recipe, operation, release, **more)}
 
 
 class Adapter:
     name = "base"
-    categories: frozenset[str] = frozenset()
+    categories = frozenset()
     runtime = False
 
-    def validate(self, component: dict[str, Any], installation: dict[str, Any]) -> None:
+    def validate(self, component, installation):
         if component["category"] not in self.categories:
             raise UnsupportedAdapter(f"adapter {self.name} cannot handle {component['category']}: {component['id']}")
 
-    def _run_declared(self, component: dict[str, Any], field: str) -> list[dict[str, Any]]:
+    def _run_declared(self, component, field):
         results = []
-        for raw in component.get(field, []):
-            if isinstance(raw, dict):
-                raw = raw.get("command")
-                if not isinstance(raw, list):
-                    raise ReleaseError(f"{component['id']}: {field} command must be a direct argv list")
-            argv = [str(item) for item in raw] if isinstance(raw, list) else shlex.split(str(raw))
-            if not argv or any(item in {";", "&&", "||", "|", ">", "<"} for item in argv):
-                raise ReleaseError(f"{component['id']}: {field} must contain direct argv commands, not shell pipelines")
+        for command in component.get(field, []):
+            if isinstance(command, dict):
+                command = command.get("command")
+                refuse_component(component, not isinstance(command, list), f"{field} command must be a direct argv list")
+            argv = [str(item) for item in command] if isinstance(command, list) else shlex.split(str(command))
+            refuse_component(component, not argv or not SHELL_SYNTAX.isdisjoint(argv),
+                             f"{field} must contain direct argv commands, not shell pipelines")
             result = subprocess.run(argv, cwd=component["repository"], text=True, capture_output=True, check=False)
-            evidence = {
-                "argv": argv,
-                "returncode": result.returncode,
-                "stdout_digest": hashlib.sha256(result.stdout.encode()).hexdigest(),
-                "stderr_digest": hashlib.sha256(result.stderr.encode()).hexdigest(),
-            }
-            if result.returncode:
-                raise ReleaseError(f"{component['id']}: declared {field} command failed: {argv[0]}")
-            results.append(evidence)
+            refuse_component(component, result.returncode, f"declared {field} command failed: {argv[0]}")
+            results.append({"argv": argv, "returncode": 0, "stdout_digest": text_digest(result.stdout),
+                            "stderr_digest": text_digest(result.stderr)})
         return results
 
-    def _verify_source(self, component: dict[str, Any], *, require_clean: bool = True) -> None:
-        repo = Path(component["repository"])
-        status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], text=True, capture_output=True, check=False)
-        if status.returncode or (require_clean and (status.stdout.strip() or component.get("dirty"))):
+    def _verify_source(self, component):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(Path(component["repository"])), *args],
+                                  text=True, capture_output=True, check=False)
+
+        status = git("status", "--porcelain")
+        if status.returncode or status.stdout.strip() or component.get("dirty"):
             raise ReleaseError(f"component {component['id']} repository is dirty; clean it before release checks/build")
-        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, capture_output=True, check=False).stdout.strip()
-        if head != component["source_commit"]:
+        if git("rev-parse", "HEAD").stdout.strip() != component["source_commit"]:
             raise ReleaseError(f"component {component['id']} source commit changed; re-plan and retest")
 
-    def inspect(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def inspect(self, component, context):
         return {"adapter": self.name, "component": component["id"], "runtime": self.runtime}
 
-    def check(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def check(self, component, context):
         self.validate(component, context.installation_config)
         self._verify_source(component)
-        repo = Path(component["repository"])
-        return {
-            "checked": True,
-            "source_commit": component["source_commit"],
-            "repository": str(repo),
-            "tests": self._run_declared(component, "tests"),
-            "checks": self._run_declared(component, "checks"),
-        }
+        return {"checked": True, "source_commit": component["source_commit"], "repository": str(Path(component["repository"])),
+                **{field: self._run_declared(component, field) for field in ("tests", "checks")}}
 
-    def build(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def _build(self, component):
         self._verify_source(component)
-        return {
-            "built": bool(component.get("build")),
-            "source_commit": component["source_commit"],
-            "build": self._run_declared(component, "build"),
-            **_build_output_evidence(component),
-        }
+        return {"source_commit": component["source_commit"], "build": self._run_declared(component, "build"),
+                "build_outputs": _capture_outputs(component)}
 
-    def stage(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
-        return _archive_source(
-            component,
-            context.artifact_root / component["id"],
-            build_evidence=(context.build_evidence or {}).get(component["id"]),
-        )
+    def build(self, component, context):
+        return {"built": bool(component.get("build")), **self._build(component)}
 
-    def deploy(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def stage(self, component, context):
+        built = (context.build_evidence or {}).get(component["id"]) or {}
+        return _archive_source(component, context.artifact_root / component["id"], built.get("build_outputs", []))
+
+    def deploy(self, component, context):
         return {"deployed": False, "reason": "source publication is separate from runtime deployment"}
 
-    def deploy_group(self, components: list[dict[str, Any]], context: AdapterContext) -> dict[str, Any]:
-        if len(components) != 1:
-            raise UnsupportedAdapter(f"{self.name}: grouped deployment is not implemented for this adapter")
+    def deploy_group(self, components, context):
+        refuse(len(components) != 1, f"{self.name}: grouped deployment is not implemented for this adapter", UnsupportedAdapter)
         return self.deploy(components[0], context)
 
-    def adopt(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def adopt(self, component, context):
         return {"adopted": False, "reason": "no explicit adoption selection"}
 
-    def reconcile(self, component: dict[str, Any], context: AdapterContext, action: str, before: Any) -> dict[str, Any]:
-        return {"safe_to_retry": False, "observed": before, "reason": f"{self.name} cannot inspect the {action} effect safely"}
-
-    def recover(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def recover(self, component, context):
         return {"recovered": False, "reason": "component has no runtime effect to recover"}
+
+    def _postconditions(self, component, context, action):
+        """Proof that the interrupted action took effect; a ReleaseError says why there is none."""
+        raise ReleaseError(f"{self.name} cannot inspect the {action} effect safely")
+
+    def reconcile(self, component, context, action, before):
+        try:
+            return {"already_succeeded": True, "safe_to_retry": False, **self._postconditions(component, context, action)}
+        except ReleaseError as exc:
+            return {"safe_to_retry": False, "observed": before, "reason": str(exc)}
+
+
+def _check_landed(context, release, expected, what):
+    refuse(context.executor.tree_digest(Path(release)) != expected, f"{what} does not match recorded stage evidence")
 
 
 class DocumentationAdapter(Adapter):
@@ -717,8 +496,6 @@ class DocumentationAdapter(Adapter):
 
 
 class SourceLibraryAdapter(Adapter):
-    """Test, merge and archive a dependency; installation belongs to its consumer."""
-
     name = "source-library"
     categories = frozenset({"library"})
 
@@ -727,93 +504,44 @@ class ImmutablePackageAdapter(Adapter):
     name = "immutable-package"
     categories = frozenset({"role", "plugin"})
 
-    def build(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
-        self._verify_source(component)
-        return {
-            "built": True,
-            "kind": component["category"],
-            "source_commit": component["source_commit"],
-            "build": self._run_declared(component, "build"),
-            **_build_output_evidence(component),
-        }
+    def build(self, component, context):
+        return {"built": True, "kind": component["category"], **self._build(component)}
 
-    def adopt(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
-        selection = component.get("adoption")
+    def adopt(self, component, context):
+        selection, recipe = component.get("adoption"), component.get("adoption_recipe")
         if not selection:
             return {"adopted": False, "reason": "component has no selected agents"}
-        if not isinstance(selection, dict) or not selection.get("agents"):
-            raise ReleaseError(f"{component['id']}: adoption must name selected agents explicitly")
-        recipe = component.get("adoption_recipe")
-        if not isinstance(recipe, dict):
-            raise UnsupportedAdapter(f"{component['id']}: canonical publication/adoption requires an explicit adoption_recipe")
-        artifact = _verify_staged_artifact(component, context)
-        release_root = recipe.get("release_root")
-        if not isinstance(release_root, str) or not release_root:
-            raise UnsupportedAdapter(f"{component['id']}: adoption_recipe.release_root is required for destination transfer")
-        target = Path(release_root) / context.plan["release_id"] / component["id"]
-        expected_digest = _stage_record(context, component["id"])["tree_digest"]
-        context.executor.run(["test", "!", "-e", str(target)])
-        context.executor.run(["mkdir", "-p", str(target)])
-        copier = getattr(context.executor, "copy_tree", None)
-        if copier is None:
-            raise ReleaseError(f"{component['id']}: executor cannot transfer package artifact")
-        copier(artifact, target)
-        _verify_destination(context.executor, artifact, target, expected_digest)
+        label = component["id"]
+        refuse(not isinstance(selection, dict) or not selection.get("agents"),
+               f"{label}: adoption must name selected agents explicitly")
+        refuse(not isinstance(recipe, dict),
+               f"{label}: canonical publication/adoption requires an explicit adoption_recipe", UnsupportedAdapter)
+        artifact, expected = _staged(component, context)
+        root = recipe.get("release_root")
+        refuse(not isinstance(root, str) or not root,
+               f"{label}: adoption_recipe.release_root is required for destination transfer", UnsupportedAdapter)
+        release = str(Path(root, context.plan["release_id"], label))
+        _transfer(component, context, artifact, release, "package")
+        _check_transfer(context, artifact, release, expected)
         agents = sorted(selection["agents"])
-        receipt = _run_receipt_recipe(
-            component,
-            context,
-            recipe,
-            "adoption_recipe",
-            operation="adopt",
-            release=str(target),
-            artifact=str(target),
-            artifact_digest=expected_digest,
-            agents=agents,
-        )
-        return {
-            "adopted": True,
-            "package": component["id"],
-            "agents": agents,
-            "source_commit": component["source_commit"],
-            "artifact": str(target),
-            "artifact_digest": expected_digest,
-            "effect": "canonical publication/adoption command completed and receipt verified",
-            **receipt,
-        }
+        return {"adopted": True, "package": label, "agents": agents, "source_commit": component["source_commit"],
+                "artifact": release, "artifact_digest": expected,
+                "effect": "canonical publication/adoption command completed and receipt verified",
+                **_run_recipe(component, context, recipe, "adopt", release, artifact_digest=expected, agents=agents)}
 
-    def reconcile(self, component: dict[str, Any], context: AdapterContext, action: str, before: Any) -> dict[str, Any]:
+    def _postconditions(self, component, context, action):
         if action != "adopt":
-            return super().reconcile(component, context, action, before)
-        recipe = component.get("adoption_recipe")
-        if not isinstance(recipe, dict):
-            return {"safe_to_retry": False, "observed": before, "reason": "adoption has no inspectable receipt recipe"}
-        try:
-            _verify_staged_artifact(component, context)
-            release_root = recipe["release_root"]
-            target = Path(str(release_root)) / context.plan["release_id"] / component["id"]
-            expected_digest = _stage_record(context, component["id"])["tree_digest"]
-            observed_digest = context.executor.tree_digest(target)
-            if observed_digest != expected_digest:
-                raise ReleaseError("adopted artifact on destination does not match recorded stage evidence")
-            selection = component.get("adoption", {})
-            agents = sorted(selection.get("agents", [])) if isinstance(selection, dict) else []
-        except (KeyError, ReleaseError) as exc:
-            return {"safe_to_retry": False, "observed": before, "reason": f"adoption artifact is not verified: {exc}"}
-        try:
-            receipt = _observe_receipt(
-                component,
-                context,
-                recipe,
-                operation="adopt",
-                release=str(target),
-                artifact=str(target),
-                artifact_digest=expected_digest,
-                agents=agents,
-            )
-        except (OSError, ReleaseError) as exc:
-            return {"safe_to_retry": False, "observed": before, "reason": f"adoption receipt is not verified: {exc}"}
-        return {"already_succeeded": True, "safe_to_retry": False, "receipt_verified": receipt, "reason": "adoption receipt already exists"}
+            return super()._postconditions(component, context, action)
+        recipe, selection = component.get("adoption_recipe"), component.get("adoption")
+        refuse(not isinstance(recipe, dict), "adoption has no inspectable receipt recipe")
+        with explained("adoption artifact is not verified", KeyError):
+            _, expected = _staged(component, context)
+            release = str(Path(str(recipe["release_root"]), context.plan["release_id"], component["id"]))
+            _check_landed(context, release, expected, "adopted artifact on destination")
+        agents = sorted(selection.get("agents", [])) if isinstance(selection, dict) else []
+        with explained("adoption receipt is not verified", OSError):
+            receipt = _observe_receipt(component, context, recipe, "adopt", release, artifact_digest=expected, agents=agents)
+        return {"receipt_verified": receipt, "reason": "adoption receipt already exists"}
 
 
 class IndependentEngineAdapter(Adapter):
@@ -821,190 +549,96 @@ class IndependentEngineAdapter(Adapter):
     categories = frozenset({"engine", "outreach"})
     runtime = True
 
-    def validate(self, component: dict[str, Any], installation: dict[str, Any]) -> None:
+    def validate(self, component, installation):
         super().validate(component, installation)
-        recipe = component.get("deployment_recipe")
-        if not isinstance(recipe, dict):
-            raise UnsupportedAdapter(f"{component['id']}: independent engine needs deployment_recipe; dashboard host is not inferred")
-        required = {"service", "release_root", "health", "backup", "configuration", "deploy_command", "receipt_path", "health_command", "inspect_command"}
-        missing = required - set(recipe)
-        if missing:
-            raise UnsupportedAdapter(f"{component['id']}: engine recipe is missing {sorted(missing)}")
-        if not isinstance(recipe["deploy_command"], list) or not any("{release}" in str(item) for item in recipe["deploy_command"]):
-            raise UnsupportedAdapter(f"{component['id']}: deployment_recipe.deploy_command must explicitly target {{release}}")
-        for field in ("health_command", "inspect_command"):
-            if not isinstance(recipe[field], list) or not any("{release}" in str(item) for item in recipe[field]):
-                raise UnsupportedAdapter(f"{component['id']}: deployment_recipe.{field} must explicitly target {{release}}")
+        check_engine_recipe(component.get("id"), component.get("deployment_recipe"))
         local_integration.validate_component(component, installation)
 
-    def _verify_source(self, component: dict[str, Any], *, require_clean: bool = True) -> None:
+    def _verify_source(self, component):
         if local_integration.is_local(component):
             local_integration.verify_frozen(component)
-            return
-        super()._verify_source(component, require_clean=require_clean)
+        else:
+            super()._verify_source(component)
 
-    def stage(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    @staticmethod
+    def _release(component, context):
+        return str(Path(component["deployment_recipe"]["release_root"], context.plan["release_id"]))
+
+    @staticmethod
+    def _verify_runtime(component, context, release):
+        return {result: observed_run(context.executor, _recipe_argv(
+                    component, context, component["deployment_recipe"], field, release, release))
+                for result, field in (("health_verified", "health_command"), ("runtime_identity", "inspect_command"))}
+
+    def inspect(self, component, context):
+        self.validate(component, context.installation_config)
+        recipe, release = component["deployment_recipe"], self._release(component, context)
+        return {"adapter": self.name, "service": recipe["service"], "health": recipe["health"],
+                "host_source": recipe.get("host", "recipe"),
+                "inspect": observed_run(context.executor,
+                                        _recipe_argv(component, context, recipe, "inspect_command", release, ""))}
+
+    def build(self, component, context):
+        self.validate(component, context.installation_config)
+        built = self._build(component)
+        return {"built": True, "check_notes": component.get("check_notes", []), "build": built.pop("build"), **built}
+
+    def stage(self, component, context):
         if local_integration.is_local(component):
             local_integration.verify_frozen(component)
         return super().stage(component, context)
 
-    def inspect(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def deploy(self, component, context):
         self.validate(component, context.installation_config)
-        recipe = component["deployment_recipe"]
-        release = str(Path(recipe["release_root"]) / context.plan["release_id"])
-        inspect_argv = _recipe_argv(component, recipe, "inspect_command", context=context, release=release)
-        output = context.executor.run(inspect_argv)
-        return {
-            "adapter": self.name,
-            "service": recipe["service"],
-            "health": recipe["health"],
-            "host_source": recipe.get("host", "recipe"),
-            "inspect": {"argv": inspect_argv, "output_digest": hashlib.sha256(output.encode()).hexdigest()},
-        }
-
-    def build(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
-        self.validate(component, context.installation_config)
-        self._verify_source(component)
-        return {
-            "built": True,
-            "check_notes": component.get("check_notes", []),
-            "build": self._run_declared(component, "build"),
-            "source_commit": component["source_commit"],
-            **_build_output_evidence(component),
-        }
-
-    def deploy(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
-        self.validate(component, context.installation_config)
-        recipe = component["deployment_recipe"]
-        artifact = _verify_staged_artifact(component, context)
-        release = str(Path(recipe["release_root"]) / context.plan["release_id"])
+        recipe, release = component["deployment_recipe"], self._release(component, context)
+        artifact, expected = _staged(component, context)
         if local_integration.is_local(component):
-            # Immediately before the first destination effect.
-            local_integration.verify_frozen(component)
+            local_integration.verify_frozen(component)  # once more, right before the first effect
         if local_integration.placement_enabled(component):
             artifact_placement.place(context.executor, artifact, recipe["release_root"], context.plan["release_id"])
         else:
-            context.executor.run(["test", "!", "-e", release])
-            context.executor.run(["mkdir", "-p", release])
-            copier = getattr(context.executor, "copy_tree", None)
-            if copier is None:
-                raise ReleaseError(f"{component['id']}: executor cannot transfer staged engine artifact")
-            copier(artifact, Path(release))
-        expected_digest = _stage_record(context, component["id"])["tree_digest"]
-        _verify_destination(context.executor, artifact, Path(release), expected_digest)
-        receipt = _run_receipt_recipe(
-            component,
-            context,
-            recipe,
-            "deployment_recipe",
-            command_field="deploy_command",
-            operation="deploy",
-            release=release,
-            artifact=release,
-            artifact_digest=expected_digest,
-        )
-        health_argv = _recipe_argv(component, recipe, "health_command", context=context, release=release, artifact=release)
-        health_output = context.executor.run(health_argv)
-        inspect_argv = _recipe_argv(component, recipe, "inspect_command", context=context, release=release, artifact=release)
-        inspect_output = context.executor.run(inspect_argv)
-        return {
-            "deployed": True,
-            "service": recipe["service"],
-            "health": recipe["health"],
-            "backup": recipe["backup"],
-            "configuration": "preserve recipe-declared private configuration; values never enter the record",
-            "release": release,
-            "receipt_verified": receipt,
-            "health_verified": {"argv": health_argv, "output_digest": hashlib.sha256(health_output.encode()).hexdigest()},
-            "runtime_identity": {"argv": inspect_argv, "output_digest": hashlib.sha256(inspect_output.encode()).hexdigest()},
-        }
+            _transfer(component, context, artifact, release, "staged engine")
+        _check_transfer(context, artifact, release, expected)
+        receipt = _run_recipe(component, context, recipe, "deploy", release, field="deploy_command", artifact_digest=expected)
+        return {"deployed": True, **{key: recipe[key] for key in ("service", "health", "backup")},
+                "configuration": "preserve recipe-declared private configuration; values never enter the record",
+                "release": release, "receipt_verified": receipt, **self._verify_runtime(component, context, release)}
 
-    def reconcile(self, component: dict[str, Any], context: AdapterContext, action: str, before: Any) -> dict[str, Any]:
-        if action == "recover":
-            recipe = component.get("recovery_recipe")
-            if not isinstance(recipe, dict):
-                return {"safe_to_retry": False, "observed": before, "reason": "recovery has no receipt-backed postcondition"}
-            release = str(Path(component["deployment_recipe"]["release_root"]) / context.plan["release_id"])
-            try:
-                _verify_staged_artifact(component, context)
-                expected_digest = _stage_record(context, component["id"])["tree_digest"]
-                if context.executor.tree_digest(Path(release)) != expected_digest:
-                    raise ReleaseError("engine release artifact does not match recorded stage evidence")
-            except (OSError, ReleaseError) as exc:
-                return {"safe_to_retry": False, "observed": before, "reason": f"engine artifact is not verified: {exc}"}
-            try:
-                receipt = _observe_receipt(
-                    component,
-                    context,
-                    recipe,
-                    operation="recover",
-                    release=release,
-                    artifact=release,
-                )
-            except (OSError, ReleaseError) as exc:
-                return {"safe_to_retry": False, "observed": before, "reason": f"recovery receipt is not verified: {exc}"}
-            return {"already_succeeded": True, "safe_to_retry": False, "receipt_verified": receipt, "reason": "recovery receipt already exists"}
-        if action != "deploy":
-            return {"safe_to_retry": False, "observed": before, "reason": f"independent engine has no {action} reconciliation postcondition"}
-        recipe = component["deployment_recipe"]
-        release = str(Path(recipe["release_root"]) / context.plan["release_id"])
-        try:
-            _verify_staged_artifact(component, context)
-            expected_digest = _stage_record(context, component["id"])["tree_digest"]
-            if context.executor.tree_digest(Path(release)) != expected_digest:
-                raise ReleaseError("engine release artifact does not match recorded stage evidence")
-            receipt = _observe_receipt(
-                component,
-                context,
-                recipe,
-                operation="deploy",
-                release=release,
-                artifact=release,
-                artifact_digest=expected_digest,
-            )
-            health_argv = _recipe_argv(component, recipe, "health_command", context=context, release=release, artifact=release)
-            health_output = context.executor.run(health_argv)
-            inspect_argv = _recipe_argv(component, recipe, "inspect_command", context=context, release=release, artifact=release)
-            inspect_output = context.executor.run(inspect_argv)
-        except (OSError, ReleaseError) as exc:
-            return {"safe_to_retry": False, "observed": before, "reason": f"engine deployment postconditions are not verified: {exc}"}
-        return {
-            "already_succeeded": True,
-            "safe_to_retry": False,
-            "receipt_verified": receipt,
-            "health_verified": {"argv": health_argv, "output_digest": hashlib.sha256(health_output.encode()).hexdigest()},
-            "runtime_identity": {"argv": inspect_argv, "output_digest": hashlib.sha256(inspect_output.encode()).hexdigest()},
-            "reason": "engine receipt, health and identity postconditions verified",
-        }
-
-    def recover(self, component: dict[str, Any], context: AdapterContext) -> dict[str, Any]:
+    def _postconditions(self, component, context, action):
+        landed = "engine release artifact"
+        if action == "deploy":
+            release = self._release(component, context)
+            with explained("engine deployment postconditions are not verified", OSError):
+                _, expected = _staged(component, context)
+                _check_landed(context, release, expected, landed)
+                receipt = _observe_receipt(component, context, component["deployment_recipe"], "deploy", release,
+                                           artifact_digest=expected)
+                return {"receipt_verified": receipt, **self._verify_runtime(component, context, release),
+                        "reason": "engine receipt, health and identity postconditions verified"}
+        refuse(action != "recover", f"independent engine has no {action} reconciliation postcondition")
         recipe = component.get("recovery_recipe")
-        if not isinstance(recipe, dict):
-            raise UnsupportedAdapter(f"{component['id']}: independent engine recovery requires an explicit recovery_recipe")
-        release = str(Path(component["deployment_recipe"]["release_root"]) / context.plan["release_id"])
-        receipt = _run_receipt_recipe(
-            component,
-            context,
-            recipe,
-            "recovery_recipe",
-            operation="recover",
-            release=release,
-            artifact=release,
-        )
+        refuse(not isinstance(recipe, dict), "recovery has no receipt-backed postcondition")
+        release = self._release(component, context)
+        with explained("engine artifact is not verified", OSError):
+            _check_landed(context, release, _staged(component, context)[1], landed)
+        with explained("recovery receipt is not verified", OSError):
+            receipt = _observe_receipt(component, context, recipe, "recover", release)
+        return {"receipt_verified": receipt, "reason": "recovery receipt already exists"}
+
+    def recover(self, component, context):
+        recipe = component.get("recovery_recipe")
+        refuse(not isinstance(recipe, dict),
+               f"{component['id']}: independent engine recovery requires an explicit recovery_recipe", UnsupportedAdapter)
+        receipt = _run_recipe(component, context, recipe, "recover", self._release(component, context))
         return {"recovered": True, "receipt_verified": receipt}
 
 
-ADAPTER_TYPES = {
-    SourceLibraryAdapter.name: SourceLibraryAdapter,
-    DocumentationAdapter.name: DocumentationAdapter,
-    ImmutablePackageAdapter.name: ImmutablePackageAdapter,
-    IndependentEngineAdapter.name: IndependentEngineAdapter,
-}
+_ADAPTERS = {kind.name: kind for kind in (
+    SourceLibraryAdapter, DocumentationAdapter, ImmutablePackageAdapter, IndependentEngineAdapter)}
 
 
 def adapter_for(component: dict[str, Any]) -> Adapter:
     name = component.get("adapter")
-    try:
-        return ADAPTER_TYPES[name]()
-    except (KeyError, TypeError) as exc:
-        raise UnsupportedAdapter(f"{component['id']}: adapter recipe {name!r} is not registered") from exc
+    refuse_component(component, not isinstance(name, str) or name not in _ADAPTERS,
+                     f"adapter recipe {name!r} is not registered", UnsupportedAdapter)
+    return _ADAPTERS[name]()

@@ -12,11 +12,11 @@ import json
 import re
 
 from qorqut_operations.contracts import DomainError, new_id
-from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.records import public_ids
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 from qorqut_operations.tasks.types import attributes
+from .reports import clock_triggers
 
 TABLE = 'signoff_about_tasks'
 SOURCES = 'signoff_source_links'
@@ -33,8 +33,7 @@ SCHEMA = (
 )''',
     'CREATE INDEX signoff_about_tasks_task ON signoff_about_tasks(task_id)',
     # Reuse the Signoff clock: a card that gains or loses a Task is a change a Signoff reader must see.
-    *('CREATE TRIGGER signoff_about_tasks_' + event + ' AFTER ' + event.upper() + ' ON signoff_about_tasks '
-      "BEGIN UPDATE change_sequences SET value=value+1 WHERE name='signoffs'; END" for event in ('insert', 'delete', 'update')),
+    *clock_triggers(TABLE),
 )
 # Every card and Task of a link, whatever its kind.
 LINKED = {SOURCES: "SELECT signoff_id,source_id AS task_id FROM signoff_source_links WHERE source_type='task'",

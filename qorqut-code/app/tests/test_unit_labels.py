@@ -28,12 +28,12 @@ UNIT_CALLS = {"transaction", "write_if_needed"}
 # (file under the code directory, function, the unit names its calls must pass)
 LABELLED = (
     ("app/qorqut/agents/activity.py", "sample", {"agents_activity.sample"}),
-    ("qorqut-operations/qorqut_operations/inbox/dispatch.py", "_deliver", {"inbox_dispatch.deliver_record"}),
+    ("qorqut-operations/qorqut_operations/inbox/dispatch.py", "tick", {"inbox_dispatch.deliver_record"}),
     ("app/qorqut/mail_engine/arrivals.py", "_write", {"mail_arrivals.write"}),
     ("qorqut-context/qorqut_context/integration/usage/collector.py", "_page", {"usage_collector.page"}),
-    ("qorqut-context/qorqut_context/integration/usage/collector.py", "_unavailable", {"usage_collector.unavailable"}),
-    ("qorqut-operations/qorqut_operations/signoffs/service.py", "_record_failure", {"signoffs_apply.record_failure"}),
-    ("qorqut-operations/qorqut_operations/signoffs/service.py", "_run_claimed", {"signoffs_apply.run_claimed"}),
+    ("qorqut-context/qorqut_context/integration/usage/collector.py", "_save_unavailable", {"usage_collector.unavailable"}),
+    ("qorqut-operations/qorqut_operations/signoffs/applying.py", "_record_failure", {"signoffs_apply.record_failure"}),
+    ("qorqut-operations/qorqut_operations/signoffs/applying.py", "_run_claimed", {"signoffs_apply.run_claimed"}),
 )
 
 
@@ -84,6 +84,15 @@ def database_attribute(call: ast.Call, attribute: str) -> bool:
             and isinstance(call.func.value, ast.Attribute) and call.func.value.attr.endswith("database"))
 
 
+# Helpers that open one unit under the name they are given last.
+NAMING_HELPERS = {"reads", "writes", "writing", "_reads", "_reading"}
+
+
+def helper_unit(call: ast.Call) -> bool:
+    """Whether the call opens a unit through one of those helpers."""
+    return (call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", None)) in NAMING_HELPERS
+
+
 def unnamed(call: ast.Call) -> bool:
     """Whether this is a unit call the log would put in the ``unlabelled`` bucket."""
     if database_attribute(call, "read"):
@@ -103,7 +112,7 @@ BACKGROUND = {
     "app/qorqut/agents/attention_delivery.py": {"send_due"},
     "app/qorqut/agents/activity.py": {"sample"},
     "app/qorqut/extension_hooks.py": {"send_due"},
-    "app/qorqut/overseer/retention_drain.py": {"step", "_event", "_native", "ref", "_task"},
+    "app/qorqut/overseer/retention_drain.py": {"step", "_event", "_native", "_signoff", "_task"},
     "app/qorqut/background/learnings.py": {"snapshots", "run"},
     "app/qorqut/background/repository.py": {"repository_status"},
     "app/qorqut/experience/runs.py": {"kickoff"},
@@ -161,6 +170,11 @@ class BackgroundUnitLabelTest(unittest.TestCase):
                         covered += 1
                         if operation(inner) is None:
                             unlabelled.append(f"{relative}:{inner.lineno} {inner.func.attr} without operation")
+                    elif isinstance(inner, ast.Call) and helper_unit(inner):
+                        covered += 1
+                        name = inner.args[-1] if inner.args else None
+                        if not (isinstance(name, ast.JoinedStr) or isinstance(name, ast.Constant) and isinstance(name.value, str)):
+                            unlabelled.append(f"{relative}:{inner.lineno} {ast.unparse(inner.func)} without a name")
             # A renamed function would otherwise drop out of this test without a word.
             missing.extend(f"{relative}:{name}" for name in sorted(functions - found))
         self.assertEqual(missing, [], "these functions are no longer there to be read")

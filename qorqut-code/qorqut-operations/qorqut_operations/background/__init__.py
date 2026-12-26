@@ -1,13 +1,3 @@
-"""Registered-program scheduling, authority and serial job execution.
-
-The host registers concrete programs (models, providers, repository status, ...) in a ``ProgramRegistry`` and
-freezes it before serving; everything here is the generic machinery that runs them under their worker principals."""
-
-from .authority import BACKGROUND_REQUIRED_TABLES, BackgroundAuthority, storage_contribution
+from .authority import BackgroundAuthority, storage_contribution
 from .programs import Program, ProgramPending, ProgramRegistry, ProgramResult
-from .schedule import RoutineError, matches, next_slot, parse_cron, prev_slot
-from .service import BackgroundService, JobControl
-
-__all__ = ["BACKGROUND_REQUIRED_TABLES", "BackgroundAuthority", "BackgroundService", "JobControl", "Program", "ProgramPending",
-           "ProgramRegistry", "ProgramResult", "RoutineError", "matches", "next_slot",
-           "parse_cron", "prev_slot", "storage_contribution"]
+from .service import BackgroundService

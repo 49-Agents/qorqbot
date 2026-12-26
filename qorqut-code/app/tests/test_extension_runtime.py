@@ -53,10 +53,10 @@ def stop_runtime(runtime):
         layers = (getattr(runtime, "agentic_layer", None),
                   getattr(getattr(runtime, "agentic_view", None), "layer", None))
         for layer in {id(layer): layer for layer in layers if layer is not None}.values():
-            store = getattr(getattr(layer, "_ctx", None), "store", None)
-            connection = getattr(store, "_version_conn", None)
-            if store is not None:
-                store._version_conn = None
+            watch = getattr(getattr(getattr(layer, "_ctx", None), "store", None), "_watch", None)
+            connection = getattr(watch, "conn", None)
+            if watch is not None:
+                watch.conn = None
             if connection is not None:
                 connection.close()
 

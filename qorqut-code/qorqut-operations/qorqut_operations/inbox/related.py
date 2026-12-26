@@ -1,51 +1,16 @@
-"""Related-work subscriptions: following a group Task together with the work directly related to it.
+from qorqut_operations.tasks.relocation import WORKFLOW_ROLES
 
-``inbox_subscribe`` on a Task with ``include_related`` follows the Task itself (the discussion's sticky follow) and also
-keeps an ``inbox_subscriptions`` row, which makes the subscriber an optional recipient of events about the items directly
-related to that group Task: its child Tasks (``parent_id``) and the items it shares a relationship with, in either
-direction. It is one hop and never recursive (a child's children, or a related item's links, are not followed), it
-includes links added later because the relationship is read when the event is made, and it never makes a delivery
-required or grants access: reads recheck the subscriber's current authorization. The Task's follow stays authoritative, so
-unfollowing the Task also stops its related-work events until it is followed again. Dependency and assignment edges are
-not group membership and are not related work."""
-
-from __future__ import annotations
-
-# Edges that are dependency or responsibility, not membership of a group.
-EXCLUDED_ROLES = ("assigned_to", "blocked_by")
-
-
-def related(uow, project_id, group_id: str, item_type: str, identity: str) -> bool:
-    """Whether ``identity`` is directly related work of the group Task ``group_id`` (child, or linked either way)."""
-    if group_id == identity and item_type == "task":
-        return False
-    if item_type == "task" and uow.connection.execute(
-            "SELECT 1 FROM tasks WHERE project_id IS ? AND id=? AND parent_id=?", (project_id, identity, group_id)).fetchone():
-        return True
-    return uow.connection.execute(
-        "SELECT 1 FROM relationships WHERE project_id IS ? AND role NOT IN (" + ",".join("?" for _ in EXCLUDED_ROLES) + ") AND "
-        "((from_type='task' AND from_id=? AND to_type=? AND to_id=?) OR (to_type='task' AND to_id=? AND from_type=? AND from_id=?)) LIMIT 1",
-        (project_id, *EXCLUDED_ROLES, group_id, item_type, identity, group_id, item_type, identity)).fetchone() is not None
-
-
-def following(uow, project_id, agent_id: str, group_id: str) -> bool:
-    return uow.connection.execute(
-        "SELECT 1 FROM thread_follows WHERE project_id IS ? AND item_type='task' AND item_id=? AND principal_id=? AND following=1",
-        (project_id, group_id, agent_id)).fetchone() is not None
-
-
-def routed(uow, subscription, item_type: str, identity: str) -> bool:
-    """Whether the related-work ``subscription`` of a group Task covers the event about ``identity``."""
-    project_id, group_id = subscription["project_id"], subscription["source_id"]
-    return (bool(subscription["include_related"]) and following(uow, project_id, subscription["agent_id"], group_id)
-            and related(uow, project_id, group_id, item_type, identity))
+# One step only: the children of the Task and what it shares an edge with, now or later. A workflow edge makes no group, and
+# without the follow of the Task itself its subscription counts for nothing.
+_SUBSCRIBERS = f"""SELECT s.agent_id FROM inbox_subscriptions s JOIN thread_follows f ON f.project_id IS s.project_id
+AND f.item_type='task' AND f.item_id=s.source_id AND f.principal_id=s.agent_id AND f.following=1
+WHERE s.project_id IS :project AND s.source_type='tasks' AND s.include_related=1 AND NOT (:type='task' AND s.source_id=:id) AND (
+:type='task' AND EXISTS (SELECT 1 FROM tasks t WHERE t.project_id IS :project AND t.id=:id AND t.parent_id=s.source_id)
+OR EXISTS (SELECT 1 FROM relationships r WHERE r.project_id IS :project AND r.role NOT IN {tuple(sorted(WORKFLOW_ROLES))} AND (
+r.from_type='task' AND r.from_id=s.source_id AND r.to_type=:type AND r.to_id=:id
+OR r.to_type='task' AND r.to_id=s.source_id AND r.from_type=:type AND r.from_id=:id)))"""
 
 
 def subscribers(uow, project_id, item_type: str, identity: str) -> set[str]:
-    """The agents whose related-work subscription to a group Task covers ``identity``."""
-    return {row["agent_id"] for row in uow.connection.execute(
-        "SELECT * FROM inbox_subscriptions WHERE project_id IS ? AND source_type='tasks' AND include_related=1", (project_id,))
-        if routed(uow, row, item_type, identity)}
-
-
-__all__ = ["EXCLUDED_ROLES", "following", "related", "routed", "subscribers"]
+    """The agents that follow a group Task with its related work, to which the item belongs. This gives no right to read it."""
+    return {agent for agent, in uow.connection.execute(_SUBSCRIBERS, {"project": project_id, "type": item_type, "id": identity})}

@@ -1,51 +1,24 @@
-"""Owner comments can join project Task discussions.
-
-Other shared discussion writes still require the private owner channel.
-Formal decisions retain their separate authorization and decision paths.
-"""
-
 from qorqut_operations.contracts import DomainError
-
-CHANNEL = "owner_ordubashy"
-PRIVATE_OPERATION = "owner_conversation_send"
-MESSAGE = ("Owner comments belong to the private conversation with Ordubashy; "
-           "use owner_conversation_send")
 
 
 def installation_owner_id(uow):
-    """The registered installation owner principal, or None before registration."""
-    row = uow.repository("installation").get("service")
-    return row["owner_principal_id"] if row else None
+    installation = uow.repository("installation").get("service")
+    return installation and installation["owner_principal_id"]
 
 
 def is_installation_owner(ctx, uow):
-    """True only for the human principal registered as the installation owner.
-
-    Agents, system/worker principals, and humans who are merely project owners
-    or teammates keep their existing team writes.
-    """
-    if ctx.principal_kind != "human":
-        return False
-    owner = installation_owner_id(uow)
-    return owner is not None and owner == ctx.principal_id
+    return ctx.principal_kind == "human" and installation_owner_id(uow) == ctx.principal_id
 
 
 def channel_required(operation=None):
-    """The contract's shared-channel refusal for an installation-owner comment.
-
-    `operation` names the refused team write, so a client can keep the right
-    draft while switching channels; `operation` in the payload stays the private
-    operation to use instead.
-    """
-    details = {"channel": CHANNEL, "operation": PRIVATE_OPERATION}
+    details = {"channel": "owner_ordubashy", "operation": "owner_conversation_send"}
     if operation:
         details["refused_operation"] = operation
-    return DomainError("channel_required", MESSAGE, details=details)
+    return DomainError("channel_required", "Owner comments belong to the private conversation with Ordubashy; "
+                       "use owner_conversation_send", details=details)
 
 
 def reject_owner_team_write(ctx, uow, operation):
-    """Refuse `operation`'s shared-channel write when the actor is the owner."""
-    if ctx.project_id and operation in {'tasks_comment', 'focus_reply'}:
-        return  # Project Task discussion (parent Tasks included) is also open to the owner.
-    if is_installation_owner(ctx, uow):
+    # The owner may still join the discussion of a project's Tasks.
+    if not (ctx.project_id and operation in ("tasks_comment", "focus_reply")) and is_installation_owner(ctx, uow):
         raise channel_required(operation)

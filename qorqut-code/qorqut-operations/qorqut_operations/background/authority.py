@@ -1,23 +1,20 @@
-"""A declared job consequence is authority-bound data, not a worker label."""
-
 from uuid import UUID, uuid5
 
 from qorqut_operations.contracts import DomainError, canonical_hash
-from qorqut_operations.policy import WorkerProfile
+from qorqut_operations.policy.resolver import WorkerProfile
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.storage.assembly import StorageContribution
 
-# Host tables the exact-output validation reads (``documents``: automatic work may not change mandatory instructions).
-BACKGROUND_REQUIRED_TABLES = frozenset({"documents"})
+MANDATORY_DOCUMENTS = frozenset({"pillar", "shared_instruction", "shared_instructions", "mandatory_brief", "agent_instructions"})
 
 
 def storage_contribution() -> StorageContribution:
-    """The program authority's storage requirements, for the host's assembly. The engine owns ``jobs``,
-    ``routines``, ``routine_runs`` and ``routine_slots``; ``documents`` is a host table."""
-    return StorageContribution("background", required_tables=BACKGROUND_REQUIRED_TABLES)
+    return StorageContribution("background", required_tables=frozenset({"documents"}))
 
 
 class BackgroundAuthority:
+    """Each program works as its own ``system`` principal, whose id follows from the installation and the program."""
+
     def __init__(self, database, programs):
         self.database, self.programs = database, programs
         programs.bind_authority(self)
@@ -34,33 +31,30 @@ class BackgroundAuthority:
         return str(uuid5(UUID(self.installation(uow)), "program:" + program_id))
 
     def register_workers(self, uow, *, reactivate=()):
-        """Create the missing worker of every program. A worker that exists stays as it is, an inactive one included, except
-        the worker of a program named in ``reactivate``, which is made active again (its extension was connected again)."""
         return [self.register_worker(program.id, uow, reactivate=program.id in reactivate) for program in self.programs]
 
     def register_worker(self, program_id, uow, *, reactivate=False):
-        """Create the worker of one program when it is missing; an inactive one is made active again only on request."""
+        """Adds the missing worker of a program. One that was retired stays so unless ``reactivate``."""
         uow.require_write()
-        identity = self.worker_id(program_id, uow)
-        actor = uow.repository("principals").get(identity)
+        identity, principals = self.worker_id(program_id, uow), uow.repository("principals")
+        actor = principals.get(identity)
         if actor is None:
-            uow.repository("principals").insert({"id": identity, "kind": "system", "display_name": program_id + " worker"})
+            principals.insert({"id": identity, "kind": "system", "display_name": program_id + " worker"})
         elif actor["kind"] != "system":
             raise DomainError("invalid_principal", "Program principal identity is occupied")
-        elif not actor["active"] and reactivate:
-            uow.repository("principals").update(identity, {"active": 1}, expected_revision=actor["revision"])
+        elif reactivate and not actor["active"]:
+            principals.update(identity, {"active": 1}, expected_revision=actor["revision"])
         return identity
 
     def retire_worker(self, program_id, uow):
-        """Set the worker of one program inactive, so it runs nothing and nothing is proposed for it. The principal stays:
-        jobs and approvals it ran refer to it. Whether a worker was active and is now inactive."""
+        """Whether the worker was active until now. The principal stays: jobs and approvals refer to it."""
         uow.require_write()
-        identity = self.worker_id(program_id, uow)
-        actor = uow.repository("principals").get(identity)
-        if actor is None or actor["kind"] != "system" or not actor["active"]:
-            return False
-        uow.repository("principals").update(identity, {"active": 0}, expected_revision=actor["revision"])
-        return True
+        identity, principals = self.worker_id(program_id, uow), uow.repository("principals")
+        actor = principals.get(identity)
+        active = bool(actor and actor["kind"] == "system" and actor["active"])
+        if active:
+            principals.update(identity, {"active": 0}, expected_revision=actor["revision"])
+        return active
 
     @staticmethod
     def require_worker(principal_id, project_id, uow):
@@ -71,25 +65,25 @@ class BackgroundAuthority:
             raise DomainError("forbidden", "Worker cannot act in a project that is missing or archived")
 
     def worker_profiles(self, principal_id, uow):
-        for program in self.programs:
-            if self.worker_id(program.id, uow) == principal_id:
-                self.require_worker(principal_id, None, uow)
-                projects = active_project_ids(uow.connection)
-                revision = int(program.definition["digest"][:15], 16) + 1
-                return WorkerProfile(program.permissions, projects, frozenset(program.global_capabilities), revision)
-        return None
+        program = next((program for program in self.programs if self.worker_id(program.id, uow) == principal_id), None)
+        if program is None:
+            return None
+        self.require_worker(principal_id, None, uow)
+        return WorkerProfile(program.permissions, active_project_ids(uow.connection), program.global_capabilities,
+                             int(program.definition["digest"][:15], 16) + 1)
 
     def _job(self, context, uow):
-        if context.principal_kind != "system" or context.source != "worker" or context.job_id is None:
+        """The job, program and frozen outputs that a worker's context truly stands for."""
+        if (context.principal_kind, context.source) != ("system", "worker") or context.job_id is None:
             raise DomainError("forbidden", "Declared outputs require an internal job context")
         row = uow.repository("jobs", project_id=context.project_id).get(context.job_id, required=True)
         program = self.programs.require(row["kind"])
         self.require_worker(context.principal_id, context.project_id, uow)
-        if (row["principal_id"] != context.principal_id or context.principal_id != self.worker_id(program.id, uow)
+        if (not row["principal_id"] == context.principal_id == self.worker_id(program.id, uow)
                 or row["initiated_by_principal_id"] != context.initiated_by_principal_id
                 or row["definition_ref_json"].get("digest") != program.definition["digest"]):
             raise DomainError("policy_denied", "Job identity or frozen program definition changed")
-        if row["state"] not in {"running", "applying", "waiting_signoff", "succeeded", "failed"}:
+        if row["state"] not in ("running", "applying", "waiting_signoff", "succeeded", "failed"):
             raise DomainError("policy_denied", "Job is not authorized to apply outputs")
         result = row["result_json"] or {}
         outputs = result.get("outputs", [])
@@ -101,23 +95,17 @@ class BackgroundAuthority:
         if context.job_id is None:
             return None
         row, program, outputs = self._job(context, uow)
-        if descriptor.name in program.discretionary:
-            return None
-        if not outputs or descriptor.name not in program.permissions:
-            return None
-        if not any(output["operation"] in program.outputs for output in outputs):
+        if (descriptor.name in program.discretionary or descriptor.name not in program.permissions
+                or not any(output["operation"] in program.outputs for output in outputs)):
             return None
         for target in targets:
             resource = getattr(target, "resource", target)
-            # An action's project membership is part of the canonical action record it
-            # belongs to, so declaring action_logs covers it without changing frozen digests.
-            membership = resource.resource_type == "action_projects" and "action_logs" in program.resource_types
-            # Tags are installation-wide labels, including on project-owned outputs.
-            # The program must still declare tags; item_tags and every other resource
-            # retain the job's project boundary. Keep frozen definitions unchanged.
-            shared_tag = resource.resource_type == "tags" and resource.project_id is None
-            if ((resource.project_id != row["project_id"] and not shared_tag)
-                    or (resource.resource_type not in program.resource_types and not membership)):
+            # Tags belong to the whole installation, and an Action's projects to the Action itself. Neither can be added to the
+            # definitions, whose digests are frozen in stored jobs.
+            shared = resource.resource_type == "tags" and resource.project_id is None
+            declared = "action_logs" if resource.resource_type == "action_projects" else resource.resource_type
+            if (not {declared, resource.resource_type} & {*program.resource_types}
+                    or resource.project_id != row["project_id"] and not shared):
                 raise DomainError("forbidden", "Job output exceeds its declared resource kinds or project")
         return {"job_id": row["id"], "definition_digest": program.definition["digest"]}
 
@@ -129,19 +117,19 @@ class BackgroundAuthority:
             return
         if descriptor.name not in program.outputs:
             raise DomainError("forbidden", "Program cannot originate this project operation")
-        matches = [output for output in outputs if output["operation"] == descriptor.name
-                   and canonical_hash(output["arguments"]) == canonical_hash(plan.arguments)]
-        if not matches:
+        digest = canonical_hash(plan.arguments)
+        options = [output.get("options", {}) for output in outputs
+                   if output["operation"] == descriptor.name and canonical_hash(output["arguments"]) == digest]
+        if not options:
             raise DomainError("invalid_plan", "Prepared arguments differ from the exact frozen job output")
-        if any("expected_revision" in output.get("options", {}) for output in matches):
-            source_id = next((plan.arguments[key] for key in ("document_id", "upload_id") if key in plan.arguments), None)
-            revisions = {target.revision for target in plan.expected_targets if target.resource.resource_id == source_id
-                and target.resource.resource_type == "documents"}
-            if not any(output.get("options", {}).get("expected_revision") in revisions for output in matches):
+        if any("expected_revision" in given for given in options):
+            source = plan.arguments.get("document_id", plan.arguments.get("upload_id"))
+            revisions = {target.revision for target in plan.expected_targets
+                         if (target.resource.resource_type, target.resource.resource_id) == ("documents", source)}
+            if not any(given.get("expected_revision") in revisions for given in options):
                 raise DomainError("invalid_plan", "Prepared source revision differs from the frozen job output")
         self.verify_consequence(context, descriptor, plan.expected_targets, uow)
-        for change in plan.changes:
-            if change.resource.resource_type == "documents":
-                document = uow.repository("documents", project_id=change.resource.project_id).get(change.resource.resource_id)
-                if document and document["kind"] in {"pillar", "shared_instruction", "shared_instructions", "mandatory_brief", "agent_instructions"}:
-                    raise DomainError("forbidden", "Automatic context work cannot change mandatory instructions")
+        for resource in (change.resource for change in plan.changes if change.resource.resource_type == "documents"):
+            document = uow.repository("documents", project_id=resource.project_id).get(resource.resource_id)
+            if document and document["kind"] in MANDATORY_DOCUMENTS:
+                raise DomainError("forbidden", "Automatic context work cannot change mandatory instructions")

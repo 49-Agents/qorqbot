@@ -16,7 +16,7 @@ from qorqut.domains.settings_tools import SettingsTools
 
 from private_thread_runtime import build_runtime
 
-COUNTED = ("ensure_writes_open", "current_context", "_scope_plan", "_decisions", "check_targets")
+COUNTED = ("ensure_writes_open", "current_context", "_check_scope", "_decisions", "check_targets")
 
 
 class Units:

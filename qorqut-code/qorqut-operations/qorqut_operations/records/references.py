@@ -1,69 +1,40 @@
-"""Complete a record reference that names no project.
-
-Record ids are unique across the installation, so a reference that names an existing record by its type and id needs no
-``project_id``. ``References`` is the ``complete_references`` step of an operation whose arguments hold such references
-(see ``Application._locate``). It runs before namespace resolution, authorization, the input hash and the plan, so the
-arguments it returns are the call's own in every respect: what an operation checks, stores and compares is always the
-full reference.
-
-* a reference that carries the project key (a project id, or ``null`` for Global) is left exactly as given: the
-  operation's own checks answer a project that does not hold the record;
-* a reference without the key gets the project that holds the record, when that project is active, in the caller's
-  reach and one where the caller may use the kind's read operation: the caller could have named that project itself. An
-  owner session is completed only with the project it is bound to;
-* in any other case (an unknown id, a record in Global, a project out of reach or archived, a kind that is not looked
-  up) the reference gets ``null``, the Global scope, or stays without the key where the operation reads a missing key
-  its own way (``absent="keep"``). Nothing says where a record is or whether it exists.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from operator import is_not
 from typing import Callable
 
-from qorqut_operations.contracts import DomainError, plain
-from qorqut_operations.records.locate import ScopeReach
-from qorqut_operations.records.vocabulary import document_type
-
-# A project reference names itself: its id is its project.
-PROJECT = "project"
+from qorqut_operations.contracts import DomainError
+from .locate import ScopeReach
+from .vocabulary import DOCUMENT_READS, document_type
 
 
 @dataclass(frozen=True)
 class Kind:
-    """Where one kind of record keeps its id and its project, and the read operation whose authority decides where a
-    caller may read it: its name, or ``read_operation(ctx, uow, row)`` where the stored row picks it (``None`` when the
-    row is no record of this kind for this caller). ``visible(ctx, uow, identity, project_id)`` is a further check of
-    the one record (a Signoff's visibility); ``scope_stated`` says the read operation takes its scope from a ``scope``
-    argument."""
     table: str
+    # Its name, or (ctx, uow, row) -> the name, or None when the row is no record of this kind to the caller.
     read_operation: str | Callable
     scope_column: str = "project_id"
     scope_stated: bool = True
-    visible: Callable | None = None
+    visible: Callable | None = None  # (ctx, uow, identity, project_id)
 
     def reads(self, ctx, uow, row):
         return self.read_operation(ctx, uow, row) if callable(self.read_operation) else self.read_operation
 
 
 def _linked(ctx, uow, identity, project_id):
-    """A caller that selects a project reads the Actions linked to it."""
     return uow.connection.execute("SELECT 1 FROM action_projects WHERE action_id=? AND project_id=?",
                                   (identity, project_id)).fetchone() is not None
 
 
-def _document(kind):
-    """A Context document as an item of one type (``person``, ``topic`` or ``material``). Its stored kind picks the read
-    operation; the journal kinds are the owner's alone and working memory is no item."""
-    def read_operation(ctx, uow, row):
-        from qorqut_operations.documents.journal_access import JOURNAL_KINDS, is_owner
-        from qorqut_operations.records.resources import DOCUMENT_READS
-        stored = row["kind"]
-        if document_type(row) != kind or stored == "working_memory" or (stored in JOURNAL_KINDS and not is_owner(ctx, uow)):
-            return None
-        return DOCUMENT_READS.get(stored, "context_get")
-    return Kind("documents", read_operation, scope_stated=False)
+def _document_read(kind, ctx, uow, row):
+    from qorqut_operations.documents.journal_access import JOURNAL_KINDS, is_owner
+    stored = row["kind"]
+    if document_type(row) != kind or stored == "working_memory" or stored in JOURNAL_KINDS and not is_owner(ctx, uow):
+        return None
+    return DOCUMENT_READS.get(stored, "context_get")
 
 
 KINDS = {
@@ -73,115 +44,89 @@ KINDS = {
     "action": Kind("action_logs", "actions_get", visible=_linked),
     "routine": Kind("routines", "schedules_get"),
     "entity": Kind("context_entities", "context_items_get"),
-    "person": _document("person"),
-    "topic": _document("topic"),
-    "material": _document("material"),
+    **{kind: Kind("documents", partial(_document_read, kind), scope_stated=False) for kind in ("person", "topic", "material")},
 }
 
 
 @dataclass(frozen=True)
 class Ref:
-    """One place in the arguments that holds a reference, or a list of them.
-
-    ``path`` is the keys that lead to it; ``"*"`` steps through every element of a list. ``kind`` fixes the record kind
-    when the reference has no ``type`` of its own. ``absent`` is what a reference gets when no project is found for it:
-    ``"global"`` writes ``null``, ``"keep"`` leaves it without the key."""
-    path: tuple
-    kind: str | None = None
+    path: tuple  # the keys down to the reference; "*" is every element of a list
+    kind: str | None = None  # None: the reference states its own under ``type_key``
     id_key: str = "id"
     project_key: str = "project_id"
     type_key: str = "type"
-    absent: str = "global"
+    absent: str = "global"  # without a project found: "global" writes null, "keep" leaves the key out
 
     def __post_init__(self):
         if self.absent not in ("global", "keep"):
             raise ValueError("Unknown completion of a reference without a project")
 
 
-def _each(value, path):
-    """Every mapping at ``path`` under ``value``."""
+def rewritten(value, path, change):
+    """``value`` with ``change`` applied to each mapping at the ``Ref`` path. Nothing changes in place, and a part without a
+    change stays the same object."""
     if not path:
-        if isinstance(value, Mapping):
-            yield value
-        return
+        return change(value) if isinstance(value, Mapping) else value
     head, rest = path[0], path[1:]
     if head == "*":
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            for item in value:
-                yield from _each(item, rest)
-    elif isinstance(value, Mapping) and head in value:
-        yield from _each(value[head], rest)
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            return value
+        items = [rewritten(item, rest, change) for item in value]
+        return items if any(map(is_not, items, value)) else value
+    if not isinstance(value, Mapping) or head not in value:
+        return value
+    item = rewritten(value[head], rest, change)
+    return value if item is value[head] else {**value, head: item}
 
 
 def _bound(application, ctx, uow):
-    """``(bound, project_id)``: whether the caller is tied to one scope (an owner session to its project), and that scope's
-    project."""
-    if ctx.owner_session_project_id is not None:
-        return True, ctx.owner_session_project_id
-    return False, None
+    """Whether the caller is tied to one scope, as an owner session is to its project, and the project."""
+    return ctx.owner_session_project_id is not None, ctx.owner_session_project_id
 
 
 class References:
-    """The ``complete_references`` step of an operation: ``(application, ctx, arguments, uow) -> arguments``."""
+    """The ``complete_references`` of an operation: a reference without its project key gets the project that holds the record,
+    if the caller could have named that project. It never tells why it found none."""
 
     def __init__(self, *refs, kinds=None):
-        self.refs = tuple(refs)
+        self.refs = refs
         self.kinds = dict(KINDS if kinds is None else kinds)
 
     def __call__(self, application, ctx, arguments, uow):
-        """The arguments with every reference that named no project completed; the same object when none needed it."""
-        if not any(ref.project_key not in holder for ref in self.refs for holder in _each(arguments, ref.path)):
-            return arguments
-        completed, reaches = plain(arguments), {}
+        reaches = {}
         for ref in self.refs:
-            for holder in _each(completed, ref.path):
+            def complete(holder):
                 if ref.project_key in holder:
-                    continue
-                kind = ref.kind or holder.get(ref.type_key)
-                project = self.project_of(application, ctx, uow, kind, holder.get(ref.id_key), reaches)
-                if project is not None or ref.absent == "global":
-                    holder[ref.project_key] = project
-        return completed
+                    return holder
+                project = self.project_of(application, ctx, uow, ref.kind or holder.get(ref.type_key), holder.get(ref.id_key), reaches)
+                return holder if project is None and ref.absent == "keep" else {**holder, ref.project_key: project}
+            arguments = rewritten(arguments, ref.path, complete)
+        return arguments
 
     def project_of(self, application, ctx, uow, kind, identity, reaches=None):
-        """The project that holds the record of this kind and id, when the caller could have named it itself; else ``None``."""
+        """``reaches`` keeps the ``ScopeReach`` of each read operation between the calls for one request."""
         if not isinstance(kind, str) or not isinstance(identity, str):
             return None
-        known = self.kinds.get(kind)
-        operation = None
-        if kind == PROJECT:
+        known, project, operation = self.kinds.get(kind), None, None
+        if kind == "project":
             project = identity
-        elif known is None:
-            return None
-        else:
+        elif known is not None:
             row = uow.connection.execute(f"SELECT * FROM {known.table} WHERE id=?", (identity,)).fetchone()
-            project = row[known.scope_column] if row else None
-            operation = known.reads(ctx, uow, row) if project is not None else None
-            if operation is None:
-                return None
-        if project is None:
-            return None
+            if row is not None and row[known.scope_column] is not None:
+                operation = known.reads(ctx, uow, row)
+                project = operation and row[known.scope_column]
         bound, only = _bound(application, ctx, uow)
-        if bound and project != only:
+        if project is None or bound and project != only:
             return None
         reaches = {} if reaches is None else reaches
         if operation not in reaches:
             reaches[operation] = ScopeReach(application, ctx, uow, operation)
-        reach = reaches[operation]
-        if project not in reach.names:
+        if project not in reaches[operation].names:
             return None
         if known is None:
             return project
         try:
-            readable = reach.can_read(project, known.scope_stated)
-        except DomainError:
-            # The kind's read operation is not installed here: nothing decides the caller may read it.
+            readable = reaches[operation].can_read(project, known.scope_stated)
+        except DomainError:  # the read operation is not installed
             return None
-        if not readable:
-            return None
-        if known.visible is not None and not known.visible(ctx, uow, identity, project):
-            return None
-        return project
-
-
-__all__ = ["KINDS", "Kind", "PROJECT", "Ref", "References"]
+        return project if readable and (known.visible is None or known.visible(ctx, uow, identity, project)) else None

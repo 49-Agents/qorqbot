@@ -1,135 +1,99 @@
-"""Owner-only reads of shared document history and project activity.
-
-Scope always comes from the selected project/Global context, never from a namespace in the request. Each source is first
-resolved through its owning domain's own access rules; only then is shared history read. A host passes the resolvers of the
-sources it owns and the kinds whose history is private to their own reader, so the readers here know neither. The shared
-Context's history is its published Git graph and is read with ``context_object`` and ``context_changes``, not here."""
-
 from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
-
 from qorqut_docs_versioning import HistoryStore, NotFound
 
-from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
+from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.team_channel import is_installation_owner
 from .text import namespace
 
-VERSION = {"type": "integer", "minimum": 1}
-LIMIT = {"type": "integer", "minimum": 1, "maximum": 200}
+NUMBER = {"type": "integer", "minimum": 1}
+LIMIT = {**NUMBER, "maximum": 200}
+VERSION = ("content_sha256", "author_id", "created_at", "reason", "restored_from_version")
+EVENT = ("sequence", "event_id", "kind", "actor_id", "summary", "subject_type", "subject_id", "data", "occurred_at", "recorded_at")
 
 
-def version_item(value, *, content):
-    item = {"history_version": value.version, "content_sha256": value.content_sha256, "author_id": value.author_id,
-            "created_at": value.created_at, "reason": value.reason,
-            "restored_from_version": value.restored_from_version}
-    if content:
-        item["content"] = value.content
-    return item
+def _view(value, names):
+    return {name: getattr(value, name) for name in names}
 
 
-def event_item(value):
-    return {"sequence": value.sequence, "event_id": value.event_id, "kind": value.kind, "actor_id": value.actor_id,
-            "summary": value.summary, "subject_type": value.subject_type, "subject_id": value.subject_id,
-            "data": value.data, "occurred_at": value.occurred_at, "recorded_at": value.recorded_at}
-
-
-def selection(args):
-    """Exactly one of: one version, a from/to diff, or metadata pagination (the default)."""
-    version = "version" in args
-    diff = "from_version" in args or "to_version" in args
-    page = "before_version" in args or "limit" in args
-    if version + diff + page > 1:
-        raise DomainError("validation_error", "Choose one of version, from_version/to_version, or before_version/limit")
-    if diff and not ("from_version" in args and "to_version" in args):
-        raise DomainError("validation_error", "A diff needs both from_version and to_version")
-    return "version" if version else "diff" if diff else "page"
+def _version(value, *more):
+    return {"history_version": value.version, **_view(value, (*VERSION, *more))}
 
 
 class DocumentHistory:
-    """``store`` is the document store whose access rules resolve a ``document`` source. ``source_resolvers`` maps each further
-    source kind, in its public enum order after ``document``, to ``resolver(ctx, source_id, uow) -> (namespace, history
-    document ID, current revision)``. ``private_kinds`` maps a document kind whose history another reader serves to the message
-    that points to that reader."""
+    """``store`` is the document store. ``source_resolvers`` maps each further source kind to ``resolver(ctx, source_id, uow)``, which
+    checks the caller and returns the history namespace, the history document id and the current revision. ``private_kinds`` maps the
+    document kinds that have a reader of their own to the message that names it."""
 
     def __init__(self, store, *, source_resolvers, private_kinds):
         resolvers, private = dict(source_resolvers), dict(private_kinds)
-        if "document" in resolvers or any(not callable(resolver) for resolver in resolvers.values()):
+        if "document" in resolvers or not all(map(callable, resolvers.values())):
             raise TypeError("Further history sources are callable resolvers; the document source is built in")
-        if any(not isinstance(kind, str) or not isinstance(message, str) for kind, message in private.items()):
+        if not all(isinstance(text, str) for pair in private.items() for text in pair):
             raise TypeError("A private kind maps to the message naming its own reader")
         self.store, self.resolvers, self.private_kinds = store, resolvers, private
         self.source_kinds = ("document", *resolvers)
 
     def register(self, registry):
-        common = dict(effect_kind="read", supports_signoff=False, owner_only=True, exposure=frozenset({"dashboard"}))
-        registry.register(OperationDescriptor("document_history_get",
-            schema({"source_kind": {"enum": list(self.source_kinds)},
-                    "source_id": {"type": "string", "minLength": 1, "maxLength": 600},
-                    "version": VERSION, "from_version": VERSION, "to_version": VERSION,
-                    "before_version": VERSION, "limit": LIMIT}, ("source_kind", "source_id")),
-            scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context",
-            resolve_namespace=lambda c, _a: "project:" + c.project_id if c.project_id else "global",
-            description=instruction_text('reads-owner-shared-content-history-of-one-document-in'),
-            read=self.get, **common))
-        registry.register(OperationDescriptor("project_history_list",
-            schema({"source": {"enum": ["core"]}, "before_sequence": VERSION, "limit": LIMIT}),
-            scope_kinds=frozenset({"project"}), resolve_namespace=lambda c, _a: "project:" + c.project_id,
-            description=instruction_text('reads-owner-the-selected-project-s-recorded-activity-facts'),
-            read=self.events, **common))
+        for name, properties, required, description, read, fields in (
+                ("document_history_get", {
+                    "source_kind": {"enum": [*self.source_kinds]}, "source_id": {"type": "string", "minLength": 1, "maxLength": 600},
+                    "version": NUMBER, "from_version": NUMBER, "to_version": NUMBER, "before_version": NUMBER, "limit": LIMIT},
+                 ("source_kind", "source_id"), instruction_text("reads-owner-shared-content-history-of-one-document-in"), self.get,
+                 {"scope_kinds": frozenset({"project", "global"}), "global_capability": "read_global_context"}),
+                ("project_history_list", {"source": {"enum": ["core"]}, "before_sequence": NUMBER, "limit": LIMIT}, (),
+                 instruction_text("reads-owner-the-selected-project-s-recorded-activity-facts"), self.events, {})):
+            registry.register(OperationDescriptor(
+                name, schema(properties, required), effect_kind="read", supports_signoff=False, owner_only=True,
+                exposure=frozenset({"dashboard"}), resolve_namespace=lambda ctx, args: namespace(ctx.project_id),
+                description=description, read=read, **fields))
         return self
 
     @staticmethod
     def owner(ctx, uow):
-        installation = uow.repository("installation").get("service")
-        if ctx.principal_kind != "human" or not installation or installation["owner_principal_id"] != ctx.principal_id:
+        if not is_installation_owner(ctx, uow):
             raise DomainError("forbidden", "Only the installation owner can read document history")
 
-    # document_history_get
-
     def get(self, ctx, args, options, uow):
+        """One version, the diff of two, or a page of versions without their content."""
         self.owner(ctx, uow)
-        mode = selection(args)
-        kind, source_id = args["source_kind"], args["source_id"]
-        space, document_id, revision = self._core_source(ctx, kind, source_id, uow)
+        given = args.keys()
+        diff = given & {"from_version", "to_version"}
+        if ("version" in given) + bool(diff) + bool(given & {"before_version", "limit"}) > 1:
+            raise DomainError("validation_error", "Choose one of version, from_version/to_version, or before_version/limit")
+        if len(diff) == 1:
+            raise DomainError("validation_error", "A diff needs both from_version and to_version")
+        space, document_id, revision = self._source(ctx, args["source_kind"], args["source_id"], uow)
         store = HistoryStore(uow.connection)
         try:
-            result = self._read(store, space, document_id, mode, args)
+            if "version" in given:
+                result = {"version": _version(store.get_document(space, document_id, version=args["version"]), "content")}
+            elif diff:
+                ends = {name: args[name] for name in ("from_version", "to_version")}
+                result = {**ends, "diff": store.diff_document(space, document_id, *ends.values())}
+            else:
+                page = store.list_versions(space, document_id, before_version=args.get("before_version"), limit=args.get("limit", 50))
+                result = {"versions": [_version(item) for item in page.versions], "next_before_version": page.next_before_version}
         except NotFound as exc:
             raise DomainError("not_found", "No recorded history for this document version") from exc
-        return {"source_kind": kind, "source_id": source_id, "current_revision": revision, **result}
+        return {"source_kind": args["source_kind"], "source_id": args["source_id"], "current_revision": revision,
+                "history_document_id": document_id, **result}
 
-    def _core_source(self, ctx, kind, source_id, uow):
-        """(namespace, history document ID, current domain revision) after the owning domain's own checks."""
-        if kind == "document":
-            saved = uow.connection.execute("SELECT kind FROM documents WHERE id=?", (source_id,)).fetchone()
-            if saved and saved["kind"] in self.private_kinds:
-                raise DomainError("forbidden", self.private_kinds[saved["kind"]])
-            row = self.store.get(ctx, source_id, uow)
-            return namespace(row["project_id"]), row["id"], row["revision"]
-        return self.resolvers[kind](ctx, source_id, uow)
-
-    @staticmethod
-    def _read(store, space, document_id, mode, args):
-        if mode == "version":
-            return {"history_document_id": document_id,
-                    "version": version_item(store.get_document(space, document_id, version=args["version"]), content=True)}
-        if mode == "diff":
-            return {"history_document_id": document_id, "from_version": args["from_version"],
-                    "to_version": args["to_version"],
-                    "diff": store.diff_document(space, document_id, args["from_version"], args["to_version"])}
-        page = store.list_versions(space, document_id, before_version=args.get("before_version"),
-                                   limit=args.get("limit", 50))
-        return {"history_document_id": document_id, "versions": [version_item(item, content=False) for item in page.versions],
-                "next_before_version": page.next_before_version}
-
-    # project_history_list
+    def _source(self, ctx, kind, source_id, uow):
+        if kind != "document":
+            return self.resolvers[kind](ctx, source_id, uow)
+        saved = uow.connection.execute("SELECT kind FROM documents WHERE id=?", (source_id,)).fetchone()
+        if saved and saved["kind"] in self.private_kinds:
+            raise DomainError("forbidden", self.private_kinds[saved["kind"]])
+        row = self.store.get(ctx, source_id, uow)
+        return namespace(row["project_id"]), row["id"], row["revision"]
 
     def events(self, ctx, args, options, uow):
         self.owner(ctx, uow)
-        source = args.get("source", "core")
         page = HistoryStore(uow.connection).list_events(ctx.project_id, before_sequence=args.get("before_sequence"),
                                                         limit=args.get("limit", 50))
-        return {"source": source, "events": [event_item(item) for item in page.events],
+        return {"source": args.get("source", "core"), "events": [_view(item, EVENT) for item in page.events],
                 "next_before_sequence": page.next_before_sequence}

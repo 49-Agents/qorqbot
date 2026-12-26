@@ -20,6 +20,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from qorqut_agentic import catalog as catalog_module
+from qorqut_agentic import catalog_api
 from qorqut_agentic import schemas as schemas_module
 from qorqut_agentic.catalog_api import CatalogReader
 from qorqut_agentic.catalog import load_catalog
@@ -204,7 +205,7 @@ class CatalogLoadCacheTest(LoadCacheCase):
             self.assertIn(key, catalog_module._CATALOGS)
             remembered = catalog_module._CATALOGS[key]
         self.assertEqual(len(remembered), 4)  # packages, entries, issues, revision — no source
-        self.assertEqual(remembered[3], revived.revision)
+        self.assertEqual(remembered["revision"], revived.revision)
 
     def test_the_cache_is_bounded_and_content_keyed(self):
         self.load()
@@ -354,13 +355,13 @@ class CacheSwitchTest(LoadCacheCase):
     def test_disable_switch_bypasses_catalog_reader_snapshot_cache(self):
         source = DiskSource(self.tree)
         reader = CatalogReader.__new__(CatalogReader)
-        reader._parsed_lock = threading.Lock()
-        reader._parsed_pid = os.getpid()
         catalog = self.load()
-        reader._parsed = (source.files, source.special, source.legacy_nonempty, catalog)
-        self.assertIs(catalog, reader._parsed_catalog(source))
-        with mock.patch.dict(os.environ, DISABLED):
-            self.assertIsNone(reader._parsed_catalog(source))
+        reader._parsed = (os.getpid(), (source.files, source.special, source.legacy_nonempty), catalog)
+        with mock.patch.object(catalog_api, "load_catalog") as parse:
+            self.assertIs(catalog.packages, reader._load_from(source).packages)
+            parse.assert_not_called()
+            with mock.patch.dict(os.environ, DISABLED):
+                self.assertIs(parse.return_value, reader._load_from(source))
 
 
 if __name__ == "__main__":

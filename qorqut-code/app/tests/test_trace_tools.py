@@ -283,8 +283,8 @@ class WiringTests(unittest.TestCase):
         import inspect
         from qorqut.service import runtime
         source = inspect.getsource(runtime)
-        self.assertIn('from qorqut.trace.tools import Trace', source)
-        self.assertLess(source.index('Experience(runtime).register()'), source.index('Trace(runtime).register()'))
+        self.assertIn('from qorqut.trace import indexer, tools', source)
+        self.assertLess(source.index('Experience(runtime).register()'), source.index('tools.Trace(runtime).register()'))
 
 
 if __name__ == '__main__':

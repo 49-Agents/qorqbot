@@ -1,137 +1,106 @@
-"""Complete a visible Signoff's unique id prefix before an operation is routed or hashed."""
+"""Completes the beginning of a Signoff id before an operation is routed or hashed. A stored id counts as it is written, and most are
+UUIDs; an imported one can be a word."""
+
 from dataclasses import replace
-import re
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.project_lifecycle import active_project_ids
+from qorqut_operations.records.locate import namespace
+from qorqut_operations.records.public_ids import is_internal
 from qorqut_operations.records.references import _bound
 
-# Any stored Signoff id is accepted as written (most are UUIDs; imported ones are words such as "pending"). A value
-# that is not an existing id completes as a unique prefix only when it reads as one: six or more hex characters,
-# hyphens at a UUID's positions. A public id is translated to the internal id before this runs.
-SIGNOFF_ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
-PREFIX = re.compile(r'^(?:[0-9a-f]{6,8}|[0-9a-f]{8}-[0-9a-f]{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{1,4}|'
-                    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1,4}|'
-                    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1,12})$')
-UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+SIGNOFF_ID = {"type": "string", "minLength": 1, "maxLength": 200}
+SHORTEST, LISTED = 6, 10
+BLANK = "00000000-0000-0000-0000-000000000000"
+# These ask for the right to ``signoffs_get`` too: the first always, the others when the call selects no scope.
+READERS = {"signoffs_notes_list", "signoffs_comment", "signoffs_source_link", "signoffs_source_unlink", "signoffs_input_answer_delegated"}
+LOCATED_READERS = {"signoffs_get", "signoffs_attention_set", "signoffs_input_cancel", "signoffs_reject"}
+OWN_QUESTION = "s.proposer_principal_id=? AND s.category='input_request' AND json_extract(s.preview_json,'$.input.kind')='question'"
+
+
+def _begins_id(text):
+    return len(text) >= SHORTEST and text[-1] != "-" and is_internal(text + BLANK[len(text):])
+
+
+def _unknown(options, ambiguous=False):
+    code, message = (("ambiguous_id", "Signoff id is ambiguous. Matching Signoffs:") if ambiguous else
+                     ("not_found", "Signoff does not exist in a scope you can reach. Recent Signoffs:"))
+    return DomainError(code, "\n".join([message, *options]), details={"options": options})
 
 
 def complete_signoff_id(operation, previous=None, *, timeline_filer=None):
-    """A complete_references hook; preserve the operation's ordinary routing after expanding the id."""
+    """A ``complete_references`` that runs ``previous`` first. ``timeline_filer(ctx, uow)`` admits a caller, or raises, who may name each
+    of its own questions in any scope from Global."""
     def complete(app, ctx, arguments, uow):
         if previous is not None:
             arguments = previous(app, ctx, arguments, uow)
-        value = arguments.get('signoff_id')
+        value, execute = arguments.get("signoff_id"), uow.connection.execute
         if not isinstance(value, str):
             return arguments
         prefix = value.lower()
-        if UUID.fullmatch(prefix):
-            return {**arguments, 'signoff_id': prefix} if prefix != value else arguments
-        # A page must identify an exact snapshot. Public names have already been
-        # translated, so a typo that resembles a UUID prefix must not open a different brief.
-        if "brief_cursor" in arguments:
-            return arguments
-        # An existing id (an imported word id included) is used as written, and a value that is neither an id nor a
-        # prefix keeps the operation's own not_found.
-        if uow.connection.execute('SELECT 1 FROM signoffs WHERE id=?', (value,)).fetchone() or not PREFIX.fullmatch(prefix):
+        if is_internal(prefix):
+            return arguments if prefix == value else {**arguments, "signoff_id": prefix}
+        # The next page of a brief must not come from another one that a mistyped name happens to begin.
+        if ("brief_cursor" in arguments or execute("SELECT 1 FROM signoffs WHERE id=?", (value,)).fetchone()
+                or not _begins_id(prefix)):
             return arguments
         if timeline_filer is not None:
             timeline_filer(ctx, uow)
+        descriptor, scope = app.registry.get(operation), arguments.get("scope")
+        reachable = {*active_project_ids(uow.connection) & ctx.allowed_project_ids}
+        if "read_global_context" in ctx.global_capabilities:
+            reachable.add(None)
         bound, only = _bound(app, ctx, uow)
-        selected = ctx.project_id if ctx.project_id is not None else arguments.get('review_project_id') or ctx.review_project_id
-        if bound:
-            selected, restricted = only, True
-        elif selected is not None:
-            restricted = True
-        elif timeline_filer is not None:
-            restricted = False
-        elif arguments.get('scope') == 'global':
-            selected, restricted = None, True
-        elif arguments.get('scope') == 'project':
-            return fail([], False)
-        else:
-            restricted = False
-        projects = {row['id'] for row in uow.connection.execute(
-            "SELECT id FROM projects WHERE archived_at IS NULL") if row['id'] in ctx.allowed_project_ids}
-        descriptor = app.registry.get(operation)
-        # Apply the operation's own scope and visibility rules; some writes can reach a Signoff without
-        # the separate signoffs_get grant, while conversations and source links explicitly require it.
-        read_required = operation in {'signoffs_notes_list', 'signoffs_comment', 'signoffs_source_link',
-                                      'signoffs_source_unlink', 'signoffs_input_answer_delegated'}
-        read_required |= (ctx.project_id is None and 'scope' not in arguments and
-                          'review_project_id' not in arguments and ctx.review_project_id is None and
-                          operation in {'signoffs_get', 'signoffs_notes_list', 'signoffs_comment',
-                                        'signoffs_attention_set', 'signoffs_input_cancel',
-                                        'signoffs_source_link', 'signoffs_source_unlink', 'signoffs_reject'})
-        scope_checks = {}
+        selected = only if bound else ctx.project_id or arguments.get("review_project_id") or ctx.review_project_id
+        if not bound and selected is None and timeline_filer is None and scope == "project":
+            raise _unknown([])
+        if bound or selected is not None or timeline_filer is None and scope == "global":
+            reachable &= {selected}
+        unlocated = (ctx.project_id is None and ctx.review_project_id is None
+                     and not arguments.keys() & {"scope", "review_project_id"})
+        reads = operation in READERS or unlocated and operation in LOCATED_READERS
 
-        def visible(row, project):
-            if timeline_filer is not None:
-                return (row['proposer_principal_id'] == ctx.principal_id and row['category'] == 'input_request'
-                        and row['input_kind'] == 'question')
-            if project not in scope_checks:
-                scoped = replace(ctx, project_id=project, review_project_id=project)
-                namespace = 'project:' + project if project else 'global'
-                try:
-                    scoped = app.signoffs._context(scoped, uow)
-                    if read_required:
-                        app.authorize(scoped, app.registry.get('signoffs_get'), (), uow, namespace=namespace)
-                    scope_checks[project] = app.signoffs._visibility(scoped, uow)
-                except DomainError:
-                    scope_checks[project] = None
-            check = scope_checks[project]
-            if check is None:
-                return False
-            where, params = check
-            return bool(uow.connection.execute('SELECT 1 FROM signoffs s WHERE ' + where +
-                ' AND s.id=? AND s.review_project_id IS ?', [*params, row['signoff_id'], project]).fetchone())
+        def shown(project):
+            """The SQL of the Signoffs that the caller may name in this scope, or None."""
+            place, scoped = namespace(project), replace(ctx, project_id=project, review_project_id=project)
+            if place.partition(":")[0] not in descriptor.scope_kinds:
+                return None
+            try:
+                app.authorize(scoped, descriptor, (), uow, namespace=place)
+                if timeline_filer is not None:
+                    return OWN_QUESTION, [ctx.principal_id]
+                scoped = app.signoffs._context(scoped, uow)
+                if reads:
+                    app.authorize(scoped, app.registry.get("signoffs_get"), (), uow, namespace=place)
+                return app.signoffs._visibility(scoped, uow)
+            except DomainError:
+                return None
 
-        def collect(prefix_only):
-            sql = ("SELECT id AS signoff_id, review_project_id, proposer_principal_id, category, "
-                   "json_extract(preview_json, '$.input.kind') AS input_kind, "
-                   "json_extract(preview_json, '$.title') AS title FROM signoffs ")
-            params = ()
-            if prefix_only:
-                sql += 'WHERE lower(id) LIKE ? '
-                params = (prefix + '%',)
-            sql += 'ORDER BY updated_at DESC, id DESC'
-            candidates = []
-            for row in uow.connection.execute(sql, params):
-                identity, project = row['signoff_id'], row['review_project_id']
-                if ((restricted and project != selected) or
-                        (project not in projects if project is not None else 'read_global_context' not in ctx.global_capabilities)):
-                    continue
-                scoped = replace(ctx, project_id=None if timeline_filer is not None else project,
-                                 review_project_id=None if timeline_filer is not None else project)
-                namespace = 'global' if timeline_filer is not None or project is None else 'project:' + project
-                if (namespace == 'global' and 'global' not in descriptor.scope_kinds
-                        or namespace != 'global' and 'project' not in descriptor.scope_kinds):
-                    continue
-                if not visible(row, project):
-                    continue
-                try:
-                    app.authorize(scoped, descriptor, (), uow, namespace=namespace)
-                except DomainError:
-                    continue
-                candidates.append((identity, ' '.join(str(row['title'] or 'Untitled').splitlines())))
-                if len(candidates) == 10:
-                    break
-            return candidates
+        scopes = {}
 
-        matches = collect(True)
+        def newest(condition="", *values):
+            """``(id, title)`` of the newest ones that the caller may name."""
+            found = []
+            for identity, project, title in execute(
+                    "SELECT id, review_project_id, json_extract(preview_json, '$.title') FROM signoffs "
+                    f"{condition} ORDER BY updated_at DESC, id DESC", values):
+                if project not in reachable:
+                    continue
+                run_in = project if timeline_filer is None else None
+                if run_in not in scopes:
+                    scopes[run_in] = shown(run_in)
+                if scopes[run_in] is None:
+                    continue
+                where, parameters = scopes[run_in]
+                if execute(f"SELECT 1 FROM signoffs s WHERE {where} AND s.id=? AND s.review_project_id IS ?",
+                           [*parameters, identity, project]).fetchone():
+                    found.append((identity, " ".join(str(title or "Untitled").splitlines())))
+                    if len(found) == LISTED:
+                        break
+            return found
+
+        matches = newest("WHERE lower(id) LIKE ?", prefix + "%")
         if len(matches) == 1:
-            return {**arguments, 'signoff_id': matches[0][0]}
-        return fail(matches if matches else collect(False), bool(matches))
+            return {**arguments, "signoff_id": matches[0][0]}
+        raise _unknown([f"{identity} — {title}" for identity, title in matches or newest()], ambiguous=bool(matches))
     return complete
-
-
-def fail(candidates, ambiguous):
-    options = [f'{identity} — {title}' for identity, title in candidates[:10]]
-    if ambiguous:
-        message = 'Signoff id is ambiguous. Matching Signoffs:'
-        code = 'ambiguous_id'
-    else:
-        message = 'Signoff does not exist in a scope you can reach. Recent Signoffs:'
-        code = 'not_found'
-    if options:
-        message += '\n' + '\n'.join(options)
-    raise DomainError(code, message, details={'options': options})

@@ -1,29 +1,28 @@
-"""Safe, shared Task Worker identity projection.
-
-A worker may be a session the host runs (its ``sessions`` table, when the assembly has one). One that has ended or
+"""A worker may be a session the host runs (its ``sessions`` table, when the assembly has one). One that has ended or
 crashed stays a recorded worker, since it can be reopened, and is shown as ``ended``."""
 
 import json
 
 
 class People:
-    """Principals, agent profiles and the owner, each read once however many Tasks name them."""
+    """Reads each principal and profile once for any number of Tasks."""
 
     def __init__(self, uow):
         self.uow, self.principals, self.profiles = uow, {}, {}
         self.sessions, self.hosts_sessions = {}, None
         installation = uow.repository("installation").get("service")
-        self.owner = installation["owner_principal_id"] if installation else None
+        self.owner = installation and installation["owner_principal_id"]
+
+    def _read(self, known, table, identity):
+        if identity not in known:
+            known[identity] = self.uow.repository(table).get(identity)
+        return known[identity]
 
     def principal(self, identity):
-        if identity not in self.principals:
-            self.principals[identity] = self.uow.repository("principals").get(identity)
-        return self.principals[identity]
+        return self._read(self.principals, "principals", identity)
 
     def profile(self, identity):
-        if identity not in self.profiles:
-            self.profiles[identity] = self.uow.repository("agent_profiles", project_id=None).get(identity)
-        return self.profiles[identity]
+        return self._read(self.profiles, "agent_profiles", identity)
 
     def session(self, identity):
         """``(state, end_reason)`` of the session this agent is, or None when it is none."""
@@ -54,16 +53,14 @@ class People:
 
 def project_workers(uow, task, people=None):
     people = people or People(uow)
-    ids = list(task.get("worker_ids_json") or [])
-    workers = []
+    ids, workers = [*(task.get("worker_ids_json") or ())], []
     for identity in ids:
         principal = people.principal(identity)
-        if not principal or principal["kind"] not in {"human", "agent"}:
-            continue
-        profile = people.profile(identity) if principal["kind"] == "agent" else None
-        workers.append({"id": identity, "kind": principal["kind"], "display_name": principal["display_name"],
-                        "is_owner": identity == people.owner, **({"name": profile["name"]} if profile else {}),
-                        **({"ended": True} if principal["kind"] == "agent" and people.ended(identity) else {})})
+        if principal and principal["kind"] in ("human", "agent"):
+            profile = people.profile(identity) if principal["kind"] == "agent" else None
+            workers.append({"id": identity, "kind": principal["kind"], "display_name": principal["display_name"],
+                            "is_owner": identity == people.owner, **({"name": profile["name"]} if profile else {}),
+                            **({"ended": True} if principal["kind"] == "agent" and people.ended(identity) else {})})
     return {"worker_ids": ids, "workers": workers, "user_needed": people.owner is not None and people.owner in ids,
             "latest_completed_at": task.get("latest_completed_at")}
 

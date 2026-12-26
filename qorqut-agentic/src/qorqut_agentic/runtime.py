@@ -1,15 +1,3 @@
-"""Tool runtime protocol and the opt-in ``LocalProcessRuntime``.
-
-A runtime executes one staged tool invocation. Tool definitions only name a
-runtime *alias*; the trusted caller decides which runtime object serves it.
-
-``LocalProcessRuntime`` is a process adapter, **not an OS security sandbox**:
-the tool code runs with the privileges of the calling process, can read what
-that user can read and reach the network if the interpreter allows it. It
-bounds time, output and environment; it does not confine behaviour. It is never
-a default: it exists only when the caller constructs and registers it.
-"""
-
 from __future__ import annotations
 
 import math
@@ -23,25 +11,17 @@ from typing import Any, Mapping, Protocol
 
 from qorqut_system import processes as _processes
 
-from .errors import InvalidRequestError
-
-DEFAULT_MAX_TIMEOUT_SECONDS = 60.0
-DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
-DEFAULT_MAX_STDERR_BYTES = 64 * 1024
-_READ_SIZE = 65536
-_POST_EXIT_GRACE_SECONDS = 1.0
+from .util import ensure, is_int
 
 
 @dataclass(frozen=True)
 class ExecutionRequest:
-    """One staged invocation handed to a runtime."""
-
     invocation_id: str
     runtime_alias: str
-    code_path: str  # absolute path of the staged code file
-    package_dir: str  # staged copy of the code and declared resources
-    work_dir: str  # fresh, empty scratch directory for this invocation
-    stdin: bytes  # exactly one JSON value
+    code_path: str  # absolute
+    package_dir: str  # staged copy of the code and its resources
+    work_dir: str  # empty, for this invocation alone
+    stdin: bytes
     timeout_seconds: float
     max_output_bytes: int
     max_stderr_bytes: int
@@ -49,188 +29,130 @@ class ExecutionRequest:
 
 @dataclass
 class ExecutionResult:
-    """What a runtime reports.
-
-    ``outcome`` is ``exited`` (see ``exit_code``), ``timeout``, ``output_overflow``
-    or ``spawn_failed`` (the code never started). ``limits`` are the limits the
-    runtime actually enforced.
-    """
-
-    outcome: str
+    outcome: str  # exited, timeout, output_overflow or spawn_failed
     exit_code: int | None = None
     stdout: bytes = b""
     stderr: bytes = b""
     stderr_truncated: bool = False
     message: str | None = None
-    limits: dict[str, Any] = field(default_factory=dict)
+    limits: dict[str, Any] = field(default_factory=dict)  # as enforced
 
 
 class ToolRuntime(Protocol):
-    """Anything that can run a staged invocation. Hosts supply their own."""
-
     def execute(self, request: ExecutionRequest) -> ExecutionResult: ...
 
 
-def _kill_group(pid: int) -> None:
-    """Stop whatever is left of a process group by force; a group that has gone is not an error."""
+def _kill_group(pid):
     try:
         _processes.kill_process_group(pid)
     except (ProcessLookupError, PermissionError):
         pass
 
 
+def _is_environment(env):
+    return isinstance(env, Mapping) and all(
+        isinstance(name, str) and name and not {"=", "\0"} & set(name) and isinstance(value, str) and "\0" not in value
+        for name, value in env.items())
+
+
 class LocalProcessRuntime:
-    """Runs ``[interpreter, code_path]`` as a child process, without a shell.
+    """Runs tools with the caller's privileges: it bounds time, output and environment and is no sandbox."""
 
-    * ``interpreters`` maps each served runtime alias to an absolute interpreter path.
-    * ``env`` is the complete child environment (default empty); only
-      ``QORQUT_AGENTIC_PACKAGE_DIR`` and ``QORQUT_AGENTIC_SCRATCH_DIR`` are added.
-      The caller's environment is never inherited.
-    * Timeout, stdout and stderr are bounded while reading; the process group is
-      killed on timeout or either stream overflowing. Requested limits above the maxima
-      configured here are lowered to them.
-    """
-
-    def __init__(
-        self,
-        interpreters: Mapping[str, str],
-        *,
-        env: Mapping[str, str] | None = None,
-        max_timeout_seconds: float = DEFAULT_MAX_TIMEOUT_SECONDS,
-        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
-        max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
-    ) -> None:
-        if not isinstance(interpreters, Mapping) or not interpreters:
-            raise InvalidRequestError("LocalProcessRuntime needs at least one interpreter")
-        checked: dict[str, str] = {}
+    def __init__(self, interpreters: Mapping[str, str], *, env: Mapping[str, str] | None = None,
+                 max_timeout_seconds: float = 60.0, max_output_bytes: int = 1048576,
+                 max_stderr_bytes: int = 65536) -> None:
+        ensure(isinstance(interpreters, Mapping) and interpreters, "LocalProcessRuntime needs at least one interpreter")
         for alias, path in interpreters.items():
-            if not isinstance(path, str) or not os.path.isabs(path):
-                raise InvalidRequestError(f"interpreter for alias {alias!r} must be an absolute path",
-                                          details={"alias": alias})
-            if not os.path.isfile(path) or not os.access(path, os.X_OK):
-                raise InvalidRequestError(f"interpreter for alias {alias!r} is not an executable file: {path}",
-                                          details={"alias": alias, "path": path})
-            checked[alias] = path
-        if (isinstance(max_timeout_seconds, bool)
-                or not isinstance(max_timeout_seconds, (int, float))
-                or not math.isfinite(max_timeout_seconds) or max_timeout_seconds <= 0
-                or isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int)
-                or max_output_bytes < 1 or isinstance(max_stderr_bytes, bool)
-                or not isinstance(max_stderr_bytes, int) or max_stderr_bytes < 0):
-            raise InvalidRequestError("runtime limits must be positive")
-        if env is not None and (not isinstance(env, Mapping) or not all(
-            isinstance(k, str) and k and "=" not in k and "\0" not in k
-            and isinstance(v, str) and "\0" not in v for k, v in env.items()
-        )):
-            raise InvalidRequestError("env must map environment names to strings without NULs")
-        self.interpreters = checked
+            ensure(isinstance(path, str) and os.path.isabs(path),
+                   f"interpreter for alias {alias!r} must be an absolute path", alias=alias)
+            ensure(os.path.isfile(path) and os.access(path, os.X_OK),
+                   f"interpreter for alias {alias!r} is not an executable file: {path}", alias=alias, path=path)
+        ensure(isinstance(max_timeout_seconds, (int, float)) and not isinstance(max_timeout_seconds, bool)
+               and 0 < max_timeout_seconds < math.inf and is_int(max_output_bytes, 1) and is_int(max_stderr_bytes, 0),
+               "runtime limits must be positive")
+        ensure(env is None or _is_environment(env), "env must map environment names to strings without NULs")
+        self.interpreters = dict(interpreters)
         self.env = dict(env or {})
         self.max_timeout_seconds = float(max_timeout_seconds)
         self.max_output_bytes = int(max_output_bytes)
         self.max_stderr_bytes = int(max_stderr_bytes)
 
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
-        timeout = min(float(request.timeout_seconds), self.max_timeout_seconds)
-        out_cap = min(request.max_output_bytes, self.max_output_bytes)
-        err_cap = min(request.max_stderr_bytes, self.max_stderr_bytes)
-        limits = {"timeout_seconds": timeout, "max_output_bytes": out_cap, "max_stderr_bytes": err_cap}
+        limits = {"timeout_seconds": min(float(request.timeout_seconds), self.max_timeout_seconds),
+                  "max_output_bytes": min(request.max_output_bytes, self.max_output_bytes),
+                  "max_stderr_bytes": min(request.max_stderr_bytes, self.max_stderr_bytes)}
         interpreter = self.interpreters.get(request.runtime_alias)
         if interpreter is None:
-            return ExecutionResult("spawn_failed", message=f"this runtime does not serve alias {request.runtime_alias!r}",
-                                   limits=limits)
-        env = dict(self.env)
-        env["QORQUT_AGENTIC_PACKAGE_DIR"] = request.package_dir
-        env["QORQUT_AGENTIC_SCRATCH_DIR"] = request.work_dir
+            return ExecutionResult("spawn_failed", limits=limits,
+                                   message=f"this runtime does not serve alias {request.runtime_alias!r}")
         try:
-            proc = _processes.start_in_background(  # noqa: S603 - explicit interpreter, no shell
-                [interpreter, request.code_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, cwd=request.work_dir, env=env, shell=False, close_fds=True,
-            )
+            process = _processes.start_in_background(
+                [interpreter, request.code_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=request.work_dir, shell=False, close_fds=True,
+                env={**self.env, "QORQUT_AGENTIC_PACKAGE_DIR": request.package_dir,
+                     "QORQUT_AGENTIC_SCRATCH_DIR": request.work_dir})
         except OSError as exc:
             return ExecutionResult("spawn_failed", message=f"could not start the interpreter: {exc}", limits=limits)
 
         def feed() -> None:
             try:
-                assert proc.stdin is not None
-                proc.stdin.write(request.stdin)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError, ValueError):
+                process.stdin.write(request.stdin)
+                process.stdin.close()
+            except (OSError, ValueError):
                 pass
 
         feeder = threading.Thread(target=feed, daemon=True)
         feeder.start()
-        assert proc.stdout is not None and proc.stderr is not None
-        selector = selectors.DefaultSelector()
-        for stream, name in ((proc.stdout, "out"), (proc.stderr, "err")):
-            os.set_blocking(stream.fileno(), False)
-            selector.register(stream, selectors.EVENT_READ, name)
-        out, err = bytearray(), bytearray()
-        err_truncated = False
-        outcome, message = "exited", None
-        deadline = time.monotonic() + timeout
-        exited_at: float | None = None
-        open_streams = 2
-        try:
-            while True:
-                now = time.monotonic()
-                if now >= deadline:
-                    outcome = "timeout"
-                    break
-                if exited_at is None and proc.poll() is not None:
-                    exited_at = now
-                    _kill_group(proc.pid)  # reap stragglers that would hold the pipes open
-                if open_streams == 0 and exited_at is not None:
-                    break
-                if exited_at is not None and now - exited_at > _POST_EXIT_GRACE_SECONDS:
-                    message = "a descendant process kept the output pipes open after the tool exited"
-                    break
-                overflow = False
-                for key, _ in selector.select(timeout=min(0.05, max(deadline - now, 0.001))):
-                    try:
-                        chunk = os.read(key.fd, _READ_SIZE)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        open_streams -= 1
-                        continue
-                    if key.data == "out":
-                        room = out_cap - len(out)
-                        out += chunk[:room]
-                        if len(chunk) > room:
-                            overflow = True
-                    else:
-                        room = err_cap - len(err)
-                        if room > 0:
-                            err += chunk[:room]
-                        if len(chunk) > max(room, 0):
-                            err_truncated = True
-                            overflow = True
-                if overflow:
-                    outcome = "output_overflow"
-                    break
-        finally:
-            if outcome != "exited" or proc.poll() is None:
-                _kill_group(proc.pid)
-            selector.close()
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        kept = {process.stdout: bytearray(), process.stderr: bytearray()}
+        room = {process.stdout: limits["max_output_bytes"], process.stderr: limits["max_stderr_bytes"]}
+        overflowed = set()
+        result = ExecutionResult("timeout", limits=limits)
+        exited_at = None
+        with selectors.DefaultSelector() as selector:
+            for stream in kept:
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
+            deadline = time.monotonic() + limits["timeout_seconds"]
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL is not ignorable
-                proc.kill()
-            feeder.join(timeout=1)
-        if outcome == "output_overflow":
-            del out[out_cap:]
-        return ExecutionResult(
-            outcome=outcome,
-            exit_code=proc.returncode if outcome == "exited" else None,
-            stdout=bytes(out),
-            stderr=bytes(err),
-            stderr_truncated=err_truncated,
-            message=message,
-            limits=limits,
-        )
+                while (now := time.monotonic()) < deadline:
+                    if exited_at is None and process.poll() is not None:
+                        exited_at = now
+                        _kill_group(process.pid)  # what the tool left behind would hold the pipes open
+                    if exited_at is not None and (not selector.get_map() or now - exited_at > 1):
+                        result.outcome = "exited"
+                        if selector.get_map():
+                            result.message = "a descendant process kept the output pipes open after the tool exited"
+                        break
+                    for key, _ in selector.select(min(0.05, max(deadline - now, 0.001))):
+                        stream = key.fileobj
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            selector.unregister(stream)
+                        kept[stream] += chunk[:room[stream]]
+                        if len(chunk) > room[stream]:
+                            overflowed.add(stream)
+                        room[stream] -= min(len(chunk), room[stream])
+                    if overflowed:
+                        result.outcome = "output_overflow"
+                        break
+            finally:
+                if result.outcome != "exited":
+                    _kill_group(process.pid)
+                for stream in kept:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                feeder.join(timeout=1)
+        result.stdout, result.stderr = map(bytes, kept.values())
+        result.stderr_truncated = process.stderr in overflowed
+        if result.outcome == "exited":
+            result.exit_code = process.returncode
+        return result

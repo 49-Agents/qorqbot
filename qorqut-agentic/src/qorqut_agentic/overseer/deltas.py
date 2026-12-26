@@ -1,75 +1,77 @@
-"""Immutable revisions and explicit current proposal membership."""
-import base64
-import json
+from ..errors import InvalidRequestError, NotFoundError
+from ..util import ensure, is_int, loads, unpack
+from .records import (array, canonical, decode_cursor, encode_cursor, list_rows, must, mutate, number, obj, one, saved_record,
+                      scope, text, texts, uuid, valid, version)
 
-from ..errors import AgenticError, InvalidRequestError, NotFoundError
-from . import validation as v
-from .records import canonical, mutate
-
-
-def _error(code, message, **details):
-    raise AgenticError(message, code=code, details=details)
+_MEANING = ("summary", "change_direction", "scope", "target_refs")
 
 
-def _delta(conn, delta_id):
-    row = conn.execute('SELECT * FROM deltas WHERE id=?', (delta_id,)).fetchone()
-    if row is None:
-        raise NotFoundError('delta not found', details={'id': delta_id})
+def delta_row(conn, delta_id):
+    row = one(conn, "SELECT * FROM deltas WHERE id=?", delta_id)
+    ensure(row, "delta not found", NotFoundError, id=delta_id)
     return row
 
 
-def _revision(conn, delta_id, revision):
-    row = conn.execute('SELECT record FROM overseer_delta_revisions WHERE delta_id=? AND revision=?',
-                       (delta_id, revision)).fetchone()
-    if row is None:
-        raise NotFoundError('delta revision not found')
-    return json.loads(row['record'])
+def delta_revision(conn, delta_id, revision):
+    row = one(conn, "SELECT record FROM overseer_delta_revisions WHERE delta_id=? AND revision=?", delta_id, revision)
+    ensure(row, "delta revision not found", NotFoundError)
+    return loads(row[0])
 
 
-def _read(conn, delta_id, revision=None):
-    row = _delta(conn, delta_id)
-    revision = row['current_revision'] if revision is None else revision
-    return {'schema_version': 1, 'id': delta_id, 'current_revision': row['current_revision'],
-            'decision': row['decision'], 'accepted_revision': row['accepted_revision'],
-            'acceptance_ref': json.loads(row['acceptance_ref']) if row['acceptance_ref'] else None,
-            'created_at': row['created_at'], 'updated_at': row['updated_at'],
-            'revision': _revision(conn, delta_id, revision)}
+def read_delta(conn, delta_id, revision=None):
+    row = delta_row(conn, delta_id)
+    return {"schema_version": 1, **unpack(row, "acceptance_ref"),
+            "revision": delta_revision(conn, delta_id, row["current_revision"] if revision is None else revision)}
 
 
-def _validate_members(conn, record):
-    proposals = []
-    for pid in record['proposal_ids']:
-        row = conn.execute('SELECT record FROM proposed_deltas WHERE id=?', (pid,)).fetchone()
-        if row is None:
-            raise NotFoundError('proposal not found', details={'id': pid})
-        assigned = conn.execute('''SELECT m.delta_id FROM overseer_memberships m
-             JOIN deltas d ON d.id=m.delta_id AND d.current_revision=m.revision
-             WHERE m.proposal_id=? AND m.delta_id != ?''', (pid, record['delta_id'])).fetchone()
-        if assigned:
-            _error('invalid_transition', 'proposal already belongs to another delta', proposal_id=pid, delta_id=assigned['delta_id'])
-        proposals.append(json.loads(row['record']))
-    events, episodes = set(), set()
-    for proposal in proposals:
-        for link in proposal['sources']:
-            if link['role'] == 'supporting':
-                ref = link['ref']
-                if ref['origin_event_id'] is not None:
-                    events.add(ref['origin_event_id'])
-                if ref['episode_id'] is not None:
-                    episodes.add(ref['episode_id'])
-    summary = record['support_summary']
-    if (summary['proposal_count'] != len(proposals) or summary['event_count'] != len(events)
-        or summary['episode_count'] != len(episodes) or set(summary['event_refs']) != events
-        or set(summary['episode_refs']) != episodes or len(summary['event_refs']) != len(events)
-        or len(summary['episode_refs']) != len(episodes)):
-        v.invalid('support_summary', 'must match distinct supporting event and episode references')
+def _check_revision(record):
+    lists = ("target_refs", "proposal_ids", "uncertainties")
+    names = ("summary", "change_direction", "created_at", "created_by")
+    counts, refs = ("proposal_count", "event_count", "episode_count"), ("event_refs", "episode_refs")
+    obj(record, "delta_revision", ("schema_version", "delta_id", "revision", "scope", "support_summary", "ranking_reason",
+                                   *names, *lists))
+    version(record)
+    uuid(record["delta_id"], "delta_id")
+    number(record["revision"], "revision")
+    texts(record, "", *names)
+    scope(record["scope"])
+    for name in lists:
+        array(record[name], name)
+    for item in record["proposal_ids"]:
+        uuid(item, "proposal_ids")
+    valid(len(set(record["proposal_ids"])) == len(record["proposal_ids"]), "proposal_ids", "must contain distinct proposals")
+    reason = record["ranking_reason"]
+    valid(isinstance(reason, str) and len(reason.split()) <= 50, "ranking_reason", "must be at most 50 words")
+    support = record["support_summary"]
+    obj(support, "support_summary", (*counts, *refs))
+    for name in counts:
+        valid(is_int(support[name], 0), "support_summary." + name)
+    for name in refs:
+        array(support[name], "support_summary." + name)
+        for item in support[name]:
+            text(item, "support_summary." + name)
 
 
 def _insert_revision(conn, record):
-    conn.execute('INSERT INTO overseer_delta_revisions VALUES (?, ?, ?)',
-                 (record['delta_id'], record['revision'], canonical(record)))
-    conn.executemany('INSERT INTO overseer_memberships VALUES (?, ?, ?)',
-                     [(record['delta_id'], record['revision'], pid) for pid in record['proposal_ids']])
+    """Refuses proposals of another delta, and a summary that does not count what supports these."""
+    delta_id, proposal_ids, summary = record["delta_id"], record["proposal_ids"], record["support_summary"]
+    supporting = []
+    for proposal_id in proposal_ids:
+        proposal = saved_record(conn, "proposed_deltas", proposal_id)
+        ensure(proposal, "proposal not found", NotFoundError, id=proposal_id)
+        owner = one(conn, "SELECT m.delta_id FROM overseer_memberships m JOIN deltas d ON d.id=m.delta_id AND "
+                    "d.current_revision=m.revision WHERE m.proposal_id=? AND m.delta_id != ?", proposal_id, delta_id)
+        must(not owner, "invalid_transition", "proposal already belongs to another delta", proposal_id=proposal_id,
+             delta_id=owner and owner[0])
+        supporting += [link["ref"] for link in proposal["sources"] if link["role"] == "supporting"]
+    exact = summary["proposal_count"] == len(proposal_ids)
+    for kind, field in (("event", "origin_event_id"), ("episode", "episode_id")):
+        found, refs = {ref[field] for ref in supporting} - {None}, summary[kind + "_refs"]
+        exact &= summary[kind + "_count"] == len(refs) == len(found) and set(refs) == found
+    valid(exact, "support_summary", "must match distinct supporting event and episode references")
+    conn.execute("INSERT INTO overseer_delta_revisions VALUES (?,?,?)", (delta_id, record["revision"], canonical(record)))
+    conn.executemany("INSERT INTO overseer_memberships VALUES (?,?,?)",
+                     [(delta_id, record["revision"], proposal_id) for proposal_id in proposal_ids])
 
 
 class Deltas:
@@ -77,90 +79,67 @@ class Deltas:
         self.ctx = ctx
 
     def create(self, record: dict, operation_id: str):
-        v.revision(record)
-        if record['revision'] != 1:
-            v.invalid('revision', 'must be 1 for creation')
-        if not record['proposal_ids']:
-            v.invalid('proposal_ids', 'must contain at least one proposal on creation')
+        _check_revision(record)
+        valid(record["revision"] == 1, "revision", "must be 1 for creation")
+        valid(record["proposal_ids"], "proposal_ids", "must contain at least one proposal on creation")
+        delta_id, now = record["delta_id"], record["created_at"]
+
         def write(conn):
-            if conn.execute('SELECT 1 FROM deltas WHERE id=?', (record['delta_id'],)).fetchone():
-                _error('operation_conflict', 'delta ID already exists')
-            _validate_members(conn, record)
-            conn.execute('INSERT INTO deltas VALUES (?, 1, ?, NULL, NULL, ?, ?)',
-                         (record['delta_id'], 'undecided', record['created_at'], record['created_at']))
+            must(not one(conn, "SELECT 1 FROM deltas WHERE id=?", delta_id), "operation_conflict", "delta ID already exists")
+            conn.execute("INSERT INTO deltas VALUES (?,1,'undecided',NULL,NULL,?,?)", (delta_id, now, now))
             _insert_revision(conn, record)
-            return _read(conn, record['delta_id'])
-        return mutate(self.ctx, operation_id, 'deltas.create', record, write)
+            return read_delta(conn, delta_id)
+        return mutate(self.ctx, operation_id, "deltas.create", record, write)
 
     def revise(self, record: dict, expected_revision: int, operation_id: str):
-        v.revision(record)
-        if type(expected_revision) is not int or expected_revision < 1:
-            v.invalid('expected_revision')
+        _check_revision(record)
+        number(expected_revision, "expected_revision")
+        delta_id = record["delta_id"]
+
         def write(conn):
-            row = _delta(conn, record['delta_id'])
-            if row['current_revision'] != expected_revision or record['revision'] != expected_revision + 1:
-                _error('stale_revision', 'delta revision changed', current_revision=row['current_revision'])
-            previous = _revision(conn, record['delta_id'], expected_revision)
-            if row['decision'] in ('rejected', 'accepted') and not set(previous['proposal_ids']).issubset(record['proposal_ids']):
-                _error('invalid_transition', 'decided-delta membership cannot be detached')
-            if row['decision'] == 'rejected':
-                if any(record[k] != previous[k] for k in ('summary', 'change_direction', 'scope', 'target_refs')):
-                    _error('invalid_transition', 'rejected meaning cannot change before reopening')
-            if conn.execute("SELECT 1 FROM delta_applications WHERE delta_id=? AND phase='complete' LIMIT 1", (record['delta_id'],)).fetchone():
-                if any(record[k] != previous[k] for k in ('summary', 'change_direction', 'scope', 'target_refs')):
-                    _error('invalid_transition', 'completed delta meaning cannot change; create a new delta')
-            _validate_members(conn, record)
+            row = delta_row(conn, delta_id)
+            must(row["current_revision"] == expected_revision == record["revision"] - 1, "stale_revision",
+                 "delta revision changed", current_revision=row["current_revision"])
+            previous = delta_revision(conn, delta_id, expected_revision)
+            must(row["decision"] == "undecided" or set(previous["proposal_ids"]) <= set(record["proposal_ids"]),
+                 "invalid_transition", "decided-delta membership cannot be detached")
+            same = all(record[name] == previous[name] for name in _MEANING)
+            must(same or row["decision"] != "rejected", "invalid_transition",
+                 "rejected meaning cannot change before reopening")
+            must(same or not one(conn, "SELECT 1 FROM delta_applications WHERE delta_id=? AND phase='complete'", delta_id),
+                 "invalid_transition", "completed delta meaning cannot change; create a new delta")
             _insert_revision(conn, record)
-            conn.execute('UPDATE deltas SET current_revision=?, updated_at=? WHERE id=?',
-                         (record['revision'], record['created_at'], record['delta_id']))
-            return _read(conn, record['delta_id'])
-        return mutate(self.ctx, operation_id, 'deltas.revise', {'record': record, 'expected_revision': expected_revision}, write)
+            conn.execute("UPDATE deltas SET current_revision=?, updated_at=? WHERE id=?",
+                         (record["revision"], record["created_at"], delta_id))
+            return read_delta(conn, delta_id)
+        return mutate(self.ctx, operation_id, "deltas.revise", {"record": record, "expected_revision": expected_revision},
+                      write)
 
     def get(self, id: str, revision: int | None = None, history_limit: int = 50, history_cursor: str | None = None):
-        v.uuid(id, 'id')
-        if revision is not None and (type(revision) is not int or revision < 1):
-            v.invalid('revision')
-        if type(history_limit) is not int or not 1 <= history_limit <= 200:
-            raise InvalidRequestError('history_limit must be between 1 and 200')
+        uuid(id, "id")
+        if revision is not None:
+            number(revision, "revision")
+        ensure(is_int(history_limit, 1, 200), "history_limit must be between 1 and 200")
         after = 0
         if history_cursor is not None:
             try:
-                decoded = base64.b64decode(history_cursor.encode('ascii'), altchars=b'-_', validate=True).decode('ascii')
-                cursor_id, cursor_row = decoded.split(':', 1)
-                if cursor_id != id or not cursor_row.isdigit() or int(cursor_row) < 1:
-                    raise ValueError('bad cursor')
-                after = int(cursor_row)
+                delta_id, position = decode_cursor(history_cursor).split(":", 1)
+                after = int(position) if delta_id == id and position.isdigit() else 0
             except Exception as exc:
-                raise InvalidRequestError('invalid history cursor') from exc
+                raise InvalidRequestError("invalid history cursor") from exc
+            ensure(after, "invalid history cursor")
         with self.ctx.store.reader() as conn:
-            result = _read(conn, id, revision)
-            rows = conn.execute('''SELECT r.rowid AS ordinal,r.binding_id,r.digest,r.record,r.result
-                FROM overseer_owner_responses r JOIN overseer_inputs i ON i.id=r.binding_id
-                WHERE r.rowid > ? AND json_extract(i.record, '$.targets.delta_id')=?
-                ORDER BY r.rowid LIMIT ?''', (after, id, history_limit + 1)).fetchall()
-            more = len(rows) > history_limit
-            rows = rows[:history_limit]
-            result['decision_history'] = [{'binding_id': row['binding_id'], 'canonical_digest': row['digest'],
-                                           'response': json.loads(row['record']), 'result': json.loads(row['result'])}
-                                          for row in rows]
-            result['history_next_cursor'] = base64.urlsafe_b64encode(f"{id}:{rows[-1]['ordinal']}".encode()).decode() if more else None
-            result['history_complete'] = not more
-            return result
+            result = read_delta(conn, id, revision)
+            rows = conn.execute(
+                "SELECT r.rowid AS ordinal, r.* FROM overseer_owner_responses r JOIN overseer_inputs i ON i.id=r.binding_id "
+                "WHERE r.rowid > ? AND json_extract(i.record, '$.targets.delta_id')=? ORDER BY r.rowid LIMIT ?",
+                (after, id, history_limit + 1)).fetchall()
+        more = len(rows) > history_limit
+        return {**result, "decision_history": [
+            {"binding_id": row["binding_id"], "canonical_digest": row["digest"], "response": loads(row["record"]),
+             "result": loads(row["result"])} for row in rows[:history_limit]],
+            "history_next_cursor": encode_cursor(f"{id}:{rows[history_limit - 1]['ordinal']}") if more else None,
+            "history_complete": not more}
 
     def list(self, limit: int = 50, cursor: str | None = None):
-        if type(limit) is not int or not 1 <= limit <= 200:
-            raise InvalidRequestError('limit must be between 1 and 200')
-        after = ''
-        if cursor is not None:
-            try:
-                after = base64.b64decode(cursor.encode('ascii'), altchars=b'-_', validate=True).decode('ascii')
-                v.uuid(after, 'cursor')
-            except Exception as exc:
-                raise InvalidRequestError('invalid cursor') from exc
-        with self.ctx.store.reader() as conn:
-            rows = conn.execute('SELECT id FROM deltas WHERE id > ? ORDER BY id LIMIT ?', (after, limit + 1)).fetchall()
-            more = len(rows) > limit
-            rows = rows[:limit]
-            items = [_read(conn, row['id']) for row in rows]
-        next_cursor = base64.urlsafe_b64encode(rows[-1]['id'].encode()).decode() if more else None
-        return {'items': items, 'next_cursor': next_cursor, 'complete': not more, 'availability': 'available'}
+        return list_rows(self.ctx, "deltas", limit, cursor, lambda conn, row: read_delta(conn, row["id"]))

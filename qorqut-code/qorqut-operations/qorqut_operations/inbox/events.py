@@ -1,389 +1,328 @@
-"""Turn transaction-local trigger captures into immutable, addressed events.
+"""Turns the changes that the triggers captured in a transaction into immutable events for the agents they concern, before it commits.
 
-Triggers cover SQL and repository writers alike. Finalization runs before commit; an exception rolls back the source write and
-its notifications together. ``EventFinalizer`` is that one finalizer and holds no state between calls: the host builds it for
-each unit of work from the selected source handlers, its item vocabulary, the captures that only feed the dashboard and a
-routing adapter.
+Tasks and Actions are not told of here: the operations that change them write their events (``discussion.events``).
 
-Tasks and Actions are not announced here: their one discussion writer is this package's ``discussion`` module, which writes the
-thread entry, the follow state and the event with its required/optional deliveries in the applying transaction. The captures
-cover every other retained item, and an edge that touches a Task or an Action is announced by the operation that wrote it.
+``host`` of ``EventFinalizer`` supplies, always in the transaction that commits:
 
-Everything that depends on the host (Focus cards, the coordinator and active-global eligibility) is a
-named call on the required ``EventRouting`` adapter, made where the flow always made it. There is no default adapter."""
+* begin_batch(uow): facts of the whole batch, which ``augment_recipients`` gets back.
+* coalesced_creation(capture): whether it inserts a record whose creation event also covers the assignments that follow.
+* responsible(uow, capture): whether the change concerns the assignees of the record.
+* early_targets(uow, capture, data), additional_targets(uow, capture, data, project, actor): the targets (see ``targets``) of a
+  capture that only the host understands, before and after the general rules; None for any other.
+* terminal_signoff(data, before, after, terminal): ``terminal``, or False for a state that only queues the execution.
+* augment_direct(uow, capture, project, record, direct, responsible): adds to the set ``direct``.
+* presentation(capture): whether it changes only the presentation; it then never joins the group of a note.
+* augment_recipients(uow, project, table, identity, change, recipients, batch): adds to the set ``recipients`` and returns the
+  guard for recipient_allowed(uow, agent, project, table, guard).
+* presentation_summary(record): the summary of the event, or None for the general one."""
 
 import json
-from typing import Protocol
 
-from qorqut_operations.contracts import namespace_of as reference_namespace, utc_now
-from qorqut_operations.discussion.follows import ThreadItem, followers as follower_ids
+from qorqut_operations.contracts import utc_now
+from qorqut_operations.discussion.follows import ThreadItem, followers
+from qorqut_operations.records.locate import marks, namespace
+from qorqut_operations.records.vocabulary import document_type
+from .related import subscribers
 
-from .related import routed
-
-IGNORED_FIELDS = {'revision', 'status_revision', 'sequence'}
-
-
-def assigned(uow, project, kind, identity):
-    return {r[0] for r in uow.connection.execute(
-        "SELECT to_id FROM relationships WHERE project_id IS ? AND from_type=? AND from_id=? "
-        "AND to_type='agent' AND role='assigned_to'", (project, kind, identity))}
-
-
-def row_for(uow, table, project, identity, sources=None):
-    """The canonical record of a source key; ``sources`` are the selected extensions' handlers, none when omitted."""
-    handler = sources.get(table) if sources is not None else None
-    if handler is not None:
-        return handler.row(uow, project, identity) if handler.row else None
-    if table == 'agent_profiles':
-        row = uow.connection.execute('SELECT *,agent_id AS id,NULL AS project_id FROM agent_profiles WHERE ? IS NULL AND agent_id=?', (project, identity)).fetchone()
-        return dict(row) if row else None
-    if table == 'principals':
-        row = uow.connection.execute("SELECT p.*,pr.id AS project_id FROM principals p JOIN installation i ON i.owner_principal_id=p.id JOIN projects pr ON pr.id=? WHERE p.kind='human' AND p.id=?", (project, identity)).fetchone()
-        return dict(row) if row else None
-    scope = 'review_project_id' if table == 'signoffs' else 'project_id'
-    row = uow.connection.execute(f'SELECT * FROM {table} WHERE {scope} IS ? AND id=?', (project, identity)).fetchone()
-    return dict(row) if row else None
+ROUTING_METHODS = ("begin_batch", "coalesced_creation", "responsible", "early_targets", "additional_targets", "terminal_signoff",
+                   "augment_direct", "presentation", "augment_recipients", "recipient_allowed", "presentation_summary")
+IGNORED_FIELDS = {"revision", "status_revision", "sequence"}
+# The record that a change of a part of it is told of, by the column that names it.
+PARTS = {"project_person_details": ("principals", "principal_id", "details_changed"),
+         **dict.fromkeys(("data_rows", "crm_entries"), ("data_tables", "table_id", "rows_changed"))}
+TERMINAL_STATES = {"applied", "failed", "conflicted", "cancelled"}
+TERMINAL_EXECUTIONS = {"completed", "failed", "canceled", "reconciliation_required"}
 
 
-def acknowledgement_note(uow, signoff_id):
-    """The note id the owner submitted with a read-and-acknowledge response (None when blank), or False when the Signoff
-    is not one that was answered as an acknowledgement."""
-    row = uow.connection.execute('SELECT preview_json,decision_json FROM signoffs WHERE id=?', (signoff_id,)).fetchone()
-    if row is None:
-        return False
-    form = (_json(row['preview_json']) or {}).get('input') or {}
-    decision = _json(row['decision_json']) or {}
-    if form.get('kind') != 'acknowledge' or decision.get('kind') != 'respond':
-        return False
-    return decision.get('message_id')
+def require_methods(host, names, message):
+    missing = [name for name in names if not callable(getattr(host, name, None))]
+    if missing:
+        raise TypeError(message + ", ".join(missing))
 
 
 def _json(value):
     return json.loads(value) if isinstance(value, str) else value
 
 
+def assigned(uow, project, kind, identity):
+    return {agent for agent, in uow.connection.execute(
+        "SELECT to_id FROM relationships WHERE project_id IS ? AND from_type=? AND from_id=? AND to_type='agent' AND role='assigned_to'",
+        (project, kind, identity))}
+
+
+def row_for(uow, table, project, identity, sources=None):
+    """The current record of a source; ``sources`` are the handlers of the extensions."""
+    handler = None if sources is None else sources.get(table)
+    if handler is not None:
+        return handler.row(uow, project, identity) if handler.row else None
+    query = f"SELECT * FROM {table} WHERE {'review_project_id' if table == 'signoffs' else 'project_id'} IS ? AND id=?"
+    if table == "agent_profiles":
+        query = "SELECT *,agent_id AS id,NULL AS project_id FROM agent_profiles WHERE ? IS NULL AND agent_id=?"
+    elif table == "principals":
+        query = ("SELECT p.*,pr.id AS project_id FROM principals p JOIN installation i ON i.owner_principal_id=p.id "
+                 "JOIN projects pr ON pr.id=? WHERE p.kind='human' AND p.id=?")
+    row = uow.connection.execute(query, (project, identity)).fetchone()
+    return dict(row) if row else None
+
+
+def acknowledgement_note(uow, signoff_id):
+    """The id of the note that came with the owner's read-and-acknowledge response, None for a blank one, and False for a Signoff
+    without such a response."""
+    row = uow.connection.execute("SELECT preview_json,decision_json FROM signoffs WHERE id=?", (signoff_id,)).fetchone()
+    preview, decision = (_json(value) or {} for value in row or (None, None))
+    answered = (preview.get("input") or {}).get("kind"), decision.get("kind")
+    return decision.get("message_id") if answered == ("acknowledge", "respond") else False
+
+
+def latest_response(uow, signoff_id):
+    return uow.connection.execute("SELECT max(id) FROM inbox_events WHERE source_type='signoffs' AND source_id=? "
+                                  "AND ','||event_type||',' LIKE '%,response_submitted,%'", (signoff_id,)).fetchone()[0]
+
+
 def source_summary(record, table):
     record = record or {}
-    metadata = _json(record.get('metadata_json')) or {}
-    preview = _json(record.get('preview_json')) or {}
-    profile = _json(record.get('profile_json')) or {}
-    return str(record.get('title') or record.get('subject') or record.get('summary') or record.get('label')
-               or record.get('display_name') or profile.get('display_name') or metadata.get('title')
-               or metadata.get('name') or metadata.get('filename') or preview.get('title')
-               or record.get('path') or table.replace('_', ' ').rstrip('s'))[:500]
+    metadata, preview, profile = (_json(record.get(f"{name}_json")) or {} for name in ("metadata", "preview", "profile"))
+    named = ([record.get(name) for name in ("title", "subject", "summary", "label", "display_name")] + [profile.get("display_name")]
+             + [metadata.get(name) for name in ("title", "name", "filename")] + [preview.get("title"), record.get("path")])
+    return str(next(filter(None, named), None) or table.replace("_", " ").rstrip("s"))[:500]
+
+
+def reference_namespace(project):
+    return namespace(project)
 
 
 def signoff_recipients(uow, pairs):
-    """The assignees of every Task whose own note cites one of these Signoffs in that Signoff's review scope.
-
-    ``pairs`` are ``(reference_namespace, signoff_id)``. A note names the Signoff in the scope it was written in, so a
-    note may cite a Signoff of another scope; only the pairs asked for are returned, and a moved Task keeps its note's
-    scope beside the note. One statement serves every pair of a unit: a commit revisits each pending owner submission
-    as well as its own changes, and the lookup used to run once for each of them."""
-    pairs = set(pairs)
-    if not pairs:
-        return {}
+    """The assignees of the Tasks whose notes name one of these Signoffs, by ``(reference_namespace, signoff_id)``. A note names it in
+    the scope where the note was written, which a moved Task keeps beside the note."""
+    pairs, found = {*pairs}, {}
     identities = sorted({identity for _, identity in pairs})
-    rows = uow.connection.execute(
-        "SELECT COALESCE(n.reference_namespace, CASE WHEN n.project_id IS NULL THEN 'global' "
-        "ELSE 'project:' || n.project_id END) AS reference_namespace, json_extract(j.value,'$.id') AS signoff_id, a.to_id "
-        "FROM thread_messages n JOIN json_each(n.refs_json) j "
-        "JOIN relationships a ON a.project_id IS n.project_id AND a.from_type='task' "
-        "AND a.from_id=n.item_id AND a.role='assigned_to' AND a.to_type='agent' "
-        "WHERE n.item_type='task' AND n.kind='comment' AND n.refs_json<>'[]' "
-        "AND json_extract(j.value,'$.type')='signoff' "
-        f"AND json_extract(j.value,'$.id') IN ({','.join('?' * len(identities))})",
-        identities).fetchall()
-    found = {}
-    for namespace, identity, agent in rows:
-        if (namespace, identity) in pairs:
-            found.setdefault((namespace, identity), set()).add(agent)
+    for scope, identity, agent in uow.connection.execute(
+            "SELECT coalesce(n.reference_namespace,iif(n.project_id IS NULL,'global','project:'||n.project_id)), "
+            "json_extract(j.value,'$.id'), a.to_id FROM thread_messages n JOIN json_each(n.refs_json) j "
+            "JOIN relationships a ON a.project_id IS n.project_id AND a.from_type='task' AND a.from_id=n.item_id "
+            "AND a.role='assigned_to' AND a.to_type='agent' WHERE n.item_type='task' AND n.kind='comment' AND n.refs_json<>'[]' "
+            f"AND json_extract(j.value,'$.type')='signoff' AND json_extract(j.value,'$.id') IN {marks(identities)}",
+            identities) if pairs else ():
+        if (scope, identity) in pairs:
+            found.setdefault((scope, identity), set()).add(agent)
     return found
 
 
-class EventRouting(Protocol):
-    """What the host supplies to ``EventFinalizer``; each method runs inside the finalizing unit of work."""
-
-    def begin_batch(self, uow):
-        """Read the batch-wide facts once, right after the captures are read; the result is passed back opaquely."""
-
-    def coalesced_creation(self, capture) -> bool:
-        """Whether ``capture`` is the insert of a record whose later assignment edges its creation event already covers."""
-
-    def responsible(self, uow, capture) -> bool:
-        """Whether the change summons the record's assignees; True when the capture is not one that can decline to."""
-
-    def early_targets(self, uow, capture, data):
-        """The targets of a capture the host alone routes (an empty list is handled), or None to continue."""
-
-    def additional_targets(self, uow, capture, data, project, actor):
-        """The targets of a host-routed capture after the generic ones, or None when the host has none for it."""
-
-    def terminal_signoff(self, data, before, after, terminal) -> bool:
-        """``terminal`` unchanged, or False for a Signoff state that only queues its execution."""
-
-    def augment_direct(self, uow, capture, project, record, direct, responsible) -> None:
-        """Add to the target's direct recipients ``direct`` (a set) in place."""
-
-    def presentation(self, capture) -> bool:
-        """Whether the capture is a presentation change: it keeps its own group and never joins a note group."""
-
-    def augment_recipients(self, uow, project, table, identity, change, recipients, batch):
-        """Add the host's recipients of a group to ``recipients`` in place; the result is passed to ``recipient_allowed``."""
-
-    def recipient_allowed(self, uow, agent, project, table, guard) -> bool:
-        """Whether the host delivers an event of ``table`` in ``project`` to ``agent`` now."""
-
-    def presentation_summary(self, record):
-        """The event summary the host composes for ``record``, or None for the generic one."""
-
-
-ROUTING_METHODS = ('begin_batch', 'coalesced_creation', 'responsible', 'early_targets', 'additional_targets', 'terminal_signoff',
-                   'augment_direct', 'presentation', 'augment_recipients', 'recipient_allowed', 'presentation_summary')
+def _answered(table, change):
+    return table == "signoffs" and not {"response_submitted", "action_outcome"}.isdisjoint(change["types"])
 
 
 class EventFinalizer:
-    """``sources`` are the selected extensions' source handlers, ``item_types`` the host's exact ordered ``{source: typed
-    reference}`` map, ``feed_only`` the sources whose one writer is the discussion engine, and ``host`` the routing adapter."""
+    """``sources`` are the handlers of the extensions, ``item_types`` maps each source to its item type, and ``feed_only`` names the
+    sources whose captures are only for the dashboard."""
 
     def __init__(self, *, sources, item_types, feed_only, host):
-        missing = [name for name in ROUTING_METHODS if not callable(getattr(host, name, None))]
-        if missing:
-            raise TypeError('EventFinalizer needs a host routing adapter with: ' + ', '.join(missing))
+        require_methods(host, ROUTING_METHODS, "EventFinalizer needs a host routing adapter with: ")
         self.sources, self.item_types, self.feed_only, self.host = sources, item_types, feed_only, host
-        # The typed reference names resolve back to a source key; documents are typed by their kind instead.
-        self.resource_types = {v: k for k, v in item_types.items() if k != 'documents'}
+        self.resource_types = {kind: source for source, kind in item_types.items() if source != "documents"}
 
     def item_type_for(self, table):
-        """The typed reference name of a source key: a core table, or a selected extension's exact registered key."""
         return self.item_types.get(table) or self.sources.item_types.get(table)
 
     def targets(self, uow, capture):
-        """Return canonical changed records, without persisting private note bodies."""
-        table, action = capture['source_type'], capture['action']
-        before = _json(capture['before_json']) or {}
-        after = _json(capture['after_json']) or {}
+        """``(source, record, actor, event type, recipients known already)`` for each record that the captured change is told of."""
+        table, actor = capture["source_type"], capture["actor_id"]
+        before, after = (_json(capture[side]) or {} for side in ("before_json", "after_json"))
         data = after or before
-        if table in self.feed_only:
-            return []  # The engine's one discussion writer announces these records; the capture only feeds the dashboard.
-        if table == 'documents' and data.get('kind') == 'working_memory':
-            # Own working state is not a shared Material or an inbox subscription.
+        if table in self.feed_only or table == "documents" and data.get("kind") == "working_memory":
             return []
         early = self.host.early_targets(uow, capture, data)
         if early is not None:
             return early
-        project = data.get('project_id', data.get('review_project_id'))
-        actor = capture['actor_id']
-        if action == 'update' and all(before.get(k) == after.get(k) for k in set(before) | set(after) if k not in IGNORED_FIELDS):
+        project = data.get("project_id", data.get("review_project_id"))
+        if capture["action"] == "update" and not any(
+                before.get(name) != after.get(name) for name in (before.keys() | after.keys()) - IGNORED_FIELDS):
             return []
         handler = self.sources.get(table)
         if handler is not None and handler.targets is not None:
             return handler.targets(uow, data, project, actor)
-        if table == 'agent_profiles':
-            data = {**data, 'id': data['agent_id'], 'project_id': None}
-        if table == 'principals':
-            if data['kind'] != 'human': return []
-            return [('principals', {**data, 'project_id': row[0]}, actor, 'updated', set())
-                    for row in uow.connection.execute('SELECT pr.id FROM projects pr JOIN installation i ON i.owner_principal_id=? ORDER BY pr.id', (data['id'],))]
-        if table == 'project_person_details':
-            record = row_for(uow, 'principals', project, data['principal_id'])
-            return [('principals', record, actor, 'details_changed', set())] if record else []
-        if table == 'data_rows':
-            record = row_for(uow, 'data_tables', project, data['table_id'])
-            return [('data_tables', record, actor, 'rows_changed', set())] if record else []
-        if table == 'crm_entries':
-            # A CRM entry is the CRM table's row: its membership, stage and local cells are announced as one data change.
-            record = row_for(uow, 'data_tables', project, data['table_id'])
-            return [('data_tables', record, actor, 'rows_changed', set())] if record else []
-        if table == 'relationships':
-            result = []
-            resource_types = {**self.resource_types, **{kind: source for source, kind in self.sources.item_types.items()}}
-            for edge in (before, after):
-                if not edge: continue
-                for prefix in ('from', 'to'):
-                    kind = edge[prefix + '_type']
-                    source_type = resource_types.get(kind)
-                    if source_type:
-                        record = row_for(uow, source_type, project, edge[prefix + '_id'], self.sources)
-                        if record:
-                            result.append((source_type, record, actor or edge.get('created_by'), 'relationship_changed', set()))
-                    if kind in {'topic', 'person', 'material'} and not (source_type and record):
-                        record = row_for(uow, 'documents', project, edge[prefix + '_id'])
-                        if record:
-                            result.append(('documents', record, actor or edge.get('created_by'), 'relationship_changed', set()))
-                if edge['role'] == 'assigned_to' and edge['to_type'] == 'agent':
-                    source_type = resource_types.get(edge['from_type'])
-                    if source_type:
-                        record = row_for(uow, source_type, project, edge['from_id'], self.sources)
-                        if record:
-                            result.append((source_type, record, actor or edge.get('created_by'), 'assignment_changed', {edge['to_id']}))
-            return result
+        if table == "agent_profiles":
+            data = {**data, "id": data["agent_id"], "project_id": None}
+        if table == "principals":
+            projects = uow.connection.execute(
+                "SELECT pr.id FROM projects pr JOIN installation i ON i.owner_principal_id=? ORDER BY pr.id",
+                (data["id"],)) if data["kind"] == "human" else ()
+            return [(table, {**data, "project_id": owned}, actor, "updated", set()) for owned, in projects]
+        if table in PARTS:
+            whole, column, event_type = PARTS[table]
+            record = row_for(uow, whole, project, data[column])
+            return [(whole, record, actor, event_type, set())] if record else []
+        if table == "relationships":
+            return self._ends(uow, project, actor, filter(None, (before, after)))
         extra = self.host.additional_targets(uow, capture, data, project, actor)
         if extra is not None:
             return extra
-        if table == 'signoff_attention':
-            row = uow.connection.execute('SELECT * FROM signoffs WHERE id=?', (data['signoff_id'],)).fetchone()
-            return [('signoffs', dict(row), actor, 'attention_changed', set())] if row else []
-        if table == 'documents' and after.get('availability') not in (None, 'ready'):
-            return []  # File effects are announced only after durable finalization.
-        if (table == 'documents' and before.get('availability') not in (None, 'ready')
-                and (project, data['id']) not in uow.completed_file_documents):
-            return []  # Releasing an unchanged failed receipt is not a content edit.
-        recipients = set()
-        event_type = {'insert': 'created', 'update': 'updated', 'delete': 'deleted'}[action]
-        if table == 'signoffs':
-            decision_changed = after.get('decision_json') != before.get('decision_json') and after.get('decision_json') is not None
-            terminal = after.get('state') in {'applied', 'failed', 'conflicted', 'cancelled'} and before.get('state') != after.get('state')
-            terminal = self.host.terminal_signoff(data, before, after, terminal)
-            execution = _json(after.get('execution_json')) or {}
-            previous = _json(before.get('execution_json')) or {}
-            terminal_execution = execution.get('state') in {'completed', 'failed', 'canceled', 'reconciliation_required'} and execution.get('state') != previous.get('state')
-            if decision_changed or terminal or terminal_execution:
-                if data.get('proposer_agent_id'): recipients.add(data['proposer_agent_id'])
-                event_type = 'response_submitted' if decision_changed else 'action_outcome'
-                if decision_changed:
-                    actor = (_json(after['decision_json']) or {}).get('by')
-                else:
-                    # The worker executes under the proposer's authority, but its
-                    # completion is a system result the proposer must receive.
-                    actor = None
-        return [(table, data, actor, event_type, recipients)]
+        if table == "signoff_attention":
+            row = uow.connection.execute("SELECT * FROM signoffs WHERE id=?", (data["signoff_id"],)).fetchone()
+            return [("signoffs", dict(row), actor, "attention_changed", set())] if row else []
+        # A document is told of when its file is written, and not when a failed receipt only releases it.
+        if table == "documents" and (after.get("availability") not in (None, "ready") or before.get("availability") not in (None, "ready")
+                                     and (project, data["id"]) not in uow.completed_file_documents):
+            return []
+        if table == "signoffs" and (answer := self._answer(data, before, after, actor)):
+            return [(table, data, *answer)]
+        return [(table, data, actor, {"insert": "created", "update": "updated", "delete": "deleted"}[capture["action"]], set())]
+
+    def _answer(self, data, before, after, actor):
+        """The actor, event type and recipients of a change that decides or ends a Signoff; None for any other."""
+        def reaches(states, old, new):
+            return new in states and new != old
+
+        decided = after.get("decision_json") not in (None, before.get("decision_json"))
+        ended = self.host.terminal_signoff(data, before, after, reaches(TERMINAL_STATES, before.get("state"), after.get("state")))
+        previous, execution = ((_json(state.get("execution_json")) or {}).get("state") for state in (before, after))
+        if not (decided or ended or reaches(TERMINAL_EXECUTIONS, previous, execution)):
+            return None
+        # A worker carries it out with the authority of the proposer, who must still hear of the outcome: it has no actor.
+        actor = (_json(after["decision_json"]) or {}).get("by") if decided else None
+        return actor, "response_submitted" if decided else "action_outcome", {data.get("proposer_agent_id")} - {None, ""}
+
+    def _ends(self, uow, project, actor, edges):
+        known, found = {**self.resource_types, **{kind: source for source, kind in self.sources.item_types.items()}}, []
+
+        def tell(edge, end, event_type, direct=()):
+            kind, identity = edge[f"{end}_type"], edge[f"{end}_id"]
+            source = known.get(kind)
+            record = row_for(uow, source, project, identity, self.sources) if source else None
+            if not record and kind in ("topic", "person", "material") and not direct:
+                source, record = "documents", row_for(uow, "documents", project, identity)
+            if record:
+                found.append((source, record, actor or edge.get("created_by"), event_type, {*direct}))
+
+        for edge in edges:
+            tell(edge, "from", "relationship_changed")
+            tell(edge, "to", "relationship_changed")
+            if (edge["role"], edge["to_type"]) == ("assigned_to", "agent"):
+                tell(edge, "from", "assignment_changed", {edge["to_id"]})
+        return found
 
     def finalize(self, uow):
-        captures = uow.connection.execute('SELECT * FROM inbox_changes ORDER BY id').fetchall()
-        # Routing does not consume the immutable owner payload; even an unrelated write can
-        # revisit unresolved deliveries. Never materialize that text merely to route an ID.
-        pending = uow.connection.execute('SELECT s.id,s.signoff_id,s.principal_id,s.input_kind,s.proposal_json,'
-            's.decision_json,s.status_revision,p.event_id AS published_event_id FROM signoff_submissions s JOIN signoff_submission_state p '
-            "ON p.submission_id=s.id WHERE p.event_id IS NULL OR p.status<>'handled' ORDER BY s.created_at,s.id").fetchall()
-        if not captures and not pending: return
-        batch = self.host.begin_batch(uow)
-        grouped = {}
-        noted_signoffs = {json.loads(c['after_json'])['signoff_id'] for c in captures if c['source_type'] == 'signoff_notes' and c['after_json']}
-        created = {(c['source_type'], (_json(c['after_json']) or {}).get('project_id'),
-                    (_json(c['after_json']) or {}).get('id')) for c in captures
-                   if self.host.coalesced_creation(c)}
-        for capture in captures:
-            responsible = self.host.responsible(uow, capture)
-            for table, record, actor, event_type, direct in self.targets(uow, capture):
-                project = record.get('project_id', record.get('review_project_id'))
-                self.host.augment_direct(uow, capture, project, record, direct, responsible)
-                edge = _json(capture['after_json']) or _json(capture['before_json']) or {}
-                assignment = capture['source_type'] == 'relationships' and edge.get('role') == 'assigned_to'
-                if assignment and (table, project, record['id']) in created:
-                    continue  # The creation event already routes to final assignees.
-                key = (project, table, record['id'], 'assignment' if assignment else capture['id'])
-                if table == 'signoffs' and record['id'] in noted_signoffs and not self.host.presentation(capture):
-                    key = (project, table, record['id'], 'signoff_note_change')
-                if table == 'data_tables':
-                    key = (project, table, record['id'], 'table_change')
-                if key not in grouped:
-                    grouped[key] = {'record': record, 'actor': actor, 'types': [], 'direct': set(), 'responsible': responsible,
-                                    'presentation': self.host.presentation(capture)}
-                group = grouped[key]
-                group['record'] = record
-                group['actor'] = actor or group['actor']
-                if event_type not in group['types']: group['types'].append(event_type)
-                group['direct'].update(direct)
-                if table == 'signoffs' and capture['source_type'] == 'signoff_notes' and capture['after_json']:
-                    group.setdefault('note_ids', []).append(edge['id'])
-        # Canonical envelopes replace (never supplement) the generated note/decision group.
-        # Pending envelopes survive absent recipients and cleared transaction-local captures.
-        # Only captured note/decision groups on this exact card can be coalesced.
-        # Appended recovery groups are already canonical; scanning them here made an
-        # unrelated write compare every outstanding submission with every earlier one.
-        captures_by_signoff = {}
-        for key, change in grouped.items():
-            if key[1] == 'signoffs' and not change['presentation']:
-                captures_by_signoff.setdefault(key[2], []).append(key)
-        for submission in pending:
-            decision = _json(submission['decision_json'])
-            note_ids = [answer['message_id'] for answer in decision.get('answers', []) if answer.get('message_id')]
-            if decision.get('message_id'): note_ids.append(decision['message_id'])
-            for key in captures_by_signoff.get(submission['signoff_id'], ()):
-                change = grouped.get(key)
-                if change is None:
-                    continue
-                record_decision = _json(change['record'].get('decision_json')) or {}
-                if record_decision.get('submission_id') == submission['id']:
-                    change['types'] = [kind for kind in change['types'] if kind != 'response_submitted']
-                original_notes = change.get('note_ids', [])
-                if original_notes:
-                    change['note_ids'] = [note for note in original_notes if note not in note_ids]
-                    if not change['note_ids']:
-                        change['types'] = [kind for kind in change['types'] if kind != 'note_added']
-                if not change['types']: del grouped[key]
-            proposal = _json(submission['proposal_json'])
-            project = proposal['review_project_id']
-            record = row_for(uow, 'signoffs', project, submission['signoff_id'])
-            if record is None: continue
-            # Route using today's access, but present the version actually answered.
-            record = {**record, 'preview_json': proposal['preview_json'], 'decision_json': decision,
-                      'status_revision': submission['status_revision'] + (submission['input_kind'] != 'comment')}
-            direct = {record['proposer_agent_id']} if record.get('proposer_agent_id') else set()
-            grouped[(project, 'signoffs', submission['signoff_id'], 'submission:' + submission['id'])] = {
-                'record': record, 'actor': submission['principal_id'], 'direct': direct, 'responsible': True,
-                'presentation': False, 'types': ['note_added' if submission['input_kind']=='comment' else 'response_submitted'],
-                'note_ids': note_ids, 'submission_id': submission['id'], 'published_event_id': submission['published_event_id']}
+        captures = uow.connection.execute("SELECT * FROM inbox_changes ORDER BY id").fetchall()
+        # Without the payload of the owner, which can be large: any write comes here again until the submission is handled.
+        pending = uow.connection.execute(
+            "SELECT s.id,s.signoff_id,s.principal_id,s.input_kind,s.proposal_json,s.decision_json,s.status_revision,"
+            "p.event_id AS published_event_id FROM signoff_submissions s JOIN signoff_submission_state p ON p.submission_id=s.id "
+            "WHERE p.event_id IS NULL OR p.status<>'handled' ORDER BY s.created_at,s.id").fetchall()
+        if not captures and not pending:
+            return
+        batch, changes = self.host.begin_batch(uow), self._captured(uow, captures)
+        self._submitted(uow, pending, changes)
+        citing = signoff_recipients(uow, {(reference_namespace(project), identity)
+                                          for (project, table, identity, _), change in changes.items() if _answered(table, change)})
         now = utc_now()
-        # One lookup serves every Signoff change and every pending submission of the unit. A note names the Signoff in
-        # the scope it was written in; a moved Task keeps that scope beside the note.
-        noted_recipients = signoff_recipients(uow, {
-            (reference_namespace(project), identity) for (project, table, identity, _capture_id), change in grouped.items()
-            if table == 'signoffs' and {'response_submitted', 'action_outcome'} & set(change['types'])})
-        for (project, table, identity, _capture_id), change in grouped.items():
-            record, actor = change['record'], change['actor']
-            recipients = change['direct']
+        for (project, table, identity, _), change in changes.items():
+            recipients = change["direct"]
             guard = self.host.augment_recipients(uow, project, table, identity, change, recipients, batch)
-            if table == 'signoffs' and {'response_submitted', 'action_outcome'} & set(change['types']):
-                recipients.update(noted_recipients.get((reference_namespace(project), identity), ()))
-            item_type = self.item_type_for(table)
-            if table == 'documents':
-                item_type = {'context_topic': 'topic', 'context_person': 'person'}.get(record.get('kind'), 'material')
-            if table == 'data_tables':
-                # A Table's followers hear of its data changes as they hear of its comments (current access is rechecked on read).
-                recipients.update(follower_ids(uow, ThreadItem(project, 'table', identity)))
-            subscriptions = uow.connection.execute('SELECT * FROM inbox_subscriptions WHERE project_id IS ?', (project,)).fetchall()
-            for sub in subscriptions:
-                matched = sub['source_type'] == table and sub['source_id'] == identity
-                if not matched and sub['source_type'] == 'tasks' and sub['include_related']:
-                    matched = routed(uow, sub, item_type, identity)
-                if matched: recipients.add(sub['agent_id'])
-            # No self-generated wakeups. Current authorization is rechecked on reads.
-            recipients.discard(actor)
-            active = set()
-            for agent in recipients:
-                if self.host.recipient_allowed(uow, agent, project, table, guard): active.add(agent)
-            if not active: continue
-            if change.get('published_event_id') is not None:
-                # Readdress the same immutable event after configuration/access recovery;
-                # an existing recipient keeps its receipt and never gets a second copy.
-                uow.connection.executemany('INSERT OR IGNORE INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)',
-                    [(agent,change['published_event_id']) for agent in sorted(active)])
+            if _answered(table, change):
+                recipients |= citing.get((reference_namespace(project), identity), set())
+            if table == "data_tables":
+                recipients |= {*followers(uow, ThreadItem(project, "table", identity))}
+            item_type = document_type({"kind": None, **change["record"]}) if table == "documents" else self.item_type_for(table)
+            recipients |= subscribers(uow, project, item_type, identity)
+            recipients |= {agent for agent, in uow.connection.execute(
+                "SELECT agent_id FROM inbox_subscriptions WHERE project_id IS ? AND source_type=? AND source_id=?",
+                (project, table, identity))}
+            active = sorted(agent for agent in recipients - {change["actor"]}
+                            if self.host.recipient_allowed(uow, agent, project, table, guard))
+            if active:
+                # A submission that was told of already keeps its event, and only agents that never had it get it.
+                event = change.get("published_event_id") or self._write(uow, project, table, identity, change, now)
+                uow.connection.executemany("INSERT OR IGNORE INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)",
+                                           [(agent, event) for agent in active])
+        uow.connection.execute("DELETE FROM inbox_changes")
+
+    def _captured(self, uow, captures):
+        """The changes to tell of, by ``(project, source, record id, what groups them)``."""
+        states = [(capture, _json(capture["after_json"]) or {}) for capture in captures]
+        noted = {after["signoff_id"] for capture, after in states if after and capture["source_type"] == "signoff_notes"}
+        created = {(capture["source_type"], after.get("project_id"), after.get("id"))
+                   for capture, after in states if self.host.coalesced_creation(capture)}
+        changes = {}
+        for capture, after in states:
+            source, responsible = capture["source_type"], self.host.responsible(uow, capture)
+            assignment = source == "relationships" and (after or _json(capture["before_json"])).get("role") == "assigned_to"
+            for table, record, actor, event_type, direct in self.targets(uow, capture):
+                project, identity = record.get("project_id", record.get("review_project_id")), record["id"]
+                presentation = self.host.presentation(capture)
+                self.host.augment_direct(uow, capture, project, record, direct, responsible)
+                if assignment and (table, project, identity) in created:
+                    continue
+                group = "assignment" if assignment else capture["id"]
+                if table == "data_tables":
+                    group = "table_change"
+                elif table == "signoffs" and identity in noted and not presentation:
+                    group = "signoff_note_change"
+                change = changes.setdefault((project, table, identity, group), {
+                    "actor": None, "types": [], "direct": set(), "responsible": responsible, "presentation": presentation})
+                change["record"], change["actor"] = record, actor or change["actor"]
+                change["direct"] |= direct
+                if event_type not in change["types"]:
+                    change["types"].append(event_type)
+                if table == "signoffs" and source == "signoff_notes" and after:
+                    change.setdefault("note_ids", []).append(after["id"])
+        return changes
+
+    @staticmethod
+    def _submitted(uow, pending, changes):
+        """Adds a change for each open submission of the owner, which takes the place of what was captured of the same input."""
+        captured = {}
+        for key, change in changes.items():
+            if key[1] == "signoffs" and not change["presentation"]:
+                captured.setdefault(key[2], []).append(key)
+        for submission in pending:
+            signoff_id, decision = submission["signoff_id"], _json(submission["decision_json"])
+            proposal = _json(submission["proposal_json"])
+            note_ids = [answer["message_id"] for answer in (*decision.get("answers", ()), decision) if answer.get("message_id")]
+            for key in captured.get(signoff_id, ()):
+                if key not in changes:
+                    continue
+                change, told = changes[key], set()
+                if (_json(change["record"].get("decision_json")) or {}).get("submission_id") == submission["id"]:
+                    told.add("response_submitted")
+                if change.get("note_ids"):
+                    change["note_ids"] = [note for note in change["note_ids"] if note not in note_ids]
+                    if not change["note_ids"]:
+                        told.add("note_added")
+                change["types"] = [kind for kind in change["types"] if kind not in told]
+                if not change["types"]:
+                    del changes[key]
+            project = proposal["review_project_id"]
+            record = row_for(uow, "signoffs", project, signoff_id)
+            if record is None:
                 continue
-            title = self.host.presentation_summary(record) or source_summary(record, table)
-            visibility = {k: record[k] for k in ('kind', 'owning_agent_id', 'path') if k in record}
-            if table == 'signoffs' and 'response_submitted' in change['types']:
-                note = acknowledgement_note(uow, identity)
-                if note is not False:
-                    # The owner's comment that came with a read-and-acknowledge response (None for a blank one), recorded
-                    # when the event is created so clearing the event can require that it was read.
-                    visibility['response_note_id'] = note
-            if change.get('note_ids'):
-                visibility['note_ids'] = change['note_ids']
-            if change.get('submission_id'):
-                visibility.update(submission_id=change['submission_id'], submission_schema_version=1)
-            # The decision already communicates a combined closing message; one
-            # existing response event remains sufficient for consumers.
-            event_types = change['types']
-            if table == 'signoffs' and 'response_submitted' in event_types:
-                event_types = [kind for kind in event_types if kind != 'note_added']
-            cursor = uow.connection.execute(
-                'INSERT INTO inbox_events(project_id,source_type,source_id,source_revision,actor_id,event_type,summary,visibility_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                (project, table, identity, record.get('revision', record.get('status_revision')), actor,
-                 ','.join(event_types), str(title)[:500], json.dumps(visibility), now))
-            uow.connection.executemany('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', [(agent, cursor.lastrowid) for agent in sorted(active)])
-            if change.get('submission_id'):
-                uow.connection.execute('UPDATE signoff_submission_state SET event_id=?,published_at=? '
-                    'WHERE submission_id=? AND event_id IS NULL', (cursor.lastrowid, now, change['submission_id']))
-        uow.connection.execute('DELETE FROM inbox_changes')
+            comment = submission["input_kind"] == "comment"
+            changes[project, "signoffs", signoff_id, "submission:" + submission["id"]] = {
+                # Today's recipients hear of the version that the owner answered.
+                "record": {**record, "preview_json": proposal["preview_json"], "decision_json": decision,
+                           "status_revision": submission["status_revision"] + (not comment)},
+                "actor": submission["principal_id"], "direct": {record.get("proposer_agent_id")} - {None, ""}, "responsible": True,
+                "presentation": False, "types": ["note_added" if comment else "response_submitted"], "note_ids": note_ids,
+                "submission_id": submission["id"], "published_event_id": submission["published_event_id"]}
+
+    def _write(self, uow, project, table, identity, change, now):
+        record, types, submission_id = change["record"], change["types"], change.get("submission_id")
+        visibility = {name: record[name] for name in ("kind", "owning_agent_id", "path") if name in record}
+        if table == "signoffs" and "response_submitted" in types:
+            types = [kind for kind in types if kind != "note_added"]
+            note = acknowledgement_note(uow, identity)
+            if note is not False:
+                visibility["response_note_id"] = note  # which the reader must name to clear the event
+        if change.get("note_ids"):
+            visibility["note_ids"] = change["note_ids"]
+        if submission_id:
+            visibility |= {"submission_id": submission_id, "submission_schema_version": 1}
+        summary = self.host.presentation_summary(record) or source_summary(record, table)
+        event = uow.connection.execute(
+            "INSERT INTO inbox_events(project_id,source_type,source_id,source_revision,actor_id,event_type,summary,visibility_json,"
+            "created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (project, table, identity, record.get("revision", record.get("status_revision")), change["actor"], ",".join(types),
+             str(summary)[:500], json.dumps(visibility), now)).lastrowid
+        if submission_id:
+            uow.connection.execute("UPDATE signoff_submission_state SET event_id=?,published_at=? "
+                                   "WHERE submission_id=? AND event_id IS NULL", (event, now, submission_id))
+        return event

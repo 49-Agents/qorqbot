@@ -1,17 +1,6 @@
-"""Descriptor-relative capture of authored files for history.
-
-Adapted from the pinned v2.2 donor. Symlinks are never followed, excluded and nested-repository directories are never
-entered, and a file that changes while it is read is reported as incomplete rather than recorded as a stable snapshot.
-Every included file keeps its complete bytes.
-
-Beyond the donor, the capture knows the trusted excluded subtrees of the selected areas (domain-owned generated
-projections) and re-applies every exclusion when it carries a previously saved version forward, so an exclusion can
-never smuggle earlier private content into the new tree through an unreadable or changing path.
-"""
-from __future__ import annotations
-
 import errno
 import hashlib
+from itertools import accumulate
 import os
 import re
 import stat
@@ -19,296 +8,242 @@ import time
 
 from qorqut_system import private_files
 
-from ._git import EXECUTABLE, REGULAR
-
+REGULAR, EXECUTABLE = "100644", "100755"
 CHUNK = 1 << 20
 SNIFF = 8192
 MAX_DEPTH = 64
-# A cached file stat is trusted only when the file was already this old when it
-# was read, so a later same-tick change cannot hide behind identical timestamps.
+# A file that changed less than this before it was read is read again next time: a second change within the same clock
+# tick would leave its times as they were.
 SETTLE_NS = 2_000_000_000
 
-PROVIDER_CONFIG = frozenset({'.claude', '.codex', '.gemini', '.mcp.json', '.claude.json'})
-CACHES = frozenset({'__pycache__', '.cache', 'cache', '.pytest_cache', '.mypy_cache', '.ruff_cache',
-                    '.tox', '.npm', '.pnpm-store'})
-VIRTUALENVS = frozenset({'.venv', 'venv'})
-CREDENTIALS = frozenset({'credentials', '.credentials', '.netrc', '_netrc', '.npmrc', '.pypirc',
-                         '.git-credentials', '.htpasswd', '.ssh', '.aws', '.gnupg', '.azure', '.kube'})
-CREDENTIAL_PREFIXES = ('credentials.', '.credentials.', 'client_secret', 'service-account', 'service_account')
-KEY_NAMES = ('id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519')
-KEY_SUFFIXES = ('.pem', '.key', '.p8', '.p12', '.pfx', '.jks', '.keystore', '.ppk')
-PRIVATE_KEY = re.compile(rb'^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|^PuTTY-User-Key-File-', re.MULTILINE)
+EXCLUDED_NAMES = {name: reason for reason, names in {
+    "nested_git": (".git",),
+    "runtime": (".runtime",),
+    "provider_config": (".claude", ".codex", ".gemini", ".mcp.json", ".claude.json"),
+    "cache": ("__pycache__", ".cache", "cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".npm",
+              ".pnpm-store"),
+    "virtualenv": (".venv", "venv"),
+    "node_modules": ("node_modules",),
+    "credentials": ("credentials", ".credentials", ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials",
+                    ".htpasswd", ".ssh", ".aws", ".gnupg", ".azure", ".kube"),
+}.items() for name in names}
+# The group that matches is the reason. Git itself drops the unsafe names from an index without a word.
+EXCLUDED_PATTERN = re.compile(r"""
+    (?P<unsafe_name> \.git[ .]* | git~\d+ )
+  | (?P<env_file> \.env (?:\..*)? )
+  | (?P<credentials> (?: \.?credentials\. | client_secret | service[-_]account ) .* )
+  | (?P<private_key> .* \. (?:pem|key|p8|p12|pfx|jks|keystore|ppk) | id_(?:rsa|dsa|ecdsa|ed25519) (?:\..*(?<!\.pub))? )
+""", re.VERBOSE | re.DOTALL)
+PRIVATE_KEY = re.compile(rb"^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|^PuTTY-User-Key-File-", re.MULTILINE)
 
 
-class Changed(Exception):
-    """The file or directory changed while it was being captured."""
+class _Excluded(Exception):
+    """The path does not belong to history."""
+
+
+class _Incomplete(Exception):
+    """The path could not be captured this time, so its saved version stays."""
+
+
+CHANGED = "changed_during_capture"
 
 
 def excluded_name(name):
-    """Why an entry is private runtime or credential material, judged by name alone."""
-    lowered = name.lower()
-    if lowered == '.git':
-        return 'nested_git'
-    # Git silently drops these from an index, so an included file would not be kept.
-    if lowered.rstrip(' .') == '.git' or re.fullmatch(r'git~\d+', lowered):
-        return 'unsafe_name'
-    if lowered == '.runtime':
-        return 'runtime'
-    if lowered in PROVIDER_CONFIG:
-        return 'provider_config'
-    if lowered in CACHES:
-        return 'cache'
-    if lowered in VIRTUALENVS:
-        return 'virtualenv'
-    if lowered == 'node_modules':
-        return 'node_modules'
-    if lowered == '.env' or lowered.startswith('.env.'):
-        return 'env_file'
-    if lowered in CREDENTIALS or lowered.startswith(CREDENTIAL_PREFIXES):
-        return 'credentials'
-    if lowered.endswith(KEY_SUFFIXES) or any(
-            lowered == key or (lowered.startswith(key + '.') and not lowered.endswith('.pub'))
-            for key in KEY_NAMES):
-        return 'private_key'
-    return None
+    name = name.lower()
+    match = EXCLUDED_PATTERN.fullmatch(name)
+    return EXCLUDED_NAMES.get(name) or match and match.lastgroup
+
+
+def blob_hash(size, data=b""):
+    """The SHA-1 that names a Git blob of ``size`` bytes; feed it the ``data`` that is not given here."""
+    return hashlib.sha1(b"blob %d\0" % size + data)
+
+
+def _mode(info):
+    return EXECUTABLE if private_files.mode_of(info, mask=0o100) else REGULAR
 
 
 def _identity(info):
-    return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev]
 
 
-def _digest(fd, size):
-    """Git blob ID of exactly ``size`` bytes, and the head of the content."""
-    digest, total, head = hashlib.sha1(b'blob %d\0' % size), 0, b''
-    while True:
-        chunk = os.read(fd, CHUNK)
-        if not chunk:
-            break
-        if not head:
-            head = chunk[:SNIFF]
-        total += len(chunk)
-        if total > size:
-            raise Changed
-        digest.update(chunk)
-    if total != size:
-        raise Changed
-    return digest.hexdigest(), head
+def _joined(parts):
+    """``a``, ``a/b``, ``a/b/c``"""
+    return accumulate(parts, "{}/{}".format)
 
 
-def _verify(parent, name, fd, before):
-    """The open file kept its identity and is still what the directory entry names."""
-    if _identity(private_files.stat_folder(fd)) != _identity(before):
-        raise Changed
+def _access(operation, *arguments, **options):
+    try:
+        return operation(*arguments, **options)
+    except FileNotFoundError:
+        raise _Incomplete(CHANGED) from None
+    except OSError as error:
+        raise _Excluded("symlink") if error.errno == errno.ELOOP else _Incomplete("unreadable") from None
+
+
+def _open_folder(parent, name):
+    try:
+        return private_files.open_child_folder(parent, name)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        try:
+            mode = private_files.stat_entry(parent, name).st_mode
+        except OSError:
+            raise _Incomplete(CHANGED) from None
+        if stat.S_ISDIR(mode):
+            raise _Incomplete("unreadable") from None
+        raise _Excluded("symlink" if stat.S_ISLNK(mode) else "not_a_directory") from None
+
+
+def _bare_repository(folder, names):
+    try:
+        return {"head", "objects", "refs"} <= names and all(
+            stat.S_ISDIR(private_files.stat_entry(folder, name).st_mode) for name in ("objects", "refs"))
+    except OSError:
+        return False
+
+
+def _require_same(parent, name, file, before):
+    """The open file did not change since ``before``, and its name still leads to it."""
+    same = _identity(private_files.stat_folder(file)) == _identity(before)
     try:
         now = private_files.stat_entry(parent, name)
-    except OSError as error:
-        raise Changed from error
-    if not stat.S_ISREG(now.st_mode) or (now.st_ino, now.st_dev) != (before.st_ino, before.st_dev):
-        raise Changed
+    except OSError:
+        same = False
+    if not same or not stat.S_ISREG(now.st_mode) or not os.path.samestat(now, before):
+        raise _Incomplete(CHANGED)
+
+
+def _inspect(parent, name, file):
+    """The stat, the blob ID and whether the file had settled when it was read."""
+    before, started = private_files.stat_folder(file), time.time_ns()
+    if not stat.S_ISREG(before.st_mode):
+        raise _Excluded("special_file")
+    digest, head, left = blob_hash(before.st_size), b"", before.st_size
+    while left >= 0 and (chunk := os.read(file, CHUNK)):
+        head = head or chunk[:SNIFF]
+        digest.update(chunk)
+        left -= len(chunk)
+    if left:
+        raise _Incomplete(CHANGED)
+    _require_same(parent, name, file, before)
+    if PRIVATE_KEY.search(head):
+        raise _Excluded("private_key")
+    return before, digest.hexdigest(), max(before.st_mtime_ns, before.st_ctime_ns) <= started - SETTLE_NS
 
 
 class Capture:
-    """Collect ``{path: (mode, oid)}`` for authored files; write new blobs through ``git``."""
+    """Collects ``entries`` (``{path: (mode, blob ID)}``) of authored files and writes their new blobs through ``git``.
+    ``base`` holds the entries of the last snapshot, ``cache`` its ``fresh``: files known by their stat alone."""
 
     def __init__(self, git, base, cache, *, excluded=frozenset()):
-        self.git, self.base, self.cache = git, base, cache
-        self.excluded = frozenset(excluded)
+        self.git, self.base, self.cache, self.excluded = git, base, cache, frozenset(excluded)
         self.entries, self.fresh = {}, {}
-        self.exclusions, self.incomplete, self.carry = [], [], set()
-        self.areas = []
+        self.areas, self.exclusions, self.incomplete = [], [], []
+        self.carry = set()
         self.files = self.bytes = 0
 
-    def _exclude(self, path, reason):
-        self.exclusions.append((path, reason))
-
     def exclude_area(self, label, reason):
-        """Record an area that could not be opened at all; nothing of it is carried into the new tree."""
-        self._exclude(label, reason)
+        self.exclusions.append((label, reason))
 
-    def _blocked(self, path):
-        """Whether a saved path may no longer be carried: outside the scanned areas, or excluded by policy."""
-        for area in self.areas:
-            if path.startswith(area + '/'):
-                inside = path[len(area) + 1:].split('/')
-                if any(excluded_name(part) for part in inside):
-                    return True
-                return any(area + '/' + '/'.join(inside[:n]) in self.excluded for n in range(1, len(inside) + 1))
-        return True
-
-    def _incomplete(self, path, reason):
-        self.incomplete.append((path, reason))
-        self.carry.add(path)
+    def scan_area(self, root, parts):
+        """``parts`` lead from the open folder ``root`` to the area, which may be missing."""
+        self.areas.append("/".join(parts))
+        folder, path = private_files.duplicate_folder(root), ""
+        try:
+            for part, path in zip(parts, _joined(parts)):
+                try:
+                    child = _open_folder(folder, part)
+                except FileNotFoundError:
+                    return
+                folder.close()
+                folder = child
+            self._walk(folder, path, 0)
+        except (_Excluded, _Incomplete) as skip:
+            self._skip(path, skip)
+        finally:
+            folder.close()
 
     def finish(self):
-        """Entries plus the previous version of anything that could not be captured now."""
+        """The entries, with the saved version of every path that could not be captured now."""
         for path, entry in self.base.items():
-            parts = path.split('/')
-            if path not in self.entries and any('/'.join(parts[:n]) in self.carry
-                                                for n in range(1, len(parts) + 1)) and not self._blocked(path):
+            if path not in self.entries and not self.carry.isdisjoint(_joined(path.split("/"))) and self._allowed(path):
                 self.entries[path] = entry
         return self.entries
 
-    def scan_area(self, root, parts):
-        """Capture one authored area below the operations root descriptor."""
-        fd, walked = private_files.duplicate_folder(root), []
-        self.areas.append('/'.join(parts))
-        try:
-            for part in parts:
-                walked.append(part)
-                path = '/'.join(walked)
-                try:
-                    child = private_files.open_child_folder(fd, part)
-                except FileNotFoundError:
-                    return
-                except OSError:
-                    self._open_failure(fd, part, path)
-                    return
-                fd.close()
-                fd = child
-            self._walk(fd, path, 0)
-        finally:
-            fd.close()
+    def _allowed(self, path):
+        for area in self.areas:
+            if path.startswith(area + "/"):
+                inside = path[len(area) + 1:].split("/")
+                return not any(map(excluded_name, inside)) and self.excluded.isdisjoint(
+                    f"{area}/{below}" for below in _joined(inside))
+        return False
 
-    def _open_failure(self, parent, name, path):
-        try:
-            info = private_files.stat_entry(parent, name)
-        except OSError:
-            self._incomplete(path, 'changed_during_capture')
-            return
-        if stat.S_ISLNK(info.st_mode):
-            self._exclude(path, 'symlink')
-        elif stat.S_ISDIR(info.st_mode):
-            self._incomplete(path, 'unreadable')
+    def _skip(self, path, skip):
+        if isinstance(skip, _Excluded):
+            self.exclusions.append((path, str(skip)))
         else:
-            self._exclude(path, 'not_a_directory')
+            self.incomplete.append((path, str(skip)))
+            self.carry.add(path)
 
-    def _walk(self, fd, path, depth):
+    def _walk(self, folder, path, depth):
         if depth > MAX_DEPTH:
-            self._incomplete(path, 'depth_limit')
-            return
+            raise _Incomplete("depth_limit")
         try:
-            names = sorted(private_files.list_entries(fd), key=os.fsencode)
+            names = sorted(private_files.list_entries(folder), key=os.fsencode)
         except OSError:
-            self._incomplete(path, 'unreadable')
-            return
+            raise _Incomplete("unreadable") from None
         lowered = {name.lower() for name in names}
-        if '.git' in lowered or self._bare_repository(fd, lowered):
-            self._exclude(path, 'nested_git')
-            return
-        if 'pyvenv.cfg' in lowered:
-            self._exclude(path, 'virtualenv')
-            return
+        if ".git" in lowered or _bare_repository(folder, lowered):
+            raise _Excluded("nested_git")
+        if "pyvenv.cfg" in lowered:
+            raise _Excluded("virtualenv")
         for name in names:
-            child = f'{path}/{name}'
-            reason = excluded_name(name)
-            if reason:
-                self._exclude(child, reason)
-                continue
-            if child in self.excluded:
-                self._exclude(child, 'generated_projection')
-                continue
+            child = f"{path}/{name}"
             try:
-                listed = private_files.stat_entry(fd, name)
+                self._entry(folder, name, child, depth)
+            except (_Excluded, _Incomplete) as skip:
+                self._skip(child, skip)
+
+    def _entry(self, parent, name, path, depth):
+        reason = excluded_name(name) or path in self.excluded and "generated_projection"
+        if reason:
+            raise _Excluded(reason)
+        info = _access(private_files.stat_entry, parent, name)
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                folder = _open_folder(parent, name)
             except FileNotFoundError:
-                self._incomplete(child, 'changed_during_capture')
-                continue
-            except OSError:
-                self._incomplete(child, 'unreadable')
-                continue
-            if stat.S_ISLNK(listed.st_mode):
-                self._exclude(child, 'symlink')
-            elif stat.S_ISDIR(listed.st_mode):
-                self._directory(fd, name, child, depth)
-            elif stat.S_ISREG(listed.st_mode):
-                self._file(fd, name, child, listed)
-            else:
-                self._exclude(child, 'special_file')
+                raise _Incomplete(CHANGED) from None
+            try:
+                self._walk(folder, path, depth + 1)
+            finally:
+                folder.close()
+        elif stat.S_ISREG(info.st_mode):
+            self._file(parent, name, path, info)
+        else:
+            raise _Excluded("symlink" if stat.S_ISLNK(info.st_mode) else "special_file")
 
-    @staticmethod
-    def _bare_repository(fd, lowered):
-        if not {'head', 'objects', 'refs'} <= lowered:
-            return False
-        try:
-            return all(stat.S_ISDIR(private_files.stat_entry(fd, name).st_mode)
-                       for name in ('objects', 'refs'))
-        except OSError:
-            return False
-
-    def _directory(self, parent, name, path, depth):
-        try:
-            fd = private_files.open_child_folder(parent, name)
-        except FileNotFoundError:
-            self._incomplete(path, 'changed_during_capture')
-            return
-        except OSError:
-            self._open_failure(parent, name, path)
-            return
-        try:
-            self._walk(fd, path, depth + 1)
-        finally:
-            fd.close()
-
-    def _file(self, parent, name, path, listed):
-        known = self.base.get(path)
-        cached = self.cache.get(path)
-        mode = EXECUTABLE if private_files.mode_of(listed, mask=0o100) else REGULAR
-        if cached and known and known == (mode, cached[6]) and tuple(cached[:5]) == _identity(listed):
-            self.entries[path], self.fresh[path] = known, cached
-            self.files, self.bytes = self.files + 1, self.bytes + listed.st_size
-            return
-        try:
-            self._capture_file(parent, name, path)
-        except Changed:
-            self._incomplete(path, 'changed_during_capture')
-
-    def _capture_file(self, parent, name, path):
-        try:
-            fd = private_files.open_read(parent, name, nonblock=True)
-        except FileNotFoundError as error:
-            raise Changed from error
-        except OSError as error:
-            if error.errno == errno.ELOOP:
-                self._exclude(path, 'symlink')
-            else:
-                self._incomplete(path, 'unreadable')
-            return
-        try:
-            before = private_files.stat_folder(fd)
-            if not stat.S_ISREG(before.st_mode):
-                self._exclude(path, 'special_file')
-                return
-            started = time.time_ns()
-            oid, head = _digest(fd, before.st_size)
-            _verify(parent, name, fd, before)
-        except OSError:
-            self._incomplete(path, 'unreadable')
-            return
-        finally:
-            os.close(fd)
-        if PRIVATE_KEY.search(head):
-            self._exclude(path, 'private_key')
-            return
-        entry = (EXECUTABLE if private_files.mode_of(before, mask=0o100) else REGULAR, oid)
-        if self.base.get(path) != entry:
-            self._store(parent, name, before, oid)
+    def _file(self, parent, name, path, info):
+        saved, settled = self.base.get(path), True
+        entry = saved
+        if not saved or saved[0] != _mode(info) or self.cache.get(path) != [*_identity(info), *saved]:
+            file = _access(private_files.open_read, parent, name, nonblock=True)
+            try:
+                info, oid, settled = _access(_inspect, parent, name, file)
+                entry = _mode(info), oid
+                if entry != saved:
+                    os.lseek(file, 0, os.SEEK_SET)
+                    with os.fdopen(file, "rb", buffering=0, closefd=False) as stream:
+                        stored = self.git.write_blob(stdin=stream)
+                    _require_same(parent, name, file, info)
+                    if stored != oid:
+                        raise _Incomplete(CHANGED)
+            finally:
+                os.close(file)
         self.entries[path] = entry
-        self.files, self.bytes = self.files + 1, self.bytes + before.st_size
-        if max(before.st_mtime_ns, before.st_ctime_ns) <= started - SETTLE_NS:
-            self.fresh[path] = [*_identity(before), *entry]
-
-    def _store(self, parent, name, before, oid):
-        """Stream the unchanged file into the repository and confirm the identical blob."""
-        try:
-            fd = private_files.open_read(parent, name, nonblock=True)
-        except OSError as error:
-            raise Changed from error
-        try:
-            if _identity(private_files.stat_folder(fd)) != _identity(before):
-                raise Changed
-            with os.fdopen(fd, 'rb', buffering=0, closefd=False) as stream:
-                stored = self.git.write_blob(stdin=stream)
-            _verify(parent, name, fd, before)
-        finally:
-            os.close(fd)
-        if stored != oid:
-            raise Changed
+        self.files += 1
+        self.bytes += info.st_size
+        if settled:
+            self.fresh[path] = [*_identity(info), *entry]

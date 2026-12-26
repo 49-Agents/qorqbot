@@ -683,7 +683,7 @@ class PooledConnectionTests(StoreCase):
 
         def body(uow):
             if not used:
-                used.append(uow.connection._connection)  # the real connection under the optimistic handle
+                used.append(uow.connection._target)  # the real connection under the optimistic handle
                 cursor = uow.connection.execute("SELECT name FROM change_sequences")
                 held.append(cursor)
                 cursor.fetchone()

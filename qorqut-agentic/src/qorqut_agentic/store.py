@@ -1,62 +1,27 @@
-"""Runtime SQLite state: journal, change feed, cursors, receipts and workflow runs.
-
-The database lives in the explicit state directory, never inside the authoring
-Git tree. Connections are short-lived; write transactions are ``BEGIN
-IMMEDIATE`` so concurrent processes serialize cleanly.
-"""
-
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Iterator
 
 from qorqut_system import locks, private_files, processes
 from qorqut_system.errors import PrivateFileError
 
 from .errors import AgenticError, StoreError
+from .util import ensure
 
 SCHEMA_VERSION = 3
 DB_NAME = "state.sqlite3"
 LOCK_NAME = "authoring.lock"
-SCRATCH_DIR = "scratch"
-LOCK_TIMEOUT_SECONDS = 30.0
+UNFINISHED_PUBLICATION = "stage NOT IN ('prepared','merged','complete','superseded')"
 
-_LOCK_REGISTRY = {}
-_LOCK_REGISTRY_MUTEX = threading.RLock()
-# Raised each time this process releases an authoring lock held exclusively, whether or not its body raised.
-# Every in-process change to an authored tree happens under that lock, so an unchanged value means no such change
-# finished since it was read. It is never compared across processes.
-_AUTHORING_GENERATION = 0
-
-
-_INHERITED_CONNECTIONS = []
-
-
-def authoring_generation() -> int:
-    with _LOCK_REGISTRY_MUTEX:
-        return _AUTHORING_GENERATION
-
-
-def _locks_after_fork():
-    global _LOCK_REGISTRY, _LOCK_REGISTRY_MUTEX
-    # Closing inherited descriptors does not unlock the parent's open-file
-    # description; never use flock(LOCK_UN) from the child.
-    for owner in _LOCK_REGISTRY.values():
-        try:
-            owner['lock'].close()
-        except OSError:
-            pass
-    _LOCK_REGISTRY = {}
-    _LOCK_REGISTRY_MUTEX = threading.RLock()
-
-
-processes.register_after_fork(_locks_after_fork)
-
+# sqlite_master is compared with this text, white space included.
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -225,21 +190,70 @@ CREATE TABLE IF NOT EXISTS workflow_ops (
 );
 """
 
+_held: list[SimpleNamespace] = []  # the authoring locks of this process, one for each owning thread and file
+_mutex = threading.Lock()
+_generation = 0
+_inherited: list[sqlite3.Connection | None] = []
+
+
+def authoring_generation() -> int:
+    """Moves when this process has released an exclusive authoring lock, under which every edit is made."""
+    return _generation
+
+
+def _forget_locks():
+    # Only closed: unlocking in the child would release the parent's lock.
+    global _mutex
+    for held in _held:
+        try:
+            held.lock.close()
+        except OSError:
+            pass
+    _held.clear()
+    _mutex = threading.Lock()
+
+
+processes.register_after_fork(_forget_locks)
+
+
+def _install(conn, version):
+    """Add the tables of ``version`` in the caller's transaction, which executescript would commit."""
+    from .overseer import schema
+    for statement in {1: DDL, 2: schema.DDL, 3: schema.OUTSIDE_DDL}[version].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
 
 def _verify_layout(conn, version):
-    from .overseer import schema
-    expected = sqlite3.connect(":memory:")
-    try:
-        expected.executescript(DDL)
-        if version in ("2", "3"):
-            schema.install(expected)
-        if version == "3":
-            schema.install_v3(expected)
-        query = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
-        if [tuple(row) for row in conn.execute(query)] != [tuple(row) for row in expected.execute(query)]:
-            raise StoreError("unknown or partial state schema", code="state_mismatch")
-    finally:
-        expected.close()
+    query = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+    with closing(sqlite3.connect(":memory:")) as expected:
+        for step in range(1, int(version) + 1):
+            _install(expected, step)
+        ensure([tuple(row) for row in conn.execute(query)] == expected.execute(query).fetchall(),
+               "unknown or partial state schema", StoreError, code="state_mismatch")
+
+
+def _meta(conn):
+    return {key: value for key, value in conn.execute("SELECT key, value FROM meta")}
+
+
+def _refuse_pending(conn):
+    ensure(not any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                   for table in ("pending_changes", "pending_files")),
+           "unfinished authoring requires recovery", StoreError, code="state_mismatch")
+
+
+def _upgrade(conn, version, completed_at):
+    _install(conn, version)
+    conn.execute("INSERT INTO overseer_migrations VALUES (?, ?, ?)", (version - 1, version, completed_at))
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(version),))
+
+
+def _migrated(conn, version):
+    row = conn.execute("SELECT completed_at FROM overseer_migrations WHERE from_version = ? AND to_version = ?",
+                       (version - 1, version)).fetchone()
+    ensure(row, f"state was not migrated from schema {version - 1}", StoreError, code="state_mismatch")
+    return {"from_version": version - 1, "to_version": version, "completed_at": row[0], "replayed": True}
 
 
 class Store:
@@ -247,74 +261,56 @@ class Store:
         self.state_dir = Path(state_dir)
         self.db_path = self.state_dir / DB_NAME
         self.lock_path = self.state_dir / LOCK_NAME
-        self.scratch_dir = self.state_dir / SCRATCH_DIR
-        # One kept read-only connection, used for nothing but ``data_version``: its values are comparable only on
-        # the same connection, so each opening gets its own serial and a value is never compared across two.
-        self._version_mutex = threading.Lock()
-        self._version_conn: sqlite3.Connection | None = None
-        self._version_pid = os.getpid()
-        self._version_serial = 0
+        self.scratch_dir = self.state_dir / "scratch"
+        self._watch = SimpleNamespace(pid=os.getpid(), serial=0, conn=None, mutex=threading.Lock())
 
-    # -- connections -----------------------------------------------------------
+    def _open(self, mode, timeout, **options):
+        return sqlite3.connect(f"{self.db_path.absolute().as_uri()}?mode={mode}", uri=True, timeout=timeout,
+                               isolation_level=None, **options)
+
     def data_version(self) -> tuple[int, int] | None:
-        """``(connection serial, PRAGMA data_version)``; it moves whenever another connection commits a change.
+        """``(connection serial, data_version)``, which moves when another connection commits; ``None`` means changed.
 
-        ``None`` means it could not be read, and must be taken as "changed". A failed connection is discarded and
-        the next call opens a new one under a new serial.
-        """
-        if self._version_pid != os.getpid():
-            # A connection must not be used across fork, and the mutex may have been held by a thread that is gone.
-            # The inherited connection is kept referenced, never closed or used, in the child.
-            if self._version_conn is not None:
-                _INHERITED_CONNECTIONS.append(self._version_conn)
-            self._version_mutex = threading.Lock()
-            self._version_conn = None
-            self._version_pid = os.getpid()
-            self._version_serial += 1
-        with self._version_mutex:
+        SQLite's number compares only on one connection, so one is kept for it."""
+        watch = self._watch
+        if watch.pid != os.getpid():
+            # The parent's connection may be neither used nor closed here, so it is only kept alive.
+            _inherited.append(watch.conn)
+            watch = self._watch = SimpleNamespace(pid=os.getpid(), serial=watch.serial + 1, conn=None,
+                                                  mutex=threading.Lock())
+        with watch.mutex:
             try:
-                if self._version_conn is None:
-                    self._version_serial += 1
-                    self._version_conn = sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro", uri=True,
-                                                         timeout=1.0, isolation_level=None, check_same_thread=False)
-                row = self._version_conn.execute("PRAGMA data_version").fetchone()
-                return self._version_serial, int(row[0])
+                if watch.conn is None:
+                    watch.serial += 1
+                    watch.conn = self._open("ro", 1.0, check_same_thread=False)
+                return watch.serial, int(watch.conn.execute("PRAGMA data_version").fetchone()[0])
             except (sqlite3.Error, TypeError, ValueError):
-                conn, self._version_conn = self._version_conn, None
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
+                failed, watch.conn = watch.conn, None
+                try:
+                    if failed is not None:
+                        failed.close()
+                except sqlite3.Error:
+                    pass
                 return None
 
     def connect(self, *, readonly: bool = False, create: bool = False) -> sqlite3.Connection:
-        mode = "rwc" if create else ("ro" if readonly else "rw")
         try:
-            conn = sqlite3.connect(self.db_path.absolute().as_uri() + f"?mode={mode}",
-                                   uri=True, timeout=30.0, isolation_level=None)
+            conn = self._open("rwc" if create else "ro" if readonly else "rw", 30.0)
         except sqlite3.OperationalError as exc:
             raise StoreError("cannot open the existing runtime database", details={"state": str(self.state_dir)}) from exc
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = FULL")
+        for setting in ("busy_timeout = 30000", "foreign_keys = ON", "synchronous = FULL"):
+            conn.execute("PRAGMA " + setting)
         return conn
 
     @contextmanager
     def reader(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect(readonly=True)
-        try:
+        with closing(self.connect(readonly=True)) as conn:
             yield conn
-        finally:
-            conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """A write transaction. ``BaseException`` rolls back, so an injected crash
-        inside the block leaves nothing half-written."""
-        conn = self.connect()
-        try:
+        with closing(self.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
@@ -322,169 +318,125 @@ class Store:
                 conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
-        finally:
-            conn.close()
 
-    # -- lifecycle -------------------------------------------------------------
     def exists(self) -> bool:
         if not self.db_path.is_file():
             return False
         with self.reader() as conn:
             try:
-                row = conn.execute("SELECT value FROM meta WHERE key = 'initialized_at'").fetchone()
+                return "initialized_at" in _meta(conn)
             except sqlite3.DatabaseError:
                 return False
-        return row is not None
 
     def create(self, root_path: str, initialized_at: str, instance_id: str) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         private_files.set_private(self.state_dir, mode=0o700)
         self.scratch_dir.mkdir(exist_ok=True)
-        conn = self.connect(create=True)
-        try:
+        with closing(self.connect(create=True)) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.executescript(DDL)
             conn.execute("BEGIN IMMEDIATE")
-            from .overseer.schema import install, install_v3
-            install(conn)
-            install_v3(conn)
-            for key, value in (
-                ("schema_version", str(SCHEMA_VERSION)),
-                ("root_path", root_path),
-                ("instance_id", instance_id),
-                ("initialized_at", initialized_at),
-            ):
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+            for version in range(1, SCHEMA_VERSION + 1):
+                _install(conn, version)
+            conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [
+                ("schema_version", str(SCHEMA_VERSION)), ("root_path", root_path), ("instance_id", instance_id),
+                ("initialized_at", initialized_at)])
             conn.execute("COMMIT")
-        finally:
-            conn.close()
         self.lock_path.touch(mode=0o600, exist_ok=True)
 
     def verify(self, root_path: str, *, rebind_root: bool = False) -> dict[str, str]:
-        """Check the store exists, has a supported version and matches ``root_path``."""
-        if not self.exists():
-            raise StoreError(
-                f"no initialized agentic state at {self.state_dir}; open never creates one",
-                code="store_not_initialized",
-                details={"state": str(self.state_dir)},
-            )
+        ensure(self.exists(), f"no initialized agentic state at {self.state_dir}; open never creates one", StoreError,
+               state=str(self.state_dir))
         with self.reader() as conn:
-            meta = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
-            if meta.get("schema_version") == str(SCHEMA_VERSION):
-                _verify_layout(conn, str(SCHEMA_VERSION))
-        if meta.get("schema_version") != str(SCHEMA_VERSION):
-            raise StoreError(
-                f"unsupported state schema version {meta.get('schema_version')!r}",
-                code="migration_required" if meta.get("schema_version") in ("1", "2") else "state_mismatch",
-                details={"found": meta.get("schema_version"), "supported": SCHEMA_VERSION},
-            )
+            meta = _meta(conn)
+            found = meta.get("schema_version")
+            if found == str(SCHEMA_VERSION):
+                _verify_layout(conn, found)
+        ensure(found == str(SCHEMA_VERSION), f"unsupported state schema version {found!r}", StoreError,
+               code="migration_required" if found in ("1", "2") else "state_mismatch",
+               found=found, supported=SCHEMA_VERSION)
         if meta.get("root_path") != root_path:
-            if not rebind_root:
-                raise StoreError(
-                    "the state store is bound to a different authoring root; pass rebind_root=True to move it",
-                    code="state_mismatch",
-                    details={"bound_root": meta.get("root_path"), "given_root": root_path},
-                )
+            ensure(rebind_root, "the state store is bound to a different authoring root; pass rebind_root=True to move it",
+                   StoreError, code="state_mismatch", bound_root=meta.get("root_path"), given_root=root_path)
             with self.transaction() as conn:
                 conn.execute("UPDATE meta SET value = ? WHERE key = 'root_path'", (root_path,))
             meta["root_path"] = root_path
         return meta
 
-    def migrate_to_current(self, root_path: str, completed_at: str) -> dict[str, object]:
-        """Validate the exact known schema and upgrade all required steps atomically."""
-        if not self.exists():
-            raise StoreError("no initialized agentic state", code="store_not_initialized")
+    @contextmanager
+    def _migrating(self):
+        ensure(self.exists(), "no initialized agentic state", StoreError)
         with self.lock(exclusive=True), self.transaction() as conn:
+            yield conn
+
+    def migrate_to_current(self, root_path: str, completed_at: str) -> dict[str, object]:
+        with self._migrating() as conn:
             return self._migrate_to_current(conn, root_path, completed_at)
 
     def _migrate_to_current(self, conn, root_path: str, completed_at: str) -> dict[str, object]:
-        """Perform the validated transition on the caller-owned transaction."""
-        import re
-        from .overseer import schema
+        """Works in the caller's transaction."""
         try:
-            meta = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM meta")}
+            meta = _meta(conn)
             version = meta.get("schema_version")
-            if (version not in ("1", "2", "3") or meta.get("root_path") != root_path
-                    or not re.fullmatch(r"inst_[0-9a-f]{32}", meta.get("instance_id", ""))
-                    or not meta.get("initialized_at")):
-                raise StoreError("unknown or invalid state metadata", code="state_mismatch")
+            ensure(version in ("1", "2", "3") and meta.get("root_path") == root_path and meta.get("initialized_at")
+                   and re.fullmatch("inst_[0-9a-f]{32}", meta.get("instance_id", "")),
+                   "unknown or invalid state metadata", StoreError, code="state_mismatch")
             _verify_layout(conn, version)
-            if conn.execute("SELECT 1 FROM pending_changes LIMIT 1").fetchone() or conn.execute("SELECT 1 FROM pending_files LIMIT 1").fetchone():
-                raise StoreError("unfinished authoring requires recovery", code="state_mismatch")
-            if version in ("2", "3") and conn.execute("SELECT 1 FROM overseer_publications WHERE stage NOT IN ('prepared','merged','complete','superseded') LIMIT 1").fetchone():
-                raise StoreError("unfinished publication requires recovery", code="state_mismatch")
+            _refuse_pending(conn)
+            ensure(version == "1" or not conn.execute(
+                f"SELECT 1 FROM overseer_publications WHERE {UNFINISHED_PUBLICATION} LIMIT 1").fetchone(),
+                "unfinished publication requires recovery", StoreError, code="state_mismatch")
             if version == "3":
-                receipt = conn.execute("SELECT completed_at FROM overseer_migrations WHERE from_version=2 AND to_version=3").fetchone()
-                if receipt is None:
-                    raise StoreError("state was not migrated from schema 2", code="state_mismatch")
-                return {"from_version": 2, "to_version": 3, "completed_at": receipt[0], "replayed": True}
-            if version == "1":
-                schema.install(conn)
-                conn.execute("INSERT INTO overseer_migrations VALUES (1, 2, ?)", (completed_at,))
-                conn.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
-            schema.install_v3(conn)
-            conn.execute("INSERT INTO overseer_migrations VALUES (2, 3, ?)", (completed_at,))
-            conn.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
-            return {"from_version": int(version), "to_version": 3, "completed_at": completed_at, "replayed": False}
+                return _migrated(conn, 3)
+            for target in range(int(version) + 1, SCHEMA_VERSION + 1):
+                _upgrade(conn, target, completed_at)
+            return {"from_version": int(version), "to_version": SCHEMA_VERSION, "completed_at": completed_at,
+                    "replayed": False}
         except sqlite3.DatabaseError as exc:
             raise StoreError("unknown or partial state schema", code="state_mismatch") from exc
 
-    # -- authoring lock ---------------------------------------------------------
     @contextmanager
-    def lock(self, *, exclusive: bool, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
-        """Cross-process flock with same-thread, same-inode nested ownership."""
-        global _AUTHORING_GENERATION
+    def lock(self, *, exclusive: bool, timeout: float = 30.0) -> Iterator[None]:
+        """Its thread may take it again. ``timeout`` is in seconds."""
+        global _generation
         try:
-            opened = locks.open_lock(self.lock_path.parent, self.lock_path.name, create=False, write=False,
-                                     regular=True, verify=True)
+            lock = locks.open_lock(self.lock_path.parent, self.lock_path.name, create=False, write=False, regular=True,
+                                   verify=True)
         except (OSError, PrivateFileError) as exc:
-            raise StoreError('the initialized authoring lock is missing or unusable; open does not repair state',
-                             details={'path': str(self.lock_path)}) from exc
-        key = (os.getpid(), threading.get_ident(), *opened.identity)
-        with _LOCK_REGISTRY_MUTEX:
-            owner = _LOCK_REGISTRY.get(key)
-            path = os.path.abspath(self.lock_path)
-            if owner is None and any(existing[0] == key[0] and existing[1] == key[1] and value['path'] == path
-                                     for existing, value in _LOCK_REGISTRY.items()):
-                opened.close()
-                raise StoreError('the authoring lock identity changed while held', code='state_mismatch')
-            if owner is not None:
-                opened.close()
-                if exclusive and not owner['exclusive']:
-                    raise AgenticError('shared authoring lock cannot be upgraded', code='state_conflict')
-                owner['depth'] += 1
-        if owner is not None:
-            try:
+            raise StoreError("the initialized authoring lock is missing or unusable; open does not repair state",
+                             details={"path": str(self.lock_path)}) from exc
+        with closing(lock):
+            held = SimpleNamespace(lock=lock, exclusive=exclusive, identity=tuple(lock.identity),
+                                   path=os.path.abspath(self.lock_path), owner=(os.getpid(), threading.get_ident()))
+            with _mutex:
+                mine = [other for other in _held if other.owner == held.owner]
+            outer = next((other for other in mine if other.identity == held.identity), None)
+            if outer:
+                ensure(outer.exclusive or not exclusive, "shared authoring lock cannot be upgraded", AgenticError,
+                       code="state_conflict")
                 yield
-            finally:
-                with _LOCK_REGISTRY_MUTEX:
-                    owner['depth'] -= 1
-            return
-        try:
+                return
+            ensure(all(other.path != held.path for other in mine), "the authoring lock identity changed while held",
+                   StoreError, code="state_mismatch")
             deadline = time.monotonic() + timeout
             while True:
                 try:
-                    opened.acquire(exclusive=exclusive, wait=False)
+                    lock.acquire(exclusive=exclusive, wait=False)
                     break
                 except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise AgenticError('could not acquire the authoring lock in time', code='lock_timeout',
-                                           details={'timeout_seconds': timeout}) from None
+                    ensure(time.monotonic() < deadline, "could not acquire the authoring lock in time", AgenticError,
+                           code="lock_timeout", timeout_seconds=timeout)
                     time.sleep(0.01)
             try:
-                opened.verify()
+                lock.verify()
             except PrivateFileError as exc:
-                raise StoreError('the authoring lock identity changed during acquisition', code='state_mismatch') from exc
-            with _LOCK_REGISTRY_MUTEX:
-                _LOCK_REGISTRY[key] = {'lock': opened, 'exclusive': exclusive, 'depth': 1, 'path': path}
+                raise StoreError("the authoring lock identity changed during acquisition", code="state_mismatch") from exc
+            with _mutex:
+                _held.append(held)
             try:
                 yield
             finally:
-                with _LOCK_REGISTRY_MUTEX:
-                    _LOCK_REGISTRY.pop(key, None)
-                    if exclusive:
-                        # Before the unlock, so a reader that starts after the release already sees it moved.
-                        _AUTHORING_GENERATION += 1
-                opened.release()
-        finally:
-            opened.close()
+                with _mutex:
+                    _held[:] = [other for other in _held if other is not held]
+                    # Before the unlock, so that whoever reads after the release sees it moved.
+                    _generation += exclusive
+                lock.release()

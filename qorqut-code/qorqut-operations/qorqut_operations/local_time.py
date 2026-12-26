@@ -1,46 +1,40 @@
-"""The installation's operational timezone, selected before the process starts.
-
-Storage and wire timestamps stay UTC instants. Every operational human date,
-hour and day bucket converts through this module. Technical zones (cron
-schedules, provider wire formats, receipts, per-metric configuration) keep
-their own explicitly labelled zones and are not reinterpreted here.
-"""
-
 from __future__ import annotations
 
-from qorqut_agentic.behavior.tool_help import text as instruction_text
-
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import os
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from qorqut_operations.contracts import DomainError
+from qorqut_agentic.behavior.tool_help import text as instruction_text
+from qorqut_operations.contracts import DomainError, utc_text
 
 ENVIRONMENT_TIMEZONE = os.environ.get("QORQUT_TIMEZONE", "UTC")
 try:
     ZoneInfo(ENVIRONMENT_TIMEZONE)
-except (ValueError, ZoneInfoNotFoundError) as exc:
-    raise ValueError("QORQUT_TIMEZONE must name an installed IANA timezone, for example UTC") from exc
-# The owner's choice (Settings) comes first, then QORQUT_TIMEZONE, then UTC. It changes at runtime, so every reader asks
-# ``current_zone()``/``current_timezone()``/``current_label()`` instead of keeping a copy.
-_owner = {"name": None}
+except (ValueError, ZoneInfoNotFoundError) as error:
+    raise ValueError("QORQUT_TIMEZONE must name an installed IANA timezone, for example UTC") from error
+_owner = {"name": None}  # can change while the program runs, so ask the ``current_*`` functions each time
+
+REAL_TIME = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}))?$")
+REAL_TIME_SCHEMA = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}(T\d{2})?$",
+                    "description": instruction_text("local-time-optional-occurrence-in-the-installation-timezone-returned")}
+
+
+def _invalid(message, field, problem):
+    return DomainError("validation_error", message, field_errors={field: problem})
 
 
 def valid_zone(name):
-    """The installed IANA zone named ``name``, or a DomainError. Names that only resolve to a file path are refused."""
-    if (isinstance(name, str) and name == name.strip() and 0 < len(name) <= 64 and re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+){0,2}", name)):
+    if isinstance(name, str) and len(name) <= 64 and re.fullmatch(r"[\w+\-]+(/[\w+\-]+){0,2}", name, re.ASCII):
         try:
             ZoneInfo(name)
             return name
         except (ValueError, ZoneInfoNotFoundError, OSError):
             pass
-    raise DomainError("validation_error", "timezone must name an installed IANA timezone, for example America/Puerto_Rico",
-                      field_errors={"timezone": "unknown timezone"})
+    raise _invalid("timezone must name an installed IANA timezone, for example America/Puerto_Rico", "timezone", "unknown timezone")
 
 
 def set_owner_timezone(name):
-    """Apply (or with None, clear) the owner's chosen zone to this process at once."""
     _owner["name"] = None if name is None else valid_zone(name)
 
 
@@ -49,14 +43,13 @@ def owner_timezone():
 
 
 def timezone_source():
-    """Where the effective zone comes from: ``owner``, ``environment`` (QORQUT_TIMEZONE set) or ``default``."""
-    if _owner["name"]:
+    if owner_timezone():
         return "owner"
     return "environment" if "QORQUT_TIMEZONE" in os.environ else "default"
 
 
 def current_timezone():
-    return _owner["name"] or ENVIRONMENT_TIMEZONE
+    return owner_timezone() or ENVIRONMENT_TIMEZONE
 
 
 def current_zone():
@@ -68,124 +61,100 @@ def current_label():
 
 
 def __getattr__(name):
-    # Compatibility for ``local_time.TIMEZONE``/``ZONE``/``LABEL`` attribute reads: always the live value. A
-    # ``from local_time import ZONE`` still copies the value of that moment, so callers use the getters.
-    getters = {"TIMEZONE": current_timezone, "ZONE": current_zone, "LABEL": current_label}
-    if name in getters:
-        return getters[name]()
+    if name == "TIMEZONE":
+        return current_timezone()
+    if name == "ZONE":
+        return current_zone()
+    if name == "LABEL":
+        return current_label()
     raise AttributeError(name)
 
 
-REAL_TIME = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}))?$")
-REAL_TIME_SCHEMA = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}(T\d{2})?$",
-                    "description": instruction_text('local-time-optional-occurrence-in-the-installation-timezone-returned')}
-
-
 def instant(value):
-    """Parse a stored UTC/offset timestamp; naive or invalid values return None."""
-    if isinstance(value, datetime):
-        parsed = value
-    else:
+    """An aware datetime, or None when ``value`` is invalid or names no offset."""
+    if not isinstance(value, datetime):
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
+            value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
             return None
-    return parsed if parsed.tzinfo else None
+    return value if value.tzinfo else None
+
+
+def _clock_instant(clock):
+    now = clock()
+    return instant(now) if isinstance(now, str) else now
 
 
 def local(value, zone=None):
-    parsed = instant(value)
-    return parsed.astimezone(zone or current_zone()) if parsed else None
+    moment = instant(value)
+    return moment and moment.astimezone(zone or current_zone())
 
 
 def shown(value, zone=None):
-    """An instant as the owner reads it: in the owner's zone, which it names. Any other value stays as it is."""
     here = local(value, zone)
     return here.strftime("%Y-%m-%d %H:%M %Z") if here else value
 
 
 def local_date(value, zone=None):
-    """Operational calendar date of an instant, or None when unknown."""
-    parsed = local(value, zone)
-    return parsed.date().isoformat() if parsed else None
+    here = local(value, zone)
+    return here and here.date().isoformat()
 
 
 def local_hour(value, zone=None):
-    parsed = local(value, zone)
-    return parsed.hour if parsed else None
+    here = local(value, zone)
+    return here and here.hour
 
 
 def today(clock):
-    now = clock()
-    if isinstance(now, str):
-        now = instant(now)
-    return now.astimezone(current_zone()).date()
-
-
-def utc_text(value):
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return _clock_instant(clock).astimezone(current_zone()).date()
 
 
 def now_view(clock):
-    """Server instant plus the configured local date/hour it represents."""
-    now = clock()
-    if isinstance(now, str):
-        now = instant(now)
+    now = _clock_instant(clock)
     here = now.astimezone(current_zone())
     return {"timezone": current_timezone(), "label": current_label(), "server_instant": utc_text(now),
             "local_date": here.date().isoformat(), "local_hour": here.hour, "utc_offset": here.strftime("%z")}
 
 
-def _exists(wall):
-    # Attaching ZoneInfo alone accepts imaginary times. A UTC round trip verifies the wall fields.
-    return wall.astimezone(timezone.utc).astimezone(current_zone()).replace(tzinfo=None) == wall.replace(tzinfo=None)
+def _real(year, month, day, hour=0, minute=0):
+    """That wall time in the current zone (the first of two), or None when a DST gap skips it."""
+    wall = datetime(year, month, day, hour, minute, tzinfo=current_zone())
+    returned = wall.astimezone(timezone.utc).astimezone(wall.tzinfo)
+    return wall if returned.replace(tzinfo=None) == wall.replace(tzinfo=None) else None
 
 
-def _day_start(local_day):
-    """First real minute of a local date, including zones whose DST gap starts at midnight."""
-    midnight = datetime(local_day.year, local_day.month, local_day.day, tzinfo=current_zone())
-    for minutes in range(24 * 60):
-        candidate = midnight + timedelta(minutes=minutes)
-        if _exists(candidate):
-            return candidate
-    raise DomainError("validation_error", "This calendar date does not exist in " + current_timezone(),
-                      field_errors={"real_time": "nonexistent date"})
+def _day_start(day):
+    # Some zones skip midnight itself.
+    for minute in range(24 * 60):
+        if start := _real(day.year, day.month, day.day, *divmod(minute, 60)):
+            return start
+    raise _invalid("This calendar date does not exist in " + current_timezone(), "real_time", "nonexistent date")
 
 
 def parse_real_time(value, clock):
-    """Validate an operational day/hour. DST folds select the first occurrence; gaps are refused."""
-    match = REAL_TIME.fullmatch(value) if isinstance(value, str) else None
-    if not match:
-        raise DomainError("validation_error", "real_time must be YYYY-MM-DD or YYYY-MM-DDTHH in " + current_timezone(),
-                          field_errors={"real_time": "invalid format"})
-    year, month, day_, hour = match.groups()
+    """``occurred_at`` is the start of the day or hour, for ordering only."""
+    parts = REAL_TIME.fullmatch(value) if isinstance(value, str) else None
+    if not parts:
+        raise _invalid("real_time must be YYYY-MM-DD or YYYY-MM-DDTHH in " + current_timezone(), "real_time", "invalid format")
+    *ymd, hour = (None if part is None else int(part) for part in parts.groups())
     try:
-        local_day = date(int(year), int(month), int(day_))
+        day = date(*ymd)
     except ValueError as exc:
-        raise DomainError("validation_error", "real_time is not a valid calendar date",
-                          field_errors={"real_time": "invalid date"}) from exc
-    if hour is not None and not 0 <= int(hour) <= 23:
-        raise DomainError("validation_error", "real_time hour must be 00-23", field_errors={"real_time": "invalid hour"})
-    now = clock()
-    if isinstance(now, str):
-        now = instant(now)
-    here = now.astimezone(current_zone())
-    start = (_day_start(local_day) if hour is None else
-             datetime(local_day.year, local_day.month, local_day.day, int(hour), tzinfo=current_zone(), fold=0))
-    if not _exists(start):
-        raise DomainError("validation_error", "This local hour does not exist in " + current_timezone(),
-                          field_errors={"real_time": "nonexistent hour"})
-    if local_day > here.date() or (hour is not None and start.astimezone(timezone.utc) > now.astimezone(timezone.utc)):
-        raise DomainError("validation_error", "real_time cannot be in the future (" + current_timezone() + ")",
-                          field_errors={"real_time": "future"})
-    return {"real_date": local_day.isoformat(), "real_hour": None if hour is None else int(hour),
-            "time_precision": "hour" if hour is not None else "day", "time_zone": current_timezone(),
-            # Index anchor only: the start of that local day/hour, never shown as an exact time.
-            "occurred_at": utc_text(start)}
+        raise _invalid("real_time is not a valid calendar date", "real_time", "invalid date") from exc
+    if hour is not None and hour > 23:
+        raise _invalid("real_time hour must be 00-23", "real_time", "invalid hour")
+    now = _clock_instant(clock)
+    start = _day_start(day) if hour is None else _real(*ymd, hour)
+    if start is None:
+        raise _invalid("This local hour does not exist in " + current_timezone(), "real_time", "nonexistent hour")
+    # Aware datetimes of one zone compare by wall time, so the instants are compared in UTC.
+    if day > now.astimezone(start.tzinfo).date() or hour is not None and start.astimezone(timezone.utc) > now.astimezone(timezone.utc):
+        raise _invalid("real_time cannot be in the future (" + current_timezone() + ")", "real_time", "future")
+    return {"real_date": day.isoformat(), "real_hour": hour, "time_precision": "day" if hour is None else "hour",
+            "time_zone": current_timezone(), "occurred_at": utc_text(start)}
 
 
 def recorded_time(recorded_at):
-    """Occurrence fields for an action that happened at its recording instant."""
     here = local(recorded_at)
     if here is None:
         raise DomainError("validation_error", "Occurrence requires a timestamp with an explicit offset")

@@ -1,36 +1,35 @@
-"""Person details describe contacts; affiliation never grants authority."""
-from qorqut_operations.contracts import DomainError
-from qorqut_operations.application.plans import schema
+"""What is known of a person. An affiliation gives no rights."""
 
-CONTACT = schema({
-    "email": {"type": "string", "maxLength": 320},
-    "phone": {"type": "string", "maxLength": 100},
-    "notes": {"type": "string", "maxLength": 4000},
-})
+from qorqut_operations.application.plans import schema
+from qorqut_operations.errors import require
+from qorqut_operations.team_channel import installation_owner_id
+
+CONTACT = schema({name: {"type": "string", "maxLength": limit} for name, limit in (("email", 320), ("phone", 100), ("notes", 4000))})
 AFFILIATION = {"enum": ["internal", "external"]}
 
 
 def details(row, uow, *, project_id=None):
-    principal = row.get("kind") == "human"
-    stored = uow.repository("project_person_details", project_id=project_id).get(row["id"]) if principal else None
-    metadata = stored.get("details_json", {}) if stored else row.get("metadata_json", {})
-    installation = uow.repository("installation").get("service")
-    owner = principal and installation and installation["owner_principal_id"] == row["id"]
-    return {
-        "affiliation": metadata.get("affiliation", "internal" if owner else "external"),
-        "contact": {"email": metadata.get("email", ""), "phone": metadata.get("phone", ""), "notes": "", **metadata.get("contact", {})},
-        "summary": (metadata.get("summary", "") if metadata.get("summary_owner") not in {None, "filer"}
-                    else metadata.get("summary") or metadata.get("filer_summary", "")),
-    }
+    """``row`` is a person document, or the principal of a human whose details are kept in ``project_id``."""
+    metadata, affiliation = row.get("metadata_json", {}), "external"
+    if row.get("kind") == "human":
+        stored = uow.repository("project_person_details", project_id=project_id).get(row["id"])
+        if stored:
+            metadata = stored.get("details_json", {})
+        if installation_owner_id(uow) == row["id"]:
+            affiliation = "internal"
+    summary = metadata.get("summary", "")
+    if metadata.get("summary_owner") in (None, "filer"):
+        summary = summary or metadata.get("filer_summary", "")
+    contact = {"email": metadata.get("email", ""), "phone": metadata.get("phone", ""), "notes": "", **metadata.get("contact", {})}
+    return {"affiliation": metadata.get("affiliation", affiliation), "contact": contact, "summary": summary}
 
 
 def validate_changes(changes):
-    contact = changes.get("contact", {})
-    email = contact.get("email", "")
-    if email and (email.count("@") != 1 or any(c.isspace() for c in email) or not all(email.split("@"))):
-        raise DomainError("validation_error", "Enter an email address or leave it empty")
+    email = changes.get("contact", {}).get("email", "")
+    require(not email or email.count("@") == 1 and all(email.split("@")) and not any(map(str.isspace, email)),
+            "Enter an email address or leave it empty")
 
 
 def affiliation_effect(builder, resource):
-    """Bind every affiliation write to the same field-specific role policy."""
+    """Whichever operation writes an affiliation, the policy of this one decides."""
     builder.policy_effect(resource, "context_people_affiliation_set", "Set person internal/external affiliation")

@@ -75,7 +75,7 @@ class MessageScheduleTests(RunCase):
         from qorqut_operations.inbox.dispatch import BroadcastDispatch
         row = self.create()
         self.ok('schedules_pause', {'schedule_id': row['id'], 'paused': True}, ctx=self.lead_ctx)
-        sent = self.ok('schedules_run_now', {'schedule_id': row['id']}, ctx=self.lead_ctx)
+        self.ok('schedules_run_now', {'schedule_id': row['id']}, ctx=self.lead_ctx)
         self.ok('schedules_pause', {'schedule_id': row['id'], 'paused': False}, ctx=self.lead_ctx)
         with self.runtime.database.read() as uow:
             self.assertEqual(uow.connection.execute('SELECT state FROM broadcast_deliveries WHERE broadcast_id=?', (row['id'],)).fetchone()[0], 'pending')
@@ -83,7 +83,7 @@ class MessageScheduleTests(RunCase):
             require_authority=lambda: None,
             stopping=lambda: False, schedule_state=lambda uow, identity: uow.connection.execute(
                 'SELECT status FROM schedules WHERE id=?', (identity,)).fetchone()[0], clock=lambda: self.now)
-        dispatcher._deliver(row['id'], sent['occurrence'])
+        self.assertEqual(dispatcher.tick(), row['id'])
         with self.runtime.database.read() as uow:
             self.assertEqual(uow.connection.execute('SELECT state FROM broadcast_deliveries WHERE broadcast_id=?', (row['id'],)).fetchone()[0], 'delivered')
 

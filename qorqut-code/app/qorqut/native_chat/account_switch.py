@@ -1,20 +1,4 @@
-"""What follows a change of account: restarting the sessions of the product that was signed in again, and moving one agent to the
-other product.
-
-Both are the owner's own actions (the sign-in on Settings > Agents; the button in an agent's chat). The owner has said agents may
-be interrupted for them, so nothing here asks, waits for a quiet moment or protects a running turn: a session is closed, then opened
-again.
-
-``after_sign_in`` is the completion handler of ``agent_cli_sign_in``: every managed session that runs on the product is closed and
-opened again (``SessionOpener.restart``), resuming its conversation, so it starts with the new sign-in. A session whose last turn
-ended in a usage limit or a sign-in problem is also sent a short notice to carry on. The notice is a system message, not the
-owner's: it starts with an opening tag, which is how Chat already shows Qorqbot's own notices (as the wake notice does), and it
-reaches the host the same way the wake notice does. The counts are written to ``account_state`` for Settings.
-
-``use_other_product`` changes one agent's client and restarts its session on it. A session of one client cannot resume the
-conversation of the other, so the agent gets a fresh conversation (its role first) and the notice below says what happened; the
-earlier conversation stays in Chat's history.
-"""
+"""What follows a change of account. Both are the owner's own actions, so a running turn is not protected."""
 
 from __future__ import annotations
 
@@ -25,30 +9,25 @@ from qorqut_operations.contracts import DomainError
 
 from qorqut import account_state
 from qorqut.managed_runtime import clients as table, mode, options as stored
-from . import store
+
+from . import launch_options, store
 
 LOG = logging.getLogger(__name__)
-
-WORKERS = 3                  # sessions restarted at the same time (the managed runtime allows a few starts at once)
+WORKERS = 3  # sessions restarted at the same time
 PROBLEM_KINDS = ("usage_limit", "sign_in")
-# What the agent is told says nothing about accounts or products. Every restart starts with the opener's general notice; an agent
-# moved to the other product also needs to know its earlier conversation is not in front of it.
-MOVED = ('<qorqut-account-notice>\nThis is a new conversation: the earlier one stays in the chat history but is not in front of you. '
-         'Carry on with your work from your tasks and records. This notice needs no other reply.\n</qorqut-account-notice>')
+MOVED = ("<qorqut-account-notice>\nThis is a new conversation: the earlier one stays in the chat history but is not in front of you. "
+         "Carry on with your work from your tasks and records. This notice needs no other reply.\n</qorqut-account-notice>")
 
 
 def restart_session(chat, profile, key, after) -> bool:
-    """Close the agent's session and open it again (``SessionOpener.restart``); whether it came back. A
-    failure is logged as a session not restarted ``after`` what happened, and stops nothing else."""
+    """Whether the session came back; a failure is only logged. ``after``: what happened, for that line."""
     try:
         chat.opener.restart(profile, None, key)
-    except DomainError:
-        LOG.info("The session of %s was not restarted after %s", profile["agent_id"], after, exc_info=True)
+        return True
+    except Exception as error:
+        LOG.log(logging.INFO if isinstance(error, DomainError) else logging.WARNING, "The session of %s was not restarted after %s",
+                profile["agent_id"], after, exc_info=True)
         return False
-    except Exception:  # noqa: BLE001 - one session never stops the others
-        LOG.warning("The session of %s was not restarted after %s", profile["agent_id"], after, exc_info=True)
-        return False
-    return True
 
 
 class AccountSwitch:
@@ -59,101 +38,77 @@ class AccountSwitch:
     def managed(self):
         return self.chat.managed
 
-    # ----- after a sign-in -------------------------------------------------------------------------------------------
-
     def after_sign_in(self, provider, entry):
-        """The completion handler of a sign-in on ``provider``: restart its running sessions and say how it went."""
         counts = self.restart_product(provider, entry["at"])
         account_state.update_switch(provider, state="done", **counts)
 
+    def _product(self, agent_id) -> str | None:
+        """None for a session that cannot be verified, which is left alone."""
+        try:
+            host = self.managed.handle(agent_id)
+            client = None if host is None else host.record.get("client")
+        except Exception:
+            return None
+        return client if table.known(client) else table.CLAUDE
+
+    def _problem(self, agent_id):
+        try:
+            return self.managed.snapshot(agent_id).get("turn_error_kind")
+        except Exception:
+            return None
+
     def sessions_of(self, provider) -> list:
-        """``(profile, last turn problem kind or None)`` of every agent whose session is open on ``provider``."""
-        managed = self.managed
-        if managed is None or mode.is_terminal(self.chat.runtime.paths):
+        """``(profile, what went wrong in its last turn, or None)`` of every open session on ``provider``."""
+        if self.managed is None or mode.is_terminal(self.chat.runtime.paths):
             return []
         found = []
-        for item in managed.running_hosts():
-            agent_id = item["agent_id"]
-            try:
-                host = managed.handle(agent_id)
-                client = host.record.get("client") if host is not None else None
-            except Exception:  # noqa: BLE001 - a session that cannot be verified is left alone
-                continue
-            if (client if table.known(client) else table.CLAUDE) != provider:
-                continue
-            with self.chat.database.read() as uow:
-                profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
-            if profile is None:
-                continue
-            try:
-                kind = managed.snapshot(agent_id).get("turn_error_kind")
-            except Exception:  # noqa: BLE001
-                kind = None
-            found.append((profile, kind))
+        for agent_id in [item["agent_id"] for item in self.managed.running_hosts()]:
+            if self._product(agent_id) == provider:
+                with self.chat.database.read() as uow:
+                    profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
+                if profile is not None:
+                    found.append((profile, self._problem(agent_id)))
         return found
 
     def restart_product(self, provider, key) -> dict:
-        """Close and open again every session on ``provider``. ``{"restarted", "continued", "failed"}``: sessions that came back,
-        those of them whose last turn had hit the usage limit or lost the sign-in (every restarted session is told to carry on),
-        and sessions that could not be restarted (they open again on their next message, with the new sign-in)."""
+        """``continued`` counts the restarted ones whose last turn had failed on the account."""
+        counts = dict.fromkeys(("restarted", "continued", "failed"), 0)
         sessions = self.sessions_of(provider)
-        counts = {"restarted": 0, "continued": 0, "failed": 0}
-        if not sessions:
-            return counts
-
-        def one(item):
-            profile, kind = item
-            if not restart_session(self.chat, profile, f"account:{provider}:{key}", "the sign-in"):
-                return "failed"
-            return "continued" if kind in PROBLEM_KINDS else "restarted"
-
-        with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="account-restart") as pool:
-            # The pool's threads do this thread's counted work: a stop that begins now waits for all of it.
-            for outcome in pool.map(self.chat.session_work.carry(one), sessions):
-                if outcome == "failed":
-                    counts["failed"] += 1
-                else:
-                    counts["restarted"] += 1
-                    counts["continued"] += outcome == "continued"
-                account_state.update_switch(provider, **counts)
+        if sessions:
+            def restart(item):
+                return restart_session(self.chat, item[0], f"account:{provider}:{key}", "the sign-in")
+            with ThreadPoolExecutor(WORKERS, thread_name_prefix="account-restart") as pool:
+                # ``carry``: a stop that begins now waits for all of them.
+                for (_, problem), restarted in zip(sessions, pool.map(self.chat.session_work.carry(restart), sessions)):
+                    counts["restarted" if restarted else "failed"] += 1
+                    counts["continued"] += restarted and problem in PROBLEM_KINDS
+                    account_state.update_switch(provider, **counts)
         return counts
 
-    # ----- one agent on the other product ----------------------------------------------------------------------------
-
     def use_other_product(self, principal_id, agent_id, client=None) -> dict:
-        """Move one agent to the other product (or to ``client``) and restart its session on it, sending the notice. An agent
-        with no session open only has its client changed: its next message opens it on the new product. Returns the agent's
-        options view (``launch_options.view``) plus ``previous_client``, ``restarted`` and ``continued``. ``DomainError`` for an
-        installation that runs agents in terminals, a product that is not ready, or a client the agent already uses."""
-        from . import launch_options
-        chat = self.chat
+        """The other client cannot resume the conversation, so an open session is replaced by a fresh one that is told so."""
+        chat, runtime = self.chat, self.chat.runtime
         with chat.database.read() as uow:
             profile = chat._target(uow, principal_id, agent_id)
-        if mode.is_terminal(chat.runtime.paths):
+        if mode.is_terminal(runtime.paths):
             raise DomainError("validation_error", "Only Claude Code agents can run in terminals.")
         ready = stored.ready_function()
-        current = stored.effective_client(chat.runtime.paths, agent_id, profile, ready)
-        target = client if client is not None else account_state.other(current)
+        previous = stored.effective_client(runtime.paths, agent_id, profile, ready)
+        target = account_state.other(previous) if client is None else client
         if not table.known(target):
             raise DomainError("validation_error", "Choose claude or codex")
-        if target == current:
+        if target == previous:
             raise DomainError("validation_error", f"This agent already uses {table.NAMES[target]}.")
         if not ready(target):
             raise DomainError("cli_not_signed_in", f"{table.NAMES[target]} isn't installed and signed in yet. Do that under "
                                                    "Settings > Agents first.")
-        change = lambda: launch_options.change(chat, chat.runtime, principal_id, agent_id, {"client": target}, ready=ready)  # noqa: E731
-        was_open = self.managed is not None and self._open(agent_id)
-        if not was_open:
-            change()
-            return {**launch_options.view(chat, chat.runtime, principal_id, agent_id, ready=ready), "previous_client": current,
-                    "restarted": False, "continued": False}
-        text = MOVED
-        chat.opener.restart(profile, text, f"account-move:{target}:{agent_id}", between=change)
-        return {**launch_options.view(chat, chat.runtime, principal_id, agent_id, ready=ready), "previous_client": current,
-                "restarted": True, "continued": True}
 
-    def _open(self, agent_id) -> bool:
-        try:
-            return self.managed.handle(agent_id) is not None
-        except Exception:  # noqa: BLE001 - a session that cannot be verified counts as open: fail closed
-            return True
+        def move():
+            launch_options.change(chat, runtime, principal_id, agent_id, {"client": target}, ready=ready)
+        was_open = launch_options.session_open(self.managed, agent_id)
+        if was_open:
+            chat.opener.restart(profile, MOVED, f"account-move:{target}:{agent_id}", between=move)
+        else:
+            move()
+        return {**launch_options.view(chat, runtime, principal_id, agent_id, ready=ready), "previous_client": previous,
+                "restarted": was_open, "continued": was_open}

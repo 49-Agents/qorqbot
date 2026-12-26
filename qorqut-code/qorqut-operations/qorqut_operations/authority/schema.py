@@ -1,9 +1,9 @@
-"""Additive owner-authority storage. Empty means legacy/off; migration mints no grants."""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
-OWNER = 'ordubashy-authority'
-TABLES = ('owner_authority_rollout', 'owner_authority_scopes', 'owner_authority_grants', 'owner_authority_effects')
+OWNER = "ordubashy-authority"
+TABLES = ("owner_authority_rollout", "owner_authority_scopes", "owner_authority_grants", "owner_authority_effects")
+# No row in the rollout table: owner authority is off, as in every installation that never enabled it.
 SCHEMA = (
     """CREATE TABLE owner_authority_rollout (
  id TEXT PRIMARY KEY CHECK(id='service'),
@@ -52,9 +52,6 @@ SCHEMA = (
 
 
 def storage_contribution():
-    return StorageContribution(OWNER, {
-        TABLES[0]: TableSpec(('id',), revision_column=None),
-        TABLES[1]: TableSpec(('id',)),
-        TABLES[2]: TableSpec(('id',), mutable=False, revision_column=None),
-        TABLES[3]: TableSpec(('id',), revision_column=None),
-    }, schema=SCHEMA)
+    plain = TableSpec(("id",), revision_column=None)
+    specs = plain, TableSpec(("id",)), TableSpec(("id",), mutable=False, revision_column=None), plain
+    return StorageContribution(OWNER, dict(zip(TABLES, specs)), schema=SCHEMA)

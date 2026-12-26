@@ -1,17 +1,18 @@
-"""Storage of shared document history and project activity: the ``qorqut-docs-versioning`` tables.
-
-The library owns these two tables and their immutability triggers; the statements are kept exactly as committed so the
-schema fingerprint is unchanged, and nothing here creates or repairs them at run time (``validate_schema`` is the
-read-only startup check). They have no repository specification: they are read and written only through the library's
-``HistoryStore`` on the caller's unit-of-work connection.
-"""
-
-from __future__ import annotations
+"""The tables of the ``qorqut-docs-versioning`` library, with its own text. Only its ``HistoryStore`` reads and writes them."""
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
 
 HISTORY_TABLES = ("qdv_document_versions", "qdv_project_events")
+
+
+def _immutable(table):
+    return tuple(f"""CREATE TRIGGER {table}_no_{event}
+    BEFORE {event.upper()} ON {table}
+    BEGIN
+        SELECT RAISE(ABORT, '{table} rows are immutable');
+    END""" for event in ("update", "delete"))
+
 
 SCHEMA = (
     """CREATE TABLE qdv_document_versions (
@@ -26,16 +27,7 @@ SCHEMA = (
         restored_from_version INTEGER,
         PRIMARY KEY (namespace, document_id, version)
     )""",
-    """CREATE TRIGGER qdv_document_versions_no_update
-    BEFORE UPDATE ON qdv_document_versions
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_document_versions rows are immutable');
-    END""",
-    """CREATE TRIGGER qdv_document_versions_no_delete
-    BEFORE DELETE ON qdv_document_versions
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_document_versions rows are immutable');
-    END""",
+    *_immutable("qdv_document_versions"),
     """CREATE TABLE qdv_project_events (
         sequence INTEGER PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -53,23 +45,13 @@ SCHEMA = (
     ON qdv_project_events (project_id, event_id)""",
     """CREATE INDEX qdv_project_events_project_sequence
     ON qdv_project_events (project_id, sequence)""",
-    """CREATE TRIGGER qdv_project_events_no_update
-    BEFORE UPDATE ON qdv_project_events
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_project_events rows are immutable');
-    END""",
-    """CREATE TRIGGER qdv_project_events_no_delete
-    BEFORE DELETE ON qdv_project_events
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_project_events rows are immutable');
-    END""",
+    *_immutable("qdv_project_events"),
 )
 
 
 def validate_schema(connection):
-    """Read-only startup check; never creates or changes history tables."""
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not set(HISTORY_TABLES) <= tables:
+    present = {name for name, in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not present.issuperset(HISTORY_TABLES):
         raise DomainError("invalid_database", "Existing database is missing shared history tables")
 
 

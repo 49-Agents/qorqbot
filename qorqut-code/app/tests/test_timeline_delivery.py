@@ -598,7 +598,7 @@ class DeliveryTests(Fixture):
         """The conversation's start text held the goal and decisions of the Project as they are now."""
         self.conversation(session)
         with self.db.read() as uow:
-            now = timeline_state.revision(uow.connection, {'type': 'project', 'id': self.project, 'project_id': self.project})
+            now = timeline_state.state(uow.connection, {'type': 'project', 'id': self.project, 'project_id': self.project})['revision']
         self.delivery.started(self.worker, session, {self.project: now})
 
     def test_the_first_read_sends_what_the_start_text_did_not_hold(self):

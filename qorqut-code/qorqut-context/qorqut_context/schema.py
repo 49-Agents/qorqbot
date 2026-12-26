@@ -1,6 +1,6 @@
-"""Small, explicit validators for the accepted context format."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,204 +8,220 @@ import math
 from pathlib import PurePosixPath
 import re
 
+GRAPH_KINDS = ("node", "edge")
+RECORD_KINDS = (*GRAPH_KINDS, "note")
+FULL_HASH = "[0-9a-f]{40}|[0-9a-f]{64}"
+
 
 class ContextError(Exception):
-    """An invalid request or context operation; published data is retained."""
+    pass
 
 
 class Conflict(ContextError):
-    """An event, revision, identifier, or writer conflicts with this request."""
+    pass
+
+
+def ensure(condition, message, error=ContextError):
+    if not condition:
+        raise error(message)
+
+
+@contextmanager
+def refuse(caught, message, error=ContextError):
+    """Raise ``error(message)`` in place of a ``caught`` exception."""
+    try:
+        yield
+    except caught as cause:
+        raise error(message) from cause
 
 
 def encode(value) -> bytes:
-    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2,
-                       allow_nan=False) + "\n").encode("utf-8")
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
-def digest(value) -> str:
-    return hashlib.sha256(encode(value)).hexdigest()
+def sha256(content):
+    return None if content is None else hashlib.sha256(content).hexdigest()
 
 
-def identifier(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9]{5}", value):
-        raise ContextError("Context IDs must have five lowercase letters/digits")
+def digest(value):
+    return sha256(encode(value))
+
+
+def _not_json(constant):
+    raise ValueError(constant)
+
+
+def strict_json(data):
+    """``json.loads`` without NaN and the infinities."""
+    return json.loads(data, parse_constant=_not_json)
+
+
+def pick(value, *names):
+    """Those of the named members that are present."""
+    return {name: value[name] for name in names if name in value}
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def identifier(value):
+    ensure(matches("[a-z0-9]{5}", value), "Context IDs must have five lowercase letters/digits")
     return value
 
 
-def text(value, name: str, *, nonempty: bool = True) -> str:
-    if not isinstance(value, str) or (nonempty and not value.strip()):
-        raise ContextError(f"{name} must be {'nonempty ' if nonempty else ''}text")
+def text(value, name, *, nonempty=True):
+    ensure(isinstance(value, str) and (value.strip() or not nonempty),
+           f"{name} must be {'nonempty ' if nonempty else ''}text")
     return value
 
 
-def value_key(value) -> str:
-    # Python's True == 1 must not collapse distinct attribute values.
-    return type(value).__name__ + ":" + json.dumps(value, ensure_ascii=False,
-                                                   allow_nan=False)
+def utf8(value, name, limit=None, *, nonempty=True):
+    text(value, name, nonempty=nonempty)
+    with refuse(UnicodeEncodeError, f"{name} must be valid UTF-8"):
+        content = value.encode()
+    ensure(limit is None or len(content) <= limit, f"{name} exceeds the configured byte limit")
+    return content
 
 
-def attributes(values, *, node: bool = False) -> dict:
-    if not isinstance(values, dict):
-        raise ContextError("attributes must be an object of lists")
+def value_key(value):
+    """Tells ``True`` from ``1`` and ``1`` from ``1.0``, which Python holds equal."""
+    return f"{type(value).__name__}:{json.dumps(value, ensure_ascii=False, allow_nan=False)}"
+
+
+def attributes(values, *, node=False):
+    ensure(isinstance(values, dict), "attributes must be an object of lists")
     result = {}
     for name, members in values.items():
         text(name, "attribute name")
-        if not isinstance(members, list):
-            raise ContextError(f"{name} must be a list")
-        found, normalized = set(), []
+        ensure(isinstance(members, list), f"{name} must be a list")
+        distinct = {}
         for value in members:
-            if type(value) not in (str, int, float, bool):
-                raise ContextError("Attribute members must be text, numbers, or booleans")
-            if type(value) is float and not math.isfinite(value):
-                raise ContextError("Numbers must be finite JSON numbers")
-            key = value_key(value)
-            if key not in found:
-                found.add(key)
-                normalized.append(value)
-        if normalized:
-            result[name] = normalized
+            ensure(type(value) in (str, int, float, bool), "Attribute members must be text, numbers, or booleans")
+            ensure(type(value) is not float or math.isfinite(value), "Numbers must be finite JSON numbers")
+            distinct.setdefault(value_key(value), value)
+        if distinct:
+            result[name] = list(distinct.values())
     if node:
-        categories = result.get("basic_entity_type", [])
-        if not categories or any(not isinstance(v, str) or not v.strip() for v in categories):
-            raise ContextError("basic_entity_type requires nonempty category strings")
+        types = result.get("basic_entity_type")
+        ensure(types and all(isinstance(value, str) and value.strip() for value in types),
+               "basic_entity_type requires nonempty category strings")
     return result
 
 
-def object_record(kind: str, value: dict) -> dict:
-    if kind not in ("node", "edge") or not isinstance(value, dict):
-        raise ContextError("Expected a node or edge record")
-    fields = {"id", "summary", "attributes"}
-    if kind == "edge":
-        fields |= {"from_id", "to_id"}
-    if set(value) != fields:
-        raise ContextError(f"{kind} fields must be {sorted(fields)}")
-    result = {"id": identifier(value["id"]),
-              "summary": text(value["summary"], "summary", nonempty=False),
-              "attributes": attributes(value["attributes"], node=kind == "node")}
-    if kind == "edge":
-        result.update(from_id=identifier(value["from_id"]), to_id=identifier(value["to_id"]))
-    return result
+def extend_catalog(catalog, record):
+    """Add the categorical (text or boolean) attribute members of a normalized record to its kind's catalog."""
+    for name, members in record["attributes"].items():
+        known = catalog.setdefault(name, [])
+        keys = set(map(value_key, known))
+        known += [value for value in members if type(value) in (str, bool) and value_key(value) not in keys]
 
 
-GRAPH_KINDS = ("node", "edge")
-RECORD_KINDS = GRAPH_KINDS + ("note",)
-_RECORD_DIRECTORIES = {"node": "graph/nodes", "edge": "graph/edges", "note": "notes"}
+def object_record(kind, value):
+    ensure(kind in GRAPH_KINDS and isinstance(value, dict), "Expected a node or edge record")
+    ends = ("from_id", "to_id") if kind == "edge" else ()
+    fields = {"id", "summary", "attributes", *ends}
+    ensure(set(value) == fields, f"{kind} fields must be {sorted(fields)}")
+    return {"id": identifier(value["id"]), "summary": text(value["summary"], "summary", nonempty=False),
+            "attributes": attributes(value["attributes"], node=kind == "node"),
+            **{end: identifier(value[end]) for end in ends}}
 
 
-def record_path(kind: str, record_id: str) -> str:
-    """The one place that maps a record kind and ID to its current-record file."""
-    if kind not in _RECORD_DIRECTORIES:
-        raise ContextError("Record kind must be node, edge, or note")
-    return f"{_RECORD_DIRECTORIES[kind]}/{identifier(record_id)}.json"
-
-
-def object_links(values) -> list[dict]:
-    """A deduplicated list of ``{kind: node|edge, id}`` references; order of first appearance is kept."""
-    if not isinstance(values, list):
-        raise ContextError("A note's objects must be a list of node/edge references")
-    result, seen = [], set()
+def links(values, kinds, not_a_list, malformed):
+    """The distinct ``{kind, id}`` references in order of first appearance."""
+    ensure(isinstance(values, list), not_a_list)
+    result = {}
     for item in values:
-        if (not isinstance(item, dict) or set(item) != {"kind", "id"} or
-                item["kind"] not in GRAPH_KINDS):
-            raise ContextError("A note link requires exactly kind node/edge and id")
-        link = {"kind": item["kind"], "id": identifier(item["id"])}
-        if (link["kind"], link["id"]) not in seen:
-            seen.add((link["kind"], link["id"]))
-            result.append(link)
-    return result
+        ensure(isinstance(item, dict) and set(item) == {"kind", "id"} and item["kind"] in kinds, malformed)
+        result[item["kind"], identifier(item["id"])] = {"kind": item["kind"], "id": item["id"]}
+    return list(result.values())
 
 
-def note_record(value: dict, limit: int | None = None) -> dict:
-    """The three-field note ``{id, text, objects}``; ``limit`` is the byte ceiling shared with sources."""
-    if not isinstance(value, dict) or set(value) != {"id", "text", "objects"}:
-        raise ContextError("note fields must be ['id', 'objects', 'text']")
-    body = text(value["text"], "note text")
-    try:
-        size = len(body.encode("utf-8"))
-    except UnicodeEncodeError as error:
-        raise ContextError("note text must be valid UTF-8") from error
-    if limit is not None and size > limit:
-        raise ContextError("note text exceeds the configured byte limit")
-    return {"id": identifier(value["id"]), "text": body, "objects": object_links(value["objects"])}
+def note_record(value, limit=None):
+    ensure(isinstance(value, dict) and set(value) == {"id", "text", "objects"},
+           "note fields must be ['id', 'objects', 'text']")
+    utf8(value["text"], "note text", limit)
+    return {"id": identifier(value["id"]), "text": value["text"],
+            "objects": links(value["objects"], GRAPH_KINDS, "A note's objects must be a list of node/edge references",
+                             "A note link requires exactly kind node/edge and id")}
+
+
+def checked_record(kind, value, limit=None):
+    """A normalized record of any kind; ``limit`` bounds the bytes of a note's text."""
+    return note_record(value, limit) if kind == "note" else object_record(kind, value)
+
+
+def links_to(references, kind, object_id):
+    return any(item["kind"] == kind and item["id"] == object_id for item in references)
+
+
+def link_states(note, objects):
+    return [{**link, "status": "current" if link["id"] in objects[link["kind"]] else "removed"}
+            for link in note["objects"]]
+
+
+def record_path(kind, record_id):
+    ensure(kind in RECORD_KINDS, "Record kind must be node, edge, or note")
+    return f"{'notes' if kind == 'note' else f'graph/{kind}s'}/{identifier(record_id)}.json"
 
 
 def normalize_date(value, *, unknown: bool = True):
-    if type(value) is int and value == 0 and unknown:
+    """UTC ISO text ending in Z, or 0 for an unknown date."""
+    if unknown and type(value) is int and value == 0:
         return 0
-    if not isinstance(value, str):
-        raise ContextError("A date must be ISO text, or 0 for an unknown development")
-    match = re.fullmatch(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", value)
-    try:
-        if match:
-            year, month, day = match.groups()
-            parsed = datetime(int(year), int(month or 1), int(day or 1), tzinfo=timezone.utc)
+    ensure(isinstance(value, str), "A date must be ISO text, or 0 for an unknown development")
+    with refuse((ValueError, OverflowError), f"Invalid date: {value}"):
+        calendar = re.fullmatch(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", value)
+        if calendar:
+            moment = datetime(*(int(part or 1) for part in calendar.groups()))
         else:
-            # datetime.fromisoformat fills omitted smaller time components.
-            if not re.match(r"\d{4}-\d{2}-\d{2}[T ]\d{2}", value):
-                raise ValueError("Expected ISO calendar/time notation")
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-        parsed = parsed.astimezone(timezone.utc)
-    except (ValueError, OverflowError) as error:
-        raise ContextError(f"Invalid date: {value}") from error
-    return parsed.isoformat(timespec="microseconds" if parsed.microsecond else "seconds").replace("+00:00", "Z")
+            # fromisoformat also takes notations that are not accepted here, such as week dates.
+            ensure(re.match(r"\d{4}-\d{2}-\d{2}[T ]\d{2}", value), "Expected ISO calendar/time notation", ValueError)
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def source_path(path: str) -> str:
-    text(path, "source path")
-    parts = path.split("/")
-    if (len(parts) < 2 or parts[0] != "foundation" or
-            any(p in ("", ".", "..", ".git") for p in parts) or
-            "\\" in path or "\x00" in path or
-            PurePosixPath(path).suffix.lower() not in (".md", ".txt")):
-        raise ContextError("Source paths must stay under foundation/ and end in .md or .txt")
+def source_path(path):
+    parts = text(path, "source path").split("/")
+    ensure(len(parts) > 1 and parts[0] == "foundation" and not {"", ".", "..", ".git"} & set(parts)
+           and not set("\\\0") & set(path) and PurePosixPath(path).suffix.lower() in (".md", ".txt"),
+           "Source paths must stay under foundation/ and end in .md or .txt")
     return path
 
 
-def metadata(value: dict) -> dict:
-    if not isinstance(value, dict):
-        raise ContextError("source metadata must be an object")
-    required = {"kind", "title", "origin"}
-    if not required <= set(value) or set(value) - required - {"origin_ref", "created_at"}:
-        raise ContextError("Metadata requires kind/title/origin and optional origin_ref/created_at")
-    result = {key: text(value[key], key) for key in required}
-    if "origin_ref" in value:
-        result["origin_ref"] = text(value["origin_ref"], "origin_ref")
-    if "created_at" in value:
-        result["created_at"] = normalize_date(value["created_at"], unknown=False)
-    return result
+def metadata(value):
+    ensure(isinstance(value, dict), "source metadata must be an object")
+    required = ("kind", "title", "origin")
+    ensure(set(required) <= set(value) <= {*required, "origin_ref", "created_at"},
+           "Metadata requires kind/title/origin and optional origin_ref/created_at")
+    return {name: normalize_date(value[name], unknown=False) if name == "created_at" else text(value[name], name)
+            for name in (*required, "origin_ref", "created_at") if name in value}
 
 
-def references(values, *, limited: bool = False, required: bool = False) -> list[str]:
-    if not isinstance(values, list):
-        raise ContextError("References must be a list")
-    result = []
+def references(values, *, cited=False):
+    """Distinct evidence references; ``cited`` ones are the 1 to 15 citations of an explanation."""
+    ensure(isinstance(values, list), "References must be a list")
     for value in values:
-        if not isinstance(value, str) or (value != "self" and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value)):
-            raise ContextError("Evidence references must be full Git hashes or event-local self")
-        if value not in result:
-            result.append(value)
-    if required and not result:
-        raise ContextError("An object change must cite supporting source events")
-    if limited and len(result) > 15:
-        raise ContextError("An explanation may have at most 15 citations")
+        ensure(value == "self" or matches(FULL_HASH, value),
+               "Evidence references must be full Git hashes or event-local self")
+    result = list(dict.fromkeys(values))
+    if cited:
+        ensure(result, "An object change must cite supporting source events")
+        ensure(len(result) <= 15, "An explanation may have at most 15 citations")
     return result
 
 
-def change_details(explanation, citations, support_after, developments) -> dict:
-    explanation = text(explanation, "explanation")
-    if len(explanation.split()) > 150:
-        raise ContextError("An explanation may have at most 150 words")
-    if not isinstance(developments, list):
-        raise ContextError("developments must be a list")
-    normalized = []
+def change_details(explanation, citations, support_after, developments):
+    ensure(len(text(explanation, "explanation").split()) <= 150, "An explanation may have at most 150 words")
+    ensure(isinstance(developments, list), "developments must be a list")
+    dated = []
     for item in developments:
-        if not isinstance(item, dict) or set(item) != {"date", "description", "citations"}:
-            raise ContextError("A development requires date, description, and citations")
-        normalized.append({"date": normalize_date(item["date"]),
-                           "description": text(item["description"], "development description"),
-                           "citations": references(item["citations"], limited=True, required=True)})
-    return {"explanation": explanation,
-            "citations": references(citations, limited=True, required=True),
-            "support_after": references(support_after), "developments": normalized}
+        ensure(isinstance(item, dict) and set(item) == {"date", "description", "citations"},
+               "A development requires date, description, and citations")
+        dated.append({"date": normalize_date(item["date"]),
+                      "description": text(item["description"], "development description"),
+                      "citations": references(item["citations"], cited=True)})
+    return {"explanation": explanation, "citations": references(citations, cited=True),
+            "support_after": references(support_after), "developments": dated}

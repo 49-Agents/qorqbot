@@ -1,19 +1,7 @@
-"""The Trace's read tools, for the Learning Applier and the Watcher: ``trace_overview``, ``trace_read``, ``trace_open``,
-``trace_search``.
-
-Each is a read-only operation on the Global scope (docs/TRACE.md section 5). Which roles may call them is the host's policy
-(``composition.policy.TRACE_READS``); each handler proves the exact identity again, as the experience tools do. The
-Trace is not the Timeline of a Task or Project: nothing here reads or writes one.
-
-Arguments that name an agent take its name or its id. A time is ISO; a form with no offset is read in the owner's time zone
-(the one the Learning Applier's workflow messages call the owner's: ``experience.runs.zone_name``), and results are shown in
-that zone with the offset.
-"""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import json
 from zoneinfo import ZoneInfo
 
 from qorqut_operations.application import OperationDescriptor
@@ -24,60 +12,59 @@ from qorqut.experience import runs
 from qorqut.experience.access import trace_reader
 
 from . import read
+from .store import loads
 
 NAMES = ('trace_overview', 'trace_read', 'trace_open', 'trace_search')
 
+# The descriptions and schemas are sent to a model: their text stays as it is.
+WHO = 'Learning Applier and Watcher only. '
 WHEN = ('Times are ISO (2026-12-03T14:30:00+01:00, or ...Z). A date (2026-12-03) is the start of that day, and a time (14:30 or '
         '14:30:15) is that time today; a form with no offset is read in the owner\'s time zone. Results are shown in that zone '
         'with the offset.')
-KINDS = ('owner_message, owner_interrupt, session_cut, assistant_text, thinking, tool_call, agent_message_sent, signoff_raised, email_read, '
-         'browser_action, nudge, bootstrap_recovery, wake, handoff_request, session_start, system_notice, signoff_answered, '
-         'signoff_note, signoff_draft_edit, signoff_outcome, owner_action, agent_message, thread_comment, telegram_in, '
-         'inbox_event, process_start, process_end, compaction; "inbox" stands for nudge and inbox_event')
-
+KINDS = (' kinds keeps only these kinds: owner_message, owner_interrupt, session_cut, assistant_text, thinking, tool_call, '
+         'agent_message_sent, signoff_raised, email_read, browser_action, nudge, bootstrap_recovery, wake, handoff_request, '
+         'session_start, system_notice, signoff_answered, signoff_note, signoff_draft_edit, signoff_outcome, owner_action, '
+         'agent_message, thread_comment, telegram_in, inbox_event, process_start, process_end, compaction; "inbox" stands for '
+         'nudge and inbox_event. ')
+END = 'Changes nothing.'
 DESCRIPTIONS = {
     'trace_overview': (
-        'Learning Applier and Watcher only. The Trace in numbers for a period: events per agent, per kind and per hour (per day, with a '
-        'profile of the hours of the day, when the period is over 48 hours), the busiest hours, the failed tool calls per tool '
-        'and error code, and the conversations started and the restarts per agent. ' + WHEN + ' to is not part of the period. '
-        'agent is an agent\'s name or id and narrows the numbers to the events that agent was part of. The whole result stays '
-        'under 30,000 characters: a long list is cut to its largest entries, and the report says which lists and how many. '
-        'Changes nothing.'),
+        'The Trace in numbers for a period: events per agent, per kind and per hour (per day, with a profile of the hours of the '
+        'day, when the period is over 48 hours), the busiest hours, the failed tool calls per tool and error code, and the '
+        'conversations started and the restarts per agent. ' + WHEN + ' to is not part of the period. agent is an agent\'s name '
+        'or id and narrows the numbers to the events that agent was part of. The whole result stays under 30,000 characters: a '
+        'long list is cut to its largest entries, and the report says which lists and how many. '),
     'trace_read': (
-        'Learning Applier and Watcher only. One page of the Trace in time order, the ordered record of what every agent saw and did, one '
-        'line per event: "HH:MM:SS ±hh:mm  actor → target  kind  text-or-summary  [id]", with a heading when the day changes. '
-        'An owner_message is from the owner unless another actor stands before the arrow: the manager of the session it was sent '
-        'to. The owner\'s messages, the agents\' messages and replies and the owner\'s Signoff answers carry their whole text; '
-        'thinking, tool calls, emails read, browser actions, inbox, sessions and notices show a summary line with their id. '
-        'expand is a list of kinds, or "all", whose bodies are included in full on this page, for example '
-        '["thinking","tool_call"]: a tool call\'s input and result, the thinking text, the email, the start or handoff text of a '
-        'conversation; "inbox" lists what each inbox loop holds. An inbox loop (a nudge, the agent\'s inbox_* calls and the '
-        'inbox items they handled) is one line "inbox · n items · cleared in s"; an owner Telegram message and its copy in the '
-        'agent\'s session are one line with both times; a Signoff answer names the card it answers. A page stops before 30,000 '
-        'characters. A body larger than a page is cut and the line says how to read the rest with trace_open. While more '
-        'events remain the result has next_cursor: pass it back unchanged, with the same other arguments, for the next page. '
-        'from and to are required; to is not part of the period. ' + WHEN + ' agent is an agent\'s name or id and keeps the '
-        'events that agent was part of. kinds keeps only these kinds: ' + KINDS + '. Changes nothing.'),
+        'One page of the Trace in time order, the ordered record of what every agent saw and did, one line per event: "HH:MM:SS '
+        '±hh:mm  actor → target  kind  text-or-summary  [id]", with a heading when the day changes. An owner_message is from the '
+        'owner unless another actor stands before the arrow: the manager of the session it was sent to. The owner\'s messages, the '
+        'agents\' messages and replies and the owner\'s Signoff answers carry their whole text; thinking, tool calls, emails '
+        'read, browser actions, inbox, sessions and notices show a summary line with their id. expand is a list of kinds, or '
+        '"all", whose bodies are included in full on this page, for example ["thinking","tool_call"]: a tool call\'s input and '
+        'result, the thinking text, the email, the start or handoff text of a conversation; "inbox" lists what each inbox loop '
+        'holds. An inbox loop (a nudge, the agent\'s inbox_* calls and the inbox items they handled) is one line "inbox · n '
+        'items · cleared in s"; an owner Telegram message and its copy in the agent\'s session are one line with both times; a '
+        'Signoff answer names the card it answers. A page stops before 30,000 characters. A body larger than a page is cut and '
+        'the line says how to read the rest with trace_open. While more events remain the result has next_cursor: pass it back '
+        'unchanged, with the same other arguments, for the next page. from and to are required; to is not part of the period. '
+        + WHEN + ' agent is an agent\'s name or id and keeps the events that agent was part of.' + KINDS),
     'trace_open': (
-        'Learning Applier and Watcher only. One Trace event by its id (the id in [brackets] in trace_read and trace_search) with its whole '
-        'body, paged by character: cursor is the character to start at and next_cursor is where the next page starts. part picks '
-        'input or result (a tool call), text (a message or a thinking text) or handoff (the start or handoff text of a '
-        'conversation); without it you get everything the event has. Says so when the body cannot be read now. Changes nothing.'),
+        'One Trace event by its id (the id in [brackets] in trace_read and trace_search) with its whole body, paged by '
+        'character: cursor is the character to start at and next_cursor is where the next page starts. part picks input or '
+        'result (a tool call), text (a message or a thinking text) or handoff (the start or handoff text of a conversation); '
+        'without it you get everything the event has. Says so when the body cannot be read now. '),
     'trace_search': (
-        'Learning Applier and Watcher only. Find events by words: every word of text must appear, as a whole word and in any order (put '
-        'the text in double quotes for that exact phrase), in a message, a summary, a tool input or the start of a tool result. '
-        'Newest first, one line per event with a short excerpt around the match, paged by size: while more remain the result '
-        'has next_cursor, which you pass back unchanged with the same other arguments. from, to, agent and kinds narrow the '
-        'search; without from and to the whole Trace is searched. ' + WHEN + ' kinds keeps only these kinds: ' + KINDS +
-        '. When the text index cannot be used the summary lines are searched instead, and the result says so. Changes nothing.'),
+        'Find events by words: every word of text must appear, as a whole word and in any order (put the text in double quotes '
+        'for that exact phrase), in a message, a summary, a tool input or the start of a tool result. Newest first, one line per '
+        'event with a short excerpt around the match, paged by size: while more remain the result has next_cursor, which you '
+        'pass back unchanged with the same other arguments. from, to, agent and kinds narrow the search; without from and to the '
+        'whole Trace is searched. ' + WHEN + KINDS +
+        'When the text index cannot be used the summary lines are searched instead, and the result says so. '),
 }
 
-TIME = {'type': 'string', 'minLength': 1, 'maxLength': 40}
-AGENT = {'type': 'string', 'minLength': 1, 'maxLength': 100}
-LIST = {'type': 'array', 'items': {'type': 'string', 'minLength': 1, 'maxLength': 40}, 'maxItems': 40, 'uniqueItems': True}
-CURSOR = {'type': 'string', 'minLength': 1, 'maxLength': 400}
-EVENT_ID = {'type': 'string', 'minLength': 8, 'maxLength': 64, 'pattern': '^[0-9a-f]+$'}
-GLOBAL = {'scope': {'const': 'global'}}
+
+def text(longest, shortest=1, **more):
+    return {'type': 'string', 'minLength': shortest, 'maxLength': longest, **more}
 
 
 def utc_now():
@@ -85,36 +72,33 @@ def utc_now():
 
 
 class Trace:
-    """``Trace(runtime).register()`` before the registry freezes. ``root`` is the instance root (by default the runtime's own),
-    ``open`` opens the store, ``body`` replaces the reader of an event's body (``read.read_event_body``), ``zone`` an IANA name that
-    replaces the owner's zone, ``clock`` the time ``now`` means."""
+    """``root``, ``zone`` and ``clock`` stand in for the runtime's instance root, the owner's zone (an IANA name) and the time;
+    ``body`` replaces the reader of an event's body (``read.read_event_body``)."""
 
     def __init__(self, runtime, *, root=None, open=read.open_trace, body=None, zone=None, clock=utc_now):
         self.runtime, self.app = runtime, runtime.application
         self._root, self._open, self._body, self._zone, self.clock = root, open, body, zone, clock
 
-    # ----- registration ---------------------------------------------------------------------------------------------
-
     def register(self):
-        base = dict(scope_kinds=frozenset({'global'}), global_capability='read_global_context', supports_signoff=False,
-                    resolve_namespace=lambda ctx, args: 'global', effect_kind='read', exposure=frozenset({'mcp'}))
-        window = {'from': TIME, 'to': TIME, 'agent': AGENT}
-        for name, properties, required, handler in (
-                ('trace_overview', window, ('from', 'to'), self.overview),
-                ('trace_read', {**window, 'kinds': LIST, 'expand': LIST, 'cursor': CURSOR}, ('from', 'to'), self.page),
-                ('trace_open', {'event_id': EVENT_ID, 'part': {'enum': ['input', 'result', 'text', 'handoff']}, 'cursor': {
-                    'type': 'string', 'pattern': '^[0-9]{1,9}$'}}, ('event_id',), self.open_one),
-                ('trace_search', {'text': {'type': 'string', 'minLength': 1, 'maxLength': 300}, **window, 'kinds': LIST,
-                                  'cursor': CURSOR}, ('text',), self.search)):
+        window = {'from': text(40), 'to': text(40), 'agent': text(100)}
+        kinds = {'type': 'array', 'items': text(40), 'maxItems': 40, 'uniqueItems': True}
+        cursor = {'cursor': text(400)}
+        for name, handler, required, properties in (
+                ('trace_overview', self.overview, ('from', 'to'), window),
+                ('trace_read', self.page, ('from', 'to'), {**window, 'kinds': kinds, 'expand': kinds, **cursor}),
+                ('trace_open', self.open_one, ('event_id',), {
+                    'event_id': text(64, 8, pattern='^[0-9a-f]+$'), 'part': {'enum': ['input', 'result', 'text', 'handoff']},
+                    'cursor': {'type': 'string', 'pattern': '^[0-9]{1,9}$'}}),
+                ('trace_search', self.search, ('text',), {'text': text(300), **window, 'kinds': kinds, **cursor})):
             self.runtime.registry.register(OperationDescriptor(
-                name, schema({**GLOBAL, **properties}, required), description=DESCRIPTIONS[name], read=handler, **base))
+                name, schema({'scope': {'const': 'global'}, **properties}, required), description=WHO + DESCRIPTIONS[name] + END,
+                read=handler, scope_kinds=frozenset({'global'}), global_capability='read_global_context', supports_signoff=False,
+                resolve_namespace=lambda ctx, args: 'global', effect_kind='read', exposure=frozenset({'mcp'})))
         return self
-
-    # ----- what a call needs ----------------------------------------------------------------------------------------
 
     @property
     def root(self):
-        return self._root if self._root is not None else self.runtime.paths.instance_root
+        return self.runtime.paths.instance_root if self._root is None else self._root
 
     def zone(self) -> ZoneInfo:
         name = self._zone or runs.zone_name()
@@ -132,17 +116,13 @@ class Trace:
             connection.close()
 
     def agents(self, uow):
-        """``{agent id: display name}`` of every agent the installation knows."""
+        """Agent id -> the name in its profile, else its principal's, else the id."""
         found = {}
         for row in uow.connection.execute("SELECT pr.id, pr.display_name, ap.profile_json FROM principals pr "
                                           "LEFT JOIN agent_profiles ap ON ap.agent_id = pr.id WHERE pr.kind = 'agent'"):
-            name = row['display_name']
-            try:
-                profile = json.loads(row['profile_json']) if row['profile_json'] else {}
-                name = (profile.get('display_name') if isinstance(profile, dict) else None) or name
-            except ValueError:
-                pass
-            found[row['id']] = name or row['id']
+            profile = loads(row['profile_json'])
+            name = profile.get('display_name') if isinstance(profile, dict) else None
+            found[row['id']] = name or row['display_name'] or row['id']
         return found
 
     def context(self, uow, agents=None):
@@ -155,27 +135,24 @@ class Trace:
                         sender=lambda event: read.message_sender(uow.connection, event))
 
     def agent_id(self, text, agents, trace):
-        """The id an agent argument names: an id, or a name (case does not matter). An id the Trace holds events of is accepted
-        even when the agent is no longer registered."""
         if text is None:
             return None
         value = text.strip()
-        if value in agents:
+        if value in agents:  # before the names, which a profile may give as something else than text
             return value
-        named = [identity for identity, name in agents.items() if name.casefold() == value.casefold()]
+        named = [ident for ident, name in agents.items() if name.casefold() == value.casefold()]
         if len(named) == 1:
             return named[0]
-        if len(named) > 1:
+        if named:
             raise DomainError('validation_error', f'More than one agent is named "{text}": use the id of one of ' + ', '.join(sorted(named)))
         if trace.execute('SELECT 1 FROM event_agents WHERE agent_id = ? LIMIT 1', (value,)).fetchone():
-            return value
+            return value  # an agent that is gone, whose events are still here
         known = ', '.join(sorted(agents.values(), key=str.casefold)[:20])
         raise DomainError('not_found', f'No agent is named or has the id "{text}". Agents: {known}')
 
     def period(self, args, zone, *, required):
         now = self.clock()
-        lo = read.parse_when(args['from'], zone, now) if args.get('from') else None
-        hi = read.parse_when(args['to'], zone, now) if args.get('to') else None
+        lo, hi = (read.parse_when(args[name], zone, now) if args.get(name) else None for name in ('from', 'to'))
         if required and (lo is None or hi is None):
             raise DomainError('validation_error', 'from and to are both required')
         if lo is not None and hi is not None and not lo < hi:
@@ -185,38 +162,33 @@ class Trace:
     def query(self, args, uow, trace, ctx, agents, *, required=True):
         lo, hi = self.period(args, ctx.zone, required=required)
         agent_id = self.agent_id(args.get('agent'), agents, trace)
-        query = read.Query(read.utc_ts(lo) if lo else None, read.utc_ts(hi) if hi else None, agent_id, read.kinds_of(args.get('kinds')))
-        return query, lo, hi, agent_id
+        return read.Query(lo and read.utc_ts(lo), hi and read.utc_ts(hi), agent_id, read.kinds_of(args.get('kinds'))), lo, hi, agent_id
 
     @staticmethod
     def shown(ctx, lo, hi, agent_id, agents):
-        """The period as asked, in the owner's zone, and the agent by name."""
-        found = {'period': {'from': read.date_and_time(lo, ctx.zone) if lo else None, 'to': read.date_and_time(hi, ctx.zone) if hi else None},
+        found = {'period': {name: at and read.date_and_time(at, ctx.zone) for name, at in (('from', lo), ('to', hi))},
                  'time_zone': ctx.zone.key}
         if agent_id:
             found['agent'] = agents.get(agent_id, agent_id)
         return found
 
-    # ----- the four tools -------------------------------------------------------------------------------------------
-
-    def overview(self, ctx, args, options, uow):
-        trace_reader(self.app, ctx, uow)
-        agents = self.agents(uow)
-        view = self.context(uow, agents)
-        with self.store() as trace:
-            query, lo, hi, agent_id = self.query(args, uow, trace, view, agents)
-            result = read.overview(trace, query, view, label=agents.get(agent_id, agent_id) if agent_id else 'all agents')
-        return {**self.shown(view, lo, hi, agent_id, agents), **result}
-
-    def page(self, ctx, args, options, uow):
+    def _answer(self, ctx, args, uow, result, required=True):
+        """The period and agent as asked, then ``result(trace, query, view)``."""
         trace_reader(self.app, ctx, uow)
         agents = self.agents(uow)
         view = self.context(uow, agents)
         with self.store() as trace:
             view = view.bound(trace)
-            query, lo, hi, agent_id = self.query(args, uow, trace, view, agents)
-            result = read.read_page(trace, query, view, cursor=args.get('cursor'), expand=args.get('expand') or ())
-        return {**self.shown(view, lo, hi, agent_id, agents), **result}
+            query, lo, hi, agent_id = self.query(args, uow, trace, view, agents, required=required)
+            return {**self.shown(view, lo, hi, agent_id, agents), **result(trace, query, view)}
+
+    def overview(self, ctx, args, options, uow):
+        return self._answer(ctx, args, uow, lambda trace, query, view: read.overview(
+            trace, query, view, label=view.name(query.agent_id) if query.agent_id else 'all agents'))
+
+    def page(self, ctx, args, options, uow):
+        return self._answer(ctx, args, uow, lambda trace, query, view: read.read_page(
+            trace, query, view, cursor=args.get('cursor'), expand=args.get('expand') or ()))
 
     def open_one(self, ctx, args, options, uow):
         trace_reader(self.app, ctx, uow)
@@ -225,11 +197,5 @@ class Trace:
             return read.open_event(trace, view.bound(trace), args['event_id'], part=args.get('part'), cursor=args.get('cursor'))
 
     def search(self, ctx, args, options, uow):
-        trace_reader(self.app, ctx, uow)
-        agents = self.agents(uow)
-        view = self.context(uow, agents)
-        with self.store() as trace:
-            view = view.bound(trace)
-            query, lo, hi, agent_id = self.query(args, uow, trace, view, agents, required=False)
-            result = read.search_page(trace, query, args['text'], view, cursor=args.get('cursor'))
-        return {**self.shown(view, lo, hi, agent_id, agents), **result}
+        return self._answer(ctx, args, uow, lambda trace, query, view: read.search_page(
+            trace, query, args['text'], view, cursor=args.get('cursor')), required=False)

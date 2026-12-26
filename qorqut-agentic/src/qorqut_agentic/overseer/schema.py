@@ -1,5 +1,4 @@
-"""Version 2 Overseer tables, installed only by initialization or offline migration."""
-
+# sqlite_master is compared with these texts, white space included.
 DDL = """
 CREATE TABLE proposed_deltas (id TEXT PRIMARY KEY, extraction_run_id TEXT NOT NULL, record TEXT NOT NULL, created_at TEXT NOT NULL, created_by TEXT NOT NULL);
 CREATE TABLE deltas (id TEXT PRIMARY KEY, current_revision INTEGER NOT NULL, decision TEXT NOT NULL, accepted_revision INTEGER, acceptance_ref TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -21,16 +20,4 @@ CREATE TABLE overseer_application_events (id TEXT PRIMARY KEY, application_id TE
 CREATE TABLE overseer_publications (application_id TEXT NOT NULL REFERENCES delta_applications(id), operation_id TEXT NOT NULL PRIMARY KEY, change_id TEXT NOT NULL, expected_base TEXT NOT NULL, candidate_commit TEXT, candidate_tree TEXT, branch_ref TEXT, worktree_ref TEXT, state_ref TEXT, file_hashes TEXT NOT NULL CHECK(json_valid(file_hashes) AND json_type(file_hashes)='array'), stage TEXT NOT NULL CHECK(length(stage)>0), observed_errors TEXT NOT NULL CHECK(json_valid(observed_errors) AND json_type(observed_errors)='array'));
 CREATE TABLE overseer_migrations (from_version INTEGER NOT NULL, to_version INTEGER NOT NULL, completed_at TEXT NOT NULL, PRIMARY KEY (from_version, to_version));
 """
-
-
-def install(conn):
-    # sqlite3.executescript commits implicitly; execute each statement in the caller's transaction.
-    for statement in DDL.split(';'):
-        if statement.strip():
-            conn.execute(statement)
-
-
 OUTSIDE_DDL = "CREATE TABLE outside_deltas (id TEXT PRIMARY KEY, record TEXT NOT NULL, created_at TEXT NOT NULL, created_by TEXT NOT NULL)"
-
-def install_v3(conn):
-    conn.execute(OUTSIDE_DDL)

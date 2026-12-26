@@ -201,7 +201,7 @@ class BackupRetention(unittest.TestCase):
 
     def test_context_shape_refusals_with_matching_digests_are_excluded(self):
         for field, kind in (("complete", ValueError), ("format", KeyError),
-                            ("component", TypeError), ("refs", StopIteration)):
+                            ("component", TypeError), ("refs", KeyError)):
             with self.subTest(field=field):
                 store = self.copies(TIMES)
                 self.damage_context_manifest(store, field)

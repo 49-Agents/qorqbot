@@ -1,6 +1,7 @@
 """File access at the boundary between a frozen Telegram document and its snapshot."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ from qorqut_operations.storage.database import ACTIVE_ASSEMBLY
 from qorqut_system import anchored_files
 from qorqut_telegram import media_payloads
 from qorqut_telegram.media_operations import PREPARED, TelegramFiles
+from qorqut_telegram.operations import TelegramOperations
 
 
 @contextmanager
@@ -47,7 +49,7 @@ class DocumentReuse(unittest.TestCase):
         self.args = {"source": {"type": "document", "document_id": new_id()}, "purpose": "update",
                      "send_as": "document", "expected_sha256": hashlib.sha256(self.data).hexdigest()}
         self.binding = {"generation": 1, "fingerprint": "local"}
-        chat = NS(name="ordubashy", chat_id=123, message_thread_id=None)
+        chat = NS(name="ordubashy", chat_id=123, message_thread_id=None, destination=(123, None))
         doc = dict(kind="asset", project_id=None, archived=False, path="files/report.txt", metadata_json={})
         app = NS(current_context=lambda ctx, uow: ctx, namespace=lambda *args: "global", authorize=Mock(),
                  registry={"assets_get": NS(scope_kinds={"global"})})
@@ -63,11 +65,13 @@ class DocumentReuse(unittest.TestCase):
                          check_binding=lambda uow: self.binding, wall_state_dir=lambda: self.state,
                          clock=utc_clock, now=lambda: 2, api=Mock())
         self.media = self.bridge.media = media_payloads.MediaPayloads(self.bridge)
-        self.files = TelegramFiles(NS(runtime=runtime, app=app, bridge=self.bridge, agent_chat=lambda ctx, uow: (ctx, chat)))
+        operations = NS(runtime=runtime, app=app, bridge=self.bridge, agent_chat=lambda ctx, uow: (ctx, chat))
+        operations.plan = partial(TelegramOperations.plan, operations)
+        self.files = TelegramFiles(operations)
         self.files._open = Mock(side_effect=AssertionError("opened the original document"))
         self.media._reap = Mock()
         self.media._require_capacity = Mock(side_effect=AssertionError("started a new reservation"))
-        self.media._directory_fd = Mock(wraps=self.media._directory_fd)
+        self.media._directory = Mock(wraps=self.media._directory)
         self.media.open_payload = Mock(side_effect=AssertionError("opened the sealed payload"))
 
         # Freeze real metadata on a simulated capable host. No source file is needed, even on a retry.
@@ -98,7 +102,7 @@ class DocumentReuse(unittest.TestCase):
         with self.assertRaisesRegex(DomainError, message) as raised:
             self.files.external(self.ctx, plan)
         self.assertEqual(raised.exception.code, code)
-        self.media._directory_fd.assert_not_called()
+        self.media._directory.assert_not_called()
         self.media._reap.assert_not_called()
         self.bridge.write.assert_not_called()
 
@@ -124,7 +128,7 @@ class DocumentReuse(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.data)
 
     def test_snapshot_requires_owner_and_relative_no_follow_stat(self):
-        self.media._directory_fd.side_effect = AssertionError("started directory work")
+        self.media._directory.side_effect = AssertionError("started directory work")
         for operation in ("geteuid", "supports_dir_fd", "supports_follow_symlinks"):
             with self.subTest(operation), without(operation):
                 self.refused(self.plan, "source_unsupported", "snapshot")
@@ -162,7 +166,7 @@ class DocumentReuse(unittest.TestCase):
                     open=Mock(), stat=Mock(), fstat=Mock(), close=Mock(), geteuid=Mock(), fdopen=Mock())
         system.supports_dir_fd = {system.open, system.stat}
         system.supports_follow_symlinks = {system.stat}
-        self.media._directory_fd.return_value = object()
+        self.media._directory.return_value = nullcontext(object())
         with patch.object(anchored_files, "os", system), patch.object(media_payloads, "os", system):
             for current, code in ((dict(self.row, state="staging", lease_expires_at=3), "busy"),
                                   (dict(self.row, state="deleted", failure_code="interrupted"), "staging_failed"),
@@ -174,7 +178,7 @@ class DocumentReuse(unittest.TestCase):
                         self.files.external(self.ctx, self.plan)
                     self.assertEqual(raised.exception.code, code)
                     self.media._require_capacity.assert_not_called()
-        self.assertEqual(system.close.call_count, 4)
+        self.assertEqual(self.media._directory.call_count, 4)
         self.assertFalse(self.state.exists())
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.stat in os.supports_dir_fd
@@ -187,7 +191,7 @@ class DocumentReuse(unittest.TestCase):
         self.path.write_bytes(self.data)
         self.path.chmod(0o600)
         before = self.path.stat()
-        with patch.object(self.media, "_require_present", wraps=self.media._require_present) as present:
+        with patch.object(media_payloads, "_snapshot_problem", wraps=media_payloads._snapshot_problem) as present:
             self.files.external(self.ctx, self.prepare())
             with without("O_NOCTTY"):
                 self.assertFalse(anchored_files.supported())
