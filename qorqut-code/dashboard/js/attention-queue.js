@@ -194,7 +194,7 @@ const attentionQueue=(()=>{
     const to=recipientKinds.includes(kind)?recipients.get(recipientKey(s))||'':'';
     const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
     const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${recipientKinds.includes(kind)?` title="${esc(title)}"`:''}>${signoffIcon(s)}<span class="focus-queue-title">${esc(to||title)}</span><span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
-    // A message or email waiting for approval shows an Approve button on hover, where the name and age were; something to read shows
+    // A message, email, session start or session schedule waiting for approval shows an Approve button on hover, where the name and age were; something to read shows
     // an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
     const first=rowFirstChoice(kind,s);
     const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':first?'answer':'';
@@ -215,8 +215,9 @@ const attentionQueue=(()=>{
     const c=f.choices[0];
     return typeof c?.id==='string'&&typeof c.label==='string'&&c.label.trim()?{id:c.id,label:c.label.trim()}:null;
   };
-  // Only messages and emails are approved from their row: their own card is a plain Approve or Reject of what will be sent.
-  const rowApprovable=(kind,s)=>recipientKinds.includes(kind)&&s.category!=='input_request'&&s.state==='pending';
+  // Messages, emails, session starts and session schedules are approved from their row: their own card is a plain Approve or Reject.
+  const rowOperations=new Set(['sessions_start','schedules_session_set']);
+  const rowApprovable=(kind,s)=>(recipientKinds.includes(kind)||rowOperations.has(s.operation_name))&&s.category!=='input_request'&&s.state==='pending';
   // Something to read is acknowledged from its row with no comment, as its card's Acknowledge button does with an empty comment box.
   const rowAcknowledgeable=(kind,s)=>kind==='read'&&s.category==='input_request'&&s.input?.kind==='acknowledge'&&s.state==='pending';
   const rowBusy=new Set();

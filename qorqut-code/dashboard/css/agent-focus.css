@@ -375,7 +375,7 @@
 .focus-queue-row .attention-signoff svg{width:15px;height:15px}
 .focus-queue-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:12px;letter-spacing:0}
-/* A message or email row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
+/* A message, email, session start or session schedule row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
 .focus-queue-meta,.focus-queue-dot{transition:opacity .18s ease}
 .focus-queue-item{position:relative;min-width:0}
 .agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:absolute;top:50%;right:8px;transform:translateY(-50%);height:28px;padding:0 14px;margin:0;border:1px solid var(--line-2);border-radius:var(--r);background:var(--fg);color:var(--bg);font:500 12px/1 var(--sans);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .18s ease}
