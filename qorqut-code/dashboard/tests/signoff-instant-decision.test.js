@@ -257,16 +257,25 @@ browserTest('a draft review closes at once and comes back with its text when the
     await page.click('.sg-detail-footer [data-sg="save-draft"]:not([disabled])');
     await page.waitForFunction(()=>rig.signoffs.d1.draft_review.values.body==='My edit');
     await page.evaluate(()=>rig.fail('POST',/d1\/respond$/,409,'stale_revision','The revision changed.',{},1));
-    await page.waitForSelector('.sg-detail-footer [data-sg="respond"]:not([disabled])');
+    await page.waitForSelector('.sg-detail-footer [data-answer="approve"]:not([disabled])');
     // The answer is held, so the next card is seen before the refusal opens this one again.
     await hold(page,/d1\/respond$/);
-    await page.click('.sg-detail-footer [data-sg="respond"]');
+    await page.click('.sg-detail-footer [data-answer="approve"]');
     await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Change s2');
     assert.equal(await waiting(page),1);
     await page.evaluate(()=>gate.release());
     await page.waitForSelector(`${STACK}[data-not-saved="true"]`);
     await page.waitForSelector('.sg-draft-editor');
     assert.equal(await page.inputValue('.sg-draft-editor[data-sg-draft-field="body"]'),'My edit');
+    // Loaded again, Reject sends the edits along with the note.
+    await page.click('.sg-detail [data-sg="detail"]');
+    await page.waitForSelector('.sg-detail-footer [data-answer="reject"]:not([disabled])');
+    await page.fill('.sg-feedback','Shorter');
+    await page.click('.sg-detail-footer [data-answer="reject"]');
+    await page.waitForFunction(()=>rig.signoffs.d1.state==='answered');
+    assert.deepEqual(await page.evaluate(()=>{const {draft_answer,draft_values,notes}=rig.signoffs.d1.decision;return {draft_answer,draft_values,notes};}),
+      {draft_answer:'reject',draft_values:{body:'My edit'},notes:'Shorter'});
+    assert.equal(await page.evaluate(()=>sgItemStatus(rig.signoffs.d1,{})),'Rejected');
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });

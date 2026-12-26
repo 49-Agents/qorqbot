@@ -274,12 +274,15 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
     else:
         chosen, note = _labels(inp.get("choices"), decision.get("selected_choices")), saved_note(decision.get("message_id"))
         short = ", ".join(chosen)
-        said = {"approve": "Approved", "reject": "Rejected"}.get(decision.get("kind")) or chosen and f"Answer: {short}"
+        verdict = {"approve": "Approved", "reject": "Rejected"}.get(decision.get("draft_answer") or decision.get("kind"))
+        said = ". ".join(filter(None, (verdict, chosen and f"Answer: {short}")))
         if not talk and (said or not note):
             lines.append(said or "Acknowledged (no choice, no note)")
         if note:
             lines.append(f"Notes: {note}")
         short = short or one_line(note, 80)
+        if decision.get("draft_answer"):
+            short = f"{verdict}: {short}" if short else verdict
     short = "Talk first" if talk else short
     if isinstance(values, dict) and values:
         lines += [f"Edited draft values (revision {decision.get('draft_revision')}):", *(f"  {k}: {v}" for k, v in values.items())]

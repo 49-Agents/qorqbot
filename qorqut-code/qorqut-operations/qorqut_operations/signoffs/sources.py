@@ -266,7 +266,7 @@ class SignoffSources:
                 decision = json.loads(link["decision_json"])
                 result[key] = {"type": "signoff", "id": identity, "project_id": link["review_project_id"], "title": visible[identity],
                                "state": link["state"], "decided_at": link["decided_at"],
-                               **{name: decision[name] for name in ("kind", "selected_choices", "talk_first")
+                               **{name: decision[name] for name in ("kind", "selected_choices", "draft_answer", "talk_first")
                                   if decision.get(name) is not None}}
             elif link["operation_name"] != BRIEF_SUBMIT:
                 result[key] = {"unavailable": True}

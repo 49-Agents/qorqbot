@@ -44,8 +44,8 @@ class SessionPackageTest(unittest.TestCase):
 
     def test_ordubashy_package_contains_the_management_skill(self):
         ordubashy = role("ordubashy")
-        self.assertEqual(ordubashy["version"], "1.139.0")
-        self.assertEqual(role("learning-applier")["version"], "1.50.0")
+        self.assertEqual(ordubashy["version"], "1.140.0")
+        self.assertEqual(role("learning-applier")["version"], "1.51.0")
         self.assertEqual(ordubashy["default_tool_policy"]["preference_set"], "signoff")
         self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
         text = SKILL.read_text(encoding="utf-8")

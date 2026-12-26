@@ -1,10 +1,11 @@
 """A session does something public in the owner's name only on a yes of the owner that still holds."""
 from dataclasses import replace
+import json
 import unittest
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
-from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.contracts import DomainError, new_id, plain
 
 from qorqut.domains.timeline import Timeline
 from qorqut.sessions import public_acts
@@ -82,17 +83,23 @@ class CardTests(PublicActCase):
         card = self.yes()
         self.refusal('not in the owner', signoff_id=card, quote='publish it tonight')
 
-    def test_a_returned_draft_is_a_yes_only_where_the_owners_note_says_so(self):
-        def draft(note):
-            return self.card({'kind': 'draft_review', 'title': 'Launch post', 'selection_mode': 'none',
-                              'draft_fields': [{'id': 'body', 'label': 'Post', 'value': 'We are live.', 'multiline': True}]},
-                             notes=note, draft_values={'body': 'We are live today.'})
-        silent = draft('Shorter next time.')
-        self.refusal('returning a draft is not a yes', signoff_id=silent)
-        self.refusal('not in the owner', signoff_id=silent, quote='post it')
-        identity = self.started(signoff_id=draft('Good. Post it now.'), quote='post it now')
-        self.assertIn('Approved text:\nPost: We are live today.', self.chat.opened[-1]['text'])
+    def test_an_approved_draft_is_a_yes_to_the_text_as_the_owner_left_it_and_a_rejected_one_is_none(self):
+        fields = [{'id': 'body', 'label': 'Post', 'value': 'We are live.', 'multiline': True}]
+
+        def draft(note, answer='approve'):
+            return self.card({'kind': 'draft_review', 'title': 'Launch post', 'selection_mode': 'none', 'draft_fields': fields},
+                             notes=note, draft_values={'body': 'We are live today.'}, draft_answer=answer)
+        identity = self.started(signoff_id=draft('Only on LinkedIn.'))
+        self.assertIn('Approved text:\nPost: We are live today.\nNote: Only on LinkedIn.', self.chat.opened[-1]['text'])
         self.assertTrue(self.check(identity)['holds'])
+        self.refusal('the owner rejected the draft', signoff_id=draft('Post it now', 'reject'), quote='Post it now')
+
+        def returned(note, quote=None):         # a draft answered before it had Approve and Reject
+            return public_acts.PublicActs._draft({'draft_fields': fields}, {'draft_values': {'body': 'We are live today.'}}, note, quote)[0]
+        self.assertEqual(returned(''), 'Post: We are live today.')
+        with self.assertRaisesRegex(DomainError, 'with a note: "Shorter, and do not post yet."'):
+            returned('Shorter, and do not post yet.')
+        self.assertIn('Note: Good. Post it now.', returned('Good. Post it now.', 'post it now'))
 
 
 class SessionTests(PublicActCase):
@@ -147,17 +154,15 @@ class OtherApprovalTests(PublicActCase):
         self.assertEqual((answer['holds'], answer['reason']), (False, 'the decision no longer stands'))
         self.refusal('no longer stands', entry_id=decision)
 
-    def test_only_the_owners_own_message_is_their_yes(self):
+    def test_a_message_is_not_a_yes_also_one_kept_by_an_earlier_version(self):
         thread = threads.create(self.runtime, 'Yes, publish the launch post on Friday.')
-        threads.reply(self.runtime, thread, 'I will publish it.')
-        with self.runtime.database.read() as uow:
-            ids = {row['author_role'] == 'owner': 'thread:' + row['id'] for row in uow.connection.execute(
-                'SELECT id,author_role FROM owner_conversation_messages')}
-        self.refusal('not the owner', message_id=ids[False])
-        self.refusal('not in that message', message_id=ids[True], quote='publish everything')
-        identity = self.started(message_id=ids[True])
-        self.assertIn('Yes, publish the launch post on Friday.', self.chat.opened[-1]['text'])
-        self.assertTrue(self.check(identity)['holds'])
+        self.refused('sessions_start', self.args(message_id=f'thread:{thread}'), ctx=self.manager)
+        identity = self.started(signoff_id=self.yes())
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute('UPDATE session_public_acts SET approval_json=? WHERE session_id=?',
+                                   (json.dumps({'message_id': f'thread:{thread}'}), identity))
+        answer = self.check(identity)
+        self.assertEqual((answer['holds'], answer['reason']), (False, "a message is not the owner's yes; ask with a card"))
 
     def test_a_preference_holds_while_its_sentence_stands(self):
         kept = {'text': '- You may post replies to comments without asking.'}

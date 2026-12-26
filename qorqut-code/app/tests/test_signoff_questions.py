@@ -416,9 +416,16 @@ class QuestionSubmissionTests(unittest.TestCase):
         self.assertEqual(saved.status, 'ok', saved.error)
         updated = plain(saved.data)['signoff']
         binding.update(expected_status_revision=updated['status_revision'], idempotency_key=new_id())
-        result = self.signoffs.respond(self.ctx, d['id'], notes='Final feedback', draft_values={'body': 'Returned'}, **binding)
+        unsaid = self.signoffs.respond(self.ctx, d['id'], draft_values={'body': 'Mine'}, **binding)
+        self.assertEqual(unsaid.error['code'], 'validation_error')
+        # Rejecting keeps the owner's edits too, and may leave a required field empty; approving may not.
+        empty = {'notes': 'Start again', 'draft_values': {'body': ''}}
+        self.assertEqual(self.signoffs.respond(self.ctx, d['id'], draft_answer='approve', **empty, **binding).error['code'], 'validation_error')
+        result = self.signoffs.respond(self.ctx, d['id'], draft_answer='reject', **empty, **binding)
         self.assertEqual(result.status, 'ok', result.error)
-        self.assertEqual(plain(result.data)['signoff']['decision']['draft_values'], {'body': 'Returned'})
+        saved = plain(result.data)['signoff']
+        self.assertEqual((saved['state'], saved['decision_state'], saved['decision']['draft_answer'], saved['decision']['draft_values']),
+                         ('answered', 'rejected', 'reject', {'body': ''}))
 
 
 if __name__ == '__main__': unittest.main()

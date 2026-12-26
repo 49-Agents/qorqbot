@@ -1,9 +1,10 @@
 # Editable draft reviews
 
 Draft review is a mode of the existing `input_request` Signoff. An agent supplies
-editable content; the owner saves versions and returns an edited draft with
-feedback. The request becomes `answered`, never `approved` or `applied`.
-Returning content executes no send, publication, campaign update or schedule.
+editable content; the owner saves versions and approves or rejects the draft with
+an optional note. The request's state becomes `answered`, with `decision_state`
+`approved` or `rejected`. The answer itself executes no send, publication,
+campaign update or schedule.
 
 ## Creating a review
 
@@ -31,7 +32,7 @@ There are 1–12 uniquely named fields, each up to 16000 characters and 32000
 characters combined. IDs start with an ASCII letter and use letters, digits,
 underscores or hyphens (40 characters maximum). Labels permit 100 characters.
 Multiline defaults to true; single-line values reject CR/LF. Required fields may
-be blank during editing, but must be nonblank on return. Content is literal
+be blank during editing and on Reject, but must be nonblank on Approve. Content is literal
 text: placeholders are preserved and markup is displayed as text.
 
 `audience` is `internal` (the default when absent) or `external`. An external
@@ -46,23 +47,23 @@ response policy is always `owner_only`, even if the caller supplies
 visibility, notification, Focus and cancellation rules apply. An identical
 repeat request reuses the pending review without replacing the owner's edits.
 
-## Saving and returning
+## Saving and answering
 
 Draft reviews reuse the existing in-chat Signoff card, message editors and
 action row. Inline multiline content starts as the same six-line preview; click
 the preview to expand and edit it. Fields grow with the text. While editing,
 the action row shows **Save** and **Discard**. Save durably stores a version
-without answering; Discard restores the saved content. Once saved, **Return
-draft** submits the edited content, accompanying choices and feedback together.
-Feedback uses the existing one-line input, and version history stays collapsed.
-A returned draft is read-only.
+without answering; Discard restores the saved content. Once saved, **Approve** and
+**Reject** each submit the edited content, accompanying choices and note together;
+Reject does not ask for a required choice. The note uses the existing one-line
+input, and version history stays collapsed. An answered draft is read-only.
 
 Owner HTTP routes use the review's own project or Global namespace:
 
 | Route | Body |
 |---|---|
 | `POST /api/project/<slug>/signoffs/<id>/draft` (or `/api/root/signoffs/<id>/draft`) | Current `proposal_revision`, `payload_hash`, `expected_status_revision`, `idempotency_key`, and complete `values` map keyed by field ID |
-| `POST .../signoffs/<id>/respond` | Same binding, complete `draft_values`, optional `notes` and `selected_choices` |
+| `POST .../signoffs/<id>/respond` | Same binding, `draft_answer` (`approve` or `reject`), complete `draft_values`, optional `notes` and `selected_choices` |
 | `GET .../signoffs/<id>?draft_history_before=<revision>` | Read an older page of version history |
 
 These writes are owner-only dashboard/worker commands, not agent MCP methods.
@@ -84,18 +85,18 @@ original at revision 0 on the final page. Pass `draft_history_before` from
 History is immutable; reads use the parent Signoff's current visibility. Raw
 version storage is not a separate public read interface.
 
-After return, the existing `decision` includes `draft_values`, `draft_revision`,
-feedback in `notes`, selected choices, actor and time. Agents should consume
+After the answer, the existing `decision` includes `draft_answer`, `draft_values`,
+`draft_revision`, the note in `notes`, selected choices, actor and time. Agents should consume
 these only after `state: answered`. `signoffs_list` includes the final decision
 without duplicating the version history. Saved versions are working material,
 not owner instructions or permission to act.
 
 The Telegram connector directs the owner to the dashboard for editing
-and returning fields. Written replies are comments; neither replies nor
-reactions can return a draft, even when its accompanying choices are Yes/No.
+and answering drafts. Written replies are comments; neither replies nor
+reactions can answer a draft, even when its accompanying choices are Yes/No.
 
 For another review round, create a new request with `form.previous_review_id`
-and the returned values as its initial draft. The referenced review must be
+and the values of the answer as its initial draft. The referenced review must be
 answered, from the same proposer, and in the same review scope. The dashboard
 links the previous review. Keep its existing Task and conversation references.
 
@@ -103,7 +104,7 @@ links the previous review. Keep its existing Task and conversation references.
 
 The Signoff storage contribution adds `signoff_draft_revisions`, an append-only
 table with `(signoff_id, revision)` identity and update/delete refusal triggers.
-The proposal stays in `signoffs.preview_json`; returned content is also sealed
+The proposal stays in `signoffs.preview_json`; answered content is also sealed
 in its immutable decision. No provider credential, transport binding or send
 job is created by this feature.
 

@@ -120,6 +120,17 @@ class InstallationTests(unittest.TestCase):
         self.assertIsNone(result.error)
         return result.data["signoff"]["id"]
 
+    def test_a_draft_is_approved_or_rejected_by_voice_with_the_owners_edits(self):
+        agent = self.runtime.agent_context(Principal(self.ordubashy, "agent", "Ordubashy"))
+        draft = self.runtime.application.invoke(agent, "signoffs_input_create", {"scope": "global", "request_key": new_id(), "form": {
+            "title": "Launch post", "explanation": "Edit it.", "kind": "draft_review", "selection_mode": "none",
+            "draft_fields": [{"id": "body", "label": "Post", "value": "We are live."}]}}, InvocationOptions(idempotency_key=new_id()))
+        self.assertIsNone(draft.error)
+        named = {"signoff_id": draft.data["signoff"]["id"], "decision": "respond", "draft_values": {"body": "We are live today."}}
+        self.assertEqual(self.call("signoff_prepare", **named), {"refused": "validation_error"})
+        said = self.call("signoff_prepare", **named, draft_answer="reject", note="Shorter")
+        self.assertRegex(json.dumps(said), "Reject the draft .*We are live today.*Shorter")
+
     def signoff(self, signoff_id):
         context, _ = operations.owner_context(self.runtime)
         return self.runtime.application.invoke(context, "signoffs_get", {"signoff_id": signoff_id}).to_dict()["data"]["signoff"]

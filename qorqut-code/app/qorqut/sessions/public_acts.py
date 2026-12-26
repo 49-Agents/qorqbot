@@ -28,18 +28,20 @@ SCHEMA = ('''CREATE TABLE session_public_acts (
  checked_at TEXT
 )''',)
 
-# The four kinds of approval a caller names. A scheduled run can also stand on its schedule's own card.
-KINDS = ('signoff_id', 'message_id', 'entry_id', 'preference')
+# The three kinds of approval a caller names; what the owner only wrote in a message is none of them. A scheduled run can also
+# stand on its schedule's own card.
+KINDS = ('signoff_id', 'entry_id', 'preference')
 _STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 _WHAT = {'type': 'string', 'minLength': 1, 'maxLength': 300, 'description': 'One sentence: the act, account, target and time.'}
 _APPROVAL = {
     'type': 'object', 'additionalProperties': False, 'required': [],
-    'properties': {'signoff_id': _STRING, 'question': _STRING, 'message_id': _STRING, 'entry_id': _STRING, 'preference': _STRING,
+    'properties': {'signoff_id': _STRING, 'question': _STRING, 'entry_id': _STRING, 'preference': _STRING,
                    'quote': {'type': 'string', 'minLength': 2, 'maxLength': 2000}},
-    'description': ("The owner's yes, exactly one of: signoff_id (a card they approved or answered; add question when it has "
-                    'several), message_id (their own message, its id in conversation_history_search), entry_id (a standing '
-                    'decision, from timeline_get), preference (all or a skill key). quote: their words that allow it, checked '
-                    'to stand there; needed for a preference and for a draft they returned.')}
+    'description': ("The owner's yes, exactly one of: signoff_id (a card they approved or answered, a draft "
+                    'included; add question when it has several), entry_id (a standing decision that allows such acts from now on, '
+                    'from timeline_get), preference (all or a skill key). A message in which they ask for the act is not the yes: '
+                    'ask with a card. quote: their words that allow it, checked '
+                    'to stand there; needed for a preference.')}
 
 
 def _field(required, note):
@@ -59,9 +61,9 @@ NONE = ("Nothing public in the owner's name: do not publish, post, submit, book 
 LAST = 'Call public_act_check right before the last step.'
 # The approved text a message to a session quotes; a message is itself bounded, and public_act_check returns the whole text.
 TEXT_SHOWN = 6000
-RETURNED = ('returning a draft is not a yes to publish. If the owner\'s note on it says to go ahead, give those words as quote; '
-            'otherwise ask with the final text in a card that says plainly that yes publishes it (a choice such as "Post it") '
-            'and name that card')
+NOTED = ('Returning a draft is their yes, but the note comes first: if it asks for a change, asks something or says to wait, do that '
+         'before anything goes out. Otherwise name the draft again with the words of the note as quote')
+NOTE_SHOWN = 600
 
 
 def storage_contribution() -> StorageContribution:
@@ -113,8 +115,6 @@ def approval_words(connection, approval) -> str:
     if approval.get('signoff_id'):
         question = approval.get('question')
         return f'card {shown(approval["signoff_id"])}' + (f', question {question}' if question else '')
-    if approval.get('message_id'):
-        return f'the owner\'s message {approval["message_id"]}'
     if approval.get('entry_id'):
         return f'standing decision {shown(approval["entry_id"])}'
     if approval.get('preference'):
@@ -175,8 +175,8 @@ class PublicActs:
         approval = dict(plain(public_act['approval']))
         given = [key for key in KINDS if approval.get(key)]
         if len(given) != 1 or (approval.get('question') and given != ['signoff_id']):
-            raise DomainError('validation_error', 'public_act.approval names exactly one of signoff_id, message_id, entry_id or '
-                                                  'preference (question goes with signoff_id)')
+            raise DomainError('validation_error', 'public_act.approval names exactly one of signoff_id, entry_id or preference '
+                                                  '(question goes with signoff_id)')
         try:
             text, at = self.read(ctx, approval, uow)
         except DomainError as error:
@@ -229,16 +229,16 @@ class PublicActs:
                 or (found.get('approval_json') or {}).get('signoff_id') != approval['schedule_card']):
             _no('the schedule was edited since')
 
-    # ----- the four kinds --------------------------------------------------------------------------------------------
+    # ----- the three kinds -------------------------------------------------------------------------------------------
 
     def read(self, ctx, approval, uow):
         """``(approved text, when)`` of the named approval; refuses one that does not hold, with the reason."""
         if approval.get('signoff_id'):
             return self._card(ctx, approval, uow)
-        if approval.get('message_id'):
-            return self._message(ctx, approval, uow)
         if approval.get('entry_id'):
             return self._decision(ctx, approval, uow)
+        if approval.get('message_id'):          # kept by a version that still took a message for the yes
+            _no('a message is not the owner\'s yes; ask with a card')
         return self._preference(ctx, approval, uow)
 
     def _card(self, ctx, approval, uow):
@@ -281,12 +281,18 @@ class PublicActs:
 
     @staticmethod
     def _draft(form, decision, note, quote):
-        if not quote:
-            _no(RETURNED)
-        if not _stands(quote, note):
-            _no(f'those words are not in the owner\'s note on the draft. {RETURNED}')
+        """A draft the owner approved is their yes to its text as they left it. Older ones were only returned: that is a yes too,
+        but a note could then ask for a change or to wait, so with one the caller shows by ``quote`` that it was read."""
+        note, answer = (note or '').strip(), decision.get('draft_answer')
+        if answer == 'reject':
+            _no('the owner rejected the draft')
+        if quote and not _stands(quote, note):
+            _no('those words are not in the owner\'s note on the draft')
+        if note and not quote and not answer:
+            _no(f'the owner returned that draft with a note: "{note[:NOTE_SHOWN]}". {NOTED}')
         values = decision.get('draft_values') or {}
-        return '\n'.join(f'{field["label"]}: {values.get(field["id"], "")}' for field in form['draft_fields']), decision.get('at')
+        lines = [f'{field["label"]}: {values.get(field["id"], "")}' for field in form['draft_fields']]
+        return '\n'.join([*lines, *([f'Note: {note}'] if note else [])]), decision.get('at')
 
     def _question(self, form, decision, question, uow):
         """One question of a card with several: ``(text, the owner's note on it)``."""
@@ -312,15 +318,6 @@ class PublicActs:
             _no('the owner gave no answer on it')
         lines = [prompt, *([f'Answer: {", ".join(labels)}'] if labels else []), *([f'Note: {note}'] if (note or '').strip() else [])]
         return '\n'.join(lines)
-
-    def _message(self, ctx, approval, uow):
-        item = self.runtime.owner_inputs.get(ctx, {'id': approval['message_id']}, None, uow)['item']
-        if item['by'] != 'owner' or item.get('redacted') or item.get('text') is None:
-            _no('that is not the owner\'s own message')
-        quote = approval.get('quote')
-        if quote and not _stands(quote, item['text']):
-            _no('those words are not in that message')
-        return quote or item['text'], item['at']
 
     def _decision(self, ctx, approval, uow):
         cursor = uow.connection.execute("SELECT * FROM timeline_entries WHERE id=? AND action='add'", (approval['entry_id'],))

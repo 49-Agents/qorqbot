@@ -38,7 +38,7 @@
     const next = {...s, status_revision: s.status_revision + 1, updated_at: new Date().toISOString(), actionable: false};
     next.state = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'answered';
     next.decision = {kind: action, by: 'o1', at: new Date().toISOString(), feedback: body.feedback ?? null, notes: body.notes ?? null,
-      answers: body.answers, selected_choices: body.selected_choices, draft_values: body.draft_values};
+      answers: body.answers, selected_choices: body.selected_choices, draft_values: body.draft_values, draft_answer: body.draft_answer};
     return next;
   };
   const route = (method, path, body) => {
