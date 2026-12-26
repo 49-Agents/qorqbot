@@ -112,6 +112,7 @@ def main():
     result = {'format': 1, 'archive': archive.name, 'archive_sha256': digest,
               'system': platform.system(), 'machine': platform.machine(), 'os_version': platform.platform(),
               'real_accounts_used': False, 'checks': [], 'passed': False}
+    env['QORQBOT_CHECK_SYSTEM'] = result['system']
     app = None
     app_root = root
     inside = [sys.executable, '-I', '-B', Path(__file__).with_name('check_native.py'), '--inside']

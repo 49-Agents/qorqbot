@@ -369,9 +369,10 @@ def _inside(phase):
     assert b'<html' in request('/').lower()
     session = request('/api/session')['data']
     assert session['is_installation_owner'] and session['operational_timezone'] == 'UTC'
-    # Every built-in extension with dashboard files, set up or not; nothing selects them.
+    # Every built-in extension with dashboard files, set up or not; nothing selects them. iMessage exists only on a Mac.
+    mac_only = ['imessage'] if os.environ.get('QORQBOT_CHECK_SYSTEM') == 'Darwin' else []
     assert (sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions'])
-            == ['fastmail', 'google', 'slack', 'whatsapp'])
+            == sorted(['fastmail', 'google', 'slack', 'whatsapp', *mac_only]))
     assert not [p for p in Path('/proc').glob('[0-9]*/cmdline') if b'whatsapp-personal' in _command_line(p)]
     state = root.parent / 'acceptance-state.json'
     db = root / 'instance/operations/.runtime/operations.sqlite3'
