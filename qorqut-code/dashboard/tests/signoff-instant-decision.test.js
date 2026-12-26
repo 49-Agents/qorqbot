@@ -115,7 +115,7 @@ browserTest('a changed Signoff brings its chip back marked Not saved and opens i
     await page.evaluate(()=>rig.fail('POST',/s1\/approve$/,409,'stale_revision','The revision changed.',{},1));
     await page.click(APPROVE);
     await page.waitForSelector(`${STACK}[data-not-saved="true"]`);
-    assert.match(await page.locator(`${STACK} .focus-chip-word`).textContent(),/^Not saved$/);
+    assert.match(await page.locator(STACK).getAttribute('aria-label'),/ · Not saved$/);
     const reason=await page.evaluate(()=>FAILURE_CHANGED);
     await sleep(150);
     assert.deepEqual(await toasts(page),[],'no pop-up: the chip carries Not saved');

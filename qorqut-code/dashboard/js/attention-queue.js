@@ -165,9 +165,7 @@ const attentionQueue=(()=>{
     }
   }
   // The list behind a queue chip: a Focus surface with one row per pending Signoff of the kind, oldest first, repainted by paintSignoffs.
-  // The word beside a chip's icon while the strip has room for it (fitChips): the kind it stands for, or that an answer was not saved.
-  const chipWord=(word,unsaved=false)=>`<span class="focus-chip-word">${esc(unsaved?'Not saved':word)}</span>`;
-  const groupOne={approval:'Signoff',request:'Request',rule:'Rule',browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
+  const groupOne={approval:'Signoff',request:'Request',preference:'Preference',browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
   // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
   const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
   // A row that can be approved from here shows what is decisive: who it goes to, its files and how it begins, or what a session is for.
@@ -186,7 +184,7 @@ const attentionQueue=(()=>{
     const fields=new Map();
     for(const change of preview.changes||[])if(change?.kind==='structured'&&change.resource?.resource_type!=='jobs')for(const field of change.fields||[])fields.set(field.path,field.after);
     const facts={key:versionKey(s),to:'',files:'',marks:'',said:'',hover:'',ok:false};
-    if(kind==='approval'){
+    if(kind==='approval'||kind==='preference'){
       // Its title names what is decided; the reason given for it is in the hover.
       facts.hover=hoverText(preview.rationale);
       facts.ok=typeof sgCompletePreview==='function'&&sgCompletePreview(s);
@@ -296,7 +294,7 @@ const attentionQueue=(()=>{
   // Messages, emails, session starts, session schedules and the other changes in the Signoffs list are approved from their row: their own
   // card is a plain Approve or Reject.
   // Where the row cannot show the decisive thing (rowFacts), it has no button and opens the card.
-  const rowReads=(kind,s)=>s.category!=='input_request'&&(kind==='approval'||recipientKinds.includes(kind)||rowOperations.has(s.operation_name));
+  const rowReads=(kind,s)=>s.category!=='input_request'&&(kind==='approval'||kind==='preference'||recipientKinds.includes(kind)||rowOperations.has(s.operation_name));
   const rowApprovable=(kind,s)=>rowReads(kind,s)&&s.state==='pending'&&!!factsCache.get(versionKey(s))?.ok;
   // Something to read is acknowledged from its row with no comment, as its card's Acknowledge button does with an empty comment box.
   const rowAcknowledgeable=(kind,s)=>kind==='read'&&s.category==='input_request'&&s.input?.kind==='acknowledge'&&s.state==='pending';
@@ -479,6 +477,8 @@ const attentionQueue=(()=>{
   }
   // Classify from operation metadata, never the editable title or Focus display name.
   const messageOperations=new Set(['telegram_send','telegram_send_file','agents_message_send']);
+  // The two last are what a preference was proposed with before; past Signoffs still carry them.
+  const preferenceOperations=new Set(['preference_set','skill_rule_set','experience_rule_check']);
   const sessionOperations=new Set(['sessions_start','schedules_session_set','sessions_type_save']);
   const signoffPaths={
     message:'M21 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.9-5.5a9 9 0 0 1-.9-4A8.5 8.5 0 0 1 12.5 3H13a8.5 8.5 0 0 1 8 8v.5Z',
@@ -488,8 +488,8 @@ const attentionQueue=(()=>{
     request:'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
     // A Delta proposal of the Learning Applier (a proposed change to the agents, learned from experience): a graduation cap.
     learning:'M2 9l10-5 10 5-10 5L2 9ZM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5M22 9v6',
-    // A rule an agent filed from the owner's words, for the owner to approve: the brain of Context's Learning section.
-    rule:'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.6 6.5a3 3 0 0 0 .4-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
+    // What the owner wants from now on, for one skill or for all agents: the brain of Context's Learning section.
+    preference:'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.6 6.5a3 3 0 0 0 .4-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
     // A session start, scheduled session creation, or agent type save (sessions_start, schedules_session_set, sessions_type_save): the Expert agents lightning bolt.
     session:'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
   };
@@ -506,8 +506,8 @@ const attentionQueue=(()=>{
   const timelineIcon=()=>typeof T_VIEW_ICON==='object' ? (T_VIEW_ICON.timeline || '').replace('<svg ','<svg width="15" height="15" ') : '';
   // A browser action wears the browser icon the Chat tab card uses.
   const browserIcon=()=>typeof CHAT_VIEW_ICONS==='object' ? (CHAT_VIEW_ICONS.browser || '').replace('<svg ','<svg width="15" height="15" ') : '';
-  // A Signoff's kind, in classification order: filing, browser, read, learning, question, request, rule, email, message, session, approval.
-  const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
+  // A Signoff's kind, in classification order: filing, browser, read, learning, question, request, preference, email, message, session, approval.
+  const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : preferenceOperations.has(s.operation_name) ? 'preference' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
       || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
       : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message'
       : sessionOperations.has(s.operation_name) ? 'session' : 'approval';
@@ -558,8 +558,8 @@ const attentionQueue=(()=>{
   // A pending Signoff that work is waiting on: its chip and its row carry a red frame.
   const signoffBlocking=s=>s?.state==='pending' && !!s.attention?.blocking;
   // Every kind but a filing (which has its own chip above) collapses into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
-  const groupKinds=['approval','request','rule','browser','message','email','learning','read','question','session'];
-  const groupLabels={approval:'Signoffs',request:'Requests',rule:'Rules',browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',session:'Sessions',reminders:'Reminders'};
+  const groupKinds=['approval','request','preference','browser','message','email','learning','read','question','session'];
+  const groupLabels={approval:'Signoffs',request:'Requests',preference:'Preferences',browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',session:'Sessions',reminders:'Reminders'};
   // After one is closed, the next to open is the most recent one older than it (walking down from newest), else the newest left.
   const createdTime=s=>Date.parse(s?.created_at)||0;
   const newestNext=(list,closed,time)=>{
@@ -571,14 +571,14 @@ const attentionQueue=(()=>{
   // The plain approvals' chip always wears the clipboard; a message to an Expert agent among them keeps its bolt on its own row.
   const groupChip=(kind,list)=>{
     const unread=!signoffsRemembered && list.some(s=>signoffUnread(s.id)),blocking=list.some(signoffBlocking),unsaved=list.some(s=>notSaved.has(s.id)),label=groupLabels[kind];
-    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-signoff-group="${kind}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${label} · ${list.length}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${label} (${list.length})${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(kind==='approval'?{}:list[0])}${chipWord(label,unsaved)}<span class="focus-group-count">${list.length}</span></button>`;
+    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-signoff-group="${kind}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${label} · ${list.length}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${label} (${list.length})${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(kind==='approval'?{}:list[0])}<span class="focus-group-count">${list.length}</span></button>`;
   };
   // Every due reminder is one bell chip with a count; its list opens on click.
   const remindersChip=list=>{
     const unread=list.some(reminderUnread);
-    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-reminder-group="reminders" data-unread="${unread}" aria-label="Reminders · ${list.length}${unread?' · Unread':''}" title="Reminders (${list.length})">${reminderIcon}${chipWord('Reminders')}<span class="focus-group-count">${list.length}</span></button>`;
+    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-reminder-group="reminders" data-unread="${unread}" aria-label="Reminders · ${list.length}${unread?' · Unread':''}" title="Reminders (${list.length})">${reminderIcon}<span class="focus-group-count">${list.length}</span></button>`;
   };
-  const filingsChip=(list=signoffs.filter(isFiling))=>{return `<button type="button" class="focus-signoff-chip focus-filings-chip" data-filings-group data-unread="${!signoffsRemembered && list.some(s=>signoffUnread(s.id))}"${unconfirmed()} aria-label="Filings to review · ${list.length}" title="Filings to review (${list.length})">${signoffIcon(list[0])}${chipWord('Filings')}<span class="focus-filings-count">${list.length}</span></button>`;};
+  const filingsChip=(list=signoffs.filter(isFiling))=>{return `<button type="button" class="focus-signoff-chip focus-filings-chip" data-filings-group data-unread="${!signoffsRemembered && list.some(s=>signoffUnread(s.id))}"${unconfirmed()} aria-label="Filings to review · ${list.length}" title="Filings to review (${list.length})">${signoffIcon(list[0])}<span class="focus-filings-count">${list.length}</span></button>`;};
   // Each filing has its own Approve and Reject with an optional note to the coordinator; Approve all calls the ordinary approve
   // route once per filing still waiting, in order. Each failure is reported against its own card.
   function filingsOpen(queueHost){
@@ -674,12 +674,6 @@ const attentionQueue=(()=>{
     wanted.forEach((el,i)=>{if(host.children[i]!==el)host.insertBefore(el,host.children[i] || null);});
     for(const node of [...host.childNodes])if(node.nodeType!==1)node.remove();
   }
-  // The words show while the whole strip fits in its row; a full row falls back to icons, whose names stay in their labels.
-  function fitChips(host){
-    if(!host.classList?.contains('agfocus-surface-board'))return;
-    host.removeAttribute('data-tight');
-    if(host.scrollWidth>host.clientWidth+1)host.setAttribute('data-tight','');
-  }
   function paintSignoffs(){
     for(const [host,mount] of signoffMounts){
       if(!host.isConnected){signoffMounts.delete(host);continue;}
@@ -689,12 +683,12 @@ const attentionQueue=(()=>{
       const recovery=mount.filter?'':recoveryCount ? '<button type="button" class="btn-line btn-sm" data-reminder-recovery>Unconfirmed reminder changes</button>' : '';
       const listed=shownSignoffs(host), filings=listed.filter(isFiling);
       const grouped=filings.length>1;
-      const markup=due+recovery+(grouped?filingsChip(filings):'')+listed.filter(s=>!groupKinds.includes(signoffKind(s)) && !(grouped && isFiling(s))).map(s=>{const title=mount.name?.(s.id)||s.title,unread=!signoffsRemembered && signoffUnread(s.id),unsaved=notSaved.has(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review'} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${esc(title)}${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}${chipWord('Filing',unsaved)}</button>`;}).join('')+groupKinds.map(kind=>{const list=groupList(kind,host);return list.length?groupChip(kind,list):'';}).join('');
+      const markup=due+recovery+(grouped?filingsChip(filings):'')+listed.filter(s=>!groupKinds.includes(signoffKind(s)) && !(grouped && isFiling(s))).map(s=>{const title=mount.name?.(s.id)||s.title,unread=!signoffsRemembered && signoffUnread(s.id),unsaved=notSaved.has(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review'} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${esc(title)}${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}</button>`;}).join('')+groupKinds.map(kind=>{const list=groupList(kind,host);return list.length?groupChip(kind,list):'';}).join('');
       // A failed read shows no button: each source reads again on its own timer, on tab return and on the next change.
       const html=markup;
       if(host._signoffHTML!==html){
         const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.(CHIP_SELECTOR) ? chipKey(focused) : null;
-        patchChips(host,html);host._signoffHTML=html;host.hidden=!markup;fitChips(host);
+        patchChips(host,html);host._signoffHTML=html;host.hidden=!markup;
         if(key)[...host.querySelectorAll(CHIP_SELECTOR)].find(chip=>chipKey(chip)===key)?.focus({preventScroll:true});
       }
       host.hidden=!markup;
@@ -978,9 +972,9 @@ const attentionQueue=(()=>{
   if(typeof onChange==='function')onChange(['attention'],null,()=>{if(mounts.size || signoffMounts.size)void refresh();});
   // signoffIcon: Chat's Signoff rows (signoffs.js sgChatMount) wear the same icon as the chips here.
   return {discardCalendar,signoffViewed,signoffNotSaved,signoffDecided,openSignoff,forgetSignoffs,signoffIcon,reminderViewed,refresh,refreshSignoffs,paintSignoffs,
-    mountSignoffs(host,name,opener,filter){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener,filter:typeof filter==='function'?filter:null});const resized=typeof ResizeObserver==='function'?new ResizeObserver(()=>fitChips(host)):null;resized?.observe(host);host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',signoffContextMenu);armMinute();paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
+    mountSignoffs(host,name,opener,filter){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener,filter:typeof filter==='function'?filter:null});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',signoffContextMenu);armMinute();paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
       if(!filter && typeof uiSpeed!=='undefined')void readSource(sources.signoffs,true).then(()=>{if(sources.signoffs.okAt && signoffMounts.has(host))uiSpeed.ready('focus');});
-      return ()=>{resized?.disconnect();if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',signoffContextMenu);delete host._signoffHTML;if(!signoffMounts.size){clearTimeout(minuteTimer);for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
+      return ()=>{if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',signoffContextMenu);delete host._signoffHTML;if(!signoffMounts.size){clearTimeout(minuteTimer);for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
     mount(host){mounts.add(host);host.addEventListener('click',clicks);host.addEventListener('contextmenu',dismiss);paint(host);void refresh(true);
     return ()=>{mounts.delete(host);host.removeEventListener('click',clicks);host.removeEventListener('contextmenu',dismiss);if(!mounts.size && !signoffMounts.size)clearTimeout(timer);};}};
 })();

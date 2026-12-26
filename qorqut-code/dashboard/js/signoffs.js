@@ -1598,6 +1598,7 @@ function sgCreateView(options) {
         if (options.inline) {
           row.classList.add('sg-open');
           const icon = s.operation_name === 'expert_message_send' ? aicon('zap','currentColor',17) : sgIsEmail(s) ? aicon('mail','currentColor',17)
+            : ['preference_set', 'skill_rule_set'].includes(s.operation_name) ? aicon('brain','currentColor',17)
             : (SG_MESSAGE_RENDERERS.get(s.operation_name)?.message || /message/.test(s.operation_name)) ? RW_CHAT_ICON : T_VIEW_ICON.signoffs;
           row.querySelector('.sg-rowtitle').innerHTML = `<span class="sg-reference-icon" aria-hidden="true">${icon}</span><span>${esc(s.title || s.preview?.title || s.operation_name)}</span>`;
         }
