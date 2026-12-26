@@ -89,6 +89,9 @@ class CommandTest(unittest.TestCase):
         # No --window-size is pinned: the window Chrome sizes itself fits that screen, as the resize clamp keeps it.
         self.assertFalse([part for part in command if part.startswith("--window-size")])
 
+    def test_chrome_may_fetch_its_lists_of_dangerous_sites(self):
+        self.assertNotIn("--disable-background-networking", supervisor.chrome_command(META))
+
 
 class ServeTest(Folder):
     """The supervisor asks the Chrome it is about to start, and starts it either way."""

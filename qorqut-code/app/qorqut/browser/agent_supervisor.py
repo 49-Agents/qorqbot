@@ -81,6 +81,8 @@ def chrome_command(meta: dict, user_agent: str | None = None) -> list[str]:
     The screen: a headless Chrome reports 800x600 unless told otherwise, and a site's bot check refuses a window larger
     than the screen. So it reports a 1920x1080 screen, which the window Chrome sizes by itself fits, and
     ``agent_browser.resize`` keeps a later resize inside it.
+    Dangerous sites: Chrome warns about known malware and phishing pages from lists it fetches in the background, so its
+    background networking stays on. With ``--disable-background-networking`` it never got the lists and opened such pages.
 
     ``user_agent`` is ``normal_user_agent``'s answer for this Chrome. Without one the browser names itself
     ``HeadlessChrome``, as it does when left alone."""
@@ -88,8 +90,17 @@ def chrome_command(meta: dict, user_agent: str | None = None) -> list[str]:
     return [managed["chrome"], "--headless=new", *profile_flags(managed),
             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={managed['port']}",
             f"--screen-info={{0,0 {SCREEN_WIDTH}x{SCREEN_HEIGHT}}}",
-            "--disable-background-networking", "--disable-3d-apis", "--enable-features=OverlayScrollbar",
+            "--disable-3d-apis", "--enable-features=OverlayScrollbar",
             *([f"--user-agent={user_agent}"] if user_agent else []), "about:blank"]
+
+
+def options_mark() -> str:
+    """A mark of the options this version starts Chrome with, the same for every profile, port and Chrome version.
+
+    The supervisor outlives an update of Qorqbot, so a running browser keeps the options it was started with. It writes this
+    mark in ``ready.json``, and the application compares it with its own (``agent_browsers.restart_due``)."""
+    command = chrome_command({"managed": {"chrome": "", "port": 0, "profile": ""}})
+    return hashlib.sha256("\n".join(command).encode()).hexdigest()[:16]
 
 
 def normal_user_agent(chrome: str, environment: dict) -> str | None:
@@ -279,7 +290,8 @@ def serve(state: Path, stop: threading.Event, recorded: Path | None = None) -> i
         held.close()
         return EXIT_BUSY
     record = {"schema_version": 1, "agent_id": meta["agent_id"], "port": managed["port"], "state": "starting",
-              "supervisor_pid": os.getpid(), "supervisor_identity": process_identity(os.getpid())}
+              "supervisor_pid": os.getpid(), "supervisor_identity": process_identity(os.getpid()),
+              "options": options_mark()}
     ready, child, code = state / "ready.json", None, EXIT_STOPPED
 
     def publish(**fields):

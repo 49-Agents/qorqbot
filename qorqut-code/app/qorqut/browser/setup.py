@@ -27,6 +27,8 @@ REPAIR_STATES = frozenset({"conflict", "invalid"})
 BACKOFF_BASE, BACKOFF_LIMIT = 240, 3600
 # The background loop's failure record has one entry for the browser and one for the download of Qorqbot's own Chrome.
 BROWSER_BACKOFF, CHROME_BACKOFF = "browser", "managed-chrome"
+# In the same record: this service already restarted the browser for its start options, which it does at most once.
+OPTIONS_RESTARTED = "options-restarted"
 # The latest setup failure (``{"code": ...}``), so the card can say why even when the background loop was the one that failed.
 LAST_FAILURE = {}
 GOOGLE_CHROME_NEEDED = "google_chrome_needed"
@@ -179,6 +181,8 @@ def ensure_all(runtime, backoff=None, clock=time.monotonic):
 
     With ``backoff`` (the background loop's failure record) this is automatic setup: it respects a deliberate stop, waits
     longer after each failure and never repairs. Without it this is the owner's Retry setup, which does none of those.
+    Automatic setup also restarts, once and while nobody uses it, a browser that still runs with the start options of an
+    earlier version (``agent_browsers.restart_due``), so an update of those options reaches existing installations.
 
     Where Google Chrome is needed the browser's state is ``unsupported``, so no pass starts anything or waits longer; each
     pass's status looks for Google Chrome again (a file lookup), and the first pass that finds it creates the browser.
@@ -191,11 +195,15 @@ def ensure_all(runtime, backoff=None, clock=time.monotonic):
             status = runtime.browser_manager.manage(owner, {"action": "status"}, owner_control=True)
             state = status["state"]
             action = ("ensure" if state in SETUP_STATES and not (backoff is not None and status.get("stop_requested")) else
-                      "repair" if state in REPAIR_STATES and backoff is None else None)
+                      "repair" if state in REPAIR_STATES and backoff is None else
+                      "restart" if status.get("restart_due") and backoff is not None and OPTIONS_RESTARTED not in backoff
+                      else None)
             if action is not None:
                 runtime.browser_manager.manage(owner, {"action": action}, owner_control=True,
                                                idempotency_key=("automatic" if backoff is not None else "owner")
                                                + "-browser-" + str(uuid.uuid4()))
+            if action == "restart":
+                backoff[OPTIONS_RESTARTED] = True
             if action is not None or state == "healthy":
                 LAST_FAILURE.clear()
             if backoff is not None:
