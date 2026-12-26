@@ -145,9 +145,10 @@ class FakeManaged:
         self.open_options.append({"timeout": timeout, "new_conversation": new_conversation})
         if self.open_error is not None:
             raise self.open_error
+        started = not self.running  # as the manager says it: whether this call started the host
         if self.on_open is not None:
             self.on_open()
-        return {"agent_id": profile["agent_id"], "state": "ready"}
+        return {"agent_id": profile["agent_id"], "state": "ready", "started": started}
 
     first_message_uuid = staticmethod(ManagedRuntime.first_message_uuid)
 
