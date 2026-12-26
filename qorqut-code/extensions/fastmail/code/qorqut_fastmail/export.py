@@ -24,8 +24,6 @@ mail tables are kept and checked (``PRAGMA foreign_key_check``); references to t
 
 A database holding none of the legacy mail tables is refused rather than reported as a successful, empty export."""
 
-from __future__ import annotations
-
 import argparse
 import base64
 import hashlib
@@ -42,43 +40,43 @@ from . import legacy
 
 FORMAT = "qorqut-fastmail-legacy-mail/1"
 CHUNK = 1 << 20
-# Rows of other core tables that point at legacy mail records, selected by plain read-only SELECTs with fixed clauses. A change
-# set is parsed only when it is valid JSON (SQLite does not guarantee the evaluation order of boolean operands).
+# json_valid guards json_extract inside CASE: SQLite does not order boolean operands.
 SIGNOFF_TOOL = ("CASE WHEN json_valid(CAST(change_set AS TEXT)) THEN json_extract(CAST(change_set AS TEXT), '$.arguments.tool') END"
                 " = 'email.send'")
 CONVERSATION_OWNED = "conversation_id IN (SELECT id FROM owner_conversations WHERE source_type = 'email')"
+# Not tuple(legacy.RELATED): that mapping has no owner_conversation_reads entry, but its rows are exported too.
 RELATED = ("signoffs", "owner_conversations", "owner_conversation_messages", "owner_conversation_reads", "jobs")
 
 
-def related_selector(name: str, tables: set[str]) -> tuple[str, str] | None:
-    """``(table, WHERE clause)`` of the related rows of ``name``, or None when the source has no such table to select from."""
+def related_selector(name, tables):
+    needed = {name}
     if name == "signoffs":
-        if "signoffs" not in tables:
-            return None
         linked = []
         if "email_decisions" in tables:
-            linked += ["SELECT signoff_id FROM email_decisions", "SELECT replaces_id FROM email_decisions WHERE replaces_id IS NOT NULL"]
+            linked += ["SELECT signoff_id FROM email_decisions",
+                       "SELECT replaces_id FROM email_decisions WHERE replaces_id IS NOT NULL"]
         if "email_conversations" in tables:
             linked.append("SELECT pending_signoff_id FROM email_conversations WHERE pending_signoff_id IS NOT NULL")
-        return "signoffs", " OR ".join([f"id IN ({' UNION '.join(linked)})"] * bool(linked) + [SIGNOFF_TOOL])
-    if name == "owner_conversations":
-        return ("owner_conversations", "source_type = 'email'") if name in tables else None
-    if name in {"owner_conversation_messages", "owner_conversation_reads"}:
-        return (name, CONVERSATION_OWNED) if name in tables and "owner_conversations" in tables else None
-    return ("jobs", "kind LIKE 'email.%'") if name == "jobs" and "jobs" in tables else None
+        where = f"id IN ({' UNION '.join(linked)}) OR {SIGNOFF_TOOL}" if linked else SIGNOFF_TOOL
+    elif name == "owner_conversations":
+        where = "source_type = 'email'"
+    elif name in {"owner_conversation_messages", "owner_conversation_reads"}:
+        where = CONVERSATION_OWNED
+        needed.add("owner_conversations")
+    elif name == "jobs":
+        where = "kind LIKE 'email.%'"
+    else:
+        return None
+    return (name, where) if needed.issubset(tables) else None
 
 
 class ExportError(Exception):
-    """A refusal or verification failure. ``code`` is stable; nothing is left behind at the target."""
-
-    def __init__(self, code: str, message: str):
+    def __init__(self, code, message):
         super().__init__(message)
         self.code = code
 
 
-# -- canonical encoding -------------------------------------------------------------------------------------------------
 def encode(value):
-    """One SQLite value as its typed JSON form. Booleans cannot occur (SQLite stores integers)."""
     if isinstance(value, bytes):
         return {"$blob": base64.b64encode(value).decode("ascii")}
     if isinstance(value, float) and not math.isfinite(value):
@@ -95,23 +93,20 @@ def decode(value):
     return value
 
 
-def line(columns, row) -> bytes:
-    """The canonical JSONL line of one row: column order of the source, compact separators, UTF-8, newline-terminated."""
-    document = {name: encode(item) for name, item in zip(columns, row)}
-    return (json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+def line(columns, row):
+    record = {name: encode(item) for name, item in zip(columns, row)}
+    return (json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(CHUNK), b""):
+        while chunk := stream.read(CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-# -- source ---------------------------------------------------------------------------------------------------------------
-def open_source(path: Path) -> sqlite3.Connection:
-    """Open a database file strictly read-only and immutable (no lock, no journal, no ``-shm`` created beside it)."""
+def open_source(path):
     if not path.is_file():
         raise ExportError("source_missing", "The source database file does not exist")
     for suffix in ("-wal", "-journal"):
@@ -119,21 +114,21 @@ def open_source(path: Path) -> sqlite3.Connection:
         if sibling.exists() and sibling.stat().st_size:
             raise ExportError("source_not_quiescent", f"The source has a pending {suffix[1:]} file; export a checkpointed copy of a "
                                                       "stopped instance, never a live database")
+    # immutable: nothing is locked or created beside the file
     connection = sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro&immutable=1", uri=True)
     connection.execute("PRAGMA query_only = ON")
     return connection
 
 
-def tables_of(connection) -> set[str]:
+def tables_of(connection):
     return {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def columns_of(connection, table: str) -> list[str]:
+def columns_of(connection, table):
     return [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
 
 
-def archive_columns() -> dict[str, list[str]]:
-    """The column lists of the archive definitions, read from a scratch in-memory database."""
+def archive_columns():
     scratch = sqlite3.connect(":memory:")
     try:
         for statement in legacy.ARCHIVE_DDL:
@@ -143,17 +138,18 @@ def archive_columns() -> dict[str, list[str]]:
         scratch.close()
 
 
-def sequences_of(connection, present) -> dict[str, int]:
+def sequences_of(connection, present):
     if "sqlite_sequence" not in tables_of(connection):
         return {}
     return {name: seq for name, seq in connection.execute("SELECT name, seq FROM sqlite_sequence") if name in present}
 
 
-# -- export ---------------------------------------------------------------------------------------------------------------
-def write_rows(connection, table: str, columns, where: str | None, path: Path) -> dict:
-    """Stream the selected rows of one table to ``path`` and describe the file. Rows are read in storage (rowid) order."""
-    names = ", ".join(f'"{name}"' for name in columns)
-    query = f'SELECT {names} FROM "{table}"' + (f" WHERE {where}" if where else "") + " ORDER BY rowid"
+def _names(columns):
+    return ", ".join(f'"{name}"' for name in columns)
+
+
+def write_rows(connection, table, columns, where, path):
+    query = f'SELECT {_names(columns)} FROM "{table}"' + (f" WHERE {where}" if where else "") + " ORDER BY rowid"
     digest, count = hashlib.sha256(), 0
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -165,28 +161,27 @@ def write_rows(connection, table: str, columns, where: str | None, path: Path) -
                 count += 1
     except sqlite3.Error as error:
         raise ExportError("source_unreadable", f"Table {table} could not be read: {error}") from None
-    except (ValueError, UnicodeError) as error:
+    except ValueError as error:
         raise ExportError("source_unreadable", f"Table {table} holds a value that cannot be exported verbatim: {error}") from None
     return {"rows": count, "columns": list(columns), "sha256": digest.hexdigest()}
 
 
-def build_archive(connection, work: Path, present, expected: dict) -> dict:
-    """Create the standalone archive, copy the rows verbatim and verify them against the exported files."""
+def build_archive(connection, work, present, expected):
     path = work / "archive.sqlite3"
     archive = sqlite3.connect(path)
+    copied = [table for table in legacy.TABLES if table in present]
+
+    def rows(database, table):
+        return database.execute(f'SELECT {_names(expected[table]["columns"])} FROM "{table}" ORDER BY rowid')
+
     try:
-        archive.execute("PRAGMA foreign_keys = OFF")
-        for statement in legacy.ARCHIVE_DDL:
+        for statement in ("PRAGMA foreign_keys = OFF", *legacy.ARCHIVE_DDL):
             archive.execute(statement)
-        for table in legacy.TABLES:
-            if table not in present:
-                continue
+        for table in copied:
             columns = expected[table]["columns"]
-            names = ", ".join(f'"{name}"' for name in columns)
-            marks = ", ".join("?" * len(columns))
-            archive.executemany(f'INSERT INTO "{table}" ({names}) VALUES ({marks})',
-                                connection.execute(f'SELECT {names} FROM "{table}" ORDER BY rowid'))
-        # Explicit sequence numbers keep AUTOINCREMENT counters too, including gaps left by deleted rows.
+            archive.executemany(f'INSERT INTO "{table}" ({_names(columns)}) VALUES ({", ".join("?" * len(columns))})',
+                                rows(connection, table))
+        # Keeps AUTOINCREMENT counters, including gaps from deleted rows.
         sequences = sequences_of(connection, present)
         for table, seq in sequences.items():
             archive.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
@@ -194,17 +189,12 @@ def build_archive(connection, work: Path, present, expected: dict) -> dict:
         archive.commit()
         violations = [{"table": table, "rowid": rowid, "references": parent, "constraint": index}
                       for table, rowid, parent, index in archive.execute("PRAGMA foreign_key_check")]
-        # Fidelity: rebuild the canonical lines from the archive and compare with what was written from the source.
-        for table in legacy.TABLES:
-            if table not in present:
-                continue
-            columns = expected[table]["columns"]
-            names = ", ".join(f'"{name}"' for name in columns)
+        for table in copied:
             digest, count = hashlib.sha256(), 0
-            for row in archive.execute(f'SELECT {names} FROM "{table}" ORDER BY rowid'):
-                digest.update(line(columns, row))
+            for row in rows(archive, table):
+                digest.update(line(expected[table]["columns"], row))
                 count += 1
-            if count != expected[table]["rows"] or digest.hexdigest() != expected[table]["sha256"]:
+            if (count, digest.hexdigest()) != (expected[table]["rows"], expected[table]["sha256"]):
                 raise ExportError("archive_mismatch", f"The archive copy of {table} differs from the exported records")
         if sequences_of(archive, present) != sequences:
             raise ExportError("archive_mismatch", "The archive does not carry the source's AUTOINCREMENT counters")
@@ -218,8 +208,7 @@ def build_archive(connection, work: Path, present, expected: dict) -> dict:
     return {"path": "archive.sqlite3", "sha256": sha256_file(path), "foreign_key_violations": violations}
 
 
-def export_legacy_mail(source, target, *, archive: bool = True, now: datetime | None = None) -> dict:
-    """Export the legacy mail records of the copied database ``source`` into the new directory ``target``; return the manifest."""
+def export_legacy_mail(source, target, *, archive=True, now=None):
     source, target = Path(source), Path(target)
     if target.exists() or target.is_symlink():
         raise ExportError("target_exists", "The target already exists; an export never overwrites or merges")
@@ -232,8 +221,8 @@ def export_legacy_mail(source, target, *, archive: bool = True, now: datetime | 
     connection = open_source(source)
     work.mkdir()
     try:
-        present_tables = tables_of(connection)
-        present = [table for table in legacy.TABLES if table in present_tables]
+        available = tables_of(connection)
+        present = [table for table in legacy.TABLES if table in available]
         if not present:
             raise ExportError("not_a_legacy_mail_database",
                               "The source holds none of the legacy mail tables; there is nothing to export")
@@ -243,24 +232,19 @@ def export_legacy_mail(source, target, *, archive: bool = True, now: datetime | 
             if set(actual) != set(expected[table]):
                 raise ExportError("schema_mismatch", f"Table {table} has columns {sorted(actual)}, not the legacy shape "
                                                      f"{sorted(expected[table])}; refusing to guess a mapping")
-        tables = {}
-        for table in legacy.TABLES:
-            if table in present:
-                tables[table] = {"present": True, **write_rows(connection, table, columns_of(connection, table), None,
-                                                              work / "tables" / f"{table}.jsonl")}
-                tables[table]["file"] = f"tables/{table}.jsonl"
-            else:
-                tables[table] = {"present": False}
+
+        def dump(folder, name, table, where):
+            file = f"{folder}/{name}.jsonl"
+            written = write_rows(connection, table, columns_of(connection, table), where, work / file)
+            return {"present": True, **written, "file": file}
+
+        tables = {table: dump("tables", table, table, None) if table in present else {"present": False}
+                  for table in legacy.TABLES}
         related = {}
         for name in RELATED:
-            selector = related_selector(name, present_tables)
-            if selector is None:
-                related[name] = {"present": False}
-                continue
-            table, where = selector
-            related[name] = {"present": True, **write_rows(connection, table, columns_of(connection, table), where,
-                                                          work / "related" / f"{name}.jsonl"),
-                             "file": f"related/{name}.jsonl"}
+            selector = related_selector(name, available)
+            related[name] = dump("related", name, *selector) if selector else {"present": False}
+        records = sum(entry.get("rows", 0) for entry in tables.values())
         manifest = {
             "format": FORMAT,
             "created_at": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -268,17 +252,16 @@ def export_legacy_mail(source, target, *, archive: bool = True, now: datetime | 
             "tables": tables,
             "related": related,
             "sequences": sequences_of(connection, present),
-            "records": sum(entry.get("rows", 0) for entry in tables.values()),
+            "records": records,
             "related_records": sum(entry.get("rows", 0) for entry in related.values()),
             "not_exported": ["triggers", "views", "settings and configuration files"],
+            "empty": records == 0,
+            "archive": None,
+            "foreign_key_violations": None,
         }
-        manifest["empty"] = manifest["records"] == 0
         if archive:
             manifest["archive"] = build_archive(connection, work, present, tables)
             manifest["foreign_key_violations"] = manifest["archive"].pop("foreign_key_violations")
-        else:
-            manifest["archive"] = None
-            manifest["foreign_key_violations"] = None
         connection.close()
         if sha256_file(source) != before:
             raise ExportError("source_changed", "The source file changed while it was being exported; use a stopped copy")
@@ -296,7 +279,7 @@ def export_legacy_mail(source, target, *, archive: bool = True, now: datetime | 
         raise
 
 
-def main(argv=None) -> int:
+def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m qorqut_fastmail.export", description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source", help="a copy of a legacy instance database (never a live one)")
@@ -308,10 +291,9 @@ def main(argv=None) -> int:
     except ExportError as error:
         print(json.dumps({"status": "refused", "error": error.code, "message": str(error)}), file=sys.stderr)
         return 2
-    summary = {"status": manifest["status"], "records": manifest["records"], "related_records": manifest["related_records"],
-               "empty": manifest["empty"], "foreign_key_violations": manifest["foreign_key_violations"],
-               "manifest": str(Path(arguments.target) / "manifest.json")}
-    print(json.dumps(summary, indent=2))
+    keys = ("status", "records", "related_records", "empty", "foreign_key_violations")
+    print(json.dumps({**{key: manifest[key] for key in keys},
+                      "manifest": str(Path(arguments.target) / "manifest.json")}, indent=2))
     return 0 if manifest["status"] == "complete" else 1
 
 

@@ -1,22 +1,20 @@
-"""Explicit local reader setup and pairing; never invoked by installation or core startup."""
 import argparse
 import hashlib
-import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from uuid import UUID
 
 from qorqut.private_files import fsync_directory, require_private_directory, write_private_file
 from qorqut_operations.contracts import DomainError
-from . import binding, privacy
 
+from . import binding
+from .receiver import helper_command, helper_home
 
-PRIVACY_OPTION = b"privacy-file"      # the option's name is in the bytes of every helper that knows it
+PRIVACY_OPTION = b"privacy-file"  # the option's name is in the bytes of every helper that knows it
 
 
 def install_reader(instance, agent_id):
-    """Copy the helper (``binding.helper``) and create one new private read-only binding, refusing replacement."""
     instance = Path(instance).absolute()
     if str(UUID(agent_id)) != agent_id or not instance.is_dir() or not binding.regular_path(instance):
         raise ValueError("Use an existing plain instance directory and an exact agent UUID")
@@ -29,27 +27,25 @@ def install_reader(instance, agent_id):
     if source is None:
         raise ValueError("This installation has no WhatsApp helper for this computer")
     payload = source.read_bytes()
-    sha = hashlib.sha256(payload).hexdigest()
-    installed = _place_helper(instance, payload, sha)
+    digest = hashlib.sha256(payload).hexdigest()
+    installed = _place_helper(instance, payload, digest)
     binding.make_private(instance)
-    value = {"version": 1, "agent_id": agent_id, "binary": str(installed), "sha256": sha,
+    value = {"version": 1, "agent_id": agent_id, "binary": str(installed), "sha256": digest,
              "socket": str(binding.socket_path(instance))}
     binding.validate_binding(value, instance)
-    write_private_file(target.parent, target.name, (json.dumps(value, indent=2) + "\n").encode())
+    write_private_file(target.parent, target.name, binding.json_file(value))
     return value
 
 
-def _place_helper(instance, payload, sha):
-    """The installation's own copy of a helper, under its digest; copies of other versions stay beside it. The copy gets its
-    name only when it is whole, so an interrupted one is made again."""
-    installed = instance / "runtime" / "connectors" / binding.NAME / sha[:40] / binding.NAME
+def _place_helper(instance, payload, digest):
+    """The copy gets its name only when it is whole, so an interrupted one is made again; other versions' copies stay."""
+    installed = instance / "runtime" / "connectors" / binding.NAME / digest[:40] / binding.NAME
     require_private_directory(installed.parent, create=True)
-    if (binding.regular_path(installed) and installed.is_file() and os.access(installed, os.X_OK)
-            and installed.read_bytes() == payload):
+    if binding.regular_path(installed) and binding.usable(installed) and installed.read_bytes() == payload:
         return installed
     partial = installed.with_name("." + binding.NAME + ".partial")
     try:
-        # The bytes must be written as they are: a descriptor without the binary flag translates line breaks.
+        # O_BINARY keeps a system that has it from translating line breaks.
         descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
                              | getattr(os, "O_BINARY", 0), 0o700)
         with os.fdopen(descriptor, "wb") as output:
@@ -65,35 +61,29 @@ def _place_helper(instance, payload, sha):
 
 
 def renew_helper(instance, settings):
-    """The binding ``settings``, first given the helper this version brings when it still names an older copy.
+    """The binding, first pointed at a copy of the bundled helper when it still names an older one.
 
-    A linked installation runs the copy made when the phone was linked, and an update does not touch it. So the bundled helper
-    is copied beside the old one and the binding names the new copy, by one rename; the agent, the sockets, the account and
-    the linked phone stay as they are, and nothing contacts WhatsApp. The old copy stays for the way back to the version
-    before. An interruption leaves the old binding or the new one, both whole, and the next call does what is left.
-
-    A helper from before the chat privacy rules ends at once over ``--privacy-file``, and none is started without that option:
-    ``HelperUnusable`` when neither this package nor, with none bundled, the copy in use knows it, or when the copy or the
-    binding cannot be written."""
+    An update does not touch the copy made when the phone was linked, and a helper from before the chat privacy rules ends
+    at once over --privacy-file. The old copy stays for the way back, and an interruption leaves one whole binding.
+    `HelperUnusable` when no helper knows that option, or the copy or the binding cannot be written."""
     stays = binding.STILL_LINKED if binding.linked(instance) else ""
-    bundled, current = binding._usable(binding.bundled_helper()), Path(settings["binary"])
+    bundled, current = binding.bundled_helper(), Path(settings["binary"])
+    renewable = binding.usable(bundled)
     try:
-        payload = (binding.bundled_helper() if bundled else current).read_bytes()
+        payload = (bundled if renewable else current).read_bytes()
     except OSError:
         payload = b""
     if PRIVACY_OPTION not in payload:
         raise binding.HelperUnusable(binding.HELPER_TOO_OLD + stays, "it is too old or missing, and no newer one is bundled")
-    if not bundled:
+    if not renewable:
         return settings
-    sha = hashlib.sha256(payload).hexdigest()
-    if sha == settings["sha256"] and current.is_file() and os.access(current, os.X_OK):
+    digest = hashlib.sha256(payload).hexdigest()
+    if digest == settings["sha256"] and binding.usable(current):
         return settings
-    from .setup import _replace_private
     try:
-        renewed = {**settings, "binary": str(_place_helper(instance, payload, sha)), "sha256": sha}
+        renewed = {**settings, "binary": str(_place_helper(instance, payload, digest)), "sha256": digest}
         binding.validate_binding(renewed, instance)
-        _replace_private(binding.make_private(instance), binding.root_binding(instance).name,
-                         (json.dumps(renewed, indent=2) + "\n").encode())
+        binding.replace_private(instance, binding.root_binding(instance).name, binding.json_file(renewed))
     except (OSError, DomainError) as problem:
         reason = getattr(problem, "strerror", None) or str(problem)
         raise binding.HelperUnusable(binding.HELPER_NOT_PLACED + stays, reason) from problem
@@ -101,17 +91,11 @@ def renew_helper(instance, settings):
 
 
 def pair_command(instance, settings):
-    """``(args, data directory, environment)`` of one pairing run of the helper: it writes a rotating ``pair.png`` into the
-    private data directory and exits once the phone is linked (or the codes expire). No --enable-send or managed
-    transport is permitted during pairing."""
-    from .receiver import helper_environment
-    binding.make_private(instance)
-    data = require_private_directory(binding.data_path(instance), create=True)
-    temporary = require_private_directory(data / "tmp", create=True)
+    """(args, cwd, env) of a pairing run, which writes pair.png and exits; no send transport during pairing."""
+    data, environment = helper_home(instance)
     require_private_directory(Path(settings["socket"]).parent, create=True)
-    args = [settings["binary"], "serve", "--data-dir", str(data), "--socket", settings["socket"], "--pair", "--pair-only",
-            "--privacy-file", str(privacy.path(instance))]
-    return args, data, helper_environment(data, temporary)
+    args = helper_command(instance, settings["binary"], data, settings["socket"], "--pair", "--pair-only")
+    return args, data, environment
 
 
 def main(argv=None):
@@ -135,8 +119,8 @@ def main(argv=None):
         settings = renew_helper(instance, settings)
     except binding.HelperUnusable as problem:
         parser.error(problem.message)
-    args, data, environment = pair_command(instance, settings)
-    return subprocess.call(args, cwd=data, env=environment)
+    command, data, environment = pair_command(instance, settings)
+    return subprocess.call(command, cwd=data, env=environment)
 
 
 if __name__ == "__main__":

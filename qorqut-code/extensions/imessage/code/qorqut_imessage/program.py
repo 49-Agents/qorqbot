@@ -1,11 +1,3 @@
-"""Sends one owner-approved message, once.
-
-The job exists only because the owner approved an ``imessage_send`` Signoff; a job that cannot be traced to exactly that
-approval is refused. Messages gives a send no request id, so the one send is guarded by a ``dispatch_intent`` checkpoint
-written before it, which holds the newest row of the Messages database. After an intent nothing is ever sent again: later
-attempts only look for the owner's own message with the approved text in that chat after that row. Found and marked sent, the
-job is done. Not found, or still going out, it waits, and after ``ATTEMPTS`` attempts it ends ``external_unconfirmed``."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -20,13 +12,22 @@ from qorqut_operations.contracts import DomainError, plain
 from . import PROGRAM, SEND, sender
 from .operations import validate_payload
 
+# Messages has no request id: after the dispatch_intent checkpoint, attempts only look for the message.
 ATTEMPTS = 8
-SETTLE = 10.0          # seconds the sending attempt itself waits for Messages to store and send the message
-FIELDS = ("scope", "chat_id", "chat_guid", "text")
-JOB_SCHEMA = schema({
-    "scope": {"const": "global"}, "chat_id": {"type": "string", "minLength": 1, "maxLength": 256},
-    "chat_guid": {"type": "string", "minLength": 1, "maxLength": 512},
-    "text": {"type": "string", "minLength": 1, "maxLength": 16384}}, FIELDS)
+SETTLE = 10.0  # seconds the sending attempt waits for Messages to store and send
+_FIELDS = ("scope", "chat_id", "chat_guid", "text")
+
+
+def _string(limit):
+    return {"type": "string", "minLength": 1, "maxLength": limit}
+
+
+JOB_SCHEMA = schema({"scope": {"const": "global"}, "chat_id": _string(256), "chat_guid": _string(512),
+                     "text": _string(16384)}, _FIELDS)
+
+
+def _done(receipt):
+    return ProgramResult(data={"operation": SEND, "receipt": receipt})
 
 
 class IMessageSendProgram:
@@ -34,7 +35,7 @@ class IMessageSendProgram:
         self.operations, self.send, self.settle = operations, send, settle
 
     def run(self, control, args):
-        if (not isinstance(args, dict) or set(args) != set(FIELDS) or args["scope"] != "global"
+        if (not isinstance(args, dict) or set(args) != set(_FIELDS) or args["scope"] != "global"
                 or control.job["project_id"] is not None):
             raise DomainError("invalid_plan", "iMessage send job is malformed")
         validate_payload(args["chat_id"], args["text"])
@@ -44,25 +45,24 @@ class IMessageSendProgram:
             if saved is not None and (not isinstance(saved, dict) or saved.get("fingerprint") != digest):
                 raise DomainError("external_result_invalid", "The saved iMessage state does not match this job")
         if receipt is not None:
-            return ProgramResult(data={"operation": SEND, "receipt": plain(receipt)})
+            return _done(plain(receipt))
         if intent is not None:
             return self._look(control, args, digest, intent["after"])
         with control.service.database.read() as uow:
             self._authorize(control, args, uow)
-        # Read once more under the owner's privacy rules of now: a chat hidden since the proposal gets nothing.
+        # Under the privacy rules of now: a chat hidden since the proposal gets nothing.
         client = self.operations.messages()
-        chat = client.chat(args["chat_id"])
-        if chat is None:
+        if client.chat(args["chat_id"]) is None:
             raise DomainError("not_found", "This conversation is no longer in the owner's Messages chat list; nothing was sent")
         after = client.newest_row()
         control.check()
         with control.service.database.transaction() as uow:
             control.checkpoint("dispatch_intent", {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                                    "after": after, "fingerprint": digest}, uow=uow)
-        self.send(args["chat_guid"], args["text"])        # raises only when it is proven that nothing was sent
+        self.send(args["chat_guid"], args["text"])  # raises only when it is proven that nothing was sent
         return self._look(control, args, digest, after, wait=self.settle)
 
-    # The engine hands later attempts to ``recover``. The saved intent decides, never the number of the attempt.
+    # The saved intent decides what an attempt may do, never its number.
     recover = run
 
     def _look(self, control, args, digest, after, wait=0.0):
@@ -72,12 +72,12 @@ class IMessageSendProgram:
             try:
                 found = self.operations.messages().own_message(args["chat_id"], args["text"], after)
             except DomainError:
-                found = None              # Messages cannot be read now: that says nothing about the message
+                found = None  # unreadable now says nothing about the message
             if found is not None and found["state"] == "sent":
                 receipt = {"message_id": found["id"], "sent_at": found["sent_at"], "chat_id": args["chat_id"],
                            "fingerprint": digest, "state": "accepted"}
                 control.checkpoint("external_receipt", receipt)
-                return ProgramResult(data={"operation": SEND, "receipt": receipt})
+                return _done(receipt)
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.5)
@@ -90,15 +90,13 @@ class IMessageSendProgram:
                           "not repeated. Look in the Messages app before proposing it again")
 
     def _authorize(self, control, args, uow):
-        """Check again, just before the send, everything the approval relied on."""
         from qorqut.background.approved_send import approved_send_plan
-        job = control.job
+        job, app = control.job, control.service.app
         denied = DomainError("forbidden", "This iMessage send job is not backed by an approved owner Signoff")
-        expected = {"operation": SEND, "agent_id": job.get("initiated_by_principal_id")}
-        if (job.get("definition_ref_json") or {}).get(SEND) != expected:
+        agent_id = job.get("initiated_by_principal_id")
+        if (job.get("definition_ref_json") or {}).get(SEND) != {"operation": SEND, "agent_id": agent_id}:
             raise denied
-        app = control.service.app
-        context = app.policy.context_for(job["initiated_by_principal_id"], project_id=None, review_project_id=None, uow=uow)
+        context = app.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
         app.authorize(context, app.registry.get(SEND), (), uow, namespace="global")
         self.operations.access(context, uow)
         given = approved_send_plan(job, args, SEND, uow).arguments
@@ -108,6 +106,7 @@ class IMessageSendProgram:
 
 def register_program(programs, operations):
     program = IMessageSendProgram(operations)
-    programs.register(Program(PROGRAM, 1, JOB_SCHEMA, program.run, {}, (), (), scope_kinds=("global",), external=True,
-                              recover=program.recover, timeout_seconds=120, routine_allowed=False, background_queue="imessage"))
+    programs.register(Program(
+        PROGRAM, 1, JOB_SCHEMA, program.run, {}, (), (), scope_kinds=("global",), external=True,
+        recover=program.recover, timeout_seconds=120, routine_allowed=False, background_queue="imessage"))
     return program

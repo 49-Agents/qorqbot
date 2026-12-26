@@ -1,9 +1,3 @@
-"""Hands one approved message to the Messages app through AppleScript.
-
-The script is fixed. The conversation and the text are arguments of the ``osascript`` program and are never put into the
-script, so nothing in a message can be read as a command. ``osascript`` only says that Messages took the message; whether
-it went out is read back from the database (``program.py``)."""
-
 from __future__ import annotations
 
 import re
@@ -14,21 +8,23 @@ from qorqut_system import platform
 
 from .messages import NOT_MAC
 
+# Chat and text are osascript arguments, never part of the script.
 OSASCRIPT = "/usr/bin/osascript"
-TIMEOUT = 45           # a little more than the script's own limit
-_SCRIPT = """on run {arguments}
-	with timeout of 30 seconds
-		tell application "Messages" to {command}
-	end timeout
-end run"""
-SEND = _SCRIPT.format(arguments="{chatId, messageText}", command="send messageText to chat id chatId")
-# Reads nothing of the owner's; running it makes macOS ask for the permission.
-CHECK = _SCRIPT.format(arguments="{}", command="count accounts")
+TIMEOUT = 45  # seconds, a little over the script's own limit
+
+
+def _script(arguments, command):
+    return (f"on run {arguments}\n\twith timeout of 30 seconds\n\t\ttell application \"Messages\" to {command}\n"
+            "\tend timeout\nend run")
+
+
+SEND = _script("{chatId, messageText}", "send messageText to chat id chatId")
+CHECK = _script("{}", "count accounts")  # reads nothing of the owner's; makes macOS ask for the permission
 NEEDS_AUTOMATION = ("macOS does not let Qorqbot use the Messages app. On the Mac, open System Settings > Privacy & Security > "
                     "Automation, find Qorqbot (or Terminal, if Qorqbot was started there) and switch on Messages under it.")
 NOT_ANSWERED = ("Messages did not answer. If the Mac asks whether Qorqbot may control Messages, allow it; check that Messages "
                 "opens and is signed in, and try again.")
-# AppleScript's own error numbers that prove the message never reached Messages. Any other failure proves nothing.
+# AppleScript error numbers that prove the message never reached Messages.
 REFUSED = {-1743: ("operation_unavailable", NEEDS_AUTOMATION),
            -1728: ("not_found", "Messages no longer has this conversation."),
            -600: ("operation_unavailable", "The Messages app could not be opened.")}
@@ -52,14 +48,13 @@ def _run(script, *arguments):
 
 
 def check() -> None:
-    """Raise the reason why Messages cannot be used, if there is one. The first time, macOS asks the owner."""
     code = _run(CHECK)
     if code != 0:
         raise DomainError(*REFUSED.get(code, ("operation_unavailable", NOT_ANSWERED)))
 
 
 def send(chat_guid, text) -> bool:
-    """Send once. False when the outcome is unknown; a refusal that proves nothing was sent is raised and says so."""
+    """False when the outcome is unknown."""
     code = _run(SEND, chat_guid, text)
     if code in REFUSED:
         problem, message = REFUSED[code]

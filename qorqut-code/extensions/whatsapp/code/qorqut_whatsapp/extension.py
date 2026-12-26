@@ -1,72 +1,55 @@
-"""The WhatsApp extension: ``qorqut_whatsapp.extension:create``.
-
-WhatsApp follows the extension contract (``docs/EXTENSION-CONTRACT.md``): it is one built-in folder with a manifest, a
-plugin part and ``code/``, set up by pairing. The owner links the phone from the WhatsApp card in Settings > Connections
-(or Ordubashy starts it with ``extensions_setup``) and scans the code the card shows; ``setup.py`` holds that lifecycle.
-
-It gives Qorqbot its four tools (``whatsapp_read``, ``whatsapp_media``, which opens one received file, and the
-owner-approved ``whatsapp_send`` and ``whatsapp_send_file``), its install, its set-up handler, its receiver service, when a
-person's chat last had a message (``contacts.py``), and the parts that keep sending private and approved: the policy
-rules, the Signoff visibility, the Signoff card. The factory and
-``install`` read no file, start nothing and contact nothing; the receiver runs only while WhatsApp is ready and in effect
-for an agent.
-"""
 from functools import partial
 from pathlib import Path
 
 from qorqut.agentic.text import render
 from qorqut.extensions import Assets, Extension, OwnerRoute, ServiceDeclaration
 from qorqut_operations.application.catalog import CatalogContribution
-from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.application.plans import schema
+from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.background.programs import Program
 from qorqut_operations.contracts import DomainError, OperationResult, PolicyDecision
 
 from . import contacts, file_operations, media, media_send, privacy, setup
 from .file_operations import WhatsAppFileOperations
-from .operations import WhatsAppSendOperations, OPERATION, PROGRAM, READ
+from .operations import OPERATION, PROGRAM, READ, WhatsAppSendOperations
 from .program import WhatsAppSendProgram
+
+SENDS = (OPERATION, file_operations.OPERATION)
 
 
 def policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    """The one owner-approval rule of both sends, decided before any override.
-
-    Sending a file carries the same authority as sending a message, so the file tool follows the message tool's decision
-    when the profile holds none of its own: it may be denied on its own in the agent's settings, and otherwise it is
-    granted exactly when ``whatsapp_send`` is. A result of *Signoff* still only comes for the Global Ordubashy."""
+    """A file send without a decision of its own follows whatsapp_send's."""
+    inherited = defaults.get(name, "deny")
     if name == file_operations.OPERATION:
-        granted = overrides.get(name, overrides.get(OPERATION, defaults.get(OPERATION, "deny"))) != "deny"
-    else:
-        granted = overrides.get(name, defaults.get(name, "deny")) != "deny"
+        inherited = overrides.get(OPERATION, defaults.get(OPERATION, "deny"))
+    granted = overrides.get(name, inherited) != "deny"
     return PolicyDecision("signoff" if role_id == "ordubashy" and scope == "global" and granted else "deny",
                           "whatsapp_owner_approval")
 
 
 def read_policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    """Before any override: reading is Ordubashy's; for him the ordinary policy decides. The handler still proves the exact
-    bound agent."""
     return None if role_id == "ordubashy" else PolicyDecision("deny", "whatsapp_read_ordubashy_only")
 
 
-FILE_SCHEMA = schema({
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
-    "name": {"type": "string", "minLength": 1, "maxLength": 255},
+def _string(**limits):
+    return {"type": "string", **limits}
+
+
+def _job(**fields):
+    fields = {"scope": {"const": "global"}, "account_ref": _string(pattern="^[a-f0-9]{64}$"),
+              "chat_id": _string(minLength=3, maxLength=160), **fields}
+    return schema(fields, tuple(fields))
+
+
+_FILE = {
+    "sha256": _string(pattern="^[0-9a-f]{64}$", minLength=64, maxLength=64),
+    "name": _string(minLength=1, maxLength=255),
     "kind": {"enum": list(media_send.KINDS)},
-    "mime": {"type": "string", "minLength": 1, "maxLength": 255},
-    "size": {"type": "integer", "minimum": 1, "maximum": 2 * 1024 * 1024 * 1024}},
-    ("sha256", "name", "kind", "mime", "size"))
-TEXT_JOB = schema({
-    "scope": {"const": "global"}, "account_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-    "chat_id": {"type": "string", "minLength": 3, "maxLength": 160},
-    "text": {"type": "string", "minLength": 1, "maxLength": 16384}},
-    ("scope", "account_ref", "chat_id", "text"))
-FILE_JOB = schema({
-    "scope": {"const": "global"}, "account_ref": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-    "chat_id": {"type": "string", "minLength": 3, "maxLength": 160},
-    "file": FILE_SCHEMA, "caption": {"type": "string", "maxLength": media_send.CAPTION_MAX}},
-    ("scope", "account_ref", "chat_id", "file", "caption"))
-# The one program runs both jobs the owner's two WhatsApp Signoffs queue: one text message, or one file.
-JOB_SCHEMA = {"oneOf": [TEXT_JOB, FILE_JOB]}
+    "mime": _string(minLength=1, maxLength=255),
+    "size": {"type": "integer", "minimum": 1, "maximum": 2 * 1024 * 1024 * 1024}}
+JOB_SCHEMA = {"oneOf": [
+    _job(text=_string(minLength=1, maxLength=16384)),
+    _job(file=schema(_FILE, tuple(_FILE)), caption=_string(maxLength=media_send.CAPTION_MAX))]}
 
 
 def register_program(programs, operations):
@@ -77,8 +60,7 @@ def register_program(programs, operations):
 
 
 def guidance(*, agentic_view):
-    """The agent text the instruction layer's inventory reads from this file (``index.json``, ``source_site``): the
-    layer finds the one ``render`` call here to import the guidance. Nothing in the extension calls it any more."""
+    """Read with ast by the product's instruction inventory; nothing here calls it."""
     return "\n" + render(agentic_view, "whatsapp", "qorqut_whatsapp/guidance.md") + "\n"
 
 
@@ -90,22 +72,19 @@ class WhatsApp(Extension):
         self.operations = self.files = self.media = self.receiver = self.setup = self.handler = None
 
     def catalog(self):
-        return (CatalogContribution(self.id, entries=(CatalogEntry(OPERATION, True, "compound", frozenset({"mcp"}), proof=True),
-                                                      CatalogEntry(file_operations.OPERATION, True, "compound",
-                                                                   frozenset({"mcp"}), proof=True),
-                                                      CatalogEntry(READ, False, "read", frozenset({"mcp"})),
-                                                      CatalogEntry(media.OPERATION, False, "read", frozenset({"mcp"})))),)
+        mcp = frozenset({"mcp"})
+        entries = (*(CatalogEntry(name, True, "compound", mcp, proof=True) for name in SENDS),
+                   *(CatalogEntry(name, False, "read", mcp) for name in (READ, media.OPERATION)))
+        return (CatalogContribution(self.id, entries=entries),)
 
     def policy_rules(self):
-        # Both owner-approved sends take the same rule: only the role is checked here, so a discovery evaluation in either
-        # scope can still list the tool for Ordubashy.
-        return {OPERATION: policy, file_operations.OPERATION: policy, READ: read_policy, media.OPERATION: media.policy}
+        return {**dict.fromkeys(SENDS, policy), READ: read_policy, media.OPERATION: media.policy}
 
     def global_discovery_operations(self):
-        return (OPERATION, file_operations.OPERATION)
+        return SENDS
 
     def private_signoffs(self):
-        return {OPERATION: self.visible, file_operations.OPERATION: self.visible}
+        return dict.fromkeys(SENDS, self.visible)
 
     def visible(self, context, uow):
         return bool(self.operations is not None and context.principal_kind == "agent"
@@ -115,9 +94,8 @@ class WhatsApp(Extension):
         return Assets(Path(__file__).parent / "assets", scripts=("whatsapp.js",), styles=("whatsapp.css",))
 
     def owner_routes(self):
-        """The owner's chat privacy page: the one place the hidden and send-only rules are read or changed. It is not a
-        catalog entry, a policy rule, a guidance line or a tool, so no agent can list, read or change them."""
-        return (OwnerRoute("POST", ("root", "extensions", self.id, "privacy"), privacy_route(self)),)
+        """The only way to read or change the privacy rules; deliberately no tool or catalog entry."""
+        return (OwnerRoute("POST", ("root", "extensions", self.id, "privacy"), _privacy_route(self)),)
 
     def install(self, runtime):
         self.paths = runtime.paths
@@ -139,18 +117,12 @@ class WhatsApp(Extension):
     def services(self):
         if self.setup is None:
             return ()
-        # The receiver is a child of this one service step, which the host runs only while WhatsApp is ready and in effect.
         return (ServiceDeclaration("whatsapp_receiver", self.setup, start_before="background", stop_before="background",
             running=lambda service: service.running()),)
 
 
-def privacy_route(extension):
-    """The owner's chat privacy actions, ``{"action": "list"|"set", ...}``, answered with the rule list and one page of
-    the helper's chats (``privacy.list``/``privacy.set``).
-
-    The transport runs an extension owner route only for the human installation owner, after the owner cookie, the same
-    origin and the authority check; the body can select no project. The work runs in a worker thread, never on the event
-    loop."""
+def _privacy_route(extension):
+    """The host runs it for the human owner only, after its cookie, origin and authority checks."""
     async def handle(api, request, actor, request_id):
         import anyio
         from qorqut.transport.http import read_json, response, split_options

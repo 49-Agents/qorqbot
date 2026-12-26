@@ -11,8 +11,8 @@ from pathlib import Path
 from qorqut.calendar.connect import save_connection
 
 
-def connection(username: str, app_password: str, identities: str = "") -> dict:
-    names = [item.strip() for item in identities.split(",") if item.strip()]
+def connection(username, app_password, identities=""):
+    names = [name for part in identities.split(",") if (name := part.strip())]
     return {"provider": "fastmail", "username": username, "app_password": app_password, "identities": names or [username]}
 
 

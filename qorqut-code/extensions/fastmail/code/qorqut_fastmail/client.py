@@ -1,32 +1,13 @@
-"""The email engine's routes for the one connected Fastmail account, called through the host's ``Engine``.
-
-The engine owns the provider session, account identity, sender-identity verification and the idempotent action ledger; this
-client names a small allowlist of its routes (``/accounts/{account_id}/...``) and never exposes a provider method, URL or
-credential. A mutation is posted at most once per request id by its caller: an uncertain outcome is recovered only by reading
-the engine's receipt.
-
-``host`` is the ``fastmail`` extension: ``host.connection()`` is the public connection record with the engine's ``account_id``
-and the ``jmap_account_id`` Fastmail named (None when Fastmail is not connected) and ``host.engine()`` is
-``qorqut.mail_engine.client.Engine``. The engine is asked for every call, so a restart or a new account is never held in this
-object. Errors are ``DomainError`` with fixed text: they never carry an address, a subject, a body or anything the caller typed.
-"""
-
-from __future__ import annotations
-
 import hashlib
-import json as jsonlib
+import json
 from urllib.parse import quote
 
 from qorqut_operations.contracts import DomainError
 
-# One fixed refusal for every tool while Fastmail is not connected. It names the way to connect it and nothing of the caller's.
 NOT_CONNECTED = "Fastmail is not connected. When the owner asks for it, set it up with extensions_setup (give the Fastmail API token)."
-# What the engine says when an item is not there. The host's client keeps the engine's own plain error name.
 NOT_FOUND = frozenset({"not_found", "operation_not_found", "account_message_not_found", "account_thread_not_found",
                        "account_attachment_not_found", "account_folder_not_found"})
 MAX_ATTACHMENT_CHUNK = 5 * 1024 * 1024
-# The engine's own error names (what ``AccountMailService`` and the Fastmail provider answer with) -> this extension's fixed
-# codes. Every code of its own starts with ``fastmail_``: the host refuses two extensions that map the same code to a status.
 ENGINE_ERRORS = {
     "account_sender_identity_denied": ("fastmail_sender_identity_denied",
                                        "The sender identity is not an identity of this Fastmail account", False),
@@ -40,20 +21,19 @@ ENGINE_ERRORS = {
 }
 
 
-def action_digest(request_id: str, action: str, payload: dict) -> str:
-    """Hash of the exact JSON object posted to the engine (the engine echoes the same digest in its receipt)."""
+def action_digest(request_id, action, payload):
+    """Must equal the digest the engine echoes in its receipt."""
     value = {**payload, "request_id": request_id, "action": action}
-    return hashlib.sha256(jsonlib.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
-def translate(error: DomainError) -> DomainError:
-    """The engine's refusal as this extension's fixed one. A name of the table becomes its code; an item that is not there is
-    ``not_found``; anything the engine marked retryable (it is down, restarting or limiting requests) is the one pending
-    ``operation_unavailable``, which the durable program keeps waiting on; any other refusal is a plain rejected request."""
-    known = ENGINE_ERRORS.get(error.code)
-    if known is not None:
-        code, message, retryable = known
-        return DomainError(code, message, retryable=retryable)
+def engine_invalid(what):
+    return DomainError("external_result_invalid", "The Fastmail engine returned " + what)
+
+
+def translate(error):
+    if known := ENGINE_ERRORS.get(error.code):
+        return DomainError(known[0], known[1], retryable=known[2])
     if error.code in NOT_FOUND:
         return DomainError("not_found", "The Fastmail item does not exist")
     if error.retryable or error.code == "operation_unavailable":
@@ -64,52 +44,45 @@ def translate(error: DomainError) -> DomainError:
 
 
 class FastmailClient:
+    action_digest = staticmethod(action_digest)
+
     def __init__(self, host):
         self.host = host
 
-    # -- the connection --------------------------------------------------------------------------------------------
-    def connection(self) -> dict | None:
-        """The connected account's public record with its engine ``account_id``, or None."""
-        connection = self.host.connection()
-        if (not isinstance(connection, dict) or not isinstance(connection.get("account_id"), str) or not connection["account_id"]
-                or not isinstance(connection.get("jmap_account_id"), str)):
-            return None
-        return connection
+    def connection(self):
+        found = self.host.connection()
+        if (isinstance(found, dict) and isinstance(found.get("account_id"), str) and found["account_id"]
+                and isinstance(found.get("jmap_account_id"), str)):
+            return found
+        return None
 
-    def account_id(self) -> str:
-        """The engine's id of the connected account: the one every route, receipt and frozen action speaks."""
-        connection = self.connection()
-        if connection is None:
+    def account_id(self):
+        if (found := self.connection()) is None:
             raise DomainError("operation_unavailable", NOT_CONNECTED)
-        return connection["account_id"]
+        return found["account_id"]
 
-    def engine_account(self, named) -> str:
-        """The id to put into an action for the account ``named``. Fastmail used to name its account by the JMAP id; a plan or
-        a queued job made then still names it so, and means the account that is connected now. Any other name is kept, so
-        the engine refuses it."""
-        connection = self.connection()
-        if connection is not None and named == connection["jmap_account_id"]:
-            return connection["account_id"]
-        return named
+    def engine_account(self, named):
+        """Old plans and jobs name the account by its JMAP id; that means the connected account."""
+        found = self.connection()
+        return found["account_id"] if found is not None and named == found["jmap_account_id"] else named
 
-    # -- transport -------------------------------------------------------------------------------------------------
-    def _route(self, path: str) -> str:
-        return "/accounts/" + quote(self.account_id(), safe="") + (("/" + path.lstrip("/")) if path else "/metadata")
-
-    def call(self, path, *, params=None, method="GET", json=None, missing=False, **wait):
-        """One engine request for the connected account. ``missing`` turns the engine's not-found into ``None``."""
-        route = self._route(path)
+    def _send(self, method, path, valid, missing=False, **options):
+        route = "/accounts/" + quote(self.account_id(), safe="") + ("/" + path.lstrip("/") if path else "/metadata")
         try:
-            result = self.host.engine().request(method, route, params=params, **({"json": json} if json is not None else {}), **wait)
+            result = self.host.engine().request(method, route, **options)
         except DomainError as exc:
             if missing and exc.code in NOT_FOUND:
                 return None
             raise translate(exc) from None
-        if not isinstance(result, dict):
+        if not valid(result):
             raise DomainError("external_result_invalid", "The email engine returned an invalid result")
         return result
 
-    # -- account reads ---------------------------------------------------------------------------------------------
+    def call(self, path, *, params=None, method="GET", json=None, missing=False, **wait):
+        if json is not None:
+            wait["json"] = json
+        return self._send(method, path, lambda result: isinstance(result, dict), missing, params=params, **wait)
+
     def capabilities(self):
         return self.call("")
 
@@ -129,7 +102,6 @@ class FastmailClient:
         return result
 
     def envelope(self, identity):
-        """A message without its body and attachments, or None when it is gone."""
         result = self.call("messages/" + quote(identity, safe=""), params={"body": "false"}, missing=True)
         return None if result is None else result["message"]
 
@@ -138,26 +110,15 @@ class FastmailClient:
         return self.call("threads/" + quote(identity, safe=""), params=params or None)
 
     def attachment(self, blob_id, message_id, *, offset=0, limit=MAX_ATTACHMENT_CHUNK):
-        """``{"content": bytes, "headers": {...}}``: the engine answers an attachment range with raw bytes and
-        ``X-Attachment-Total`` / ``X-Attachment-Offset`` headers, which ``Engine.request(..., binary=True)`` hands back."""
-        route = self._route("attachments/" + quote(blob_id, safe=""))
-        try:
-            result = self.host.engine().request("GET", route, params={"message_id": message_id, "offset": offset, "limit": limit},
-                                                binary=True)
-        except DomainError as exc:
-            raise translate(exc) from None
-        if not isinstance(result, dict) or not isinstance(result.get("content"), bytes) or not isinstance(result.get("headers"), dict):
-            raise DomainError("external_result_invalid", "The email engine returned an invalid result")
-        return result
-
-    # -- the account action ledger ---------------------------------------------------------------------------------
-    action_digest = staticmethod(action_digest)
+        """{"content": bytes, "headers": dict}; headers carry X-Attachment-Total and X-Attachment-Offset."""
+        return self._send("GET", "attachments/" + quote(blob_id, safe=""),
+                          lambda result: (isinstance(result, dict) and isinstance(result.get("content"), bytes)
+                                          and isinstance(result.get("headers"), dict)),
+                          params={"message_id": message_id, "offset": offset, "limit": limit}, binary=True)
 
     def mutation(self, request_id, action, payload):
-        """Post one action. 200 and 202 both carry the engine's receipt; the caller never posts again after an uncertain
-        result."""
+        # Posting files outlasts the usual wait.
         return self.call("actions", method="POST", json={**payload, "request_id": request_id, "action": action},
-                         # The engine answers after the provider has the files; large ones outlast the usual wait.
                          **({"timeout": 90} if payload.get("attachments") else {}))
 
     def receipt(self, request_id):

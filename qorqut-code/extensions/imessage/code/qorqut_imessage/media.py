@@ -1,9 +1,3 @@
-"""``imessage_media``: open one image, audio message, video or document of a message in the owner's Messages.
-
-It is ``whatsapp_media`` with another source: the file already lies in Messages' own attachments folder on this Mac, and a copy
-goes to ``<agent workspace>/downloads/imessage/``. Nothing is downloaded: a file Messages keeps only in iCloud is said to be
-missing. No answer or error names the chat, the message or a path outside that folder."""
-
 from __future__ import annotations
 
 import mimetypes
@@ -31,14 +25,14 @@ MISSING = "Messages does not hold this file on this Mac. The owner can open the 
 TOO_LARGE = "This file is over 25 MiB and is not opened."
 
 
-class Files:
-    """The source ``WhatsAppMediaOperations.open_file`` asks, over the Messages database."""
+class _Files:
+    """The ``probe``/``download`` source ``open_file`` asks for."""
 
     def __init__(self, client):
         self.client = client
 
     def _file(self, chat_id, message_id):
-        guid, _, place = message_id.partition("/")
+        guid, _, place = message_id.partition("/")  # "<guid>/<n>" is the n-th file, from 1
         found = self.client.files(chat_id, guid)
         if found is None:
             raise DomainError("not_found", UNKNOWN)
@@ -76,8 +70,8 @@ class IMessageMediaOperations(WhatsAppMediaOperations):
     def register(self, registry):
         registry.register(OperationDescriptor(
             MEDIA, ARGUMENTS, effect_kind="read", supports_signoff=False, scope_kinds=frozenset({"global"}),
-            exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global", global_capability="read_global_context",
-            external_read=True, description=DESCRIPTION, read=self.read))
+            exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global",
+            global_capability="read_global_context", external_read=True, description=DESCRIPTION, read=self.read))
         return self
 
     def read(self, ctx, args, options, uow):
@@ -85,4 +79,4 @@ class IMessageMediaOperations(WhatsAppMediaOperations):
         ids = args.get("chat_id"), args.get("message_id")
         if not all(isinstance(value, str) and 1 <= len(value) <= ID_LIMIT for value in ids):
             raise DomainError("validation_error", INVALID_IDS)
-        return self.open_file(Files(self.operations.messages()), *ids, settings["agent_id"], uow)
+        return self.open_file(_Files(self.operations.messages()), *ids, settings["agent_id"], uow)
