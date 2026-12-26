@@ -149,12 +149,45 @@ browserTest('session-creation Signoffs wear the lightning icon and group 3 pendi
 
     await page.locator('.focus-queue-row[data-queue-id="s2"]').click();
     assert.deepEqual(await page.evaluate(() => window.__opened), ['s2']);
-    assert.equal(await page.locator('.focus-queue-back').textContent(), '← Sessions');
+    assert.equal(await page.locator('.focus-queue-back').textContent(), 'Sessions');
+    assert.equal(await page.locator('.focus-queue-back').getAttribute('aria-label'), 'Back to Sessions');
+    assert.equal(await page.locator('.agfocus-close').isVisible(), false, 'the way back is the only button');
     await page.locator('.focus-queue-back').click();
     await page.waitForSelector('.focus-queue-row[data-queue-id="s1"]');
     assert.equal(await page.locator('.focus-queue-row').count(), 3);
+    assert.equal(await page.locator('.focus-queue-back').count(), 0);
     await chip.click();
     assert.equal(await page.locator('.focus-queue-row').count(), 0);
+    // With nothing left in the list, the way back closes the item.
+    await chip.click();
+    await page.locator('.focus-queue-row[data-queue-id="s2"]').click();
+    await page.evaluate(async () => { window.__rows = []; await attentionQueue.refreshSignoffs(); });
+    await page.locator('.focus-queue-back').click();
+    assert.equal(await page.locator('.agfocus-surface').isVisible(), false);
     assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+browserTest('the Focus icons sit close under the tabs, on a touch screen and with a pointer', async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    for (const touch of [true, false]) {
+      const page = await browser.newPage({viewport: {width: 1000, height: 616}, isMobile: touch, hasTouch: touch});
+      const icon = '<svg viewBox="0 0 24 24"><path d="M3 5h18v14H3z"/></svg>';
+      await page.setContent(`<meta name="viewport" content="width=device-width, initial-scale=1"><body class="agent-workspace-app"><div class="split global-agents agsplit" style="display:block;width:520px"><div class="agpad tasks">
+        <div class="thead"><div class="ttabs"><div class="tind" style="width:80px"></div><button type="button" class="ttab on" role="tab" aria-label="Focus">${icon}</button><button type="button" class="ttab" role="tab" aria-label="Work">${icon}</button></div></div>
+        <div class="tbody"><div class="agfocus"><section class="attention-queue agfocus-queues"><div class="attention-stack agfocus-surfaces"><div class="agfocus-fixed"><button type="button" class="attention-chip agfocus-surface-chip">${icon}</button></div>
+        <span class="agfocus-divider"></span><div class="agfocus-surface-board focus-signoff-queue"><button type="button" class="focus-signoff-chip">${icon}</button></div></div></section></div></div></div></div></body>`);
+      const sheets = [...fs.readFileSync(path.join(root, 'index.html'), 'utf8').matchAll(/rel="stylesheet" href="([^"?]+)/g)].map(match => path.join(root, match[1]));
+      for (const sheet of sheets) await page.addStyleTag({path: sheet});
+      const at = await page.evaluate(() => Object.fromEntries(Object.entries({fill: '.tind', tab: '.ttab.on', launcher: '.agfocus-surface-chip', chip: '.focus-signoff-chip'})
+        .map(([name, selector]) => { const box = document.querySelector(selector).getBoundingClientRect(); return [name, {top: box.top, bottom: box.bottom, middle: (box.top + box.bottom) / 2}]; })));
+      const gap = at.launcher.top - at.fill.bottom;
+      assert.ok(gap >= 6 && gap <= 10, `${gap}px between the tabs and the icons, touch ${touch}`);
+      assert.ok(at.launcher.top >= at.tab.bottom, 'the icons do not lie on the tabs’ touch area');
+      assert.ok(Math.abs(at.fill.middle - at.tab.middle) < 1, `the selected fill is level with its tab: ${JSON.stringify(at)}`);
+      if (touch) assert.ok(Math.abs(at.launcher.middle - at.chip.middle) < 1, 'launchers and queue chips are level');
+      await page.close();
+    }
   } finally { await browser.close(); }
 });

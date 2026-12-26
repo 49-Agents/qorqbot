@@ -172,6 +172,11 @@
 @media (hover:hover){.agfocus-surface-bar .agfocus-close:hover{background:var(--hover);color:var(--fg)}}
 .agfocus-surface-bar .agfocus-close:focus-visible{outline:2px solid var(--focus-line);outline-offset:-2px}
 .agfocus-close svg{width:13px;height:13px}
+/* An item opened from a queue list has one button, the way back to that list, in Close's place and as quiet as Close. */
+.agfocus-surface-bar:has(> .focus-queue-back) > .agfocus-close{display:none}
+.agfocus-surface-bar .focus-queue-back{order:3;display:inline-flex;align-items:center;gap:5px;flex:none;height:32px;margin:0 0 0 auto;padding:0 8px;border:0;background:none;color:var(--fg-2);font-size:var(--text-s);font-weight:400;white-space:nowrap}
+@media (hover:hover){.agfocus-surface-bar .focus-queue-back:hover{background:var(--hover);color:var(--fg)}}
+.agfocus-surface-bar .focus-queue-back:focus-visible{outline:2px solid var(--focus-line);outline-offset:-2px}
 .agfocus-surface-body{flex:1;min-height:0;min-width:0;max-width:100%;overflow:auto;display:flex;flex-direction:column;box-sizing:border-box;border:1px solid var(--line-2);border-radius:10px;background:var(--surface)}
 .agfocus-expansion-content{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column}
 .task-create-project{padding:16px;overflow:auto}

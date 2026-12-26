@@ -31,7 +31,7 @@ function rig(list,extra={}){
   const focusExpansion={open:async spec=>{const sf=makeSurface(spec.title);const rowsOf=()=>[...(sf.box.innerHTML.matchAll(/data-queue-id="([^"]+)"/g))].map(m=>({dataset:{queueId:m[1]},focus(){focus.focused=m[1];}}));
     sf.box={innerHTML:'',contains:()=>true,addEventListener(t,fn){sf.listeners[t]=fn;},querySelectorAll:()=>rowsOf()};spec.mount(sf.box,sf);return sf;}};
   const context={document:{addEventListener(){},hidden:false,get activeElement(){return focus.id?{dataset:{queueId:focus.id}}:null;},
-      createElement:()=>({listeners:{},addEventListener(t,fn){this.listeners[t]=fn;}})},window:{addEventListener(){},focusExpansion},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
+      createElement:()=>({listeners:{},attributes:{},setAttribute(name,value){this.attributes[name]=value;},addEventListener(t,fn){this.listeners[t]=fn;}})},window:{addEventListener(){},focusExpansion},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
     api:async url=>url.startsWith('/root/signoffs')?{items:rows.map(s=>({...s})),next_cursor:null}:queue(),
     post:async(url,change)=>{urls.push(url);posts.push(JSON.parse(JSON.stringify(change)));(change.viewed||[]).forEach(id=>viewed.add(id));(change.unviewed||[]).forEach(id=>viewed.delete(id));return queue();},
     AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,say(){},Date,Promise,Map,Set,...extra};
@@ -86,7 +86,7 @@ test('questions stack into one "?" chip, apart from a historical brief_submit in
   assert.equal(r.current().title,'Questions · 2');assert.deepEqual(r.rows(),['q1','q2']);
   assert.doesNotMatch(r.list().box.innerHTML,/br\d/);
   await r.clickRow('q2');assert.deepEqual(r.opened,['q2']);
-  assert.equal(r.current().actions[0].textContent,'← Questions');
+  assert.equal(r.current().actions[0].attributes['aria-label'],'Back to Questions');assert.match(r.current().actions[0].innerHTML,/<span>Questions<\/span>$/);
   r.current().actions[0].listeners.click();await tick();await tick();
   assert.equal(r.current().title,'Questions · 2');
   r.dispose();
@@ -194,7 +194,7 @@ test('a row opens that Signoff; the queue chip stays current; the back action re
   await r.clickRow('m2');
   assert.deepEqual(r.opened,['m2']);assert.equal(list.closed,true);assert.deepEqual(r.currentGroups(),['message']);
   const view=r.current();assert.equal(view.actions.length,1);
-  const back=view.actions[0];assert.equal(back.textContent,'← Messages');assert.equal(back.type,'button');
+  const back=view.actions[0];assert.equal(back.attributes['aria-label'],'Back to Messages');assert.match(back.innerHTML,/<span>Messages<\/span>$/);assert.equal(back.type,'button');
   back.listeners.click();await tick();await tick();
   assert.equal(r.current().title,'Messages · 2');assert.deepEqual(r.rows(),['m1','m2']);
   r.dispose();
@@ -493,7 +493,7 @@ test('sessions_start, schedules_session_set, and sessions_type_save wear the lig
   assert.match(r.row('s3'),/focus-queue-said">tidy the inbox · every day at 09:00</);
   await r.clickRow('s3');
   assert.deepEqual(r.opened,['s3']);
-  assert.equal(r.current().actions[0].textContent,'← Sessions');
+  assert.equal(r.current().actions[0].attributes['aria-label'],'Back to Sessions');assert.match(r.current().actions[0].innerHTML,/<span>Sessions<\/span>$/);
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
   assert.deepEqual(r.opened,['s3','s2']);
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
