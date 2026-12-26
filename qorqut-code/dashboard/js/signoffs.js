@@ -901,7 +901,23 @@ async function sgReadSignoff(base, id, follow = () => true, isCurrent = () => tr
   if (isCurrent()) sgDetails.set(s.id, sgClone(s));
   return s;
 }
+// Whether all that a decision needs is there: a card, and a row of the Focus lists (js/attention-queue.js), offers its button only then.
+function sgCompletePreview(s) {
+  if (s.input && Object.hasOwn(s.input, 'schema_version')) return !!s.preview && sgQuestionFormValid(s)
+    && (s.state !== 'answered' || sgQuestionDecisionValid(s));
+  if (sgIsDraftReview(s)) return !!s.preview && Array.isArray(s.input.choices) && Array.isArray(s.input.draft_fields)
+    && s.input.draft_fields.length > 0 && s.draft_review && s.input.draft_fields.every(f => typeof s.draft_review.values?.[f.id] === 'string');
+  if (s.input) return !!s.preview && Array.isArray(s.input.choices);
+  if (s.category === "platform_action") return sgPlatformComplete(s);
+  if (!(s.preview && Array.isArray(s.preview.changes) && s.preview.changes.length > 0 && s.preview.changes.every(change =>
+    change && (change.kind === "structured" ? Array.isArray(change.fields) : change.kind === "text" && typeof change.diff === "string" && "before" in change && "after" in change)))) return false;
+  // Exact-content operations are approvable only when their frozen content is present and valid.
+  const effects = (s.preview.effects || []).map(effect => typeof effect === "string" ? effect : effect && effect.description).filter(effect => typeof effect === "string");
+  const proposal = sgProposal(s, effects);
+  return !proposal || proposal.ok;
+}
 function sgCreateView(options) {
+  const completePreview = sgCompletePreview;
   const labels = SG_STATE_LABELS;
   const sg = {
     slug: null, projectId: null, generation: 0, mount: null, session: null,
@@ -1323,20 +1339,6 @@ function sgCreateView(options) {
     const why = preview.rationale ? `<div class="sg-rationale"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3>${sgRichText(preview.rationale)}</div>` : "";
     // A message comes first; what an unnamed change is for comes before its fields.
     return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${proposal ? content + why : why + content}${sgFactsHtml(preview)}`;
-  }
-  function completePreview(s) {
-    if (s.input && Object.hasOwn(s.input, 'schema_version')) return !!s.preview && sgQuestionFormValid(s)
-      && (s.state !== 'answered' || sgQuestionDecisionValid(s));
-    if (sgIsDraftReview(s)) return !!s.preview && Array.isArray(s.input.choices) && Array.isArray(s.input.draft_fields)
-      && s.input.draft_fields.length > 0 && s.draft_review && s.input.draft_fields.every(f => typeof s.draft_review.values?.[f.id] === 'string');
-    if (s.input) return !!s.preview && Array.isArray(s.input.choices);
-    if (s.category === "platform_action") return sgPlatformComplete(s);
-    if (!(s.preview && Array.isArray(s.preview.changes) && s.preview.changes.length > 0 && s.preview.changes.every(change =>
-      change && (change.kind === "structured" ? Array.isArray(change.fields) : change.kind === "text" && typeof change.diff === "string" && "before" in change && "after" in change)))) return false;
-    // Exact-content operations are approvable only when their frozen content is present and valid.
-    const effects = (s.preview.effects || []).map(effect => typeof effect === "string" ? effect : effect && effect.description).filter(effect => typeof effect === "string");
-    const proposal = sgProposal(s, effects);
-    return !proposal || proposal.ok;
   }
   function appliedRefresh(s, slug) {
     const key = busyKey(slug, s);

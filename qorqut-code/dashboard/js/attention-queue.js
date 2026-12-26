@@ -180,12 +180,18 @@ const attentionQueue=(()=>{
   const hoverText=v=>{const t=typeof v==='string'?v.trim():'';return t.length>HOVER_TEXT?`${t.slice(0,HOVER_TEXT)}… (${t.length-HOVER_TEXT} more characters: open the row)`:t;};
   const labelled=(label,values)=>values.length?`${label}: ${values.join(', ')}`:'';
   // `key` is the version read, `ok` that everything decisive is there and the card itself could approve: only then is there an Approve button.
-  function rowFacts(s){
+  function rowFacts(s,kind){
     const preview=s.preview||{},effects=(preview.effects||[]).map(e=>typeof e==='string'?e:e?.description).filter(e=>typeof e==='string');
     const effect=head=>effects.find(e=>e.startsWith(head))?.slice(head.length)||'';
     const fields=new Map();
     for(const change of preview.changes||[])if(change?.kind==='structured'&&change.resource?.resource_type!=='jobs')for(const field of change.fields||[])fields.set(field.path,field.after);
     const facts={key:versionKey(s),to:'',files:'',marks:'',said:'',hover:'',ok:false};
+    if(kind==='approval'){
+      // Its title names what is decided; the reason given for it is in the hover.
+      facts.hover=hoverText(preview.rationale);
+      facts.ok=typeof sgCompletePreview==='function'&&sgCompletePreview(s);
+      return facts;
+    }
     if(rowOperations.has(s.operation_name)){
       // A scheduled one says what and when in its effects; a single start in its own fields.
       const tasks=namesOf(fields.get('tasks')??fields.get('task')).map(task=>task.replace(/^\S+ · /,'')),workflow=oneLine(fields.get('workflow')),brief=fields.get('brief'),when=effect('When: ');
@@ -226,15 +232,16 @@ const attentionQueue=(()=>{
   };
   function fetchFacts(ls){
     if(typeof sgReadSignoff!=='function')return;
-    for(const s of groupList(ls.group, ls.host)){
+    const kind=ls.group;
+    for(const s of groupList(kind, ls.host)){
       if(factsBusy.size>=4)break;
-      if(!recipientKinds.includes(ls.group)&&!rowOperations.has(s.operation_name))continue;
+      if(!rowReads(kind,s))continue;
       const key=versionKey(s);
       if(factsCache.has(key)||factsBusy.has(key))continue;
       const base=signoffBase(s);
       if(base==null){factsCache.set(key,null);continue;}
       factsBusy.add(key);
-      Promise.resolve().then(()=>sgReadSignoff(base,s.id)).then(rowFacts).catch(()=>null).then(facts=>{
+      Promise.resolve().then(()=>sgReadSignoff(base,s.id)).then(read=>rowFacts(read,kind)).catch(()=>null).then(facts=>{
         factsCache.set(key,facts);factsBusy.delete(key);
         if(selected?.kind==='list')paintList(selected);
       });
@@ -242,9 +249,9 @@ const attentionQueue=(()=>{
   }
   function queueRow(kind,s,name){
     const title=name?.(s.id)||s.title||'Signoff',age=queueAge(s),unread=signoffUnread(s.id),blocking=signoffBlocking(s),unsaved=notSaved.has(s.id);
-    const first=rowFirstChoice(kind,s);
+    const first=rowFirstChoice(kind,s)||rowDraftAnswer(kind,s);
     // A question that is approved from here shows the beginning of what it asks to approve.
-    const facts=first?.label==='Approve'&&s.input.explanation?{said:oneLine(s.input.explanation).slice(0,LINE_TEXT),hover:hoverText(s.input.explanation)}:factsCache.get(versionKey(s));
+    const facts=first?.draft?{hover:hoverText(s.input.explanation)}:first?.label==='Approve'&&s.input.explanation?{said:oneLine(s.input.explanation).slice(0,LINE_TEXT),hover:hoverText(s.input.explanation)}:factsCache.get(versionKey(s));
     const to=facts?.to||'',shown=[facts?.files,facts?.marks,facts?.said].filter(Boolean),hover=facts?.hover?`${title}\n${facts.hover}`:recipientKinds.includes(kind)?title:'';
     const span=(part,value)=>value?`<span class="focus-queue-${part}">${esc(value)}</span>`:'';
     // Files stand beside the name; the line below carries where else it goes and how the text begins.
@@ -252,14 +259,15 @@ const attentionQueue=(()=>{
     const text=shown.length?`<span class="focus-queue-text"><span class="focus-queue-head">${heading}${span('files',facts.files)}</span>${below?`<span class="focus-queue-line">${below}</span>`:''}</span>`:heading;
     const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${shown.length?`, ${shown.join(', ')}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
     const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${hover?` title="${esc(hover)}"`:''}>${signoffIcon(s)}${text}<span class="focus-queue-meta">${esc(age)}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
-    // A message, email, session start or session schedule waiting for approval, whose row shows all of it that is decisive, shows an Approve button on hover, where
-    // the age was; something to read shows an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
+    // A message, email, session start, session schedule or other change waiting for approval, whose row shows all of it that is decisive, shows an Approve button on
+    // hover, where the age was; so does a draft; something to read shows an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
     // A touch screen always shows the button, so there a question with real choices has none and opens its card (css: focus-queue-answer).
     const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':first?'answer':'';
     if(!action||unsaved)return row+rowError(s.id);
+    const plainApprove=first?.id==='approve'||!!first?.draft&&!first.id;
     const busy=rowBusy.has(s.id),verb={approve:['Approve','Approving…'],acknowledge:['Acknowledge','Acknowledging…'],answer:[first?.label,'Answering…']}[action];
     const answer=action==='answer'?` data-choice-id="${esc(first.id)}" title="${esc(first.label)}"`:'';
-    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='answer'&&first.id!=='approve'?' focus-queue-answer':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}"${answer} data-seen="${esc(action==='approve'?facts.key:versionKey(s))}" aria-label="${esc(`${action==='answer'?`Answer ${first.label}`:verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${action==='answer'&&!busy?`<span class="focus-queue-answer-name">${esc(first.label)}</span>`:esc(busy?verb[1]:verb[0])}</button></div>${rowError(s.id)}`;
+    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='answer'&&!plainApprove?' focus-queue-answer':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}"${answer} data-seen="${esc(action==='approve'?facts.key:versionKey(s))}" aria-label="${esc(`${action==='answer'?first.draft&&plainApprove?'Approve':`Answer ${first.label}`:verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${action==='answer'&&!busy?`<span class="focus-queue-answer-name">${esc(first.label)}</span>`:esc(busy?verb[1]:verb[0])}</button></div>${rowError(s.id)}`;
   }
   // Why the last answer given from a row was refused, under that row until it is tried again or leaves the list.
   const rowErrors=new Map(),rowError=id=>rowErrors.has(id)?`<p class="focus-queue-error" role="alert">${esc(rowErrors.get(id))}</p>`:'';
@@ -275,9 +283,21 @@ const attentionQueue=(()=>{
     const c=f.choices[0];
     return typeof c?.id==='string'&&typeof c.label==='string'&&c.label.trim()?{id:c.id,label:c.label.trim()}:null;
   };
-  // Messages, emails, session starts and session schedules are approved from their row: their own card is a plain Approve or Reject.
+  // A draft is approved from its row as it stands, with no note, as its card's Approve button does. One that must have a choice made shows its
+  // first choice, as a question does; one that wants a note, or has a required text still empty, is answered on its card.
+  const rowDraftAnswer=(kind,s)=>{
+    const f=s?.input;
+    if(kind!=='approval'||s.state!=='pending'||typeof sgIsDraftReview!=='function'||!sgIsDraftReview(s)||f.notes_required
+      ||!Array.isArray(f.draft_fields)||!f.draft_fields.length||sgDraftProblem(s,sgDraftValues(s),true))return null;
+    if(!f.selection_required)return {id:'',label:'Approve',draft:true};
+    const c=f.choices?.[0];
+    return typeof c?.id==='string'&&typeof c.label==='string'&&c.label.trim()?{id:c.id,label:c.label.trim(),draft:true}:null;
+  };
+  // Messages, emails, session starts, session schedules and the other changes in the Signoffs list are approved from their row: their own
+  // card is a plain Approve or Reject.
   // Where the row cannot show the decisive thing (rowFacts), it has no button and opens the card.
-  const rowApprovable=(kind,s)=>(recipientKinds.includes(kind)||rowOperations.has(s.operation_name))&&s.category!=='input_request'&&s.state==='pending'&&!!factsCache.get(versionKey(s))?.ok;
+  const rowReads=(kind,s)=>s.category!=='input_request'&&(kind==='approval'||recipientKinds.includes(kind)||rowOperations.has(s.operation_name));
+  const rowApprovable=(kind,s)=>rowReads(kind,s)&&s.state==='pending'&&!!factsCache.get(versionKey(s))?.ok;
   // Something to read is acknowledged from its row with no comment, as its card's Acknowledge button does with an empty comment box.
   const rowAcknowledgeable=(kind,s)=>kind==='read'&&s.category==='input_request'&&s.input?.kind==='acknowledge'&&s.state==='pending';
   const rowBusy=new Set();
@@ -287,7 +307,7 @@ const attentionQueue=(()=>{
     const s=groupList(group, ls.host).find(item=>item.id===id);
     if(!s||rowBusy.has(id))return;
     const ack=action==='acknowledge',answer=action==='answer';
-    if(ack?!rowAcknowledgeable(group,s):answer?rowFirstChoice(group,s)?.id!==choiceId:!rowApprovable(group,s))return;
+    if(ack?!rowAcknowledgeable(group,s):answer?(rowFirstChoice(group,s)||rowDraftAnswer(group,s))?.id!==choiceId:!rowApprovable(group,s))return;
     const verb=ack?'acknowledge':answer?'answer':'approve';
     let changed=null;
     rowErrors.delete(id);rowBusy.add(id);paintList(ls);
@@ -300,7 +320,10 @@ const attentionQueue=(()=>{
       if(versionKey(read)!==seen)changed=read;
       else{
         const fields={proposal_revision:read.proposal_revision,payload_hash:read.payload_hash,expected_status_revision:read.status_revision,idempotency_key:newRequestId()};
-        const body=ack?fields:answer?{...fields,notes:'',selected_choices:[choiceId]}:{...fields,feedback:null};
+        const draft=answer&&rowDraftAnswer(group,read);
+        if(answer&&!draft&&!rowFirstChoice(group,read))throw new Error('Answer it on its card.');
+        const body=ack?fields:draft?{...fields,notes:'',selected_choices:choiceId?[choiceId]:[],draft_values:{...sgDraftValues(read)},draft_answer:'approve'}
+          :answer?{...fields,notes:'',selected_choices:[choiceId]}:{...fields,feedback:null};
         const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/${ack||answer?'respond':'approve'}`,body));
         if(!data.signoff||data.signoff.id!==read.id)throw new Error('The decision response could not be verified.');
         if(typeof storeLocalChange==='function')storeLocalChange('signoffs',read.review_project_id??null);
