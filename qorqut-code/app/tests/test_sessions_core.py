@@ -581,7 +581,7 @@ class SessionServiceTests(SessionCase):
         self.assertEqual((self.row(identity)['model'], self.row(identity)['effort']), ('haiku', 'low'))
         calls = self.host(confirms=False)
         out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'sonnet'}, ctx=self.manager)
-        self.assertEqual(calls, [('model', 'claude-sonnet-5-5', None), ('close', 'after_turn')])
+        self.assertEqual(calls, [('model', 'claude-sonnet-5-6', None), ('close', 'after_turn')])
         self.assertEqual((out['applied_live'], out['takes_effect'].startswith('After the current turn')), (False, True))
 
     def test_a_model_of_another_provider_closes_the_process_and_continues_the_conversation(self):

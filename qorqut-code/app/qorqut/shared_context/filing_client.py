@@ -38,9 +38,9 @@ CLAUDE, CODEX = models.CLAUDE, models.CODEX
 CLIENTS = (CLAUDE, CODEX)
 NAMES = models.NAMES
 # The model each client files with when the owner chose none.
-DEFAULT_MODELS = {CLAUDE: "claude-sonnet-5-5", CODEX: "gpt-6.1-terra"}
+DEFAULT_MODELS = {CLAUDE: "claude-sonnet-5-6", CODEX: "gpt-6.1-terra"}
 # Names offered as completions in Settings; any other valid name may be typed.
-SUGGESTIONS = {CLAUDE: ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
+SUGGESTIONS = {CLAUDE: ("claude-sonnet-5-6", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
                CODEX: ("gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol")}
 _write_lock = threading.RLock()
 

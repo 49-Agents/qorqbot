@@ -83,7 +83,7 @@ def validate(document, *, strict=True) -> dict:
 
 def _standard(taken=()) -> list:
     return [{"name": name, "client": "claude", "model": model}
-            for name, model in (("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5")) if name not in taken]
+            for name, model in (("sonnet", "claude-sonnet-5-6"), ("haiku", "claude-haiku-5-5")) if name not in taken]
 
 
 def load(instance) -> dict:

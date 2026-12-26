@@ -6,10 +6,10 @@ const path = require('node:path');
 const { test } = require('node:test');
 const filing = require('../js/context-filing.js');
 
-const view = (over = {}) => ({client: null, model: null, effective_client: 'claude', effective_model: 'claude-sonnet-5-5',
+const view = (over = {}) => ({client: null, model: null, effective_client: 'claude', effective_model: 'claude-sonnet-5-6',
   model_default: true, model_fits: true, coordinator_client: 'claude', automatic_client: 'claude',
-  clients: {claude: {ready: true}, codex: {ready: true}}, defaults: {claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-terra'},
-  suggestions: {claude: ['claude-sonnet-5-5', 'claude-opus-5-5'], codex: ['gpt-6.1-terra', 'gpt-6-astra']}, fixed: null, ...over});
+  clients: {claude: {ready: true}, codex: {ready: true}}, defaults: {claude: 'claude-sonnet-5-6', codex: 'gpt-6.1-terra'},
+  suggestions: {claude: ['claude-sonnet-5-6', 'claude-opus-5-5'], codex: ['gpt-6.1-terra', 'gpt-6-astra']}, fixed: null, ...over});
 const failure = (code, httpStatus = 400, message = '') => Object.assign(new Error(message), {code, httpStatus});
 
 test('each field becomes the request body the server expects; empty clears', () => {
@@ -24,18 +24,18 @@ test('each field becomes the request body the server expects; empty clears', () 
   assert.ok(filing.body('effort', 'max').error);
 });
 
-test('Automatic is the default and names the client it files with; the defaults are Sonnet 5.5 and GPT-6.1 Terra', () => {
+test('Automatic is the default and names the client it files with; the defaults are Sonnet 5.6 and GPT-6.1 Terra', () => {
   const automatic = filing.rowModel(view());
   assert.equal(automatic.client, '');
   assert.equal(automatic.choices[0].label, 'Automatic (Claude Code)');
   assert.deepEqual(automatic.choices.map(c => c.value), ['', 'claude', 'codex']);
-  assert.equal(automatic.placeholder, 'claude-sonnet-5-5');
-  assert.match(automatic.notice, /Files with Claude Code, claude-sonnet-5-5\./);
+  assert.equal(automatic.placeholder, 'claude-sonnet-5-6');
+  assert.match(automatic.notice, /Files with Claude Code, claude-sonnet-5-6\./);
   const codex = filing.rowModel(view({automatic_client: 'codex', effective_client: 'codex', effective_model: 'gpt-6.1-terra'}));
   assert.equal(codex.choices[0].label, 'Automatic (Codex)');
   assert.equal(codex.placeholder, 'gpt-6.1-terra');
   assert.deepEqual(codex.suggestions, ['gpt-6.1-terra', 'gpt-6-astra']);
-  assert.deepEqual(filing.DEFAULTS, {claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-terra'});
+  assert.deepEqual(filing.DEFAULTS, {claude: 'claude-sonnet-5-6', codex: 'gpt-6.1-terra'});
 });
 
 test('a client that is not connected says so and offers the other one', () => {
@@ -49,7 +49,7 @@ test('a client that is not connected says so and offers the other one', () => {
 test('a model of the other client is shown as the default with the reason', () => {
   const stale = filing.rowModel(view({client: 'claude', model: 'gpt-6-luna', model_fits: false}));
   assert.equal(stale.model, '');
-  assert.match(stale.notice, /“gpt-6-luna” is not a Claude Code model, so Claude Code files with claude-sonnet-5-5/);
+  assert.match(stale.notice, /“gpt-6-luna” is not a Claude Code model, so Claude Code files with claude-sonnet-5-6/);
   assert.equal(filing.rowModel(view({client: 'claude', model: 'claude-opus-5-5', effective_model: 'claude-opus-5-5'})).model, 'claude-opus-5-5');
 });
 
