@@ -29,21 +29,26 @@
 .agbrowser-switch{display:inline-flex;align-items:stretch;border:1px solid var(--line-2);border-radius:8px;overflow:hidden;background:transparent}
 .agbrowser .agbrowser-switch .agbrowser-seg,.agfocus-desktop-view .agbrowser-switch .agbrowser-seg{display:inline-flex;align-items:center;justify-content:center;width:34px;height:30px;min-height:30px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:var(--fg-2);cursor:pointer}
 .agbrowser-switch .agbrowser-seg + .agbrowser-seg{border-left:1px solid var(--line-2)}
-.agbrowser-switch .agbrowser-seg svg,.agbrowser-reconnect svg,.agbrowser-expand svg{width:16px;height:16px;flex:none}
+.agbrowser-switch .agbrowser-seg svg,.agbrowser-reconnect svg,.agbrowser-expand svg,.agbrowser-keyboard svg{width:16px;height:16px;flex:none}
 .agbrowser-switch .agbrowser-seg .identity-avatar svg{width:14px;height:14px}
 .agbrowser-switch .agbrowser-seg:hover{background:var(--hover);color:var(--fg)}
 .agbrowser-switch .agbrowser-seg[aria-pressed="true"]{background:var(--hover);color:var(--fg);box-shadow:inset 0 -2px 0 var(--fg-2)}
-.agbrowser-switch .agbrowser-seg:focus-visible,.agbrowser-reconnect:focus-visible,.agbrowser-expand:focus-visible{outline:2px solid var(--fg-2);outline-offset:-2px}
+.agbrowser-switch .agbrowser-seg:focus-visible,.agbrowser-reconnect:focus-visible,.agbrowser-expand:focus-visible,.agbrowser-keyboard:focus-visible{outline:2px solid var(--fg-2);outline-offset:-2px}
 .agbrowser-actions{display:inline-flex;align-items:center;gap:2px;margin-left:auto}
 /* The project Browser page sits in the content column. */
-.agfocus-desktop-view .agbrowser-reconnect,.agfocus-desktop-view .agbrowser-expand{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;min-height:30px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:var(--fg-2);cursor:pointer}
-.agbrowser-reconnect:hover,.agbrowser-expand:hover{background:var(--hover);color:var(--fg)}
+.agfocus-desktop-view .agbrowser-reconnect,.agfocus-desktop-view .agbrowser-expand,.agfocus-desktop-view .agbrowser-keyboard{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;min-height:30px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;color:var(--fg-2);cursor:pointer}
+.agbrowser-reconnect:hover,.agbrowser-expand:hover,.agbrowser-keyboard:hover{background:var(--hover);color:var(--fg)}
 .agbrowser-stage{display:flex;flex:none;justify-content:center}
 /* Live view of an agent's built-in browser (js/agent-browser-live.js): the picture keeps the page's own shape, so a
    pointer position maps straight back to the page. It has no border or padding for the same reason: its box is the page. */
 .aglive-screen{display:block;max-width:100%;height:auto;align-self:flex-start;box-shadow:0 0 0 1px var(--line-2);border-radius:8px;background:#fff;cursor:default;user-select:none;-webkit-user-drag:none;touch-action:none}
 .aglive-screen:not([src]){min-width:240px;min-height:150px;background:var(--wash)}
 .aglive-screen:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* The phone's keyboard: its button, on touch screens only, and the unseen field it types into (16px, or an iPhone zooms in on it). */
+@media not (any-pointer:coarse){.agfocus-desktop-view .agbrowser-keyboard{display:none}}
+.aglive-stage{position:relative}
+.aglive-stage textarea.aglive-typer{position:absolute;left:0;top:0;width:1px;height:1px;min-width:0;min-height:0;margin:0;padding:0;border:0;outline:0;resize:none;overflow:hidden;opacity:0;font-size:16px;white-space:pre;pointer-events:none}
+.aglive-screen:has(+ .aglive-typer:focus){outline:2px solid var(--accent);outline-offset:2px}
 .aglive-tabs{height:30px;max-width:260px;padding:0 8px;font-size:12px;border:1px solid var(--line-2);background:var(--elevated);color:var(--fg);text-overflow:ellipsis}
 .aglive-tabs[hidden]{display:none}
 

@@ -23,6 +23,32 @@ function agliveKey(event, action) {
     keyCode: event.keyCode > 0 && event.keyCode < 256 ? event.keyCode : 0, modifiers};
 }
 
+// A phone opens its keyboard only for a text field, which the picture is not. The Keyboard button (touch screens only) focuses a field
+// nobody sees, and what the keyboard does to that field's text is repeated on the page: a phone keyboard mostly names no keys, it
+// composes, corrects and replaces words. The field always starts with some text of its own, so Backspace has something to take away;
+// it is in short lines, because a held Backspace goes on to take whole words.
+const AGLIVE_PAD = '_\n'.repeat(100), AGLIVE_TYPED_MAX = 500;
+function agliveKeyPress(key, code, text, keyCode) {
+  return ['down', 'up'].map(action => ({type: 'key', action, key, code, text: action === 'down' ? text : '', keyCode, modifiers: 0}));
+}
+function agliveTypedText(text) {
+  if (text === '\n') return agliveKeyPress('Enter', 'Enter', '\r', 13);
+  if (!/^[ -~]$/.test(text)) return [{type: 'text', text: text.slice(0, 10000)}];
+  const code = /[a-z]/i.test(text) ? 'Key' + text.toUpperCase() : /\d/.test(text) ? 'Digit' + text : text === ' ' ? 'Space' : '';
+  return agliveKeyPress(text, code, text, code ? text.toUpperCase().charCodeAt(0) : 0);
+}
+// What to send the page when the field's text went from `before` to `after`: Backspace for what is gone from its end, then what is new.
+// One Backspace takes a whole emoji, and any other character one code point at a time.
+function agliveTyped(before, after) {
+  const parts = text => typeof Intl.Segmenter === 'function' ? [...new Intl.Segmenter().segment(text)].map(item => item.segment) : [...text];
+  const old = parts(before), now = parts(after);
+  let same = 0;
+  while (same < old.length && same < now.length && old[same] === now[same]) same++;
+  const gone = old.slice(same).reduce((count, part) => count + (/\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(part) ? 1 : [...part].length), 0);
+  return [...Array.from({length: gone}, () => agliveKeyPress('Backspace', 'Backspace', '', 8)).flat(),
+    ...now.slice(same).join('').split(/(\n)/).filter(Boolean).flatMap(agliveTypedText)];
+}
+
 // Pointer events report no click count (`event.detail` is 0), so the view counts: the same button again, soon and close
 // by, is the next click of a double or triple click; a fourth starts over. Returns the count for a press.
 const AGLIVE_CLICK_MS = 500, AGLIVE_CLICK_PX = 5;
@@ -94,10 +120,12 @@ function agliveTabLabel(tab) {
 // registers its teardown; `bar` is the caller's own controls, wired by `wire(host)`; `expand()`, when given, adds a button at the bar's
 // right end that the caller answers (a full-screen view). Returns nothing: every state, including failure, is drawn in `body`.
 const AGLIVE_ICON_EXPAND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
+const AGLIVE_ICON_KEYBOARD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="2"/><path d="M6.5 9.5h.01M10.2 9.5h.01M13.8 9.5h.01M17.5 9.5h.01M6.5 12.5h.01M10.2 12.5h.01M13.8 12.5h.01M17.5 12.5h.01M8.5 15.5h7"/></svg>';
 async function agliveMount(agentId, body, options) {
   const {current, onDispose, tab = null, bar = '', wire = () => {}, expand = null} = options;
   let source = null, sender = null, disposed = false, resized = null, resizeTimer = 0;
-  const dispose = () => { disposed = true; source?.close(); source = null; sender?.stop(); sender = null; resized?.disconnect(); resized = null; clearTimeout(resizeTimer); };
+  const ended = new AbortController();
+  const dispose = () => { disposed = true; ended.abort(); source?.close(); source = null; sender?.stop(); sender = null; resized?.disconnect(); resized = null; clearTimeout(resizeTimer); };
   onDispose(dispose);
   const alive = () => !disposed && current();
   const status = (message, role = 'status') => {
@@ -118,10 +146,13 @@ async function agliveMount(agentId, body, options) {
   const watched = tabs.find(item => item.id === tab) || tabs[0];
   body.innerHTML = `<section class="agfocus-desktop-view agbrowser aglive"><div class="agbrowser-bar">${bar}` +
     `<select class="aglive-tabs" data-live-tabs aria-label="Browser tab"></select>` +
-    `<span class="agbrowser-actions">${typeof expand === 'function' ? `<button type="button" class="quiet agbrowser-expand" data-live-expand aria-label="View full screen" title="View full screen">${AGLIVE_ICON_EXPAND}</button>` : ''}` +
+    `<span class="agbrowser-actions"><button type="button" class="quiet agbrowser-keyboard" data-live-keyboard aria-label="Keyboard" title="Keyboard">${AGLIVE_ICON_KEYBOARD}</button>${typeof expand === 'function' ? `<button type="button" class="quiet agbrowser-expand" data-live-expand aria-label="View full screen" title="View full screen">${AGLIVE_ICON_EXPAND}</button>` : ''}` +
     `<button type="button" class="quiet agbrowser-reconnect" data-live-reconnect aria-label="Reconnect">${typeof AGBROWSER_ICON_RECONNECT === 'string' ? AGBROWSER_ICON_RECONNECT : 'Reconnect'}</button></span></div>` +
-    `<div class="agbrowser-stage aglive-stage"><img class="aglive-screen" data-live-screen tabindex="0" alt="${esc(agliveTabLabel(watched))}" draggable="false"></div></section>`;
-  const screen = body.querySelector('[data-live-screen]'), picker = body.querySelector('[data-live-tabs]'), stage = body.querySelector('.aglive-stage');
+    `<div class="agbrowser-stage aglive-stage"><img class="aglive-screen" data-live-screen tabindex="0" alt="${esc(agliveTabLabel(watched))}" draggable="false">` +
+    `<textarea class="aglive-typer" data-live-typer tabindex="-1" aria-label="Type into the page" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea></div></section>`;
+  const screen = body.querySelector('[data-live-screen]'), picker = body.querySelector('[data-live-tabs]'), stage = body.querySelector('.aglive-stage'), typer = body.querySelector('[data-live-typer]');
+  let typed = '';
+  const freshTyper = () => { typed = typer.value = AGLIVE_PAD; typer.setSelectionRange(typed.length, typed.length); };
   const remount = next => { dispose(); agliveMount(agentId, body, {...options, tab: next}); };
   wire(body);
   const paintTabs = list => {
@@ -183,7 +214,12 @@ async function agliveMount(agentId, body, options) {
   let clicks = 1;
   screen.addEventListener('pointerdown', event => {
     if (event.button > 2) return;
-    event.preventDefault(); screen.focus({preventScroll: true});
+    event.preventDefault();
+    // The field sits where the owner last tapped, so the phone keeps that part of the picture above its keyboard. An open keyboard
+    // stays open, and starts afresh: what was typed before belongs to another place on the page.
+    const at = stage.getBoundingClientRect();
+    typer.style.left = `${(event.clientX - at.left) / at.width * 100}%`; typer.style.top = `${(event.clientY - at.top) / at.height * 100}%`;
+    if (document.activeElement === typer) freshTyper(); else screen.focus({preventScroll: true});
     clicks = countClick(event);
     try { screen.setPointerCapture(event.pointerId); } catch (_) { /* a synthetic pointer has nothing to capture */ }
     mouse(event, 'down', {button: AGLIVE_BUTTONS[event.button], clicks});
@@ -207,16 +243,16 @@ async function agliveMount(agentId, body, options) {
   // Every key goes to the page, Tab included, so the keyboard would never get out of the picture: Escape pressed twice within
   // AGLIVE_LEAVE_MS leaves it (the first still reaches the page; the second is the owner's).
   let escapedAt = -Infinity;
-  screen.addEventListener('keydown', event => {
-    if (event.isComposing || pasteKey(event)) return;
+  const keyDown = event => {
     if (event.key === 'Escape' && !event.repeat) {
       const leave = event.timeStamp - escapedAt <= AGLIVE_LEAVE_MS;
       escapedAt = leave ? -Infinity : event.timeStamp;
-      if (leave) { event.preventDefault(); screen.blur(); return; }
+      if (leave) { event.preventDefault(); event.currentTarget.blur(); return; }
     }
     event.preventDefault();
     push(agliveKey(event, 'down'));
-  });
+  };
+  screen.addEventListener('keydown', event => { if (!event.isComposing && !pasteKey(event)) keyDown(event); });
   screen.addEventListener('keyup', event => {
     if (event.isComposing || pasteKey(event)) return;
     event.preventDefault();
@@ -228,4 +264,32 @@ async function agliveMount(agentId, body, options) {
     if (text) push({type: 'text', text});
   });
   screen.addEventListener('compositionend', event => { if (event.data) push({type: 'text', text: event.data.slice(0, 10000)}); });
+
+  // The phone's keyboard. Leaving the field first makes a phone that hid its keyboard by itself show it again.
+  body.querySelector('[data-live-keyboard]').onclick = () => { typer.blur(); typer.focus(); };
+  typer.addEventListener('focus', freshTyper);
+  let composing = false;
+  typer.addEventListener('compositionstart', () => { composing = true; });
+  const typedNow = () => {
+    for (const event of agliveTyped(typed, typer.value)) push(event);
+    typed = typer.value;
+    if (!composing && (typed.length < AGLIVE_PAD.length / 2 || typed.length > AGLIVE_PAD.length + AGLIVE_TYPED_MAX)) freshTyper();
+  };
+  typer.addEventListener('input', typedNow);
+  typer.addEventListener('compositionend', () => { composing = false; typedNow(); });
+  // The page's own caret is the one that counts, so the field's stays at its end.
+  document.addEventListener('selectionchange', () => {
+    if (document.activeElement === typer && !composing && typer.selectionStart !== typer.value.length) typer.setSelectionRange(typer.value.length, typer.value.length);
+  }, {signal: ended.signal});
+  // Characters and Backspace show in the field's text; the other keys a keyboard does name (Enter, Tab, arrows, shortcuts) go to the
+  // page as they do from the picture.
+  const held = new Set();
+  typer.addEventListener('keydown', event => {
+    event.stopPropagation();
+    const shortcut = (event.ctrlKey || event.metaKey) && !event.getModifierState?.('AltGraph');
+    if (event.isComposing || event.keyCode === 229 || pasteKey(event) || ['Unidentified', 'Dead', ''].includes(event.key)) return;
+    if (!shortcut && (event.key.length === 1 || event.key === 'Backspace')) return;
+    held.add(event.key); keyDown(event);
+  });
+  typer.addEventListener('keyup', event => { if (held.delete(event.key)) { event.preventDefault(); push(agliveKey(event, 'up')); } });
 }
