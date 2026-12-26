@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from urllib.parse import unquote
 
-from qorqut_operations.application.plans import IDENTITY, schema
+from qorqut_operations.application.plans import IDENTITY, schema, timestamp
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.tasks import TaskPorts
 
@@ -28,6 +29,8 @@ from qorqut_operations.inbox.related import subscribers as related_subscribers
 NOTE_REF_TYPES = ("signoff", "task")
 NOTE_REFS = {"type": "array", "maxItems": 10, "items": schema({"type": {"enum": list(NOTE_REF_TYPES)}, "id": IDENTITY}, ("type", "id"))}
 TASK_NOTE_REF_TYPES = (*NOTE_REF_TYPES, "material", "email")
+HANDOVER_NOTE = "Handoff: "
+FILING_TIME = timedelta(minutes=1)      # the notes of one filing are written in the seconds after it
 EMAIL_PROVIDER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 EMAIL_COMPONENT = re.compile(r"(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})+")
 
@@ -198,11 +201,27 @@ class HostProof:
                               not_before=not_before, link_task=linked_task).reasons
 
 
+class HostHandovers:
+    """The notes a filed handoff wrote (``domains/compaction_handoff.py``): each opens with ``HANDOVER_NOTE`` and was written
+    by the agent right after its filing in ``compactions``. A note that only reads like one has no filing before it."""
+
+    def among(self, uow, notes):
+        found = set()
+        for note in notes:
+            if note["author_id"] and note["body"].startswith(HANDOVER_NOTE):
+                written = datetime.fromisoformat(note["created_at"])
+                if uow.connection.execute(
+                        "SELECT 1 FROM compactions WHERE agent_id=? AND filed_at BETWEEN ? AND ? LIMIT 1",
+                        (note["author_id"], timestamp(lambda: written - FILING_TIME), note["created_at"])).fetchone():
+                    found.add(note["id"])
+        return found
+
+
 def task_ports(application, derivations=()) -> TaskPorts:
     return TaskPorts(assignees=HostAssignees(),
                      references=HostNoteReferences(application, derivations), routing=HostRouting(),
-                     boards=HostBoards(application), proof=HostProof(application))
+                     boards=HostBoards(application), proof=HostProof(application), handovers=HostHandovers())
 
 
-__all__ = ["HostAssignees", "HostBoards", "HostNoteReferences", "HostProof", "HostRouting", "NOTE_REFS",
+__all__ = ["HostAssignees", "HostBoards", "HostHandovers", "HostNoteReferences", "HostProof", "HostRouting", "NOTE_REFS",
            "NOTE_REF_TYPES", "email_reference", "task_ports"]

@@ -7,6 +7,7 @@ from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.native_chat import store
 from qorqut.native_chat.projection import Lineage, SPEAKER_AGENT, SPEAKER_USER
 from qorqut.native_chat.reader import ConversationReader, visible
+from qorqut.native_chat.user_input import stored_key
 from qorqut_operations.storage.database import labelled
 from .archive import PrivateArchive
 from .retention import _digest
@@ -143,6 +144,7 @@ class RetentionDrain:
                        source['provider'], source['conversation_id'], [e.offset for e in window.entries])}
             sends = store.sent_messages(uow.connection, ctx.principal_id,
                         [i for e in window.entries for i in e.receipts])
+            stored = {key: stored_key(uow, key) for e in window.entries for key in e.references or ()}
         lineage = Lineage(ctx.principal_id, source['provider'], source['conversation_id'], source['archive_id'])
         records, targets, refs = [], [], []
         for entry, completion in visible(window.entries, replies, sends):
@@ -172,7 +174,7 @@ class RetentionDrain:
                         ctx=ctx, source=source, entry=entry, base=base))
                 refs.extend(linked_refs)
             elif entry.speaker == SPEAKER_AGENT:
-                references = [{'type': t, 'id': i, 'project_id': b} for t, i, b in (entry.references or ())]
+                references = [{'type': t, 'id': i, 'project_id': b} for t, i, b in map(stored.get, entry.references or ())]
                 records.append({**base, 'actor_kind': 'agent', 'source_kind': 'native_agent', 'text': entry.text,
                                 'references': references, 'gaps': []})
                 targets.extend(ref for ref in references if ref['type'] in ('delta', 'application', 'batch'))

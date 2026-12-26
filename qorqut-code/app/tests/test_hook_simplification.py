@@ -49,6 +49,37 @@ class HookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {})
 
+    def answer(self, tool, payload, *, runtime='claude-code', event='PostToolUse', **tool_input):
+        """What the hook prints for one Qorqut call that answered ``payload``; a due reminder would be claimed by a request."""
+        called = {**self.event, 'hook_event_name': event, 'tool_name': 'mcp__qorqut__' + tool, 'tool_input': tool_input,
+                  'tool_response': [{'type': 'text', 'text': json.dumps(payload)}]}
+        printed = io.StringIO()
+        with patch.object(sys, 'argv', ['hook', '--registration', str(self.path), '--runtime', runtime]), \
+                patch.object(sys, 'stdin', io.StringIO(json.dumps(called))), patch.object(sys, 'stdout', printed), \
+                patch.object(hook, 'checkpoint_post', return_value={'result': None}) as post:
+            hook.main()
+        return json.loads(printed.getvalue() or '{}'), post.called
+
+    def test_only_the_handoff_that_closes_its_conversation_ends_the_turn_and_spends_no_reminder(self):
+        filed = lambda closes: {'status': 'ok', 'data': {'filed': True, 'closes_conversation': closes}}
+        batch = lambda result: {'status': 'ok', 'data': {'results': [
+            {'operation': 'tasks_get', 'state': 'returned', 'result': {'status': 'ok', 'data': {'title': 'A Task'}}},
+            {'operation': hook.HANDOFF, 'state': 'returned', 'result': result}]}}
+        operations = {'operations': [{'operation': 'tasks_get'}, {'operation': hook.HANDOFF}]}
+        ended = ({'continue': False, 'stopReason': 'Handoff filed'}, False)
+        self.assertEqual(self.answer(hook.HANDOFF, filed(True)), ended)
+        self.assertEqual(self.answer('operations_batch', batch(filed(True)), **operations), ended)
+        refused = {'status': 'error', 'data': None, 'error': {'code': 'validation_error'}}
+        for name, said in {
+                'not asked for': self.answer(hook.HANDOFF, filed(False)),
+                'refused': self.answer(hook.HANDOFF, refused, event='PostToolUseFailure'),
+                'refused in a batch': self.answer('operations_batch', batch(refused), **operations),
+                'another tool': self.answer('tasks_get', filed(True)),
+                'Codex goes on': self.answer(hook.HANDOFF, filed(True), runtime='codex')}.items():
+            with self.subTest(name):
+                self.assertNotIn('continue', said[0])
+                self.assertTrue(said[1])
+
     def test_record_stores_the_tool_activity(self):
         self.assertEqual(hook.record(self.event, self.path, 'codex'), {})
         activity = hook.read_activity(self.workspace / '.qorqut/activity' / (self.session + '.json'))

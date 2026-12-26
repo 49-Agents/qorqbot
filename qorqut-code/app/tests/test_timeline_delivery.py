@@ -11,7 +11,7 @@ from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.contracts import OperationResult, Principal, plain
 from qorqut.agents.resolver import AgentConfigResolver as AgentResolver
 from qorqut.composition import public_ids as host_public_ids
-from qorqut_operations.timeline import filing
+from qorqut_operations.timeline import filing, state as timeline_state
 from qorqut.domains.timeline import Timeline
 from qorqut.domains.timeline_delivery import TimelineDelivery
 from qorqut.transport import batches, mcp, mcp_outcomes, mcp_presentation
@@ -581,6 +581,60 @@ class DeliveryTests(Fixture):
         self.assertIn('Send campaign emails every 20 minutes.', self.chain(task['id']))
 
 
+    # -- what the start text told ---------------------------------------------------------------------------------------
+
+    def told(self, session=FIRST):
+        """The conversation's start text held the goal and decisions of the Project as they are now."""
+        self.conversation(session)
+        with self.db.read() as uow:
+            now = timeline_state.revision(uow.connection, {'type': 'project', 'id': self.project, 'project_id': self.project})
+        self.delivery.started(self.worker, session, {self.project: now})
+
+    def test_the_first_read_sends_what_the_start_text_did_not_hold(self):
+        self.project_filed()
+        self.file({'type': 'project', 'id': self.project, 'project_id': self.project}, 'fact', 'The printer is in Harlow.')
+        task = self.in_project('Plan the cards')
+        self.told()
+        first = self.call('tasks_get', {'task_id': task['id']})['data']['timeline'].split('\n\n')[0]
+        self.assertIn('The printer is in Harlow.', first)
+        self.assertIn('Goal and decisions: as your start text says', first)
+        self.assertNotIn('Reusable cards for every shop.', first)
+        self.assertIn('unchanged since', self.call('tasks_get', {'task_id': task['id']})['data']['timeline'])
+        # Another conversation was told nothing.
+        self.conversation(SECOND)
+        self.assertIn('Reusable cards for every shop.', self.call('tasks_get', {'task_id': task['id']})['data']['timeline'])
+
+    def test_a_decision_filed_or_removed_since_the_start_sends_the_whole_level(self):
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        item = {'type': 'project', 'id': self.project, 'project_id': self.project}
+        self.told()
+        self.assertEqual(self.call('tasks_get', {'task_id': task['id']})['data']['timeline'].split('\n\n')[0],
+                         'Project "Example project": as your start text says; timeline_get reads it again')
+        self.assertNotIn('timeline', self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})['data'])
+        self.project_filed('Cards are printed in blue.')
+        whole = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Print it'}})['data']['timeline']
+        self.assertIn('Reusable cards for every shop.', whole)
+        self.assertIn('Cards are printed in blue.', whole)
+        self.told(SECOND)
+        with self.db.transaction() as uow:
+            gone = timeline_state.state(uow.connection, item)['decisions'][0]['id']
+            filing.write(uow.connection, item, [{'action': 'remove', 'entry_id': gone}], [], created_by=self.lead, at=DAY)
+        after = self.call('tasks_get', {'task_id': task['id']})['data']['timeline']
+        self.assertIn('Cards are printed in blue.', after)
+        self.assertNotIn('Reusable cards for every shop.', after)
+        self.assertNotIn('start text', after)
+
+    def test_what_the_start_told_outlives_the_startup_hook_but_no_later_new_context(self):
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        for event, known in (('startup', True), ('resume', True), ('compact', False), ('clear', False)):
+            with self.subTest(event=event):
+                self.told()
+                self.delivery.start(self.worker, FIRST, event, None)
+                self.assertEqual('start text' in self.call('tasks_get', {'task_id': task['id']})['data']['timeline'], known)
+                self.delivery.reset(self.worker, FIRST)
+
     # -- the same chain rides with a write ----------------------------------------------------------------------------
 
     def project_filed(self, text='Reusable cards for every shop.'):
@@ -624,24 +678,25 @@ class DeliveryTests(Fixture):
         self.conversation()
         made = self.call('tasks_create', {'title': 'Email Harlow'})
         self.assertIn('Reusable cards for every shop.', made['data']['timeline'])
-        self.assertIn('Task "Email Harlow"', made['data']['timeline'])
+        self.assertNotIn('Task "Email Harlow"', made['data']['timeline'])      # a level that holds nothing is not named
         self.assertEqual(made['data']['task']['title'], 'Email Harlow')
 
-    def test_a_write_after_a_read_in_the_same_conversation_sends_the_project_level_as_an_unchanged_line(self):
+    def test_a_write_carries_only_what_the_conversation_does_not_hold_yet(self):
         self.project_filed()
         task = self.in_project('Plan the cards')
         self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
         self.conversation()
         self.assertIn('Reusable cards for every shop.', self.call('tasks_get', {'task_id': task['id']})['data']['timeline'])
-        made = self.call('tasks_create', {'title': 'Email Harlow'})
-        lines = made['data']['timeline'].split('\n\n')
-        self.assertEqual(lines[0], 'Project "Example project": unchanged since 14:02; timeline_get reads it again')
-        self.assertNotIn('Reusable cards for every shop.', made['data']['timeline'])
-        # The same Task written again: one short line per level.
-        again = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})
-        self.assertEqual(again['data']['timeline'].split('\n\n'), [
-            'Project "Example project": unchanged since 14:02; timeline_get reads it again',
-            'Task "Plan the cards": unchanged since 14:02; timeline_get reads it again'])
+        change = {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}}
+        self.assertNotIn('timeline', self.call('tasks_create', {'title': 'Email Harlow'})['data'])
+        self.assertNotIn('timeline', self.call('tasks_update', change)['data'])
+        # A level that changed since comes with the next write, alone, and then the conversation holds it too.
+        self.project_filed('Cards are printed in blue.')
+        changed = self.call('tasks_update', change)['data']['timeline']
+        self.assertIn('Cards are printed in blue.', changed)
+        self.assertEqual(len(changed.split('\n\n')), 1)
+        self.assertNotIn('timeline', self.call('tasks_update', change)['data'])
+        self.assertIn('unchanged since', self.call('tasks_get', {'task_id': task['id']})['data']['timeline'].split('\n\n')[0])
 
     def test_an_update_carries_the_chain(self):
         self.project_filed()
@@ -670,9 +725,9 @@ class DeliveryTests(Fixture):
         self.assertEqual(asked['data']['timeline'].split('\n\n')[0][:30], 'Project "Example project" — wh')
         self.assertEqual(len(asked['data']['timeline'].split('\n\n')), 1)
         self.assertIn('Reusable cards for every shop.', asked['data']['timeline'])
-        # A second card on the Project in the same conversation: one unchanged line.
+        # A second card on the Project in the same conversation has nothing new to say.
         again = self.call('signoffs_input_create', {'request_key': 'c', 'form': form, 'source': {'type': 'project', 'id': self.project}})
-        self.assertEqual(again['data']['timeline'], 'Project "Example project": unchanged since 14:02; timeline_get reads it again')
+        self.assertNotIn('timeline', again['data'])
         for source in ({}, {'source': {'type': 'table', 'id': 'prices'}}):
             with self.subTest(source=source):
                 self.assertNotIn('timeline', self.call('signoffs_input_create', {'request_key': 'd', 'form': form, **source})['data'])
@@ -802,6 +857,30 @@ class DeliveryTests(Fixture):
         failed_result = asyncio.run(batches.execute(failed_batch, invoke=invoke, authorize=authorize, registry=self.registry))
         failed_receipt = mcp_outcomes.batch_receipts(mcp_outcomes.batch_index(mcp_presentation.finalize(failed_result), receipts=True))
         self.assertNotIn('timeline_omitted', failed_receipt['data']['results'][0])
+
+    def test_a_repeated_write_a_batched_write_and_a_refusal_answer_alike(self):
+        task = self.in_project('Plan the cards')
+        self.conversation()
+        self.transport.caller.ctx = replace(self.ctx(self.worker), project_id=self.project, review_project_id=self.project)
+        actor = NS(principal=Principal(self.worker, 'agent'))
+        write = {'task_id': task['id'], 'changes': {'next_step': 'Draft it', 'status': 'waiting', 'snoozed_until': '2030-01-02T09:00:00Z'}, 'idempotency_key': str(uuid4())}
+
+        async def authorize():
+            return actor
+
+        def one(arguments):
+            return plain(asyncio.run(self.transport._single_result('tasks_update', arguments, actor)))
+        first = one(write)
+        receipt = first['data']['task']
+        self.assertEqual((receipt['revision'], receipt['status']), (task['revision'] + 1, 'waiting'))
+        self.assertNotIn('next_step', receipt)
+        self.assertEqual(one(write)['data'], first['data'])
+        batch = plain(asyncio.run(batches.execute({'operations': [{'id': 'w', 'operation': 'tasks_update', 'arguments': write}]},
+                                                  invoke=self.transport._single_result, authorize=authorize, registry=self.registry)))
+        self.assertEqual(batch['data']['results'][0]['result']['data'], first['data'])
+        refused = one({**write, 'expected_revision': task['revision'], 'idempotency_key': str(uuid4())})
+        self.assertEqual((refused['status'], refused['error']['current_revision']), ('error', receipt['revision']))
+        self.assertIn('Draft it', str(one({**write, 'response_detail': 'full'})['data']))
 
     def test_a_delivery_that_fails_leaves_the_write_as_it_was(self):
         self.stub_card()

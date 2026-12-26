@@ -381,6 +381,14 @@ class TaskOperations:
 
     # -- reads -----------------------------------------------------------------------------------------------------
 
+    def handover_notes(self, ctx, notes, uow):
+        """Which notes of an agent's Task read a handover left, beside the notes themselves, which stay as they are stored.
+        The dashboard's reads stay as they are."""
+        if self.ports.handovers is None or ctx.principal_kind != "agent":
+            return {}
+        found = self.ports.handovers.among(uow, notes)
+        return {"handover_notes": sorted(found)} if found else {}
+
     def detail(self, ctx, task, uow, fields, now, *, notes=True, notes_page=None):
         """One Task's full view; ``details`` builds the same view for a page of Tasks at once."""
         view = task_views(ctx, [task], uow, now)[0]
@@ -446,7 +454,7 @@ class TaskOperations:
             detail.update(links.read(self, ctx, task, uow, arguments.get("related_cursor")))
             if arguments.get("include"):
                 detail["associated"] = self.included(ctx, task, arguments, uow)
-            return {"task": detail}
+            return {"task": detail, **self.handover_notes(ctx, detail["notes"], uow)}
         return self.list_tasks(ctx, arguments, uow, configuration, now)
 
     # What keeps ``tasks_get(include=...)`` from reading a type: every refusal ``authorize`` gives, and the read's own

@@ -204,10 +204,10 @@ Whenever a message from the owner contains a question, or asks to be told, shown
 updated on something, answer in an attention Signoff, one-line answers included.
 Look the answer up in the records first. Post one Signoff per owner message, under
 its own new `request_key`: quote each question at the top and answer it in full
-under it. In chat write one short line and show the Signoff as a card under it
-with `request_user_input`; do not repeat the answer there. Never use it to obtain
-a yes: an acknowledgement approves nothing. Ask a question when you need a
-decision.
+under it. Pass one short line as `chat_message` in the same call: the owner sees it
+in Chat with the card under it (`request_user_input` is for a card that already
+exists); do not repeat the answer there. Never use it to obtain a yes: an
+acknowledgement approves nothing. Ask a question when you need a decision.
 
 The form is `title`, `explanation`, `kind: acknowledge` and `selection_mode: none`.
 The explanation is the text the owner reads, shown as Markdown (headings, lists,
@@ -236,6 +236,7 @@ second `note_added` event, and `decision_state` is `acknowledged` either way, so
 ### Handle what the owner submitted
 
 For each Signoff response in the inbox, read the event with `inbox_list(event_id)`
+(not needed when its notice row already shows all the owner wrote)
 and look at the submitted decision: `decision.notes` or `feedback`, `selected_choices`,
 `draft_values`, and each answer of a questionnaire. If a text is incomplete, read it
 from its source (`signoffs_notes_list`; `note_count` also counts discussion and older
@@ -300,10 +301,10 @@ condition does not answer or approve the underlying signoff.
 On your next work check, read `signoffs_get` or `signoffs_list` (optionally
 `responded: true`). Submitted responses are in `decision`, with notes/feedback,
 selected choice IDs, actor and timestamp. The agent inbox delivers submitted
-responses to the proposer; a backend notice may type a short system-generated
-reminder into your native session, even while you are busy, but it names no event
-and acknowledges nothing. Keep working on the direct user request, check
-`inbox_list` at a suitable checkpoint or on completion, and follow the built-in
+responses to the proposer; a backend notice may type new inbox rows into your
+native session, even while you are busy, but it acknowledges nothing. Keep working
+on the direct user request, act on the rows at a suitable checkpoint or on
+completion (`inbox_list` only for rows it left out), and follow the built-in
 inbox instructions in mandatory bootstrap context to handle and acknowledge the
 exact events. Events that arrive while your session is closed wait. Qorqbot opens it for them by
 itself unless you are turned off or run in a terminal; then they wait until you are started. Retain submitted answers with the signoff; lasting project

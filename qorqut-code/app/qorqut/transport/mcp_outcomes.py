@@ -1,12 +1,17 @@
 """Small, ordered MCP outcome indexes. Never change dispatch, receipts or the meaning of isError."""
 
+import json
+
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.records.public_ids import is_public
 
+from qorqut.native_chat.references import presentation
 from .mcp_presentation import RESULT_CHARACTER_BUDGET, select, serialize
 
 # Error text has been observed clipped around 10k, even when similar successes fit.
 BATCH_ERROR_BUDGET = 9_500
+LARGEST_ACCEPTED = 46_419       # characters; above that a harness may keep the text from the transcript Chat reads
+LOST_LINES_NAMED = 8
 _BROWSER_CAUTION = "The command may have affected the page. Inspect the page before repeating the command."
 _SCALAR_LIMIT = 64
 _ID_BOUND = 64
@@ -112,6 +117,8 @@ def _outcome_facts(result, *, operation=None):
             receipt[key] = val
     if isinstance(data.get("partial"), bool):
         receipt["partial"] = data["partial"]
+    if presentation(data.get("user_input")):
+        receipt["user_input"] = data["user_input"]      # Chat shows the owner this line from the result
     for key in _RECEIPT_NESTED_KEYS:
         nested = data.get(key)
         if not isinstance(nested, dict):
@@ -341,6 +348,8 @@ def _receipt(row):
     kept = select(result, ("status", "request_id", "browser_outcome"))
     if facts["receipt_id"] is not None:
         kept["receipt_id"] = facts["receipt_id"]
+    if result.get("warnings"):
+        kept["warnings"] = result["warnings"]
     if isinstance(result.get("error"), dict):
         kept["error"] = _bounded_error(result["error"])
     for key in ("job", "signoff"):
@@ -364,6 +373,9 @@ def batch_receipts(wire):
     if not isinstance(rows, list):
         return wire  # An envelope refusal has no per-entry receipts.
     receipts = [_receipt(row) for row in rows]
+    # The owner's chat lines come on top of the limit, which is for error texts: a success may be longer.
+    lines = 0 if wire.get("status") == "error" else sum(len(serialize(message)) for _, message in _chat_lines(wire))
+    budget = BATCH_ERROR_BUDGET + lines
     statuses = wire.get("operation_statuses")
     all_ok = bool(data.get("all_ok", True)) and (
         all(entry.get("status") == "succeeded" for entry in statuses) if isinstance(statuses, list)
@@ -444,7 +456,7 @@ def batch_receipts(wire):
             rdata = result.get("data")
             if isinstance(rdata, dict):
                 cdata = select(rdata, ("state", "status", "event_state", "partial", "counts",
-                                       "breakdown_omitted", "inbox_counts"))
+                                       "breakdown_omitted", "inbox_counts", *(("user_input",) if lines else ())))
                 signoff = rdata.get("signoff")
                 if isinstance(signoff, dict):
                     csignoff = select(signoff, ("state", "status", "receipt_id"))
@@ -468,7 +480,7 @@ def batch_receipts(wire):
         return row
 
     def reduce_with(project):
-        if len(serialize(preview)) <= BATCH_ERROR_BUDGET:
+        if len(serialize(preview)) <= budget:
             return
         lengths = [len(serialize(row)) for row in receipts]
         for index in sorted(range(len(receipts)), key=lengths.__getitem__, reverse=True):
@@ -476,12 +488,59 @@ def batch_receipts(wire):
             if isinstance(receipts[index].get("result", {}).get("data"), dict) and receipts[index]["result"]["data"].get("breakdown_omitted"):
                 if "inbox_list(event_id)" not in preview["result_cut"]["note"]:
                     preview["result_cut"]["note"] = base_note + " For an inbox event with an omitted breakdown, read with inbox_list(event_id)."
-            if len(serialize(preview)) <= BATCH_ERROR_BUDGET:
+            if len(serialize(preview)) <= budget:
                 break
 
     for project in (trim_prose_and_ids, without_operation, without_breakdowns, minimal, compact_counts):
         reduce_with(project)
     return preview
+
+
+def _chat_line(result):
+    """The line Chat shows the owner from this result, or ``None``: a ``user_input`` of any other shape is a tool's own data."""
+    data = result.get("data") if isinstance(result, dict) else None
+    shown = presentation(data.get("user_input")) if isinstance(data, dict) else None
+    return shown and shown["message"]
+
+
+def whole_line(before, after, *, card):
+    """``after``, the call's result cut to size, without its Chat line when the cut reached that line: the owner sees all of it
+    or none, and the agent is told. ``card``: the line stood over a card this call raised."""
+    line = _chat_line(before)
+    if not line or _chat_line(after) == line:
+        return after
+    data = {key: item for key, item in after["data"].items() if key not in ("user_input", "next")}
+    missed = ("chat_message was not shown: it does not fit into this answer. The card exists; show it with request_user_input "
+              "and a shorter message." if card else "Nothing was shown to the owner: this message is too long. Send it in shorter ones.")
+    return {**after, "data": data, "warnings": [*after.get("warnings", []), missed]}
+
+
+def _chat_lines(wire):
+    """``[(row, message)]`` of the calls of a batch whose result holds a line for Chat."""
+    data = wire.get("data")
+    rows = data.get("results") if isinstance(data, dict) else None
+    found = [(row, _chat_line(row.get("result"))) for row in rows or () if isinstance(row, dict)]
+    return [(row, message) for row, message in found if message]
+
+
+def name_lost_lines(wire, text):
+    """``text``, the answer to the batch ``wire``, with a warning in front that names the cards whose chat line it no longer
+    holds whole: Chat reads the line from this text, so the owner would never see it and nobody would know."""
+    lines = _chat_lines(wire)
+    if not lines:
+        return text
+    shown = json.loads(text)
+    whole = len(text) <= LARGEST_ACCEPTED       # above it the client may put the answer in a file, where Chat reads nothing
+    kept = [(row["id"], message) for row, message in _chat_lines(shown)] if whole else []
+    lost = [row for row, message in lines if (row["id"], message) not in kept]
+    if not lost:
+        return text
+    cards = [f"{row['id']} (card {(row['result'].get('signoff') or row['result']['data'].get('signoff') or {}).get('id')})"
+             for row in lost[:LOST_LINES_NAMED]]
+    more = f" and {len(lost) - len(cards)} more" if len(lost) > len(cards) else ""
+    warning = (f"chat_message {'was not' if whole else 'may not have been'} shown, this answer is too long: {', '.join(cards)}{more}. "
+               "The cards exist; show each with request_user_input.")
+    return serialize({"warnings": [warning, *shown.pop("warnings", [])], **shown})
 
 
 def compact_error(wire):

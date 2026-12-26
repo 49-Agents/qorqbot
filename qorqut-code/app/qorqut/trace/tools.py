@@ -46,7 +46,8 @@ DESCRIPTIONS = {
     'trace_read': (
         'Learning Applier and Watcher only. One page of the Trace in time order, the ordered record of what every agent saw and did, one '
         'line per event: "HH:MM:SS ±hh:mm  actor → target  kind  text-or-summary  [id]", with a heading when the day changes. '
-        'The owner\'s messages, the agents\' messages and replies and the owner\'s Signoff answers carry their whole text; '
+        'An owner_message is from the owner unless another actor stands before the arrow: the manager of the session it was sent '
+        'to. The owner\'s messages, the agents\' messages and replies and the owner\'s Signoff answers carry their whole text; '
         'thinking, tool calls, emails read, browser actions, inbox, sessions and notices show a summary line with their id. '
         'expand is a list of kinds, or "all", whose bodies are included in full on this page, for example '
         '["thinking","tool_call"]: a tool call\'s input and result, the thinking text, the email, the start or handoff text of a '
@@ -151,7 +152,8 @@ class Trace:
         agents = self.agents(uow) if agents is None else agents
         root, body, event_body = self.root, self._body, self._event_body
         return read.Ctx(self.zone(), lambda agent_id: agents.get(agent_id, agent_id), lambda source: body(root, source),
-                        (lambda event, trace: event_body(root, event, trace)) if event_body is not None else None)
+                        (lambda event, trace: event_body(root, event, trace)) if event_body is not None else None,
+                        sender=lambda event: read.message_sender(uow.connection, event))
 
     def agent_id(self, text, agents, trace):
         """The id an agent argument names: an id, or a name (case does not matter). An id the Trace holds events of is accepted

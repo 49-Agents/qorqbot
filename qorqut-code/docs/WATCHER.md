@@ -144,8 +144,8 @@ time, who, its kind, an id in brackets and its text:
   uncertain one is marked, and a card it raised is a `signoff_raised` entry. The batch's own line shows only when its
   body cannot be read.
 - The owner to any other agent: `owner_message`, 300, with the agent's name. What a session is handed is recorded as the
-  owner's whoever wrote it, so its manager's words are left out: the brief that opened it (the first message of a
-  conversation, with no native input of its own) and each later message that says it is from the manager.
+  owner's whoever wrote it, so the messages its manager sent it are left out; who sent one is told by its input or its message uuid
+  (`native_chat/store.py`, `sender_of`).
 
 Nothing else: no thinking, reads, nudges, inbox events, sessions or handoffs. A cut entry ends with
 "… (trace_open <id>)", a cut message with "… (agents_messages_list)".

@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.inbox_nudges import InboxNudges, schema as nudge_schema
 from qorqut import account_state
 from qorqut.composition.compactions import SCHEMA as COMPACTION_SCHEMA
 
@@ -668,6 +669,33 @@ class SourceTests(WakeCase):
         self.managed.opened.clear()
         self.assertFalse(backend._wake_agent(self.profile()))
         self.assertEqual(self.managed.opened, [])
+
+    def test_a_notice_held_during_a_handover_reaches_the_fresh_conversation(self):
+        for statement in nudge_schema.SCHEMA:
+            self.db.connection.execute(statement)
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,'{}')", (AGENT,))
+        self.db.connection.execute("INSERT INTO inbox_events(id) VALUES(7)")
+        self.db.connection.execute("INSERT INTO inbox_deliveries VALUES(?,7,NULL)", (AGENT,))
+        instructions = SimpleNamespace(render=lambda name, **_: "You have new inbox events." if name == "inbox-nudge" else name)
+        self.runtime.resolver = SimpleNamespace(
+            require_agentic_view=lambda: SimpleNamespace(runtime_instructions=lambda: instructions))
+        engine = InboxNudges(self.db, SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows}))
+        backend = nudges.NudgeBackend(self.runtime, engine, self.probe, self.registry, self.arbiter, self.locks, opener=self.opener)
+        self.owner_row()
+        self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")
+        held = {AGENT}
+        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in held, replacing=lambda agent_id: False)
+        self.assertEqual(backend.step(self.profile()), "deferred")
+        self.assertEqual(self.delivered, [])
+        self.client.kill()                       # the conversation is closed, and another one opens
+        self.client = Sleeper(self)
+        with mock.patch("test_managed_chat_send.CONVERSATION", "99999999-0000-4000-8000-000000000009"):
+            self.bring_up()
+            held.clear()
+            self.assertEqual(backend.step(self.profile()), "submitted")
+            self.assertEqual([text.count("You have new inbox events.") for text in self.delivered], [1])
+            self.assertNotIn(backend.step(self.profile()), ("submitted", "deferred"))
+        self.assertEqual(len(self.delivered), 1)
 
     def test_the_inbox_status_calls_an_asleep_agent_asleep_and_an_off_one_offline(self):
         engine = SimpleNamespace(status=lambda agent_id, binding=None: {"state": "pending", "reason": "offline"})

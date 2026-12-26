@@ -29,10 +29,12 @@ from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
 from qorqut.browser.operations import AGENT_BROWSER_MANAGE, BROWSER_OPERATION, WEBSITE_SIGN_IN
 from qorqut.composition import public_ids as public_names
 from qorqut.errors import domain_error_from_agentic
+from qorqut.native_chat.references import MAX_MESSAGE_CHARS, InputError, normalize
+from qorqut.native_chat.user_input import NAME as SHOW_OPERATION
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
-from . import batches, mcp_outcomes, mcp_presentation, mcp_reads
+from . import batches, lean, mcp_outcomes, mcp_presentation, mcp_reads
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +131,12 @@ OPTION_SCHEMAS = {
 REASON_SCHEMA = {"type": "string", "minLength": 1, "maxLength": REASON_LIMIT,
                  "description": "For the owner's card: why now, and what it answers. One or two sentences; not part of what is "
                                 "carried out."}
+# The operation that raises a card itself; every other one raises its card when its call waits for the owner.
+CARD_OPERATION = "signoffs_input_create"
+# Offered with those cards to a caller who may use ``request_user_input``, and taken from the call by ``split_chat_message``.
+LINES_KEPT = 1000
+CHAT_MESSAGE_SCHEMA = {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE_CHARS,
+                       "description": "Your chat line: the owner sees it in Chat with this call's card under it."}
 # The options that name a record: which one is a public id and which is an internal id is decided by the resolver.
 OPTION_IDS = ("project_id", "review_project_id", "supersedes_signoff_id")
 
@@ -165,6 +173,20 @@ def split_reason(descriptor, arguments):
             or "reason" in descriptor.input_schema.get("properties", {})):
         return arguments, None
     return {key: value for key, value in arguments.items() if key != "reason"}, arguments.get("reason") or ""
+
+
+def split_chat_message(descriptor, arguments):
+    """The arguments without the ``chat_message`` shown with the card this call raises, and that text (``None`` when none was
+    given). It is no part of the call, so it is checked here: no card is raised for a text Chat would refuse."""
+    if (not isinstance(arguments, dict) or "chat_message" not in arguments
+            or not (descriptor.supports_signoff or descriptor.name == CARD_OPERATION)
+            or "chat_message" in descriptor.input_schema.get("properties", {})):       # the operation's own argument
+        return arguments, None
+    try:
+        message = normalize(arguments["chat_message"])["message"]
+    except InputError as error:
+        raise DomainError("validation_error", f"chat_message: {error}") from None
+    return {key: value for key, value in arguments.items() if key != "chat_message"}, message
 
 
 def own_project(descriptor):
@@ -324,9 +346,20 @@ async def validation_hint(value, operation, *, read_instructions):
         return value
 
 
-def tool_schema(registry, name, *, asks_owner=False):
+def shows_cards(application, context, uow):
+    """Whether this caller may use ``request_user_input``, as its tool list says."""
+    try:
+        application.authorize(replace(context, project_id=None, review_project_id=None),
+                              application.registry.get(SHOW_OPERATION), (), uow, namespace="global")
+        return True
+    except (DomainError, KeyError):
+        return False
+
+
+def tool_schema(registry, name, *, asks_owner=False, shows_cards=False):
     """The tool's input as its caller sees it. ``asks_owner``: this caller's calls wait for the owner's approval, so they say
-    why, in the operation's own ``rationale`` or in ``reason``."""
+    why, in the operation's own ``rationale`` or in ``reason``. ``shows_cards``: this caller may use ``request_user_input``, so
+    a call that raises a card can show it in Chat."""
     descriptor = registry.get(name)
     schema = plain(descriptor.input_schema)
     if descriptor.transport_only:
@@ -359,6 +392,8 @@ def tool_schema(registry, name, *, asks_owner=False):
         else:
             schema["properties"].setdefault("reason", REASON_SCHEMA)
             required.add("reason")
+    if shows_cards and (asks_owner or descriptor.name == CARD_OPERATION):
+        schema["properties"].setdefault("chat_message", CHAT_MESSAGE_SCHEMA)
     if descriptor.name == "project_archive":
         # Archive guards the exact project revision before staging its owner approval.
         # Make that requirement visible at discovery rather than asking an agent to guess.
@@ -388,6 +423,10 @@ def tool_schema(registry, name, *, asks_owner=False):
 # Only the configured Ordubashy, in person, may relay another speaker's words (``discussion.threads.attribution`` refuses
 # anyone else), so the relay parameter is left out of every other caller's tool definitions.
 RELAY_PARAMETER = "relay"
+# Ordubashy's conversations regularly reach the limit, so its client keeps the handoff tool loaded (Claude Code's own mark):
+# filing then needs no request to load it first. Any other agent would carry the description for nothing.
+HANDOFF = "compaction_handoff_file"
+ALWAYS_LOADED = {"anthropic/alwaysLoad": True}
 
 
 def without_relay(schema):
@@ -657,6 +696,7 @@ class MCPTransport:
         self.runtime, self.authentication, self.origins = runtime, authentication, origins
         self.caller = caller or RegisteredAgentCaller(runtime, authentication)
         self.read_revalidation = mcp_reads.ReadRevalidation()
+        self._lines = {}        # the cards whose chat line is taken, oldest first (``_show_card``)
         self._discovery_lock = threading.Lock()
         self._discovery_sequence = 0
         self._discovery_generation_sequence = 0
@@ -694,7 +734,7 @@ class MCPTransport:
                     value = OperationResult.failure(DomainError("internal_error", "The batch failed; use its correlation ID for diagnosis"), request_id=request_id).to_dict()
             else:
                 value = await self._single_result(name, arguments)
-            wire = mcp_presentation.finalize(value)
+            wire = whole = mcp_presentation.finalize(value)
             receipts_only = name == BATCH_NAME and isinstance(arguments, dict) and arguments.get("result_detail") == "receipts"
             if name == BATCH_NAME:
                 wire = mcp_outcomes.batch_index(wire, receipts=receipts_only)
@@ -707,6 +747,8 @@ class MCPTransport:
                 # The text (not the raw wire object) has already stripped private image data.
                 structured = json.loads(blocks[0].text)
                 blocks[0].text = mcp_outcomes.compact_error(structured)
+            if name == BATCH_NAME:
+                blocks[0].text = mcp_outcomes.name_lost_lines(whole, blocks[0].text)
             return types.CallToolResult(content=blocks, structuredContent=structured, isError=value["status"] == "error")
 
         # The SDK resolves every called tool in one definition cache shared by all callers of this server and, on a
@@ -744,6 +786,7 @@ class MCPTransport:
                         self._discovery_generation = generation if frozen else None
                         self._discovery_definitions.clear()
             relays = self._may_relay(actor)
+            shows_cards = any(row["available"] and row["canonical_operation"] == SHOW_OPERATION for row in inventory)
             tools = []
             for row in inventory:
                 if not row["available"]:
@@ -755,7 +798,7 @@ class MCPTransport:
                     skill = covering[0] if covering else None
                     asks_owner = descriptor.supports_signoff and "signoff" in (
                         row["effective_mode"], *row.get("scope_modes", {}).values())
-                    key = (name, skill, relays, asks_owner)
+                    key = (name, skill, relays, asks_owner, shows_cards)
                     with self._discovery_lock:
                         definition = (self._discovery_definitions.get(key)
                             if frozen and current_generation() else None)
@@ -765,13 +808,14 @@ class MCPTransport:
                         if skill:
                             description = (f"Read the {skill} skill first in this conversation; "
                                            f"the call is refused until you do. " + description)
-                        shown = tool_schema(registry, name, asks_owner=asks_owner)
+                        shown = tool_schema(registry, name, asks_owner=asks_owner, shows_cards=shows_cards)
                         if not relays:
                             shown = without_relay(shown)
                         definition = types.Tool(name=name,
                             description=description,
                             inputSchema=instructions.metadata(shown),
-                            annotations=tool_annotations(descriptor))
+                            annotations=tool_annotations(descriptor),
+                            _meta=ALWAYS_LOADED if relays and descriptor.name == HANDOFF else None)
                         with self._discovery_lock:
                             if frozen and current_generation():
                                 definition = self._discovery_definitions.setdefault(key, definition)
@@ -847,7 +891,10 @@ class MCPTransport:
                 value = mcp_outcomes.browser_command(value)
             if not deliver_context:
                 value = mcp_outcomes.receipt_result(value, operation=timing["operation"])
-            value = self._bounded(name, value, request_id)
+            lean_call = self._lean_call(timing["operation"], arguments, actor)
+            if lean_call:
+                value = lean.shape(lean_call, value)
+            value = mcp_outcomes.whole_line(value, self._bounded(name, value, request_id), card=timing["operation"] != SHOW_OPERATION)
             if inbox_delivery:
                 try:
                     await anyio.to_thread.run_sync(inbox_delivery.record, agent, conversation, value)
@@ -860,6 +907,17 @@ class MCPTransport:
             return value
         finally:
             _log_slow_tool(timing, request_id, started)
+
+    def _lean_call(self, operation, arguments, actor):
+        """This call as ``lean`` needs it; ``None`` for a caller that is not an agent, or a call that never got that far."""
+        if not isinstance(self.caller, RegisteredAgentCaller) or operation == "unknown" or not isinstance(arguments, dict):
+            return None
+        try:
+            request = self.server.request_context
+            return lean.Call(self.runtime, (actor or self._request_actor(authority=False)).principal.id,
+                             conversation_id(request.request.headers, request.meta), operation, arguments)
+        except Exception:  # noqa: BLE001 - the answer goes out as it is
+            return None
 
     def _public_names(self, name, value, request_id):
         return named_result(getattr(self.runtime, "database", None), name, value, request_id)
@@ -959,6 +1017,8 @@ class MCPTransport:
             domain_fields = (descriptor.input_schema.get("properties", {}) if descriptor.scope_kinds == {"global"}
                              else ("project_id",) if own_project(descriptor) else ())
             arguments, reason = split_reason(descriptor, arguments)
+            arguments, chat_message = split_chat_message(descriptor, arguments)
+            called_at = self.runtime.application.signoffs.clock() if chat_message is not None else None
             args, options = split_options(arguments, domain_fields=domain_fields, resolve=self._option_record)
             options = replace(options, reason=reason)
             self.caller.validate_options(actor, canonical_name, options)
@@ -1116,6 +1176,8 @@ class MCPTransport:
                     presented = self._omit_write_timeline(presented, canonical_name, args, result)
             if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
                 presented = await self._stale_check_hint(presented, context, request_id)
+            if chat_message is not None and result.status != "error":
+                presented = await self._show_card(presented, result, chat_message, called_at, actor, request_id)
             return await self._recoverable(presented, known_operation, name, renamed, context)
         except DomainError as exc:
             if result is None:
@@ -1158,9 +1220,9 @@ class MCPTransport:
             "read_with": "tasks_get with timeline_detail=normal; timeline_get reads the affected item, including a Project source"}}}
 
     async def _write_timeline(self, presented, name, args, context, result, actor, request_id):
-        """The timelines above what a write names ride with its result, as with ``tasks_get``: the Task a Task write
-        created or changed, or the Task or Project a card waits on. Agent callers only, once per conversation, and best
-        effort after commit: a failure is logged and the result is returned as it was."""
+        """What the timelines above a write hold that this conversation has not been told, or not as it is now: those of the
+        Task a Task write created or changed, or of the Task or Project a card waits on. Nothing new, nothing sent. Agent
+        callers only, and best effort after commit: a failure is logged and the result is returned as it was."""
         try:
             delivery = getattr(self.runtime, "timeline_delivery", None)
             if not delivery or not isinstance(presented.get("data"), dict):
@@ -1181,7 +1243,7 @@ class MCPTransport:
                     if task is None:
                         return presented
                 context = written_task(context, args, result)[0]
-                chain = await anyio.to_thread.run_sync(delivery.chain, agent, conversation, dict(task), context)
+                chain = await anyio.to_thread.run_sync(delivery.chain, agent, conversation, dict(task), context, True)
             if chain:
                 presented = {**presented, "data": {**presented["data"], "timeline": chain}}
         except Exception:
@@ -1208,6 +1270,48 @@ class MCPTransport:
             return presented
         return {**presented, "data": {**data, "check_stale": line}}
 
+    async def _show_card(self, presented, result, message, called_at, actor, request_id):
+        """The result with ``message`` shown in Chat over the card this call raised: ``request_user_input`` itself is called
+        with that card, and the ``user_input`` it returns is what Chat reads. A card from before the call (the same key, or
+        the same request again) had its line then. A line that is not shown is a warning: the call has succeeded."""
+        card = result.signoff or (result.data.get("signoff") if isinstance(result.data, Mapping) else None)
+        try:
+            if not isinstance(card, Mapping) or not card.get("id"):
+                missed = "this call raised no card."
+            elif await anyio.to_thread.run_sync(self._card_created, card["id"]) < called_at or not self._takes_line(card["id"]):
+                missed = "this card already existed. If the owner has not seen it, show it with request_user_input."
+            else:
+                shown = await self._single_result_timed(SHOW_OPERATION, {
+                    "message": message, "references": [{"type": "signoff", "id": card["id"]}]}, actor, request_id, {})
+                if shown["status"] == "ok":
+                    # Chat reads JSON, never the YAML of text detail.
+                    return {**presented, **({"response_detail": "compact"} if presented.get("response_detail") == "text" else {}),
+                            "data": {**(presented.get("data") or {}), "user_input": shown["data"]["user_input"],
+                                     "next": shown["data"]["next"]}}
+                missed = f"{shown['error']['message']} The card exists; show it with request_user_input."
+        except Exception:
+            logger.exception("The card's chat line could not be shown: %s", request_id)
+            missed = "an internal error. The card exists; show it with request_user_input."
+        return {**presented, "warnings": [*presented.get("warnings", []), "chat_message was not shown: " + missed]}
+
+    def _takes_line(self, signoff_id):
+        """Whether this call is the one that shows the card: of two equal calls made at once, both raised it after they began."""
+        if self._lines.setdefault(signoff_id, taken := object()) is not taken:
+            return False
+        while len(self._lines) > LINES_KEPT:
+            self._lines.pop(next(iter(self._lines)))
+        return True
+
+    def _card_created(self, signoff_id):
+        with self.runtime.database.read() as uow:
+            return uow.connection.execute("SELECT created_at FROM signoffs WHERE id=?", (signoff_id,)).fetchone()[0]
+
+    def _shows_cards(self, context):
+        if context is None:
+            return False
+        with self.runtime.application.database.read() as uow:
+            return shows_cards(self.runtime.application, context, uow)
+
     def _asks_owner(self, context, name):
         """Whether this caller's calls of the tool wait for the owner's approval, as its tool list says."""
         application, descriptor = self.runtime.application, self.runtime.registry.get(name)
@@ -1228,7 +1332,8 @@ class MCPTransport:
         if operation is not None:
             # ``name`` is the tool as it was called, so an alias is described with its own fixed bindings.
             value = await anyio.to_thread.run_sync(argument_guidance, value, lambda: tool_schema(
-                self.runtime.registry, name, asks_owner=self._asks_owner(context, name)))
+                self.runtime.registry, name, asks_owner=self._asks_owner(context, name),
+                shows_cards=self._shows_cards(context)))
         return await validation_hint(value, operation,
             read_instructions=lambda: self.runtime.resolver.require_agentic_view().runtime_instructions())
 

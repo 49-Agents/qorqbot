@@ -2,11 +2,16 @@
 
 A Task read through the agent tools carries the state of each Project level (the root Project down to the Task's own
 Project, for a Task in a subproject), each parent Task and the Task itself. A level
-this conversation already received at the same revision is replaced by one line that says since when. The record
+this conversation already received at the same revision is replaced by one line that says since when. A write carries only
+the levels this conversation does not hold as they are now, and nothing when it holds them all. The record
 (``timeline_deliveries``) is kept per agent and conversation; only a new context (startup, clear, compact, fork) empties
 it, while a recovering session or resume is the same conversation and keeps its record. A conversation that cannot be
 identified gets every level in full and nothing is recorded. Global has no timeline, so nothing of it is sent: not with a
 Task read and not in the start-up briefing.
+
+A start text can hold the goal and decisions of Projects, but not their facts, progress or questions. What it told is a
+record of its own (``STARTED``) beside a whole level's: the first read of such a Project sends the rest and points to the
+start text for the goal and decisions, unless one of them was filed or removed since.
 """
 from __future__ import annotations
 
@@ -24,6 +29,9 @@ from qorqut.domains.timeline import Timeline
 MAX_DEPTH = 50
 RESET_EVENTS = frozenset({"startup", "clear", "compact", "fork"})
 RETENTION = timedelta(days=30)
+# The ``project_id`` of a record that says "the start text held this Project's goal and decisions". A whole level's record
+# carries the Project's own id there.
+STARTED = "start"
 logger = logging.getLogger(__name__)
 
 
@@ -34,22 +42,23 @@ class TimelineDelivery:
 
     def start(self, agent_id, conversation_id, event, last_effective_config_id):
         """The conversation's start hook reported ``event``. Only a new context (startup, clear, compact, fork) empties the
-        record; a resume, an ordinary prompt, or a recovering session is the same conversation and keeps its record. A reset
+        record; a resume, an ordinary prompt, or a recovering session is the same conversation and keeps its record. What the
+        start text told stays through a startup: its record can be written before this hook is heard. A reset
         also drops the agent's rows older than 30 days, so conversations that never come back do not leave their record behind
         for good."""
         if event in RESET_EVENTS:
-            self.reset(agent_id, conversation_id)
+            self.reset(agent_id, conversation_id, keep_started=event == "startup")
             cutoff = (datetime.fromisoformat(timestamp().replace("Z", "+00:00")) - RETENTION).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             with self.database.transaction() as uow:
                 Application.ensure_writes_open(uow)
                 uow.connection.execute("DELETE FROM timeline_deliveries WHERE agent_id=? AND delivered_at<?", (agent_id, cutoff))
                 uow.connection.execute("DELETE FROM inbox_conversation_deliveries WHERE agent_id=? AND delivered_at<?", (agent_id, cutoff))
 
-    def reset(self, agent_id, conversation_id):
+    def reset(self, agent_id, conversation_id, *, keep_started=False):
         with self.database.transaction() as uow:
             Application.ensure_writes_open(uow)
-            uow.connection.execute("DELETE FROM timeline_deliveries WHERE agent_id=? AND conversation_id=?",
-                                   (agent_id, conversation_id))
+            uow.connection.execute("DELETE FROM timeline_deliveries WHERE agent_id=? AND conversation_id=? AND NOT (? AND project_id=?)",
+                                   (agent_id, conversation_id, keep_started, STARTED))
             uow.connection.execute("DELETE FROM inbox_conversation_deliveries WHERE agent_id=? AND conversation_id=?",
                                    (agent_id, conversation_id))
 
@@ -87,16 +96,27 @@ class TimelineDelivery:
         revision = held["revision"]
         if revision == 0:
             return timeline_state.heading(held, title), None
-        row = connection.execute(
-            "SELECT revision, delivered_at FROM timeline_deliveries WHERE agent_id=? AND conversation_id=? AND item_type=? "
-            "AND item_id=? AND project_id=?", (agent, conversation, item["type"], item["id"], item["project_id"] or "")
-        ).fetchone() if conversation else None
+
+        def recorded(project):
+            return connection.execute(
+                "SELECT revision, delivered_at FROM timeline_deliveries WHERE agent_id=? AND conversation_id=? AND item_type=? "
+                "AND item_id=? AND project_id=?", (agent, conversation, item["type"], item["id"], project)
+            ).fetchone() if conversation else None
+        row = recorded(item["project_id"] or "")
         if row is not None and row["revision"] == revision:
             return (f'{timeline_state.heading(held, title)}: unchanged since {row["delivered_at"][11:16]}; '
                     "timeline_get reads it again"), None
         if timeline_state.empty(held):
             # Everything filed here was removed: say so, or the conversation keeps believing what it was told before.
             return f"{timeline_state.heading(held, title)} — nothing holds now (revision {revision})", revision
+        started = recorded(STARTED) if row is None and item["type"] == "project" else None
+        if started is not None and not any(entry["kind"] in ("goal", "decision") and entry["sequence"] > started["revision"]
+                                           for entry in timeline_state.entry_rows(connection, item)):
+            held = {**held, "goal": None, "decisions": []}
+            if timeline_state.empty(held):
+                return f"{timeline_state.heading(held, title)}: as your start text says; timeline_get reads it again", None
+            return (timeline_state.render(held, title, public=Timeline.state_names(uow, held))
+                    + "\nGoal and decisions: as your start text says"), revision
         # An agent ID alone cannot distinguish a direct call from a delegation.
         briefs = timeline.visible_briefs(ctx, item, uow) if timeline and ctx and item["type"] == "task" else []
         further = Timeline.further_reading(item, uow, briefs=briefs)
@@ -115,20 +135,28 @@ class TimelineDelivery:
                     "DO UPDATE SET revision=excluded.revision, delivered_at=excluded.delivered_at",
                     (agent, conversation, item["type"], item["id"], item["project_id"] or "", revision, now))
 
-    def build(self, agent, conversation, task, *, ctx=None):
+    def started(self, agent, conversation, projects):
+        """The start text of ``conversation`` held the goal and decisions of ``projects``: ``{project id: revision}``."""
+        self.record(agent, conversation, [({"type": "project", "id": project, "project_id": STARTED}, revision)
+                                          for project, revision in projects.items()])
+
+    def build(self, agent, conversation, task, *, ctx=None, news=False):
         """``(lines, sent)``: the text of each level above and including ``task`` and the ``(item, revision)`` pairs sent in
         full, which are what a record must hold. Reads only."""
-        return self.build_levels(agent, conversation, lambda uow: self.levels(task, uow), ctx=ctx)
+        return self.build_levels(agent, conversation, lambda uow: self.levels(task, uow), ctx=ctx, news=news)
 
-    def build_levels(self, agent, conversation, levels, *, ctx=None):
-        """``build`` for any ``levels(uow)``: the Task's chain, or the levels of a Project alone."""
+    def build_levels(self, agent, conversation, levels, *, ctx=None, news=False):
+        """``build`` for any ``levels(uow)``: the Task's chain, or the levels of a Project alone. With ``news``, only the
+        levels this conversation does not hold as they are now."""
         sent, lines = [], []
         with self.database.read() as uow:
             for item, title in levels(uow):
                 text, revision = self.level(uow, agent, conversation, item, title, timeline=self.timeline, ctx=ctx)
-                lines.append(text)
                 if revision is not None:
                     sent.append((item, revision))
+                elif news:
+                    continue
+                lines.append(text)
         return lines, sent
 
     def deliver(self, agent, conversation, lines, sent):
@@ -140,20 +168,21 @@ class TimelineDelivery:
             logger.exception("Timeline delivery record failed for agent %s", agent)
         return "\n\n".join(lines)
 
-    def chain(self, agent, conversation, task, ctx=None):
-        """The text of the levels above and including ``task`` (a Task read's ``{id, project_id, parent_id, title}``)."""
-        lines, sent = self.build(agent, conversation, task, ctx=ctx)
+    def chain(self, agent, conversation, task, ctx=None, news=False):
+        """The text of the levels above and including ``task`` (a Task read's ``{id, project_id, parent_id, title}``); for a
+        write (``news``) of the levels this conversation does not hold as they are now, empty when it holds them all."""
+        lines, sent = self.build(agent, conversation, task, ctx=ctx, news=news)
         return self.deliver(agent, conversation, lines, sent)
 
     def project_chain(self, agent, conversation, project_id, ctx=None):
-        """The text of the Project levels from the root down to ``project_id``, with the same record and "unchanged since"
-        lines as a Task's chain. Empty text for Global, which has no timeline."""
+        """What a write on a Project carries: the Project levels from the root down to ``project_id`` that this conversation
+        does not hold as they are now. Empty text for Global, which has no timeline."""
         lines, sent = self.build_levels(agent, conversation,
-                                        lambda uow: self.project_levels(uow.connection, project_id), ctx=ctx)
+                                        lambda uow: self.project_levels(uow.connection, project_id), ctx=ctx, news=True)
         return self.deliver(agent, conversation, lines, sent)
 
     def source_chain(self, agent, conversation, source, ctx=None):
-        """The chain for what a write names as its source: a Task (its chain) or a Project (its levels). The source arrives
+        """What a write carries for the source it names: a Task (its chain) or a Project (its levels). The source arrives
         as the agent wrote it, possibly by public id, so it is resolved to the stored record first. ``None`` for any other
         source, or one that cannot be found."""
         kind = source.get("type")
@@ -172,7 +201,7 @@ class TimelineDelivery:
                 if task is None:
                     return None
         return self.project_chain(agent, conversation, identity, ctx=ctx) if kind == "project" else self.chain(
-            agent, conversation, task, ctx=ctx)
+            agent, conversation, task, ctx=ctx, news=True)
 
     @staticmethod
     def stored(connection, value):

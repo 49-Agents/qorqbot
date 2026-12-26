@@ -14,6 +14,7 @@ import re
 
 import yaml
 
+from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut.signoffs.execution import shown_state
 from qorqut_operations.contracts import DomainError
 
@@ -28,7 +29,8 @@ SIGNOFF_COMPLETION_WRITES = frozenset({
 RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "inbox_resolve"})
 INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_activity_list",
     "agents_messages_list", "agents_message_recipients", "tables_rows_list",
-    "tasks_get", "tasks_notes_list", "operations_describe"})
+    "tasks_get", "tasks_notes_list", "tasks_thread_get", "operations_describe",
+    "schedules_list", "schedules_get", "sessions_list", "sessions_get"})
 # Already-lean reads gain default elision and the full-detail escape hatch only.
 ELIDE_ONLY_READS = frozenset({"tasks_overview", "assignees_list", "tables_list"})
 # Reads and two writes whose whole answer is too much for the next step: the account's capability view, the conversation's
@@ -56,7 +58,7 @@ ELIDE_PRESERVED_KEYS = frozenset({
     # defaults by recursive presentation elision.
     "attention", "attribution", "body", "cells", "content", "custom_fields", "data_json",
     "deferred_until",
-    "metadata", "notes", "payload", "reason", "references", "requested_response", "source",
+    "metadata", "notes", "output", "payload", "reason", "references", "requested_response", "source",
     "summary", "values",
 })
 CONFIG_DETAIL_SCHEMA = {"enum": ["compact", "summary", "context", "full"], "default": "compact",
@@ -142,8 +144,15 @@ ACTIVITY_SESSION_FIELDS = ("session_id", "runtime", "state", "last_seen_at", "wo
     "items", "item_keys", "items_complete", "items_replacement_safe", "checkpoint", "inbox_owner", "work_stale")
 RECIPIENT_FIELDS = ("agent_id", "name", "role_id", "project_id", "project_slug", "group")
 TABLE_ROW_FIELDS = ("id", "position", "revision", "cells")
-TASK_NOTE_FIELDS = ("id", "body", "created_by_name", "author_id", "recorder_id", "recorder_name", "attribution", "created_at", "refs",
-                    "audience")
+# A table read of more rows than this is looked through: its long cells show their start.
+TABLE_WHOLE_ROWS, TABLE_CELL_TEXT = 10, 120
+TABLE_INDEX_FIELDS = ("id", "project_id", "title", "description", "table_kind", "revision", "row_count", "archived", "updated_at")
+# How much of a long text a list row shows.
+ROW_TEXT = 200
+SCHEDULE_ROW_FIELDS = ("id", "revision", "name", "kind", "when", "status", "paused_reason", "next_at", "project_id")
+SCHEDULE_ROUTINE_FIELDS = ("program", "why", "available", "unavailable_reason")
+SCHEDULE_REMINDER_FIELDS = ("recipient_id", "state", "occurrence_id", "time_critical", "notification_delivery")
+TASK_NOTE_FIELDS = ("id", "body", "created_by_name", "author_id", "recorder_id", "recorder_name", "created_at")
 # A capability view names the account, what it advertises and the two lists the mail operations take ids from: each folder by
 # its id, name and role (counts the engine already reports, and only those), each sending identity by its id, address and name.
 # Folder rights, parents and ordering and an identity's reply-to and bcc are read through the folder and identity lists.
@@ -165,11 +174,16 @@ TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title",
 TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
     "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
 TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
+# What the caller of an outcome report just sent, and what the outcome already said before it.
+TASK_REPORT_KNOWN = frozenset({"task_id", "description", "source_ref", "evidence_key", "evidence_requirement", "next_actor_name",
+    "created_at", "created_by", "updated_at", "evidence_recorded_by", "last_event_id"})
 TASK_OUTCOME_FIELDS = ("id", "revision", "description", "evidence_key", "evidence_requirement", "next_actor_id", "next_actor_name", "next_check_at",
     "state", "blocker")
 TASK_NEXT_STEP_LIMIT = 120
 TASK_CHILD_PREVIEW = 5
 TASK_NOTE_PREVIEW = 3
+# A handover note that goes on from the one before it says so where its text starts, on any of its lines.
+HANDOVER_GOES_ON = re.compile(r"^Handoff: (?:[^\n]*? is \w+\. )?(?:unchanged|same as|no change)\b", re.I | re.M)
 # Notes written by a person, or an agent relaying the owner's own words (discussion.threads.OWNER_RELAYS), are kept whole.
 OWNER_NOTE_KINDS = frozenset({"explicit_owner_statement", "owner_intent"})
 HOLDER_TASK_PREVIEW = 5
@@ -253,14 +267,50 @@ def task_note(value):
     """One Task note without a second spelling of the same author.
 
     The recorder is kept only when it differs from the author (an owner relay recorded by an agent); a note the author
-    recorded has one identity, so its recorder fields would repeat the author's.
+    recorded has one identity, so its recorder fields would repeat the author's. The attribution leaves out what the note
+    itself says, and is gone when that is all of it: the author wrote it. ``audience`` is there when it is not ``working``.
     """
     note = select(value, TASK_NOTE_FIELDS)
     if (note.get("recorder_id") == note.get("author_id")
             and note.get("recorder_name") == note.get("created_by_name")):
         note.pop("recorder_id", None)
         note.pop("recorder_name", None)
+    attribution = value.get("attribution")
+    if isinstance(attribution, dict):
+        said = {"owner_id": value.get("author_id"), "statement_text": value.get("body"), "audience": value.get("audience")}
+        attribution = {key: item for key, item in attribution.items() if key not in said or item != said[key]}
+    if attribution and attribution != {"kind": "self"}:
+        note["attribution"] = attribution
+    if value.get("refs"):
+        note["refs"] = value["refs"]
+    if value.get("audience") not in (None, "working"):
+        note["audience"] = value["audience"]
     return note
+
+
+def thread_entry(value):
+    """One entry of a Task's thread: a note, or what the system recorded, with the change it recorded."""
+    entry = task_note(value)
+    if value.get("kind") == "system":
+        entry.update(select(value, ("kind", "change")))
+    if value.get("summary"):
+        entry["summary"] = value["summary"]
+    return entry
+
+
+def current_notes(notes, handovers):
+    """``(notes, count)``: the notes without older handover notes, and how many those are. ``handovers`` are the ids of the
+    handover notes. Of each author the newest stays, and the newest before it that says more than that the work goes on: a
+    detail is often only in that one."""
+    written = {}
+    for note in sorted((note for note in notes if isinstance(note, dict) and note.get("id") in handovers),
+                       key=lambda note: (note["created_at"], note["id"]), reverse=True):
+        written.setdefault(note["author_id"], []).append(note)
+    older = set()
+    for _newest, *rest in written.values():
+        before = next((note for note in rest if not HANDOVER_GOES_ON.search(note["body"])), None)
+        older.update(note["id"] for note in rest if note is not before)
+    return [note for note in notes if not (isinstance(note, dict) and note.get("id") in older)], len(older)
 
 
 def owner_note(value):
@@ -270,18 +320,22 @@ def owner_note(value):
             or (isinstance(attribution, dict) and attribution.get("kind") in OWNER_NOTE_KINDS))
 
 
-def _task_notes(task):
-    """The newest notes plus every other returned note that holds the owner's words, verbatim; the rest is counted."""
+def _task_notes(task, handovers):
+    """The newest notes, each author's current handover notes and every other returned note that holds the owner's words,
+    verbatim; the rest is counted. A Task read returns its notes newest first."""
     notes = task.get("notes")
     if not isinstance(notes, list):
         return {}
-    shown = [note for index, note in enumerate(notes)
-             if index >= len(notes) - TASK_NOTE_PREVIEW or (isinstance(note, dict) and owner_note(note))]
+    current, older = current_notes(notes, handovers)
+    shown = [note for index, note in enumerate(current)
+             if index < TASK_NOTE_PREVIEW or (isinstance(note, dict) and (note.get("id") in handovers or owner_note(note)))]
     result = {"notes": [task_note(note) if isinstance(note, dict) else note for note in shown]}
+    if older:
+        result["older_handover_notes"] = older
+    if len(shown) < len(current):
+        result["notes_omitted"] = len(current) - len(shown)
     if len(shown) < len(notes):
-        result["notes_omitted"] = len(notes) - len(shown)
-        result["notes_omitted_read"] = ('response_detail="full" returns every note this read returned; '
-                                        'tasks_notes_list(task_id=<this Task\'s id>) pages older notes')
+        result["notes_omitted_read"] = "response_detail=full returns them; tasks_notes_list pages older notes"
     return result
 
 
@@ -290,12 +344,13 @@ def _task_children(task):
     children = task.get("children")
     if not isinstance(children, list) or not children:
         return {}
-    result = {"children": children[:TASK_CHILD_PREVIEW], "children_count": len(children),
-              "children_read": "tasks_list(parent_id=<this Task's id>, include_closed=true) lists every child"}
+    result = {"children": children[:TASK_CHILD_PREVIEW], "children_count": len(children)}
     if task.get("children_has_more"):
         result["children_has_more"] = True
     if len(children) > TASK_CHILD_PREVIEW:
         result["children_omitted"] = len(children) - TASK_CHILD_PREVIEW
+    if len(result) > 2:
+        result["children_read"] = "tasks_list(parent_id=<this Task's id>, include_closed=true) lists every child"
     return result
 
 
@@ -306,23 +361,52 @@ def _task_outcomes(task, *, include_settled=False):
     return {"outcomes": outstanding} if outstanding else {}
 
 
-def task_decision(value, *, include_settled=False):
+def _task_person(value):
+    person = select(value, TASK_PERSON_FIELDS)
+    if str(person.get("name")).casefold() == str(person.get("display_name")).casefold():
+        person.pop("name", None)
+    return person
+
+
+def _said_once(task):
+    """Drop what another field of the same Task says. People are named once, in ``workers`` or ``assignees``; elsewhere
+    their id stands for them."""
+    def listed(key):
+        return {row.get("id") for row in task.get(key) or () if isinstance(row, dict)}
+    if task.get("assignee_ids") and set(task["assignee_ids"]) <= listed("workers"):
+        task.pop("assignees", None)
+    for ids, rows in (("assignee_ids", "assignees"), ("worker_ids", "workers"), ("blocked_by", "blockers")):
+        if set(task.get(ids) or ()) <= listed(rows):
+            task.pop(ids, None)
+    if task.get("work_status") == task.get("status"):
+        task.pop("work_status", None)
+    if task.get("parent"):
+        task.pop("parent_id", None)
+    named = listed("workers") | listed("assignees")
+    if task.get("created_by") in named:
+        task.pop("created_by_name", None)
+    for outcome in task.get("outcomes") or ():
+        if outcome.get("next_actor_id") in named:
+            outcome.pop("next_actor_name", None)
+    return task
+
+
+def task_decision(value, arguments, handovers=()):
     """The decision view of one Task; full detail includes the other fields requested by the caller."""
     result = select(value, TASK_DECISION_FIELDS)
     for key in ("assignees", "workers"):
         if isinstance(result.get(key), list):
-            result[key] = [select(person, TASK_PERSON_FIELDS) if isinstance(person, dict) else person
-                           for person in result[key]]
+            result[key] = [_task_person(person) if isinstance(person, dict) else person for person in result[key]]
     result.update(_task_children(value))
-    result.update(_task_outcomes(value, include_settled=include_settled))
+    result.update(_task_outcomes(value, include_settled=arguments.get("include_settled_outcomes") is True))
     if value.get("outcomes_settled"):
-        result["outcomes_settled"] = value["outcomes_settled"]
-    result.update(_task_notes(value))
-    # ``associated`` is there only when the call asked for it.
-    for key in ("notes_next_cursor", "notes_hidden", "associated"):
+        result["outcomes_settled"] = value["outcomes_settled"]["count"]
+    result.update(_task_notes(value, handovers))
+    # ``associated`` is there only when the call asked for it, and a cursor only when it pages through the notes here.
+    for key in (("notes_next_cursor",) if arguments.get("notes_cursor") else ()) + ("notes_hidden", "associated"):
         if value.get(key) is not None:
             result[key] = value[key]
-    return result
+    return _said_once(result)
 
 
 def task_index(value):
@@ -1011,7 +1095,8 @@ def elide(value, *, preserved_keys=ELIDE_PRESERVED_KEYS):
         slimmed = {}
         for key, child in value.items():
             if key in preserved_keys:
-                slimmed[key] = child
+                if child is not None or key != "output":        # nothing was returned; what is in one stands as it is
+                    slimmed[key] = child
                 continue
             child = elide(child, preserved_keys=preserved_keys)
             if child is None or child == "" or (isinstance(child, (list, dict, tuple)) and not child):
@@ -1111,7 +1196,7 @@ def task_receipt(name, task, arguments):
         if task.get("workers"):
             receipt["workers"] = task["workers"]
     elif name == "tasks_outcome_report":
-        # Keep the reported item first, with all stored evidence, even if a huge sibling list hits the wire bound.
+        # Keep the reported item first, with what the report changed, even if a huge sibling list hits the wire bound.
         # With an older or unrecognized receipt, keep the whole Task rather than guess which outcome was changed.
         outcomes, identity = task.get("outcomes"), arguments.get("outcome_id")
         if not task.get("id") or not identity or not isinstance(outcomes, list):
@@ -1123,10 +1208,10 @@ def task_receipt(name, task, arguments):
             return task
         diagnostics = ("warning", "warnings", "error", "errors")
         receipt.update(select(task, ("title", "project_id", "blocked_by", "blockers", *diagnostics)))
-        receipt["outcomes"] = [changed] + [
+        sent = {"evidence_reference": arguments.get("reference"), "evidence_label": arguments.get("label")}
+        receipt["outcomes"] = [{key: item for key, item in changed.items()
+                                if key not in TASK_REPORT_KNOWN and (key not in sent or item != sent[key])}] + [
             select(row, ("id", "revision", "state", *diagnostics)) for row in outcomes if row is not changed]
-        receipt["next_read"] = {"operation": "tasks_get", "arguments": {
-            "task_id": task["id"], "response_detail": "full", "include_settled_outcomes": True}}
     elif name == "tasks_assign":
         receipt["assignees"] = task.get("assignees") or []
     if any(key in arguments for key in TASK_NOTE_ARGUMENTS):
@@ -1146,6 +1231,87 @@ def task_receipt(name, task, arguments):
             if task.get("children_has_more"):
                 receipt["children_has_more"] = True
     return receipt
+
+
+def row_text(value, limit=ROW_TEXT):
+    return bounded_text(value, limit)[0]
+
+
+def schedule_row(value):
+    """One schedule of a list: what it is, when it runs next, its state and the ids its tools take."""
+    row = select(value, SCHEDULE_ROW_FIELDS)
+    action, reminder = value.get("action"), value.get("reminder")
+    if isinstance(reminder, dict):
+        # A reminder is named by the start of its text, and its schedule's id is its reminder id.
+        row["name"] = row_text(reminder.get("text"))
+        row["reminder"] = {key: item for key, item in select(reminder, SCHEDULE_REMINDER_FIELDS).items() if item}
+        if isinstance(reminder.get("linked_item"), dict):
+            row["reminder"]["linked_item"] = select(reminder["linked_item"], ("type", "id"))
+        elif reminder.get("link_available") is False:
+            row["reminder"]["link_available"] = False
+    elif isinstance(action, dict):
+        row["action"] = {key: row_text(item) for key, item in action.items() if key != "title" or item != row.get("name")}
+    if isinstance(value.get("routine"), dict):
+        row["routine"] = select(value["routine"], SCHEDULE_ROUTINE_FIELDS)
+    if isinstance(value.get("approval"), dict):
+        row["approval"] = select(value["approval"], ("signoff_id",))
+    return row
+
+
+def schedule_firings(firings):
+    """Every firing with its outcome; what the session it started last said is given for the newest one."""
+    shown = []
+    for firing in firings:
+        firing = {key: item for key, item in firing.items() if key not in ("schedule_id", "wall_slot")}
+        session = firing.get("session")
+        if isinstance(session, dict):
+            if firing.get("produced_ref") == {"session_id": session.get("id")}:
+                firing.pop("produced_ref")
+            if shown:
+                firing["session"] = select(session, ("id", "state", "end_reason"))
+        shown.append(firing)
+    return shown
+
+
+def session_row(value):
+    """One session of its manager's list, without the manager's own id, and with the time it started only where that is not
+    the minute it was created."""
+    at_once = str(value.get("started_at"))[:16] == str(value.get("created_at"))[:16]
+    return {key: item for key, item in value.items() if key != "manager_id" and not (key == "started_at" and at_once)}
+
+
+def session_detail(value):
+    """One session: its record, its brief and its newest update whole, the older updates as kind and time with what they
+    delivered."""
+    session = session_row(value)
+    updates = session.get("updates")
+    if isinstance(updates, list) and updates:
+        session.pop("last_update", None)            # the newest update
+        session["updates"] = [{key: item for key, item in updates[0].items() if key != "session_id"}] + [
+            select(update, ("kind", "created_at", "output")) for update in updates[1:]]
+        if len(updates) > 1:
+            session["updates_read"] = "response_detail=full returns the text of the older ones"
+    return session
+
+
+def table_row(value):
+    """One table of a list, its columns as ``{id: name}``."""
+    row = select(value, TABLE_INDEX_FIELDS)
+    if isinstance(value.get("columns"), list):
+        row["columns"] = {column["id"]: column["name"] for column in value["columns"]}
+    return row
+
+
+def table_cells(rows):
+    """``(rows, count)``: the rows with every long text cell cut to its start, and how many cells that were."""
+    count, shown = 0, []
+    for row in rows:
+        if isinstance(row.get("cells"), dict):
+            cells = {key: bounded_text(item, TABLE_CELL_TEXT) for key, item in row["cells"].items()}
+            count += sum(cut for _, cut in cells.values())
+            row = {**row, "cells": {key: item for key, (item, _) in cells.items()}}
+        shown.append(row)
+    return shown, count
 
 
 def description(name):
@@ -1173,6 +1339,18 @@ def description(name):
         return instruction_text('mcp-presentation-compact-index-by-default-response-detail-summary')
     if name == "tasks_get":
         return instruction_text('mcp-presentation-decision-view-of-one-task-identity-revision')
+    if name == "schedules_list":
+        return (" Short rows, texts cut to their start. A reminder is named by its text; its id is also its reminder_id. "
+                "schedules_get returns one schedule whole.")
+    if name == "schedules_get":
+        return " Older firings give only the id and state of their session; response_detail=full returns its last update too."
+    if name == "sessions_get":
+        return " Older updates give only kind, time and output; response_detail=full returns their text."
+    if name == "tables_list":
+        return " Columns are {id: name}; tables_get returns their types and the rest."
+    if name == "tables_rows_list":
+        return (" With more than %d rows, text cells are cut to %d characters; ask for columns, narrow with equals or query, or "
+                "use response_detail=full to read them whole." % (TABLE_WHOLE_ROWS, TABLE_CELL_TEXT))
     if name == "tasks_overview":
         return instruction_text('mcp-presentation-holder-index-each-holder-s-counts-and-first')
     if name == "work_review_get":
@@ -1305,30 +1483,71 @@ def _session_bound(data):
                                 "there are; response_detail=full reads every session"}
 
 
+# What a conversation read repeats of the call, or says the same of every time.
+CONVERSATION_ECHO = ("query", "words", "by", "channels", "order", "nothing_matched", "chat_covered_from")
+
+
+def _minute(stamp):
+    """A stored UTC time to the minute, in a form every time argument takes back."""
+    return stamp[:16] + "Z" if isinstance(stamp, str) and stamp.endswith("Z") and len(stamp) > 17 else stamp
+
+
 def _followed_by(value):
-    """What was matched after one item: the reply, the first record change and the first outcomes, with how many there were;
-    the rest is read with conversation_history_get(id). What was not matched is left out, never shown as none."""
-    view = {name: value[name] for name in ("reply", "note") if value.get(name)}
+    """What was matched after one item: how the reply begins, the first record change and the first outcomes, with how many
+    there were when that is not all; the rest is read with conversation_history_get(id)."""
+    view = {}
+    if value.get("reply"):
+        view["reply"] = value["reply"]["preview"]
     records, outcomes = value.get("records") or [], value.get("outcomes") or []
     if records:
-        view.update(record_count=len(records) + value.get("more_records", 0), first_record=records[0])
+        first, count = records[0], len(records) + value.get("more_records", 0)
+        view["first_change"] = {**select(first["record"], ("type", "id", "project_id", "title")), "change": first["change"]}
+        if count > 1:
+            view["record_count"] = count
     if outcomes:
-        view.update(outcome_count=len(outcomes) + value.get("more_outcomes", 0), outcomes=outcomes[:FOLLOWED_OUTCOMES])
+        count = len(outcomes) + value.get("more_outcomes", 0)
+        view["outcomes"] = [{key: _minute(item) if key in ("at", "done_at") else item for key, item in line.items()}
+                            for line in outcomes[:FOLLOWED_OUTCOMES]]
+        if count > len(view["outcomes"]):
+            view["outcome_count"] = count
+    if value.get("note"):
+        view["note"] = value["note"]
     return view
 
 
+def _message_row(item):
+    """One message as an agent reads it: without what is empty, what most rows share and what its id or another field says."""
+    row = {**item, "at": _minute(item["at"])}
+    del row["channel"]              # the id begins with it
+    if row["by"] == "owner":
+        del row["by"]
+    if row.get("via") not in ("telegram", "broadcast"):
+        row.pop("via", None)
+    agent = row.pop("agent", None)
+    if agent and agent.get("role") != ORDUBASHY_ROLE:
+        row["agent"] = select(agent, ("id", "name"))
+    if row.get("source"):
+        row["source"] = {key: value for key, value in row["source"].items() if key != "project"}       # project_id names it
+    if not row.get("redacted"):
+        row.pop("redacted", None)
+    if not row.pop("truncated", False) and row.get("chars") == len(row.get("text") or row.get("excerpt") or ""):
+        del row["chars"]
+    followed = _followed_by(row.pop("followed_by", {}))
+    if followed:
+        row["followed_by"] = followed
+    return row
+
+
 def _conversation_view(data):
-    """Each item with the hit itself (text or excerpt) and its bounded followed_by; the ids stay as they are."""
-    items = []
-    for item in data["items"]:
-        if isinstance(item, dict) and isinstance(item.get("followed_by"), dict):
-            item = {**item, "followed_by": _followed_by(item["followed_by"])}
-        items.append(item)
-    data["items"] = items
-    if any(isinstance(item, dict) and isinstance(item.get("followed_by"), dict) for item in items):
-        data["followed_by_read"] = (f"bounded: the reply, the first record change and the first {FOLLOWED_OUTCOMES} outcomes of each "
-                                    "item; conversation_history_get(id) reads more. What is absent was not matched, which does not "
-                                    "show that it did not happen")
+    """The messages in short rows, and of the rest what the call itself does not say."""
+    data = {key: _minute(value) if key in ("since", "until") else value
+            for key, value in data.items() if key not in CONVERSATION_ECHO}
+    if "searched_from" in data:
+        del data["since"], data["until"]
+        if not data["more"]:
+            del data["more"]
+    data["items"] = [_message_row(item) for item in data["items"]]
+    data["gaps"] = [{key: value for key, value in gap.items() if key != "message"} for gap in data["gaps"]]
     return data
 
 
@@ -1432,9 +1651,6 @@ def _preserved_keys(name, detail):
         preserved.update({"error", "apply_result"})
     if name == "agents_activity_list":
         preserved.update({"items", "item_keys"})
-    if name == "conversation_history_search":
-        # The followed-by is already bounded; its nulls say something (no reply; a Global Task's null project_id).
-        preserved.add("followed_by")
     if detail == "summary" and name == "agents_activity_list":
         preserved.update({"items", "checkpoint_findings", "context", "reference", "scope"})
         preserved.update({"next_cursor", "next_offset", "has_more"})
@@ -1445,6 +1661,11 @@ def _preserved_keys(name, detail):
 
 
 def present(name, value, detail="compact", *, tool_names=None, sections=None, arguments=None):
+    handovers = ()
+    if name == "tasks_get" and isinstance(value.get("data"), dict) and "handover_notes" in value["data"]:
+        # Only this projection uses the list; every note it leaves in is shown as it is.
+        value = {**value, "data": dict(value["data"])}
+        handovers = frozenset(value["data"].pop("handover_notes"))
     if detail == "full":
         if name == "signoffs_get" and isinstance(value, dict) and value.get("status") == "ok":
             original = value.get("data")
@@ -1526,15 +1747,29 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         data = _timeline_receipt(data)
     elif name in {"agents_message_recipients"}:
         rows("items", RECIPIENT_FIELDS)
-    elif name == "tables_rows_list":
+    elif name == "tables_rows_list" and isinstance(data.get("items"), list):
         rows("items", TABLE_ROW_FIELDS)
-        rows("rows", TABLE_ROW_FIELDS)
+        if len(data["items"]) > TABLE_WHOLE_ROWS:
+            data["items"], cut = table_cells(data["items"])
+            if cut:
+                data["cells_cut"] = {"count": cut, "read": "equals or query for one row, or response_detail=full"}
+    elif name == "tables_list" and isinstance(data.get("items"), list):
+        data["items"] = [table_row(item) for item in data["items"]]
+        data["read"] = "tables_get returns one whole"
+    elif name == "schedules_list" and isinstance(data.get("schedules"), list):
+        data["schedules"] = [schedule_row(item) for item in data["schedules"]]
+        data["read"] = "schedules_get returns one whole"
+    elif name == "schedules_get" and isinstance(data.get("recent_firings"), list):
+        data["recent_firings"] = schedule_firings(data["recent_firings"])
+    elif name == "sessions_list" and isinstance(data.get("sessions"), list):
+        data["sessions"] = [session_row(item) for item in data["sessions"]]
+    elif name == "sessions_get" and isinstance(data.get("session"), dict):
+        data["session"] = session_detail(data["session"])
     elif name == "tasks_get" and isinstance(data.get("task"), dict):
-        data["task"] = task_decision(data["task"], include_settled=(arguments or {}).get("include_settled_outcomes") is True)
-    elif name == "tasks_notes_list":
-        for key in ("notes", "items"):
-            if isinstance(data.get(key), list):
-                data[key] = [task_note(note) if isinstance(note, dict) else note for note in data[key]]
+        data["task"] = task_decision(data["task"], arguments or {}, handovers)
+    elif name in {"tasks_notes_list", "tasks_thread_get"} and isinstance(data.get("notes"), list):
+        entry = thread_entry if name == "tasks_thread_get" else task_note
+        data["notes"] = [entry(note) if isinstance(note, dict) else note for note in data["notes"]]
     elif name == "tasks_overview" and data.get("view") == "holders" and isinstance(data.get("holders"), list):
         data = bounded_holders(data)
     elif name == "work_review_get":

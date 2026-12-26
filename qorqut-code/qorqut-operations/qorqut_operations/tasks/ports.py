@@ -9,7 +9,7 @@ called inside the same prepared plan and transaction as the Task write it belong
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -91,18 +91,29 @@ class Proof(Protocol):
                 not_before: str | None) -> Sequence[str]: ...
 
 
+class Handovers(Protocol):
+    """Which Task notes the host wrote for an agent whose conversation was handed over.
+
+    ``among(uow, notes)`` returns the ids of those among ``notes`` (as a thread read shows them). An agent's
+    ``tasks_get`` lists them in ``handover_notes`` beside the notes, so that the newest can be shown for all of them."""
+
+    def among(self, uow, notes: Sequence[Mapping[str, Any]]) -> Collection[str]: ...
+
+
 @dataclass(frozen=True)
 class TaskPorts:
     """All host knowledge of one ``TaskOperations``, built once by trusted assembly code.
 
-    ``boards`` and ``proof`` are optional: an assembly without work boards leaves the first out, and one without a proof
-    check leaves the second out, so ``tasks_update`` refuses ``evidence`` there."""
+    ``boards``, ``proof`` and ``handovers`` are optional: an assembly without work boards leaves the first out, one without
+    a proof check leaves the second out, so ``tasks_update`` refuses ``evidence`` there, and one whose agents file no
+    handovers leaves the third out."""
 
     assignees: AssigneeRules
     references: NoteReferences
     routing: Routing
     boards: Boards | None = None
     proof: Proof | None = None
+    handovers: Handovers | None = None
 
     def __post_init__(self):
         if self.boards is not None and not callable(getattr(self.boards, "workers_named", None)):
@@ -118,4 +129,4 @@ class TaskPorts:
             raise AssemblyError("The note reference port lists its reference types and its host-resolved types")
 
 
-__all__ = ["AssigneeRules", "Boards", "NoteReferences", "Proof", "Routing", "TaskPorts"]
+__all__ = ["AssigneeRules", "Boards", "Handovers", "NoteReferences", "Proof", "Routing", "TaskPorts"]

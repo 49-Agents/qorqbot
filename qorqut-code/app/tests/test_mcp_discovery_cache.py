@@ -75,6 +75,18 @@ class DiscoveryCacheTests(unittest.TestCase):
         self.assertIn('note', others[0].inputSchema['properties'])
         self.assertIn('relay', ordubashy[0].inputSchema['properties'])
 
+    def test_the_handoff_tool_is_kept_loaded_for_ordubashy_only(self):
+        self.registry.descriptor.name = mcp.HANDOFF
+        self.registry.get = lambda name: self.registry.descriptor
+        for relays, mark in ((True, {'anthropic/alwaysLoad': True}), (False, None), (True, {'anthropic/alwaysLoad': True})):
+            with patch.object(self.transport, '_may_relay', return_value=relays):
+                tool, = self.transport._discover_tools([row(aliases=())])
+            self.assertEqual(tool.model_dump(by_alias=True)['_meta'], mark)
+        self.registry.descriptor.name = 'sample'
+        with patch.object(self.transport, '_may_relay', return_value=True):
+            tool, = self.transport._discover_tools([{**row(aliases=()), 'canonical_operation': 'other'}])
+        self.assertIsNone(tool.meta)
+
     def test_a_reason_is_asked_only_of_the_caller_whose_call_waits_for_the_owner(self):
         self.registry.descriptor.supports_signoff = True
         listed = {mode: self.transport._discover_tools([{**row(aliases=()), 'effective_mode': mode}])[0].inputSchema

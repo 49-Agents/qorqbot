@@ -233,13 +233,26 @@ def listed(service, ctx, uow, *, after=0, limit=20):
     from that page alone, so paging ends."""
     older = unfinished(service, ctx, uow, through=after, cap=limit // 2) if after else []
     page = service.pending(ctx, uow, after=after, limit=limit - len(older))
-    items = older + page['items']
+    return {**page, 'items': shown(service, ctx, uow, older + page['items'])}
+
+
+def shown(service, ctx, uow, items):
+    """Page items as ``inbox_list`` shows them: with their intake fields and their public id."""
     public = event_names(uow, [item['id'] for item in items])
     for item in items:
         row = uow.connection.execute('SELECT * FROM inbox_events WHERE id=?', (item['id'],)).fetchone()
         add_row_fields(service, ctx, row, item, uow)
         item['id'] = public[item['id']]
-    return {**page, 'items': items}
+    return items
+
+
+def of_events(service, ctx, uow, events):
+    """What ``listed`` shows of exactly ``events``, in its order: those still pending for this agent and visible to it."""
+    rows = uow.connection.execute('SELECT e.* FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id '
+        'WHERE d.agent_id=? AND d.acknowledged_at IS NULL AND e.id IN (SELECT value FROM json_each(?)) ORDER BY e.id',
+        (ctx.principal_id, json.dumps(list(events)))).fetchall()
+    return shown(service, ctx, uow, [service.page_item(ctx, row, uow) for row in rows
+                                     if service.event_visible(ctx, row, uow)])
 
 
 def asks(found):

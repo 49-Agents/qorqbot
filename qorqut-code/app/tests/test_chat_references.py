@@ -53,7 +53,7 @@ class TabReferenceTest(unittest.TestCase):
         self.assertEqual(self.one({"type": "project", "id": PROJECT}), full)
         self.assertEqual(self.one(full[0]), full)
         for other in (AGENT, None):
-            self.assertIn("a stated project_id is that same UUID", self.refusal({"type": "project", "id": PROJECT, "project_id": other}))
+            self.assertIn("a stated project_id is that same id", self.refusal({"type": "project", "id": PROJECT, "project_id": other}))
 
     def test_nothing_but_type_id_and_project_id_is_taken(self):
         for extra in ("label", "url", "title", "agent_id", "tab_id", "viewer_url"):

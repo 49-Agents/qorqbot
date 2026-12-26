@@ -234,6 +234,11 @@
     {
       "id": "learning-applier",
       "version": "1.46.0",
+      "sha256": "sha256:1b90df2df44036b31ef70384ffb82d5254e9b0b03b9dfada7ecd22afd7b55947"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.46.0",
       "sha256": "sha256:a789a78aa48772850c4c703510c5413a86083827b2791e3a40d1f424c4803980"
     },
     {
@@ -250,6 +255,11 @@
       "id": "learning-applier",
       "version": "1.47.1",
       "sha256": "sha256:4795c3faf619f0ae44bc09533c391d0f31957c281be70ee829de8c29fecf77e4"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.48.0",
+      "sha256": "sha256:1edd9e5808e876a46daa3a31ec4b881fdf00c6a356185c740fcd6975553aa1e5"
     },
     {
       "id": "ordubashy",
@@ -668,6 +678,11 @@
     },
     {
       "id": "ordubashy",
+      "version": "1.135.0",
+      "sha256": "sha256:edc567e5ab351356322576b231715a319b58ad26123ab64f8ff5b668af38b613"
+    },
+    {
+      "id": "ordubashy",
       "version": "1.136.0",
       "sha256": "sha256:00c39f52b57d7f8e435db4c0ce68813af4e6ff00b2e1da3f6a1c71d309a171c5"
     },
@@ -680,6 +695,11 @@
       "id": "ordubashy",
       "version": "1.136.1",
       "sha256": "sha256:a4341c192ab0427772bfd8a4d486f58bf6a07aa0d8b15ccf49f6f73601ba7c62"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.137.0",
+      "sha256": "sha256:b9076f1b873877fbac5b90dbcef2c5d8406938b5db3667a6bafe0c3c6129d023"
     },
     {
       "id": "session",

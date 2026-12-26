@@ -24,6 +24,7 @@ from qorqut_operations.application.plans import schema
 from qorqut_operations.contracts import DomainError
 from qorqut.errors import domain_error_from_agentic
 from qorqut_operations.items import UNAVAILABLE, authorize_item_read
+from qorqut_operations.records import public_ids
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.storage.repositories import decode_row
@@ -53,6 +54,19 @@ SCHEMA = schema({
         "id": {"type": "string", "minLength": 1, "maxLength": 200},
         "project_id": {"type": ["string", "null"], "format": "uuid"}}, ("type", "id"))},
 }, ("message",))
+
+
+def stored_key(uow, key):
+    """The key of an archived reference with each public id replaced by the internal id it names: a result shows an agent
+    public ids. An id that names nothing stays as it is and reads as unavailable. A browser or a tab is no record."""
+    kind, identity, project = key
+    if kind in (refs.TYPE_BROWSER, refs.TYPE_TAB):
+        return key
+
+    def stored(value):
+        found = public_ids.resolve(uow.connection, value) if public_ids.is_public(value) else None
+        return value if found is None or found[0] == "receipt" else found[1]
+    return kind, stored(identity), stored(project)
 
 
 class UserInput:
@@ -230,15 +244,16 @@ class UserInput:
         return label[:MAX_TAB_LABEL] or "Tab"
 
     def owner_references(self, principal_id, found, uow):
-        """The owner's view of the references a page of Chat names, by ``(type, id, project_id)``: current records resolved with
-        the installation owner's own reach, a viewer URL only from the trusted configuration, and an unavailable placeholder
-        (identity only, no target detail) for anything missing, deleted or not readable by the owner."""
+        """The owner's view of the references a page of Chat names, by ``(type, id, project_id)`` as archived: current records
+        resolved with the installation owner's own reach and named by their internal ids, a viewer URL only from the trusted
+        configuration, and an unavailable placeholder (identity only, no target detail) for anything missing, deleted or not
+        readable by the owner."""
         ctx = self.app.policy.context_for(principal_id, project_id=None, review_project_id=None, uow=uow)
         views, listed = {}, {}       # listed: each agent's open tabs, asked of its browser once for the whole page
         for key in dict.fromkeys(found):
-            kind, identity, project = key
-            if kind in refs.RETIRED_TYPES:
+            if key[0] in refs.RETIRED_TYPES:
                 continue
+            kind, identity, project = stored_key(uow, key)
             try:
                 facts = self.resolve(ctx, {"type": kind, "id": identity, "project_id": project}, uow, viewer=True, tabs=listed)
             except DomainError as error:

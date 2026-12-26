@@ -249,7 +249,7 @@ class InputArbiter:
                                 'native-input:' + row['id'], attention=self.runtime.application.ordubashy_attention)
                 self.wake()
                 return self._result(row)
-            if self._opening_pending(profile, session):
+            if self._opening_pending(profile, session) or request.origin == ORIGIN_SYSTEM and self._notices_held(request.agent_id):
                 return self._refused(request, RESULT_DEFERRED, SESSION_STARTING, session)
             return self._attempt(profile, session, request, digest, attempt, marker, on_checkpoint)
 
@@ -290,6 +290,11 @@ class InputArbiter:
     def _opening_pending(profile, session) -> bool:
         return session["transport"] == "managed" and compaction_opening.waiting(
             profile["workspace"], session["conversation_id"])
+
+    def _notices_held(self, agent_id: str) -> bool:
+        """Whether a system input waits for the agent's next conversation. Its sender asks again and reaches that one."""
+        compaction = getattr(self.runtime, "compaction", None)
+        return compaction is not None and compaction.holds_notices(agent_id)
 
     def _verify(self, profile: dict, session: dict) -> None:
         observed = self.probe.observe(profile)

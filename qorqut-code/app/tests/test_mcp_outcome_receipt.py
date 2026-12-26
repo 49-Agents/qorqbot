@@ -77,19 +77,22 @@ class OutcomeReceiptTests(Harness):
         full = self.call(REPORT, {**arguments, "response_detail": "full"})["data"]["task"]
         self.assertIn("notes", full)
         self.assertNotIn("notes", receipt)
+        self.assertNotIn("next_read", receipt)
         for key in ("id", "status", "revision", "blocked_by", "blockers", "unresolved_blockers"):
             self.assertEqual(receipt[key], full[key])
         self.assertEqual(receipt["work_status"], full.get("work_status") or full["status"])
         reported, *siblings = receipt["outcomes"]
-        self.assertEqual(reported, next(o for o in full["outcomes"] if o["id"] == item["id"]))
-        self.assertEqual(reported["evidence_reference"], arguments["reference"])
+        stored = next(o for o in full["outcomes"] if o["id"] == item["id"])
+        self.assertEqual(reported, {key: stored[key] for key in reported})
+        self.assertEqual(reported["revision"], item["revision"] + 1)
+        # The caller has just sent these; the receipt does not send them back.
+        self.assertFalse({"evidence_reference", "evidence_label", "evidence_key", "description"} & reported.keys())
         self.assertEqual(reported["state"], "satisfied")
         self.assertIsNone(reported["next_check_at"])
         self.assertEqual(siblings, [{key: o[key] for key in ("id", "revision", "state")}
                                     for o in full["outcomes"] if o["id"] != item["id"]])
-        follow = receipt["next_read"]
-        self.assertTrue(follow["arguments"]["include_settled_outcomes"])
-        reread = self.call(follow["operation"], follow["arguments"])["data"]["task"]
+        reread = self.call("tasks_get", {"task_id": public["id"], "response_detail": "full",
+                                         "include_settled_outcomes": True})["data"]["task"]
         self.assertEqual(reread["outcomes"], full["outcomes"])
         # Even when presentation cannot map the id, a successful replay stays successful and retains all evidence.
         with patch.object(mcp, "written_outcome", side_effect=RuntimeError), self.assertLogs(mcp.logger, "ERROR"):
@@ -108,10 +111,9 @@ class OutcomeReceiptTests(Harness):
         self.assertEqual(result["status"], "ok", result)
         receipt = result["data"]["task"]
         reported, = receipt["outcomes"]
-        self.assertEqual((reported["state"], reported["evidence_label"]), ("blocked", "worker_reported"))
+        self.assertEqual(reported["state"], "blocked")
         self.assertEqual((reported["blocker"], reported["next_check_at"]), (arguments["blocker"], FUTURE))
         self.assertEqual(receipt["status"], "open")
-        self.assertIn("next_read", receipt)
         refused = self.call(REPORT, {**arguments, "idempotency_key": str(uuid4())}, self.worker)
         self.assertEqual(refused["error"]["code"], "revision_conflict")
         self.assertEqual(refused["error"]["current_revision"], reported["revision"])
@@ -234,4 +236,3 @@ class OutcomeReceiptTests(Harness):
         bounded, notice = presentation.bound(compact)
         self.assertEqual(notice["lists"][0]["path"], "data.task.outcomes")
         self.assertEqual(bounded["data"]["task"]["outcomes"][0], rows[-1])
-        self.assertIn("next_read", bounded["data"]["task"])

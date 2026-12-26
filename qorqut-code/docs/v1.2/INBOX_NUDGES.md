@@ -2,8 +2,8 @@
 
 > **Historical record.** Agents run as managed sessions by default. The terminal mechanism described below (tmux, the terminal view, typed client commands) is the legacy Terminals mode, an option for the whole installation; see [managed agent sessions](../MANAGED-RUNTIME.md).
 
-An agent with pending, authorized inbox events and a running native session gets one short advisory typed into that exact
-session by the application backend. Nothing runs inside the agent's session: no poller, no lease, no agent-side watcher.
+An agent with pending, authorized inbox events and a running native session gets one advisory with the new ones typed into that
+exact session by the application backend. Nothing runs inside the agent's session: no poller, no lease, no agent-side watcher.
 
 The engine is `qorqut_operations.inbox_nudges` (Operations `docs/INBOX_NUDGES.md`): the durable need, the immutable attempts and
 the event coverage. This host side (`app/qorqut/native_chat/nudges.py`) supplies the authorization port, the verified native
@@ -24,8 +24,9 @@ transport's report that the notice was typed; it is never evidence that the agen
   with that agent's own invocation context and `inbox_list` policy (`HostVisibility`). One agent never sees another's items.
 * **Authorization** is checked per event at every use: when a notice is reserved, and again immediately before the first input
   (`InboxNudges.validate`, run inside the arbiter's checkpoint). An event that is not provably visible discloses nothing. The
-  retained private-message and Signoff restrictions are the inbox's own `event_visible` rules; the nudge text names no event,
-  source, count or summary, so it cannot disclose an unavailable item.
+  retained private-message and Signoff restrictions are the inbox's own `event_visible` rules. The notice shows a row only of an
+  event that passes them when the text is built, just before it is typed; when a covered event is hidden between that and the
+  first input, the checkpoint fails, nothing is typed, and the next pass builds a new notice without it.
 * **Bounded scan**: the engine reads at most a bounded window of an agent's pending deliveries per pass and remembers where it
   stopped (`inbox_nudge_needs.scan_after`, saved with the prepared-state transaction, surviving a restart). A partial or tail window
   can neither prove the inbox empty nor clear an outstanding need; the scan resumes on the next tick, so an authorized event beyond
@@ -38,9 +39,22 @@ transport's report that the notice was typed; it is never evidence that the agen
 
 ## What is typed
 
-`NUDGE_TEXT` (engine `contracts.py`): it keeps priority on any direct user request, points at the existing MCP inbox tools, asks
-to acknowledge only the exact events handled, and says it is advisory and needs no reply. The arbiter wraps it in the system
-marker `<qorqut-system-input id=… type="inbox_nudge">`. The agent hook recognizes the leading marker
+`NudgeBackend._notice` builds the text just before it is sent, from three runtime instructions:
+
+* `inbox-nudge`: keeps priority on any direct user request, asks to act on the rows and to acknowledge only the exact events
+  handled, and says it is advisory and needs no reply;
+* `inbox-nudge-rows` with the local time, then one line of JSON: the compact rows `inbox_list` would give this conversation now of
+  exactly the covered events, in its order (`InboxDelivery.announced`, `qorqut/inbox/delivery.py`). The texts in them are quoted
+  data; `<` is escaped, so none can close the marker;
+* `inbox-nudge-more`: how many rows are not shown. About 1,200 tokens are shown; the first row may be longer, as far as one input
+  can hold it. Rows that cannot be built are counted here too, and the notice still goes out.
+
+Once the transport reports `submitted`, the shown rows are recorded in `inbox_conversation_deliveries`, and `inbox_list` gives them
+as one line (`unchanged_since`) in that conversation. Any other outcome leaves no record. When a session ended without having read
+its notice, the record of that notice's events is removed together with its coverage (`captures.py`), so they are shown whole
+again.
+
+The arbiter wraps the text in the system marker `<qorqut-system-input id=… type="inbox_nudge">`. The agent hook recognizes the leading marker
 (`native_chat.projection.leading_marker`), not the text, so a nudge is never owner input for Dev review cadence; owner text that
 merely contains the words, or quotes a marker mid-text, is ordinary owner input.
 
@@ -53,8 +67,9 @@ One pass of `NudgeBackend.run_once` (thread `inbox-nudge-backend`, 3 s tick, wok
 3. observe the exact live session (`probe`, `registry.reconcile`);
 4. `engine.prepare(agent, binding, Observation(working=…))` returns a `Reservation` (exact binding, covered event ids, kind) or a
    `Waiting` reason; the observation carries no counter and is diagnostic only;
-5. `arbiter.admit_nudge(agent, source_key, text, expected_binding=<reserved session>, on_checkpoint=<fresh validate>)`;
-6. `engine.settle` with exactly what the transport reported, or `cancel` when the session or authorization changed first.
+5. the text is built (see What is typed), then `arbiter.admit_nudge(agent, source_key, text, expected_binding=<reserved session>, on_checkpoint=<fresh validate>)`;
+6. `engine.settle` with exactly what the transport reported, or `cancel` when the session or authorization changed first; after
+   `submitted` the shown rows are recorded as delivered.
 
 Both adapters submit while the agent is busy (Claude terminal paste, Codex `codex queue`); the arbiter types only into a
 verified empty composer. An occupied or unknown composer, a modal, an unreadable screen or no verified session defers and

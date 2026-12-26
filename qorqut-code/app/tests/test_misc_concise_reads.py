@@ -45,11 +45,11 @@ def conversation():
         "since": "2026-12-02T00:00:00.000000Z", "until": "2026-12-03T00:00:00.000000Z", "channels": ["chat"],
         "items": [
             {"id": "chat:owner-1", "at": "2026-12-02T10:00:00.000000Z", "channel": "chat", "by": "owner",
-             "via": "chat", "agent": {"id": "agent-1", "name": "Ordubashy"}, "text": "Please file the invoice.",
+             "via": "chat", "agent": {"id": "agent-1", "name": "Ordubashy", "role": "ordubashy"}, "text": "Please file the invoice.",
              "chars": 24, "truncated": False, "redacted": False, "followed_by": followed(5)},
             {"id": "chat:owner-2", "at": "2026-12-02T11:00:00.000000Z", "channel": "chat", "by": "owner",
-             "via": "chat", "agent": {"id": "agent-1", "name": "Ordubashy"}, "text": "Never mind.",
-             "chars": 11, "truncated": False, "redacted": False, "followed_by": followed(0, reply=False)},
+             "via": "telegram", "agent": {"id": "agent-2", "name": "Quotes", "role": "session"}, "text": "Never",
+             "chars": 11, "truncated": True, "redacted": False, "followed_by": followed(0, reply=False)},
         ],
         "nothing_matched": 1, "chat_covered_from": "2026-11-13T00:00:00.000000Z", "gaps": [], "next_cursor": None}}
 
@@ -117,18 +117,21 @@ class CompactTests(unittest.TestCase):
         compact = present("conversation_history_search", full)["data"]
         first, second = compact["items"]
 
-        self.assertEqual((first["id"], first["text"], first["chars"]), ("chat:owner-1", "Please file the invoice.", 24))
-        self.assertEqual(first["followed_by"]["reply"]["preview"], full["data"]["items"][0]["followed_by"]["reply"]["preview"])
+        # What every row would repeat, and what the id already says, is not in it.
+        self.assertEqual({key: value for key, value in first.items() if key != "followed_by"},
+                         {"id": "chat:owner-1", "at": "2026-12-02T10:00Z", "text": "Please file the invoice."})
+        source = full["data"]["items"][0]["followed_by"]
+        self.assertEqual(first["followed_by"]["reply"], source["reply"]["preview"])
         self.assertEqual(first["followed_by"]["record_count"], 7)
-        self.assertEqual(first["followed_by"]["first_record"], full["data"]["items"][0]["followed_by"]["records"][0])
-        self.assertNotIn("records", first["followed_by"])
+        self.assertEqual(first["followed_by"]["first_change"],
+                         {"type": "task", "id": "task-0", "title": "Task 0", "change": source["records"][0]["change"]})
         self.assertEqual((first["followed_by"]["outcome_count"], [line["about"] for line in first["followed_by"]["outcomes"]]),
                          (5, [f"to Person {index}, “Hello”" for index in range(3)]))
-        # Nothing matched is said as that, never as a missing reply or a count of none.
-        self.assertEqual(second["followed_by"], {"note": "Nothing was matched"})
-        self.assertIn("conversation_history_get(id)", compact["followed_by_read"])
-        self.assertEqual(compact["nothing_matched"], 1)
-        self.assertNotIn("next_cursor", compact)
+        # Nothing matched is said as that, never as a missing reply or a count of none; a cut text names its whole length.
+        self.assertEqual(second, {"id": "chat:owner-2", "at": "2026-12-02T11:00Z", "via": "telegram", "text": "Never", "chars": 11,
+                                  "agent": {"id": "agent-2", "name": "Quotes"}, "followed_by": {"note": "Nothing was matched"}})
+        self.assertEqual(set(compact), {"since", "until", "items"})
+        self.assertEqual(present("conversation_history_search", full, "full"), full)
 
     def test_a_filing_returns_its_ids_and_what_stands_rather_than_the_whole_state(self):
         full = filing()
@@ -235,6 +238,62 @@ class FullDetailTests(unittest.TestCase):
         self.assertEqual(sent["data"]["folders"][0], {"id": "folder-inbox", "name": "Inbox", "role": "inbox",
                                                       "totalEmails": 12, "unreadEmails": 3})
         self.assertIn("response_detail", sent)
+
+
+class ShortRowTests(unittest.TestCase):
+    """A list to pick from shows what the pick and the next call need, and says how to read the rest."""
+
+    def shown(self, name, data):
+        value = {"status": "ok", "data": data}
+        before = json.dumps(value, sort_keys=True)
+        shown = present(name, value)["data"]
+        self.assertEqual(json.dumps(value, sort_keys=True), before)
+        self.assertIs(present(name, value, "full"), value)
+        return shown
+
+    def test_a_schedule_row_keeps_what_its_tools_take(self):
+        base = {"revision": 3, "scope": "global", "project_id": None, "status": "active", "next_at": "2099-01-20T09:00:00Z",
+                "when": {"kind": "once", "at": "2099-01-20T09:00:00Z"}, "created_by": "agent-1", "last_slot": None}
+        reminder = {"reminder_id": "r1", "recipient_id": "owner-1", "creator_id": "agent-1", "text": "Pay the invoice " * 20,
+                    "time_critical": False, "due": True, "occurrence_id": "o1", "state": "due", "link_available": True,
+                    "linked_item": {"type": "task", "id": "t1", "project_id": None, "label": "Invoices"}}
+        shown = self.shown("schedules_list", {"next_cursor": None, "schedules": [
+            {**base, "id": "r1", "name": "Pay the invoice", "kind": "message", "action": {"reminder_id": "r1", "target": "owner"},
+             "approval": None, "reminder": reminder},
+            {**base, "id": "s1", "name": "Weekly check", "kind": "session", "approval": {"signoff_id": "g1", "approved_by": "owner-1"},
+             "action": {"title": "Weekly check", "type": "general", "model": "m", "brief": "Look at every open item. " * 40}}]})
+        first, second = shown["schedules"]
+        self.assertEqual((first["id"], first["revision"], first["status"], first["next_at"]),
+                         ("r1", 3, "active", "2099-01-20T09:00:00Z"))
+        self.assertEqual(first["reminder"], {"recipient_id": "owner-1", "state": "due", "occurrence_id": "o1",
+                                             "linked_item": {"type": "task", "id": "t1"}})
+        self.assertTrue(first["name"].startswith("Pay the invoice Pay") and first["name"].endswith("…"))
+        self.assertEqual((second["action"]["type"], second["action"]["model"], second["approval"]),
+                         ("general", "m", {"signoff_id": "g1"}))
+        self.assertEqual(len(second["action"]["brief"]), 200)
+        self.assertNotIn("title", second["action"])
+        self.assertIn("schedules_get", shown["read"])
+
+    def test_a_session_read_keeps_its_brief_and_newest_update_whole(self):
+        updates = [{"id": f"u{number}", "session_id": "s1", "kind": "question", "text": "words " * 300, "read_at": None,
+                    "output": {"file": "a.md"} if number == 2 else None, "created_at": f"2026-12-0{number}T10:00:00Z"}
+                   for number in (3, 2, 1)]
+        shown = self.shown("sessions_get", {"session": {"id": "s1", "title": "Film", "state": "question", "manager_id": "agent-1",
+            "folder": "operations/x", "brief": "Do this. " * 400, "updates": updates, "last_update": {"kind": "question"}}})["session"]
+        self.assertEqual((shown["brief"], shown["folder"]), ("Do this. " * 400, "operations/x"))
+        self.assertEqual(shown["updates"][0]["text"], updates[0]["text"])
+        self.assertEqual(shown["updates"][1:], [{"kind": "question", "created_at": "2026-12-02T10:00:00Z", "output": {"file": "a.md"}},
+                                                {"kind": "question", "created_at": "2026-12-01T10:00:00Z"}])
+        self.assertIn("response_detail=full", shown["updates_read"])
+
+    def test_long_cells_are_cut_only_where_many_rows_are_looked_through(self):
+        rows = [{"id": str(number), "revision": 1, "position": number, "cells": {"note": "n" * 300, "empty": None, "count": 0}}
+                for number in range(11)]
+        few = self.shown("tables_rows_list", {"items": rows[:10], "table_revision": 1})
+        self.assertEqual([row["cells"] for row in few["items"]], [row["cells"] for row in rows[:10]])
+        many = self.shown("tables_rows_list", {"items": rows, "table_revision": 1})
+        self.assertEqual(many["items"][0]["cells"], {"note": "n" * 119 + "…", "empty": None, "count": 0})
+        self.assertEqual(many["cells_cut"]["count"], 11)
 
 
 if __name__ == "__main__":

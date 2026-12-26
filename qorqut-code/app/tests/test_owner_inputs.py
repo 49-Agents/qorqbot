@@ -7,12 +7,13 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from uuid import NAMESPACE_URL, uuid5
 
 import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, new_id, plain
 
 from qorqut.composition.policy import resolve_operation_policy
-from qorqut.domains.owner_inputs import NOTHING_MATCHED, OwnerInputs, PAGE_CHARACTERS
+from qorqut.domains.owner_inputs import NOTHING_MATCHED, OwnerInputs, PAGE_CHARACTERS, _Reading
 from qorqut.inbox.private_conversations import PrivateConversations
 from qorqut.native_chat import projection, store
 from qorqut.native_chat.contracts import InputRequest, STATE_SUBMITTED, STATE_SUBMITTING
@@ -73,10 +74,16 @@ class OwnerInputsTests(unittest.TestCase):
         with self.runtime.database.transaction() as uow:
             uow.connection.execute(sql, values)
 
-    def turn(self, agent, text, when, *, via="typed", redacted=False):
+    def opened(self):
+        """Make the fixture's worker a session of Ordubashy."""
+        self.write("INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,toolkits_json,client,model,folder,"
+                   "created_at) VALUES(?,'research','Quotes',?,'running','[]','{}','[]','claude','sonnet','/work',?)",
+                   (self.worker, self.lead, at(1)))
+
+    def turn(self, agent, text, when, *, via="typed", redacted=False, uuid=None, provider="claude", sender=None):
         """One indexed turn of ``agent``'s conversation and its record in that agent's archive."""
         archive = self.archives.setdefault(agent, Archive())
-        uuid = new_id()
+        uuid = uuid or new_id()
         offset = archive.add(text, uuid)
         lineage = projection.Lineage(agent, "claude", "session", "archive")
         with self.runtime.database.transaction() as uow:
@@ -84,13 +91,13 @@ class OwnerInputsTests(unittest.TestCase):
             session = self.session(conn, agent)
             delivered = None
             if via != "typed":      # delivered by the service: the turn points at the input that typed it
-                request = InputRequest(agent, via, new_id(), text, principal_id=self.owner if via == "chat" else None)
+                request = InputRequest(agent, via, new_id(), text, principal_id=sender or (self.owner if via == "chat" else None))
                 delivered = store.insert_input(conn, session, request, store.request_hash(request), state=STATE_SUBMITTING)["id"]
                 store.settle_input(conn, delivered, STATE_SUBMITTED, None, {}, (STATE_SUBMITTING,))
             conn.execute(
                 "INSERT INTO native_owner_turns(id,agent_id,provider,conversation_id,archive_id,identity_kind,identity_key,receipt_id,"
                 "raw_offset,raw_length,occurred_at,indexed_at,chars,input_id,via,redacted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (lineage.turn_id("native_id", uuid), agent, "claude", "session", "archive", "native_id", uuid, "receipt", offset,
+                (lineage.turn_id("native_id", uuid), agent, provider, "session", "archive", "native_id", uuid, "receipt", offset,
                  10, when, COVERED, 0 if redacted else len(text), delivered, via, 1 if redacted else 0))
         return "chat:" + lineage.turn_id("native_id", uuid), offset
 
@@ -511,6 +518,97 @@ class OwnerInputsTests(unittest.TestCase):
                     {"last_n": 2, "cursor": "abc"}):
             self.assertEqual(self.refused(self.runtime.coordinator, args=bad), "validation_error", bad)
 
+    def test_what_the_service_typed_into_a_session_is_not_the_owners_and_what_he_typed_there_stays_his(self):
+        self.opened()
+        derived = lambda name: str(uuid5(NAMESPACE_URL, name))
+        words = "Message from your manager:\n\nGet the quotes."
+        first, _ = self.turn(self.lead, "Get me quotes.", at(8), via="chat")
+        brief, _ = self.turn(self.worker, "Research: get the quotes.", at(9), uuid=derived("brief"))
+        told, _ = self.turn(self.worker, words, at(10), via="direct_message", sender=self.lead)
+        again, _ = self.turn(self.worker, words, at(11), uuid=derived("reopened"))
+        # Typed in the session's own client: his, also when it reads like the manager's, and also a possibly private one.
+        his = [self.turn(self.worker, text, at(12, minute), redacted=hidden)[0] for minute, (text, hidden) in enumerate(
+            (("Only two quotes.", False), (words, False), ("Research: get the quotes.", False), ("secret-code-4417", True)))]
+        telegram, _ = self.turn(self.lead, "And the quotes?", at(13), via="telegram")
+
+        listed = self.read()
+        self.assertEqual([(item["id"], item["by"]) for item in listed["items"]],
+                         [(identity, "owner") for identity in (first, *his, telegram)])
+        self.assertEqual(listed["left_out"], [{"why": "to_sessions", "matches": 3, "with": {"agent_id": "the session's id"}}])
+        # The newest N are N of the owner's, and the count is of the time they reach back to.
+        newest = self.read({"last_n": 5})
+        self.assertEqual(([item["id"] for item in newest["items"]], newest.get("left_out")), ([*his, telegram], None))
+        # Asked for by the session, all of it is there with who wrote it.
+        session = self.read({"agent_id": self.worker})
+        self.assertEqual([(item["id"], item["by"]) for item in session["items"]],
+                         [(identity, "ordubashy") for identity in (brief, told, again)] + [(identity, "owner") for identity in his])
+        self.assertNotIn("left_out", session)
+        self.assertEqual(self.read({"id": brief}, operation="conversation_history_get")["item"]["by"], "ordubashy")
+
+        found = self.read({"query": "quotes"})
+        self.assertEqual({item["id"] for item in found["items"]}, {first, *his[:3], telegram})
+        self.assertEqual(found["left_out"], [{"why": "to_sessions", "matches": 3, "with": {"agent_id": "the session's id"},
+                                              "agent_ids": [self.worker]}])
+        self.assertEqual({item["id"] for item in self.read({"query": "quotes", "agent_id": self.worker, "by": "ordubashy"})["items"]},
+                         {brief, told, again})
+        # The session's handoff still holds what it works from.
+        with self.runtime.database.read() as uow:
+            own = self.runtime.owner_inputs.addressed(self.runtime.worker, uow, since=at(8), until=at(14))
+            self.assertEqual([(item["id"], item["by"]) for item in own], [(item["id"], item["by"]) for item in session["items"]])
+            with self.assertRaises(DomainError):        # nobody acts on a manager's message as on the owner's
+                self.runtime.owner_inputs.named(self.runtime.coordinator, "owner_chat", told, uow)
+
+    def test_a_message_delivered_under_its_own_id_is_its_senders_whatever_its_words_and_place(self):
+        self.opened()
+        words = "Message from your manager:\n\nPause."
+        key = str(uuid5(NAMESPACE_URL, "opened by the owner"))
+        opening, _ = self.turn(self.worker, words, at(9), uuid=key)         # indexed before its input was admitted
+        with self.runtime.database.transaction() as uow:
+            conn = uow.connection
+            request = InputRequest(self.worker, "chat", new_id(), words, principal_id=self.owner)
+            sent = store.insert_input(conn, self.session(conn, self.worker), request, store.request_hash(request), state=STATE_SUBMITTING)
+            store.settle_input(conn, sent["id"], STATE_SUBMITTED, None, {"message_uuid": key}, (STATE_SUBMITTING,))
+        self.assertEqual([(item["id"], item["by"]) for item in self.read()["items"]], [(opening, "owner")])
+        # The same words from both: each turn belongs to the input that was delivered as it.
+        with self.runtime.database.transaction() as uow:
+            conn, told = uow.connection, {}
+            for sender, via in ((self.lead, "direct_message"), (self.owner, "chat")):
+                request = InputRequest(self.worker, via, new_id(), "Go on.", principal_id=sender)
+                sent = store.insert_input(conn, self.session(conn, self.worker), request, store.request_hash(request), state=STATE_SUBMITTING)
+                told[sender] = new_id()
+                store.settle_input(conn, sent["id"], STATE_SUBMITTED, None, {"message_uuid": told[sender]}, (STATE_SUBMITTING,))
+            for minute, sender in enumerate((self.owner, self.lead)):
+                turn = store.insert_owner_turn(conn, lineage=projection.Lineage(self.worker, "claude", "session", "archive"),
+                    kind="native_id", key=told[sender], session_id=None, receipt_id="receipt", offset=1000 + minute, length=1,
+                    occurred_at="2099-01-01T00:00:00Z", digest=store.text_digest("Go on."), chars=6)
+                self.assertEqual(store.sender_of(conn, self.worker, turn["input_id"], told[sender]),
+                                 None if sender == self.owner else self.lead)
+
+    def test_a_codex_session_is_opened_by_its_manager_and_an_agents_start_line_is_the_services(self):
+        self.turn(self.lead, "Take up your work: read your Todo and inbox and continue.", at(8), uuid=str(uuid5(NAMESPACE_URL, "start")))
+        self.assertEqual([item["by"] for item in self.read({"agent_id": self.lead})["items"]], ["service"])
+        self.assertEqual(self.read()["items"], [])
+        self.opened()
+        texts = {self.turn(self.worker, text, at(hour), provider="codex")[0]: text for hour, text in (
+            (9, "Research: get the quotes."), (10, "Only two quotes."), (11, "Message from your manager:\n\nThree."))}
+        with patch.object(_Reading, "turn_text", lambda reading, row: texts[row["item"]]):
+            session = self.read({"agent_id": self.worker})["items"]
+        self.assertEqual([(item["id"], item["by"]) for item in session], list(zip(texts, ("ordubashy", "owner", "ordubashy"))))
+
+    def test_the_newest_messages_that_do_not_fit_one_page_are_reached_by_its_cursor(self):
+        ids = [self.turn(self.lead, "y" * 2000, at(12, minute))[0] for minute in range(25)]
+        page = self.read({"last_n": 24})
+        rest = self.read({"cursor": page["next_cursor"]})
+        self.assertEqual([item["id"] for item in page["items"] + rest["items"]], ids[1:])
+        self.assertIsNone(rest["next_cursor"])
+
+    def test_a_time_shown_to_the_minute_and_given_back_skips_no_message(self):
+        ids = [self.turn(self.lead, f"Message {second}", f"2026-11-12T10:15:{second}.000000Z")[0] for second in (10, 50)]
+        listed = lambda **args: [item["id"] for item in self.read(args)["items"]]
+        self.assertEqual((listed(since=at(9), until="2026-11-12T10:15Z"), listed(since="2026-11-12T10:15Z", until=at(11))), (ids, ids))
+        self.assertEqual(listed(since=at(9), until="2026-11-12T10:15:30Z"), ids[:1])
+        self.assertEqual(listed(hours=1, until="2026-11-12T11:15Z"), ids)
+
     def test_pages_keep_their_period_and_long_text_is_cut_until_it_is_asked_for(self):
         long_text = "x" * 5000
         ids = [self.turn(self.lead, long_text if hour == 10 else f"Message {hour}", at(hour))[0] for hour in (9, 10, 11)]
@@ -524,13 +622,18 @@ class OwnerInputsTests(unittest.TestCase):
                          "validation_error")
         full = self.read({"id": ids[1]}, operation="conversation_history_get")["item"]
         self.assertEqual((full["text"], full["truncated"], full["id"]), (long_text, False, ids[1]))
-        # A page stops once it carries enough text, and says there is more.
+        # A page stops before the transport would cut it, and the cursor passes nothing that is not on it.
         for minute in range(1, 30):
-            self.turn(self.worker, "y" * 2000, at(12, minute))
-        page = self.read({"limit": 100})
-        self.assertLess(len(page["items"]), 32)
-        self.assertGreaterEqual(sum(len(item["text"]) for item in page["items"]), PAGE_CHARACTERS)
-        self.assertIsNotNone(page["next_cursor"])
+            ids.append(self.turn(self.worker, "y\u5b57" * 1000, at(12, minute))[0])
+        for period in ({"limit": 100}, {"last_n": 100}):
+            page, read = self.read(period), []
+            while True:
+                self.assertLessEqual(len(json.dumps(page["items"], separators=(",", ":"))), PAGE_CHARACTERS)
+                read += [item["id"] for item in page["items"]]
+                if not page["next_cursor"]:
+                    break
+                page = self.read({"limit": 100, "cursor": page["next_cursor"]})
+            self.assertEqual(read, ids)
 
     def test_private_threads_and_the_reply_that_followed(self):
         answered = create(self.runtime, "Did the supplier confirm?")
@@ -769,7 +872,7 @@ class OwnerInputsTests(unittest.TestCase):
         for role in ("learning-applier",):
             self.role(role)
             self.assertEqual(self.read({"id": mine}, ctx=self.runtime.worker, operation="conversation_history_get")["item"], {
-                "id": mine, "at": at(10), "channel": "chat", "text": long, "chars": len(long), "truncated": False,
+                "id": mine, "at": at(10), "channel": "chat", "by": "owner", "text": long, "chars": len(long), "truncated": False,
                 "redacted": False}, role)
         withheld = self.read({"id": hidden}, ctx=self.runtime.worker, operation="conversation_history_get")["item"]
         self.assertEqual((withheld["text"], withheld["redacted"]), (None, True))
@@ -786,7 +889,7 @@ class OwnerInputsTests(unittest.TestCase):
             result = self.runtime.application.invoke(self.runtime.worker, "conversation_history_get",
                                                      {"scope": "global", "id": identity}, InvocationOptions(idempotency_key=new_id()))
             answers.append((plain(result.error)["code"], plain(result.error)["message"]))
-        self.assertEqual(set(answers), {("forbidden", "You may read here only the owner's messages in your own chat")})
+        self.assertEqual(set(answers), {("forbidden", "You may read here only the messages sent to you in your own chat")})
 
     def test_only_the_owner_and_the_coordinator_in_person_may_read(self):
         self.turn(self.lead, "Send the contract.", at(9))

@@ -54,7 +54,7 @@ Folding changes the opening's text only: the filing and the messages with no
 status stay complete, so an open message that was folded is listed again in the
 next handoff.
 
-A worker may call `conversation_history_get` for the owner's messages in its own
+A worker may call `conversation_history_get` for the messages it got in its own
 chat and for nothing else: any other ID is refused, whether it exists or not. It
 gets the message alone (ID, time, channel, text), without what followed it. The
 Watcher may not call it. An agent that may not gets every message whole, except
@@ -173,9 +173,14 @@ not running is never read, started or woken.
    message has no status, or Ordubashy's `partly` or `remaining` message names no
    Task. Another agent may name none for those statuses, and a Task the agent may
    not write on is a reason in that list, not a bare denial.
-3. **Stop.** After the filing the controller waits for the turn to end. A turn
-   that goes on for two minutes is interrupted. The client ends a conversation
-   with the turn that filed the handoff, so a conversation that has gone is
+3. **Stop.** The filing ends the turn. In Claude Code the activity hook answers
+   `continue: false` to the filing that closes this conversation
+   (`closes_conversation` in its result), so the client makes no further
+   request; its Stop hooks do not run on such a turn. Codex has no such stop:
+   its agent is asked to stop by itself. A filing nobody asked for closes
+   nothing, and its turn goes on. The controller waits for the turn of the
+   request to end, not for a later one that another input started. A turn that
+   goes on for two minutes is interrupted. A conversation that has gone is
    replaced at once: nothing is waited for and nothing is stopped.
 4. **Replace.** `SessionOpener.replace` closes the host and starts a fresh
    conversation whose first message is the opening. Both happen under the agent's one open at a time, so no other input
@@ -372,6 +377,11 @@ receipt binding, and their references travel in the held message text. If the
 handoff expires, is abandoned, or the agent moves to another conversation, the
 held message becomes undelivered and is never forwarded elsewhere; Chat offers
 the owner Resend.
+
+The application's own notices (inbox, reminders, extensions) are not sent from the
+ask until the fresh conversation has its opening. Their senders ask again, so the
+fresh conversation gets them. They are held for at most 15 minutes
+(`CompactionController.holds_notices`), whatever keeps a replacement from ending.
 
 ## Turning it on
 

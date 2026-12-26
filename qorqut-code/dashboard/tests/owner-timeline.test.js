@@ -20,7 +20,7 @@ function timeline(overrides = {}) {
   return context;
 }
 const action = (id, instant) => ({action_id:id, text:`Action ${id}`, occurred:{date:instant.slice(0, 10), precision:'instant', instant, time_zone:'UTC'}});
-const message = (id, at, extra = {}) => ({id, at, channel:'chat', via:'dashboard', agent:{id:'o', name:'Ordubashy', role:'ordubashy'}, text:`Message ${id}`, followed_by:{reply:null, records:[]}, ...extra});
+const message = (id, at, extra = {}) => ({id, at, channel:'chat', by:'owner', via:'dashboard', agent:{id:'o', name:'Ordubashy', role:'ordubashy'}, text:`Message ${id}`, followed_by:{reply:null, records:[]}, ...extra});
 
 test('messages sit between actions by time, newest first, and a run to one place is one entry', () => {
   const t = timeline();
@@ -76,11 +76,11 @@ test('the switch is on by default and remembers being turned off', () => {
   assert.equal(timeline({localStorage:t.localStorage}).ownerTimelineIsShown(), false);
 });
 
-test('messages are read page by page until the cursor ends', async () => {
+test('messages are read page by page until the cursor ends, and only yours are shown', async () => {
   const calls = [];
   const t = timeline({post:async (url, args) => {
     calls.push(args);
-    return {data:args.cursor ? {items:[message('m2', '2026-11-10T11:00:00Z')], next_cursor:null}
+    return {data:args.cursor ? {items:[message('b1', '2026-11-10T10:30:00Z', {by:'ordubashy'}), message('m2', '2026-11-10T11:00:00Z')], next_cursor:null}
       : {items:[message('m1', '2026-11-10T10:00:00Z')], next_cursor:'c1'}};
   }});
   const items = await t.ownerTimelineLoad({since:'2026-11-10T00:00:00Z', until:'2026-11-11T00:00:00Z', agentId:'w'});

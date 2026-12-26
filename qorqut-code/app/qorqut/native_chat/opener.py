@@ -604,6 +604,9 @@ class SessionOpener:
                 LOG.debug("Adoption of the new session of %s deferred", agent_id, exc_info=True)
             found = self._live(profile)
             if found is not None:
+                context = getattr(getattr(self.runtime, "resolver", None), "startup_context", None)
+                if delivered and text and context is not None:
+                    context.opened(agent_id, found, text)
                 return found
             now = self._clock()
             if not delivered:

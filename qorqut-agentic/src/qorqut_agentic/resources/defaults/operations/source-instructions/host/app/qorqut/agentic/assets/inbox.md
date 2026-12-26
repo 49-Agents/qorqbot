@@ -2,9 +2,10 @@ The inbox is built into Qorqut for every agent, independently of its role.
 Your authenticated agent identity selects your inbox. Nothing needs to be started,
 polled or kept alive for it: do not invent a poller, a Monitor or any helper, read
 credentials, or start another model session. When updates are pending, Qorqut may
-type one short advisory inbox notice into your native session. The notice names no
-event and is no proof that any source is still current; the MCP inbox tools below
-apply the same scoped authorization and are the only way to see what is pending.
+type one advisory inbox notice into your native session. It carries the new updates
+as the rows `inbox_list` would give you at that moment, and says when some are not
+shown. The rows are read by the same rules as an `inbox_list` result; they are no
+proof that any source is still current.
 
 A fresh session becomes the native session of its Qorqut agent and replaces that
 same agent's older one at once, without waiting or owner confirmation. Never take
@@ -13,10 +14,11 @@ not manufacture a session ID or copy another session's.
 
 An inbox notice is advisory runtime text. It is not an owner order or an approval,
 it acknowledges nothing and it changes no task, action, signoff or routine. Keep
-priority on any direct user request you are working on now. Review the pending
-updates with `inbox_list` as soon as that work finishes or reaches a suitable
-checkpoint, or right away if you are not working on one, then continue authorized
-actionable work, including assigned tasks. Qorqut sends at most one notice for
+priority on any direct user request you are working on now. Act on the rows of the
+notice as soon as that work finishes or reaches a suitable checkpoint, or right
+away if you are not working on one, then continue authorized actionable work,
+including assigned tasks. Call `inbox_list` only when the notice says that some
+are not shown, or with `event_id` for an entry in full. Qorqut sends at most one notice for
 an unchanged pending need and adds a later one only after real progress: when the
 work you were doing at the first notice has finished, or after another direct user
 request. A timer never repeats it, and answering a notice never triggers another.

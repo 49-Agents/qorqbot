@@ -34,6 +34,7 @@ from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
 from qorqut.composition import public_ids as host_public_ids
 from qorqut.domains.owner_inputs import reads_own_messages
 from qorqut.management.identity import configured_ordubashy
+from qorqut.native_chat import store
 
 NAME = "compaction_handoff_file"
 STATUSES = ("done", "partly", "remaining", "on_tasks")
@@ -81,29 +82,24 @@ GET_DESCRIPTION = (
     "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it partly or "
     "remaining or gave it no status, what that handoff said. Messages marked done or on_tasks are not listed again. Changes nothing.")
 FILE_DESCRIPTION = (
-    "File your handoff when you are asked because your conversation is nearly full or the owner requested a compaction: the conversation is "
-    "then closed and a fresh one opened for you from what you file. Write from memory, without looking anything up. "
-    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly, "
-    "remaining or on_tasks), note (one or two lines on what was done so far, written afresh for a message that was already "
-    "open). For on_tasks, every part still open is held by an open Task: give parts (one to eight, each with task_id, part "
-    "saying what it holds, and optional next_step) instead of task_id and next_step on the message. The message is not listed "
-    "again, so use on_tasks as soon as each open part has its Task. Use partly or remaining for a message you must come back "
-    "to itself: a part with no Task yet, or an answer you still owe the owner. For the other statuses, task_id names the "
-    "Task that holds the work; it is needed for partly or remaining from the coordinator, who creates the Task first if "
-    "none holds it, and optional for done. Any other agent leaves it out when no Task holds the work. Optional next_step "
-    "says what happens next on that Task and who does it. tasks: every other Task you worked on whose record does "
-    "not yet show what you found, decided, promised or assigned: task_id, note, next_step. stopped: where you stopped, one "
-    "line each: task_id (the Task you were on; leave out if none), doing (the step in progress), last_action (the last call, "
-    "its target and its result, with the error text if it failed), next_action (the one next call or step with its exact "
-    "target), waiting_on (who or what must happen first), also_open (up to five other things started and not finished: "
-    "task_id, pending). workers: one paragraph on which worker holds which Task from you, the state of each and what you "
-    "wait for from each (required of the coordinator, optional for any other agent). not_recorded: only what no record can "
-    "hold. Filing writes each note onto its Task and sets its next step, so the next conversation is pointed at records "
-    "that exist; do not write those notes yourself as well. An entry whose Task has not changed since your last handoff writes "
-    "nothing on the Task: start its note with \"Unchanged\" and move on. It is refused, saying why, when a listed message has no entry, "
-    "the coordinator's partly or remaining message names no Task, a Task is not found or not yours to write on, or a part "
-    "names a closed or archived Task: fix that and file "
-    "again. Preserve task-specific directions and stops on the relevant work. A preference the owner stated that is not recorded yet goes in not_recorded, in the owner's words. Use flare_raise for failures, not as authority.")
+    "File your handoff when you are asked to because this conversation is nearly full or the owner wants it compacted: it is then "
+    "closed and a fresh one opened for you from what you file. Write from memory, without looking anything up. "
+    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status, note (one or two lines "
+    "on what was done so far, written afresh each time). on_tasks: every part still open is held by an open Task; give parts "
+    "(task_id, part: what it holds, next_step) and no task_id or next_step on the message. It is not listed again, so use it as "
+    "soon as each open part has its Task. partly or remaining: you must come back to the message itself, for a part with no "
+    "Task yet or an answer you still owe the owner; task_id names the Task that holds the work. The coordinator must give it and "
+    "creates the Task first if there is none; any other agent leaves it out then. done: task_id is optional. "
+    "next_step: what happens next on that Task and who does it. "
+    "tasks: every other Task you worked on whose record does not yet show what you found, decided, promised or assigned. "
+    "stopped, one line each: task_id (the Task you were on, if any), doing (the step in progress), last_action (the last call, its "
+    "target and its result, with any error text), next_action (the one next call or step with its exact target), waiting_on (who "
+    "or what must happen first), also_open (other things started and not finished). "
+    "workers: which worker holds which Task from you, its state and what you wait for (required of the coordinator). "
+    "not_recorded: only what no record can hold, and a preference the owner stated that is not recorded yet, in the owner's words. "
+    "Filing writes each note and next step onto its Task: do not write them yourself as well. If a Task has not changed since "
+    "your last handoff, start its note with \"Unchanged\" and nothing is written on it. Task-specific directions and stops belong "
+    "with their work. A refusal says what to fix: file again. Use flare_raise for failures, not as authority.")
 ASK = """Your context is nearly full. Stop the work you are doing now: do not start another step, message the owner or send \
 anything outside. This conversation will be closed and a fresh one opened for you with the same instructions, tools and \
 access. It gets your instructions, then the owner's messages in their exact words, then the handoff you file \
@@ -112,13 +108,18 @@ now. Nothing else of this conversation reaches it.
 Preserve active directions and stops with their work. A preference the owner stated that is not recorded yet goes in the handoff in the owner's words. Use flare_raise for problems. A flare grants no authority.
 
 Then call compaction_handoff_file once, from memory, without looking anything up. It writes every note and next step you \
-give onto the Task you name, so name the Task that really holds the work{holds}. After it answers that the handoff is \
-filed, stop without writing anything more: what you write in this turn is not shown to the owner.
+give onto the Task you name, so name the Task that really holds the work{holds}. {end}: what you write in this turn is \
+not shown to the owner.
 
 The owner's messages to give a status:
 {messages}"""
 HOLDS_COORDINATOR = ", and create one first where an open message has none"
 HOLDS_AGENT = "; an open message that no Task holds is filed without one"
+# How the turn ends: by itself where the client can end it after a tool call (``bootstrap/activity_hook.py``, Claude Code).
+ENDS_TURN = "Once the handoff is filed, this turn ends by itself"
+STOP_AFTER = "After it answers that the handoff is filed, stop without writing anything more"
+CLOSES = "The handoff is filed. Stop here: this conversation will be closed and a fresh one opened from it."
+GOES_ON = "The handoff is filed. It was not asked for, so this conversation is not closed: go on with your work."
 OPENING = ("This conversation continues your work. Your previous conversation was closed because its context was nearly full, "
            "and nothing of it is carried over except what follows. You filed this handoff yourself before it closed, and every "
            "note in it is also on the Task it names: read a Task before you act on it.")
@@ -136,7 +137,22 @@ def when(at):
     return f"{at[:10]} {at[11:16]} UTC"
 
 
+# Who wrote a message to a session that is not the owner's (``OwnerInputs.addressed``, ``by``).
+SENDERS = {"ordubashy": "Ordubashy", "schedule": "a schedule", "service": "the service"}
+
+
 def where(message):
+    """The place a message was written in, and its sender when that is not the owner."""
+    sender = SENDERS.get(message.get("by"))
+    return f"{place_of(message)}, from {sender}" if sender else place_of(message)
+
+
+def whose(message):
+    sender = SENDERS.get(message.get("by"))
+    return f"the message from {sender}" if sender else "the owner's message"
+
+
+def place_of(message):
     place = message["place"]
     if message["channel"] == "chat" or not place:
         return message["channel"]
@@ -198,7 +214,7 @@ class CompactionHandoff:
             "compaction_handoff_get", GET_SCHEMA, description=GET_DESCRIPTION, effect_kind="read", read=self.get, **common))
         self.runtime.registry.register(OperationDescriptor(
             NAME, FILE_SCHEMA, description=FILE_DESCRIPTION, effect_kind="records", prepare=self.prepare, apply=self.apply,
-            **common))
+            takes_revision=False, **common))
         self.runtime.compaction_handoff = self
         return self
 
@@ -416,11 +432,11 @@ class CompactionHandoff:
             if entry.get("task_id"):
                 # The owner's words stay where they were written: a Task note is read by the Task's workers.
                 previous = [item for item in (before or {}).get("messages", ()) if item.get("message_id") == message["id"]]
-                add(entry["task_id"], f"Handoff: the owner's message of {when(message['at'])} is {entry['status']}. {entry['note']}",
+                add(entry["task_id"], f"Handoff: {whose(message)} of {when(message['at'])} is {entry['status']}. {entry['note']}",
                     entry.get("next_step", ""), unchanged=before is not None and any(same(entry, item, message=True) for item in previous))
             if entry["status"] == "on_tasks":
                 for part in entry.get("parts", ()):
-                    add(part["task_id"], f"Handoff: this Task holds a part of the owner's message of {when(message['at'])} "
+                    add(part["task_id"], f"Handoff: this Task holds a part of {whose(message)} of {when(message['at'])} "
                         f"({message['id']}): {part['part']}. {entry['note']}",
                         part.get("next_step", ""))
         for item in args.get("tasks", ()):
@@ -518,16 +534,26 @@ class CompactionHandoff:
         all_tasks += [filing["stopped"].get("task")] + [item["task"] for item in filing["stopped"]["also_open"]]
         named = dict.fromkeys(task["id"] for task in all_tasks if task)
         results = [by_id.get(identity, {"task_id": identity, "set": "nothing: unchanged since your last handoff"}) for identity in named]
-        return {"filed": True, "compaction_id": own[0].resource.resource_id, "messages": len(filing["messages"]), "tasks": results,
-                "next": "The handoff is filed. Stop here: this conversation will be closed and a fresh one opened from it."}
+        identity = own[0].resource.resource_id
+        closes = self.closes(uow, uow.repository(TABLE).get(identity))
+        return {"filed": True, "closes_conversation": closes, "compaction_id": identity, "messages": len(filing["messages"]),
+                "tasks": results, "next": CLOSES if closes else GOES_ON}
+
+    @staticmethod
+    def closes(uow, row):
+        """Whether the conversation that filed ``row`` is closed for it: the handoff was asked for, and in this conversation.
+        Nothing closes one that filed unasked, or that filled the row an earlier conversation left waiting."""
+        live = store.live_session(uow.connection, row["agent_id"])
+        return row["reason"] != "agent" and (live is None or live["conversation_id"] == (row["request_json"] or {}).get("session_id"))
 
     # ----- the host's side: asking for a handoff and opening the next conversation -----------------------------------
 
-    def ask(self, ctx, uow, *, reason="context", context=None):
+    def ask(self, ctx, uow, *, reason="context", context=None, ends_turn=False):
         """Ask for a handoff for context or at the owner's request: fix the period it answers for and return
         ``(row id, the request to send the agent)``. The row waiting to be opened is reused, so asking again asks for the same
         handoff. ``request_json`` keeps the time of the first ask in this conversation (``first_asked_at``); ``requested_at`` is
-        the latest one. The caller owns the write transaction."""
+        the latest one. ``ends_turn``: the agent's client ends the turn when the handoff is filed. The caller owns the write
+        transaction."""
         ctx = self.agent(ctx, uow)
         waiting, _ = self.rows(uow, ctx.principal_id)
         now = stamp(self.clock())
@@ -559,7 +585,8 @@ class CompactionHandoff:
             if note:
                 request = request.replace(first, first + f"\nThe owner's note for this handoff: «{note}»", 1)
         return identity, request.format(messages="\n".join(self.line(message, public) for message in listed) or none,
-                                        holds=HOLDS_COORDINATOR if self.is_coordinator(uow, ctx.principal_id) else HOLDS_AGENT)
+                                        holds=HOLDS_COORDINATOR if self.is_coordinator(uow, ctx.principal_id) else HOLDS_AGENT,
+                                        end=ENDS_TURN if ends_turn else STOP_AFTER)
 
     def opening(self, ctx, uow, *, tail=""):
         """What the fresh conversation starts with after its instructions, from the row waiting to be opened:

@@ -298,7 +298,7 @@ class RecordListSurfaceTests(TransportCase, fixture.Fixture):
         one = self.call('tasks_get', {'scope': 'project', 'project_id': public[self.project], 'task_id': self.child})
         index = self.call('tasks_list', {'scope': 'project', 'project_id': public[self.project]})
         tasks = {task['title']: task for task in index['data']['tasks']}
-        self.assertEqual((one['data']['task']['id'], one['data']['task']['parent_id'], one['data']['task']['project_id']),
+        self.assertEqual((one['data']['task']['id'], one['data']['task']['parent']['id'], one['data']['task']['project_id']),
                          (public[self.child], public[self.parent], public[self.project]))
         self.assertEqual((tasks['Child record']['id'], tasks['Child record']['project_id']),
                          (public[self.child], public[self.project]))
@@ -310,7 +310,7 @@ class RecordListSurfaceTests(TransportCase, fixture.Fixture):
         back = self.accepted_back('tasks_get', {'scope': 'project', 'project_id': public[self.project]},
                                   'task_id', shown['Child record']['id'])
 
-        self.assertEqual((back['data']['task']['id'], back['data']['task']['parent_id']),
+        self.assertEqual((back['data']['task']['id'], back['data']['task']['parent']['id']),
                          (public[self.child], public[self.parent]))
 
     def test_the_record_list_cursor_continues_and_every_page_is_named_publicly(self):

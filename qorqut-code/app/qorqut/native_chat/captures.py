@@ -33,6 +33,7 @@ from qorqut_system.errors import LayerError
 
 from qorqut.native_archive import CaptureBinding, CaptureError, FinalCaptureEvidence, TranscriptArchive
 from qorqut.native_archive._types import encode_component
+from qorqut.inbox.delivery import InboxDelivery
 
 from . import store
 from .projection import Lineage, Projector, ProjectorState, PROVENANCE_VERSION, SPEAKER_USER
@@ -384,6 +385,7 @@ class Indexer:
                 store.mark_final_captured(conn, session["id"], now)
                 for attempt_id in unread:
                     nudge_state.unread(uow, attempt_id, now)
+                    InboxDelivery.forget(uow, session["agent_id"], session["conversation_id"], attempt_id)
             if grew and (changes or result.completions):
                 store.bump(conn, session["agent_id"])
             result.finalized = finalized

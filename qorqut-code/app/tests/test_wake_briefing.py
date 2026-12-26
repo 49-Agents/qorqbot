@@ -47,7 +47,9 @@ class LiveResolver:
         self.app = SimpleNamespace(database=db, registry=SimpleNamespace(get=lambda operation: SimpleNamespace(read=self.read)),
                                    current_context=lambda ctx, uow: ctx, authorize=lambda *args, **kwargs: None,
                                    namespace=lambda ctx, descriptor, args: 'project:' + ctx.project_id if ctx.project_id else 'global')
-        self.startup_context = SimpleNamespace(bootstrap=self.inventory, app=self.app)
+        self.opened = []
+        self.startup_context = SimpleNamespace(bootstrap=self.inventory, app=self.app,
+                                               opened=lambda *values: self.opened.append(values))
 
     def require_agentic_view(self):
         return SimpleNamespace(read_snapshot=nullcontext)
@@ -141,6 +143,9 @@ class WakeBriefingTests(WakeCase):
         self.assertTrue(text.startswith(WAKE_TEXT + '\n\n<qorqut-startup-briefing>'))
         self.assertIn('Pay creators', text)
         self.assertIn('Review invoices', text)
+        # What the start told is recorded for exactly the session that was given it.
+        bound = self.db.connection.execute('SELECT id FROM native_sessions WHERE ended_at IS NULL').fetchone()[0]
+        self.assertEqual(self.runtime.resolver.opened, [(AGENT, bound, text)])
 
         # Also when a previous owner row exists, a fresh conversation started because none resumed gets the briefing.
         self.asleep()

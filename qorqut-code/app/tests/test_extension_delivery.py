@@ -726,12 +726,13 @@ class InboxNoticeMark(unittest.TestCase):
         from qorqut_operations.inbox_nudges import Reservation
         backend = object.__new__(nudges.NudgeBackend)
         backend.extensions_found = found
-        backend.runtime = NS(resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
+        backend.runtime = NS(database=None, resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
         backend.engine = NS(validate=lambda *a: True, cancel=lambda *a: None)
         sent = []
         backend.arbiter = NS(admit_nudge=lambda *args, **fields: sent.append(fields) or NS())
         reservation = Reservation("attempt-1", "worker", 1, 1, "initial", None, (1,))
         with mock.patch.object(nudges.NudgeBackend, "_carries_message", return_value=carries) as carried, \
+                mock.patch.object(nudges.NudgeBackend, "_notice", return_value=("notice", None, None)), \
                 mock.patch.object(nudges, "outcome_of", return_value="stale"):
             backend._send({"id": "binding-1"}, reservation)
         return sent[0]["metadata"], carried.call_count
