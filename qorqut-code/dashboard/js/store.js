@@ -21,6 +21,7 @@ const STORE_DEBOUNCE_MS = 250, STORE_MAX_WAIT_MS = 1000;
 function storeClearTiming(sub) { clearTimeout(sub.timer); sub.timer = null; sub.first = null; }
 function storeFire(sub) {
   if (sub.disposed) return;
+  if (sub.now) { sub.handler(); return; }
   if (document.hidden) { storeClearTiming(sub); storePending.add(sub); return; }
   storePending.delete(sub);
   const now = Date.now();
@@ -38,8 +39,9 @@ function storeFire(sub) {
 // per subscription (and never later than 1000ms after the first unhandled event), queued instead while document.hidden and flushed once on
 // visibilitychange -- whenever a matching event arrives. Returns an
 // unsubscribe function; call it from the view's teardown.
-function onChange(kinds, scope, handler) {
-  const sub = { kinds: new Set(kinds), scope, handler, timer: null, first: null, disposed: false };
+// `{now: true}` is for marking a shared read as old (js/read-cache.js): it runs with the event itself, so before every view's handler.
+function onChange(kinds, scope, handler, {now = false} = {}) {
+  const sub = { kinds: new Set(kinds), scope, handler, now, timer: null, first: null, disposed: false };
   storeSubs.add(sub);
   return () => { sub.disposed = true; storeSubs.delete(sub); storePending.delete(sub); storeClearTiming(sub); };
 }

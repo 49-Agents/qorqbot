@@ -120,6 +120,7 @@ async function renderGlobalAgents(c) {
   // (or any other id that no longer exists) is not an error: it falls back to Ordubashy without a message.
   const paintShellEntry = () => { terminal.hidden = !shellMode(); };
   paintShellEntry();
+  if (typeof uiSpeed !== 'undefined') uiSpeed.ready('agents');
   const hasWorkspaceShell = () => !terminal.hidden;
   const workspaceShell = id => hasWorkspaceShell() && typeof mountTerminal === 'function' ? globalWorkspaceTerminal(id) : null;
   const comingSoon = $('#overseer-coming-soon', c);

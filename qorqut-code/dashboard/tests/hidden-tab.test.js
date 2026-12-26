@@ -11,7 +11,7 @@ const path = require('node:path');
 const source = name => fs.readFileSync(path.join(__dirname, '../js', name), 'utf8');
 const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
 
-// A page: a fake clock and timers, a document whose visibility the test flips, the real store.js and desktop-notify.js, and the
+// A page: a fake clock and timers, a document whose visibility the test flips, the real store.js, read-cache.js and desktop-notify.js, and the
 // requests every `api`/`post` call records. `window` is the context itself, as in the browser.
 function page({notify = {}, extra = {}} = {}) {
   let now = 1_000_000, seq = 0;
@@ -22,7 +22,7 @@ function page({notify = {}, extra = {}} = {}) {
     querySelectorAll: () => [], querySelector: () => null, createElement: () => ({}), hasFocus: () => true, body: {append() {}}};
   const Notification = Object.assign(function () {}, {permission: notify.permission || 'default'});
   const context = {document, Date: {now: () => now}, JSON, Promise, Map, Set, Object, Array, Math, String, Number, Event: class {},
-    URLSearchParams, Intl, console, Notification,
+    URLSearchParams, Intl, console, Notification, structuredClone,
     addEventListener: (t, f) => add('window', t, f), removeEventListener() {},
     localStorage: {getItem: () => JSON.stringify(notify.prefs || {}), setItem() {}},
     sessionStorage: {getItem: () => null, setItem() {}},
@@ -33,7 +33,7 @@ function page({notify = {}, extra = {}} = {}) {
   context.window = context;
   vm.createContext(context);
   const run = (...names) => names.forEach(name => vm.runInContext(source(name), context));
-  run('store.js', 'desktop-notify.js');
+  run('store.js', 'read-cache.js', 'desktop-notify.js');
   const advance = async ms => {
     const end = now + ms;
     for (;;) {

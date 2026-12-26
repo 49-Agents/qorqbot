@@ -93,6 +93,7 @@ async function renderContext(c) {
   // These pages fetch their own data; the context tree need not delay them.
   const pageLoad = ctxShow(state.ctx);
   await Promise.all([treeLoad, pageLoad]);
+  if (current() && !_ctxPaintError && typeof uiSpeed !== 'undefined') uiSpeed.ready('context');
 }
 
 // ------------------------------------------------------------- search

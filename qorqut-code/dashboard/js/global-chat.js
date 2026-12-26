@@ -1175,6 +1175,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       bindComposer();
       if (fresh || bannerText === LOAD_FAILED) showBanner('');
       paintEntries(fresh ? 'bottom' : 'auto');
+      if (fresh && typeof uiSpeed !== 'undefined') uiSpeed.ready('chat');
       trimLoaded();
       void contextStatus?.refresh();
       if (turnOnBar) void readTurnOn();

@@ -1,8 +1,6 @@
 // ---------------------------------------------------------------- init
 // The change events drive refreshSide; its own `!state.project`/`document.hidden` guard (js/side.js) makes a global
 // (every-project) subscription safe to over-fire. A 60 s poll stays for safety: a missed event delays the view by at most that.
-// The record types extensions add (js/tasks.js), read once so their labels show; a type editor reads them again.
-if (typeof taskRecordTypesLoad === 'function') void taskRecordTypesLoad();
 if (agentWorkspaceEmbedded()) {
   window.agentWorkspaceReady = agentWorkspaceBootEmbedded();
 } else {

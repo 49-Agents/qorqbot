@@ -112,6 +112,8 @@ async function remSubmitAttempt(attempt) {
     else remAttempts.delete(attempt.identity);
     remAttemptChanged();
     throw error;
+  } finally {
+    if (typeof uiReads !== 'undefined') uiReads.invalidate('reminders-due');   // whatever reads next sees this write
   }
 }
 const remPending = (owner, reminder, project, kind) => [...remAttempts.values()].filter(a => a.group === remAttemptGroup(owner, reminder, project, kind));
@@ -432,7 +434,17 @@ async function remindersOwnerList(cursor) {
   if (!Array.isArray(data?.schedules)) return data;
   return {reminders: data.schedules.map(remFromSchedule).filter(Boolean), next_cursor: data.next_cursor || null};
 }
-async function remindersOwnerDue() {
+// The Focus strip, its count and the reminder cards share one read. `force` never takes an earlier answer, only a read still
+// running. A read that a change overtook is made once more.
+async function remindersOwnerDue({force = false} = {}) {
+  const read = () => uiReads.read('reminders-due', remindersReadDue, {maxAge: 5000, force});
+  try { return await read(); }
+  catch (error) {
+    if (error?.name !== 'AbortError') throw error;
+    return read();
+  }
+}
+async function remindersReadDue() {
   const rows = [], seen = new Set();
   let cursor = null;
   do {
@@ -460,7 +472,8 @@ const reminderNotifications = (() => {
       // return to the tab, which polls at once.
       const quiet = tabHiddenFor('reminders');
       try {
-        for (const reminder of await remindersOwnerDue()) {
+        // Forced, so a reminder that became due a moment ago never waits for the next poll.
+        for (const reminder of await remindersOwnerDue({force: true})) {
           const key = `${remId(reminder)}:${reminder.occurrence_id || reminder.due_at || reminder.at || ''}`;
           const critical = reminder.time_critical === true;
           if (seen.has(key) || (quiet && !critical)) continue;

@@ -180,6 +180,7 @@ function globalTasksMount(host, {agentId = null, compact = false, initialTaskId 
       }
       rowsQuery = queryKey;
       rows = more ? [...rows, ...data.tasks] : data.tasks; cursor = data.next_cursor; list();
+      if (typeof uiSpeed !== 'undefined') uiSpeed.ready('tasks');
     } catch (error) { message(uiFailure(error, {load: true})); }
     finally { busy = false; if (current()) { host.querySelectorAll('input,select,button').forEach(b => b.disabled = false); } }
   }

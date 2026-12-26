@@ -44,19 +44,26 @@ const voiceInputModel = (() => {
 })();
 if (typeof module !== 'undefined') module.exports = voiceInputModel;
 
+// OpenRouter's state, asked for by the microphone and the call: one small read between them, a minute old at most. A read that
+// a change overtook is made once more.
+async function openRouterStatus() {
+  const read = () => uiReads.read('connector-status',
+    async () => coreData(await api('/root/connectors?fields=status')).connectors, {maxAge: 60000});
+  return voiceInputModel.statusOf(await read().catch(error => { if (error?.name === 'AbortError') return read(); throw error; }));
+}
+
 const voiceInput = (() => {
   const svg = (cls, weight, rest) => `<svg ${cls}width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"`
     + ` stroke-width="${weight}" stroke-linecap="round" ${rest}</svg>`;
   const SPINNER = svg('class="gchat-mic-spinner" ', 2, 'aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/>');
   const ICON = svg('', 1.75, 'stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>');
-  const controllers = new Set(); let status = null, reading = null;
+  const controllers = new Set(); let status = null;
   // Also the public `refresh`: the last known status stands until the new one arrives.
-  function refresh() {
-    reading ||= api('/root/connectors')
-      .then(result => { status = voiceInputModel.statusOf(coreData(result).connectors); })
+  function refresh() { uiReads.invalidate('connector-status'); return readStatus(); }
+  function readStatus() {
+    return openRouterStatus().then(next => { status = next; })
       .catch(() => { status ||= 'not_installed'; })
-      .finally(() => { reading = null; controllers.forEach(controller => controller.paint()); });
-    return reading;
+      .finally(() => { controllers.forEach(controller => controller.paint()); });
   }
   async function openConnections() {
     // an agent's pane in its own frame asks the page around it
@@ -236,7 +243,7 @@ const voiceInput = (() => {
       get usable() { return !disposed && !button.hidden && form.isConnected && form.getClientRects().length > 0; },
       get busy() { return state !== 'idle'; },
     };
-    controllers.add(controller); if (status) paint(); else void refresh();
+    controllers.add(controller); if (status) paint(); else void readStatus();
     return {
       button, wave, sendWhenDone,
       get busy() { return state === 'recording' || transcribing; },

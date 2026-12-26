@@ -192,8 +192,10 @@ function agentWorkMount(p, embed = null) {
       background = s.tasksLoaded;
     }
     paintBody();
+    const ready = () => { if (typeof uiSpeed !== 'undefined' && live() && s.tasksLoaded && !s.failed) uiSpeed.ready('tasks'); };
+    ready();
     if (s.finishedOpen) void readFinished();
-    void readTasks(generation, background).then(() => readRoutines(generation, background));
+    void readTasks(generation, background).then(() => { ready(); return readRoutines(generation, background); });
   }
   // What agents and other screens change shows up by itself. While a record is open the list is hidden, and closing it reads again;
   // a change that lands during the first read waits for its turn.

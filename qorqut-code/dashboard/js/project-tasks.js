@@ -64,7 +64,7 @@ function projectTasksLoad(more=false, current=()=>true) {
       btError=error;
       if(accessLost(error)){state.tasks=[];state.tasksProject=null;btCursor=null;uiReads.invalidate(key,{drop:true});}
     } finally {
-      if(btLoad===run){btLoad=null;projectTasksPaint();}
+      if(btLoad===run){btLoad=null;projectTasksPaint();if(!btError && typeof uiSpeed!=='undefined')uiSpeed.ready('tasks');}
     }
   })();
   return run.promise;

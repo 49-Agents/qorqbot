@@ -217,9 +217,7 @@ const onCallCall = (() => {
     try {
       if (microphone) {
         const libraries = loadLibraries().then(() => '', () => 'What the page needs to listen could not be loaded.');
-        const ready = api('/root/connectors')
-          .then(result => voiceInputModel.canRecord(voiceInputModel.statusOf(coreData(result).connectors)))
-          .catch(() => false);
+        const ready = openRouterStatus().then(voiceInputModel.canRecord).catch(() => false);
         let stream = null;
         try { stream = await microphone; }
         catch (error) { why = voiceInputModel.microphoneProblem(error); }

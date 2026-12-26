@@ -392,7 +392,8 @@ function pubMountGraph(host, scope, nav, {storageKey, caption}) {
     _ctxGraph = contextGraph(graphHost, model.graph, {knowledgeGraph: model, storageKey, caption,
       onOpen: node => { const ref = node.item?.ref; if (ref) nav.open(ref); }});
   };
-  async function load() { if (collection.loading) return; more.disabled = true; await collection.load(live); more.disabled = false; paint(); }
+  async function load() { if (collection.loading) return; more.disabled = true; await collection.load(live); more.disabled = false; paint();
+    if (live() && collection.status === 'ready' && typeof uiSpeed !== 'undefined') uiSpeed.ready('context'); }
   async function reload() {
     if (collection.status === 'idle' && !collection.items.length) { collection.restart(); paint(); return load(); }
     more.disabled = true; refresh.disabled = true;

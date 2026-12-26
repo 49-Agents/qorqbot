@@ -96,11 +96,14 @@ function workChooseTasks(project,selected,onChange) {
           if(!el.isConnected || (project ? state.project!==project : state.scope!=="global") || own!==generation)return;
           if(!more) list.replaceChildren();
           list.querySelector('.work-association-more')?.remove();
+          const labels=[];
           for(const task of data.tasks){
             const row=elt('label','work-association-choice');
             row.innerHTML=`<input type="checkbox"${chosen.has(task.id)?' checked':''}>${workBall(task)}<span>${esc(task.title)}<small>${esc(workStateLabel(task))}</small></span>`;
             row.querySelector('input').onchange=e=>{if(e.target.checked)chosen.set(task.id,task);else chosen.delete(task.id);};list.appendChild(row);
+            labels.push([row.querySelector('small'),task]);
           }
+          taskRecordTypesFor(data.tasks,()=>labels.forEach(([label,task])=>{label.textContent=workStateLabel(task);}));
           cursor=data.next_cursor;
           if(cursor){const button=elt('button','btn-line btn-sm work-association-more','More tasks');button.type='button';button.onclick=()=>load(true);list.appendChild(button);}
           if(!data.tasks.length&&!more)list.innerHTML='<p class="muted">No matching tasks.</p>';

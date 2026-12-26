@@ -1544,6 +1544,7 @@ function sgCreateView(options) {
     const changedNote = sg.changed.has(s.id) && s.state === 'pending' ? '<p class="sg-notice sg-changed" role="status">This Signoff changed while you were reading it.</p>' : '';
     html(detail.querySelector('.sg-changed-host'), changedNote);
     html(detail.querySelector(".sg-actionarea"), (messageEdits.has(s.id) ? messageEditControls(s) : reviewEdits.has(s.id) ? reviewEditControls(s, canReview, busy) : controls));
+    if (verified && !detail._sgReady) { detail._sgReady = true; if (typeof uiSpeed !== 'undefined') uiSpeed.ready('signoff'); }
   }
   function render() {
     if (!active() || !sg.mount || !sg.mount.isConnected) return;
