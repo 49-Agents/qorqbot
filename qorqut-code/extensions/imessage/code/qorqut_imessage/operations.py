@@ -1,11 +1,3 @@
-"""Reading the owner's Messages and proposing a message for their approval.
-
-``imessage_read`` answers from the Messages database of this Mac (``messages.py``) through the same search, paging, preview
-and privacy code as ``whatsapp_read``. ``imessage_send`` is the only way a message leaves: an ordinary ``internal_change``
-Signoff operation, as ``whatsapp_send`` is. Preparing it sends nothing. Approving it queues one exact job, which the trusted
-``imessage.send`` program (``program.py``) hands to Messages once. Both exist for the one Ordubashy iMessage was turned on
-for and for nobody else. The owner may change only the text of a waiting message."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -24,7 +16,7 @@ from . import PROGRAM, READ, SEND, store
 from .messages import Messages
 
 MAX_TEXT_BYTES = 16384
-TITLE = "Send iMessage"          # titles, summaries and errors never carry the recipient or the text
+TITLE = "Send iMessage"  # titles and errors never carry the recipient or the text
 DESCRIPTION = ("Propose one plain-text message to an existing conversation of the owner's Messages app. The owner approves it "
                "before anything is sent. chat_id must be the exact id from imessage_read (action chats), and text at most 16384 "
                "UTF-8 bytes.")
@@ -53,18 +45,21 @@ CHAT_UNKNOWN = ("chat_id is not in the owner's Messages chat list; use the exact
 
 
 def validate_payload(chat_id, text) -> None:
-    """Fixed refusals that never quote the recipient or the text."""
     if not isinstance(chat_id, str) or not 1 <= len(chat_id) <= 256:
         raise DomainError("validation_error", "chat_id must be an exact id from imessage_read")
     if not isinstance(text, str) or not text.strip() or "\0" in text:
         raise DomainError("validation_error", "text must be nonempty and without null characters")
-    if len(text.encode("utf-8", "replace")) > MAX_TEXT_BYTES or text.encode("utf-8", "replace").decode() != text:
+    encoded = text.encode("utf-8", "replace")
+    if len(encoded) > MAX_TEXT_BYTES or encoded.decode() != text:
         raise DomainError("validation_error", "text must be valid Unicode of at most 16384 UTF-8 bytes")
 
 
-def recipient_facts(client, chat) -> list:
-    """What the card shows beside the message (``qorqut.signoffs.recipients``): how it goes, who is in a group and what came
-    before. The client applies the owner's privacy rules, so a chat that is never read shows none of its messages."""
+def _instant(message) -> str:
+    return datetime.fromtimestamp(message["sent_at"], timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _recipient_facts(client, chat) -> list:
+    """The card's facts beside the message; ``client`` applies the privacy rules."""
     facts = [("Sent as", chat["service"] or "Not known")]
     if chat["is_group"]:
         facts.append(("Members", ", ".join(chat["members"]) or "Not known"))
@@ -76,7 +71,8 @@ def recipient_facts(client, chat) -> list:
             return [*facts, ("Earlier messages", "None in Messages on this Mac")]
         if not any(message["from_me"] for message in found):
             sent = client.read({"action": "sent", "chat_id": chat["id"], "limit": 1})["messages"]
-            facts.append(("You last wrote here", "", _instant(sent[0])) if sent else ("You wrote here", "Never, as far as known"))
+            facts.append(("You last wrote here", "", _instant(sent[0])) if sent
+                         else ("You wrote here", "Never, as far as known"))
         for message in found:
             who = "You" if message["from_me"] else message["sender"] or "Someone" if chat["is_group"] else "They"
             facts.append((who + " wrote", excerpt(message["text"]) or f"({message['kind']})", _instant(message)))
@@ -85,15 +81,10 @@ def recipient_facts(client, chat) -> list:
         return [*facts, ("Earlier messages", NOT_READ)]
 
 
-def _instant(message) -> str:
-    return datetime.fromtimestamp(message["sent_at"], timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 class IMessageOperations:
     def __init__(self, application, paths, programs, *, reader=Messages):
         self.app, self.paths, self.programs, self.reader = application, paths, programs, reader
 
-    # -- the connection and the caller -------------------------------------------------------------------------------------
     @property
     def root(self):
         return self.paths.instance_root
@@ -102,11 +93,9 @@ class IMessageOperations:
         return store.load(self.root)
 
     def messages(self) -> Messages:
-        """The database under the owner's privacy rules of this moment."""
         return self.reader(rules=store.rules(self.root))
 
     def bound_agent(self, uow) -> str | None:
-        """The agent that may use iMessage right now; None when there is none or the record cannot be read."""
         try:
             settings = self.settings()
         except DomainError:
@@ -117,17 +106,17 @@ class IMessageOperations:
         return require_bound_ordubashy(self.app, ctx, uow, self.settings, subject="iMessage", not_set_up=NOT_SET_UP)
 
     def register(self, registry):
-        registry.register(OperationDescriptor(SEND, ARGUMENTS, effect_kind="compound", supports_signoff=True,
-            scope_kinds={"global"}, exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global",
-            global_capability="read_global_context", signoff_category="internal_change", description=DESCRIPTION,
-            prepare=self.prepare, apply=self.apply, validate_targets=self.validate_targets,
-            editable_fields=("text",), revise=self.revise, sends=True))
-        registry.register(OperationDescriptor(READ, READ_ARGUMENTS, effect_kind="read", supports_signoff=False,
-            scope_kinds={"global"}, exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global",
-            global_capability="read_global_context", external_read=True, description=READ_DESCRIPTION, read=self.read))
+        shared = {"scope_kinds": {"global"}, "exposure": frozenset({"mcp"}),
+                  "resolve_namespace": lambda ctx, args: "global", "global_capability": "read_global_context"}
+        registry.register(OperationDescriptor(
+            SEND, ARGUMENTS, effect_kind="compound", supports_signoff=True, signoff_category="internal_change",
+            description=DESCRIPTION, prepare=self.prepare, apply=self.apply, validate_targets=self.validate_targets,
+            editable_fields=("text",), revise=self.revise, sends=True, **shared))
+        registry.register(OperationDescriptor(
+            READ, READ_ARGUMENTS, effect_kind="read", supports_signoff=False, external_read=True,
+            description=READ_DESCRIPTION, read=self.read, **shared))
         return self
 
-    # -- reading -------------------------------------------------------------------------------------------------------------
     def read(self, ctx, args, options, uow):
         self.access(ctx, uow)
         request, rules, client = plain(args), store.rules(self.root), self.messages()
@@ -135,22 +124,22 @@ class IMessageOperations:
         if request.get("about_tasks") and searched != "chats":
             raise DomainError("validation_error", "about_tasks goes with a chats search (query) only")
         if searched == "chats":
-            return search_chats(client, request, rules, partial(
-                chat_sends, self.app, ctx, uow, PROGRAM, about=request.get("about_tasks", ()), full={request["query"]}))
+            sends = partial(chat_sends, self.app, ctx, uow, PROGRAM, about=request.get("about_tasks", ()),
+                            full={request["query"]})
+            return search_chats(client, request, rules, sends)
         if searched == "messages":
             return search_messages(client, request, rules)
         return message_view(request, client.read(message_request(request)))
 
-    # -- a proposal: reads the chat, sends nothing ----------------------------------------------------------------------------
     def _require_worker(self, uow):
-        """The ``imessage.send`` worker is made when iMessage is turned on; without it nothing is proposed or queued."""
         authority = getattr(self.programs, "authority", None)
         try:
-            if authority is None:
-                raise DomainError("operation_unavailable", NOT_SET_UP)
-            authority.require_worker(authority.worker_id(PROGRAM, uow), None, uow)
+            if authority is not None:
+                authority.require_worker(authority.worker_id(PROGRAM, uow), None, uow)
+                return
         except DomainError:
-            raise DomainError("operation_unavailable", NOT_SET_UP) from None
+            pass
+        raise DomainError("operation_unavailable", NOT_SET_UP)
 
     def prepare(self, ctx, args, options, uow):
         self.access(ctx, uow)
@@ -160,10 +149,9 @@ class IMessageOperations:
         chat = client.chat(args["chat_id"])
         if chat is None:
             raise DomainError("not_found", CHAT_UNKNOWN)
-        return self._build(ctx, args, chat["guid"], chat["name"], uow, facts=recipient_facts(client, chat))
+        return self._build(ctx, args, chat["guid"], chat["name"], uow, _recipient_facts(client, chat))
 
     def revise(self, ctx, original, changes, uow):
-        # The conversation stays the frozen one; editing reads nothing from Messages.
         self.validate_targets(ctx, original, uow)
         self._require_worker(uow)
         args = {**plain(original.arguments), "text": changes["text"]}
@@ -177,23 +165,22 @@ class IMessageOperations:
         label = PreviewResource("imessage_account", "personal", "iMessage")
         builder.resources.append(label)
         job = {"scope": "global", "chat_id": args["chat_id"], "chat_guid": chat_guid, "text": args["text"]}
+        shown = {"chat_id": args["chat_id"], "chat_name": chat_name, "text": args["text"]}
         builder.previews.append(StructuredPreview(label, (
             *unconfirmed_send_fields(uow, PROGRAM, job),
-            FieldChange("chat_id", None, args["chat_id"]),
-            FieldChange("chat_name", None, chat_name),
-            FieldChange("text", None, args["text"]))))
+            *(FieldChange(path, None, value) for path, value in shown.items()))))
         for fact in facts:
             builder.fact(*fact)
         builder.effects.append("After approval, sends exactly this text to exactly this conversation from the owner's Messages "
                                "app. Delivery and reading are not confirmed.")
-        shown = (len(builder.resources), len(builder.previews), len(builder.effects))
+        # The job is applied on approval but not presented: the owner reviews the message, not the queue row.
+        marks = [(items, len(items)) for items in (builder.resources, builder.previews, builder.effects)]
         prepare_job(builder, uow, PROGRAM, job, programs=self.programs,
                     definition_extra={SEND: {"operation": SEND, "agent_id": ctx.principal_id}})
-        # The exact job stays in the plan's changes, but the owner reviews the message, not the queue row.
-        del builder.resources[shown[0]:], builder.previews[shown[1]:], builder.effects[shown[2]:]
+        for items, size in marks:
+            del items[size:]
         return builder.build()
 
-    # -- approval: check again, then queue the exact job ------------------------------------------------------------------------
     @staticmethod
     def _job_change(plan):
         found = [change for change in plan.changes if change.resource.resource_type == "jobs"]

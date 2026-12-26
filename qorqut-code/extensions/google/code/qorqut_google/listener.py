@@ -1,33 +1,17 @@
-"""The one-shot loopback listener Google's consent page returns to.
-
-``Listener(handle)`` binds ``127.0.0.1`` on a free port, answers only ``GET /`` and lives at most ``lifetime`` seconds
-(15 minutes). ``handle(query)`` receives ``{"code"?, "state"?, "error"?}`` and answers ``"ok"``, ``"failed"`` or
-``"refused"``; a ``"refused"`` request (no or a wrong ``state``) leaves the listener open for the right one, anything else ends
-it after the answer is sent. The pages are fixed text: the code, the state and the address never appear in an answer, an
-error or a log line, and the server itself logs nothing.
-"""
-
-from __future__ import annotations
-
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from . import text
-from .oauth import LOOPBACK
+from .oauth import LOOPBACK, returned
 
-LIFETIME = 15 * 60
-KEPT = {"code", "state", "error"}
+LIFETIME = 15 * 60  # seconds
 MAX_REQUEST_LINE = 8192
-
-
-def _page(message: str) -> bytes:
-    return ("<!doctype html><meta charset=utf-8><title>Qorqbot</title><p>" + message + "</p>").encode()
 
 
 class Listener:
     def __init__(self, handle, *, lifetime=LIFETIME):
-        self.handle = handle
+        self.handle = handle  # takes the query dict, returns "ok", "failed" or "refused" (which keeps listening)
         self.closed = threading.Event()
         owner = self
 
@@ -35,21 +19,15 @@ class Listener:
             protocol_version = "HTTP/1.0"
             server_version = "Qorqbot"
             sys_version = ""
-
-            def log_message(self, *_):      # the address holds the one-time code
-                return
-
-            def log_error(self, *_):
-                return
+            log_message = log_error = lambda self, *_: None  # the address holds the one-time code
 
             def _send(self, status, message):
-                body = _page(message)
+                body = f"<!doctype html><meta charset=utf-8><title>Qorqbot</title><p>{message}</p>".encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Content-Type-Options", "nosniff")
+                for name, value in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))),
+                                    ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
+                                    ("X-Content-Type-Options", "nosniff")):
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -61,10 +39,9 @@ class Listener:
                 host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
                 if parts.path != "/" or host not in {LOOPBACK, "localhost"} or len(self.path) > MAX_REQUEST_LINE:
                     return self._send(404, text.PAGE_REFUSED)
-                query = {name: values[0] for name, values in parse_qs(parts.query).items() if name in KEPT and values}
                 try:
-                    verdict = owner.handle(query)
-                except Exception:       # noqa: BLE001 - nothing of the request may reach a log
+                    verdict = owner.handle(returned(parts.query))
+                except Exception:  # nothing of the request may reach a log
                     verdict = "failed"
                 if verdict == "refused":
                     return self._send(400, text.PAGE_REFUSED)
@@ -82,7 +59,6 @@ class Listener:
         self.timer.start()
 
     def close(self):
-        """Stop listening; safe to call from any thread, more than once."""
         if self.closed.is_set():
             return
         self.closed.set()

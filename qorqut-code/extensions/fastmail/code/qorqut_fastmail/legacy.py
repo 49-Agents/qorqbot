@@ -1,34 +1,4 @@
-"""The retired per-Project mail records, owned by the optional Fastmail extension as an offline archive schema.
-
-Before v1.3.2 the host kept a per-Project mailbox model (``email_*`` tables) beside the account-level Fastmail API. Core no longer
-has any of it: a fresh core-only composition contains no ``email_*`` table, trigger, view or setting. These definitions are the
-exact legacy shapes, kept here so an operator can copy a legacy database, export its mail records offline
-(``qorqut_fastmail.export``) and read them from a standalone archive. They are never installed into a live instance by this
-package: nothing here creates, alters or drops a table of a running host.
-
-``LEGACY_DDL`` is the original definitions, including references to the core ``projects``, ``principals`` and ``signoffs``
-tables. ``ARCHIVE_DDL`` is the same definitions with those references removed, because the archive is a standalone file in which
-those core tables do not exist: the identifiers they hold stay as plain text, and every reference between the mail tables
-themselves is kept and checked."""
-
 import re
-
-# Dependency order: a table appears after every table it references.
-TABLES = ('email_mailboxes', 'email_conversations', 'email_messages',
-          'email_routing_history', 'email_history_outbox', 'email_history_deliveries', 'email_account_thread_controls',
-          'email_account_comments', 'email_owned_folders', 'email_comments', 'email_thread_controls', 'email_decisions')
-
-# Core tables the legacy mail tables referenced. Their rows are not part of this package; related rows are exported separately.
-CORE_REFERENCES = ("projects", "principals", "signoffs")
-
-# Rows of other core tables that point at legacy mail records and are exported next to them (see ``qorqut_fastmail.export``).
-RELATED = {
-    "signoffs": "Signoffs linked from email_decisions / email_conversations.pending_signoff_id, and platform_action Signoffs whose "
-                "change set names the retired email.send tool",
-    "owner_conversations": "Owner conversations whose source_type is 'email' (source_id is an email_conversations id)",
-    "owner_conversation_messages": "The messages of those owner conversations",
-    "jobs": "Background jobs of the retired email.* programs",
-}
 
 LEGACY_DDL = {
     'email_mailboxes': (
@@ -201,11 +171,20 @@ LEGACY_DDL = {
     ),
 }
 
-_EXTERNAL = re.compile(r"\s+REFERENCES\s+(?:%s)\([a-z_]+\)" % "|".join(CORE_REFERENCES))
+TABLES = tuple(LEGACY_DDL)     # dependency order
+CORE_REFERENCES = ("projects", "principals", "signoffs")
+RELATED = {
+    "signoffs": "Signoffs linked from email_decisions / email_conversations.pending_signoff_id, and platform_action Signoffs whose "
+                "change set names the retired email.send tool",
+    "owner_conversations": "Owner conversations whose source_type is 'email' (source_id is an email_conversations id)",
+    "owner_conversation_messages": "The messages of those owner conversations",
+    "jobs": "Background jobs of the retired email.* programs",
+}
+
+_EXTERNAL = re.compile(rf"\s+REFERENCES\s+(?:{'|'.join(CORE_REFERENCES)})\([a-z_]+\)")
 
 
-def archive_statements(table: str) -> tuple[str, ...]:
-    """The standalone-archive definition of one table: its legacy statements without references to absent core tables."""
+def archive_statements(table):
     return tuple(_EXTERNAL.sub("", statement) for statement in LEGACY_DDL[table])
 
 

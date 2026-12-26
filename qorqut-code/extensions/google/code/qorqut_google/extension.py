@@ -1,15 +1,3 @@
-"""The ``google`` extension: the owner's own Google key, set up by Ordubashy, used by Gmail through the built-in email engine and by
-Google Calendar.
-
-Google is a built-in extension under the extension contract (``docs/EXTENSION-CONTRACT.md``): Qorqbot finds its folder at start,
-draws its card from the manifest and reads its status from the files of its private folder alone. Being found, loaded and installed
-reads no key, starts nothing and contacts nothing; no tool but the two set-up tools is offered to anyone until the owner has
-connected Google, and nothing is saved until the owner asks Ordubashy to connect it. ``setup.py`` is the lifecycle and the contract's
-set-up handler, ``store.py`` the private files, the Gmail tools are the ``gmail`` package, composed here through ``Gmail(host)``:
-``host`` is this object and offers ``connections()``, ``engine()`` and ``agent_id()``.
-"""
-from __future__ import annotations
-
 from functools import partial
 from pathlib import Path
 
@@ -31,24 +19,21 @@ MCP = frozenset({"mcp"})
 
 class Google(Extension):
     id = ID
+    signoff_outcome_tables = frozenset({"jobs"})  # all the send-status callback reads
 
     def __init__(self, *, engine=None, transport=None):
         self.runtime = self.setup = None
-        self._engine, self._transport = engine, transport      # tests replace both; the host's own are used otherwise
+        self._engine, self._transport = engine, transport
         self.gmail = Gmail(self)
         self.calendar = Calendar()
 
-    # -- what the Gmail tools may ask of this extension (the D <-> E interface) ----------------------------------------------
     def connections(self) -> tuple:
-        """The public record of every connected account plus its ``account_id`` (the engine's id of the Gmail account)."""
         return self.setup.connections() if self.setup is not None else ()
 
     def connection(self) -> dict | None:
-        """The first connected account's record; None when not connected."""
         return next(iter(self.connections()), None)
 
     def engine(self):
-        """The built-in email engine's client."""
         if self._engine is not None:
             return self._engine
         if self.runtime is None:
@@ -57,19 +42,13 @@ class Google(Extension):
         return Engine(self.runtime.paths)
 
     def agent_id(self) -> str | None:
-        """The Ordubashy the connections are bound to."""
         connection = self.connection()
         return connection["agent_id"] if connection else None
 
-    # -- declarations --------------------------------------------------------------------------------------------------------------
     def catalog(self):
-        # One contribution: two contributions with the owner name of this extension are refused.
-        gmail = self.gmail.catalog()
+        # The host refuses two contributions of one owner.
         own = (CatalogEntry(text.START_TOOL, True, "records", MCP), CatalogEntry(text.SETUP_TOOL, False, "records", MCP))
-        return (CatalogContribution(self.id,
-                                    entries=(*own, *(entry for item in gmail for entry in item.entries)),
-                                    descriptors=tuple(item for found in gmail for item in found.descriptors),
-                                    review_exceptions=tuple(item for found in gmail for item in found.review_exceptions)),)
+        return (CatalogContribution(self.id, entries=(*own, *self.gmail.catalog_entries())),)
 
     def policy_rules(self):
         return {text.START_TOOL: setup.start_policy, text.SETUP_TOOL: setup.setup_policy, **self.gmail.policy_rules()}
@@ -83,9 +62,6 @@ class Google(Extension):
     def private_signoffs(self):
         return dict(self.gmail.private_signoffs())
 
-    # The Gmail send-status callback reads the jobs a held mail started and nothing else.
-    signoff_outcome_tables = frozenset({"jobs"})
-
     def signoff_outcomes(self):
         return dict(self.gmail.signoff_outcomes())
 
@@ -96,10 +72,9 @@ class Google(Extension):
         return dict(self.gmail.error_statuses())
 
     def calendar_providers(self):
-        return (CalendarProvider("google", self.calendar, connections=self.calendar.connections, sends_invitations=True),)
+        return (CalendarProvider(ID, self.calendar, connections=self.calendar.connections, sends_invitations=True),)
 
     def mail_accounts(self):
-        """The Gmail accounts for the built-in engine, asked after every engine start; ``()`` while not connected."""
         return self.setup.accounts() if self.setup is not None else ()
 
     def owner_routes(self):
@@ -107,36 +82,30 @@ class Google(Extension):
 
     def assets(self):
         directory = Path(__file__).parent / "assets"
-        scripts = tuple(name for name in ("gmail.js",) if (directory / name).is_file())
-        return Assets(directory, scripts=scripts) if scripts else None
+        return Assets(directory, scripts=("gmail.js",)) if (directory / "gmail.js").is_file() else None
 
     def install(self, runtime):
         self.runtime = runtime
         folder = runtime.extension_private(self.id)
         self.calendar.bind(folder)
-        self.setup = setup.Setup(folder, setup.RuntimeHost(runtime, self.gmail), engine=self.engine, transport=self._transport,
-                                 refresh=self._refresh)
+        self.setup = setup.Setup(folder, setup.RuntimeHost(runtime, self.gmail), engine=self.engine,
+                                 transport=self._transport, refresh=self._refresh)
         setup.StartTool(runtime.application, self.setup).register(runtime.registry)
         setup.SetupTool(runtime.application, self.setup).register(runtime.registry)
         self.gmail.register(runtime)
         runtime.contact_times.provide(self.id, partial(newest_mail, GmailClient(self)))
 
     def setup_handler(self):
-        """The contract's set-up handler, once ``install`` has made the lifecycle."""
         return setup.GoogleSetup(self.setup) if self.setup is not None else None
 
     def _refresh(self):
-        """Have Qorqbot read the status of the private files again: the connection a tool just saved or removed makes Google
-        ready or not at once. The runtime's set-ups are asked only when something acts on the extension, so this is the one
-        way a change made by Ordubashy's tools reaches the status."""
+        # The host asks its set-ups only when something acts on the extension.
         setups = getattr(self.runtime, "extension_setups", None)
         if setups is not None:
             setups.kept(self.id)
 
 
 def create(config=None):
-    """The declaration. Google takes no configuration: its key is set up by Ordubashy and kept in its private folder. A
-    configuration entry left over from an older installation is refused rather than ignored (the carry-over takes it out)."""
     if config:
         raise DomainError("invalid_installation", "The Google extension takes no configuration; its key is set up by Ordubashy")
     return Google()

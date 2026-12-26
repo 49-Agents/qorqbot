@@ -1,10 +1,3 @@
-"""The iMessage extension: ``qorqut_imessage.extension:create``.
-
-One built-in folder under the extension contract (``docs/EXTENSION-CONTRACT.md``), only for a Mac. It gives the owner's
-Ordubashy ``imessage_read``, ``imessage_media`` and the owner-approved ``imessage_send``, and shares WhatsApp's reading,
-privacy, file and set-up code (``requires.extensions``). Those modules are imported in ``install``, when the code of every
-extension is on the import path. The factory and ``install`` read no message, start nothing and ask macOS for nothing."""
-
 from __future__ import annotations
 
 from functools import partial
@@ -19,15 +12,35 @@ from . import ID, MEDIA, READ, SEND
 
 
 def send_policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    """Always the owner's Signoff, for the Global Ordubashy alone, and only once the owner's grant is there."""
     granted = overrides.get(name, defaults.get(name, "deny")) != "deny"
     return PolicyDecision("signoff" if role_id == "ordubashy" and scope == "global" and granted else "deny",
                           "imessage_owner_approval")
 
 
 def read_policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    """Reading is Ordubashy's; for him the ordinary policy decides, and the handler still proves the exact agent."""
     return None if role_id == "ordubashy" else PolicyDecision("deny", "imessage_ordubashy_only")
+
+
+def _privacy_route(extension):
+    """The owner's ``{"action": "list"|"set", ...}``; the transport runs it for the owner only."""
+    async def handle(api, request, actor, request_id):
+        import anyio
+        from qorqut.transport.http import read_json, response, split_options
+        from . import privacy
+        args, options = split_options(await read_json(request, limit=65536))
+        if options.project_id is not None:
+            raise DomainError("forbidden", "iMessage chat privacy cannot select a project")
+
+        def run():
+            action = args.get("action")
+            if action == "list":
+                return privacy.listing(extension.operations, args.get("query", ""), args.get("after_chat", ""))
+            if action == "set":
+                return privacy.change(extension.operations, args.get("chat_id"), args.get("mode"))
+            raise DomainError("validation_error", "action must be list or set")
+
+        return response(OperationResult.ok(await anyio.to_thread.run_sync(run), request_id=request_id))
+    return handle
 
 
 class IMessage(Extension):
@@ -59,13 +72,15 @@ class IMessage(Extension):
         return Assets(Path(__file__).parent / "assets", scripts=("imessage.js",), styles=("imessage.css",))
 
     def owner_routes(self):
-        return (OwnerRoute("POST", ("root", "extensions", ID, "privacy"), privacy_route(self)),)
+        return (OwnerRoute("POST", ("root", "extensions", ID, "privacy"), _privacy_route(self)),)
 
     def install(self, runtime):
+        # These need qorqut_whatsapp, on the import path only once every extension is loaded.
         from . import contacts, media, setup
         from .operations import IMessageOperations
         from .program import register_program
-        self.operations = IMessageOperations(runtime.application, runtime.paths, runtime.programs).register(runtime.registry)
+        self.operations = IMessageOperations(runtime.application, runtime.paths, runtime.programs)
+        self.operations.register(runtime.registry)
         self.program = register_program(runtime.programs, self.operations)
         media.IMessageMediaOperations(runtime, self.operations).register(runtime.registry)
         runtime.contact_times.provide(ID, partial(contacts.read, self.operations))
@@ -73,27 +88,6 @@ class IMessage(Extension):
 
     def setup_handler(self):
         return self.handler
-
-
-def privacy_route(extension):
-    """The owner's chat privacy actions, ``{"action": "list"|"set", ...}``; the transport runs it for the owner only."""
-    async def handle(api, request, actor, request_id):
-        import anyio
-        from qorqut.transport.http import read_json, response, split_options
-        from . import privacy
-        args, options = split_options(await read_json(request, limit=65536))
-        if options.project_id is not None:
-            raise DomainError("forbidden", "iMessage chat privacy cannot select a project")
-
-        def run():
-            if args.get("action") == "list":
-                return privacy.listing(extension.operations, args.get("query", ""), args.get("after_chat", ""))
-            if args.get("action") == "set":
-                return privacy.change(extension.operations, args.get("chat_id"), args.get("mode"))
-            raise DomainError("validation_error", "action must be list or set")
-
-        return response(OperationResult.ok(await anyio.to_thread.run_sync(run), request_id=request_id))
-    return handle
 
 
 def create(config=None):

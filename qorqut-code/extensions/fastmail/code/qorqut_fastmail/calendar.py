@@ -1,9 +1,3 @@
-"""Fastmail CalDAV calendar provider, registered with the host's narrow calendar-provider seam.
-
-The host keeps the ``calendar_*`` public operations, the Google adapter and the shared ``Provider`` base; this module only
-adds the ``fastmail`` connection type (CalDAV with a calendar app password) for a Qorqbot host that selects the optional
-Fastmail extension. Without the extension a ``fastmail`` connection reports ``provider_unavailable``."""
-
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import unquote, urljoin, urlsplit
 import threading
@@ -18,37 +12,43 @@ DAV = "DAV:"
 CAL = "urn:ietf:params:xml:ns:caldav"
 CYRUS = "http://cyrusimap.org/ns/"
 FASTMAIL = "https://caldav.fastmail.com"
-# The refusal for a calendar Fastmail only syncs from another service: that service emails the guests, not this connection.
 SYNCED = ("Guests on the calendar \"{name}\" are invited by the service it is synced from (for a Google calendar, Google), "
           "not by this Fastmail connection, which cannot report whether they were told. Make this change through that "
           "account's own calendar connection (see calendar_calendars_list). If that account is not connected, tell the "
           "owner it must be connected before guests can be invited on this calendar; you may still add the event without "
           "guests.")
-# The principal and calendar-home URLs each connection found once. Calendar names and events are never kept here.
+# (server, login) -> (principal URL, calendar-home URL)
 DISCOVERY = {}
 DISCOVERY_LOCK = threading.Lock()
-# An answer that can mean a remembered URL is no longer the right one; the connection then discovers it once more.
 REMEMBERED_URL_ERRORS = {"not_found", "forbidden", "calendar_auth_required"}
+_NS = {"d": DAV, "c": CAL, "n": CYRUS}
+_RECURRENCE = ("RRULE", "EXDATE", "RDATE")
 
 
 def email_of(value):
-    """The address of an ORGANIZER or ATTENDEE; the scheme may be in capitals (Outlook writes ``MAILTO:``)."""
     value = str(value)
-    return value[len("mailto:"):] if value.lower().startswith("mailto:") else value
+    return value[7:] if value.lower().startswith("mailto:") else value
 
 
 def forget_discovery():
-    """Forget the remembered principal and calendar-home URLs of every connection."""
     with DISCOVERY_LOCK:
         DISCOVERY.clear()
+
+
+def _values(component, name):
+    found = component.get(name, [])
+    return found if isinstance(found, list) else [found]
+
+
+def _replace(component, name, value):
+    component.pop(name, None)
+    component.add(name, value)
 
 
 class FastmailCalendar(Provider):
     def __init__(self, identity, config, *, transport=None):
         super().__init__(identity, config, transport=transport)
-        # Each calendar's display name and whether another service supplies its guests, read with the list and kept for
-        # this adapter only: a later call reads Fastmail again.
-        self.calendars_seen = {}
+        self.calendars_seen = {}    # calendar URL -> {"name", "synced"}
 
     def __enter__(self):
         try:
@@ -62,38 +62,36 @@ class FastmailCalendar(Provider):
     def identities(self):
         return self.config.get("identities", [self.config["username"]])
 
+    def _own(self, address):
+        return address.lower() in {own.lower() for own in self.identities}
+
     def other_people(self, values):
-        """Whether these addresses (strings or event attendee rows) include anyone but the connection's own."""
-        own = {address.lower() for address in self.identities}
-        return any(str(value.get("email", "") if isinstance(value, dict) else value).lower() not in own
+        """values: address strings or attendee rows."""
+        return any(not self._own(str(value.get("email", "") if isinstance(value, dict) else value))
                    for value in values or ())
 
     def scheduling(self, calendar_id):
-        """The calendar's display name and whether another service invites its guests, read from the home once per adapter;
-        None when the listing does not have it. The key is the calendar URL the listing itself uses."""
         url = self.url(calendar_id)
         if url not in self.calendars_seen:
             self.calendars()
         return self.calendars_seen.get(url)
 
     def own_guests(self, calendar_id):
-        """Whether this connection invites the calendar's guests itself; False for a calendar it only syncs."""
         found = self.scheduling(calendar_id)
         return found is not None and not found["synced"]
 
     def guest_changes(self, calendar_id):
-        """None when this connection itself invites the calendar's guests, else the text to give the agent."""
-        found = self.scheduling(calendar_id)
-        if found is None:
+        """None when this connection invites the guests, else the refusal text."""
+        if (found := self.scheduling(calendar_id)) is None:
             raise DomainError("not_found", "No such calendar on this Fastmail connection")
-        return None if not found["synced"] else SYNCED.format(name=found["name"])
+        return SYNCED.format(name=found["name"]) if found["synced"] else None
 
     @staticmethod
     def url(href):
         url = urljoin(FASTMAIL + "/", href)
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or parsed.netloc != "caldav.fastmail.com" or parsed.query or parsed.fragment
-                or any(part in {".", ".."} for part in unquote(parsed.path).split("/"))):
+                or {".", ".."} & set(unquote(parsed.path).split("/"))):
             invalid("Use a Fastmail calendar ID returned by calendar_calendars_list")
         return url
 
@@ -104,7 +102,6 @@ class FastmailCalendar(Provider):
         return url
 
     def created_url(self, calendar_id, request_key):
-        """Where a create sent with this request key puts its event."""
         return self.url(calendar_id).rstrip("/") + "/" + request_key + ".ics"
 
     def find_created(self, calendar_id, request_key):
@@ -123,53 +120,46 @@ class FastmailCalendar(Provider):
 
     @property
     def discovery_key(self):
-        """The server and login the remembered URLs belong to; the password is never part of the key."""
         return FASTMAIL, self.config["username"]
 
     def remembered(self):
         with DISCOVERY_LOCK:
             return DISCOVERY.get(self.discovery_key)
 
+    def _link(self, url, prop, missing):
+        root = self.propfind(url, f"<{prop}/>")
+        if not (href := root.findtext(f".//{prop}/d:href", namespaces=_NS)):
+            raise DomainError("calendar_provider_error", "Fastmail did not return a calendar " + missing)
+        return self.url(href)
+
     def discover(self):
-        """Find the principal and calendar-home URLs, remember them and return them."""
-        root = self.propfind(FASTMAIL + "/dav/", "<d:current-user-principal/>")
-        principal = root.findtext(f".//{{{DAV}}}current-user-principal/{{{DAV}}}href")
-        if not principal:
-            raise DomainError("calendar_provider_error", "Fastmail did not return a calendar principal")
-        root = self.propfind(self.url(principal), "<c:calendar-home-set/>")
-        home = root.findtext(f".//{{{CAL}}}calendar-home-set/{{{DAV}}}href")
-        if not home:
-            raise DomainError("calendar_provider_error", "Fastmail did not return a calendar home")
-        found = self.url(principal), self.url(home)
+        principal = self._link(FASTMAIL + "/dav/", "d:current-user-principal", "principal")
+        found = principal, self._link(principal, "c:calendar-home-set", "home")
         with DISCOVERY_LOCK:
             DISCOVERY[self.discovery_key] = found
         return found
 
     def listing(self, home):
-        """The calendars under the home, read fresh on every call."""
         root = self.propfind(home, '<d:displayname/><d:resourcetype/><d:current-user-privilege-set/>'
-                                   '<n:scheduling-enabled xmlns:n="http://cyrusimap.org/ns/"/>', "1")
+                                   f'<n:scheduling-enabled xmlns:n="{CYRUS}"/>', "1")
         rows = []
-        for response in root.findall(f"{{{DAV}}}response"):
-            if response.find(f".//{{{CAL}}}calendar") is None:
+        for response in root.findall("d:response", _NS):
+            if response.find(".//c:calendar", _NS) is None:
                 continue
-            href = response.findtext(f"{{{DAV}}}href")
+            href = response.findtext("d:href", namespaces=_NS)
             url = self.url(href)
-            name = response.findtext(f".//{{{DAV}}}displayname") or href
-            # Fastmail marks a calendar it only syncs from another service with scheduling-enabled=F: that service invites
-            # the guests, so this connection cannot say whether they were told.
-            synced = (response.findtext(f".//{{{CYRUS}}}scheduling-enabled") or "").strip().upper() == "F"
+            name = response.findtext(".//d:displayname", namespaces=_NS) or href
+            # F: Fastmail only syncs this calendar; the source service invites its guests.
+            synced = (response.findtext(".//n:scheduling-enabled", namespaces=_NS) or "").strip().upper() == "F"
             self.calendars_seen[url] = {"name": name, "synced": synced}
             rows.append({"connection_id": self.identity, "id": url, "provider": "fastmail", "provider_name": "Fastmail",
                          "name": name, "organizers": self.identities,
                          "guest_invitations": "synced_service" if synced else "this_connection",
-                         "writable": response.find(f".//{{{DAV}}}write") is not None})
+                         "writable": response.find(".//d:write", _NS) is not None})
         return rows
 
     def calendars(self):
-        """List the calendars, reusing the remembered discovery URLs and finding them again once when they fail."""
-        found = self.remembered()
-        if found is not None:
+        if (found := self.remembered()) is not None:
             try:
                 return self.listing(found[1])
             except DomainError as error:
@@ -182,72 +172,72 @@ class FastmailCalendar(Provider):
     @staticmethod
     def parse(data):
         from icalendar import Calendar
+
         try:
             return Calendar.from_ical(data)
         except (ValueError, TypeError):
             raise DomainError("calendar_provider_error", "Invalid calendar event") from None
 
     def normalize(self, component, calendar_id, href, revision):
-        def dt(name):
+        def text(name, default=""):
+            return str(component.get(name, default))
+
+        def moment(name):
             prop = component.get(name)
-            return prop.dt.isoformat() if prop is not None else ""
-        attendees = component.get("ATTENDEE", [])
-        if not isinstance(attendees, list):
-            attendees = [attendees]
+            return "" if prop is None else prop.dt.isoformat()
+
         recurrence = []
-        for name in ("RRULE", "EXDATE", "RDATE"):
-            values = component.get(name, [])
-            for value in values if isinstance(values, list) else [values]:
+        for name in _RECURRENCE:
+            for value in _values(component, name):
                 params = value.params.to_ical().decode()
                 recurrence.append(name + (";" + params if params else "") + ":" + value.to_ical().decode())
-        reminders = []
-        for alarm in component.subcomponents:
-            trigger = alarm.get("TRIGGER")
-            if alarm.name == "VALARM" and str(alarm.get("ACTION", "")) == "DISPLAY" and trigger and isinstance(trigger.dt, timedelta):
-                reminders.append(int(-trigger.dt.total_seconds() / 60))
-        start = component.get("DTSTART")
-        zone = str(start.params.get("TZID", "")) if start is not None else ""
-        if not zone and start is not None and isinstance(start.dt, datetime) and start.dt.utcoffset() == timedelta():
-            zone = "UTC"
-        end = dt("DTEND")
-        if not end and start is not None:
-            duration = component.decoded("DURATION", timedelta(days=1) if type(start.dt) is date else timedelta())
-            end = (start.dt + duration).isoformat()
-        return self.shape({"id": href, "revision": revision, "uid": str(component.get("UID", "")),
-            "title": str(component.get("SUMMARY", "")), "start": dt("DTSTART"), "end": end,
-            "timezone": zone,
-            "description": str(component.get("DESCRIPTION", "")), "location": str(component.get("LOCATION", "")),
-            "organizer": email_of(component.get("ORGANIZER", "")),
-            "attendees": [{"email": email_of(a), "status": str(a.params.get("PARTSTAT", "NEEDS-ACTION")).lower().replace("needs-action", "needsAction")} for a in attendees],
-            "recurrence": recurrence, "recurrence_edit_scope": "series", "series_id": href if component.get("RECURRENCE-ID") is not None or recurrence else None,
-            "reminders": reminders, "default_reminders": False,
-            "status": str(component.get("STATUS", "CONFIRMED")).lower(), "meet_url": ""}, calendar_id)
+        reminders = [int(-trigger.dt.total_seconds() / 60) for alarm in component.subcomponents
+                     if (trigger := alarm.get("TRIGGER")) and alarm.name == "VALARM"
+                     and str(alarm.get("ACTION", "")) == "DISPLAY" and isinstance(trigger.dt, timedelta)]
+        start, zone, end = component.get("DTSTART"), "", moment("DTEND")
+        if start is not None:
+            zone = str(start.params.get("TZID", ""))
+            if not zone and isinstance(start.dt, datetime) and start.dt.utcoffset() == timedelta():
+                zone = "UTC"
+            if not end:
+                duration = component.decoded("DURATION", timedelta(days=1 if type(start.dt) is date else 0))
+                end = (start.dt + duration).isoformat()
+        attendees = [{"email": email_of(person), "status": str(person.params.get("PARTSTAT", "NEEDS-ACTION")).lower()
+                      .replace("needs-action", "needsAction")} for person in _values(component, "ATTENDEE")]
+        series = href if component.get("RECURRENCE-ID") is not None or recurrence else None
+        return self.shape({"id": href, "revision": revision, "uid": text("UID"), "title": text("SUMMARY"),
+                           "start": moment("DTSTART"), "end": end, "timezone": zone, "description": text("DESCRIPTION"),
+                           "location": text("LOCATION"), "organizer": email_of(component.get("ORGANIZER", "")),
+                           "attendees": attendees, "recurrence": recurrence, "recurrence_edit_scope": "series",
+                           "series_id": series, "reminders": reminders, "default_reminders": False,
+                           "status": text("STATUS", "CONFIRMED").lower(), "meet_url": ""}, calendar_id)
 
     def events(self, args):
-        start, end = window(args)
-        utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        root = self.xml("REPORT", self.url(args["calendar_id"]), f'''<c:calendar-query xmlns:d="DAV:" xmlns:c="{CAL}">
-          <d:prop><d:getetag/><c:calendar-data><c:expand start="{utc(start)}" end="{utc(end)}"/></c:calendar-data></d:prop>
-          <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{utc(start)}" end="{utc(end)}"/></c:comp-filter></c:comp-filter></c:filter>
-          </c:calendar-query>''', "1")
+        start, end = (moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ") for moment in window(args))
+        calendar_id = args["calendar_id"]
+        query = "\n          ".join((
+            f'<c:calendar-query xmlns:d="DAV:" xmlns:c="{CAL}">',
+            f'<d:prop><d:getetag/><c:calendar-data><c:expand start="{start}" end="{end}"/></c:calendar-data></d:prop>',
+            '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+            f'<c:time-range start="{start}" end="{end}"/></c:comp-filter></c:comp-filter></c:filter>',
+            '</c:calendar-query>'))
         rows = []
-        for response in root.findall(f"{{{DAV}}}response"):
-            data = response.findtext(f".//{{{CAL}}}calendar-data")
-            if not data:
+        for response in self.xml("REPORT", self.url(calendar_id), query, "1").findall("d:response", _NS):
+            if not (data := response.findtext(".//c:calendar-data", namespaces=_NS)):
                 continue
-            href = self.event_url(args["calendar_id"], response.findtext(f"{{{DAV}}}href"))
-            for event in self.parse(data).walk("VEVENT"):
-                row = self.normalize(event, args["calendar_id"], href, response.findtext(f".//{{{DAV}}}getetag") or "")
-                rows.append(self.with_delivery(args["calendar_id"], event, row))
-        rows.sort(key=lambda r: (r["start"], r["id"]))
+            href = self.event_url(calendar_id, response.findtext("d:href", namespaces=_NS))
+            revision = response.findtext(".//d:getetag", namespaces=_NS) or ""
+            rows += [self.with_delivery(calendar_id, event, self.normalize(event, calendar_id, href, revision))
+                     for event in self.parse(data).walk("VEVENT")]
+        rows.sort(key=lambda row: (row["start"], row["id"]))
         try:
             offset = int(args.get("cursor", "0"))
-            if offset < 0:
-                raise ValueError
         except ValueError:
+            offset = -1
+        if offset < 0:
             invalid("Invalid calendar page cursor")
-        limit = args.get("limit", 100)
-        return {"events": rows[offset:offset + limit], "next_cursor": str(offset + limit) if len(rows) > offset + limit else None}
+        end_index = offset + args.get("limit", 100)
+        return {"events": rows[offset:end_index], "next_cursor": str(end_index) if len(rows) > end_index else None}
 
     def raw(self, calendar_id, event_id):
         response = self.request("GET", self.event_url(calendar_id, event_id))
@@ -255,57 +245,59 @@ class FastmailCalendar(Provider):
 
     @staticmethod
     def master(document):
-        events = document.walk("VEVENT")
-        if not events:
+        if not (events := document.walk("VEVENT")):
             raise DomainError("calendar_provider_error", "Resource contains no event")
-        return next((e for e in events if "RECURRENCE-ID" not in e), events[0])
+        return next((event for event in events if "RECURRENCE-ID" not in event), events[0])
+
+    def _view(self, calendar_id, href, document, revision, delivery=True):
+        component = self.master(document)
+        event = self.normalize(component, calendar_id, href, revision)
+        return self.with_delivery(calendar_id, component, event) if delivery else event
 
     def get(self, calendar_id, event_id):
-        document, revision = self.raw(calendar_id, event_id)
-        event = self.normalize(self.master(document), calendar_id, event_id, revision)
-        return self.with_delivery(calendar_id, self.master(document), event)
+        return self._view(calendar_id, event_id, *self.raw(calendar_id, event_id))
 
     def edit(self, document, event, fields):
         from icalendar import Alarm, Calendar, vCalAddress
+
         if fields.get("google_meet"):
             invalid("Automatic Google Meet links require a Google event; put a supplied meeting link in location for Fastmail")
-        for source, name in (("title", "SUMMARY"), ("description", "DESCRIPTION"), ("location", "LOCATION")):
-            if source in fields:
-                event.pop(name, None)
-                event.add(name, fields[source])
-        for name in ("start", "end"):
-            property_name = "DT" + name.upper()
-            if name not in fields and not (fields.get("timezone") and event.get(property_name) is not None):
+        for field, name in (("title", "SUMMARY"), ("description", "DESCRIPTION"), ("location", "LOCATION")):
+            if field in fields:
+                _replace(event, name, fields[field])
+        zone = fields.get("timezone")
+        for field, name in (("start", "DTSTART"), ("end", "DTEND")):
+            if field in fields:
+                value = instant(fields[field])
+            elif zone and event.get(name) is not None:
+                value = event[name].dt
+            else:
                 continue
-            value = instant(fields[name]) if name in fields else event[property_name].dt
-            if isinstance(value, datetime) and fields.get("timezone"):
-                value = value.astimezone(ZoneInfo(fields["timezone"]))
-            event.pop(property_name, None)
-            event.add(property_name, value)
-            if name == "end":
+            if zone and isinstance(value, datetime):
+                value = value.astimezone(ZoneInfo(zone))
+            _replace(event, name, value)
+            if field == "end":
                 event.pop("DURATION", None)
         if "attendees" in fields:
-            previous = event.get("ATTENDEE", [])
-            previous = previous if isinstance(previous, list) else [previous]
-            existing = {str(a).lower(): a for a in previous}
+            existing = {str(person).lower(): person for person in _values(event, "ATTENDEE")}
             event.pop("ATTENDEE", None)
             for email in fields["attendees"]:
-                address = existing.get("mailto:" + email.lower())
-                if address is None:
-                    address = vCalAddress("mailto:" + email)
-                    address.params.update({"PARTSTAT": "NEEDS-ACTION", "RSVP": "TRUE"})
-                event.add("ATTENDEE", address)
+                if (person := existing.get("mailto:" + email.lower())) is None:
+                    person = vCalAddress("mailto:" + email)
+                    person.params.update({"PARTSTAT": "NEEDS-ACTION", "RSVP": "TRUE"})
+                event.add("ATTENDEE", person)
         if "recurrence" in fields:
-            for name in ("RRULE", "EXDATE", "RDATE"):
+            for name in _RECURRENCE:
                 event.pop(name, None)
-            if fields["recurrence"]:
-                parsed = Calendar.from_ical("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" + "\r\n".join(fields["recurrence"]) + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
-                for name, value in self.master(parsed).items():
+            if rules := fields["recurrence"]:
+                text = "\r\n".join(("BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", *rules,
+                                    "END:VEVENT", "END:VCALENDAR", ""))
+                for name, value in self.master(Calendar.from_ical(text)).items():
                     event[name] = value
             else:
-                document.subcomponents = [c for c in document.subcomponents if c.name != "VEVENT" or c is event]
+                document.subcomponents = [part for part in document.subcomponents if part.name != "VEVENT" or part is event]
         if "reminders" in fields:
-            event.subcomponents = [c for c in event.subcomponents if c.name != "VALARM"]
+            event.subcomponents = [part for part in event.subcomponents if part.name != "VALARM"]
             for minutes in fields["reminders"]:
                 alarm = Alarm()
                 alarm.add("ACTION", "DISPLAY")
@@ -315,12 +307,13 @@ class FastmailCalendar(Provider):
 
     def mutate(self, operation, args):
         from icalendar import Calendar, Event, vCalAddress
+
         calendar_id = args["calendar_id"]
         creating = operation == "calendar_event_create"
         if creating:
             validate_event(args)
             organizer = args.get("organizer", self.identities[0])
-            if organizer.lower() not in {a.lower() for a in self.identities}:
+            if not self._own(organizer):
                 invalid("Use a configured Fastmail organizer address")
             url = self.created_url(calendar_id, args["request_key"])
             document, event = Calendar(), Event()
@@ -343,72 +336,57 @@ class FastmailCalendar(Provider):
                 self.request("DELETE", url, headers=headers)
                 return {"deleted": True, "event_id": args["event_id"]}
             if operation == "calendar_event_respond":
-                if args["attendee"].lower() not in {a.lower() for a in self.identities}:
+                if not self._own(args["attendee"]):
                     invalid("Respond using a configured Fastmail address")
-                attendees = event.get("ATTENDEE", [])
-                attendees = attendees if isinstance(attendees, list) else [attendees]
-                found = [a for a in attendees if str(a).lower() == "mailto:" + args["attendee"].lower()]
+                address = "mailto:" + args["attendee"].lower()
+                found = [person for person in _values(event, "ATTENDEE") if str(person).lower() == address]
                 if not found:
                     invalid("This address is not an attendee")
                 found[0].params["PARTSTAT"] = args["response"].upper()
             else:
-                fields = args["changes"]
                 current = self.normalize(event, calendar_id, url, revision)
+                fields = args["changes"]
                 validate_event({**current, **fields})
-                # Preserve the series timezone when changing its times.
-                fields = {**fields, **({"timezone": current["timezone"]} if current["timezone"] and "timezone" not in fields else {})}
+                if current["timezone"]:     # a series keeps its zone when its times change
+                    fields = {"timezone": current["timezone"], **fields}
                 self.edit(document, event, fields)
                 event["SEQUENCE"] = int(event.get("SEQUENCE", 0)) + 1
-        event.pop("DTSTAMP", None)
-        event.add("DTSTAMP", datetime.now(timezone.utc))
+        _replace(event, "DTSTAMP", datetime.now(timezone.utc))
         response = self.request("PUT", url, content=document.to_ical(),
-            headers={**headers, "Content-Type": "text/calendar; charset=utf-8"}, allowed=(412,) if creating else ())
+                                headers={**headers, "Content-Type": "text/calendar; charset=utf-8"},
+                                allowed=(412,) if creating else ())
         try:
             if response.status_code == 412:
                 existing, _ = self.raw(calendar_id, url)
                 if str(self.master(existing).get("X-QORQUT-REQUEST", "")) != self.fingerprint(args):
                     raise DomainError("idempotency_conflict", "That calendar request key already created a different event")
-            document, revision = self.raw(calendar_id, url)
-            event = self.normalize(self.master(document), calendar_id, url, revision)
-            if operation != "calendar_event_respond":
-                event = self.with_delivery(calendar_id, self.master(document), event)
+            event = self._view(calendar_id, url, *self.raw(calendar_id, url), delivery=operation != "calendar_event_respond")
         except DomainError as error:
-            # The write was answered, so a failure to read it back refuses nothing; a different event under the key does.
+            # The write was answered: only a different event under the key means it was not accepted.
             error.accepted = error.code != "idempotency_conflict"
             raise
         return {"event": event}
 
     def with_delivery(self, calendar_id, component, event):
-        """Add each attendee's delivery to an event on a calendar Fastmail schedules itself; a synced calendar has none."""
         if self.other_people(event.get("attendees")) and self.own_guests(calendar_id):
             return self.deliveries(component, event)
         return event
 
     @staticmethod
     def delivery(code):
-        """RFC 6638 3.2.9 SCHEDULE-STATUS: 1.1 and 1.2 sent, 1.0 pending, 3.x and 5.x failed, anything else unknown."""
+        """RFC 6638 SCHEDULE-STATUS."""
         value = str(code or "").split(";", 1)[0].strip()
         if value in {"1.1", "1.2"}:
             return "sent"
         if value == "1.0":
             return "pending"
-        if value.split(".", 1)[0] in {"3", "5"}:
-            return "failed"
-        return "unknown"
+        return "failed" if value.split(".", 1)[0] in {"3", "5"} else "unknown"
 
     def deliveries(self, component, event):
-        """The event read back after a change, each attendee's delivery added from its SCHEDULE-STATUS parameter."""
-        codes = {}
-        rows = component.get("ATTENDEE", [])
-        rows = rows if isinstance(rows, list) else [rows]
-        for row in rows:
-            code = row.params.get("SCHEDULE-STATUS")
-            codes[email_of(row).lower()] = str(code) if code is not None else None
+        codes = {email_of(row).lower(): row.params.get("SCHEDULE-STATUS") for row in _values(component, "ATTENDEE")}
         attendees = []
         for attendee in event.get("attendees", []):
             code = codes.get(attendee["email"].lower())
-            attendee = {**attendee, "delivery": self.delivery(code)}
-            if code is not None:
-                attendee["delivery_code"] = code
-            attendees.append(attendee)
+            extra = {} if code is None else {"delivery_code": str(code)}
+            attendees.append({**attendee, "delivery": self.delivery(code), **extra})
         return {**event, "attendees": attendees}

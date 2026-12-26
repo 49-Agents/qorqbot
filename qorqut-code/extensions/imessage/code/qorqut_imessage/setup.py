@@ -1,7 +1,3 @@
-"""Turning iMessage on. There is no code to scan and no key: the owner presses Turn on, or asks Ordubashy, and this checks the
-two permissions macOS gives (reading Messages needs Full Disk Access, sending needs Automation). Qorqbot never changes
-them; a missing one is said with where to switch it on, and nothing is saved until both are there."""
-
 from __future__ import annotations
 
 from qorqut.extensions import SetupStatus
@@ -14,13 +10,10 @@ NO_ORDUBASHY = "iMessage is turned on for the owner's Ordubashy, and there is no
 
 
 class RuntimeHost(WhatsAppHost):
-    """What turning on needs from the running installation: the Ordubashy, the send worker and the owner's grant."""
     operation, prefix, label = SEND, ID, "iMessage"
 
 
 class Setup:
-    """The extension's ``setup_handler``. ``check`` asks Messages once, which makes macOS ask the owner the first time."""
-
     def __init__(self, operations, host, *, check=sender.check):
         self.operations, self.host, self.check = operations, host, check
 
@@ -41,7 +34,7 @@ class Setup:
             self.operations.messages().check()
             self.check()
             self.host.register_worker()
-            self.host.grant(agent_id)        # a deny the owner already set is kept
+            self.host.grant(agent_id)  # a deny the owner set stays
             store.save(self.operations.root, agent_id)
         except DomainError as problem:
             return SetupStatus("needs_attention", problem.message)

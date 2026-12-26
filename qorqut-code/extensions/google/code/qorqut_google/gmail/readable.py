@@ -1,31 +1,14 @@
-"""Readable text for an agent's read of a message whose body is HTML source.
-
-A marketing or receipt mail carries tens of thousands of characters of markup around a few hundred words. An agent reads
-the words, the links and the image descriptions; the markup only fills its context. This module turns HTML source into
-that text and nothing else. It is used only on what ``google_gmail_message_get`` and ``google_gmail_thread_get`` return to the
-caller: the engine's message, the dashboard's view and the immutable source of a reply or forward keep the original.
-
-The engine may label a body ``Text`` although it is the HTML part of an HTML-only mail, so the label cannot be trusted.
-HTML is recognised from the content itself. (A copy of the Fastmail extension's module: that one is an optional add-on
-this package must not import.)
-"""
-
-from __future__ import annotations
-
 from html.parser import HTMLParser
 import re
 
 FORMATS = ("text", "source")
-# Structural tags a plain-text mail does not contain; a stray "<p>" or "<a>" in prose is not enough to call it HTML.
+# A stray <p> or <a> in prose must not count as HTML.
 _HTML = re.compile(r"<\s*(?:!doctype\s+html|html|head|body|table|div)\b", re.IGNORECASE)
-_SKIPPED = frozenset({"script", "style", "head", "title", "noscript", "template", "svg"})
-_BLOCKS = frozenset({"address", "article", "aside", "blockquote", "br", "center", "dd", "div", "dl", "dt", "footer", "form",
-                     "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
-                     "table", "tr", "ul"})
-_VOID = frozenset({"br", "hr", "img", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"})
-# Invisible padding that mail senders put after the preview line: zero-width characters, soft hyphens and joiners.
-_INVISIBLE = re.compile("[­͏؜ᅟᅠ឴឵᠎​-‏ - ⁠-⁤﻿]")
-_SPACES = re.compile(r"[ \t\r\f\v ]+")
+_SKIPPED = frozenset("script style head title noscript template svg".split())
+_BLOCKS = frozenset("address article aside blockquote br center dd div dl dt footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table tr ul".split())
+# The padding mail senders put after the preview line.
+_INVISIBLE = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202f\u2060-\u2064\ufeff]")
+_SPACES = re.compile(r"[ \t\r\f\v\xa0]+")
 _LINKED = re.compile(r"^(?:https?:|mailto:|tel:)", re.IGNORECASE)
 
 
@@ -40,10 +23,9 @@ class _Text(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag == "body":
-            self.skipping = 0       # the head has ended, also when its own end tag was left out
+            self.skipping = 0  # the head's end tag may be left out
         if tag in _SKIPPED:
-            self.skipping += tag not in _VOID
-            return
+            self.skipping += 1
         if self.skipping:
             return
         attributes = dict(attrs)
@@ -54,15 +36,14 @@ class _Text(HTMLParser):
         if tag == "li":
             self.parts.append("- ")
         elif tag == "img":
-            alt = " ".join((attributes.get("alt") or "").split())
-            if alt:
+            if alt := " ".join((attributes.get("alt") or "").split()):
                 self.parts.append(f"[image: {alt}]")
         elif tag == "a":
             href = (attributes.get("href") or "").strip()
             self.links.append((href if _LINKED.match(href) else "", len(self.parts)))
 
     def handle_startendtag(self, tag, attrs):
-        if tag not in _SKIPPED:     # written as ``<title/>`` it holds nothing, and no end tag follows
+        if tag not in _SKIPPED:  # <title/> holds nothing and gets no end tag
             self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
@@ -74,7 +55,6 @@ class _Text(HTMLParser):
         if tag == "a" and self.links:
             href, start = self.links.pop()
             shown = "".join(self.parts[start:]).strip()
-            # A link whose text is already its address, or that has no address an agent can open, adds nothing.
             if href and href not in shown and shown.rstrip("/") != href.removeprefix("mailto:").rstrip("/"):
                 self.parts.append(f" <{href}>")
         if tag in _BLOCKS:
@@ -86,25 +66,15 @@ class _Text(HTMLParser):
 
 
 def text_of(source: str) -> str:
-    """The words, link addresses and image descriptions of HTML source, one block per line."""
     parser = _Text()
     parser.feed(source)
     parser.close()
-    lines = []
-    for line in _INVISIBLE.sub("", "".join(parser.parts)).split("\n"):
-        line = _SPACES.sub(" ", line).strip()
-        # Layout tables leave long runs of empty blocks; one blank line is enough to keep paragraphs apart.
-        if line or (lines and lines[-1]):
-            lines.append(line)
-    return "\n".join(lines).strip()
+    lines = _INVISIBLE.sub("", "".join(parser.parts)).split("\n")
+    text = "\n".join(_SPACES.sub(" ", line).strip() for line in lines)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def readable(result, body_format="text"):
-    """``result`` with every HTML message body in it replaced by its text; ``source`` leaves the result untouched.
-
-    A converted body says so: ``markup_removed`` with the size of the source and how to read the source instead. Bodies
-    that are already plain text are returned as they are.
-    """
     if body_format == "source":
         return result
     if isinstance(result, list):

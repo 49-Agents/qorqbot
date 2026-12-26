@@ -1,7 +1,3 @@
-"""The owner's "Chat privacy" panel: which chats no agent may see (``hidden``), and which may be sent to after the owner's
-approval but never read (``send_only``). The rules mean what WhatsApp's do and ``Messages`` applies them to every read. Only
-the owner's dashboard reads or changes them; no tool, guide or answer names them."""
-
 from __future__ import annotations
 
 import threading
@@ -16,12 +12,11 @@ _SET = threading.Lock()
 
 
 def listing(operations, query="", after_chat="") -> dict:
-    """One page of the chats and every rule. The rules are answered also when Messages cannot be read."""
+    """One page of chats and every rule; the rules also when Messages cannot be read."""
     if not isinstance(query, str) or not isinstance(after_chat, str):
         raise DomainError("validation_error", INVALID_QUERY)
-    rules = store.rules(operations.root)
-    answer = {"chats": [], "next_after": "", "connected": False,
-              "rules": [{key: rule[key] for key in ("chat_id", "name", "mode")} for rule in rules]}
+    rules = [{key: rule[key] for key in ("chat_id", "name", "mode")} for rule in store.rules(operations.root)]
+    answer = {"chats": [], "next_after": "", "connected": False, "rules": rules}
     try:
         page = operations.messages().read({"action": "chats", "query": query, "after_chat": after_chat, "limit": PAGE_LIMIT})
     except DomainError as problem:
@@ -34,7 +29,7 @@ def listing(operations, query="", after_chat="") -> dict:
 
 
 def change(operations, chat_id, mode) -> dict:
-    """Store one chat's mode and answer the new list. The files opened from a chat that is now private are removed."""
+    """Stores one chat's mode, removes files opened from a chat now private, and answers the new listing."""
     if mode not in MODES:
         raise DomainError("validation_error", INVALID_MODE)
     if not isinstance(chat_id, str) or not 1 <= len(chat_id) <= ID_LIMIT:
