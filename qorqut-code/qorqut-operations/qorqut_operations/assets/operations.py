@@ -80,10 +80,9 @@ class AssetOperations:
             metadata = {key: value for key, value in args.items() if key in {"group", "topic", "notes", "batch"}}
             metadata.update(filename=PurePosixPath(path).name, media_type=args.get("media_type") or mimetypes.guess_type(name)[0] or "application/octet-stream",
                             size=len(data), at=builder.at, by=ctx.principal_id)
-            self.store.write(builder, uow, kind="asset", path=path, data=data, metadata=metadata)
+            identity = self.store.write(builder, uow, kind="asset", path=path, data=data, metadata=metadata)
             if args.get("task_ids"):
-                created = next(change for change in builder.changes if change.resource.resource_type == "documents")
-                link_new_resource(builder, uow, "documents", created.resource.resource_id, args["task_ids"])
+                link_new_resource(builder, uow, "documents", identity, args["task_ids"])
         else:
             row = self.store.get(ctx, args["asset_id"], uow, kinds={"asset"})
             if operation == "assets_delete":

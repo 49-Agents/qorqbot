@@ -49,12 +49,12 @@ def _state(row) -> str:
     return "not_installed"
 
 
-def states(environ=None, run=None) -> dict:
+def states() -> dict:
     """``{"claude": {"state": ...}, "codex": {"state": ...}}`` from the status Settings shows. A status that cannot be read is
     ``unknown`` for both: nothing is then refused on its account (the open itself still finds the client or not)."""
     try:
         from qorqut import owner_settings
-        view = owner_settings.agent_clients_view(environ) if run is None else owner_settings.agent_clients_view(environ, run=run)
+        view = owner_settings.agent_clients_view()
     except Exception:  # noqa: BLE001
         return {name: {"state": "unknown"} for name in table.CLIENTS}
     return {name: {"state": _state(view.get(name))} for name in table.CLIENTS}

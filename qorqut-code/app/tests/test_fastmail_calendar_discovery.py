@@ -347,6 +347,19 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(attendees[GUEST]["delivery"], "sent")
         self.assertEqual(attendees[ADDRESS]["delivery"], "unknown")
 
+    def test_an_invitation_written_with_mailto_in_capitals_keeps_plain_addresses(self):
+        rows = self.calendars()
+        path = self.seed(rows["Robin Hale"]["id"])
+        etag, content = self.fake.resources[path]
+        content = content.replace(b"mailto:", b"MAILTO:").replace(
+            b"SUMMARY:", b"ORGANIZER:MAILTO:" + GUEST.encode() + b"\r\nSUMMARY:")
+        self.fake.resources[path] = (etag, content)
+        with self.provider() as provider:
+            event = provider.get(rows["Robin Hale"]["id"], path)
+            self.assertFalse(provider.other_people([row for row in event["attendees"] if row["email"] != GUEST]))
+        self.assertEqual(event["organizer"], GUEST)
+        self.assertEqual({row["email"]: row["delivery"] for row in event["attendees"]}, {ADDRESS: "unknown", GUEST: "sent"})
+
     def test_a_read_of_a_synced_calendar_shows_no_delivery(self):
         rows = self.calendars()
         path = self.seed(rows["Google"]["id"])

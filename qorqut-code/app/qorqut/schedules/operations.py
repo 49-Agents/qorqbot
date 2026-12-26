@@ -24,7 +24,6 @@ from qorqut_operations.contracts import (
     DomainError,
     FieldChange,
     PreviewResource,
-    Principal,
     StructuredPreview,
     new_id,
     plain,
@@ -37,7 +36,6 @@ from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.agents.global_scope import active_global
 from qorqut.agents.roles import SESSION_ROLE, WATCHER_REFUSAL, is_watcher
-from qorqut.native_chat.fresh_runs import stamp as fresh_stamp
 from qorqut.schedules import script_adapter
 from qorqut.schedules.cards import CARD_KINDS, create_state_card
 from qorqut.schedules.handlers.session import FIRST_SLOT_GRACE
@@ -364,12 +362,12 @@ def _approval_from_uow(uow, plan, schedule_id: str) -> dict | None:
     }
 
 
-def _approval_from_operation(uow, operation: str) -> dict | None:
-    """The approving Signoff of the one operation being applied right now (writes are serialized), or None on a direct call.
+def _script_approval(uow) -> dict | None:
+    """The approving Signoff of the ``schedules_script_set`` being applied right now (writes are serialized), or None on a direct call.
     A script's rows are written by the script service, so there is no resource claim to find it by."""
     receipt = uow.connection.execute(
-        "SELECT signoff_id FROM apply_receipts WHERE state = 'applying' AND signoff_id IS NOT NULL AND operation_name = ?",
-        (operation,)).fetchone()
+        "SELECT signoff_id FROM apply_receipts WHERE state = 'applying' AND signoff_id IS NOT NULL "
+        "AND operation_name = 'schedules_script_set'").fetchone()
     if not receipt:
         return None
     signoff = uow.repository("signoffs", project_id=None).get(receipt["signoff_id"])
@@ -726,10 +724,6 @@ class ScheduleOperations:
         if ctx.project_id is None and row["project_id"] is not None and not is_archived_project(uow.connection, row["project_id"]):
             raise DomainError("invalid_plan", "Project content requires a separate project-owned proposal")
 
-    @staticmethod
-    def script_scope(ctx) -> tuple[str, str | None]:
-        return ("project", ctx.project_id) if ctx.project_id else ("global", None)
-
     def script_writer(self, ctx, uow, args=None):
         """The owner or Ordubashy at the call's scope; a Global script also needs ``manage_global_routines``."""
         ctx, kind = self.requester(ctx, uow, args)
@@ -777,6 +771,8 @@ class ScheduleOperations:
             if before is not None and raw.get("cron") == stored.get("cron") and (raw.get("timezone") or stored.get("timezone")) == stored.get("timezone"):
                 when = None  # the time is unchanged: no retime, so the cursor stays
             else:
+                if stored.get("timezone") and not raw.get("timezone"):
+                    raw["timezone"] = stored["timezone"]
                 when = normalize_when(raw, self.clock(), str(self.runs.zone))
                 if when.get("max_occurrences") is not None:
                     raise DomainError("validation_error", "A script schedule takes no max_occurrences")
@@ -812,7 +808,7 @@ class ScheduleOperations:
         from qorqut_operations.contracts import InvocationOptions
         before, definition, when = self._script_inputs(ctx, args, InvocationOptions(), uow) if not args.get("schedule_id") else \
             self._script_inputs(ctx, args, InvocationOptions(expected_revision=self._current_revision(uow, args["schedule_id"])), uow)
-        approval = _approval_from_operation(uow, "schedules_script_set")
+        approval = _script_approval(uow)
         now = self.clock()
         if before is not None:
             script_adapter.edit(self.runtime, uow, ctx, before["id"], definition, when, before["revision"], now=now)
@@ -845,7 +841,7 @@ class ScheduleOperations:
         return {"schedule": self.detail(uow, row, ctx), **(result if isinstance(result, dict) else {})}
 
     def script_costs(self, ctx, args, options, uow):
-        ctx, _ = self.script_reader(ctx, uow, args)
+        ctx, _ = self.script_writer(ctx, uow, args)
         scope = "global" if ctx.project_id is None else "project"
         if args.get("schedule_id"):
             self.row(ctx, uow, args["schedule_id"], action_kind="script", same_project=False)
@@ -853,12 +849,6 @@ class ScheduleOperations:
         if args.get("schedule_id"):
             call["routine_id"] = args["schedule_id"]
         return script_adapter.costs(self.runtime, uow, ctx, call)
-
-    def script_reader(self, ctx, uow, args):
-        ctx, kind = self.requester(ctx, uow, args)
-        if ctx.project_id is None and GLOBAL_SCRIPTS not in ctx.global_capabilities:
-            raise DomainError("forbidden", "Global script schedules need the manage_global_routines capability")
-        return ctx, kind
 
     # ----- schedules_preview ------------------------------------------------------------------------------------------
 
@@ -1368,10 +1358,9 @@ class ScheduleOperations:
 
     # ----- schedules_pause --------------------------------------------------------------------------------------------
 
-    def prepare_pause(self, ctx, args, options, uow, *, operation_name: str = "schedules_pause",
-                      action_kind: str | None = None, include_ended: bool = False):
+    def pause_prepare(self, ctx, args, options, uow):
         ctx, kind = self.requester(ctx, uow, args)
-        before = self.row(ctx, uow, args["schedule_id"], action_kind=action_kind, include_ended=include_ended)
+        before = self.row(ctx, uow, args["schedule_id"], include_ended=False)
         self.archived_only_from_global(ctx, before, uow)
         if before["status"] == "ended":
             raise DomainError("invalid_transition", "An ended schedule cannot be paused or resumed")
@@ -1414,7 +1403,7 @@ class ScheduleOperations:
                 # Timing belongs to the engine: leave next_at and last_slot NULL on resume. A kind that keeps its
                 # cursor (message) resumes where it was: a due slot fires once at once, an interval keeps its phase.
                 values.update(last_slot=None, next_at=None)
-        builder = self.builder(ctx, operation_name, args,
+        builder = self.builder(ctx, "schedules_pause", args,
                                f"{'Pause' if paused else 'Resume'} schedule: {before['name']}", scoped=True)
         builder.record(
             SCHEDULES,
@@ -1432,7 +1421,7 @@ class ScheduleOperations:
         handler = handlers.get(action_kind) if handlers is not None else None
         return bool(getattr(handler, "keeps_cursor_on_pause", False))
 
-    def apply_pause_row(self, ctx, plan, uow) -> dict:
+    def pause_apply(self, ctx, plan, uow):
         self.requester(ctx, uow)
         args = plain(plan.arguments)
         row = apply_records(ctx, plan, uow)[0]
@@ -1456,25 +1445,17 @@ class ScheduleOperations:
                 "reason": reason,
                 "next_run": next_run,
             })
-        return row
-
-    def pause_prepare(self, ctx, args, options, uow):
-        return self.prepare_pause(ctx, args, options, uow)
-
-    def pause_apply(self, ctx, plan, uow):
-        row = self.apply_pause_row(ctx, plan, uow)
         return {"schedule": self.detail(uow, row, ctx)}
 
     # ----- schedules_remove -------------------------------------------------------------------------------------------
 
-    def prepare_remove(self, ctx, args, options, uow, *, operation_name: str = "schedules_remove",
-                       action_kind: str | None = None, include_ended: bool = True):
+    def remove_prepare(self, ctx, args, options, uow):
         ctx, _ = self.requester(ctx, uow, args)
-        before = self.row(ctx, uow, args["schedule_id"], action_kind=action_kind, include_ended=include_ended)
+        before = self.row(ctx, uow, args["schedule_id"])
         self.archived_only_from_global(ctx, before, uow)
         if before["status"] == "ended":
             raise DomainError("invalid_transition", "Schedule is already removed")
-        builder = self.builder(ctx, operation_name, args, f"Remove schedule: {before['name']}", scoped=True)
+        builder = self.builder(ctx, "schedules_remove", args, f"Remove schedule: {before['name']}", scoped=True)
         if before["action_kind"] == "message" and self.reminder_id_of(before) is not None:
             # A reminder is cancelled by the reminder service, which ends the schedule and closes the open occurrence.
             return builder.build()
@@ -1493,7 +1474,7 @@ class ScheduleOperations:
         )
         return builder.build()
 
-    def apply_remove_row(self, ctx, plan, uow) -> dict:
+    def _removed_row(self, ctx, plan, uow) -> dict:
         self.requester(ctx, uow)
         args = plain(plan.arguments)
         current = self.row(ctx, uow, args["schedule_id"], include_ended=True)
@@ -1521,11 +1502,8 @@ class ScheduleOperations:
             })
         return row
 
-    def remove_prepare(self, ctx, args, options, uow):
-        return self.prepare_remove(ctx, args, options, uow)
-
     def remove_apply(self, ctx, plan, uow):
-        row = self.apply_remove_row(ctx, plan, uow)
+        row = self._removed_row(ctx, plan, uow)
         return {"removed": row["id"], "schedule": self.detail(uow, row, ctx)}
 
     # ----- reads ------------------------------------------------------------------------------------------------------

@@ -112,11 +112,7 @@ class ReconnectBridge:
                     self.protocol = value['result'].get('protocolVersion')
                     value['result'].setdefault('capabilities', {}).setdefault('tools', {})['listChanged'] = True
                 return value
-        except httpx.ConnectError:
-            raise Unavailable(undispatched=True) from None
-        except httpx.ConnectTimeout:
-            raise Unavailable(undispatched=True) from None
-        except httpx.PoolTimeout:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             raise Unavailable(undispatched=True) from None
         except httpx.HTTPError:
             raise Unavailable() from None
@@ -148,11 +144,6 @@ class ReconnectBridge:
         self.read_tools = reads
         self.initialized_notice = self.discovered = True
         self.emit({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
-        self.observe_migration()
-
-    def observe_migration(self):
-        # MCP activity does not prove which cached native configuration slot ran.
-        return False
 
     def reset_connection(self):
         self.generation += 1
@@ -242,6 +233,12 @@ class ReconnectBridge:
         except (DomainError, OSError, ValueError):
             return self.failure(message, self.instruction('connection-refused'))
 
+    def is_safe(self, message):
+        """Whether the request only reads, so it may be sent again."""
+        name = message.get('params', {}).get('name')
+        return message['method'] in SAFE_METHODS or (
+            message['method'] == 'tools/call' and isinstance(name, str) and name in self.read_tools)
+
     def _handle(self, message, deadline, require_read=False):
         method = message.get('method')
         if not method:  # No server-initiated requests are used by this endpoint.
@@ -251,9 +248,7 @@ class ReconnectBridge:
         if method == 'initialize':
             self.initialize = message
             self.reset_connection()
-        safe = method in SAFE_METHODS or (method == 'tools/call' and
-                    isinstance(message.get('params', {}).get('name'), str) and
-                    message.get('params', {}).get('name') in self.read_tools)
+        safe = self.is_safe(message)
         needs_reconnect = method != 'initialize' and self.session is None and self.initialize is not None
         immediate_reconnect = False
         uncertain = False
@@ -267,9 +262,7 @@ class ReconnectBridge:
                         return self.failure(message, self.instruction('connection-uncertain-write'))
                     # Discovery may have been empty when this request arrived.
                     # Reclassify before dispatch, never after an uncertain write.
-                    safe = method in SAFE_METHODS or (method == 'tools/call' and
-                        isinstance(message.get('params', {}).get('name'), str) and
-                        message.get('params', {}).get('name') in self.read_tools)
+                    safe = self.is_safe(message)
                 if require_read and (not self.discovered or message['params']['name'] not in self.read_tools):
                     return self.failure(message, self.instruction('connection-refused'))
                 response = self.post(message, deadline)

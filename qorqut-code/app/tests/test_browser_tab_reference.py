@@ -13,7 +13,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut.bootstrap import browser
-from qorqut.browser import idle_tabs, live, sign_in, tab_reference
+from qorqut.browser import control, idle_tabs, live, tab_reference
 from qorqut.browser.access import BrowserAccess
 from qorqut.native_chat import references
 
@@ -47,7 +47,7 @@ class CommandTestCase(unittest.TestCase):
         return session
 
     def run_command(self, tabs, *, instance=f"configured:{AGENT}", endpoint=ENDPOINT):
-        with mock.patch.object(sign_in, "_get_json", return_value=tabs) as get:
+        with mock.patch.object(control, "devtools_json", return_value=tabs) as get:
             self.listing = get
             code, out, errors = tab_reference.runner()(self.workspace, ["tab-reference"], target=(endpoint, self.target[1]),
                                                        instance=instance, capture=True, pinned=True)
@@ -72,7 +72,7 @@ class CommandTest(CommandTestCase):
 
     def test_a_browser_that_answers_once_and_then_fails_still_gives_the_reference_without_a_label(self):
         self.bind(TAB)
-        with mock.patch.object(sign_in, "_get_json", side_effect=[listed(TAB), OSError("gone")]):
+        with mock.patch.object(control, "devtools_json", side_effect=[listed(TAB), OSError("gone")]):
             code, out, _ = tab_reference.runner()(self.workspace, ["tab-reference"], target=self.target, instance=f"configured:{AGENT}")
         reply = json.loads(out)
         self.assertEqual((code, reply["reference"], "title" in reply, "url" in reply), (0, {"type": "tab", "id": f"{AGENT}:{TAB}"}, False, False))
@@ -123,7 +123,7 @@ class CommandTest(CommandTestCase):
     def test_a_browser_that_does_not_answer_is_a_browser_error_like_any_commands_and_nothing_is_named(self):
         self.bind(TAB)
         for failure in (OSError("refused"), ValueError("not json")):
-            with mock.patch.object(sign_in, "_get_json", side_effect=failure), self.assertRaises(browser.BrowserError):
+            with mock.patch.object(control, "devtools_json", side_effect=failure), self.assertRaises(browser.BrowserError):
                 tab_reference.runner()(self.workspace, ["tab-reference"], target=self.target, instance=f"configured:{AGENT}")
 
     def test_a_browser_that_is_not_on_this_computer_is_refused_before_anything_is_touched(self):

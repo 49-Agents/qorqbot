@@ -2,10 +2,9 @@
 
 No service, client, database or network is touched: a conversation is a small transcript file written by the test, and the
 store's own files are read back as they are written."""
+import errno
 import json
-import os
 from pathlib import Path
-import shutil
 import stat
 import tempfile
 import unittest
@@ -126,6 +125,13 @@ class Fixture(unittest.TestCase):
         # The title is the file's; the model and effort of the row are the owner's and are left alone.
         self.assertEqual((row["title"], row["model"], row["cwd"]), ("A later title", None, str(self.root)))
 
+    def test_an_unchanged_scan_looks_once_for_the_class_of_a_folder_many_conversations_share(self):
+        items = [self.conversation(conversation=f"{number}{CONVERSATION[1:]}") for number in range(5)]
+        self.assertEqual(self.store.adopt(items), 5)
+        with mock.patch.object(found_module, "work_class", side_effect=found_module.work_class) as placed:
+            self.assertEqual(self.store.adopt(items), 0)
+        self.assertEqual(placed.call_count, 1)
+
     def test_a_conversation_whose_file_is_gone_leaves_the_list_and_stays_in_the_file(self):
         self.store.adopt([self.conversation()])
         (row,) = self.found_rows()
@@ -196,6 +202,47 @@ class Fixture(unittest.TestCase):
             self.assertEqual(len(lines.records), 1)
             # A write never replaces the index it reads.
             self.assertEqual(store.rename(own["id"], "Kept")["name"], "Kept")
+
+    def test_a_found_file_that_could_not_be_read_once_keeps_every_row(self):
+        self.store.adopt([self.conversation()])
+        (row,) = self.found_rows()
+        self.store.rename(row["id"], "Mine")
+        self.store.set_state(row["id"], "done")
+        self.store.archive(row["id"])
+        before = (self.root / "found.json").read_bytes()
+        real = Path.read_bytes
+
+        def failing(path):
+            if path.name == "found.json":
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", failing):
+            with self.assertRaises(DomainError) as raised:
+                self.store.adopt([self.conversation(), self.conversation(conversation=OTHER_CONVERSATION)])
+            self.assertEqual(raised.exception.code, "operation_failed")
+        self.assertEqual((self.root / "found.json").read_bytes(), before)
+        # The next tick reads the file again: the new conversation is taken in beside the row that was there.
+        self.assertEqual(self.store.adopt([self.conversation(), self.conversation(conversation=OTHER_CONVERSATION)]), 1)
+        kept = self.store.get(row["id"])
+        self.assertEqual((kept["name"], kept["state"], kept["archived"]), ("Mine", "done", True))
+
+    def test_no_change_is_written_over_a_damaged_found_file(self):
+        self.load_class()
+        self.store.adopt([self.conversation()])
+        (row,) = self.found_rows()
+        changes = (lambda: self.store.adopt([self.conversation()]), lambda: self.store.rename(row["id"], "Mine"),
+                   lambda: self.store.mark_seen(row["id"], "2026-12-15T11:00:00.000Z"),
+                   lambda: self.store.set_group(row["id"], CLASS))
+        for damaged in ("{", json.dumps(self.found_document() | {"schema_version": 2})):
+            (self.root / "found.json").write_text(damaged, encoding="utf-8")
+            for change in changes:
+                with self.assertRaises(DomainError) as raised:
+                    change()
+                self.assertEqual(raised.exception.code, "operation_failed")
+                self.assertEqual((self.root / "found.json").read_text(encoding="utf-8"), damaged)
+            # A new session needs only the ids of that file, so it is created all the same.
+            self.assertEqual(self.store.create(CLASS, "claude")["class"], CLASS)
 
     # -- the class the owner moves a conversation to
 

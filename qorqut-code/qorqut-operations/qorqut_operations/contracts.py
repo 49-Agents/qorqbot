@@ -31,6 +31,16 @@ def new_id() -> str:
     return str(uuid4())
 
 
+def namespace_of(project_id: str | None) -> str:
+    """The name of an owning scope: a project's, or Global when there is none."""
+    return "global" if project_id is None else "project:" + project_id
+
+
+def selected_namespace(ctx, arguments) -> str:
+    """The caller's own namespace: its selected project, otherwise Global (which needs a global capability)."""
+    return "project:" + ctx.project_id if ctx.project_id else "global"
+
+
 def plain(value: Any) -> Any:
     """Make a fresh JSON value; reject values whose canonical meaning is unclear."""
     if is_dataclass(value) and not isinstance(value, type):

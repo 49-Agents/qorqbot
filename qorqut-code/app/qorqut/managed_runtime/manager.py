@@ -45,7 +45,6 @@ import uuid
 from qorqut import account_state, agent_cli_launch
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks
-from qorqut_system import processes as _processes
 
 from . import account_errors
 from . import clients as table
@@ -68,7 +67,6 @@ MAX_STAGED = 16
 # What a permission card shows of a tool input: the whole command or input, up to this many characters.
 INPUT_TEXT_LIMIT = 20000
 IDLE_SECONDS = 900
-ANCESTOR_HOPS = 24
 ACTIVITY_INTERVAL = 1.0
 MAX_BUFFERED_EVENTS = 1000
 # States of a host record that mean a claude process may still be running.
@@ -245,17 +243,24 @@ def _view(record, status):
             "turn_started_at": status.get("turn_started_at"), "can_stop": phase in WORKING,
             "pending": _pending(status.get("pending")), "last_turn_status": status.get("last_turn_status"),
             "turn_error": _turn_error(status), "turn_error_kind": label.get("kind"), "turn_error_resets_at": label.get("resets_at"),
-            "turn_error_resets_text": label.get("resets_text"),
+            "turn_error_resets_text": label.get("resets_text"), "turn_only_dropped": _only_dropped(last),
             "turn_finished_at": last.get("finished_at") if isinstance(last.get("finished_at"), str) else None, "provider": provider,
             "session_id": record.get("session_id"), "closed_reason": None, "closed_text": None, "usage": _context_usage(status),
             "last_activity_at": status.get("last_activity_at"), "background": status.get("background"),
             "answered_at": (status.get("usage") or {}).get("at") if isinstance(status.get("usage"), dict) else None}
 
 
+def _only_dropped(last):
+    """Whether the host's last turn ended well with nothing but messages its client dropped: no model answered in it."""
+    outcomes = last.get("outcomes")
+    return last.get("status") == "completed" and isinstance(outcomes, dict) and set(outcomes.values()) == {"dropped"}
+
+
 def feed_account_state(agent_id, view):
     """Tell ``account_state`` how this agent's last turn ended, so one agent's usage limit marks the whole product and holds what
-    arrives for the agent, and that a running turn is being answered, which ends the hold."""
-    if view.get("provider") and view.get("last_turn_status"):
+    arrives for the agent, and that a running turn is being answered, which ends the hold. Messages that were only dropped say
+    nothing about the account."""
+    if view.get("provider") and view.get("last_turn_status") and not view.get("turn_only_dropped"):
         account_state.observe_turn(view["provider"], view.get("turn_error_kind"), view.get("turn_error_resets_at"),
                                    view.get("turn_error_resets_text"), view.get("turn_finished_at"), view.get("last_turn_status"),
                                    agent_id=agent_id)
@@ -402,7 +407,8 @@ class ManagedRuntime:
             session = identity["conversation_id"]
             if session and isinstance(marker, dict) and marker.get("session_id") != session:
                 return None
-            if not _descends(int(marker["pid"]), int(identity["host_pid"])):
+            pid, host_pid = int(marker["pid"]), int(identity["host_pid"])
+            if pid == host_pid or not layout.descends_from(pid, host_pid):
                 return None
         except (HostUnverified, ManagedError, KeyError, TypeError, ValueError, OSError):
             return None
@@ -717,7 +723,7 @@ class ManagedRuntime:
         if resume and record.get("session_id") != resume:
             host = self._find_or_none(agent_id)
             if host is not None and host.client is not None:
-                self._close_quietly(host, "now")
+                self._close_quietly(host)
             raise ManagedError("resume_failed", "The selected conversation could not be resumed, so no session was opened")
         resumed = bool(resume) if started else record.get("resumed")
         result = {"agent_id": agent_id, "state": "ready", "session_id": record.get("session_id"),
@@ -822,7 +828,7 @@ class ManagedRuntime:
         agent_id = profile["agent_id"]
         if not table.available(client):
             raise ManagedError("driver_unavailable", "Running this agent with " + str(client).capitalize() + " is not available yet")
-        item, name = table.entry(client), table.NAMES[client]
+        item = table.entry(client)
         # No usable client at all is said first and plainly: preparing a workspace for a client that cannot run refuses with a
         # preparation reason the owner cannot act on ("no installed agent CLI meets the baseline").
         choice = self._session_choice(profile)
@@ -1083,27 +1089,12 @@ class ManagedRuntime:
                 raise ManagedError("host_unverified", "The session did not answer", retryable=True) from error
             raise
 
-    def _close_quietly(self, host, mode):
+    @staticmethod
+    def _close_quietly(host):
         try:
-            host.client.close(mode)
+            host.client.close("now")
         except Exception:  # noqa: BLE001
             pass
-
-
-def _descends(pid, ancestor) -> bool:
-    """Whether ``ancestor`` is a proper ancestor of ``pid`` (bounded walk up the parent chain)."""
-    if pid == ancestor:
-        return False
-    for _ in range(ANCESTOR_HOPS):
-        try:
-            pid = _processes.parent_pid(pid)
-        except (OSError, ValueError):
-            return False
-        if pid == ancestor:
-            return True
-        if pid <= 1:
-            return False
-    return False
 
 
 def managed_of(runtime):

@@ -148,12 +148,6 @@ class Outgoing(BaseModel):
     def effective_category(self):
         return self.category or "conversational"
 
-    def cold_outreach_label(self):
-        """(workflow_owner, contact_key, project_id) when labelled for the stop guard, else None."""
-        if self.effective_category() != "cold_outreach" or self.stop_key is None or self.workflow_owner is None:
-            return None
-        return (self.workflow_owner, self.stop_key.contact_key, self.stop_key.project_id)
-
     def digest(self):
         # Preserve pre-extension request digests, including recovery of saved drafts.
         data = self.model_dump()

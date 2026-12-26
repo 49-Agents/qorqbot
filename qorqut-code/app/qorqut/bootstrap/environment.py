@@ -3,25 +3,7 @@ import os
 import re
 
 
-def environment_context(environ=None, *, instructions, max_chars=3200):
-    environ = os.environ if environ is None else environ
-    prefix = "## Local environment (names only)\nPresent in this startup hook's inherited environment: "
-    guidance = (instructions.render("environment-legacy"))
-    if max_chars < len(prefix) + len(guidance) + 40:
-        fallback = instructions.render("environment-legacy-omitted")
-        return fallback if len(fallback) <= max_chars else ""
-    names = sorted(key for key in environ if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key))
-    shown, remaining = [], min(2400, max_chars - len(prefix) - len(guidance) - 40)
-    for name in names:
-        if len(name) + 2 > remaining:
-            break
-        shown.append(name)
-        remaining -= len(name) + 2
-    suffix = " (list truncated)" if len(shown) < len(names) else ""
-    return prefix + (", ".join(shown) or ("not listed" if names else "none")) + suffix + guidance
-
-
-def bootstrap_environment_context(metadata=None, environ=None, *, instructions, max_chars=2400):
+def bootstrap_environment_context(metadata=None, *, instructions, max_chars=2400):
     """Separate Settings availability from the local hook's inherited variables."""
     heading = "## Environment and credentials (names only)\n"
     guidance = (
@@ -52,8 +34,7 @@ def bootstrap_environment_context(metadata=None, environ=None, *, instructions, 
         lines.append(instructions.render("environment-unavailable"))
     if truncated:
         lines.append(instructions.render("environment-truncated"))
-    environ = os.environ if environ is None else environ
-    names = sorted(k for k in environ if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k))
+    names = sorted(k for k in os.environ if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k))
     shown = []
     for name in names:
         if len(name) + 2 > remaining:

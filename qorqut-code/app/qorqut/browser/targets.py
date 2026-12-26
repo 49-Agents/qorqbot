@@ -32,8 +32,8 @@ DESKTOP_KEY = "desktop:"
 SESSION_MODULE = "qorqut_desktop_session"
 
 
-def unavailable(message="The browser is unavailable"):
-    return DomainError("not_found", message)
+def unavailable():
+    return DomainError("not_found", "The browser is unavailable")
 
 
 class BrowserTargets:
@@ -52,9 +52,9 @@ class BrowserTargets:
 
     # ----- resolution ------------------------------------------------------------------------------------------------
 
-    def resolve(self, uow, principal_id, surface_id, project_id, *, viewer=False):
-        """The configured Global browser ``surface_id`` as ``principal_id`` reaches it, or ``not_found``. A project
-        (``project_id``) has no browser. With ``viewer`` the viewer URL is part of the answer."""
+    def resolve(self, surface_id, project_id):
+        """The configured Global browser ``surface_id`` with its viewer URL, or ``not_found``. A project (``project_id``) has
+        no browser."""
         if project_id is not None:
             raise unavailable()
         registry = self.registry()
@@ -66,7 +66,7 @@ class BrowserTargets:
             found.update(width=surface["width"], height=surface["height"])
         return found
 
-    def catalog(self, uow, principal_id):
+    def catalog(self):
         """Every browser the agent can name, as ``{id, label}``: the managed Global desktops the registry configures, except the
         email engine's (``AGENT_LISTED``). Empty
         when no registry is configured."""

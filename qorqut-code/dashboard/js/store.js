@@ -95,8 +95,3 @@ function onTabBack(handler, {focus = true} = {}) {
   document.addEventListener("visibilitychange", run);
   if (focus) window.addEventListener("focus", run);
 }
-// setInterval that does not run `fn` in a hidden tab (unless `kind` keeps it running, see tabHiddenFor). Whoever returns to the
-// tab refreshes through its own visibility or focus trigger.
-function visibleInterval(fn, ms, kind) {
-  return setInterval(() => { if (!tabHiddenFor(kind)) fn(); }, ms);
-}

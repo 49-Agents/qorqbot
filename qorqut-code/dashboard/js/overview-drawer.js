@@ -1,7 +1,5 @@
 // Retired owner drawer routes. No views, mounts, polling or Tab-Tab controls remain.
 // Journal and Calendar aliases resolve to Ordubashy; other historical drawer URLs settle on Agents.
-const OV_VIEWS = [];
-function ovDescriptor() { return null; }
 function ovLegacy(hash) {
   if (embeddedAgentPane) return undefined;
   const parts=String(hash || '').split('?')[0].split('/');
@@ -29,7 +27,3 @@ async function ovOpenLegacy(legacy) {
   return selectGlobal('agents');
 }
 function ovOpen() { return false; }
-function ovViewChanged() {}
-function ovDrawerToggled() {}
-function ovDispose() {}
-function ovPaint() {}

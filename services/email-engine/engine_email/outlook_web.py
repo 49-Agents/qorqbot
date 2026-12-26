@@ -24,14 +24,14 @@ from .store import now
 PROVIDER = "outlook-web"
 
 
-def native_item(raw, *, after_cutover=False, is_sent=False):
+def native_item(raw, *, is_sent):
     return {"id": raw.get("ItemId", {}).get("Id"),
         "raw": {**raw, "MimeContent": {key: value for key, value in raw.get("MimeContent", {}).items() if key != "Value"}},
         "mime_base64": raw.get("MimeContent", {}).get("Value"),
         "is_sent": is_sent, "is_read": raw.get("IsRead") is True,
         "sent_at": raw.get("DateTimeSent"), "received_at": raw.get("DateTimeReceived"),
         "created_at": raw.get("DateTimeCreated"), "changed_at": raw.get("LastModifiedTime"),
-        "after_cutover": after_cutover}
+        "after_cutover": True}
 
 
 def decode_message(raw):
@@ -157,13 +157,6 @@ class OutlookWeb:
     def status(self):
         return {**self._status, "collector": self.collector.status()}
 
-    def check_status(self):
-        result = self._call("status")
-        if result.get("account_address") != self.config.address or result.get("available") is not True:
-            self._status.update(available=False, error="outlook_account_changed")
-            raise ProviderError("outlook_account_changed")
-        return self.status()
-
     def collect_history(self, archive):
         if archive is not self.history:
             raise ValueError("Outlook archive cannot be replaced")
@@ -234,7 +227,7 @@ class OutlookWeb:
             raise ProviderError("outlook_message_identity_changed")
         if sent:
             self._verify_sent_content(row, result, attachments)
-        snapshot = native_item(raw, after_cutover=True, is_sent=sent)
+        snapshot = native_item(raw, is_sent=sent)
         self.history.external_observation(PROVIDER, self.config.address, result["id"], snapshot,
             provenance={"request_id": row["request_id"], "project_id": row["project_id"], "mailbox": row["mailbox"]})
         with self.store.connect() as db:

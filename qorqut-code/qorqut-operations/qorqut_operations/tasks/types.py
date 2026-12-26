@@ -18,7 +18,6 @@ while set, and the type's extra values are ordinary custom fields.
 """
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
-from collections.abc import Mapping
 from copy import deepcopy
 import unicodedata
 

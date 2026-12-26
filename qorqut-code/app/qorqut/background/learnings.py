@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 import hashlib
-import json
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError, new_id, utc_now

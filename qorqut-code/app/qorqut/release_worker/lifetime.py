@@ -128,17 +128,3 @@ def retire_process_pin(root, path):
             return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
-
-
-def pin(root, references, *, pid=None, cached=False):
-    pid = pid or os.getpid()
-    started = identity(pid)
-    if started is None:
-        raise RuntimeError("Cannot pin an unverified process")
-    path = Path(root) / "state/process-pins" / f"{socket.gethostname()}-{pid}-{started}{'-cached' if cached else ''}.json"
-    with reference_lock(root):
-        existing = json.loads(path.read_text()) if path.exists() else {}
-        atomic_json(path, {**local_instance(), "pid": pid, "started": started,
-                           "references": sorted(set(map(str, references)) | set(existing.get('references', []))),
-                           "cached_client": cached})
-    return path

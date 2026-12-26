@@ -143,7 +143,7 @@ class InstallTest(ManagedChromeTest):
         else:
             self.assertTrue(os.access(selected, os.X_OK))
             self.assertFalse(os.access(self.root / build / TOP / "resources.pak", os.X_OK))
-        self.assertEqual(mc.preferred(self.runtime), str(selected))
+        self.assertEqual(mc.current_program(self.runtime), selected)
         self.assertTrue(mc.settled(self.runtime))
         self.assertEqual(mc.view(self.runtime)["state"], "ready")
 
@@ -161,7 +161,7 @@ class InstallTest(ManagedChromeTest):
         self.assertEqual(raised.exception.code, "chrome_archive_mismatch")
         extract.assert_not_called()
         self.assertEqual((self.entries(), self.checked), (["install.lock"], []))
-        self.assertIsNone(mc.preferred(self.runtime))
+        self.assertIsNone(mc.current_program(self.runtime))
 
     def test_a_failed_download_leaves_everything_as_it_was(self):
         self.converge()
@@ -172,7 +172,7 @@ class InstallTest(ManagedChromeTest):
             self.converge()
         self.assertEqual(raised.exception.code, "chrome_download_failed")
         self.assertEqual(self.entries(), before)
-        self.assertEqual(mc.preferred(self.runtime), str(self.root / "current" / TOP / "chrome"))
+        self.assertEqual(mc.current_program(self.runtime), self.root / "current" / TOP / "chrome")
 
     def test_a_half_finished_install_is_never_taken_for_a_chrome_and_is_cleared_by_the_next_one(self):
         """What a crash during extraction leaves behind: a staging folder holding a Chrome, no published build."""
@@ -203,7 +203,6 @@ class InstallTest(ManagedChromeTest):
             damage()
             with self.subTest(damage=damage):
                 self.assertIsNone(mc.current_program(self.runtime))
-                self.assertIsNone(mc.preferred(self.runtime))
                 self.converge()
                 self.assertEqual(program.read_text(), PAGE)
         self.assertEqual(len(self.download.urls), 3)
@@ -242,7 +241,6 @@ class StartsHereTest(ManagedChromeTest):
         self.assertEqual(raised.exception.code, "chrome_sandbox_unavailable")
         self.assertEqual(self.entries(), [f"{mc.VERSION}-linux64", "install.lock", mc.START_FAILED])   # and the failure is noted
         self.assertIsNone(mc.current_program(self.runtime))
-        self.assertIsNone(mc.preferred(self.runtime))
         self.assertFalse(mc.settled(self.runtime))
 
     def test_a_retry_after_the_computer_is_fixed_needs_no_second_download(self):
@@ -250,7 +248,7 @@ class StartsHereTest(ManagedChromeTest):
             self.converge(check=self.refuse)
         self.converge()
         self.assertEqual(len(self.download.urls), 1)
-        self.assertIsNotNone(mc.preferred(self.runtime))
+        self.assertIsNotNone(mc.current_program(self.runtime))
 
     def test_a_new_pin_takes_over_once_it_starts_and_the_unused_old_build_is_removed(self):
         self.converge()
@@ -290,7 +288,7 @@ class StartsHereTest(ManagedChromeTest):
         with self.assertRaises(DomainError):
             self.converge(check=self.refuse)
         self.assertEqual(os.readlink(self.root / "current"), f"{old}-linux64")
-        self.assertEqual(mc.preferred(self.runtime), str(self.root / "current" / TOP / "chrome"))
+        self.assertEqual(mc.current_program(self.runtime), self.root / "current" / TOP / "chrome")
         self.assertEqual(mc.view(self.runtime)["state"], "ready")
 
 
@@ -318,7 +316,7 @@ class BackOffTest(ManagedChromeTest):
         self.converge()                                                           # Retry setup: not automatic, and it starts now
         self.assertEqual(self.checked[-1], str(self.root / f"{mc.VERSION}-linux64" / TOP / "chrome"))
         self.assertFalse((self.root / mc.START_FAILED).exists())
-        self.assertIsNotNone(mc.preferred(self.runtime))
+        self.assertIsNotNone(mc.current_program(self.runtime))
 
     def test_a_new_pin_is_tried_even_where_the_old_one_failed(self):
         with self.assertRaises(DomainError):
@@ -854,7 +852,6 @@ class BackgroundTest(ManagedChromeTest):
         for name in ("QORQUT_CHROME_EXECUTABLE", "QORQUT_NATIVE_ROOT"):
             with self.subTest(name=name), mock.patch.dict(os.environ, {name: "/opt/chosen"}):
                 self.assertFalse(mc.start(self.runtime, run=self.fail))
-                self.assertIsNone(mc.preferred(self.runtime))
                 self.assertEqual(mc.view(self.runtime)["state"], "not_used")
 
     def test_a_computer_without_a_pinned_build_is_told_to_install_chrome(self):

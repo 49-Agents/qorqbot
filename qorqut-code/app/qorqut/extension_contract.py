@@ -29,7 +29,7 @@ from typing import Any
 
 from qorqut.catalog.packages import artifact_file, skill_file_problem, skill_metadata_problem
 from qorqut.catalog.sources import load_sources
-from qorqut.extensions import EXTENSION_ID, FACTORY, SOURCE_KEY
+from qorqut.extensions import EXTENSION_ID, FACTORY
 from qorqut_agentic.authoring import read_snapshot
 from qorqut_agentic.behavior.instructions import skill_gate_covers, skill_gate_tools
 from qorqut_agentic.errors import AgenticError

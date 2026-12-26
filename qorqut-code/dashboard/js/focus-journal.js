@@ -158,5 +158,5 @@ const focusJournal = (() => {
     if (!mounts.has(p) || typeof ntEditor === 'undefined' || !ntEditor) return;
     if (!ntEditor.placeCaret(ntEditor.caret())) ntEditor.focusLine(Infinity, Infinity);
   }
-  return {mount, load, paint() {}, paintStatus() {}, focus, state: () => ({}), TITLE, carryOver, open, remember};
+  return {mount, load, paint() {}, focus, state: () => ({}), open, remember};
 })();

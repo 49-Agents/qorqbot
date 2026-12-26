@@ -64,12 +64,12 @@ class SessionPackageTest(unittest.TestCase):
         runtime = runtime_defaults()
         for provider, folder in (("codex", ".agents"), ("claude-code", ".claude")):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
-                directory = str(Path(directory).resolve())
-                installed = Path(directory) / folder / "skills/qorqut-role-session-management/SKILL.md"
+                workspace = Path(directory).resolve()  # the temporary folder is behind a symbolic link on macOS
+                installed = workspace / folder / "skills/qorqut-role-session-management/SKILL.md"
                 installed.parent.mkdir(parents=True)
                 installed.write_text(text, encoding="utf-8")
-                discovery = render_skill_discovery(runtime, directory, provider)
-                rendered = render_skills(runtime, directory, provider, names=("qorqut-role-session-management",))
+                discovery = render_skill_discovery(runtime, workspace, provider)
+                rendered = render_skills(runtime, workspace, provider, names=("qorqut-role-session-management",))
                 self.assertIn("session-management", discovery)
                 self.assertNotIn("owner-brief", discovery)
                 self.assertIn("Gather the evidence", rendered)

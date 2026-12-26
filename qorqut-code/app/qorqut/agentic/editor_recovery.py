@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from qorqut_operations.contracts import DomainError
-from qorqut_system.private_files import fsync_directory as _sync_dir, set_private
+from qorqut_system import private_files
 
 JOURNAL = 'editor-commit.json'
 LOG = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ def _write(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
-        _sync_dir(path.parent)
+        private_files.fsync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -48,12 +48,11 @@ def begin(layer, path, action, before, after, mode, prior_head):
     journal = state / JOURNAL
     if journal.exists():
         raise RuntimeError('editor recovery journal already exists')
-    folder = Path(tempfile.mkdtemp(prefix='editor-commit-', dir=state))
-    set_private(folder, mode=0o700)
+    folder = Path(private_files.make_temporary_folder(state, prefix='editor-commit-'))
     try:
         if before is not None:
             _write(folder / 'before', before)
-        _sync_dir(state)
+        private_files.fsync_directory(state)
         record = {'path': path, 'action': action, 'before': digest(before), 'after': digest(after),
                   'mode': mode, 'prior_head': prior_head, 'change_id': None, 'folder': folder.name}
         _write(journal, json.dumps(record, sort_keys=True).encode('utf-8'))
@@ -71,9 +70,9 @@ def update(layer, record):
 def clear(layer, record):
     state = Path(layer.catalog.ctx.store.state_dir)
     (state / JOURNAL).unlink(missing_ok=True)
-    _sync_dir(state)
+    private_files.fsync_directory(state)
     shutil.rmtree(state / record['folder'], ignore_errors=True)
-    _sync_dir(state)
+    private_files.fsync_directory(state)
 
 
 def _index(layer, path):

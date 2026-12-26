@@ -2,13 +2,11 @@
 
 import json
 import re
-from email.message import EmailMessage
-from email.utils import formatdate
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .models import Attachment, address, header, MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES
+from .models import Attachment, address, header, MAX_ATTACHMENT_BYTES
 from .store import Store
 from .fastmail import ProviderError
 

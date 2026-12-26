@@ -9,7 +9,6 @@ import json
 STATES = ('queued', 'starting', 'running', 'waiting', 'ended', 'crashed')
 LIVE_STATES = ('starting', 'running', 'waiting')
 OPEN_STATES = ('queued', *LIVE_STATES)
-UPDATE_KINDS = ('done', 'question', 'blocked', 'reply', 'crashed')
 ASKED = ('question', 'blocked')
 # A turn that ended without a report is a ``reply`` row. When it did not end well, ``output_json`` holds which of these it was
 # (``turn``) and the model it ran on; every read below gives that word as the update's ``kind``.

@@ -41,6 +41,9 @@ async function fixture(saved) {
 // The notes as they are stored: one raw line per block, a task line starting with "- ".
 const value = page => page.evaluate(() => focusText.state('agent').lines.join('\n'));
 const NOTES = '.agfocus-notes .ntdoc';
+// macOS moves the caret with Command and the arrows; Home, End and Control+End do nothing to it there.
+const mac = process.platform === 'darwin';
+const LINE_START = mac ? 'Meta+ArrowLeft' : 'Home', LINE_END = mac ? 'Meta+ArrowRight' : 'End', TEXT_END = mac ? 'Meta+ArrowDown' : 'Control+End';
 const settle = page => page.waitForFunction(() => !document.querySelector('.agfocus-text-status:not([hidden])[data-state=saving]'));
 
 browserTest('a first start shows the sample text and saves nothing until the owner edits', async () => {
@@ -103,7 +106,7 @@ browserTest('earlier separate text blocks read as one text and save back as one 
     // The ball is the Journal's bare ball, not a boxed Focus button.
     assert.deepEqual(await page.locator('.agfocus-notes .ntball').evaluate(b => { const c = getComputedStyle(b), r = b.getBoundingClientRect(); return [r.width, r.height, c.borderTopWidth, c.backgroundColor, c.paddingLeft]; }),
       [30, 30, '0px', 'rgba(0, 0, 0, 0)', '0px']);
-    await page.locator(NOTES).press('Control+End');
+    await page.locator(NOTES).press(TEXT_END);
     await page.keyboard.type('!');
     await settle(page);
     const posts = await page.evaluate(() => posts);
@@ -132,11 +135,11 @@ browserTest('a typed "-" starts a task line whose status ball is saved, as in th
     await page.keyboard.type('-call the bank');
     await page.keyboard.press('Enter');
     await page.keyboard.type('-x');
-    await page.keyboard.press('Home');
+    await page.keyboard.press(LINE_START);
     await page.keyboard.press('Backspace');   // at the start of a task line: back to a plain line
     assert.equal(await value(page), '- call the bank\nx');
     await page.keyboard.type('-send invoice, not ');
-    await page.keyboard.press('End');
+    await page.keyboard.press(LINE_END);
     await page.keyboard.press('Enter');
     await page.keyboard.type('later');
     assert.equal(await value(page), '- call the bank\n- send invoice, not x\nlater');
@@ -166,7 +169,7 @@ browserTest('notes saved with a hidden state token after the dash read as status
     assert.equal(await page.locator('.agfocus-notes .ntball.ntb-done').count(), 1);
     assert.equal(await page.locator('.agfocus-notes .ntline.done').textContent(), 'buy milk');
     await page.locator(NOTES).click();
-    await page.keyboard.press('Control+End');
+    await page.keyboard.press(TEXT_END);
     await page.keyboard.type('!');
     await settle(page);
     const posts = await page.evaluate(() => posts);
@@ -189,11 +192,13 @@ browserTest('dragging a selection that starts or ends beside the text keeps it a
       await page.mouse.up();
       return page.evaluate(() => [document.querySelector('.agfocus-notes-input').scrollTop, String(getSelection())]);
     };
-    // From the paper's left padding into the text, and from the text out to a task line's status-ball column.
-    for (const [line, fromX, toX] of [[4, 5, 200], [4, 200, 20]]) {
+    // From the paper's left padding into the text, and from inside a task line's text out to another one's status-ball column.
+    for (const [line, fromX, toX, expected] of [[4, 5, 200, /^Line 4 of the notes\nLine 5/], [3, 100, 20, /notes\nLine 4 of the notes\nL/]]) {
+      // A press on text that is still selected would drag that text instead of starting a new selection.
+      await page.evaluate(() => getSelection().removeAllRanges());
       const [scrollTop, selected] = await drag(line, fromX, toX);
       assert.equal(scrollTop, 0);
-      assert.match(selected, /Line 4 of the notes\nLine 5/);
+      assert.match(selected, expected);
     }
     // Pressing on the ball column and releasing on the text is not a click on blank paper either.
     assert.equal((await drag(3, 20, 200))[0], 0);

@@ -15,12 +15,13 @@ exactly as on a question.
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 from qorqut_operations.application.plans import UUID, PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import ChangeSet, DomainError, canonical_hash, new_id, plain
 from qorqut_operations.conversations import SUMMARY
+from qorqut_operations.local_time import utc_text
 from qorqut_operations.records.locate import ScopeReach, named_record_scope
 from qorqut_operations.records.references import Ref, References, _bound
 from qorqut_operations.storage.repositories import decode_row
@@ -104,7 +105,7 @@ def normalize_attention(values, *, acknowledge=False):
     if (result['urgent'] or result['blocking']) and not result['reason'].strip():
         raise DomainError('validation_error', 'Urgent or blocking signoffs require a reason')
     if result['deadline']:
-        result['deadline'] = datetime.fromisoformat(result['deadline'].replace('Z', '+00:00')).astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+        result['deadline'] = utc_text(datetime.fromisoformat(result['deadline'].replace('Z', '+00:00')))
     return result
 
 

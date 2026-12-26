@@ -29,7 +29,6 @@ from .recovery import BackupStore, ROOT_AUTHORED, SKIP_DIRECTORIES, _identity, _
 
 
 HISTORY_REF = "refs/heads/qorqut-history"
-PROGRAM = "maintenance.nightly"
 PENDING_SECONDS = 5  # how soon a yielded nightly job looks again for its capture
 PROJECT_ENTRIES = frozenset({"CLAUDE.md", "README.md", ".gitignore", ".gitattributes",
     "context", "assets", "agents", "notes", "journal", "tasks",
@@ -112,13 +111,13 @@ class GitVersioner:
                             continue
                         body = archive.extractfile(member).read()
                         blob = oid(git("hash-object", "-w", "--stdin", data=body)[0])
-                        git("update-index", "--add", "--cacheinfo", "100755" if member.mode & 0o111 else "100644", blob, member.name)
+                        git("update-index", "--add", "--replace", "--cacheinfo", "100755" if member.mode & 0o111 else "100644", blob, member.name)
                         selected.add(member.name)
                 for name, body in sorted(bundle.files.items()):
                     if not public_path(name, manifest["projects"]):
                         raise DomainError("invalid_export", "Generated projection is outside versioning's explicit data paths")
                     blob = oid(git("hash-object", "-w", "--stdin", data=body)[0])
-                    git("update-index", "--add", "--cacheinfo", "100644", blob, name)
+                    git("update-index", "--add", "--replace", "--cacheinfo", "100644", blob, name)
                     selected.add(name)
                 for name in tracked:
                     if name and public_path(name, manifest["projects"]) and name not in selected:

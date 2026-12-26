@@ -12,4 +12,3 @@ AGENT_ICONS = (
     ("search", "Search"), ("globe", "Globe"), ("shield", "Shield"), ("wrench", "Wrench"), ("triangle", "Triangle"),
     ("circle", "Circle"), ("square", "Square"), ("lightbulb", "Lightbulb"), ("flag", "Flag"), ("hand", "Hand"),
 )
-ICON_IDS = frozenset(icon for icon, _ in AGENT_ICONS)

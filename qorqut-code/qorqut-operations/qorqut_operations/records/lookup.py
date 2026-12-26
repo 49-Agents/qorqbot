@@ -305,10 +305,9 @@ class RecordCandidates:
                     yield {"type": item_type, "id": identity}
                 continue
             if table == "agent_profiles":
-                # A project's own historical rows, then every global's; resolution says which are current.
-                for project in ([ctx.project_id] if ctx.project_id is None else [ctx.project_id, None]):
-                    for row in rows(uow, table, project):
-                        yield {"type": item_type, "id": row["agent_id"]}
+                # Every agent is global; resolution says which are current.
+                for row in uow.connection.execute("SELECT agent_id FROM agent_profiles"):
+                    yield {"type": item_type, "id": row["agent_id"]}
                 continue
             for row in rows(uow, table, ctx.project_id):
                 yield {"type": item_type, "id": row.get("id", row.get("agent_id"))}

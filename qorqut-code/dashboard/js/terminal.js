@@ -31,20 +31,9 @@ function teardownTerm() {
 
 // Mount a live terminal for `agent` into `pane` (an element). `onStat(t)` gets
 // "live" / "ended" / "disconnected" so a caller (e.g. the agent list) can reflect it.
-// The main view uses the shared session; compact viewers pass an independent session.
 // Closing a viewer leaves the server PTY running.
-function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURIComponent(state.project)}/terminal/${encodeURIComponent(agent)}`, session = null) {
-  session ||= {
-    get term(){return _term;},set term(value){_term=value;},
-    get es(){return _termES;},set es(value){_termES=value;},
-    get ro(){return _termRO;},set ro(value){_termRO=value;}
-  };
-  const dispose=()=>{
-    session.ro?.disconnect();session.ro=null;
-    session.es?.close();session.es=null;
-    const old=session.term;session.term=null;old?.dispose();
-  };
-  dispose();
+function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURIComponent(state.project)}/terminal/${encodeURIComponent(agent)}`) {
+  teardownTerm();
   pane.innerHTML = '<div class="termpane"><div class="termhost" id="termhost"></div></div>';
   const host = $("#termhost", pane);
 
@@ -56,7 +45,7 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
     theme: { background: "#0b0e14", foreground: "#c8d3e0", cursor: "#7dd3fc" },
   });
   term.open(host);
-  session.term = term;
+  _term = term;
 
   // Size the PTY to fill the pane exactly. Use xterm's MEASURED cell size (falling back to a
   // rough estimate before the first render) — an estimate that runs large would ask for more
@@ -68,7 +57,7 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
     return { w: (c && c.width) || CELL_W, h: (c && c.height) || CELL_H };
   };
   const fit = () => {
-    if (session.term !== term || !host.isConnected || !host.clientWidth || !host.clientHeight) return; // hidden viewers must not resize the shared PTY
+    if (_term !== term || !host.isConnected || !host.clientWidth || !host.clientHeight) return; // hidden viewers must not resize the shared PTY
     const { w, h } = cell();
     // `.termhost` includes its own padding in clientWidth/clientHeight. Measure its
     // content box, including the native xterm scrollbar gutter, so the PTY never
@@ -92,31 +81,31 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
   };
   requestAnimationFrame(fit); // let the font metrics settle, then fit to real cell size
   let rt;
-  session.ro = new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(fit, 100); });
-  session.ro.observe(host);
+  _termRO = new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(fit, 100); });
+  _termRO.observe(host);
 
   const setStat = t => {
-    if (session.term !== term) return;
+    if (_term !== term) return;
     if (onStat) { try { onStat(t); } catch (e) {} }
   };
 
   // output: base64 SSE frames -> xterm. On a real drop, close (no auto-retry, which would
   // replay the whole scrollback and duplicate it) and report the disconnected state.
   let nextReplay = false, replaying = false, outputQueue = Promise.resolve(), streamed = false;
-  const clearScreen = () => { outputQueue = outputQueue.then(() => { if (session.term === term) term.reset(); }); };
+  const clearScreen = () => { outputQueue = outputQueue.then(() => { if (_term === term) term.reset(); }); };
   const openStream = () => {
-    session.es?.close(); session.es = null;
+    _termES?.close(); _termES = null;
     if (streamed) clearScreen();
     streamed = true;
     const es = new EventSource(evUrl(`${terminalBase}/stream`));
-    session.es = es;
+    _termES = es;
     // The first layout pass can precede server-side preparation; size again once attached.
-    es.onopen = () => { if (session.term === term && host.clientWidth && host.clientHeight) post(`${terminalBase}/resize`, { cols: term.cols, rows: term.rows }); };
+    es.onopen = () => { if (_term === term && host.clientWidth && host.clientHeight) post(`${terminalBase}/resize`, { cols: term.cols, rows: term.rows }); };
     es.addEventListener('replay', () => { nextReplay = true; });
     es.onmessage = ev => {
       const replay = nextReplay; nextReplay = false;
       outputQueue = outputQueue.then(() => new Promise(resolve => {
-        if (session.term !== term) return resolve();
+        if (_term !== term) return resolve();
         replaying = replay;
         try { term.write(b64ToBytes(ev.data), () => { replaying = false; resolve(); }); }
         catch (_) { replaying = false; resolve(); }
@@ -125,7 +114,7 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
     };
     es.addEventListener("done", () => setStat("ended"));
     es.onerror = () => {
-      es.close(); if (session.es === es) session.es = null;
+      es.close(); if (_termES === es) _termES = null;
       setStat("disconnected");
     };
   };
@@ -148,7 +137,7 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
     if (inputFlushing) return;
     inputFlushing = true;
     try {
-      while (!inputFailed && session.term === term && inputQueue.length) {
+      while (!inputFailed && _term === term && inputQueue.length) {
         const chunk = inputQueue[0];
         // Stay under the server's per-request input bound; a rare oversized paste drains in order across requests.
         const data = chunk.data.slice(0, 57344);
@@ -167,11 +156,11 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
       }
     } finally {
       inputFlushing = false;
-      if (inputFailed || session.term !== term) dropChunks(() => true);
+      if (inputFailed || _term !== term) dropChunks(() => true);
     }
   };
   const sendInput = d => {
-    if (inputFailed || session.term !== term) return Promise.resolve(false);
+    if (inputFailed || _term !== term) return Promise.resolve(false);
     let chunk = inputQueue[inputQueue.length - 1];
     if (!chunk) { chunk = { data: '', waiters: [] }; inputQueue.push(chunk); }
     chunk.data += d;
@@ -186,5 +175,5 @@ function mountTerminal(agent, pane, onStat, terminalBase = `/project/${encodeURI
     sendInput(d);
   });
 
-  return () => { dropChunks(() => true); dispose(); };
+  return () => { dropChunks(() => true); teardownTerm(); };
 }

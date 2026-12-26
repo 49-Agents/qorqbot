@@ -55,9 +55,10 @@ of the pass is the driver's alone, since one pass serves every source.
 
 A start is counted as session work (``session_work.py``), so stopping Chat waits for it. It ends early at two points only
 while such a hold is set: before the old conversation is closed, and after it is closed but before the fresh one is opened
-(a finished run's replacement: only before). Nothing was sent at either, so the run goes back to waiting: the attempt stays
-counted, but a cancelled start never gives a run up and is not paced. ``settle`` writes the outcome of every ended start while
-the database is still open.
+(a finished run's replacement: only before). It also ends at the second when another conversation of the agent opened since
+the pass looked (the owner wrote to it), which a later pass finds and closes once it is idle. Nothing was sent at either, so
+the run goes back to waiting: the attempt stays counted, but a cancelled start never gives a run up and is not paced.
+``settle`` writes the outcome of every ended start while the database is still open.
 """
 from __future__ import annotations
 
@@ -94,7 +95,7 @@ ACCOUNT_STOPPED = "The account's usage limit or sign-in stopped the run before i
 
 
 class Cancelled(Exception):
-    """A start that ended at one of its two early points because a hold was set."""
+    """A start that ended at one of its two early points because a hold was set, or because another conversation had opened."""
 
 
 def stamp(moment: datetime) -> str:
@@ -493,6 +494,8 @@ class FreshRuns:
         def compose():
             if not flow['finished']:             # after a finished run's close only the open is left, and nothing would repeat it
                 unless_held()
+                if self._conversation(opener, flow['profile']['agent_id'])[0] not in (None, flow['closing']):
+                    raise Cancelled              # somebody else's open came first: that conversation is not the run's
             return flow['compose']()
         try:
             unless_held()

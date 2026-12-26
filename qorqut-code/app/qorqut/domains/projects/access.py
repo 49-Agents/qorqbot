@@ -101,9 +101,7 @@ def allow(ctx, args, application, uow, *, project_id, operation, include_archive
     a direct invocation and a replayed receipt land here, and a project route must agree with ``project_id``."""
     current = application.current_context(ctx, uow)
     selected = selected_scope(current, args, project_id, uow)
-    selected, row = guard(selected, application, uow, project_id=project_id, operation=operation,
-                          include_archived=include_archived)
-    return selected, row
+    return guard(selected, application, uow, project_id=project_id, operation=operation, include_archived=include_archived)
 
 
 def canonical_reference(item, *, require_scope=False):
@@ -118,9 +116,7 @@ def canonical_reference(item, *, require_scope=False):
     identity, project = item.get("id"), item.get("project_id")
     if not isinstance(identity, str) or not identity:
         raise DomainError("validation_error", "A project reference needs its actual project id")
-    if require_scope and project != identity:
-        raise DomainError("validation_error", "A project reference must name the project as its own scope")
-    if project is not None and project != identity:
+    if project != identity and (require_scope or project is not None):
         raise DomainError("validation_error", "A project reference must name the project as its own scope")
     return {**item, "project_id": identity}
 

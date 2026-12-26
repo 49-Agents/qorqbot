@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from qorqut.bootstrap import browser
@@ -69,14 +69,14 @@ function read() {{ return JSON.stringify({{...results, fields: Object.fromEntrie
 </script><h1>{title}</h1>"""
 
 
-def recaptcha(mode, *, declared=True, margin="20px 0 0 40px", enterprise=False):
+def recaptcha(mode, *, declared=True, enterprise=False):
     frame = f"{VENDOR}/recaptcha/{'enterprise' if enterprise else 'api2'}/anchor?ar=1&k={SITEKEY}&size=normal&mode={mode}"
     holder = (f'<div class="g-recaptcha" data-sitekey="{SITEKEY}" data-callback="onCaptcha"' if declared else '<div id="w"')
     script = "" if declared else (
         "<script>window.grecaptcha = {getResponse: () => ''}; window.___grecaptcha_cfg = {clients: {0: {aa: {bb: {sitekey: '%s', "
         "callback: (token) => results.callbacks.push('registered:' + token)}}, other: document.body}}};</script>" % SITEKEY)
     return (HEAD.format(title="recaptcha " + mode, field="g-recaptcha-response", then="") + script
-            + f'<form onsubmit="return false">{holder} style="margin:{margin}"><div><iframe src="{frame}" style="border:0;width:304px;height:78px">'
+            + f'<form onsubmit="return false">{holder} style="margin:20px 0 0 40px"><div><iframe src="{frame}" style="border:0;width:304px;height:78px">'
               '</iframe></div><textarea name="g-recaptcha-response" style="display:none"></textarea></div></form>')
 
 

@@ -111,6 +111,15 @@ class ScriptScheduleTests(test_schedules_messages.ReminderFixture):
         self.refused('schedules_script_set', self.script(when={'kind': 'interval', 'every': 1, 'unit': 'hours'}), ctx=self.owner_ctx)
         self.refused('schedules_script_set', self.script(max_occurrences=3), ctx=self.owner_ctx)
 
+    def test_a_new_cron_without_a_timezone_keeps_the_timezone_of_the_schedule(self):
+        when = {'kind': 'cron', 'cron': '0 3 * * *', 'timezone': 'Asia/Tokyo'}
+        row = self.ok('schedules_script_set', self.script(when=when), ctx=self.owner_ctx)['schedule']
+        for changed, zone in (({'cron': '0 4 * * *'}, 'Asia/Tokyo'), ({'cron': '0 4 * * *', 'timezone': 'Europe/Berlin'}, 'Europe/Berlin')):
+            self.ok('schedules_script_set', {'schedule_id': row['id'], 'expected_revision': self.schedule(row['id'])['revision'],
+                                             'when': {'kind': 'cron', **changed}}, ctx=self.owner_ctx)
+            kind, _, edited = self.fake.calls[-1]
+            self.assertEqual((kind, edited), ('edit', {'kind': 'cron', 'cron': '0 4 * * *', 'timezone': zone}))
+
     def test_run_now_stop_and_costs_pass_through(self):
         row = self.made()
         self.ok('schedules_run_now', {'schedule_id': row['id']}, ctx=self.owner_ctx)

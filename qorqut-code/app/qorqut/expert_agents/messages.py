@@ -12,18 +12,10 @@ from qorqut_operations.conversations import SUMMARY, normalize_summary
 OPERATION = 'expert_message_send'
 
 
-def send_expert_message(session_runtime, session_id: str, sender: str, text: str, message_uuid: str) -> dict:
+def send_expert_message(session_runtime, session_id: str, text: str, message_uuid: str) -> dict:
     """Send one prefixed message to an Expert session using its stable message UUID."""
-    if session_runtime is None:
-        raise DomainError('operation_unavailable', 'Expert session runtime is not installed')
-    label = str(sender or '').strip()
-    if not label:
-        raise DomainError('validation_error', 'Sender is required')
-    if not isinstance(text, str) or not text.strip():
-        raise DomainError('validation_error', 'Message cannot be blank')
-    prefix = label if label.lower().startswith('from ') else f'From {label}'
     try:
-        return session_runtime.send(session_id, f'{prefix}:\n\n{text}', message_uuid)
+        return session_runtime.send(session_id, f'From Ordubashy:\n\n{text}', message_uuid)
     except DomainError as exc:
         if exc.code == 'busy_elsewhere':
             msg = exc.message if 'retry' in exc.message.lower() else (
@@ -211,7 +203,6 @@ class ExpertMessages:
         return send_expert_message(
             self._session_runtime(),
             session_id,
-            'Ordubashy',
             plan.arguments['message'],
             _message_id(plan),
         )

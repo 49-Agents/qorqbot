@@ -674,7 +674,6 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
                     prefix = package["path"] + "/"
                     if not skill_path.startswith(prefix + "native/skills/") or not skill_path.endswith("/SKILL.md"):
                         raise ImportFailure("invalid_manifest", "Role skill is outside its canonical package", path=skill_path)
-                    logical_skill = skill_path.removeprefix(prefix)
                     for item in inv.source_paths(source, posixpath.dirname(skill_path)):
                         target = item.removeprefix(prefix)
                         if item == skill_path:

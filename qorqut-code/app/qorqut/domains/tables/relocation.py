@@ -18,7 +18,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut_operations.tasks.relocation import AdapterReport, blocker, digest, existing_tables, marks
 
 from qorqut.domains.tasks.relocation import (ACTIVE_JOB_STATES, ACTIVE_ROUTINE_STATUSES,
-                                             ACTIVE_SIGNOFF_STATES, MAXIMUM_ROWS, decoded, source_key, state_sql, strings)
+                                             ACTIVE_SIGNOFF_STATES, MAXIMUM_ROWS, decoded, raise_changed, source_key, state_sql, strings)
 
 # Active work, by table: its state column, active states and the stored request columns that may name a Table.
 ACTIVE_WORK = (
@@ -26,10 +26,6 @@ ACTIVE_WORK = (
     ("jobs", "state", ACTIVE_JOB_STATES, ("arguments_json",), "background jobs"),
     ("routines", "status", ACTIVE_ROUTINE_STATUSES, ("arguments_json",), "routines"),
 )
-
-
-def changed():
-    raise DomainError("revision_conflict", "A private conversation or Focus card changed during the move; preview it again")
 
 
 class TableHostRelocation:
@@ -117,13 +113,13 @@ class TableHostRelocation:
             if connection.execute("UPDATE owner_conversations SET project_id=?, source_key=?, revision=revision+1, updated_at=? "
                                   "WHERE id=? AND revision=?", (move.destination, source_key("table", move.destination, row["source_id"]),
                                                                 at, row["id"], row["revision"])).rowcount != 1:
-                changed()
+                raise_changed()
             counts["private_messages"] += connection.execute("SELECT COUNT(*) FROM owner_conversation_messages WHERE conversation_id=?",
                                                              (row["id"],)).fetchone()[0]
         for row in self.cards(connection, tables, move):
             if connection.execute("UPDATE focus_cards SET source_key=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?",
                                   (self.rekeyed(row, move), at, row["id"], row["revision"])).rowcount != 1:
-                changed()
+                raise_changed()
             uow.next_sequence("focus_board")
             counts["focus_cards"] += 1
         for link in self.input_links(connection, tables, move):

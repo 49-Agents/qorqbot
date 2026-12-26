@@ -112,14 +112,13 @@ class AttentionTests(unittest.TestCase):
         self.database.connection = self.conn = connection
         self.addCleanup(connection.close)
 
-        def render(*_, **__):
+        def render(*_):
             # This is a separate connection to the same real SQLite database.
             # Before the fix, the reminder claim still held its writer lock.
             with closing(sqlite3.connect(path, timeout=.05)) as other:
                 other.execute("INSERT INTO independent_write VALUES ('unblocked')")
                 other.commit()
-            message = 'Current task reminder'
-            return (message, 'board-key') if __.get('with_board_key') else message
+            return 'Current task reminder', 'board-key'
         self.delivery._text = render
 
     def test_chat_rendering_does_not_hold_database_writer(self):
@@ -280,8 +279,7 @@ class AttentionTests(unittest.TestCase):
         self.due('first')
         session = self.chat_session('first')
         board_key = ['board-key']
-        self.delivery._text = lambda *_, with_board_key=False, **__: (
-            ('Current task reminder', board_key[0]) if with_board_key else 'Current task reminder')
+        self.delivery._text = lambda *_: ('Current task reminder', board_key[0])
         sent = []
         def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):
             if on_checkpoint:
@@ -333,8 +331,7 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(state['reminder_sequence'], 0)
         self.assertEqual(state['board_due_at'], EARLIER)
         # The pending board_normal row at sequence 0 stays claimable by chat.
-        self.delivery._text = lambda *_, with_board_key=False, **__: (
-            ('Current task reminder', 'board-key') if with_board_key else 'Current task reminder')
+        self.delivery._text = lambda *_: ('Current task reminder', 'board-key')
         sent = []
         def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):
             if on_checkpoint:
@@ -356,8 +353,7 @@ class AttentionTests(unittest.TestCase):
         self.due('first')
         self.chat_session('first')
         board_key = ['board-key-1']
-        self.delivery._text = lambda *_, with_board_key=False, **__: (
-            ('Current task reminder', board_key[0]) if with_board_key else 'Current task reminder')
+        self.delivery._text = lambda *_: ('Current task reminder', board_key[0])
         outcome = ['uncertain']
         sent = []
         def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):

@@ -390,32 +390,6 @@ class Store:
             meta["root_path"] = root_path
         return meta
 
-    def migrate_v1_to_v2(self, root_path: str, completed_at: str) -> dict[str, object]:
-        """Explicit offline upgrade; DDL, version and receipt commit together."""
-        if not self.exists():
-            raise StoreError("no initialized agentic state", code="store_not_initialized")
-        with self.lock(exclusive=True):
-            with self.transaction() as conn:
-                meta = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
-                if meta.get("root_path") != root_path:
-                    raise StoreError("the state store is bound to a different authoring root", code="state_mismatch")
-                if meta.get("schema_version") == "2":
-                    _verify_layout(conn, "2")
-                    receipt = conn.execute("SELECT completed_at FROM overseer_migrations WHERE from_version = 1 AND to_version = 2").fetchone()
-                    if receipt is None:
-                        raise StoreError("state was not migrated from schema 1", code="state_mismatch")
-                    return {"from_version": 1, "to_version": 2, "completed_at": receipt["completed_at"], "replayed": True}
-                if meta.get("schema_version") != "1":
-                    raise StoreError("unsupported state schema version", code="state_mismatch", details={"found": meta.get("schema_version")})
-                _verify_layout(conn, "1")
-                if conn.execute("SELECT 1 FROM pending_changes LIMIT 1").fetchone() or conn.execute("SELECT 1 FROM pending_files LIMIT 1").fetchone():
-                    raise StoreError("unfinished authoring requires recovery", code="state_mismatch")
-                from .overseer.schema import install
-                install(conn)
-                conn.execute("INSERT INTO overseer_migrations VALUES (1, 2, ?)", (completed_at,))
-                conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
-                return {"from_version": 1, "to_version": 2, "completed_at": completed_at, "replayed": False}
-
     def migrate_to_current(self, root_path: str, completed_at: str) -> dict[str, object]:
         """Validate the exact known schema and upgrade all required steps atomically."""
         if not self.exists():

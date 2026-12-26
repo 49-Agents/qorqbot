@@ -302,8 +302,7 @@ def _ranked(query, groups):
         newest = _newest(members)
         result = {**newest, "aliases": sorted(ids - {newest["id"]}), "match": _MATCHES[min(kinds)]}
         matches.append(result)
-    matches.sort(key=lambda row: (-row.get("last_message_at", 0), row["id"]), reverse=False)
-    matches.sort(key=lambda row: _MATCHES.index(row["match"]))
+    matches.sort(key=lambda row: (_MATCHES.index(row["match"]), -row.get("last_message_at", 0), row["id"]))
     return matches
 
 

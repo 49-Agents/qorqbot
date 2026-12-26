@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from datetime import datetime, timezone
-import json
 import logging
 from threading import Event, Thread
 

@@ -13,7 +13,6 @@ The same contract as :class:`~qorqut_context.runner.AppServerRunner`, on the Cla
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import queue
 import re
@@ -23,12 +22,11 @@ import sys
 import threading
 import time
 
-from qorqut_system import channel, private_files, processes
+from qorqut_system import channel, processes
 
-from .runner import (PrivateLog, RunResult, RunnerError, client_environment, launch_overrides, model_error,
-                     termination_guard)
+from .runner import AppServerRunner, RunResult, RunnerError, client_environment, launch_overrides, model_error
 from .engine import atomic_write
-from .schema import digest, encode
+from .schema import encode
 from .usage import Usage
 
 SERVER = "context"
@@ -70,28 +68,11 @@ class ClaudeRunner:
         self.config = config
         self.environment, self.arguments = launch_overrides(environment, arguments)
 
-    def run(self, *, stage, instructions, payload, directory, tools=None,
-            output_schema=None, on_identity=None, on_usage=None):
-        if stage not in ("bootstrap", "propagation"):
-            raise RunnerError("Unknown model stage")
-        if stage == "bootstrap" and tools is not None:
-            raise RunnerError("Bootstrap cannot receive application tools")
-        definitions = tools.definitions if tools is not None else []
-        if len(encode({"instructions": instructions, "payload": payload, "tools": definitions,
-                       "output_schema": output_schema})) > self.config.payload_bytes:
-            raise RunnerError("Initial model payload exceeds the configured byte limit")
-        directory = Path(directory)
-        log = PrivateLog(directory, self.config.diagnostic_bytes)
-        try:
-            with termination_guard(), private_files.temporary_folder(prefix="qorqut-context-model-") as scratch:
-                return self._run(stage, instructions, payload, definitions, tools, output_schema,
-                                 directory, Path(scratch), log, on_identity, on_usage)
-        finally:
-            log.close()
+    run = AppServerRunner.run       # the same admission, private log and scratch folder; the turn itself is ``_run``
 
     def _run(self, stage, instructions, payload, definitions, tools, output_schema,
              directory, scratch, log, on_identity, on_usage):
-        config = self.config
+        config, scratch = self.config, Path(scratch)
         stopped = threading.Event()
         identities = {"stage": stage, "runner": "claude", **config.identity()}
         calls = {"count": 0, "fatal": None}
@@ -277,7 +258,7 @@ class ClaudeRunner:
             for stop in (processes.terminate_process_group, processes.kill_process_group):
                 try:
                     stop(process.pid)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):   # macOS refuses to signal a group that exited but is not reaped
                     break
                 try:
                     process.wait(timeout=5)
@@ -315,5 +296,4 @@ class ClaudeRunner:
 
 def runner_for(config):
     """The runner the configuration names: the Claude CLI for an executable named ``claude``, else Codex."""
-    from .runner import AppServerRunner
     return ClaudeRunner(config) if is_claude(config) else AppServerRunner(config)

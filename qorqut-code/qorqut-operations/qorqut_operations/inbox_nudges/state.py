@@ -32,6 +32,7 @@ import json
 from typing import Any
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
+from qorqut_operations.local_time import utc_text
 
 from .contracts import (ATTEMPT_STATES, DEFERRED, DEFERRED_RETRY_SECONDS, EFFECTIVE, FAILED, FAILED_RETRY_SECONDS, IDLE, KIND_FOLLOW_UP,
                         KIND_INITIAL, KIND_NEW_SESSION, MINIMUM_REPEAT_SECONDS, PENDING, PENDING_SAMPLE, PREPARED, SCAN_ROWS,
@@ -83,7 +84,7 @@ def seconds_between(later: str, earlier: str) -> float:
 
 
 def add_seconds(text: str, seconds: float) -> str:
-    return (parse_time(text) + timedelta(seconds=seconds)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return utc_text(parse_time(text) + timedelta(seconds=seconds))
 
 
 def _row(cursor_row) -> dict | None:
@@ -202,11 +203,6 @@ def pending_among(uow, agent_id: str, event_ids: list[int]) -> list:
     return rows
 
 
-def alive_coverage(uow, port: Visibility, agent_id: str, event_ids: list[int]) -> set[int]:
-    """Which of the given events are still pending (unacknowledged) and currently authorized for the agent."""
-    return _authorized(uow, port, agent_id, pending_among(uow, agent_id, event_ids))
-
-
 # ----- evidence and attempts ------------------------------------------------------------------------------------------------
 
 def _record(uow, attempt: dict, state: str, reason: str, evidence: dict, now: str) -> bool:
@@ -308,10 +304,10 @@ def view(row: dict | None) -> dict | None:
 
 # ----- the need -------------------------------------------------------------------------------------------------------------
 
-def _stale_reservation(uow, agent_id: str, reason: str, now: str) -> None:
+def _stale_reservation(uow, agent_id: str, now: str) -> None:
     row = uow.connection.execute("SELECT id FROM inbox_nudge_attempts WHERE agent_id=? AND state='prepared'", (agent_id,)).fetchone()
     if row is not None:
-        cancel(uow, row["id"], reason, now)
+        cancel(uow, row["id"], "no_pending_events", now)
 
 
 @dataclass(frozen=True)
@@ -353,7 +349,7 @@ def refresh(uow, facts: Facts, agent_id: str, now: str) -> dict | None:
             uow.connection.execute("UPDATE inbox_nudge_needs SET active=1,cycle=cycle+1,opened_at=?,reason=NULL,updated_at=? WHERE agent_id=?",
                                    (now, now, agent_id))
     elif facts.scan.empty and need is not None and need["active"]:
-        _stale_reservation(uow, agent_id, "no_pending_events", now)
+        _stale_reservation(uow, agent_id, now)
         uow.connection.execute("UPDATE inbox_nudge_needs SET active=0,reason=NULL,updated_at=? WHERE agent_id=?", (now, agent_id))
     return need_row(uow, agent_id)
 
@@ -566,6 +562,6 @@ def status(uow, port: Visibility, agent_id: str, *, limit: int = 5, binding: Bin
             "attempts": attempts[:limit], "note": STATUS_NOTE}
 
 
-__all__ = ["ATTEMPT_STATES", "Facts", "Policy", "Scan", "alive_coverage", "cancel", "candidates", "check", "conversation",
+__all__ = ["ATTEMPT_STATES", "Facts", "Policy", "Scan", "cancel", "candidates", "check", "conversation",
            "covered_among", "decide", "gather", "has_effect", "need_row", "note", "open_notices", "pending_among",
            "prepare", "refresh", "scan_pending", "settle", "status", "unread", "unsettled", "view"]

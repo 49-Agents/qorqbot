@@ -6,12 +6,11 @@ project, or each authorized active project) and records each target's cursor in 
 first. The job workers run the jobs; the engine is the only scheduler."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from qorqut_operations.application.plans import PlanBuilder, apply_records
 from qorqut_operations.background.schedule import next_slot, zone
 from qorqut_operations.background.schedule import stamp as slot_stamp
-from qorqut_operations.contracts import DomainError
 
 from qorqut_operations.routines import runs
 from qorqut.schedules.scripts import service_for

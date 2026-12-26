@@ -29,7 +29,6 @@ import stat
 import sys
 import time
 from types import SimpleNamespace
-import uuid
 from urllib.parse import urlsplit
 
 from qorqut_operations.contracts import DomainError, utc_now
@@ -54,7 +53,6 @@ SHARED_ID = "da69c2a4-cd9c-5aa7-9a94-176338b13618"
 MEMBERSHIP_FILE = "shared.json"
 PORTS = range(20400, 21400)          # reserved for managed browsers
 CHROME = "/usr/bin/google-chrome-stable"
-SUDO = "/usr/bin/sudo"
 UNIT_RUNNING = {"active", "activating", "reloading"}
 DEPLOYMENT_DIRECTORIES = (Path("/etc/qorqut-browser-desktops"),)
 UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.@-]{0,150}\.service")
@@ -149,11 +147,11 @@ def lifecycle_lock(paths, agent_id):
 
 
 @contextmanager
-def allocation_lock(paths, sleep=time.sleep, wait=5.0):
+def allocation_lock(paths, sleep):
     """The global lock under which a port is chosen *and* its ownership is written, so no two agents can pick the same free
     port. Acquired without blocking, retried for a bounded time; never held while a browser starts."""
     locks = _private_directory(_private_directory(state_root(paths)) / "locks")
-    deadline = time.monotonic() + wait
+    deadline = time.monotonic() + 5.0
     while True:
         held = _open_lock(locks / "allocation.lock")
         try:
@@ -304,14 +302,12 @@ def meta_valid(meta, agent_id, directory):
 
 
 def supervisor_state(directory, meta):
-    """``{state, pid, chrome_pid, detail}``; ``ready`` only when every recorded identity and the listener still match."""
-    held = not _lock_free(directory / "supervisor.lock")
-    ready = _read_json(directory / "ready.json")
-    base = {"state": "stopped", "held": held, "detail": None}
+    """``{state, held, pid, chrome_pid}``; ``ready`` only when every recorded identity and the listener still match."""
+    if _lock_free(directory / "supervisor.lock"):
+        return {"state": "stopped", "held": False}
+    ready, base = _read_json(directory / "ready.json"), {"state": "unverified", "held": True}
     if ready is None or ready.get("agent_id") != meta["agent_id"]:
-        return {**base, "state": "unverified" if held else "stopped"}
-    if not held:
-        return {**base, "detail": ready.get("detail")}
+        return base
     port = meta["managed"]["port"]
     try:
         verified = (_alive(ready["supervisor_pid"], ready["supervisor_identity"])
@@ -324,7 +320,7 @@ def supervisor_state(directory, meta):
             return {**base, "state": "starting", "pid": ready["supervisor_pid"], "identity": ready["supervisor_identity"]}
     except (KeyError, TypeError, OSError, ValueError):
         pass
-    return {**base, "state": "unverified"}
+    return base
 
 
 def restart_due(directory, now=None):
@@ -549,7 +545,7 @@ class AgentBrowserManager:
         elif s.directory.is_dir():
             s.meta = _read_json(s.directory / "meta.json")
             unreserved = s.meta is None and not (s.directory / "meta.json").exists() and not (s.directory / "ready.json").exists()
-            if not unreserved and (s.meta is None or not self._meta_valid(s.meta, SHARED_ID, s.directory)):
+            if not unreserved and (s.meta is None or not meta_valid(s.meta, SHARED_ID, s.directory)):
                 s.meta, s.meta_error = None, "The saved browser ownership record is missing or invalid."
         if s.meta is not None:
             if s.target_state == "valid" and s.target != s.meta["target"]["content"]:
@@ -670,13 +666,6 @@ class AgentBrowserManager:
             result["restart_due"] = True      # automatic setup does it (``setup.ensure_all``)
         return result
 
-    # -- ownership metadata ------------------------------------------------------------------------------------------------
-
-    _meta_valid = staticmethod(meta_valid)
-
-    def _write_meta(self, directory, meta):
-        write_json_private(directory / "meta.json", meta)
-
     # -- supervisor --------------------------------------------------------------------------------------------------------
 
     _supervisor = staticmethod(supervisor_state)
@@ -704,8 +693,8 @@ class AgentBrowserManager:
             if managed_chrome.is_own(chrome, self.paths.runtime):
                 raise DomainError("browser_capability_missing", "This browser's Chrome is missing at " + chrome
                                   + ". Qorqbot's own Chrome is downloaded again by itself")
-            # The browser is not moved to another Chrome: its profile may have been opened by a newer one (see
-            # ``managed_chrome.preferred``), so only the same Chrome installed again brings it back.
+            # The browser is not moved to another Chrome: a profile last opened by a newer Chrome can lose its sign-ins when
+            # an older one opens it, so only the same Chrome installed again brings it back.
             raise DomainError("browser_chrome_missing", "This browser's Chrome is missing at " + chrome
                               + ". It has to be installed there again; the browser keeps its profile and sign-ins meanwhile")
         unit = meta["managed"]["unit"]
@@ -917,7 +906,7 @@ class AgentBrowserManager:
                                 "unit": unit_name(directory.parent, SHARED_ID)}}
             _private_directory(directory)
             _private_directory(directory / "profile")
-            self._write_meta(directory, meta)
+            write_json_private(directory / "meta.json", meta)
         return meta
 
     def _publish_target(self, meta):

@@ -9,10 +9,10 @@ import json
 import logging
 import re
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, build_opener
 
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.atomic_write import atomic_write as _atomic_write
+from . import control, idle_tabs
 from .agent_browsers import SHARED_ID, _read_json, agent_state
 
 logger = logging.getLogger(__name__)
@@ -73,53 +73,24 @@ def _meta(runtime):
     return meta
 
 
-def _get_json(port, path):
-    with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}{path}", timeout=3) as response:
-        return json.load(response)
-
-
 def _cdp(port, calls):
     """Run DevTools ``calls`` on one of the browser's pages and return their results in order."""
-    from websockets.sync.client import connect
-    pages = [item for item in _get_json(port, "/json/list") if item.get("type") == "page"]
+    pages = idle_tabs.pages(port)
     if not pages:
         raise OSError("no page")
-    results = []
-    with connect(pages[0]["webSocketDebuggerUrl"], proxy=None, max_size=None, open_timeout=5, close_timeout=2) as socket_:
-        for number, (method, params) in enumerate(calls, 1):
-            socket_.send(json.dumps({"id": number, "method": method, "params": params}))
-            while True:
-                reply = json.loads(socket_.recv(timeout=10))
-                if reply.get("id") == number:
-                    break
-            if "error" in reply:
-                raise OSError(str(reply["error"]))
-            results.append(reply.get("result", {}))
-    return results
+    with control.connect(pages[0]["webSocketDebuggerUrl"]) as socket_:
+        return [idle_tabs._call(socket_, number, method, params) for number, (method, params) in enumerate(calls, 1)]
 
 
 def _cookies(port):
     return _cdp(port, [("Network.getAllCookies", {})])[0].get("cookies", [])
 
 
-def _browser_call(port, method, params=None):
-    """One DevTools call on the browser itself rather than on one of its pages, so it needs no page to be open."""
-    from websockets.sync.client import connect
-    endpoint = _get_json(port, "/json/version")["webSocketDebuggerUrl"]
-    with connect(endpoint, proxy=None, max_size=None, open_timeout=5, close_timeout=2) as socket_:
-        socket_.send(json.dumps({"id": 1, "method": method, "params": params or {}}))
-        while True:
-            reply = json.loads(socket_.recv(timeout=10))
-            if reply.get("id") == 1:
-                break
-    if "error" in reply:
-        raise OSError(str(reply["error"]))
-    return reply.get("result", {})
-
-
 def _open_tab(port, url):
-    """Open ``url`` in a new tab of the browser on ``port`` and return the tab's id. Chrome puts a new tab in front."""
-    return _browser_call(port, "Target.createTarget", {"url": url})["targetId"]
+    """Open ``url`` in a new tab of the browser on ``port`` and return the tab's id. Chrome puts a new tab in front. The
+    call goes to the browser itself rather than to one of its pages, so it needs no page to be open."""
+    with control.connect(control.devtools_json(port, "/json/version")["webSocketDebuggerUrl"]) as socket_:
+        return idle_tabs._call(socket_, 1, "Target.createTarget", {"url": url})["targetId"]
 
 
 def accounts(runtime):

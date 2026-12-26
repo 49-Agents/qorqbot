@@ -110,6 +110,66 @@ class CalendarAlertTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual({r["state"] for r in self.reminders()}, {"cancelled"})
 
+    def fire(self, minutes):
+        """Let the engine compute the first slots, move the clock on and let it claim what is due."""
+        self.engine.tick()
+        self.now += timedelta(minutes=minutes)
+        self.engine.tick()
+
+    def occurrences(self):
+        with self.runtime.database.read() as uow:
+            return [row[0] for row in uow.connection.execute(
+                "SELECT r.text FROM reminder_occurrences o JOIN reminders r ON r.id=o.reminder_id WHERE r.recipient_id=? "
+                "ORDER BY o.created_at", (self.runtime.owner.principal.id,))]
+
+    def test_an_event_that_moves_and_moves_back_fires_its_alerts_once(self):
+        there, elsewhere = self.event("call", 40), self.event("call", 70)
+        for event in (there, elsewhere, there, elsewhere, {**there, "title": "CALL"}):
+            self.calendar.events = [event]
+            self.run_pass()
+        self.run_pass()
+        live = [r for r in self.reminders() if r["state"] == "scheduled"]
+        self.assertEqual([(r["text"].split(" at ")[0], r["next_at"]) for r in live], [
+            ("In 15 min: CALL", timing.stamp(self.now + timedelta(minutes=25))),
+            ("In 5 min: CALL", timing.stamp(self.now + timedelta(minutes=35)))])
+        self.assertEqual(len(self.reminders()), 4)
+        self.fire(26)
+        self.engine.tick()
+        self.assertEqual([text.split(" at ")[0] for text in self.occurrences()], ["In 15 min: CALL"])
+
+    def test_a_declined_event_that_is_accepted_again_gets_its_alerts_back(self):
+        for status in ("accepted", "declined", "accepted"):
+            self.calendar.events = [self.event("call", 40, attendees=[{"email": ME, "status": status}])]
+            self.run_pass()
+        self.assertEqual([r["state"] for r in self.reminders()], ["scheduled", "scheduled"])
+
+    def test_an_alert_that_fired_never_comes_back(self):
+        there, service = self.event("call", 40), self.runtime.reminders
+        self.calendar.events = [there]
+        self.run_pass()
+        self.fire(26)
+        due = next(r["id"] for r in self.reminders() if r["state"] == "due")
+        with self.runtime.database.transaction() as uow:      # put off to a time before the event
+            service.snooze(uow, self.runtime.owner, due, timing.stamp(self.now + timedelta(minutes=8)))
+        self.now -= timedelta(minutes=2)                      # its own time is ahead again
+        for events in ([], [there]):
+            self.calendar.events = events
+            self.run_pass()
+        self.assertEqual({r["id"]: r["state"] for r in self.reminders()}[due], "cancelled")
+        self.assertEqual(sorted(r["state"] for r in self.reminders()), ["cancelled", "scheduled"])
+
+    def test_an_alert_the_owner_cancelled_stays_cancelled(self):
+        there = self.event("call", 40)
+        self.calendar.events = [there]
+        self.run_pass()
+        first, second = [r["id"] for r in self.reminders()]
+        with self.runtime.database.transaction() as uow:
+            self.runtime.reminders.cancel(uow, self.runtime.owner, first)
+        for events in ([there], [], [there]):
+            self.calendar.events = events
+            self.run_pass()
+        self.assertEqual({r["id"]: r["state"] for r in self.reminders()}, {first: "cancelled", second: "scheduled"})
+
     def test_a_failed_read_cancels_nothing(self):
         self.calendar.events = [self.event("call", 40)]
         self.run_pass()

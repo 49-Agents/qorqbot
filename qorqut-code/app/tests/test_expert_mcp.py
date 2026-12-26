@@ -307,15 +307,12 @@ class Harness(unittest.IsolatedAsyncioTestCase):
                 resolve(self.bearer)
             self.assertEqual(refused.exception.code, "unauthenticated")
 
-    def test_issuing_again_revokes_the_sessions_earlier_bearer_and_revoke_ends_it(self):
+    def test_issuing_again_revokes_the_sessions_earlier_bearer(self):
         first = self.bearer
         second = "Bearer " + credentials.issue(self.db, SESSION, CLASS)
         with self.assertRaises(DomainError):
             self.authentication.expert_session(first)
         self.assertEqual(self.authentication.expert_session(second).expert_session_id, SESSION)
-        credentials.revoke(self.db, SESSION)
-        with self.assertRaises(DomainError):
-            self.authentication.expert_session(second)
 
     def test_a_missing_session_or_class_is_refused(self):
         self.sessions.clear()

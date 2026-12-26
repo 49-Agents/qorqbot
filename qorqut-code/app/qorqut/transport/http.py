@@ -1,7 +1,6 @@
 """Same-origin owner routes and scoped hook routes over the real application."""
 
 import json
-from dataclasses import replace
 from datetime import date
 import logging
 import queue
@@ -1642,27 +1641,9 @@ class HTTPAPI:
             context, _ = await anyio.to_thread.run_sync(partial(self.context, actor))
             turn = None
             if body["phase"] == "running" and self.runtime.browser_access is not None:
-                acquired = await anyio.to_thread.run_sync(partial(self.runtime.browser_access.configured_control,
-                    actor.principal, "acquire", consumer_id=body["consumer_id"]))
-                body.update({"turn_id": acquired["turn"]["id"], "lease_id": acquired["turn"]["lease_id"]})
-                turn = acquired
-            elif body["phase"] == "active" and self.runtime.browser_access is not None:
-                await anyio.to_thread.run_sync(partial(self.runtime.browser_access.configured_control,
-                    actor.principal, "renew", consumer_id=body["consumer_id"],
-                    turn_id=body.get("turn_id"), lease_id=body.get("lease_id")))
-            try:
-                data = await anyio.to_thread.run_sync(partial(self.runtime.focus.browser_activity, context,
-                                                               **{key: body[key] for key in ("consumer_id", "command", "command_id", "phase")}))
-            except Exception:
-                if turn is not None:
-                    await anyio.to_thread.run_sync(partial(self.runtime.browser_access.configured_control,
-                        actor.principal, "release", consumer_id=body["consumer_id"],
-                        turn_id=turn["turn"]["id"], lease_id=turn["turn"]["lease_id"]))
-                raise
-            if body["phase"] in {"finished", "failed"} and self.runtime.browser_access is not None:
-                await anyio.to_thread.run_sync(partial(self.runtime.browser_access.configured_control,
-                    actor.principal, "release", consumer_id=body["consumer_id"],
-                    turn_id=body.get("turn_id"), lease_id=body.get("lease_id")))
+                turn = await anyio.to_thread.run_sync(partial(self.runtime.browser_access.configured_control, actor.principal))
+            data = await anyio.to_thread.run_sync(partial(self.runtime.focus.browser_activity, context,
+                                                           **{key: body[key] for key in ("consumer_id", "command", "command_id", "phase")}))
             if turn:
                 data = {**data, "browser_turn": turn}
             return response(OperationResult.ok(data, request_id=new_id()))

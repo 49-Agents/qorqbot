@@ -263,20 +263,19 @@ def start_briefing(resolver, principal: Principal, data: dict, *, include_materi
     current work and the management intake. ``rendered`` is the text, within the room the mandatory context leaves.
     ``resolver`` is the resolver whose readers (``startup_context``, ``activity``, ``management``) compose it."""
     startup = getattr(resolver, 'startup_context', None)
-    briefing = (startup.bootstrap(principal, data, include_material=True) if include_material and startup else
-                startup.bootstrap(principal, data) if startup else resolver.briefing(principal, data))
+    briefing = (startup.bootstrap(principal, data, include_material=include_material) if startup
+                else resolver.briefing(principal, data))
     activity = getattr(resolver, 'activity', None)
     if not activity:
         if include_material and briefing.get('material') is not None:
             briefing['material'] = {'inventory': briefing['material'], 'team': [], 'management': None}
         return briefing
-    team_result = activity.startup(principal, data, include_material=True) if include_material else activity.startup(principal, data)
+    team_result = activity.startup(principal, data, include_material=include_material)
     team, team_material = team_result if include_material else (team_result, None)
     management = getattr(resolver, 'management', None)
     intake_material = None
     if management:
-        intake_result = (management.startup(principal, data, include_material=True) if include_material
-                         else management.startup(principal, data))
+        intake_result = management.startup(principal, data, include_material=include_material)
         intake, intake_material = intake_result if include_material else (intake_result, None)
         if intake: team = (team+'\n\n'+intake).strip()
     if not team:
@@ -558,11 +557,10 @@ class AgentConfigResolver:
             # Same rows and filter as active_project_ids, for the caller of this call (invocation_context).
             _SNAPSHOT_PROJECTS.seen = (self, frozenset(item["id"] for item in projects))
             registration = connection.execute("SELECT * FROM machine_registrations WHERE principal_id=? AND workspace=?", (principal.id, row["workspace"])).fetchone()
+            # Global scope names the registered installation owner; a project names it only while it is active.
             owner_names = [item[0] for item in connection.execute(
-                "SELECT p.display_name FROM installation i JOIN principals p ON p.id=i.owner_principal_id WHERE i.id='service' AND p.active=1")]
-            if target is None:  # Global scope names the registered installation owner.
-                owner_names = [item[0] for item in connection.execute(
-                    "SELECT p.display_name FROM installation i JOIN principals p ON p.id=i.owner_principal_id WHERE i.id='service'")]
+                "SELECT p.display_name FROM installation i JOIN principals p ON p.id=i.owner_principal_id WHERE i.id='service'"
+                + ("" if target is None else " AND p.active=1"))]
             # Only rows carrying a needed bootstrap key are read; a matching key in the selected project still
             # reaches the wrong-scope rejection below.
             docs = [dict(item) for item in connection.execute(
@@ -584,9 +582,9 @@ class AgentConfigResolver:
         selected_docs, signatures = {}, []
         if "read_global_context" not in profile.scope.global_capabilities:
             raise DomainError("invalid_scope", "Ecosystem orientation requires read_global_context capability")
-        def located(base, doc, key):
-            path = base / relative_path(doc["path"])
-            if not base.resolve().is_relative_to(self.root) or not path.resolve().is_relative_to(base.resolve()) or path.is_symlink():
+        def located(doc, key):
+            path = self.root / relative_path(doc["path"])
+            if not path.resolve().is_relative_to(self.root) or path.is_symlink():
                 raise DomainError("context_scope_conflict", f"Mandatory source escaped its registered scope: {key}")
             signatures.append((key, doc["id"], doc["revision"], doc["content_hash"], doc["availability"], _stat(path)))
             return {**doc, "absolute_path": path}
@@ -595,12 +593,11 @@ class AgentConfigResolver:
             key = json.loads(doc["metadata_json"]).get("bootstrap_key")
             if key not in BOOTSTRAP_KEYS:
                 continue
-            global_source = key in BOOTSTRAP_KEYS
-            if (doc["project_id"] is None) != global_source:
+            if doc["project_id"] is not None:
                 raise DomainError("context_scope_conflict", f"Mandatory source has the wrong registered scope: {key}")
             if key in selected_docs:
                 raise DomainError("context_scope_conflict", f"Multiple mandatory sources registered for: {key}")
-            selected_docs[key] = located(self.root if global_source else project_root(self.paths, selected), doc, key)
+            selected_docs[key] = located(doc, key)
         for artifact in artifacts:
             path = Path(artifact["stored_path"])
             signatures.append((artifact["kind"], artifact["digest"], str(path), _tree_signature(path)))
@@ -796,7 +793,7 @@ class AgentConfigResolver:
 
         return view.consistent(read)
 
-    def managed_skills(self, profile, *, selection, in_effect=(), available_operations=(), originals=None):
+    def managed_skills(self, profile, *, selection, in_effect=(), originals=None):
         """Current instruction bodies with the immutable native names and grants. ``in_effect`` is what
         ``ExtensionRegistry.in_effect`` gave for the agent in the read that composed its configuration."""
         view = self.require_agentic_view()
@@ -924,8 +921,7 @@ class AgentConfigResolver:
             getattr(self, "extensions", None), profile, in_effect=in_effect))
         tools = view.tool_instructions().metadata(tools)
         available_operations = frozenset(tool["canonical_operation"] for tool in tools if tool["available"])
-        skills, _ = self.managed_skills(profile, selection=selection, in_effect=in_effect,
-                                        available_operations=available_operations)
+        skills, _ = self.managed_skills(profile, selection=selection, in_effect=in_effect)
         mandatory = compose_context(profile, role, sources, effective_config_id=config_id,
             workspace=snapshot["row"]["workspace"], project=snapshot["project"],
             allowed_projects=tuple(snapshot["projects"]), owner_name=snapshot["owner_name"],

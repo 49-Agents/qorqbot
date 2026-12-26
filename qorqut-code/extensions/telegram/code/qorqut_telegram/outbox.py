@@ -11,7 +11,7 @@ from contextlib import ExitStack
 import logging
 import re
 
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import DomainError
 from . import store
 from .api import TelegramApiError, validate_upload
 
@@ -145,10 +145,42 @@ def enqueue_notice(bridge, uow, chat_name, text, source_key):
                         source_kind="notice", source_key=source_key)
 
 
+class Unrecorded:
+    """What a provider call did, when it could not be committed (maintenance, busy).
+
+    It is kept and committed as soon as writes are admitted again; only a crash before that leaves the row as it was claimed,
+    which recovery settles."""
+
+    def __init__(self):
+        self._waiting = []
+
+    def record(self, commit, *args):
+        try:
+            commit(*args)
+        except DomainError as exc:
+            if exc.code not in ("maintenance", "busy"):
+                raise
+            self._waiting.append((commit, args))
+
+    def flush(self):
+        worked = False
+        while self._waiting:
+            commit, args = self._waiting[0]
+            try:
+                commit(*args)
+            except DomainError as exc:
+                if exc.code not in ("maintenance", "busy"):
+                    raise
+                break
+            del self._waiting[0]
+            worked = True
+        return worked
+
+
 class Dispatcher:
     def __init__(self, bridge):
         self.bridge = bridge
-        self._unrecorded = []
+        self._unrecorded = Unrecorded()
 
     def run(self):
         # A provider receipt that could not be committed (maintenance, busy) is recorded first; it is never sent again.
@@ -269,12 +301,13 @@ class Dispatcher:
             with bridge.read() as uow:
                 bridge.verify_frozen(uow, description["binding"])
         except DomainError as exc:
-            self._requeue(description["id"], exc.code)
+            self._unrecorded.record(self._requeue, description["id"], exc.code)
             raise
         chat = bridge.config.destination(description["chat_id"], description["message_thread_id"], description["chat_name"])
         if chat is None:
             # The destination moved after the claim and nothing was sent: it is closed, never redirected to another topic.
-            self._abandon(description["id"], "destination_changed", "The saved Telegram destination is no longer the configured one")
+            self._unrecorded.record(self._abandon, description["id"], "destination_changed",
+                                    "The saved Telegram destination is no longer the configured one")
             return True
         # A crash after this point leaves the intent ``dispatching``: uncertain on restart.
         try:
@@ -282,16 +315,16 @@ class Dispatcher:
         except AuthorityMoved as moved:
             # The attachment loader found its authority gone before any request: nothing was sent, so it is queued again for
             # the next admission to close (or, for a transient cause, after the usual backoff).
-            self._requeue(description["id"], moved.code, retry=moved.retry)
+            self._unrecorded.record(self._requeue, description["id"], moved.code, moved.retry)
             if moved.fail is not None:
                 raise moved.fail from None
         except TelegramApiError as exc:
-            self._failure(description["id"], exc)
+            self._unrecorded.record(self._failure, description["id"], exc)
         else:
             self._success(description, result)
         return True
 
-    def _requeue(self, outbox_id, code, *, retry=False):
+    def _requeue(self, outbox_id, code, retry=False):
         bridge = self.bridge
         with bridge.write("dispatch.requeue") as uow:
             row = store.outbox(uow, outbox_id)
@@ -399,34 +432,17 @@ class Dispatcher:
         bridge = self.bridge
         provider_id = result.get("message_id") if isinstance(result, dict) else None
         if type(provider_id) is not int or provider_id <= 0:
-            self._failure(description["id"], TelegramApiError("uncertain", "The provider returned no message identifier"))
+            self._unrecorded.record(self._failure, description["id"], TelegramApiError(
+                "uncertain", "The provider returned no message identifier"))
             return
         if not self._confirms_destination(description, result):
-            self._failure(description["id"], TelegramApiError(
+            self._unrecorded.record(self._failure, description["id"], TelegramApiError(
                 "uncertain", "The provider's response did not confirm the intended chat and topic"))
             return
-        receipt = (description, provider_id, bridge.now())
-        try:
-            self._record(*receipt)
-        except DomainError as exc:
-            if exc.code not in ("maintenance", "busy"):
-                raise
-            # The send happened. Keep its receipt and commit it as soon as writes are admitted again; only a crash before
-            # that leaves the row dispatching, which recovery turns into uncertain.
-            self._unrecorded.append(receipt)
+        self._unrecorded.record(self._record, description, provider_id, bridge.now())
 
     def flush(self):
-        worked = False
-        for receipt in list(self._unrecorded):
-            try:
-                self._record(*receipt)
-            except DomainError as exc:
-                if exc.code not in ("maintenance", "busy"):
-                    raise
-                break
-            self._unrecorded.remove(receipt)
-            worked = True
-        return worked
+        return self._unrecorded.flush()
 
     def _record(self, description, provider_id, now):
         bridge = self.bridge
@@ -493,9 +509,10 @@ class Cleanup:
 
     def __init__(self, bridge):
         self.bridge = bridge
+        self._unrecorded = Unrecorded()
 
     def run(self):
-        worked = False
+        worked = self._unrecorded.flush()
         for _ in range(BATCH):
             if not self.one():
                 break
@@ -588,7 +605,7 @@ class Cleanup:
                 outcome = ("failed", f"delete_refused_{exc.error_code or 'unknown'}")
             else:
                 outcome = ("retry", exc.kind)
-        self._record(job_id, outcome, bridge)
+        self._unrecorded.record(self._record, job_id, outcome, bridge)
         return True
 
     def _record(self, job_id, outcome, bridge):

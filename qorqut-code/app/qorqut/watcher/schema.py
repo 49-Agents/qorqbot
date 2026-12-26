@@ -15,7 +15,6 @@ ITEMS = 'watcher_items'
 TABLES = (RUNS, ITEMS)
 INDEXES = ('watcher_runs_state', 'watcher_items_run')
 
-RUN_STATES = ('queued', 'running', 'done', 'abandoned')
 ITEM_KINDS = ('unrecorded_ask', 'stalled_work', 'someone_waiting')
 # How an item's kind is written on Ordubashy's message.
 KIND_LABELS = {'unrecorded_ask': 'Ask with no record', 'stalled_work': 'Stalled work', 'someone_waiting': 'Someone waiting'}

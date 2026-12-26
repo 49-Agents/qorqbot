@@ -121,7 +121,8 @@ async function dataOpenTable(id, append = false) {
     if (found.table_revision !== result.table.revision) throw new Error('Table changed while loading. Refresh to read the current version.');
     document.querySelector('#data-error').hidden = true;
     _data.table = result.table; _data.rows = append && !draft ? [..._data.rows, ...found.items] : found.items; _data.cursor = found.next_cursor;
-    const keepSearchFocus = document.activeElement === panel.querySelector('#data-row-query');
+    const search = panel.querySelector('#data-row-query');
+    const caret = search && document.activeElement === search ? [search.selectionStart, search.selectionEnd] : null;
     const table = result.table;
     const listed = document.querySelector(`.data-item[data-id="${id}"]`);
     if (listed) {
@@ -145,9 +146,9 @@ async function dataOpenTable(id, append = false) {
     panel.querySelector('#data-save').onclick = dataSaveRows;
     panel.querySelector('#data-discard').onclick = () => { _dataDrafts.delete(dataDraftKey()); panel.innerHTML = '<p class="data-empty muted">Loading...</p>'; dataOpenTable(id); };
     panel.querySelector('#data-more').onclick = () => dataOpenTable(id, true);
-    if (keepSearchFocus) panel.querySelector('#data-row-query').focus();
     let timer;
     const query = panel.querySelector('#data-row-query');
+    if (caret) { query.focus(); query.setSelectionRange(...caret); }
     query.oninput = () => {
       _data.query = query.value; ++_dataDetail;
       clearTimeout(timer);
@@ -398,10 +399,10 @@ async function dataSaveRows() {
   }
 }
 
-function dataForm(title, body, save, after, label = 'Save', project = dataTarget()) {
+function dataForm(title, body, save, after, project = dataTarget()) {
   let attempt;
   return modal({title: esc(title), body: `<div class="data-form">${body}<p class="data-form-error" role="alert"></p></div>`, width: 680,
-    actions: [{label, primary: true, onClick: async (close, el) => {
+    actions: [{label: 'Save', primary: true, onClick: async (close, el) => {
       const button = el.querySelector('.mfoot .primary'); button.disabled = true;
       try {
         const result = await save(el, async (op, args) => {
@@ -431,7 +432,7 @@ function dataTableEditor(table = null) {
       ...(crm ? {crm_config: {stages: stageRows}} : {}),
       ...(table ? {archived: el.querySelector('#data-table-archived').checked} : {})};
     return submit(table ? 'tables_update' : 'tables_create', table ? {table_id: table.id, expected_revision: table.revision, changes} : {...changes, ...(crm ? {table_kind: 'crm'} : {})});
-  }, async result => { if (dataView()) { _data.selected = result.table.id; _data.mode = 'tables'; await renderTables(dataContainer()); } }, 'Save', project);
+  }, async result => { if (dataView()) { _data.selected = result.table.id; _data.mode = 'tables'; await renderTables(dataContainer()); } }, project);
   const root = editor.el, host = root.querySelector('#data-columns'), stageHost = root.querySelector('#data-stages');
   const isCrm = () => kindFixed ? startCrm : root.querySelector('#data-kind').value === 'crm';
   const sourceOptions = value => `<option value="">Local to this table</option>${CRM_RECORD_FIELDS.map(([field, label]) => `<option value="${field}" ${field === value ? 'selected' : ''}>Record: ${esc(label)}</option>`).join('')}<option value="fields." ${value?.startsWith('fields.') ? 'selected' : ''}>Record: custom field…</option>`;

@@ -611,8 +611,8 @@ function recordActivity(box, ctx) {
   return {refresh: () => load(), dispose() { generation++; }};
 }
 
-function recordSection(title, className) {
-  const section = recordNode('section', 'record-section ' + (className || ''));
+function recordSection(title) {
+  const section = recordNode('section', 'record-section');
   const head = recordNode('div', 'record-section-head');
   head.append(recordNode('h4', '', title));
   const tools = recordNode('span', 'record-section-tools'); head.append(tools);
@@ -628,12 +628,12 @@ function recordSection(title, className) {
 // none on the record either the section is not shown.
 function recordTypeSection(ctx) {
   const section = recordNode('section', 'record-section record-type-section');
-  let shown = null, editor = null, actions = null, saver = null;
+  let shown = null, editor = null, actions = null, saver = null, commit = null;
   const types = () => typeof taskRecordTypes !== 'undefined' ? taskRecordTypes : [];
   const relevant = task => !!task.record_type || types().some(item => item.based_on === (task.task_type || 'task'));
   const dirty = () => !!editor?.dirty();
   function paint(task = ctx.task) {
-    editor?.dispose?.(); editor = actions = saver = null;
+    editor?.dispose?.(); editor = actions = saver = commit = null;
     shown = task;
     section.hidden = !relevant(task);
     if (section.hidden) { section.replaceChildren(); return; }
@@ -650,10 +650,10 @@ function recordTypeSection(ctx) {
     const box = section.querySelector('.task-type-detail');
     editor = taskTypeMount(box, ctx.project, task, {saved: true, sameBase: true});
     const discard = () => { saver.show(''); editor.reset(); actions.sync(); };
-    const save = () => {
+    const save = commit = async () => {
       const changes = taskTypeChanges(shown, editor.values());
-      if (!Object.keys(changes).length) { saver.show('There are no type changes to save.'); return; }
-      saver.run(changes, () => { paint(); ctx.typeShown?.(); });
+      if (!Object.keys(changes).length) { saver.show('There are no type changes to save.'); return true; }
+      return saver.run(changes, () => { paint(); ctx.typeShown?.(); });
     };
     actions = efActions(box.querySelector('.ef-actions'), {isDirty: dirty, onSave: save, onDiscard: discard});
     saver = recordSaver(ctx, {error: section.querySelector('[data-record-type-error]'), latest: section.querySelector('[data-record-type-latest]'),
@@ -677,7 +677,7 @@ function recordTypeSection(ctx) {
     if (!dirty()) paint(shown);
     ctx.typeShown?.();
   });
-  return {section, dirty, adopt, dispose() { editor?.dispose?.(); editor = null; }};
+  return {section, dirty, adopt, save: async () => !dirty() || await commit(), dispose() { editor?.dispose?.(); editor = null; }};
 }
 
 function recordStoryMount(el, ctx) {
@@ -726,7 +726,8 @@ function recordStoryMount(el, ctx) {
   return {
     dirty: () => field.value !== base || !!type?.dirty(),
     hasUnsaved: () => field.value !== base || !!type?.dirty(),
-    save: saveOverview,
+    // Everything `dirty` counts: leaving after Save must not drop the record type's edits.
+    save: async () => (field.value === base || await saveOverview()) && (!type || await type.save()),
     adopt: fresh => { adopt(fresh); type?.adopt(fresh); },
     // Reopening refreshes what others can change; the overview keeps any unsaved text.
     onShow() { parts.children.refresh(); parts.links.refresh(); parts.signoffs.refresh(); parts.actions.refresh(); parts.emails.refresh(); parts.activity.refresh(); },

@@ -270,8 +270,7 @@ class ExtensionRuntimeTest(RuntimeCase):
                  mock.patch.object(extension_restart.store, "active_profile",
                                    side_effect=lambda connection, agent_id, paths: {"agent_id": agent_id}),
                  mock.patch.object(extension_restart, "restart_session",
-                                   side_effect=lambda chat, profile, text, key, after: restarted.append(
-                                       (profile["agent_id"], text)) or True))
+                                   side_effect=lambda chat, profile, key, after: restarted.append(profile["agent_id"]) or True))
         for fake in fakes:
             fake.start()
             self.addCleanup(fake.stop)
@@ -279,7 +278,7 @@ class ExtensionRuntimeTest(RuntimeCase):
         later = self.start(before)
         self.assertIsNone(later.extension_restarts._held)
         self.assertEqual(held, [False])
-        self.assertEqual(restarted, [(ordubashy, None)])
+        self.assertEqual(restarted, [ordubashy])
         self.assertEqual([item["id"] for item in plain(self.invoke(later, "extensions_list", {}).data)["extensions"]],
                          ["treg"])
         with later.database.read() as uow:

@@ -32,7 +32,6 @@ def scope_schema(capabilities):
 SCOPE_SCHEMA = scope_schema(GLOBAL_CAPABILITIES)
 # Saved profiles retain this historical provider grant when its optional package is removed.
 KNOWN_OPTIONAL_CAPABILITIES = frozenset({"manage_fastmail", "manage_gmail"})
-STORED_SCOPE_SCHEMA = scope_schema(GLOBAL_CAPABILITIES | RETIRED_GLOBAL_CAPABILITIES | KNOWN_OPTIONAL_CAPABILITIES)
 PLUGIN_GRANT_SCHEMA = {"type": "object", "additionalProperties": False,
     "required": ["id", "version", "digest", "config"],
     "properties": {**REFERENCE_SCHEMA["properties"], "config": {"type": "object"}}}
@@ -53,7 +52,6 @@ PROFILE_SCHEMA = {"type": "object", "additionalProperties": False,
             "icon": {"type": "string", "maxLength": 50}, "color": {"type": "string", "maxLength": 50}}},
         "created_at": {"type": "string", "format": "date-time"},
     }}
-STORED_PROFILE_SCHEMA = {**PROFILE_SCHEMA, "properties": {**PROFILE_SCHEMA["properties"], "scope": STORED_SCOPE_SCHEMA}}
 
 
 @dataclass(frozen=True)
@@ -148,10 +146,6 @@ class EffectiveAgentConfig:
     @property
     def effective_config_id(self) -> str:
         return self.data["effective_config_id"]
-
-    @property
-    def rendered_context(self) -> str:
-        return self.data["mandatory_context"]["rendered"]
 
     def to_dict(self) -> dict:
         return plain(self.data)

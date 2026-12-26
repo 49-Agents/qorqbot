@@ -164,15 +164,15 @@ class UserInput:
 
     # ----- resolution ----------------------------------------------------------------------------------------------------
 
-    def resolve(self, ctx, reference, uow, *, viewer=False, tabs=None):
+    def resolve(self, ctx, reference, uow, *, tabs=None):
         """The current record a reference names, through the caller's existing read authorization, or an ``UNAVAILABLE`` error.
-        Returns the display facts: ``label`` and, for a Task, ``state``; for a browser also its viewer when ``viewer`` asks for
-        a ready one. ``tabs`` is the caller's memo of the tabs already listed, by agent (see ``tab``)."""
+        Returns the display facts: ``label`` and, for a Task, ``state``; for a browser also its viewer. ``tabs`` is the
+        caller's memo of the tabs already listed, by agent (see ``tab``)."""
         kind, identity, project = reference["type"], reference["id"], reference["project_id"]
         if kind == refs.TYPE_TAB:
             return self.tab(ctx, identity, uow, tabs)
         if kind == refs.TYPE_BROWSER:
-            return self.runtime.browser_access.targets.resolve(uow, ctx.principal_id, identity, project, viewer=viewer)
+            return self.runtime.browser_access.targets.resolve(identity, project)
         if kind == refs.TYPE_DELTA:
             from qorqut_agentic.errors import AgenticError
             from qorqut.overseer.access import EvidenceAccess, OwnerEvidenceAccess
@@ -211,7 +211,7 @@ class UserInput:
 
         ``listed`` maps an agent to its tabs as listed in this call (``None`` for a browser that did not answer), so one page of
         Chat naming several tabs of one agent asks that browser once. Chrome answers within a few seconds at most
-        (``sign_in._get_json``) and refuses at once when it is not running."""
+        (``control.devtools_json``) and refuses at once when it is not running."""
         agent_id, tab_id = refs.tab_parts(identity)
         found = self.agent(ctx, agent_id, uow)
         if listed is None:
@@ -255,7 +255,7 @@ class UserInput:
                 continue
             kind, identity, project = stored_key(uow, key)
             try:
-                facts = self.resolve(ctx, {"type": kind, "id": identity, "project_id": project}, uow, viewer=True, tabs=listed)
+                facts = self.resolve(ctx, {"type": kind, "id": identity, "project_id": project}, uow, tabs=listed)
             except DomainError as error:
                 if error.code not in UNAVAILABLE and error.code != "invalid_configuration":
                     raise

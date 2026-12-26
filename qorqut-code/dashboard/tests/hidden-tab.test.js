@@ -65,15 +65,6 @@ test('tabHiddenFor is false while visible, true while hidden, and false for a hi
   assert.equal(refused.context.tabHiddenFor('replies'), true, 'the browser does not allow notifications');
 });
 
-test('visibleInterval does not run while hidden and runs on its pace again when the tab is back', async () => {
-  const p = page();
-  let runs = 0;
-  p.context.visibleInterval(() => runs++, 60000);
-  await p.advance(120000); assert.equal(runs, 2);
-  await p.setHidden(true); await p.advance(300000); assert.equal(runs, 2);
-  await p.setHidden(false); await p.advance(60000); assert.equal(runs, 3);
-});
-
 test('onTabBack runs once for the visibility change and the focus of one return, and again for every later return', async () => {
   const p = page();
   let runs = 0;

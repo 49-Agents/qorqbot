@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import re
 
 from qorqut_operations.contracts import DomainError
 from qorqut.release_worker.lifetime import atomic_json, exclusion, identity, local_instance, reference_lock, process_state
@@ -27,57 +26,6 @@ def owner_identity(owner, *, registration_id=None, session_id=None, binding=None
     # Never persist private native arguments or claim a thread from a shared PID.
     return {name: value.get(name) for name in ('host','target','target_instance','boot_id','pid_namespace',
              'pid','started','registration_id','session_id','conversation_provenance')}
-
-
-def paths(root, value):
-    text = json.dumps(value) if not isinstance(value, str) else value
-    # Only managed installation paths; original command/private arguments stay out.
-    return sorted(set(re.findall(re.escape(str(Path(root))) + r'/[^\s\"\'\\;,\]\}]+', text)))
-
-
-def projection_slots(root, projections):
-    """Capture overlays, event/matcher/command indexes and MCP server separately."""
-    result = []
-    for source, body in projections.items():
-        if isinstance(body, bytes): body = body.decode(errors='replace')
-        projection = digest(body)
-        try:
-            value = json.loads(body)
-        except (ValueError, TypeError):
-            try:
-                import tomllib
-                value = tomllib.loads(body)
-            except (ValueError, TypeError): value = None
-        entries = []
-        if isinstance(value, dict):
-            for event, matchers in value.get('hooks', {}).items():
-                for index, matcher in enumerate(matchers):
-                    for command_index, command in enumerate(matcher.get('hooks', [])):
-                        entries.append((['hook',event,matcher.get('matcher',''),index,command_index],command))
-            for key in ('mcpServers','mcp_servers'):
-                for server, entry in value.get(key, {}).items(): entries.append((['mcp',server],entry))
-        if not entries: entries = [(['projection'], body)]
-        for location, invocation in entries:
-            references = paths(root, invocation)
-            if not references: continue
-            invocation_text = json.dumps(invocation)
-            kind = 'mcp' if location[0] == 'mcp' else next((name for name, marker in
-                (('activity','activity_hook'),('transcript','transcript_snapshot'),('browser','browser'),
-                 ('watcher','watcher'),('bootstrap','claude_session'),('bootstrap','codex_session'))
-                if marker in invocation_text), 'unknown')
-            provenance = {'source': str(source), 'location': location, 'projection': projection,
-                          'invocation': digest(invocation), 'kind': kind}
-            result.append({'id':digest(provenance), **provenance, 'references':references,
-                           'state':'pending', 'reason':'native_slot_reload_unproved' if kind != 'unknown' else 'unknown_invocation_root'})
-        # Retain roots not accounted for by recognized slots (scripts/imports/config).
-        covered = {ref for entry in result if entry['source'] == str(source) for ref in entry['references']}
-        remainder = set(paths(root, body)) - covered
-        if remainder:
-            provenance = {'source':str(source),'location':['unresolved'],'projection':projection,
-                          'invocation':digest(sorted(remainder)),'kind':'unknown'}
-            result.append({'id':digest(provenance),**provenance,'references':sorted(remainder),
-                           'state':'pending','reason':'unknown_invocation_root'})
-    return result
 
 
 def cache(root, owner, references=(), *, registration_id=None, session_id=None, binding=None, slots=(), invocation_observed=False):
@@ -107,11 +55,6 @@ def cache(root, owner, references=(), *, registration_id=None, session_id=None, 
         value['references'] = sorted({ref for slot in value['slots'] for ref in slot['references']})
         atomic_json(path, value)
     return path
-
-
-def observed(root, owner, feature):
-    """Compatibility for generic counters: they never attest any invocation slot."""
-    return False
 
 
 def pending_references(value):

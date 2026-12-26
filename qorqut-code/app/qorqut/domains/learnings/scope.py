@@ -8,10 +8,10 @@ from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 GLOBAL_ONLY = "Learning extraction runs only in Global; project learning records are kept unchanged as history"
 
 
-def require_global(project_id, message=GLOBAL_ONLY):
+def require_global(project_id):
     """Refuse a project scope before any job, transcript read, model call, engine work or learning record change."""
     if project_id is not None:
-        raise DomainError("forbidden", message)
+        raise DomainError("forbidden", GLOBAL_ONLY)
 
 
 def namespace(ctx, args=None):

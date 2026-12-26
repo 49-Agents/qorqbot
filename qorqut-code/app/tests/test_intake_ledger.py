@@ -23,7 +23,7 @@ class IntakeLedgerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name).resolve() / 'operations.sqlite3'
+        self.path = Path(directory.name).resolve() / 'operations.sqlite3'  # the temporary folder is behind a symbolic link on macOS
         self.states = upgrade.chain(NO_EXTENSIONS, tables=())
 
     def database(self):

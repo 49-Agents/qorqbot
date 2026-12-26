@@ -27,7 +27,7 @@ from qorqut.private_files import require_private_directory, write_private_file
 from qorqut_telegram import setup as linking
 from qorqut_telegram.config import load_config, parse_config
 from qorqut_telegram.extension import create
-from qorqut_telegram.setup import Setup, Handler, SetUpTool, RuntimeHost
+from qorqut_telegram.setup import Setup, Handler, SetUpTool
 
 ROOT = Path(tempfile.mkdtemp(prefix="telegram-setup-"))     # one private root for the whole file
 OWNER = 1234567                                             # the owner's Telegram user id

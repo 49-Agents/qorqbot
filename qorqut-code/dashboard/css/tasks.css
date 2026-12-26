@@ -11,7 +11,6 @@
 /* The project Tasks page sits in the content column, not the drawer. */
 .project-tasks.tasks { background: none; border-left: 0; padding: 30px 28px 64px; }
 .project-tasks .task-toolbar { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
-.project-tasks .project-task-add { margin-bottom: 12px; }
 
 /* ---------------------------------------------------------------- header: tabs, title, stats, search */
 .tasks .thead { flex: none; padding: 30px 64px 14px 28px; }
@@ -46,7 +45,7 @@
 .tasks .ttop { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
 /* one title style for every tab's headline (Tasks/Activity's .ttop h1, Journal/Notes' .jrhhead h1,
    Uploads' .uphead h1) — a single rule here instead of three duplicated ones, so they can't drift */
-.tasks .ttop h1, .jrhhead h1, .up .uphead h1 {
+.tasks .ttop h1, .jrhhead h1 {
   font-size: 26px; font-weight: 700; letter-spacing: -.025em; line-height: 1.15; margin: 0 0 8px; color: var(--fg);
 }
 
@@ -58,14 +57,14 @@
 
 /* The panel's own controls are quiet glyphs, not app.css's cream pill `button`: each opts out here
    (the old centred bold section header was that pill rule leaking into a heading button). */
-.tplus, .tshbtn, .trow .ball, .trow .who, .taddbtn {
+.tplus, .tshbtn, .trow .ball, .trow .who {
   height: auto; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
   color: var(--fg-2); font: inherit; font-weight: 400; letter-spacing: normal;
   display: inline-flex; align-items: center; justify-content: flex-start; gap: 0;
   user-select: none; -webkit-user-select: none;
 }
-.tplus:hover, .tshbtn:hover, .trow .ball:hover, .trow .who:hover, .taddbtn:hover,
-.tplus:active, .tshbtn:active, .trow .ball:active, .trow .who:active, .taddbtn:active {
+.tplus:hover, .tshbtn:hover, .trow .ball:hover, .trow .who:hover,
+.tplus:active, .tshbtn:active, .trow .ball:active, .trow .who:active {
   background: none; color: var(--fg); transform: none;
 }
 
@@ -169,14 +168,6 @@
 }
 .tadd input:focus { border: 0; box-shadow: none; background: none; }
 .tadd input::placeholder { color: var(--fg-3); opacity: .8; }
-/* the bottom "Add task" line (general) */
-.taddbtn {
-  gap: 8px; height: 40px; padding: 0 12px; margin-left: 4px; color: var(--fg-2); opacity: .6; font-size: 13px; cursor: pointer;
-  transition: color .15s ease, opacity .15s ease;
-}
-.taddbtn:hover { color: var(--fg); opacity: 1; }
-.taddbtn svg { font-size: 14px; }
-
 
 .tempty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 80px 20px; }
 .tempty .ic {
@@ -197,11 +188,9 @@
 .sdot.needs_input { border: 0; background: var(--task-needs-input-color); }
 .sdot.waiting { border: 0; background: #0A84FF; }
 .sdot.done { border: 0; background: #30D158; }
-.tdot { display: inline-block; width: 6px; height: 6px; border-radius: var(--r-full); background: var(--tc, var(--fg-2)); flex: none; }
 
 /* ---------------------------------------------------------------- detail modal */
 .tdetail { font-size: 13px; }
-.tdetail .dstat { display: flex; align-items: center; gap: 8px; font-size: 10px; font-weight: 700; letter-spacing: .15em; text-transform: uppercase; color: var(--fg-2); margin-bottom: 8px; }
 .tdetail .did { font: 11px var(--mono); color: var(--fg-3); margin: 4px 0 18px; }
 .tdetail .flds { display: grid; grid-template-columns: 92px 1fr; gap: 8px 14px; align-items: center; margin-bottom: 18px; }
 .tdetail .k { font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--fg-2); opacity: .7; }
@@ -223,28 +212,16 @@
 .tdetail .chip.add { padding: 0 7px; border-color: var(--line); }
 .tdetail .chip.add svg { opacity: .7; }
 .tdetail h4 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .12em; color: var(--fg-2); opacity: .6; margin: 20px 0 8px; }
-.tnote { padding: 10px 0; border-top: 1px solid var(--line); }
-.tnote .nh { display: flex; gap: 10px; align-items: baseline; margin-bottom: 3px; }
-.tnote .nh .by { font-size: 12px; color: var(--fg-2); }
-.tnote .nh .ts { font: 11px var(--mono); color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.tnote .tx { color: var(--fg); white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
-.task-progress-refs { display:flex; flex-wrap:wrap; gap:6px 12px; margin-top:6px; font-size:12px; }
 .tdetail textarea {
   width: 100%; min-height: 62px; resize: vertical; margin-top: 8px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sm);
   color: var(--fg); font: 13px/1.5 var(--sans); padding: 9px 11px; outline: none;
 }
 .tdetail textarea:focus { border-color: rgba(255,255,255,.3); box-shadow: 0 0 0 4px rgba(255,255,255,.025); }
-.tdetail .drow { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 .tdetail .ghost { height: 30px; padding: 0 12px; font-size: 12.5px; cursor: pointer; }
 
 /* ---------------------------------------------------------------- activity view (project log) */
-/* .le/.lday/.ls/.lm (css/side.css) are unscoped, so they already render correctly inside .tlog; this
-   only owns the scrolling/padding shell, matching .log's rhythm but sized to the tasks panel's #tbody. */
-.tlog { padding: 4px 0 0; }
 
-
-.personal-task .task-project { display:inline-flex; align-items:center; justify-content:center; flex:0 0 23px; width:23px; height:23px; border:1px solid var(--line); border-radius:6px; font:600 10px/1 var(--mono); color:var(--fg-2); background:var(--surface); }
 .tasks .personal-task { display:flex; align-items:center; gap:10px; }
 .personal-task .ttl { flex:1; min-width:0; }
 .personal-task .tdl { flex:none; }
@@ -263,7 +240,6 @@
 .task-snooze-picker [hidden] {display:none;}
 .task-snooze-picker input,.task-snooze-picker select {max-width:100%; box-sizing:border-box;}
 .task-snooze-picker input {width:100%; min-width:0; height:32px; padding:0 10px; border:1px solid var(--line); border-radius:var(--r-sm); background:var(--surface); color:var(--fg); font:12px var(--mono); color-scheme:dark;}
-.task-snooze-help {display:block; margin-top:6px; color:var(--fg-2); font-size:11px; line-height:1.4;}
 @media(max-width:600px) { .task-toolbar {flex-wrap:wrap; gap:10px;} .task-toolbar .search-field {flex:1; width:auto;} }
 
 .task-assignee-column { display:flex; flex:0 0 120px; min-width:0; gap:4px; overflow:hidden; }
@@ -346,14 +322,12 @@
 .task-type-editor label{display:grid;gap:5px;font-size:12px;color:var(--fg-2)}
 .task-type-editor select,.task-type-editor textarea{width:100%;min-width:0;color:var(--fg)}
 .task-type-detail{margin:14px 0}
-.task-overview-text{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--fg)}
 
 .task-type-icon{display:inline-block;flex:none;width:18px;height:18px;vertical-align:middle;margin-right:6px;background:var(--fg-2);mask-position:center;mask-repeat:no-repeat;mask-size:contain}
 .task-type-icon-story{mask-image:url('/icons/task-types/story.svg')}
 .task-type-icon-email{mask-image:url('/icons/task-types/email.svg')}
 .task-type-icon-customer{mask-image:url('/icons/task-types/customer.svg')}
 .task-type-marker{display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px}
-.agfocus-marker .task-type-marker{width:26px;height:26px}
 #td-status[hidden]{display:none}
 .task-type-marker .task-type-icon{margin:0}
 
@@ -364,16 +338,10 @@
 .task-link-remove{font-size:16px;padding:2px 4px}
 .task-link-options{max-height:320px;overflow-y:auto}
 
-.agfocus .agfocus-row .task-subtasks-toggle,
-.agfocus .agfocus-row .task-subtasks-toggle:hover{display:inline-flex;margin:0;min-height:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;transform:none;cursor:pointer}
 .task-workers { display:inline-flex; align-items:center; gap:0; min-width:24px; padding:2px; }
 .task-workers .identity-avatar { width:20px; height:20px; flex:none; position:relative; }
 .task-workers .identity-avatar + .identity-avatar { margin-left:-8px; }
-.task-workers .identity-avatar svg, .task-worker-picker .identity-avatar svg { width:14px; height:14px; }
-.task-worker-picker { display:flex; flex-direction:column; gap:6px; padding:8px; }
-.task-worker-picker label { display:flex; align-items:center; gap:6px; }
-
-.task-user-needed { margin-left:4px; font-size:10px; white-space:nowrap; }
+.task-workers .identity-avatar svg { width:14px; height:14px; }
 
 /* Required outcomes sit under the Task without changing its editor or chat. */
 .task-outcome { margin-block:8px; padding:10px 12px; border-radius:8px; background:var(--bg-2); overflow-wrap:anywhere; }

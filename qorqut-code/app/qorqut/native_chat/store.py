@@ -19,7 +19,6 @@ from .contracts import (FINAL_STATES, ORIGIN_OWNER, RUNTIME_PROVIDERS, STATE_SUB
                         STATE_UNDELIVERED, STATE_WAITING, SessionBinding, TYPE_CHAT)
 from .projection import Lineage, ORIGIN_UNKNOWN
 
-PAGE_LIMIT = 100
 PREVIEW_CHARS = 180
 
 
@@ -711,11 +710,6 @@ def replies_at(conn, agent_id: str, provider: str, conversation_id: str, offsets
         return []
     return rows(conn.execute("SELECT * FROM native_replies WHERE agent_id=? AND provider=? AND conversation_id=? AND raw_offset IN ("
                              + ",".join("?" * len(wanted)) + ")", (agent_id, provider, conversation_id, *wanted)))
-
-
-def agent_replies(conn, agent_id: str, *, after: int = 0, limit: int = PAGE_LIMIT) -> list[dict]:
-    return rows(conn.execute("SELECT * FROM native_replies WHERE agent_id=? AND completion_sequence>? ORDER BY completion_sequence LIMIT ?",
-                             (agent_id, after, limit)))
 
 
 # ----- owner read boundary --------------------------------------------------------------------------------------------

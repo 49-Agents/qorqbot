@@ -26,6 +26,8 @@ from qorqut_operations.contracts import DomainError
 
 from qorqut.outbound_files.validation import inspect_image, invalid, media_invalid, validate_filename
 
+from .store import utf16_units
+
 DOCUMENT_MAX_BYTES = 50_000_000
 PHOTO_MAX_BYTES = 10_000_000
 CAPTION_MAX_CHARS = 1024
@@ -40,11 +42,6 @@ DEFAULT_MIME = "application/octet-stream"
 _CAPTION_CONTROLS = frozenset("\n\r\t")
 # A private mapping that never reads system MIME files, so the same name always gets the same type.
 _MIME_TYPES = mimetypes.MimeTypes()
-
-
-def utf16_units(text):
-    """UTF-16 code units of ``text`` (an astral character is two); ``text`` must be valid Unicode."""
-    return len(text.encode("utf-16-le")) // 2
 
 
 def byte_limit(send_as):

@@ -14,11 +14,6 @@
 .chat-view:has(.mchat-card) .chat-view-feed { min-height: 160px; }
 .mchat-activity { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; line-height: 1.5; color: var(--fg-2); }
 .mchat-activity-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mchat-dots { display: flex; align-items: center; gap: 4px; color: var(--fg-2); }
-.mchat-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .3; animation: gchat-working-pulse 1.5s ease-in-out infinite; }
-.mchat-dots i:nth-child(2) { animation-delay: .18s; }
-.mchat-dots i:nth-child(3) { animation-delay: .36s; }
-@media (prefers-reduced-motion: reduce) { .mchat-dots i { animation: none; opacity: .65; } }
 .mchat-stop { flex: none; height: 26px; padding: 0 11px; font-size: 11.5px; }
 
 .mchat-card { padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 8px; background: color-mix(in srgb, var(--fg) 4%, transparent); font-size: 13px; line-height: 1.5; color: var(--fg); }

@@ -323,23 +323,6 @@ class Fastmail:
             raise ProviderError("account_folder_not_found", status=404)
         return found
 
-    def account_move(self, identity, destination, *, expected_state=None, protected=()):
-        raw = self.account_raw(identity, metadata=True)
-        folder = self._account_folder(destination)
-        if not folder.get("myRights", {}).get("mayAddItems"):
-            raise ProviderError("account_folder_write_denied", status=403)
-        current = raw.get("mailboxIds") or {}
-        if not current:
-            raise ProviderError("account_message_mailbox_missing")
-        updates = {"mailboxIds/" + value: (True if value == destination else None) for value in current}
-        updates["mailboxIds/" + destination] = True
-        args = {"update": {identity: updates}}
-        if expected_state:
-            args["ifInState"] = expected_state
-        result = self.call("Email/set", args, write=True)
-        return {"message_id": identity, "destination_folder_id": destination, "provider": result,
-            **({"partial": True} if result.get("notUpdated") else {})}
-
     def account_update_message(self, identity, action, *, expected_state=None):
         raw = self.account_raw(identity, metadata=True)
         updates = {}
@@ -368,18 +351,6 @@ class Fastmail:
             args["ifInState"] = expected_state
         result = self.call("Email/set", args, write=True)
         return {"message_id": identity, "provider": result,
-            **({"partial": True} if result.get("notUpdated") else {})}
-
-    def account_set_flags(self, identity, *, seen=None, flagged=None, answered=None, expected_state=None):
-        updates = {}
-        for name, value in (("$seen", seen), ("$flagged", flagged), ("$answered", answered)):
-            if value is not None:
-                updates["keywords/" + name] = bool(value) or None
-        args = {"update": {identity: updates}}
-        if expected_state:
-            args["ifInState"] = expected_state
-        result = self.call("Email/set", args, write=True)
-        return {"message_id": identity, "flags": {key[9:]: value for key, value in updates.items()}, "provider": result,
             **({"partial": True} if result.get("notUpdated") else {})}
 
     def account_create_folder(self, name, *, parent_id=None):

@@ -29,7 +29,6 @@ from .support import MAX_FILE_BYTES, ImportFailure, decoded, digest, identifier,
 CONSISTENCY_ATTEMPTS = 3
 # The host-seeded Overseer package belongs only to the identity that serves
 # Overseer. The general shared procedural catalog keeps every other package.
-OVERSEER_PACKAGE = "overseer"
 OVERSEER_ROLE = LEARNING_APPLIER_ROLE
 
 

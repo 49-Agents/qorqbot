@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import re
 import shutil
-import subprocess
 
 from qorqut_system import private_files
 from qorqut.release_worker.adapters import _tree_digest

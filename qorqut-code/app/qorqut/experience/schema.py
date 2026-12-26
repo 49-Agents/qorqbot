@@ -47,12 +47,7 @@ INDEXES = ('experience_runs_state', 'experience_clusters_label', 'experience_cla
            'experience_observations_run', 'experience_observations_class', 'agentic_delta_proposals_state',
            'agentic_delta_proposals_signoff', 'agentic_delta_proposal_links_target', 'flares_state_raised')
 
-RUN_KINDS = ('extraction', 'review')
-RUN_STATES = ('queued', 'running', 'done', 'abandoned')
 OBSERVATION_KINDS = ('owner_complaint', 'agent_failure', 'tool_problem', 'tool_pattern', 'other')
-# The owner's check of a rule an agent filed from the owner's words (``experience_rule_check``).
-UNCHECKED, CHECK_APPROVED, CHECK_REJECTED = 'unchecked', 'approved', 'rejected'
-OWNER_CHECKS = (UNCHECKED, CHECK_APPROVED, CHECK_REJECTED)
 WAITING, APPROVED, REJECTED = 'waiting_for_approval', 'approved', 'rejected'
 PROPOSAL_STATES = (WAITING, APPROVED, REJECTED)
 # Where a proposal's change lands: Qorqbot itself, an agent plugin, or an installed extension.

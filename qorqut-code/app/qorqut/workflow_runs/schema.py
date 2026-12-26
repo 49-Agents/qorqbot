@@ -22,7 +22,6 @@ INDEXES = ('workflow_runs_state', 'workflow_runs_agent')
 
 SESSIONS = ('current', 'fresh')
 RUN_STATES = ('queued', 'running', 'done', 'abandoned', 'cancelled')
-REQUEST_KINDS = ('owner', 'coordinator', 'schedule')
 
 SCHEMA = (
     '''CREATE TABLE workflow_runs (

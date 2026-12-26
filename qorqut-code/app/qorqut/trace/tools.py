@@ -86,15 +86,12 @@ def utc_now():
 
 class Trace:
     """``Trace(runtime).register()`` before the registry freezes. ``root`` is the instance root (by default the runtime's own),
-    ``open`` and ``body`` are the store interface of ``read`` (``open_trace``, ``read_body``), ``zone`` an IANA name that
+    ``open`` opens the store, ``body`` replaces the reader of an event's body (``read.read_event_body``), ``zone`` an IANA name that
     replaces the owner's zone, ``clock`` the time ``now`` means."""
 
-    def __init__(self, runtime, *, root=None, open=read.open_trace, body=read.read_body, event_body=None, zone=None, clock=utc_now):
+    def __init__(self, runtime, *, root=None, open=read.open_trace, body=None, zone=None, clock=utc_now):
         self.runtime, self.app = runtime, runtime.application
         self._root, self._open, self._body, self._zone, self.clock = root, open, body, zone, clock
-        # The host reads an event's body from the archived transcript or the events_text row; a caller that injects its own
-        # ``body`` (a test with a synthetic store) keeps it.
-        self._event_body = event_body if event_body is not None else (read.read_event_body if body is read.read_body else None)
 
     # ----- registration ---------------------------------------------------------------------------------------------
 
@@ -150,9 +147,11 @@ class Trace:
 
     def context(self, uow, agents=None):
         agents = self.agents(uow) if agents is None else agents
-        root, body, event_body = self.root, self._body, self._event_body
+        root, body = self.root, self._body
+        # The host reads an event's body from the archived transcript or the events_text row; a caller that injects its own
+        # ``body`` (a test with a synthetic store) keeps it.
         return read.Ctx(self.zone(), lambda agent_id: agents.get(agent_id, agent_id), lambda source: body(root, source),
-                        (lambda event, trace: event_body(root, event, trace)) if event_body is not None else None,
+                        None if body is not None else lambda event, trace: read.read_event_body(root, event, trace),
                         sender=lambda event: read.message_sender(uow.connection, event))
 
     def agent_id(self, text, agents, trace):

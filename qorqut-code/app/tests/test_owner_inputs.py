@@ -635,6 +635,18 @@ class OwnerInputsTests(unittest.TestCase):
                 page = self.read({"limit": 100, "cursor": page["next_cursor"]})
             self.assertEqual(read, ids)
 
+    def test_the_last_n_messages_with_much_text_go_on_to_the_newest_one(self):
+        ids = [self.turn(self.worker, "y" * 2000, at(12, minute))[0] for minute in range(1, 31)]
+        page = self.read({"last_n": 25})
+        self.assertIsNotNone(page["next_cursor"])
+        read = [item["id"] for item in page["items"]]
+        while page["next_cursor"]:
+            page = self.read({"cursor": page["next_cursor"]})
+            read += [item["id"] for item in page["items"]]
+        self.assertEqual(read, ids[5:])
+        # Older messages than the ones asked for are no further page.
+        self.assertIsNone(self.read({"last_n": 5})["next_cursor"])
+
     def test_private_threads_and_the_reply_that_followed(self):
         answered = create(self.runtime, "Did the supplier confirm?")
         reply(self.runtime, answered, "Yes, confirmed this morning.")

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
-import base64
 import json
 import re
 
@@ -29,18 +28,18 @@ from qorqut_operations.actions import models
 from qorqut_operations.actions.lookup import ActionLookup
 from qorqut_operations.actions.ports import require_on_revision
 from qorqut_operations.actions.schema import CATEGORIES
-from qorqut_operations.actions.scope import (action_namespace, change_namespace, classification_from_task, classify, evidence_visible,
+from qorqut_operations.actions.scope import (action_namespace, classification_from_task, classify, evidence_visible,
                                               is_owner, links, may_change, reader_scope, scope_clause, visible)
 from qorqut_operations.actions.writer import SOURCE_TYPE, change_action, new_action, settle
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.plans import (DATE, IDENTITY, PAGE, TEXT, UNSET, UUID, PlanBuilder, apply_records,
-                                                 page_position, ref, require_revision, schema, utc_clock)
+                                                 page_cursor, page_position, ref, require_revision, schema, utc_clock)
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.project_lifecycle import active_project_ids
-from qorqut_operations.contracts import DomainError, canonical_bytes, plain
+from qorqut_operations.contracts import DomainError, plain, selected_namespace
 from qorqut_operations.conversations import SUMMARY, participants
 from qorqut_operations.discussion.events import emit_event
-from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state, followers
+from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state, followers, plan_follow
 from qorqut_operations.discussion.threads import (BODY, RELAY, DiscussionReferences, attach_event, attribution, message_view, plan_comment,
                                                   read_messages)
 from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
@@ -124,7 +123,8 @@ class ActionOperations:
             "rationale": TEXT}, ("text",)),
             **common, description=RECORD_DESCRIPTION, prepare=self.prepare_record, apply=self.apply,
             validate_targets=self.validate_record))
-        changing = {**common, "resolve_namespace": change_namespace, "locate_scope": ActionLookup()}
+        # Changing an Action happens in its owning namespace: the selected project, or Global when none is selected.
+        changing = {**common, "resolve_namespace": selected_namespace, "locate_scope": ActionLookup()}
         descriptors.append(OperationDescriptor("actions_correct", schema({
             "action_id": ACTION_ID, "text": models.ACTION_TEXT, "category": {"anyOf": [{"enum": list(CATEGORIES)}, {"type": "null"}]},
             "project_ids": PROJECT_IDS, "real_time": {"anyOf": [local_time.REAL_TIME_SCHEMA, {"type": "null"}]}, **optional,
@@ -152,6 +152,14 @@ class ActionOperations:
     @staticmethod
     def find(uow, action_id):
         return decode_row(uow.connection.execute("SELECT * FROM action_logs WHERE id=?", (action_id,)).fetchone())
+
+    def readable(self, uow, scope, action_id):
+        """The stored Action, when this reader's scope may see it, with the projects it is linked to."""
+        row = self.find(uow, action_id)
+        row_links = links(uow, row["id"]) if row is not None else []
+        if row is None or not visible(scope, row, row_links):
+            raise DomainError("not_found", "Action does not exist")
+        return row, row_links
 
     def linked_task(self, ctx, uow, args):
         """The stored Task that ``task_id`` names, or ``None`` when the record links none.
@@ -199,14 +207,14 @@ class ActionOperations:
         if task is not None:
             builder.expect(ref("tasks", task["id"], task["project_id"]), task)
             refs["task"] = task["id"]
-        performer, identity, provenance = UNSET, None, {"via": "actions_record"}
+        performer, provenance = UNSET, {"via": "actions_record"}
         if args.get("relay") is not None or args.get("performed_by") not in (None, ctx.principal_id):
             performer, reported = self.reported_performer(ctx, args, uow)
             provenance["relay"] = reported
             refs["reported_performer"] = performer
         new_action(builder, uow, text=text, category=category, projects=projects, origin=origin, refs=refs, performer=performer,
                    occurrence=self.occurrence(builder, args.get("real_time")), tags=args.get("tags", ()),
-                   related=args.get("related_objects", ()), identity=identity, provenance=provenance)
+                   related=args.get("related_objects", ()), provenance=provenance)
         builder.effects.append("Records the action; it reaches Context with the day's other Actions in the daily Action digest.")
         return builder.build()
 
@@ -229,10 +237,7 @@ class ActionOperations:
 
     def target(self, ctx, uow, args, options):
         """The Action a correction or withdrawal changes, checked for visibility, authority and the expected revision."""
-        scope = reader_scope(ctx, uow)
-        row = self.find(uow, args["action_id"])
-        if row is None or not visible(scope, row, links(uow, row["id"])):
-            raise DomainError("not_found", "Action does not exist")
+        row, _ = self.readable(uow, reader_scope(ctx, uow), args["action_id"])
         if not may_change(ctx, uow, row):
             raise DomainError("forbidden", "Only the original recorder, owner or configured coordinator can change an accessible Action in its owning scope")
         require_revision(row, options.expected_revision)
@@ -298,21 +303,19 @@ class ActionOperations:
 
     # -- discussion ------------------------------------------------------------------------------------------------
 
-    def commentable(self, ctx, uow, args):
-        """The Action and its discussion item for a comment: readable by the caller AND in the caller's own namespace.
+    def participating(self, ctx, uow, args, verb):
+        """The Action and its discussion item for a comment or a follow: readable by the caller AND in the caller's own
+        namespace.
 
         A project that merely reads a shared Global Action through a retained link cannot write to it."""
-        scope = reader_scope(ctx, uow)
-        row = self.find(uow, args["action_id"])
-        if row is None or not visible(scope, row, links(uow, row["id"])):
-            raise DomainError("not_found", "Action does not exist")
+        row, _ = self.readable(uow, reader_scope(ctx, uow), args["action_id"])
         item = ThreadItem(row["project_id"], "action", row["id"])
         if row["project_id"] != ctx.project_id or not can_follow(uow, item, ctx.principal_id):
-            raise DomainError("forbidden", "Only an active participant of an action's owning namespace can discuss it")
+            raise DomainError("forbidden", f"Only an active participant of an action's owning namespace can {verb} it")
         return row, item
 
     def prepare_comment(self, ctx, args, options, uow):
-        row, item = self.commentable(ctx, uow, args)
+        row, item = self.participating(ctx, uow, args, "discuss")
         builder = PlanBuilder(ctx, ACTION_COMMENT, args, "Comment on action", clock=self.clock)
         builder.expect(ref("action_logs", row["id"], row["project_id"]), row)
         plan_comment(ctx, uow, builder, item, note=args["text"], summary=args.get("summary"), refs=args.get("note_refs", []),
@@ -322,7 +325,7 @@ class ActionOperations:
         return builder.build()
 
     def validate_comment(self, ctx, plan, uow):
-        self.commentable(ctx, uow, plan.arguments)
+        self.participating(ctx, uow, plan.arguments, "discuss")
         self.references.resolve(ctx, plan.arguments.get("note_refs", ()), uow, strict=True)
 
     def apply_comment(self, ctx, plan, uow):
@@ -347,22 +350,10 @@ class ActionOperations:
     # -- follows ---------------------------------------------------------------------------------------------------
 
     def prepare_follow(self, ctx, arguments, options, uow):
-        scope = reader_scope(ctx, uow)
-        row = self.find(uow, arguments["action_id"])
-        if row is None or not visible(scope, row, links(uow, row["id"])):
-            raise DomainError("not_found", "Action does not exist")
-        item = ThreadItem(row["project_id"], "action", row["id"])
-        if row["project_id"] != ctx.project_id or not can_follow(uow, item, ctx.principal_id):
-            raise DomainError("forbidden", "Only an active participant of an action's owning namespace can follow it")
+        row, item = self.participating(ctx, uow, arguments, "follow")
         builder = PlanBuilder(ctx, ACTION_FOLLOW, arguments, "Follow action" if arguments["following"] else "Unfollow action", clock=self.clock)
         builder.expect(ref("action_logs", row["id"], row["project_id"]), row)
-        key = {"item_type": "action", "item_id": row["id"], "principal_id": ctx.principal_id}
-        existing = uow.repository("thread_follows", project_id=ctx.project_id).get(key)
-        values = {"following": int(arguments["following"]), "explicit": 1, "reason": "explicit", "updated_at": builder.at}
-        if existing:
-            builder.record("thread_follows", key, existing, values, label="follow")
-        else:
-            builder.record("thread_follows", key, None, {**key, **values, "created_at": builder.at}, label="follow")
+        plan_follow(builder, uow, item, arguments["following"])
         builder.effects.append("Changes only your own optional subscription to this action's updates.")
         return builder.build()
 
@@ -462,7 +453,7 @@ class ActionOperations:
         found = read(f"({columns}) >= (?, ?, ?, ?)") if oldest else read()
         if oldest and found:
             search_capped = True
-            search_cursor = base64.urlsafe_b64encode(canonical_bytes({"binding": search_binding, "after": [*oldest]})).decode("ascii")
+            search_cursor = page_cursor(search_binding, [*oldest])
         elif oldest:
             found = read(f"({columns}) < (?, ?, ?, ?)")
         result = []
@@ -574,7 +565,7 @@ class ActionOperations:
                 "refs": row["refs_json"] if disclosed else {},
                 "project_id": row["project_id"] if disclosed else None}
 
-    def revision_view(self, ctx, uow, row, scope, revision):
+    def revision_view(self, uow, row, scope, revision):
         stored = uow.repository("action_revisions", project_id=row["project_id"]).get({"action_id": row["id"], "revision": revision})
         if stored is None:
             raise DomainError("not_found", "Action revision does not exist")
@@ -596,21 +587,17 @@ class ActionOperations:
         if operation == "actions_config_get":
             return self.config_view(ctx, uow, scope)
         if operation == "actions_thread_get":
-            row = self.find(uow, args["action_id"])
-            if row is None or not visible(scope, row, links(uow, row["id"])):
-                raise DomainError("not_found", "Action does not exist")
+            row, _ = self.readable(uow, scope, args["action_id"])
             item = ThreadItem(row["project_id"], "action", row["id"])
             history = read_messages(uow, item, args, operation, ctx.principal_id, resolve_refs=self.references.message(ctx, uow))
             people = {row["recorded_by"], row["performed_by"], *(message["created_by"] for message in history["messages"])}
             return {"thread_id": history["thread_id"], "action_id": row["id"], "participants": participants(uow, people),
                     "messages": history["messages"], "next_cursor": history["next_cursor"]}
         if operation == "actions_get":
-            row = self.find(uow, args["action_id"])
-            if row is None or not visible(scope, row, links(uow, row["id"])):
-                raise DomainError("not_found", "Action does not exist")
+            row, row_links = self.readable(uow, scope, args["action_id"])
             if "revision" in args:
-                return {"action": self.revision_view(ctx, uow, row, scope, args["revision"]), **self.time_view()}
-            return {"action": self.view(ctx, uow, row, scope), **self.time_view()}
+                return {"action": self.revision_view(uow, row, scope, args["revision"]), **self.time_view()}
+            return {"action": self.view(ctx, uow, row, scope, row_links=row_links), **self.time_view()}
         project = args.get("project")
         if project is not None and scope["kind"] != "owner" and project not in scope["projects"]:
             raise DomainError("forbidden", "Project is outside your action scope")
@@ -629,8 +616,7 @@ class ActionOperations:
         limit = args.get("limit", 50)
         found, search_capped, search_cursor = self.query_page(uow, scope, args, after, limit, search_after, search_binding)
         selected = [row for row, _ in found[:limit]]
-        cursor = (base64.urlsafe_b64encode(canonical_bytes({"binding": binding, "after": found[limit - 1][1]})).decode("ascii")
-                  if len(found) > limit else None)
+        cursor = page_cursor(binding, found[limit - 1][1]) if len(found) > limit else None
         keys = [row["id"] for row in selected]
         all_links = {key: [] for key in keys}
         if keys:

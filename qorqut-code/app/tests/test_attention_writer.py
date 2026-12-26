@@ -45,8 +45,7 @@ class AttentionWriterTests(unittest.TestCase):
         self.delivery = AttentionRuntime(self.runtime)
         self.delivery._now = lambda: NOW
         self.delivery._verified_consumer = Mock(return_value=True)
-        self.delivery._text = lambda *_, with_board_key=False, **__: (
-            ('Current task reminder', 'board-key') if with_board_key else 'Current task reminder')
+        self.delivery._text = lambda *_: ('Current task reminder', 'board-key')
         self.attention.board_mode = Mock(return_value='normal')
         def counted(uow, agent):
             mode = self.attention.board_mode(uow, agent)

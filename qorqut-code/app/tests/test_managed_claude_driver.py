@@ -1153,6 +1153,20 @@ class CompletedLifecycleTests(DriverCase):
         recorder.wait("exited")
         self.assertEqual(len(recorder.of("turn_finished")), 1)
 
+    def test_a_dropped_message_no_result_follows_is_reported_by_the_timer(self):
+        session, recorder = self.make(COMPLETED_GRACE_SECONDS=0.1)
+        session.start()
+        message = "11111111-1111-4111-8111-111111111111"
+        with session._lock:
+            session._inflight[message] = "queued"
+            session._on_lifecycle({"command_uuid": message, "state": "cancelled"})
+        finished = recorder.wait("turn_finished")
+        self.assertEqual((finished["message_uuids"], finished["dropped_message_uuids"]), ([], [message]))
+        self.assertFalse(session.busy)
+        session.close()
+        recorder.wait("exited")
+        self.assertEqual(len(recorder.of("turn_finished")), 1)
+
     def test_a_completed_message_is_not_flushed_while_another_run_is_going(self):
         session, recorder = self.make(args=[])
         session.COMPLETED_GRACE_SECONDS = 0.1

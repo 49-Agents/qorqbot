@@ -27,8 +27,6 @@ the caller has no running run.
 """
 from __future__ import annotations
 
-from dataclasses import replace
-
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, schema, timestamp, utc_clock
 from qorqut_operations.contracts import DomainError, new_id, plain
@@ -36,13 +34,14 @@ from qorqut_operations.records import public_ids
 
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import WATCHER_ROLE
+from qorqut.experience.access import at_global
 from qorqut.intake_contracts import SCHEMA_VERSION
 from qorqut.management.identity import configured_ordubashy
 
 from .asks import Asks
 from .checks import Checks
 from .promises import Promises
-from .runs import Runs, ordubashy, stamp
+from .runs import Runs, ordubashy
 from .schema import ITEMS, ITEM_KINDS, KIND_LABELS, NOTE, RUNS
 from .stalled import Stalled
 from .window import Window, window_receipt
@@ -106,10 +105,6 @@ DESCRIPTIONS = {
 }
 
 
-def at_global(app, ctx, uow):
-    return app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-
-
 def watcher(app, ctx, uow):
     """The active Watcher in person, at Global: never the owner, another agent or a delegated identity."""
     ctx = at_global(app, ctx, uow)
@@ -117,12 +112,6 @@ def watcher(app, ctx, uow):
             or ctx.principal_id != active_role_holder(uow.connection, WATCHER_ROLE)):
         raise DomainError('forbidden', 'This tool belongs to the Watcher')
     return ctx
-
-
-def run_view(run):
-    return {'id': run['id'], 'state': run['state'], 'scheduled_for': run['slot'],
-            'period': {'start': run['window_start'], 'end': run['window_end']}, 'attempts': run['attempts'],
-            'started_at': run['started_at'], 'finished_at': run['finished_at'], 'result': run['result_json']}
 
 
 def report_response(run, items):
@@ -338,4 +327,4 @@ class Watcher:
         uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (recipient, event_id))
 
 
-__all__ = ['DESCRIPTIONS', 'ITEM', 'Watcher', 'report_body', 'run_view']
+__all__ = ['DESCRIPTIONS', 'ITEM', 'Watcher', 'report_body']

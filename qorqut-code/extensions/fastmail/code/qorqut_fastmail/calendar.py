@@ -31,6 +31,12 @@ DISCOVERY_LOCK = threading.Lock()
 REMEMBERED_URL_ERRORS = {"not_found", "forbidden", "calendar_auth_required"}
 
 
+def email_of(value):
+    """The address of an ORGANIZER or ATTENDEE; the scheme may be in capitals (Outlook writes ``MAILTO:``)."""
+    value = str(value)
+    return value[len("mailto:"):] if value.lower().startswith("mailto:") else value
+
+
 def forget_discovery():
     """Forget the remembered principal and calendar-home URLs of every connection."""
     with DISCOVERY_LOCK:
@@ -211,8 +217,8 @@ class FastmailCalendar(Provider):
             "title": str(component.get("SUMMARY", "")), "start": dt("DTSTART"), "end": end,
             "timezone": zone,
             "description": str(component.get("DESCRIPTION", "")), "location": str(component.get("LOCATION", "")),
-            "organizer": str(component.get("ORGANIZER", "")).removeprefix("mailto:"),
-            "attendees": [{"email": str(a).removeprefix("mailto:"), "status": str(a.params.get("PARTSTAT", "NEEDS-ACTION")).lower().replace("needs-action", "needsAction")} for a in attendees],
+            "organizer": email_of(component.get("ORGANIZER", "")),
+            "attendees": [{"email": email_of(a), "status": str(a.params.get("PARTSTAT", "NEEDS-ACTION")).lower().replace("needs-action", "needsAction")} for a in attendees],
             "recurrence": recurrence, "recurrence_edit_scope": "series", "series_id": href if component.get("RECURRENCE-ID") is not None or recurrence else None,
             "reminders": reminders, "default_reminders": False,
             "status": str(component.get("STATUS", "CONFIRMED")).lower(), "meet_url": ""}, calendar_id)
@@ -397,7 +403,7 @@ class FastmailCalendar(Provider):
         rows = rows if isinstance(rows, list) else [rows]
         for row in rows:
             code = row.params.get("SCHEDULE-STATUS")
-            codes[str(row).removeprefix("mailto:").lower()] = str(code) if code is not None else None
+            codes[email_of(row).lower()] = str(code) if code is not None else None
         attendees = []
         for attendee in event.get("attendees", []):
             code = codes.get(attendee["email"].lower())

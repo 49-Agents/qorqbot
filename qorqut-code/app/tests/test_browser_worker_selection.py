@@ -142,7 +142,7 @@ class WorkerBrowserSelectionTest(unittest.TestCase):
         from qorqut.browser import targets
         # managed desktops exist on Linux only; the list is empty on any other system
         with mock.patch.object(self.access.targets, "registry", return_value=registry), mock.patch.object(targets.sys, "platform", "linux"):
-            listed = self.access.targets.catalog(None, ORDUBASHY)
+            listed = self.access.targets.catalog()
         self.assertEqual(listed, [{"id": "ordubashy-browser", "label": "ordubashy-browser"}])
         self.assertIn("outlook-browser", targets.DESKTOP_TARGETS)
 

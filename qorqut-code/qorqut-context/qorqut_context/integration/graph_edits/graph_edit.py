@@ -52,10 +52,10 @@ from qorqut_context.schema import encode, record_path, value_key
 from qorqut_context.integration import graph_edits as bindings
 from qorqut_operations.application.plans import PlanBuilder, apply_records, schema
 from qorqut_context.integration.queue import queue as queue_module
+from qorqut_context.integration.queue.queue import scope_of
 from qorqut_context.integration.queue.operations import EXECUTION_FACTS, INPUT_OUTPUT
-from qorqut_operations.contracts import DomainError, ExpectedTarget, canonical_hash, plain
+from qorqut_operations.contracts import DomainError, ExpectedTarget, canonical_hash, namespace_of, plain
 
-EXECUTION_KIND = library.EXECUTION
 _ALPHABET = string.ascii_lowercase + string.digits
 
 # -- the closed D1 plan schema -------------------------------------------------------------------------------------------
@@ -151,8 +151,47 @@ def normalized(plan: Any, source_bytes: int) -> tuple[dict, str, str]:
 
 # -- targets and ownership -----------------------------------------------------------------------------------------------
 
-def scope_of(project_id: str | None) -> dict:
-    return {"kind": "global"} if project_id is None else {"kind": "project", "project_id": project_id}
+class Targets:
+    """The records an edit touches in one published snapshot, each with its change and roles, and those it creates."""
+
+    def __init__(self, library, snapshot):
+        self.library, self.snapshot = library, snapshot
+        self.subjects: dict[tuple, dict] = {}
+        self.created: set = set()
+
+    def touch(self, kind, target, role, change=None):
+        entry = self.subjects.setdefault((kind, target), {"kind": kind, "id": target, "change": "reference", "roles": set()})
+        entry["roles"].add(role)
+        if change:
+            entry["change"] = change
+
+    def operate(self, operation) -> tuple[str, str, list[dict]]:
+        """Take one operation's target: a removal needs a current record and a new ID is unused. Returns its kind and ID, and
+        the record's current and proposed versions."""
+        verb, kind, target = operation["op"], self.library.kind(operation["op"]), self.library.object_id(operation)
+        current = self.snapshot.records(kind).get(target)
+        removed = verb in self.library.REMOVES
+        if current is None:
+            if removed:
+                raise DomainError("validation_error", f"{verb} requires a current {kind}: {target}")
+            if target in self.snapshot.used_ids:
+                raise DomainError("conflict", f"Object ID {target} is already reserved or has been published before")
+            self.created.add((kind, target))
+        self.touch(kind, target, "target", "remove" if removed else "create" if current is None else "update")
+        versions = [record for record in (current, None if removed else operation["record"]) if record is not None]
+        if kind == "edge":
+            for record in versions:
+                for endpoint in (record["from_id"], record["to_id"]):
+                    self.touch("node", endpoint, "endpoint")
+        return kind, target, versions
+
+    def evidence(self, admission: str | None, registered: Callable[[str], bool]) -> list[dict]:
+        """Every touched record with its ownership, in a fixed order; a created one belongs to the admission namespace."""
+        first = _first_creations(self.snapshot, self.subjects.keys() - self.created)
+        return [{**entry, "roles": sorted(entry["roles"]),
+                 "ownership": ({"state": "new", "event_id": None, "scope": scope_of(admission)} if key in self.created
+                               else _ownership(first.get(key), registered))}
+                for key, entry in sorted(self.subjects.items(), key=lambda item: item[0])]
 
 
 def _first_creations(snapshot, wanted: set) -> dict:
@@ -184,6 +223,10 @@ def _ownership(first: dict | None, registered: Callable[[str], bool]) -> dict:
     return {"state": "unknown", "event_id": first["event_id"], "scope": None}
 
 
+def registered_projects(uow) -> Callable[[str], bool]:
+    return lambda project: uow.repository("projects").get(project) is not None
+
+
 def owner_project(ownership: dict, admission: str | None) -> str | None:
     """The namespace whose authority an object's change needs: a new object's admission namespace, a recorded project, and
     Global for a recorded Global or an unknown owner (which supplies no project grant)."""
@@ -200,51 +243,20 @@ def analyze(plan: dict, snapshot, admission: str | None, registered: Callable[[s
     Checks existence (a removal needs a current object, a new ID is unused), that every edge of the resulting graph has both
     endpoints (no hidden cascade or merge: a node removal must account for its incident edges in the plan), and freezes every
     updated, removed and created object plus every old and proposed endpoint of an affected edge with its ownership."""
-    subjects: dict[tuple, dict] = {}
-    created: set = set()
+    targets = Targets(library, snapshot)
     final = {"node": dict(snapshot.nodes), "edge": dict(snapshot.edges)}
-
-    def note(kind, target, change, role):
-        entry = subjects.setdefault((kind, target), {"kind": kind, "id": target, "change": "reference", "roles": set()})
-        entry["roles"].add(role)
-        if change:
-            entry["change"] = change
-
     for operation in plan["operations"]:
-        verb, kind, target = operation["op"], library.kind(operation["op"]), library.object_id(operation)
-        current = snapshot.objects(kind).get(target)
-        if verb in library.REMOVES:
-            if current is None:
-                raise DomainError("validation_error", f"{verb} requires a current {kind}: {target}")
+        kind, target, _ = targets.operate(operation)
+        if operation["op"] in library.REMOVES:
             final[kind].pop(target)
-            note(kind, target, "remove", "target")
         else:
-            if current is None:
-                if target in snapshot.used_ids:
-                    raise DomainError("conflict", f"Object ID {target} is already reserved or has been published before")
-                created.add((kind, target))
             final[kind][target] = operation["record"]
-            note(kind, target, "create" if current is None else "update", "target")
-        if kind == "edge":
-            for source in ((current,) if current is not None else ()) + ((operation["record"],) if verb in library.PUTS else ()):
-                for endpoint in (source["from_id"], source["to_id"]):
-                    note("node", endpoint, None, "endpoint")
     for edge in final["edge"].values():
         for endpoint in (edge["from_id"], edge["to_id"]):
             if endpoint not in final["node"]:
                 raise DomainError("validation_error", f"Edge {edge['id']} would point at node {endpoint}, which is not in the "
                                   "resulting graph; account for every incident edge explicitly")
-    first = _first_creations(snapshot, {key for key in subjects if key not in created})
-    result = []
-    for key in sorted(subjects):
-        entry = subjects[key]
-        if key in created:
-            ownership = {"state": "new", "event_id": None, "scope": scope_of(admission)}
-        else:
-            ownership = _ownership(first.get(key), registered)
-        result.append({"kind": entry["kind"], "id": entry["id"], "change": entry["change"], "roles": sorted(entry["roles"]),
-                       "ownership": ownership})
-    return result
+    return targets.evidence(admission, registered)
 
 
 # -- applying a queued edit on a newer head --------------------------------------------------------------------------------
@@ -462,13 +474,8 @@ def namespaces(targets: list[dict], admission: str | None) -> set:
     return {admission, *(owner_project(item["ownership"], admission) for item in targets)}
 
 
-def namespace_name(project_id: str | None) -> str:
-    return "global" if project_id is None else "project:" + project_id
-
-
 ID_SCHEMA, TEXT_SCHEMA, COMMIT_SCHEMA, NODE_SCHEMA, EDGE_SCHEMA = _ID, _TEXT, _COMMIT, _NODE, _EDGE
 put_operation, remove_operation = _put, _remove
-first_creations, ownership_of = _first_creations, _ownership
 
 
 # -- authority -----------------------------------------------------------------------------------------------------------
@@ -533,7 +540,7 @@ class GraphEditAuthority:
 
     def _namespace(self, ctx, uow, arguments=None) -> None:
         self._role(ctx, uow)
-        self.application.authorize(ctx, self.descriptor, (), uow, namespace=namespace_name(ctx.project_id), arguments=arguments)
+        self.application.authorize(ctx, self.descriptor, (), uow, namespace=namespace_of(ctx.project_id), arguments=arguments)
 
     def check(self, uow, ctx, needed: set, arguments=None) -> None:
         """``ctx`` is the caller in the admission namespace. It must hold the retained authority there, and an agent also in
@@ -574,7 +581,7 @@ class GraphEditAuthority:
                                    f"{snapshot.revision} and {CONFLICTS[conflict]} since. Read the Context again and submit a "
                                    "newly reviewed plan")
         try:
-            fresh = analyze(plan, snapshot, binding["project_id"], lambda project: uow.repository("projects").get(project) is not None)
+            fresh = analyze(plan, snapshot, binding["project_id"], registered_projects(uow))
         except (ContextError, DomainError) as error:
             raise GraphEditRefused("edit_invalid", f"The edit no longer fits the published Context: {getattr(error, 'message', error)}",
                                    "integrity") from None
@@ -586,7 +593,7 @@ class GraphEditAuthority:
             self.check_personal(uow, caller, snapshot, plan)
             if binding["attribution"].get("operation") == PERSONAL_OPERATION:
                 self.application.authorize(caller, self.application.registry.get(PERSONAL_OPERATION), (), uow,
-                                           namespace=namespace_name(caller.project_id))
+                                           namespace=namespace_of(caller.project_id))
             self.check(uow, caller, namespaces(fresh, binding["project_id"]), {"edit": binding["plan"]})
         except DomainError as error:
             raise GraphEditRefused("authority_revoked", "The original caller no longer holds the authority this edit needs: "
@@ -623,17 +630,18 @@ class GraphEdits:
             raise DomainError("operation_unavailable", "The pending Context state cannot be read now", retryable=True) from error
         return set() if job is None else {job["id"], *job.get("reserved_ids", ())}
 
-    @staticmethod
-    def _registered(uow) -> Callable[[str], bool]:
-        return lambda project: uow.repository("projects").get(project) is not None
-
-    def _evidence(self, uow, plan: dict, admission: str | None) -> tuple[Any, list[dict]]:
+    def published_base(self, plan: dict):
+        """The published snapshot, which must be the plan's own base."""
         snapshot = self._head()
         if snapshot.revision != plan["expected_revision"]:
             raise DomainError("conflict", "The published Context is no longer at this edit's expected_revision; read it again and "
                               "submit a newly reviewed plan", details={"expected_revision": plan["expected_revision"],
                                                                        "published_revision": snapshot.revision})
-        return snapshot, analyze(plan, snapshot, admission, self._registered(uow))
+        return snapshot
+
+    def _evidence(self, uow, plan: dict, admission: str | None) -> tuple[Any, list[dict]]:
+        snapshot = self.published_base(plan)
+        return snapshot, analyze(plan, snapshot, admission, registered_projects(uow))
 
     def _reserve(self, uow, snapshot, plan: dict) -> str:
         taken = bindings.taken_event_ids(uow) | set(snapshot.used_ids) | self._pending_ids() | library.object_ids(plan)
@@ -646,7 +654,7 @@ class GraphEdits:
     # -- the prepared operation ---------------------------------------------------------------------------------------
 
     @staticmethod
-    def _actor(ctx) -> None:
+    def actor(ctx) -> None:
         """Only a registered agent (direct or delegated) or the owner may queue an edit."""
         if ctx.principal_kind not in ("agent", "human"):
             raise DomainError("forbidden", "Only an owner or an authorized context role may edit the context base")
@@ -656,16 +664,14 @@ class GraphEdits:
         """``edit`` is the plan of an operation that derives it from its own arguments (``personal_set``) instead of taking it
         as ``arguments['edit']``. The prepared change then belongs to ``operation`` and carries that operation's arguments; the
         plan, its checks, the binding and the queue input are the same as for ``context_edit``."""
-        self._actor(ctx)
+        self.actor(ctx)
         plan, content, digest = normalized(arguments["edit"] if edit is None else edit, self.ports.source_bytes)
         admission = ctx.project_id
         caller = self.application_context(ctx, uow)
         snapshot, targets = self._evidence(uow, plan, admission)
         self.authority.check_personal(uow, caller, snapshot, plan)
         self.authority.check(uow, caller, namespaces(targets, admission), arguments if edit is None else {"edit": plan})
-        namespace = namespace_name(admission)
-        builder = PlanBuilder(ctx, operation, arguments, title, clock=clock, namespace=namespace,
-                              affected_scope=scope_of(admission))
+        builder = PlanBuilder(ctx, operation, arguments, title, clock=clock)
         attribution = self.attribution(ctx, uow, admission, operation)
         if pending_removals:
             attribution["pending_removals"] = pending_removals
@@ -712,7 +718,7 @@ class GraphEdits:
         return values
 
     def apply(self, ctx, plan, uow) -> dict:
-        self._actor(ctx)
+        self.actor(ctx)
         companion, queued = self._pair(plan)
         stored, attribution = companion["plan_json"], companion["attribution_json"]
         if (attribution["principal_id"] != ctx.principal_id or attribution["principal_kind"] != ctx.principal_kind

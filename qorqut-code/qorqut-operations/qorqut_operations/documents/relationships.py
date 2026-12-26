@@ -17,11 +17,11 @@ def projection(row, uow):
     return metadata
 
 
-def replace_targets(builder, uow, source, role, target_type, identities, *, operation_name=None):
+def replace_parent_topics(builder, uow, source, identities):
     wanted = set(identities)
-    existing = [edge for edge in related_rows(uow, builder.ctx.project_id, source=source, role=role) if edge["to_type"] == target_type]
+    existing = [edge for edge in related_rows(uow, builder.ctx.project_id, source=source, role="part_of") if edge["to_type"] == "topic"]
     for edge in existing:
         if edge["to_id"] not in wanted:
-            builder.record("relationships", edge["id"], edge, {}, action="delete", operation_name=operation_name)
+            builder.record("relationships", edge["id"], edge, {}, action="delete")
     for identity in sorted(wanted - {edge["to_id"] for edge in existing}):
-        create_edge(builder, source, {"type": target_type, "id": identity}, role, operation_name=operation_name)
+        create_edge(builder, source, {"type": "topic", "id": identity}, "part_of")

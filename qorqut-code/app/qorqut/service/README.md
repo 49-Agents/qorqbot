@@ -97,8 +97,7 @@ defaults; `/api/project/<slug>/env` returns local `pairs` plus `inherited` Globa
 and POST replaces only local pairs. Removing an override restores inheritance.
 Responses are no-store and writes are atomic, mode 0600, with identity keys
 rejected. No secret values are stored in the database or committed to Git.
-Bootstrap and project restore use the plugin defaults in
-`qorqut/agents/plugin_defaults.py`. An email grant sends only from its
+An email grant sends only from its
 own mailbox list (Ordubashy: every registered mailbox).
 The model provider resolves explicit service configuration, Global defaults, then
 the selected project's overrides for each job. Managed sessions receive Global defaults only, and an

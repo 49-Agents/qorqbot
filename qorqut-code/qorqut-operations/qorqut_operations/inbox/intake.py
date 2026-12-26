@@ -129,7 +129,9 @@ _EVENTS = {
               'WHERE id IN (SELECT value FROM json_each(?))) SELECT m.id,e.id FROM inbox_events e CROSS JOIN m '
               "ON e.source_id=m.conversation_id AND e.created_at=m.created_at WHERE e.source_type='owner_conversations' "
               "AND e.event_type='private_message'",
-    'task-note': 'SELECT id,event_id FROM thread_messages WHERE id IN (SELECT value FROM json_each(?)) AND event_id IS NOT NULL',
+    # The key begins with the project: naming every scope lets it find the messages without reading the whole table.
+    'task-note': 'SELECT id,event_id FROM thread_messages WHERE (project_id IS NULL OR project_id IN (SELECT id FROM projects)) '
+                 'AND id IN (SELECT value FROM json_each(?)) AND event_id IS NOT NULL',
     'signoff-note': 'WITH n AS MATERIALIZED (SELECT id,signoff_id FROM signoff_notes WHERE id IN (SELECT value FROM json_each(?))) '
                     'SELECT n.id,e.id FROM inbox_events e CROSS JOIN n ON e.source_id=n.signoff_id '
                     "WHERE e.source_type='signoffs' AND e.visibility_json LIKE '%'||n.id||'%'",

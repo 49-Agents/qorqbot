@@ -39,7 +39,7 @@ class Broadcasts:
         if ctx.principal_kind == "agent" and self.active_global(uow.connection, ctx.principal_id) is None:
             raise DomainError("forbidden", "Broadcasts require an active global agent")
 
-    def _authorized_recipient(self, ctx, recipient, project_id, uow, *, allow_self=True):
+    def _authorized_recipient(self, ctx, recipient, project_id, uow):
         """``recipient`` addressed in the broadcast's own scope ``project_id`` (None for Global), never its residence."""
         if self.active_global(uow.connection, recipient) is None: raise DomainError("not_found", "Recipient is unavailable")
         if project_id is None and "read_global_context" not in ctx.global_capabilities:
@@ -48,7 +48,7 @@ class Broadcasts:
             raise DomainError("forbidden", "Recipient project is outside your scope")
         if project_id is not None and not self.reaches_project(uow.connection, recipient, project_id):
             raise DomainError("not_found", "Recipient project is unavailable")
-        if recipient == ctx.principal_id and allow_self: return {"agent_id": recipient, "project_id": project_id}
+        if recipient == ctx.principal_id: return {"agent_id": recipient, "project_id": project_id}
         selected = replace(ctx, project_id=project_id)
         # Keep direct-message scope/contact policy as the authoritative peer test.
         self.inbox.messages.peer(selected, recipient, uow)

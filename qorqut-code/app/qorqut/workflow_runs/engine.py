@@ -8,6 +8,8 @@ is touched.
 """
 from __future__ import annotations
 
+import json
+
 from qorqut_agentic.errors import AgenticError
 from qorqut_agentic.schemas import validate_instance
 from qorqut_operations.contracts import DomainError, Principal
@@ -173,6 +175,13 @@ class Engine:
         except AgenticError as error:
             if error.code == 'invalid_request':
                 raise DomainError('validation_error', error.message) from None
+            if error.code == 'operation_conflict':
+                # An earlier finish recorded the output and ended before the run was: only that output can still be its result.
+                recorded = self.view(engine_run_id)
+                if recorded['output'] == output:
+                    return recorded
+                raise DomainError('validation_error', 'An earlier workflow_run_finish recorded another output for this run. '
+                                  'Finish it with that output: ' + json.dumps(recorded['output'], ensure_ascii=False)) from None
             raise refusal(error) from None
 
 

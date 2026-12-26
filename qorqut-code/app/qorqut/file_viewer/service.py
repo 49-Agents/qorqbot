@@ -17,14 +17,14 @@ import posixpath
 import re
 from urllib.parse import quote, urlsplit
 
-from qorqut_operations.contracts import DomainError, InvocationContext, plain
+from qorqut_operations.contracts import DomainError, plain
 from qorqut.atomic_write import atomic_write
 from qorqut.composition.locations import document_location, document_path_at, document_path_at_global
 from qorqut_operations.document_history.text import BASELINE_AUTHOR, EXTERNAL_AUTHOR
 
 from . import content_edit, files, previews, text_edits
 from .inline_images import inline_images
-from .paths import Selector, editable_place, normalize_path, viewer_url
+from .paths import editable_place, normalize_path, parse_selector, viewer_url
 
 API = "/api/root/files"
 PAGE_EMBED_BYTES = 8 * 1024 * 1024  # A current HTML page up to this size has its local images embedded before it is served.
@@ -49,7 +49,6 @@ def positive(value, name, *, maximum=2**31 - 1):
 
 def parse_history_query(items, roots):
     """``(Selector, history arguments)`` from a history query: a document plus a page or a two-version diff."""
-    from .paths import parse_selector
     selected, arguments = [], {}
     for key, value in items:
         if key in HISTORY_LIMITS:
@@ -65,6 +64,17 @@ def parse_history_query(items, roots):
     if diff and (len(diff) != 2 or {"before_version", "limit"} & arguments.keys()):
         raise DomainError("validation_error", "A comparison needs from_version and to_version only")
     return selector, arguments
+
+
+def edited_bytes(text):
+    """The UTF-8 bytes of a text the owner saves, or ``validation_error``."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DomainError("validation_error", "The text is not valid UTF-8") from None
+    if len(data) > EDIT_BYTES:
+        raise DomainError("validation_error", "The text is larger than 1 MiB")
+    return data
 
 
 def content_disposition(name):
@@ -89,7 +99,6 @@ class FileViewer:
     # Selection
 
     def selector(self, items):
-        from .paths import parse_selector
         return parse_selector(items, self.roots)
 
     def _store(self):
@@ -223,7 +232,7 @@ class FileViewer:
             saved = self._saved_version(ctx, row["id"], selector.version)
             return {**base, "current": False, "version": saved, "size": None, "modified_at": saved["created_at"],
                     "preview_kind": previews.kind_for(name), "binary": False,
-                    "urls": self._urls(selector, managed, name), "editable": False, "sha256": None, "edit_modes": []}
+                    "urls": self._urls(selector, managed), "editable": False, "sha256": None, "edit_modes": []}
         opened = files.open_regular(self.root, location)
         try:
             head, _ = opened.read_preview(previews.SNIFF_BYTES)
@@ -231,7 +240,7 @@ class FileViewer:
             return {**base, "current": True, "version": None, "size": opened.size, "modified_at": opened.modified_at,
                     # A PDF has no text preview: it stays ``binary`` for readers of `content` and is shown from `pdf`.
                     "preview_kind": kind, "binary": kind in {"binary", "pdf", "video"}, "preview_limit": previews.PREVIEW_BYTES,
-                    "urls": self._urls(selector, managed, name), **self._edit_fields(location, opened)}
+                    "urls": self._urls(selector, managed), **self._edit_fields(location, opened)}
         finally:
             opened.close()
 
@@ -246,7 +255,7 @@ class FileViewer:
                 "revision": row["revision"], "history_available": available,
                 "stable_url": viewer_url(document_id=row["id"], project_id=project_id) if available else None}
 
-    def _urls(self, selector, managed, name):
+    def _urls(self, selector, managed):
         query = urlsplit(selector.url()).query
         result = {"view": selector.url(), "content": f"{API}/content?{query}", "download": f"{API}/download?{query}",
                   "copy": selector.url(), "image": f"{API}/image?{query}", "pdf": f"{API}/pdf?{query}",
@@ -257,9 +266,6 @@ class FileViewer:
             result["current"] = viewer_url(document_id=selector.document_id, project_id=selector.project_id)
         return result
 
-    def base_dir(self, location):
-        return posixpath.dirname(location)
-
     def content(self, selector):
         if selector.version is not None:
             row, ctx, location = self.document(selector)
@@ -268,7 +274,7 @@ class FileViewer:
             # A saved version never picks up the sibling images of today's file; their references are only counted.
             return {**previews.build_preview(location.rsplit("/", 1)[-1], data[:previews.PREVIEW_BYTES],
                                              truncated=len(data) > previews.PREVIEW_BYTES, size=len(data),
-                                             base_dir=self.base_dir(location),
+                                             base_dir=posixpath.dirname(location),
                                              embed_images=lambda text: self._embed_images(text, location, historical=True)),
                     "editable": False, "sha256": None, "edit_modes": []}
         location = self.document(selector)[2] if selector.is_document else selector.path
@@ -277,7 +283,7 @@ class FileViewer:
             location = opened.relative
             data, truncated = opened.read_preview(previews.PREVIEW_BYTES)
             return {**previews.build_preview(opened.name, data, truncated=truncated, size=opened.size,
-                                             base_dir=self.base_dir(location),
+                                             base_dir=posixpath.dirname(location),
                                              embed_images=lambda text: self._embed_images(text, location)),
                     **self._edit_fields(location, opened)}
         finally:
@@ -326,16 +332,10 @@ class FileViewer:
             raise DomainError("validation_error", "A save names a file path")
         if (text is None) == (edits is None):
             raise DomainError("validation_error", "A save names exactly one of text or edits")
-        data = None
         if edits is None:
             if not isinstance(text, str):
                 raise DomainError("validation_error", "text must be a string")
-            try:
-                data = text.encode("utf-8")
-            except UnicodeEncodeError:
-                raise DomainError("validation_error", "The text is not valid UTF-8") from None
-            if len(data) > EDIT_BYTES:
-                raise DomainError("validation_error", "The text is larger than 1 MiB")
+            data = edited_bytes(text)
         if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
             raise DomainError("validation_error", "expected_sha256 must be the file's sha256 as the page read it")
         opened = files.open_regular(self.root, location, redirect=False)
@@ -349,13 +349,7 @@ class FileViewer:
                 if place[3] != "html":
                     raise DomainError("validation_error", "edits apply only to an HTML page")
                 # The file was read as whole valid UTF-8 (``_editable`` checked it), so decoding keeps every byte.
-                edited = text_edits.apply_text_edits(current.decode("utf-8"), edits)
-                try:
-                    data = edited.encode("utf-8")
-                except UnicodeEncodeError:
-                    raise DomainError("validation_error", "The text is not valid UTF-8") from None
-                if len(data) > EDIT_BYTES:
-                    raise DomainError("validation_error", "The text is larger than 1 MiB")
+                data = edited_bytes(text_edits.apply_text_edits(current.decode("utf-8"), edits))
             if opened.sha256(EDIT_BYTES) != expected_sha256:
                 raise DomainError("conflict", "This file changed since it was opened")
         finally:
@@ -369,7 +363,7 @@ class FileViewer:
         return {**answer, "committed": committed, "version": version}
 
     def _embed_images(self, text, location, *, historical=False):
-        rendered, counts = inline_images(text, self.base_dir(location), None if historical else lambda path: files.open_regular(self.root, path))
+        rendered, counts = inline_images(text, posixpath.dirname(location), None if historical else lambda path: files.open_regular(self.root, path))
         return rendered, {**counts, "historical": historical}
 
     def download(self, selector):
@@ -383,19 +377,23 @@ class FileViewer:
         opened = files.open_regular(self.root, location)
         return opened.name, opened.size, opened
 
-    def image(self, selector):
-        """Stream recognized raster bytes through the same owner-only safe resolver."""
+    def _recognized(self, selector, recognize, kind):
+        """``(filename, what recognize says of its first bytes, size, body)``, or ``validation_error`` when it says nothing."""
         name, size, body = self.download(selector)
         try:
             head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            mime = previews.image_mime(head)
-            if mime is None:
-                raise DomainError("validation_error", "This file is not a supported image")
-            return mime, size, body
+            found = recognize(head)
+            if not found:
+                raise DomainError("validation_error", f"This file is not a {kind}")
+            return name, found, size, body
         except BaseException:
             if not isinstance(body, bytes):
                 body.close()
             raise
+
+    def image(self, selector):
+        """``(mime, size, body)`` of recognized raster bytes, through the same owner-only safe resolver."""
+        return self._recognized(selector, previews.image_mime, "supported image")[1:]
 
     def page(self, selector):
         """``(filename, size, body)`` of an HTML file to run as a page in the viewer's sandboxed frame.
@@ -407,11 +405,8 @@ class FileViewer:
             if name.rsplit(".", 1)[-1].lower() not in previews.HTML_EXTENSIONS:
                 raise DomainError("validation_error", "This file is not an HTML page")
             if selector.version is None and size <= PAGE_EMBED_BYTES:
-                data = body if isinstance(body, bytes) else body.read_preview(PAGE_EMBED_BYTES)[0]
-                location = (self.document(selector)[2] if selector.is_document else selector.path) if isinstance(body, bytes) else body.relative
-                text, _ = self._embed_images(data.decode("utf-8", "replace"), location)
-                if not isinstance(body, bytes):
-                    body.close()
+                text, _ = self._embed_images(body.read_preview(PAGE_EMBED_BYTES)[0].decode("utf-8", "replace"), body.relative)
+                body.close()
                 out = text.encode("utf-8")
                 return name, len(out), out
             return name, size, body
@@ -422,27 +417,9 @@ class FileViewer:
 
     def video(self, selector):
         """``(mime, size, body)`` for a file whose own signature says video; never decided by its name."""
-        name, size, body = self.download(selector)
-        try:
-            head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            mime = previews.video_mime(head)
-            if mime is None:
-                raise DomainError("validation_error", "This file is not a supported video")
-            return mime, size, body
-        except BaseException:
-            if not isinstance(body, bytes):
-                body.close()
-            raise
+        return self._recognized(selector, previews.video_mime, "supported video")[1:]
 
     def pdf(self, selector):
         """``(filename, size, body)`` for a file whose own header says PDF, for the browser's PDF viewer."""
-        name, size, body = self.download(selector)
-        try:
-            head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            if not previews.is_pdf(head):
-                raise DomainError("validation_error", "This file is not a PDF")
-            return name, size, body
-        except BaseException:
-            if not isinstance(body, bytes):
-                body.close()
-            raise
+        name, _, size, body = self._recognized(selector, previews.is_pdf, "PDF")
+        return name, size, body

@@ -52,6 +52,23 @@ class OverseerReads:
         return {'schema_version': 1, 'items': list(items), 'next_cursor': cursor, 'complete': complete and not gaps,
                 'availability': 'partial' if gaps else 'available', 'gaps': list(gaps)}
 
+    @staticmethod
+    def _filled(page, items, gaps):
+        page['items'], page['gaps'] = items, gaps
+        if gaps: page.update(availability='partial', complete=False)
+        return page
+
+    def _readable(self, page, view, key='id'):
+        """The page with each row as ``view`` shows it; a row that may not be read now keeps only its ``key``."""
+        items, gaps = [], []
+        for row in page['items']:
+            try:
+                items.append(view(row))
+            except DomainError as error:
+                items.append({key: row[key], 'availability': 'unavailable'})
+                gaps.append({'code': error.code})
+        return self._filled(page, items, gaps)
+
     def _source_gate(self):
         from .access import OwnerEvidenceAccess
         return OwnerEvidenceAccess(self.runtime, self.context)
@@ -160,41 +177,25 @@ class OverseerReads:
             except DomainError as error:
                 items.append({'id': delta['id'], 'availability': 'unavailable'})
                 gaps.append({'code': error.code})
-        page['items'], page['gaps'] = items, gaps
-        if gaps: page.update(availability='partial', complete=False)
-        return page
+        return self._filled(page, items, gaps)
 
     def revisions(self, delta_id, *, limit=20, cursor=None):
         self._delta(delta_id)
-        page = self.views.list_delta_revisions(delta_id, limit=limit, cursor=cursor)
-        items, gaps = [], []
-        for rev in page['items']:
-            try:
-                self._delta(delta_id, rev['revision'])
-                items.append({'revision': rev['revision'], 'summary': rev['summary'], 'created_at': rev['created_at']})
-            except DomainError as error:
-                items.append({'revision': rev['revision'], 'availability': 'unavailable'})
-                gaps.append({'code': error.code})
-        page['items'], page['gaps'] = items, gaps
-        if gaps: page.update(availability='partial', complete=False)
-        return page
+
+        def view(rev):
+            self._delta(delta_id, rev['revision'])
+            return {'revision': rev['revision'], 'summary': rev['summary'], 'created_at': rev['created_at']}
+        return self._readable(self.views.list_delta_revisions(delta_id, limit=limit, cursor=cursor), view, 'revision')
 
     def plans(self, application_id, *, limit=20, cursor=None):
         application = self.runtime.agentic_layer.overseer.applications.get(application_id)
         self._delta(application['delta_id'])
-        page = self.views.list_application_plans(application_id, limit=limit, cursor=cursor)
-        items, gaps = [], []
-        for plan in page['items']:
-            try:
-                self._delta(application['delta_id'], plan['delta_revision'])
-                items.append({'revision': plan['revision'], 'delta_revision': plan['delta_revision'],
-                              'intended_outcome': plan['intended_outcome'], 'created_at': plan['created_at']})
-            except DomainError as error:
-                items.append({'revision': plan['revision'], 'availability': 'unavailable'})
-                gaps.append({'code': error.code})
-        page['items'], page['gaps'] = items, gaps
-        if gaps: page.update(availability='partial', complete=False)
-        return page
+
+        def view(plan):
+            self._delta(application['delta_id'], plan['delta_revision'])
+            return {'revision': plan['revision'], 'delta_revision': plan['delta_revision'],
+                    'intended_outcome': plan['intended_outcome'], 'created_at': plan['created_at']}
+        return self._readable(self.views.list_application_plans(application_id, limit=limit, cursor=cursor), view, 'revision')
 
     def decisions(self, delta_id, *, limit=20, cursor=None):
         self._delta(delta_id)
@@ -267,7 +268,7 @@ class OverseerReads:
             for row in rows:
                 if row['material_key'] is not None:
                     try:
-                        saved = uow.connection.execute('SELECT event_key,material_ref_json FROM overseer_retained_materials WHERE material_key=?',
+                        saved = uow.connection.execute('SELECT event_key,material_ref_json,targets_json FROM overseer_retained_materials WHERE material_key=?',
                                                        (row['material_key'],)).fetchone()
                         if saved is None: raise DomainError('evidence_unavailable', 'Retained presentation is unavailable')
                         from .retention_access import RetentionEventAccess
@@ -289,9 +290,7 @@ class OverseerReads:
                         targets = {'delta_id': None, 'delta_revision': None, 'application_id': None, 'plan_revision': None, 'batch_id': None}
                         targets[column] = subject_id
                         if record.get('kind') == 'task_message':
-                            saved_targets = uow.connection.execute('SELECT targets_json FROM overseer_retained_materials WHERE material_key=?',
-                                                                   (row['material_key'],)).fetchone()
-                            linked = json.loads(saved_targets[0])
+                            linked = json.loads(saved['targets_json'])
                             if len(linked) != 1 or linked[0].get(column) != subject_id:
                                 raise DomainError('evidence_unavailable', 'The linked Task target is inconsistent')
                             message = record['message']
@@ -340,7 +339,6 @@ class OverseerReads:
         return self._page(entries, cursor=next_cursor, complete=not more, gaps=gaps)
 
     def evidence(self, delta_id, proposal_id, source_index, *, revision=None):
-        from .access import OwnerEvidenceAccess
         from .coverage import AnalysisCoverage
         from .evidence import EvidenceProvider
         delta = self.runtime.agentic_layer.overseer.deltas.get(delta_id, revision=revision)
@@ -350,13 +348,12 @@ class OverseerReads:
         if type(source_index) is not int or not 0 <= source_index < len(proposal['sources']):
             raise DomainError('not_found', 'Evidence is not a member of this delta revision')
         link = proposal['sources'][source_index]
-        gate = OwnerEvidenceAccess(self.runtime, self.context)
         with self.runtime.database.read() as uow:
             holder = active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)
         if holder is None:
             raise DomainError('evidence_unavailable', 'Overseer identity is unavailable')
         try:
-            provider = EvidenceProvider(self.runtime, self.context, self.runtime.paths.overseer_archive, gate,
+            provider = EvidenceProvider(self.runtime, self.context, self.runtime.paths.overseer_archive, self._source_gate(),
                 overseer_ids={holder}, coverage=AnalysisCoverage(self.runtime.agentic_layer))
             result = provider.get_source(link['ref'])
             return {'schema_version': 1, 'ref': link['ref'], 'role': link['role'], 'availability': 'available',
@@ -413,18 +410,8 @@ class OverseerReads:
 
     def applications(self, *, queue=None, delta_id=None, limit=20, cursor=None):
         if delta_id is not None: self._delta(delta_id)
-        page = self.views.list_applications(queue=queue, delta_id=delta_id, limit=limit, cursor=cursor)
-        items, gaps = [], []
-        for app in page['items']:
-            try:
-                delta, _ = self._delta(app['delta_id'])
-                items.append(self._application_summary(app, delta))
-            except DomainError as error:
-                items.append({'id': app['id'], 'availability': 'unavailable'})
-                gaps.append({'code': error.code})
-        page['items'], page['gaps'] = items, gaps
-        if gaps: page.update(availability='partial', complete=False)
-        return page
+        return self._readable(self.views.list_applications(queue=queue, delta_id=delta_id, limit=limit, cursor=cursor),
+                              self._application_summary)
 
     def events(self, application_id, *, limit=20, cursor=None):
         app = self.runtime.agentic_layer.overseer.applications.get(application_id)
@@ -456,9 +443,7 @@ class OverseerReads:
             revision = next(iter(revisions)) if len(revisions) == 1 else None
             items.append({'id': event['id'], 'at': event['created_at'], 'kind': record['type'],
                           'plan_revision': revision, 'data': public_facts(record, root=True), 'availability': 'available'})
-        page['items'], page['gaps'] = items, gaps
-        if gaps: page.update(availability='partial', complete=False)
-        return page
+        return self._filled(page, items, gaps)
 
     def application_detail(self, identity, *, plan_revision=None):
         app = self.runtime.agentic_layer.overseer.applications.get(identity, plan_revision=plan_revision)

@@ -191,8 +191,3 @@ def recorded_time(recorded_at):
         raise DomainError("validation_error", "Occurrence requires a timestamp with an explicit offset")
     return {"real_date": here.date().isoformat(), "real_hour": here.hour, "time_precision": "instant",
             "time_zone": current_timezone(), "occurred_at": recorded_at}
-
-
-def day_bounds(local_day):
-    """UTC bounds of one local day, which may be 23 or 25 hours across DST."""
-    return utc_text(_day_start(local_day)), utc_text(_day_start(local_day + timedelta(days=1)))

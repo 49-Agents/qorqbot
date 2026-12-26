@@ -20,7 +20,7 @@ The driver is the Watcher's own, so its runs neither wait for nor hold back the 
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 import logging
 import os
 import time
@@ -33,11 +33,11 @@ from qorqut_operations.records import public_ids
 from qorqut import account_state
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import WATCHER_ROLE
-from qorqut.experience.runs import zone_name as owner_zone
+from qorqut.experience.runs import RoleSource, RunQueue, zone_name as owner_zone
 from qorqut.intake_contracts import WatcherOpening
 from qorqut.management.identity import configured_ordubashy
 from qorqut.native_chat import store as chat_store
-from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, moment, stamp
+from qorqut.native_chat.fresh_runs import FreshRuns, moment, stamp
 
 from .schema import ITEM_KINDS, RUNS
 
@@ -47,7 +47,6 @@ ENVIRONMENT = 'QORQUT_WATCHER_AT'
 DEFAULT = '0 */4 * * *'
 TITLE = 'watch'
 WINDOW = timedelta(hours=8)              # every run reads the 8 hours before its slot
-DUE_SECONDS = 60.0                        # how often the reconcile pass looks at the schedule
 TAG = 'qorqut-workflow'
 
 
@@ -103,28 +102,19 @@ def kickoff(opening: WatcherOpening) -> str:
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
 
 
-class Runs:
+class Runs(RunQueue):
     def __init__(self, runtime, *, clock=None, monotonic=time.monotonic, spawn=None, environ=None, zone=None):
-        self.runtime = runtime
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._monotonic = monotonic
-        self._environ, self._zone = environ, zone
-        self._due_at = float('-inf')
+        super().__init__(runtime, clock=clock, monotonic=monotonic, environ=environ, zone=zone)
         # Starting and watching the runs is the driver's; this class only shows it the table (``WatcherSource``).
         self.driver = FreshRuns(runtime, clock=self._clock, monotonic=monotonic, spawn=spawn)
         self.driver.register(WatcherSource(self))
 
     @property
     def zone(self):
-        # Not kept: the owner can change the timezone setting while the service runs.
         return self._zone if self._zone is not None else zone_name(self._environ)
 
     def schedule(self) -> str | None:
         return cron(self._environ)
-
-    @property
-    def database(self):
-        return self.runtime.database
 
     # ----- rows -------------------------------------------------------------------------------------------------------
 
@@ -134,7 +124,7 @@ class Runs:
         return uow.repository(RUNS).get(found['id']) if found else None
 
     @staticmethod
-    def window_start(uow, end: str, current: str | None = None) -> str:
+    def window_start(end: str) -> str:
         """Where a run reads from: 8 hours before its slot, whatever ran before."""
         return stamp(moment(end) - WINDOW)
 
@@ -178,22 +168,9 @@ class Runs:
 
     # ----- what is due ------------------------------------------------------------------------------------------------
 
-    def due(self, uow, *, force: bool = False) -> list[str]:
-        """Queue the run whose hour has passed. The caller owns the write transaction. Returns the ids it queued or moved to
-        a newer slot. Nothing is queued while no Watcher is registered. Paced like ``nudges.paced``: the time is kept once
-        the look has finished or failed, so a unit that is abandoned at its first write and run again looks again."""
-        tick = self._monotonic()
-        if not force and tick - self._due_at < DUE_SECONDS:
-            return []
-        try:
-            changed = self._due(uow)
-        except Exception:
-            self._due_at = tick
-            raise
-        self._due_at = tick
-        return changed
-
     def _due(self, uow) -> list[str]:
+        """Queue the run whose hour has passed, or move the waiting one to the newer slot. Nothing is queued while no Watcher
+        is registered."""
         found = self.schedule()
         if found is None or active_role_holder(uow.connection, WATCHER_ROLE) is None:
             return []
@@ -204,11 +181,11 @@ class Runs:
             return []
         waiting = uow.connection.execute(f"SELECT id FROM {RUNS} WHERE state='queued' ORDER BY slot LIMIT 1").fetchone()
         if waiting:
-            runs.update(waiting['id'], {'slot': text, 'window_end': text, 'window_start': self.window_start(uow, text),
+            runs.update(waiting['id'], {'slot': text, 'window_end': text, 'window_start': self.window_start(text),
                                         'attempts': 0, 'conversation_id': None})
             return [waiting['id']]
         identity = new_id()
-        runs.insert({'id': identity, 'state': 'queued', 'slot': text, 'window_start': self.window_start(uow, text),
+        runs.insert({'id': identity, 'state': 'queued', 'slot': text, 'window_start': self.window_start(text),
                      'window_end': text, 'agent_id': None, 'conversation_id': None, 'attempts': 0, 'queued_at': stamp(now),
                      'started_at': None, 'seen_at': None, 'finished_at': None, 'result_json': None})
         return [identity]
@@ -219,7 +196,7 @@ class Runs:
         self.driver.step()
 
 
-class WatcherSource(RunSource):
+class WatcherSource(RoleSource):
     """The Watcher's runs, as its fresh-conversation driver sees them. The one agent that can have a waiting run is the
     holder of the role; the states are the table's own, and so is the kickoff text."""
 
@@ -229,21 +206,11 @@ class WatcherSource(RunSource):
     replaces_at_limit = True
     closes_finished = True
     restarts_idle = True
-
-    def __init__(self, runs: Runs):
-        self.runs = runs
-
-    @staticmethod
-    def _row(found):
-        return dict(found) if found else None
+    table = RUNS
+    role = WATCHER_ROLE
 
     def agents(self, conn) -> list[str]:
-        found = [row[0] for row in conn.execute(
-            f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='running' AND agent_id IS NOT NULL ORDER BY agent_id")]
-        if conn.execute(f"SELECT 1 FROM {RUNS} WHERE state='queued' LIMIT 1").fetchone():
-            holder = active_role_holder(conn, WATCHER_ROLE)
-            if holder and holder not in found:
-                found.append(holder)
+        found = super().agents(conn)
         found += [row[0] for row in conn.execute(
             f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='done' AND agent_id IS NOT NULL "
             "AND conversation_id IS NOT NULL ORDER BY agent_id") if row[0] not in found]
@@ -251,15 +218,6 @@ class WatcherSource(RunSource):
 
     def finished_conversation(self, conn, agent_id, conversation_id):
         return self.runs.finished_conversation(conn, agent_id, conversation_id)
-
-    def running(self, conn, agent_id):
-        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='running' AND agent_id=? ORDER BY started_at, id LIMIT 1",
-                                      (agent_id,)).fetchone())
-
-    def waiting(self, conn, agent_id):
-        if active_role_holder(conn, WATCHER_ROLE) != agent_id:
-            return None
-        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone())
 
     def may_start(self, conn, run, agent_id):
         """A run waits while the product the Watcher runs on is at its usage limit: its turn would end at once."""
@@ -272,15 +230,8 @@ class WatcherSource(RunSource):
         # The client the session opener would open it with (``ManagedRuntime.ensure_open``).
         return profile is None or runtime.native_chat.opener.managed.client_for(profile) not in limited
 
-    def mark_running(self, uow, run, agent_id, now):
-        current = uow.repository(RUNS).get(run['id'])
-        if current is None or current['state'] != 'queued' or Runs.running(uow) is not None:
-            return None
-        values = {'state': 'running', 'agent_id': agent_id, 'conversation_id': None, 'attempts': current['attempts'] + 1,
-                  'started_at': now, 'seen_at': now,
-                  'window_start': self.runs.window_start(uow, current['window_end'])}
-        uow.repository(RUNS).update(run['id'], values)
-        return {**current, **values}
+    def window_start(self, uow, run):
+        return self.runs.window_start(run['window_end'])
 
     def mark_opened(self, uow, run, conversation_id, now):
         current = uow.repository(RUNS).get(run['id'])
@@ -288,32 +239,13 @@ class WatcherSource(RunSource):
             # The Watcher reported before its conversation was recorded: it is still the one to close.
             uow.repository(RUNS).update(run['id'], {'conversation_id': conversation_id, 'seen_at': now})
             return True
-        return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
-
-    def mark_seen(self, uow, run, now):
-        return self._change(uow, run, {'seen_at': now})
-
-    def mark_waiting(self, uow, run, *, clear_seen=False):
-        return self._change(uow, run, {'state': 'queued', 'conversation_id': None, **({'seen_at': None} if clear_seen else {})})
-
-    def mark_abandoned(self, uow, run, reason, code, now):
-        return self._change(uow, run, {'state': 'abandoned', 'finished_at': now,
-                                       'result_json': {'reason': reason, **({'code': code} if code else {})}})
+        return super().mark_opened(uow, run, conversation_id, now)
 
     def kickoff(self, run):
         return kickoff(self.runs.opening(run))
 
     def key(self, run):
         return f'watcher:{run["id"]}:{run["slot"]}:{run["attempts"]}'     # a newer slot counts its attempts from 0 again
-
-    @staticmethod
-    def _change(uow, run, values) -> bool:
-        """Change one run that is still running. False when it is not: the Watcher reported meanwhile."""
-        current = uow.repository(RUNS).get(run['id'])
-        if current is None or current['state'] != 'running':
-            return False
-        uow.repository(RUNS).update(run['id'], values)
-        return True
 
 
 __all__ = ['DEFAULT', 'ENVIRONMENT', 'Runs', 'TAG', 'TITLE', 'WatcherSource', 'cron', 'kickoff', 'moment', 'ordubashy', 'stamp', 'zone_name']

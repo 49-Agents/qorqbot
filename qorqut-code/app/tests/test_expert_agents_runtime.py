@@ -461,6 +461,17 @@ class Fixture(unittest.TestCase):
         self.runtime.tick()
         self.assertIn(("set_conversation", SESSION, "claude", CONVERSATION), self.store.calls)
 
+    def test_a_host_that_outlived_the_service_stores_its_conversation(self):
+        self.runtime.open(SESSION)
+        client = self.launcher.hosts[UUID].held
+        client.event_pages.append({"events": [{"type": "session_started", "session_id": CONVERSATION}], "next": 2, "seq": 2})
+        restarted = runtime_module.ExpertRuntime(
+            operations_root=self.operations, store=self.store, classes_root=self.base / "loaded-classes", endpoint=ENDPOINT,
+            issue_credential=self.issue, defaults=self.defaults, launcher=self.launcher)
+        self.assertTrue(restarted.status(SESSION)["open"])
+        restarted.tick()
+        self.assertIn(("set_conversation", SESSION, "claude", CONVERSATION), self.store.calls)
+
     # -- what another piece tells the session -------------------------------------------------------------------------
 
     def test_missing_tools_reach_the_instructions(self):
@@ -614,17 +625,6 @@ class Fixture(unittest.TestCase):
         self.assertFalse(self.runtime.status(SESSION)["open"])
         self.assertEqual(self.runtime.interrupt(SESSION), {"open": False, "sent": False})
         self.assertEqual(self.runtime.close(SESSION), {"closed": False, "open": False})
-
-    def test_events_since_passes_the_cursor_and_answers_the_next_one(self):
-        self.runtime.open(SESSION)
-        client = self.launcher.hosts[UUID].held
-        client.event_pages.append({"events": [{"type": "turn_started"}], "next": 4, "seq": 4})
-        events, cursor = self.runtime.events_since(SESSION, 2)
-        self.assertEqual(events, [{"type": "turn_started"}])
-        self.assertEqual(cursor, 4)
-
-    def test_events_of_a_session_with_no_host_are_empty(self):
-        self.assertEqual(self.runtime.events_since(SESSION, 7), ([], 7))
 
     # -- the model and effort -----------------------------------------------------------------------------------------
 

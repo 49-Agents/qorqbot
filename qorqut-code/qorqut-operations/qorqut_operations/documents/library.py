@@ -115,17 +115,6 @@ class SourceLibrary:
         if "read_global_context" not in ctx.global_capabilities:
             raise DomainError("forbidden", "Shared context capability is not granted")
 
-    def shared_source(self, ctx, identity, uow):
-        """One shared Context document exactly as the shared-scope ``context_get`` serves it, with the hash of its current bytes.
-
-        The same capability, eligibility (registered kind, unowned, Global namespace under ``context/`` or ``files/instructions/``),
-        ready and unarchived rules apply; no body is returned. Anything else is not found, so nothing about it is disclosed."""
-        self.require_shared(ctx)
-        row = uow.repository("documents", project_id=None).get(identity)
-        if row is None or row.get("archived") or not self.eligible(row):
-            raise DomainError("not_found", "Document is not in the selected context library")
-        return row, self.observe(row, uow)[1]
-
     def namespaces(self, ctx, args):
         """The namespaces a library read may select from for ``args``, after its scope and capability checks."""
         scope = args.get("scope", "project" if ctx.project_id else "shared")
@@ -171,8 +160,7 @@ class SourceLibrary:
     @staticmethod
     def filtered(row, args):
         meta = row["metadata_json"]
-        return (matches(classification(row), args) and all(row["kind"] == args[key] if key == "kind" else meta.get(key) == args[key]
-                    for key in ("kind",) if key in args)
+        return (matches(classification(row), args) and ("kind" not in args or row["kind"] == args["kind"])
                 and ("topic_id" not in args or args["topic_id"] in meta.get("topic_ids", []))
                 and ("person_id" not in args or args["person_id"] in meta.get("people", [])))
 
@@ -341,7 +329,7 @@ class SourceLibrary:
             results = db.execute("SELECT search.id, search.title FROM search JOIN matching_scope a ON a.id=search.id WHERE search MATCH ? ORDER BY search.id LIMIT ?", (query, MAX_MATCHES + 1)).fetchall()
             for result in results:
                 row = allowed[result["id"]]
-                if result["id"] in unknown or not self.filtered(row, args):
+                if result["id"] in unknown:
                     continue
                 score = sum(term in result["title"].casefold() for term in terms)
                 matches.append((score, row["id"]))

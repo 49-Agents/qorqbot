@@ -96,6 +96,7 @@ from qorqut_context.integration.queue import transitions
 from qorqut_context.integration.queue.queue import ACTION_METADATA
 from qorqut_context.integration.queue.outcomes import require_outcomes
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.local_time import utc_text
 from qorqut_system import locks
 
 LOCK_NAME = "context-queue-driver.lock"
@@ -107,10 +108,6 @@ AUTOMATIC_RETRY_DELAYS = (60, 300, 900)
 # The waits after those, once the input has stepped aside. The last one repeats for as long as the input keeps failing, and
 # the coordinator is told when it is first reached: here after a day of hourly retries, then once a day.
 LATER_RETRY_DELAYS = (3600,) * 24 + (86400,)
-
-
-class NotReady(Exception):
-    """The registered coordinator cannot receive the notice a transition requires. Never a Context failure."""
 
 
 def _random_event_id() -> str:
@@ -349,7 +346,7 @@ class ContextQueueDriver:
         return self._attach(self._read(transitions.get, input_id=input_id))
 
     def _now(self) -> str:
-        return self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return utc_text(self._clock())
 
     def _due_aside(self, now: dict, attempt: bool) -> dict | None:
         """The oldest stepped-aside input whose later automatic retry is due. It goes before the next queued input, but never
@@ -381,7 +378,7 @@ class ContextQueueDriver:
         else:
             return None, True
         due = self._clock().astimezone(timezone.utc) + timedelta(seconds=delay)
-        return {**planned, "due_at": due.isoformat(timespec="microseconds").replace("+00:00", "Z")}, tell
+        return {**planned, "due_at": utc_text(due)}, tell
 
     def reconcile(self) -> dict:
         """Mechanical completion reconciliation: one write unit per step and one per receipt it checks, no Context, Git,

@@ -13,9 +13,8 @@ from .authority import current_overseer
 class OwnerInputGateway:
     """Re-read the real Signoff with the authenticated Overseer's current access."""
 
-    def __init__(self, runtime, context, *, authority=None):
+    def __init__(self, runtime, context):
         self.runtime, self.context = runtime, context
-        self.authority = authority or current_overseer
 
     def resolve_response(self, binding, reference):
         runtime = self.runtime
@@ -23,7 +22,7 @@ class OwnerInputGateway:
         project = scope['project_id']
         namespace = 'project:' + project if project else 'global'
         with runtime.database.read() as uow:
-            ctx, _ = self.authority(runtime, self.context, uow)
+            ctx, _ = current_overseer(runtime, self.context, uow)
             if project and project not in ctx.allowed_project_ids:
                 raise DomainError('forbidden', 'The Signoff review scope is unavailable')
             ctx = replace(ctx, project_id=project, review_project_id=project)

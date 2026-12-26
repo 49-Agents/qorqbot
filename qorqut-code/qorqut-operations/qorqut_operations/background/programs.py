@@ -115,7 +115,7 @@ class ProgramRegistry:
             raise DomainError("operation_unavailable", program.unavailable_reason)
         return program
 
-    def job_values(self, context, kind, arguments, uow, *, job_id=None, dedupe_key=None, definition_extra=None):
+    def job_values(self, context, kind, arguments, uow, *, job_id=None, definition_extra=None):
         program = self.require(kind)
         program.validate(arguments)
         if ("project" if context.project_id else "global") not in program.scope_kinds:
@@ -133,7 +133,7 @@ class ProgramRegistry:
             "kind": kind, "principal_id": worker, "initiated_by_principal_id": (context.initiated_by_principal_id
                 if context.principal_kind == "system" else context.principal_id),
             "arguments_json": plain(arguments), "definition_ref_json": definition,
-            "dedupe_key": dedupe_key or identity, "state": "queued"}
+            "dedupe_key": identity, "state": "queued"}
 
     def prepare_job(self, builder, uow, kind, arguments, *, definition_extra=None):
         values = self.job_values(builder.ctx, kind, arguments, uow, definition_extra=definition_extra)

@@ -82,10 +82,8 @@ class Feed:
         return self
 
     def done(self):
-        pending = self.parser.finish()
-        saved = self.parser.state_after(self.next, 1)
-        saved.pending = pending
-        return self.parser.rows, saved
+        self.parser.finish()
+        return self.parser.rows, self.parser.state_after(self.next, 1)
 
     def rows(self):
         return self.done()[0]
@@ -609,6 +607,56 @@ class CodexTests(unittest.TestCase):
         rows = Feed("codex", joins=joins).feed(call, self.user_item("u2", "Keep going", started=1796299208000,
                                                                        completed=1796299209000)).rows()
         self.assertNotIn("session_cut", [row["kind"] for row in rows])
+
+    @staticmethod
+    def said(role, body, seconds):
+        return {"type": "response_item", "timestamp": stamp(seconds),
+                "payload": {"type": "message", "role": role, "content": [{"type": "input_text", "text": body}]}}
+
+    @staticmethod
+    def call(ident, seconds):
+        return {"type": "response_item", "timestamp": stamp(seconds),
+                "payload": {"type": "function_call", "call_id": ident, "name": "tasks_get", "arguments": "{}"}}
+
+    def finalized(self, ended_at=None):
+        db = FakeDatabase()
+        db.conn.execute("UPDATE native_sessions SET provider='codex', ended_at=?", (ended_at,))
+        db.conn.execute("INSERT INTO native_captures VALUES (?, 'codex', ?, 1)", (AGENT, CONV))
+        return transcripts.Joins(db.conn, AGENT, "codex", CONV)
+
+    def test_a_user_message_after_an_unanswered_call_means_the_call_was_not_the_cut(self):
+        cut = Feed("codex", joins=self.finalized(stamp(15))).feed(self.said("user", "Look it up", 5), self.call("c1", 7))
+        self.assertEqual(cut.kinds(), ["session_cut"])
+        self.assertEqual(cut.parser.last_input_offset, 0)
+        later = Feed("codex", joins=self.finalized(stamp(15))).feed(self.call("c1", 7), self.said("user", "Keep going", 9))
+        self.assertEqual(later.kinds(), [])
+
+    def test_a_codex_abort_written_as_a_message_and_as_an_event_is_one_interrupt(self):
+        marker = self.said("developer", "<turn_aborted>\nThe user interrupted the previous turn.\n</turn_aborted>", 7)
+        aborted = self.event({"type": "turn_aborted", "turn_id": self.TURN}, stamp(7))
+        started = self.event({"type": "task_started", "turn_id": "turn-2"}, stamp(20))
+        for values, expected in (((marker,), 1), ((marker, aborted), 1), ((marker, aborted, aborted), 2),
+                                 ((marker, started, aborted), 2),
+                                 ((self.said("developer", "<permissions instructions>", 1),), 0)):
+            with self.subTest(values=[value["payload"]["type"] for value in values]):
+                rows = Feed("codex").feed(*values).rows()
+                self.assertEqual([(row["kind"], row["actor"]) for row in rows], [("owner_interrupt", "owner")] * expected)
+        row = one(Feed("codex", joins=self.finalized(stamp(15))).feed(self.call("c1", 6), marker, aborted).rows(), "session_cut")
+        self.assertEqual((row["actor"], row["summary"]), ("system", "cut off when Qorqbot ended the session"))
+
+    def test_what_tells_a_cut_apart_is_kept_for_the_next_codex_slice(self):
+        marker = self.said("developer", "<turn_aborted>", 8)
+        output = {"type": "response_item", "timestamp": stamp(9), "payload": {"type": "function_call_output", "call_id": "c1"}}
+        aborted = self.event({"type": "turn_aborted", "turn_id": self.TURN}, stamp(9))
+        for first, second, expected in ((self.call("c1", 7), self.said("assistant", "", 8), ["session_cut"]),
+                                        (self.call("c1", 7), output, []),
+                                        (self.call("c1", 7), self.said("user", "Keep going", 9), []),
+                                        (marker, aborted, [])):
+            with self.subTest(second=second["payload"]):
+                before = Feed("codex").feed(first)
+                saved = transcripts.State.loads(before.done()[1].dumps())
+                after = Feed("codex", joins=self.finalized(stamp(15)), state=saved, base=before.next).feed(second)
+                self.assertEqual(after.kinds(), expected)
 
     def agent_item(self, ident, body, **kwargs):
         return self.item({"type": "AgentMessage", "id": ident, "content": [{"type": "text", "text": body}]}, **kwargs)

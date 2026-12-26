@@ -6,7 +6,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import socket
 import sqlite3
@@ -19,7 +18,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_launch
 import native_update
-
 
 # The launcher's own identity is a stand-in: on macOS it is read with an installation's completed Python environment,
 # which the source tree does not have.
@@ -161,8 +159,8 @@ class LauncherTests(RootCase):
         env = {'PATH': '/bin'}
         with mock.patch.object(native_launch.subprocess, 'Popen', side_effect=popen), \
                 mock.patch.object(native_launch.urllib.request, 'build_opener', return_value=opener), \
-                mock.patch.object(native_launch, 'identity', return_value=IDENTITY), \
                 mock.patch.object(native_launch.os, 'execv', side_effect=execv), \
+                mock.patch.object(native_launch, 'identity', return_value=IDENTITY), \
                 contextlib.redirect_stdout(io.StringIO()):
             try:
                 result = native_launch.run_service(['child'], env=env, cwd=self.root, log=io.BytesIO(),

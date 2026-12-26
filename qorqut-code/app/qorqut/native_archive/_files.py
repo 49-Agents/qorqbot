@@ -184,14 +184,6 @@ def remove_all_files(folder) -> None:
         unlink_quietly(folder, name)
 
 
-def exists(folder, name: str) -> bool:
-    try:
-        private_files.stat_entry(folder, name)
-    except FileNotFoundError:
-        return False
-    return True
-
-
 @contextmanager
 def exclusive_lock(folder, name: str, timeout: float):
     """Process-safe advisory lock on ``name`` (flock on its own open description, so threads exclude too)."""

@@ -24,7 +24,6 @@ ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 TASK = schema({'type': {'const': 'task'}, 'id': ID, 'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 REV = {'type': 'integer', 'minimum': 0}
 OPEN_WORK_LIMIT = 50
-STALLED_LIMIT = 10
 OPEN_WORK = ("SELECT t.project_id,t.id,t.title,t.status,t.created_at,t.updated_at,t.due,t.snoozed_until,t.worker_ids_json,"
              "t.fields_json "
              "FROM tasks t WHERE t.archived=0 AND t.status NOT IN ('done','cancelled') "
@@ -39,22 +38,14 @@ UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_fou
                         'project_archived'})
 
 
-def board_agent(uow, agent_id):
+def enrolled_board(uow, agent_id):
     """Only the configured Ordubashy keeps a Todo board."""
     return bool(agent_id and agent_id == configured_ordubashy(uow))
-
-
-def enrolled_board(uow, agent_id):
-    return board_agent(uow, agent_id)
 
 
 def enrolled_boards(uow):
     coordinator = configured_ordubashy(uow)
     return [coordinator] if coordinator else []
-
-
-def acts_on(task, agent_id, coordinator):
-    return agent_id == coordinator
 
 
 def task_workers(row):
@@ -73,7 +64,7 @@ def task_recipients(uow, project_id, task, actor_id):
     rows = uow.connection.execute(
         'SELECT DISTINCT agent_id FROM attention_memberships WHERE task_project_id IS ? AND task_id=? AND task_created_at=?',
         (project_id, task['id'], task['created_at']))
-    return {row[0] for row in rows if row[0] != actor_id and board_agent(uow, row[0])}
+    return {row[0] for row in rows if row[0] != actor_id and enrolled_board(uow, row[0])}
 
 
 class Attention:
@@ -107,7 +98,7 @@ class Attention:
         for name in ('get', 'add', 'remove'):
             original = self.app.registry.get('attention_' + name)
             self.app.registry.register(replace(original, name='todo_' + name,
-                read=(lambda c,a,o,u:self.read_alias(c,a,o,u)) if name == 'get' else None,
+                read=(lambda c,a,o,u:self.read_alias(c,a,u)) if name == 'get' else None,
                 prepare=None if name == 'get' else lambda c,a,o,u,op='todo_'+name:self.prepare(op,c,a,u)))
         self.app.ordubashy_attention = self
         return self
@@ -115,7 +106,7 @@ class Attention:
     def alias_authorize(self, ctx, operation, uow):
         self.app.authorize(ctx, self.app.registry.get(operation.replace('todo_', 'attention_', 1)), (), uow, namespace='global')
 
-    def read_alias(self, ctx, args, options, uow):
+    def read_alias(self, ctx, args, uow):
         self.alias_authorize(ctx, 'todo_get', uow)
         return self.read(ctx, args, uow)
 
@@ -216,7 +207,7 @@ class Attention:
         present = {entry['agent_id'] for entry in entries if entry['task_created_at'] == row['created_at']}
         added = 0
         for agent in sorted(held - had - present):
-            if board_agent(uow, agent):
+            if enrolled_board(uow, agent):
                 self.enter(uow, agent, ref, row['created_at'], actor_id, timestamp(self.clock))
                 added += 1
         return {'added': added, 'removed': removed}
@@ -301,7 +292,7 @@ class Attention:
                     continue
                 task = repository.get(row['task_id'])
                 if (task and not task.get('archived') and task.get('created_at') == row['task_created_at']
-                        and acts_on(task, agent_id, coordinator)):
+                        and agent_id == coordinator):
                     tasks.append(task)
                     references.append({'type': 'task', 'id': row['task_id'], 'project_id': project_id})
             except DomainError as error:
@@ -484,35 +475,27 @@ class Attention:
         if status != 'working':
             return None
         with self.runtime.database.read() as uow:
-            agent = ctx.principal_id
-            if not enrolled_board(uow, agent):
+            if not enrolled_board(uow, ctx.principal_id):
                 return None
-            key = 'attention-board-transition'
-        return self.runtime.resolver.require_agentic_view().runtime_instructions().render(key) if key else None
+        return self.runtime.resolver.require_agentic_view().runtime_instructions().render('attention-board-transition')
 
     def mutation_hint(self, ctx, args, operation):
         """Optional MCP guidance after commit; never part of a write or durable receipt."""
-        if ctx.principal_kind != 'agent':
+        if ctx.principal_kind != 'agent' or operation not in ('attention_add', 'todo_add'):
             return None
-        next_actor = False
-        if operation in ('attention_add', 'todo_add'):
-            with self.runtime.database.read() as uow:
-                current, agent = self.context(ctx, args, uow)
-                task = self.board_task(current, agent, args['task'], uow, notes=False)
-                next_actor = not task.get('worker_ids')
-        else:
-            return None
+        with self.runtime.database.read() as uow:
+            current, agent = self.context(ctx, args, uow)
+            next_actor = not self.board_task(current, agent, args['task'], uow, notes=False).get('worker_ids')
         instructions = self.runtime.resolver.require_agentic_view().runtime_instructions()
         hint = instructions.render('attention-board-transition')
         return hint + instructions.render('attention-next-actor') if next_actor else hint
 
-    def add_result(self, ctx, agent, ref, task, uow):
+    def add_result(self, agent, ref, uow):
         # Confirm this membership without loading unrelated Tasks inside the write.
         membership = self.task_membership(uow, agent, ref)
-        result = {'agent_id': agent, 'membership_id': membership['id'],
-                  'membership_revision': membership['revision'], 'task': ref,
-                  'revision': self.state(uow, agent)['revision']}
-        return result
+        return {'agent_id': agent, 'membership_id': membership['id'],
+                'membership_revision': membership['revision'], 'task': ref,
+                'revision': self.state(uow, agent)['revision']}
 
     def apply(self, ctx, plan, uow):
         args, op = plain(plan.arguments), plan.operation_name
@@ -521,7 +504,7 @@ class Attention:
         now = timestamp(self.clock)
         if op == 'attention_add':
             task = self.board_task(ctx,agent,args['task'],uow,notes=False)
-            if self.task_membership(uow,agent,args['task']): return self.add_result(ctx,agent,args['task'],task,uow)
+            if self.task_membership(uow,agent,args['task']): return self.add_result(agent,args['task'],uow)
             if agent not in task.get('worker_ids', ()):
                 # Adding a Task to a board is taking the work: the board's agent becomes a recorded worker, and the
                 # entry follows from that write. The Task's own event tells the agent when someone else did it.
@@ -542,7 +525,7 @@ class Attention:
                 # Leaving the board is giving the work up: the agent stops being a recorded worker of the Task.
                 self.write_task(ctx, uow, ref, task['revision'], {'worker_ids': sorted(task_workers(task) - {agent})})
         if op == 'attention_add':
-            return self.add_result(ctx,agent,args['task'],task,uow)
+            return self.add_result(agent,args['task'],uow)
         if op == 'attention_remove':
             return {'agent_id': agent, 'membership_id': args['membership_id'],
                     'removed': True, 'revision': self.state(uow, agent)['revision']}

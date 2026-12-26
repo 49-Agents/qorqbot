@@ -18,22 +18,6 @@ HELPER_MODULES = ("qorqut.bootstrap.claude_session", "qorqut.bootstrap.mcp_recon
                   "qorqut.bootstrap.transcript_snapshot", "qorqut.agentic.client")
 
 
-def helper_probe(executable, *, run=subprocess.run, timeout=2):
-    """Probe only the explicit registered interpreter, never substitute one."""
-    start = time.monotonic()
-    if not executable or not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        return {"ready": False, "reason": "missing_executable", "elapsed_ms": 0}
-    try:
-        result = run([str(executable), "-I", "-B", "-c",
-            "import importlib; " + "; ".join(f"importlib.import_module({module!r})" for module in HELPER_MODULES)],
-            capture_output=True, timeout=timeout)
-        reason = "available" if result.returncode == 0 else "helper_import_failed"
-    except (OSError, subprocess.TimeoutExpired):
-        reason = "helper_probe_unavailable"
-    return {"ready": reason == "available", "reason": reason,
-            "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
-
-
 def command_executables(value):
     """Extract commands from generated projections without exposing tokens or arguments."""
     found = set()
@@ -54,19 +38,6 @@ def command_executables(value):
                 visit(child)
     visit(value)
     return sorted(found)
-
-
-def integration_facts(*, helper, nudge=None, process="unknown", backend="unknown",
-                      delivery="unknown", scope="active", target="local"):
-    """``nudge`` is the NudgeBackend status of the agent: idle, pending, deferred, submitted, uncertain, stale, unavailable or
-    offline. It describes the advisory notice only; readiness depends on the helper, the verified native process, the backend
-    connection and the composer, never on a notice having been sent."""
-    state = dict(nudge or {}).get("state", "unknown")
-    return {"scope": scope, "execution_target": target, "helper": helper,
-            "native_process": process, "backend_connection": backend,
-            "nudge": state, "delivery": delivery,
-            "ready": scope == "active" and helper.get("ready") is True and process == "verified"
-                and backend == "connected" and delivery == "ready"}
 
 
 def prepared_helpers(projection,workspace=None):

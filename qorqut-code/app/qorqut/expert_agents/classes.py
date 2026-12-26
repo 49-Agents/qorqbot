@@ -160,12 +160,7 @@ def _read_class(folder: Path) -> ClassDef:
 
 
 def _yaml_mapping(path: Path) -> dict:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise _Refused(f"{path.name} is missing.")
-    except (OSError, UnicodeDecodeError):
-        raise _Refused(f"{path.name} cannot be read.")
+    text = _text_file(path)
     try:
         data = load_yaml(text)
     except ValueError as exc:

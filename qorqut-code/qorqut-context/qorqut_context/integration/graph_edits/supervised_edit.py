@@ -35,12 +35,12 @@ from typing import Any, Callable
 from qorqut_context import Conflict, ContextError, PropagationError, supervised_edits as library
 from qorqut_context.integration import graph_edits as bindings
 from qorqut_operations.application.plans import PlanBuilder, schema
-from qorqut_operations.contracts import DomainError, PreviewResource, canonical_hash, plain
+from qorqut_operations.contracts import DomainError, PreviewResource, canonical_hash, namespace_of, plain
 
 from qorqut_context.integration.driver import writer_busy
 from .graph_edit import (COMMIT_SCHEMA, EDGE_SCHEMA, ID_SCHEMA, NODE_SCHEMA, OUTPUT_SCHEMA as GRAPH_OUTPUT, PLAN_SCHEMA as GRAPH_PLAN,
-                         TEXT_SCHEMA, GraphEdits, first_creations, namespace_name, namespaces, ownership_of, put_operation,
-                         remove_operation, scope_of)
+                         TEXT_SCHEMA, GraphEdits, Targets, namespaces, put_operation, registered_projects, remove_operation,
+                         scope_of)
 
 FORMAT = library.FORMAT
 RESOURCE = "context_supervised_edit"
@@ -159,53 +159,17 @@ def analyze(plan: dict, snapshot, admission: str | None, registered: Callable[[s
     proposed subjects of a note are references. Existing records are owned by their first creation event's controlled scope,
     records the plan creates by the admission namespace, and everything else is unknown. A note with no subject, before or after
     the edit, is marked ``unattached``."""
-    subjects: dict[tuple, dict] = {}
-    created: set = set()
-    unattached: set = set()
-
-    def touch(kind, target, change, role):
-        entry = subjects.setdefault((kind, target), {"kind": kind, "id": target, "change": "reference", "roles": set()})
-        entry["roles"].add(role)
-        if change:
-            entry["change"] = change
-
+    targets, unattached = Targets(library, snapshot), set()
     for operation in plan["operations"]:
-        verb, kind, target = operation["op"], library.kind(operation["op"]), library.object_id(operation)
-        current = snapshot.records(kind).get(target)
-        proposed = operation["record"] if verb in library.PUTS else None
-        if verb in library.REMOVES:
-            if current is None:
-                raise DomainError("validation_error", f"{verb} requires a current {kind}: {target}")
-            touch(kind, target, "remove", "target")
-        else:
-            if current is None:
-                if target in snapshot.used_ids:
-                    raise DomainError("conflict", f"Object ID {target} is already reserved or has been published before")
-                created.add((kind, target))
-            touch(kind, target, "create" if current is None else "update", "target")
-        versions = [record for record in (current, proposed) if record is not None]
-        if kind == "edge":
-            for record in versions:
-                for endpoint in (record["from_id"], record["to_id"]):
-                    touch("node", endpoint, None, "endpoint")
+        kind, target, versions = targets.operate(operation)
         if kind == "note":
             if any(not record["objects"] for record in versions):
                 unattached.add(target)
             for record in versions:
                 for link in record["objects"]:
-                    touch(link["kind"], link["id"], None, "subject")
-    first = first_creations(snapshot, {key for key in subjects if key not in created})
-    result = []
-    for key in sorted(subjects):
-        entry = subjects[key]
-        ownership = ({"state": "new", "event_id": None, "scope": scope_of(admission)} if key in created
-                     else ownership_of(first.get(key), registered))
-        item = {"kind": entry["kind"], "id": entry["id"], "change": entry["change"], "roles": sorted(entry["roles"]),
-                "ownership": ownership}
-        if entry["kind"] == "note":
-            item["unattached"] = entry["id"] in unattached
-        result.append(item)
-    return result
+                    targets.touch(link["kind"], link["id"], "subject")
+    return [{**item, "unattached": item["id"] in unattached} if item["kind"] == "note" else item
+            for item in targets.evidence(admission, registered)]
 
 
 def needed_namespaces(targets: list[dict], admission: str | None) -> set:
@@ -234,17 +198,6 @@ class SupervisedEdits:
             raise DomainError("operation_unavailable", "Supervised Context edits are not composed on this installation")
         return pipeline
 
-    def head(self):
-        try:
-            return self.edits.ports.context.snapshot()
-        except (ContextError, OSError, KeyError, ValueError) as error:
-            raise DomainError("operation_unavailable", "The published Context cannot be read now", retryable=True) from error
-
-    @staticmethod
-    def actor(ctx) -> None:
-        if ctx.principal_kind not in ("agent", "human"):
-            raise DomainError("forbidden", "Only an owner or an authorized context role may edit the context base")
-
     def preview(self, request: Request, attribution: dict, admission: str | None) -> dict:
         """The Context's pure preview of this exact proposal: it stages, locks and writes nothing."""
         try:
@@ -260,18 +213,14 @@ class SupervisedEdits:
         if status == "published":
             authority.check(uow, caller, {admission}, arguments)
             return None
-        snapshot = self.head()
-        if snapshot.revision != request.plan["expected_revision"]:
-            raise DomainError("conflict", "The published Context is no longer at this edit's expected_revision; read it again and "
-                              "submit a newly reviewed plan", details={"expected_revision": request.plan["expected_revision"],
-                                                                       "published_revision": snapshot.revision})
-        targets = analyze(request.plan, snapshot, admission, lambda project: uow.repository("projects").get(project) is not None)
+        snapshot = self.edits.published_base(request.plan)
+        targets = analyze(request.plan, snapshot, admission, registered_projects(uow))
         authority.check_personal(uow, caller, snapshot, request.plan)
         authority.check(uow, caller, needed_namespaces(targets, admission), arguments)
         return targets
 
     def prepare(self, ctx, arguments, options, uow, clock):
-        self.actor(ctx)
+        self.edits.actor(ctx)
         require_variant(arguments)
         edits = self.edits
         request = build_request(arguments, edits.ports.source_bytes)
@@ -280,15 +229,14 @@ class SupervisedEdits:
         attribution = edits.attribution(ctx, uow, admission)
         preview = self.preview(request, attribution, admission)
         targets = self.evaluate(uow, caller, request, preview["status"], admission, arguments)
-        if targets is not None and request.event_id in self.reserved(uow):
+        if targets is not None and request.event_id in bindings.taken_event_ids(uow):
             raise DomainError("conflict", "This event_id is reserved by a queued Context edit; choose another five-character ID")
         value = plain({"kind": RESOURCE, "event_id": request.event_id, "preview_only": request.preview_only,
                        "expected_revision": request.plan["expected_revision"], "plan_digest": request.marker["plan_digest"],
                        "document_digest": request.marker["document_digest"], "document_bytes": len(request.document),
                        "source_bytes": edits.ports.source_bytes, "project_id": admission, "attribution": attribution,
                        "targets": targets})
-        builder = PlanBuilder(ctx, "context_edit", arguments, "Supervised Context Edit", clock=clock, namespace=namespace_name(admission),
-                              affected_scope=scope_of(admission))
+        builder = PlanBuilder(ctx, "context_edit", arguments, "Supervised Context Edit", clock=clock)
         builder.resources.append(PreviewResource(RESOURCE, canonical_hash(value), f"Supervised Context edit {request.event_id}"))
         builder.effects.append(
             "Previews this exact supervised edit; no Context file, event or question is changed." if request.preview_only else
@@ -296,10 +244,6 @@ class SupervisedEdits:
             "current authority and the published base still hold. An identical already published event is only reported.")
         plan = builder.build()
         return replace(plan, preview={**plain(plan.preview), "context_supervised": value})
-
-    @staticmethod
-    def reserved(uow) -> set:
-        return bindings.taken_event_ids(uow)
 
     def prepared(self, plan) -> tuple[Request, dict]:
         """The request bound into a prepared plan, accepted only when it is complete and equal to what the plan's own validated
@@ -317,14 +261,14 @@ class SupervisedEdits:
                 or value["document_digest"] != request.marker["document_digest"] or value["document_bytes"] != len(request.document)
                 or value["source_bytes"] != source_bytes or not isinstance(attribution, dict)
                 or attribution.get("principal_id") != plan.principal_id or attribution.get("operation") != "context_edit"
-                or attribution.get("project_id") != value["project_id"] or plan.target_namespace != namespace_name(value["project_id"])
+                or attribution.get("project_id") != value["project_id"] or plan.target_namespace != namespace_of(value["project_id"])
                 or (value["targets"] is not None and not isinstance(value["targets"], list))):
             raise DomainError("invalid_plan", "The prepared supervised edit no longer matches its arguments")
         return request, value
 
     def external(self, ctx, plan) -> None:
         """Re-verify, then preview or publish; the outcome is kept for ``apply`` and nothing here holds a SQLite write lock."""
-        self.actor(ctx)
+        self.edits.actor(ctx)
         request, value = self.prepared(plan)
         attribution, admission = value["attribution"], value["project_id"]
         arguments = plain(plan.arguments)
@@ -335,7 +279,7 @@ class SupervisedEdits:
             caller = edits.authority.caller(uow, attribution, admission)
             preview = self.preview(request, attribution, admission)
             targets = self.evaluate(uow, caller, request, preview["status"], admission, arguments)
-            if targets is not None and (targets != value["targets"] or request.event_id in self.reserved(uow)):
+            if targets is not None and (targets != value["targets"] or request.event_id in bindings.taken_event_ids(uow)):
                 raise DomainError("revision_conflict", "The records this edit changes were re-owned, re-linked or removed since "
                                   "preparation; prepare it again")
         outcome = preview if request.preview_only else self.publish(request, attribution, admission)
@@ -361,7 +305,7 @@ class SupervisedEdits:
         return receipt
 
     def apply(self, ctx, plan, uow) -> dict:
-        self.actor(ctx)
+        self.edits.actor(ctx)
         request, value = self.prepared(plan)
         attribution = value["attribution"]
         if (attribution["principal_id"] != ctx.principal_id or attribution["principal_kind"] != ctx.principal_kind

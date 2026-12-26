@@ -9,11 +9,12 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id, plain
 from qorqut_operations.discussion.follows import ThreadItem, auto_follow
 from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
-from qorqut_operations.application.plans import (PAGE, TEXT, UUID, PlanBuilder, apply_records, page, prepare_job, ref,
+from qorqut_operations.application.plans import (PAGE, TEXT, UUID, PlanBuilder, apply_records, page, prepare_job,
                                                  require_revision, rows, schema, utc_clock)
 from qorqut_operations.records.associations import TASK_IDS, link_new_resource
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 from qorqut_operations.storage.assembly import AssemblyError
+from qorqut_operations.tasks.scope import task_namespace as table_namespace
 from . import crm_model
 from .history import TableHistory, snapshot
 
@@ -37,12 +38,6 @@ ROW = schema({"id": ROW_ID, "cells": CELLS, "source_upload_id": {"anyOf": [UUID,
 MAX_ROWS, MAX_SNAPSHOT = 50000, 10 * 1024 * 1024
 SCOPE = {"scope": {"enum": ["project", "global"]}}
 ARCHIVE = "tables_archive"
-
-
-def table_namespace(ctx, args):
-    if args.get("scope") == "global" or (not ctx.project_id and args.get("scope") != "project"):
-        return "global"
-    return "project:" + (ctx.project_id or "")
 
 
 def table_lookup():
@@ -440,9 +435,9 @@ class TableOperations:
 
     def apply_all(self, ctx, plan, uow):
         """Apply a plan once and capture every affected table in its transaction."""
-        applied = apply_records(ctx, replace(plan, changes=tuple(change for change in plan.changes if change.action != "capture_table_version")), uow)
+        captured, applied = self.capture_all(ctx, plan, uow)
         results = []
-        for table, job in self.capture_all(ctx, plan, applied, uow):
+        for table, job in captured:
             deleted = {c.resource.resource_id for c in plan.changes if c.resource.resource_type == "data_rows" and c.action == "delete"}
             results.append({"table": self.view(ctx, table, uow),
                 "rows": [self.row_view(r) for r in applied if isinstance(r, dict) and r.get("table_id") == table["id"] and "cells_json" in r
@@ -450,11 +445,14 @@ class TableOperations:
                 "deleted_ids": sorted(deleted), "job_id": job["id"]})
         return results, applied
 
-    def capture_all(self, ctx, plan, applied, uow):
-        """Capture the exact snapshot of every table ``plan`` versions; ``[(table, publishing job)]`` in plan order.
+    def capture_all(self, ctx, plan, uow):
+        """Apply ``plan``'s records, then capture the exact snapshot of every table it versions.
+
+        Returns ``[(table, publishing job)]`` in plan order and the records ``apply_records`` wrote, which include the job.
 
         A general table's snapshot is the original ``schema_version`` 1 document; a CRM's carries its configuration and
-        memberships (see ``history.snapshot``). ``applied`` are the records ``apply_records`` wrote, which include the job."""
+        memberships (see ``history.snapshot``)."""
+        applied = apply_records(ctx, replace(plan, changes=tuple(change for change in plan.changes if change.action != "capture_table_version")), uow)
         captured = []
         for change in (c for c in plan.changes if c.action == "capture_table_version"):
             table = self.table(ctx, change.values["table_id"], uow)
@@ -464,7 +462,7 @@ class TableOperations:
             self.history.capture(ctx, table, state, change, uow)
             job = next(r for r in applied if isinstance(r, dict) and r.get("kind") == plan_program(plan) and r["arguments_json"]["version_id"] == change.values["id"])
             captured.append((table, job))
-        return captured
+        return captured, applied
 
     @staticmethod
     def validate_scope(ctx, plan, uow):

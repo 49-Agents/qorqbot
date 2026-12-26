@@ -11,10 +11,6 @@ class UnsupportedAdapter(ReleaseError):
     """The manifest names a component without a supported deployment recipe."""
 
 
-class StaleApproval(ReleaseError):
-    """An authorization no longer binds the frozen plan."""
-
-
 class ReconciliationRequired(ReleaseError):
     """An interrupted external step must be reconciled before it can run again."""
 

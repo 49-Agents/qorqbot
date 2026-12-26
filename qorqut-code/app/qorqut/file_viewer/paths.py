@@ -39,10 +39,6 @@ def invalid(message):
     return DomainError("validation_error", message)
 
 
-def root_parts(root):
-    return tuple(part for part in str(root).split("/") if part)
-
-
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
 
 
@@ -96,18 +92,15 @@ def normalize_path(value, roots, *, directory=False):
     parts = value.split("/")
     if ".." in parts:
         raise invalid("The file path may not contain '..'")
+    names = [part for part in parts if part and part != "."]
     if value.startswith("/") or spelled:
-        names = [part for part in parts if part and part != "."]
-        fold_drive = spelled
         for root in roots:
-            prefix = list(root_parts(root))
-            if _starts_with(names, prefix, fold_first=fold_drive):
+            prefix = [part for part in str(root).split("/") if part]
+            if _starts_with(names, prefix, fold_first=spelled):
                 names = names[len(prefix):]
                 break
         else:
             raise invalid("The absolute path is outside the operations root")
-    else:
-        names = [part for part in parts if part and part != "."]
     if not names and not directory:
         raise invalid("A file path below the operations root is required")
     if value.endswith("/") and not directory:

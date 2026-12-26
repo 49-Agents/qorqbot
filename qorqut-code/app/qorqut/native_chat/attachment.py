@@ -10,7 +10,6 @@ conversation counts as nothing selected: a terminal resumes only Claude Code con
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import re
 import subprocess
@@ -25,8 +24,6 @@ from qorqut.transport.agent_terminal_control import NATIVE_ONLY, TERMINAL_MODE_O
 
 from . import liveness, selection, store
 from .probe import REASON_LIVE, REASON_UNSUPPORTED, REASON_UNSUPPORTED_RUNTIME
-
-LOG = logging.getLogger(__name__)
 
 ATTACHED, RECONNECTING, DISCONNECTED, MISMATCH, UNSUPPORTED = (
     "attached", "reconnecting", "disconnected", "mismatch", "unsupported")

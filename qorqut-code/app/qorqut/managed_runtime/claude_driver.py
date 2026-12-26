@@ -446,6 +446,11 @@ class _ProcessTransport:
             except (OSError, ValueError):
                 pass
 
+    @staticmethod
+    def _looks_like_result(line, tail):
+        """Whether an oversized record, from its start ``line`` and its last bytes, is the one that ends a turn."""
+        return bool(_RESULT_MARK.search(tail) or _RESULT_HEAD.match(line[:64]))
+
     def _read_stdout(self):
         stream, limit = self._process.stdout, self.MAX_LINE_BYTES
         try:
@@ -454,7 +459,7 @@ class _ProcessTransport:
                 if not line:
                     return
                 if len(line) > limit and not line.endswith(b"\n"):
-                    tail, head = bytes(line[-2048:]), bytes(line[:64])
+                    tail = bytes(line[-2048:])
                     length = len(line)
                     while True:  # discard the rest of the oversized record without holding it
                         chunk = stream.readline(limit)
@@ -462,7 +467,7 @@ class _ProcessTransport:
                         tail = (tail + chunk)[-2048:]
                         if not chunk or chunk.endswith(b"\n"):
                             break
-                    self._on_problem("oversized_line", {"bytes": length, "looks_like_result": bool(_RESULT_MARK.search(tail) or _RESULT_HEAD.match(head))})
+                    self._on_problem("oversized_line", {"bytes": length, "looks_like_result": self._looks_like_result(line, tail)})
                     continue
                 line = line.strip()
                 if not line:
@@ -537,7 +542,66 @@ class _ProcessTransport:
             pass
 
 
-class ClaudeSession:
+class SessionEvents:
+    """What the Claude and the Codex session share: the process id, and the queue that hands events to ``on_event`` in order on one
+    private thread. The session sets ``_transport``, ``_on_event`` and ``_last_activity``."""
+
+    MAX_QUEUED_EVENTS = 10_000
+
+    def _open_events(self):
+        self._events = collections.deque()
+        self._events_wake = threading.Condition(threading.Lock())
+        self._dispatch_done = False
+        self._dispatcher = None
+
+    @property
+    def pid(self):
+        return self._transport.pid if self._transport is not None else None
+
+    def _emit(self, event_type, /, **fields):
+        event = {"type": event_type, **fields}
+        with self._events_wake:
+            if event_type == "activity" and len(self._events) >= self.MAX_QUEUED_EVENTS:
+                return  # a stalled consumer loses progress lines, never outcomes
+            self._events.append(event)
+            self._events_wake.notify()
+
+    def _dispatch(self):
+        while True:
+            with self._events_wake:
+                while not self._events and not self._dispatch_done:
+                    self._events_wake.wait()
+                if not self._events:
+                    return
+                event = self._events.popleft()
+            callback = self._on_event
+            if callback is not None:
+                try:
+                    callback(event)
+                except Exception:
+                    pass  # a consumer's bug cannot stop events or the session
+
+    def _stop_dispatcher(self):
+        with self._events_wake:
+            self._dispatch_done = True
+            self._events_wake.notify_all()
+
+    # The agent's own words change with every message: at most one such line a second, so a burst of messages is not a burst of events.
+    SAID_ACTIVITY_SECONDS = 1.0
+    _said_at = float("-inf")
+
+    def _activity(self, text, said=False, **source):
+        text = _bounded(text, 100)
+        if said:
+            if time.monotonic() - self._said_at < self.SAID_ACTIVITY_SECONDS:
+                return
+            self._said_at = time.monotonic()
+        if text and text != self._last_activity:
+            self._last_activity = text
+            self._emit("activity", text=text, **source)
+
+
+class ClaudeSession(SessionEvents):
     """One headless Claude Code session in ``folder``. Thread-safe; events go to ``on_event(dict)`` on a private thread, in order.
 
     ``env`` is added to this process's environment (a value of None removes the variable); ``args`` go right after the
@@ -570,7 +634,6 @@ class ClaudeSession:
     CLOSE_GRACE_SECONDS = 5.0
     TERMINATE_GRACE_SECONDS = 3.0
     MAX_MESSAGE_BYTES = 2 * 1024 * 1024
-    MAX_QUEUED_EVENTS = 10_000
     MAX_PROBLEM_EVENTS = 20
     RESULT_TEXT_LIMIT = 2000
     COMPLETED_GRACE_SECONDS = 2.0
@@ -622,13 +685,10 @@ class ClaudeSession:
         self._model = self._context_window = None
         self._problem_counts = collections.Counter()
         self._flush_timer = None
-        self._api_error = None        # the failed request's own record in this run: {error, api_error, status, rate_limit_info}
+        self._api_error = None        # the failed request's own record in this run: {error, api_error, rate_limit_info}
         self._rate_limit = None       # the newest ``rate_limit_info`` the CLI reported
 
-        self._events = collections.deque()
-        self._events_wake = threading.Condition(threading.Lock())
-        self._dispatch_done = False
-        self._dispatcher = None
+        self._open_events()
         self._closed = threading.Event()
         self._close_claimed = False
         self._expected_exit = False
@@ -648,10 +708,6 @@ class ClaudeSession:
     def busy(self):
         with self._lock:
             return bool(self._inflight)
-
-    @property
-    def pid(self):
-        return self._transport.pid if self._transport is not None else None
 
     @property
     def command(self):
@@ -830,35 +886,6 @@ class ClaudeSession:
         argv.append("--resume=" + self._resume if self._resume else "--session-id=" + self._session_id)
         return argv
 
-    # -- events ------------------------------------------------------------------------------------------------------
-    def _emit(self, event_type, /, **fields):
-        event = {"type": event_type, **fields}
-        with self._events_wake:
-            if event_type == "activity" and len(self._events) >= self.MAX_QUEUED_EVENTS:
-                return  # a stalled consumer loses progress lines, never outcomes
-            self._events.append(event)
-            self._events_wake.notify()
-
-    def _dispatch(self):
-        while True:
-            with self._events_wake:
-                while not self._events and not self._dispatch_done:
-                    self._events_wake.wait()
-                if not self._events:
-                    return
-                event = self._events.popleft()
-            callback = self._on_event
-            if callback is not None:
-                try:
-                    callback(event)
-                except Exception:
-                    pass  # a consumer's bug cannot stop events or the session
-
-    def _stop_dispatcher(self):
-        with self._events_wake:
-            self._dispatch_done = True
-            self._events_wake.notify_all()
-
     # -- protocol ----------------------------------------------------------------------------------------------------
     def _next_request_id(self, prefix):
         self._request_counter += 1
@@ -1035,6 +1062,7 @@ class ClaudeSession:
         elif state in _DROPPED_STATES:
             del self._inflight[message_uuid]
             self._dropped.append(message_uuid)
+            self._schedule_completed_flush()  # with no run going on, no ``result`` would report it
 
     def _schedule_completed_flush(self):
         timer = self._flush_timer
@@ -1046,12 +1074,12 @@ class ClaudeSession:
         timer.start()
 
     def _flush_completed(self):
-        """No run's ``result`` came for messages the CLI reported completed: finish them, unless a run is going on whose
-        ``result`` will."""
+        """No run's ``result`` came for messages the CLI reported completed or dropped: finish them, unless a run is going on
+        whose ``result`` will."""
         with self._lock:
             if self._state not in ("running", "closing"):
                 return
-            if not any(state == "completed" for state in self._inflight.values()):
+            if not self._dropped and not any(state == "completed" for state in self._inflight.values()):
                 return
             if any(state == "started" for state in self._inflight.values()) or self._pending_requests:
                 return
@@ -1063,20 +1091,6 @@ class ClaudeSession:
         self._inflight[message_uuid] = "started"
         self._current = message_uuid
         self._emit("turn_started", message_uuid=message_uuid)
-
-    # The agent's own words change with every message: at most one such line a second, so a burst of messages is not a burst of events.
-    SAID_ACTIVITY_SECONDS = 1.0
-    _said_at = float("-inf")
-
-    def _activity(self, text, said=False, **source):
-        text = _bounded(text, 100)
-        if said:
-            if time.monotonic() - self._said_at < self.SAID_ACTIVITY_SECONDS:
-                return
-            self._said_at = time.monotonic()
-        if text and text != self._last_activity:
-            self._last_activity = text
-            self._emit("activity", text=text, **source)
 
     def _on_assistant(self, message):
         self._note_api_error(message)
@@ -1098,8 +1112,8 @@ class ClaudeSession:
                 self._activity(said_activity(block["text"]), said=True, **source)   # the agent's latest words, on one line (``_activity`` cuts it short)
 
     def _note_api_error(self, message):
-        """A request the CLI could not complete is written as an assistant message that names the failure (``error``, ``api_error``,
-        ``api_error_status`` and ``api_error_params``): kept for the run's ``result``, which labels the turn (``account_errors``)."""
+        """A request the CLI could not complete is written as an assistant message that names the failure (``error``, ``api_error``
+        and ``api_error_params``): kept for the run's ``result``, which labels the turn (``account_errors``)."""
         if message.get("parent_tool_use_id") is not None:
             return
         code = message.get("error") if isinstance(message.get("error"), str) else None
@@ -1108,7 +1122,7 @@ class ClaudeSession:
             return
         params = message.get("api_error_params") if isinstance(message.get("api_error_params"), dict) else {}
         info = params.get("rate_limit_info") if isinstance(params.get("rate_limit_info"), dict) else None
-        self._api_error = {"error": code, "api_error": kind, "status": message.get("api_error_status"), "rate_limit_info": info}
+        self._api_error = {"error": code, "api_error": kind, "rate_limit_info": info}
 
     def _on_usage(self, body):
         """Keep what the latest model request of the session held: all it sent (cached or not) plus what it wrote is what the
@@ -1209,7 +1223,6 @@ class ClaudeSession:
         info = recorded.get("rate_limit_info") or self._rate_limit
         found = account_errors.classify_claude(
             recorded.get("error"), recorded.get("api_error") or result.get("api_error"),
-            recorded.get("status") if recorded.get("status") is not None else result.get("api_error_status"),
             info, text if isinstance(text, str) else None, result.get("terminal_reason"))
         event["error_kind"] = found["kind"] if found else None
         if found:

@@ -50,30 +50,22 @@ class HostTerminalWriters:
     tmux path (or ``None``), asked at each inventory so a tmux installed after the service started is found; with no tmux on
     the computer there is no server to hold a session, and the proof is empty."""
 
-    def __init__(self, executable: str | Path, *, socket: str = _BROKER_SOCKET, command_runner=_command,
-                 _test_socket: bool = False):
-        if socket != _BROKER_SOCKET and not _test_socket:
-            raise ValueError("Host terminal inventory requires the fixed Qorqut tmux socket")
+    def __init__(self, executable: str | Path, *, command_runner=_command):
         self._executable = executable
-        self.socket, self.command_runner = socket, command_runner
-        self.sockets = (socket,) if _test_socket else (_BROKER_SOCKET, "bazarlyk")
+        self.command_runner = command_runner
+        self.sockets = (_BROKER_SOCKET, "bazarlyk")
 
     @property
     def executable(self) -> str | None:
         value = self._executable() if callable(self._executable) else self._executable
         return str(value) if value else None
 
-    @classmethod
-    def isolated_for_test(cls, executable: str | Path, socket: str):
-        """Construct an explicitly isolated socket fixture; never use in composition."""
-        return cls(executable, socket=socket, _test_socket=True)
-
-    def _sessions(self, *, timeout: int, socket: str | None = None) -> tuple[tuple[str, str], ...]:
+    def _sessions(self, *, timeout: int, socket: str) -> tuple[tuple[str, str], ...]:
         if type(timeout) is not int or not 1 <= timeout <= 600:
             raise ValueError("Host writer timeout must be bounded")
         # Do not use dashboard pty_broker.tmux: its config helper can write a
         # config file.  This client call is read-only and does not start a server.
-        result = self.command_runner((self.executable, "-L", socket or self.socket, "-f", "/dev/null", "list-sessions",
+        result = self.command_runner((self.executable, "-L", socket, "-f", "/dev/null", "list-sessions",
                                       "-F", "#{session_id}\t#{session_name}"), timeout=timeout)
         if not isinstance(result, CommandResult):
             raise DomainError("recovery_not_quiescent", "Terminal socket inventory is invalid")

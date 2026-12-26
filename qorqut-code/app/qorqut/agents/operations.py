@@ -15,7 +15,7 @@ from qorqut_operations.contracts import (ChangePreview, ChangeSet, DomainError, 
 from qorqut.composition.locations import agent_workspace, document_root
 from qorqut.composition.policy import WORKER_NOTE_OPERATIONS, WORKER_ROLES
 from qorqut_operations.project_lifecycle import active_project_ids
-from . import plugin_defaults, roles
+from . import roles
 from .models import AgentProfile, PLUGIN_GRANT_SCHEMA, PROFILE_SCHEMA, REFERENCE_SCHEMA, GLOBAL_CAPABILITIES, scope_schema
 from qorqut_operations.storage.files import RegisteredFileTarget, file_hash
 from qorqut.management.identity import require_protected_control
@@ -23,13 +23,8 @@ from .icons import AGENT_ICONS
 from .resolver import contract_tools_in_effect, effective_tool_policy
 
 UUID_SCHEMA = ID_SCHEMA
-EMAIL_MANAGEMENT_PLUGIN_ID = plugin_defaults.EMAIL_PLUGIN
-DEFAULT_EMAIL_MANAGEMENT_CONFIG = plugin_defaults.default_config(EMAIL_MANAGEMENT_PLUGIN_ID)
 EDITABLE = {key: value for key, value in PROFILE_SCHEMA["properties"].items()
             if key in {"name", "display_name", "runtime", "role", "scope", "assignment_brief", "plugins", "tool_policy", "presentation"}}
-def published_email_management_pin(connection):
-    """Exact reference to the newest published email-management v3 artifact, or None."""
-    return plugin_defaults.published_pin(connection, EMAIL_MANAGEMENT_PLUGIN_ID)
 
 
 def published_role_pin(connection, role_id):
@@ -51,7 +46,7 @@ class AgentOperations:
             raise DomainError("unsupported_role", "Only the supported global roles operate")
 
     @staticmethod
-    def _validate_roster(operation, profile, before, uow):
+    def _validate_roster(profile, uow):
         """An active profile is one supported global: one per singleton role.
 
         Deactivation stays available for every profile.
@@ -90,7 +85,7 @@ class AgentOperations:
                                   f"A worker always has the note tools: {name} cannot be denied or held for signoff",
                                   details={"operation": name, "mode": overrides[name]})
 
-    def _require_target_authority(self, ctx, operation, identity, uow):
+    def _require_target_authority(self, ctx, identity, uow):
         """Profile edits are reserved to the owner."""
         require_protected_control(uow, ctx.principal_id, ctx.principal_kind, [identity])
         if ctx.principal_kind == "agent":
@@ -160,7 +155,7 @@ class AgentOperations:
         if not ctx.global_capabilities:
             raise DomainError("forbidden", "Ecosystem agent requires explicit global scope")
 
-    def profile_view(self, row, connection):
+    def profile_view(self, row):
         value = json.loads(row["profile_json"])
         if row["status"] == "retired":
             label = value.get("display_name") if isinstance(value, dict) else None
@@ -196,12 +191,12 @@ class AgentOperations:
             return {"role": {**package.ref, "manifest": plain(package.manifest), "brief": package.files[package.manifest["brief"]].decode()}}
         if operation == "agents_list":
             rows = uow.connection.execute("SELECT * FROM agent_profiles WHERE (? OR status='active') ORDER BY name,agent_id", (bool(args.get("include_inactive")),))
-            return {"agents": [self.profile_view(row, uow.connection) for row in rows]}
+            return {"agents": [self.profile_view(row) for row in rows]}
         identity = args.get("agent_id", ctx.agent_id)
         row = uow.connection.execute("SELECT * FROM agent_profiles WHERE agent_id=?", (identity,)).fetchone()
         self._access(ctx, row)
         if operation == "agents_get":
-            return {"agent": self.profile_view(row, uow.connection)}
+            return {"agent": self.profile_view(row)}
         if row["status"] == "retired":
             raise DomainError("inactive_agent", "Retired archival records have no active permission configuration")
         profile = AgentProfile.from_dict(json.loads(row["profile_json"]), self.resolver.registry, stored=True)
@@ -238,7 +233,7 @@ class AgentOperations:
         old = uow.connection.execute("SELECT * FROM agent_profiles WHERE agent_id=?", (identity,)).fetchone()
         self._access(ctx, old)
         # Profile, grant, runtime and retirement edits can disrupt Dev's session: owner only.
-        self._require_target_authority(ctx, operation, identity, uow)
+        self._require_target_authority(ctx, identity, uow)
         if old["status"] != "active":
             raise DomainError("inactive_agent", "Inactive profiles cannot be edited through active agent operations")
         if options.expected_revision != old["revision"]:
@@ -258,14 +253,14 @@ class AgentOperations:
         elif operation == "plugins_disable":
             values["plugins"] = [item for item in values["plugins"] if item["id"] != args["plugin_id"]]
         else:
-            self._retirement_ready(identity, before, uow)
+            self._retirement_ready(identity, uow)
             values["status"] = "inactive"
         profile = AgentProfile.from_dict(values, self.resolver.registry)
         self._validate_role_lifecycle(operation, profile)
-        self._validate_roster(operation, profile, before, uow)
+        self._validate_roster(profile, uow)
         packages = self.resolver.packages_for_profile(profile, connection=uow.connection)
         self._validate_worker_note_overrides(profile, before, packages)
-        if before and before.scope.to_dict() != profile.scope.to_dict():
+        if before.scope.to_dict() != profile.scope.to_dict():
             if not set(profile.scope.global_capabilities).issubset(ctx.global_capabilities):
                 raise DomainError("forbidden", "A scope edit cannot exceed current authority")
         namespace = "ecosystem"
@@ -300,13 +295,13 @@ class AgentOperations:
                     expected.append(ExpectedTarget(credential_ref, revision=credential["revision"]))
                     changes.append(PreparedChange("record", credential_ref, "revoke_credential", {"revoked_at": utc_now()}))
         old_data = before.to_dict()
-        previous_plugins = {item["id"]: item for item in old_data.get("plugins", [])}
+        previous_plugins = {item["id"]: item for item in old_data["plugins"]}
         next_plugins = {item["id"]: item for item in profile.to_dict()["plugins"]}
         effects = []
-        if old_data.get("tool_policy", {"overrides": {}}) != profile.to_dict()["tool_policy"] and operation != "permissions_set":
-            effects.append(("permissions_set", "tool_policy", old_data.get("tool_policy", {"overrides": {}}), profile.to_dict()["tool_policy"]))
+        if old_data["tool_policy"] != profile.to_dict()["tool_policy"] and operation != "permissions_set":
+            effects.append(("permissions_set", "tool_policy", old_data["tool_policy"], profile.to_dict()["tool_policy"]))
         if old_data["role"] != profile.to_dict()["role"]:
-            effects.append(("permissions_set", "role", old_data.get("role"), profile.to_dict()["role"]))
+            effects.append(("permissions_set", "role", old_data["role"], profile.to_dict()["role"]))
         if old_data["scope"] != profile.to_dict()["scope"]:
             effects.append(("permissions_set", "scope", old_data["scope"], profile.to_dict()["scope"]))
         for plugin_id in sorted(previous_plugins.keys() | next_plugins.keys()):
@@ -318,15 +313,13 @@ class AgentOperations:
             changes.append(PreparedChange("record", resource, "profile_effect", {"field": field, "before": prior, "after": after}, operation_name=child))
         preview_resource = PreviewResource("agent_profiles", identity, profile.data["display_name"])
         fields = [FieldChange(key, old_data.get(key), value) for key, value in profile.to_dict().items() if old_data.get(key) != value]
-        fields.append(FieldChange("effective_permissions", self._tools_before(before, uow) if before else None, effective.to_dict()["tools"] if effective else None))
+        fields.append(FieldChange("effective_permissions", self._tools_before(before, uow), effective.to_dict()["tools"] if effective else None))
         if profile.data["status"] != "active":
             fields.append(FieldChange("credentials", "active scoped credentials", "revoked; history and documents preserved"))
-        previews = [StructuredPreview(preview_resource, tuple(fields))]
-        resources = [preview_resource]
         return ChangeSet(operation, 1, ctx.principal_id, "global", args,
             {"kind": "global", "project_ids": [], "agent_id": identity},
             tuple(expected), tuple(changes), ChangePreview(f"{operation.replace('_', ' ').title()}: {profile.data['display_name']}", args.get("rationale", ""),
-                {"kind": "global", "project_ids": []}, tuple(resources), tuple(previews),
+                {"kind": "global", "project_ids": []}, (preview_resource,), (StructuredPreview(preview_resource, tuple(fields)),),
                 ("Current database profile changes only when applied. Project preparation reconciles generated files without launching a session.",)),
             review_project_id=options.review_project_id or ctx.review_project_id, proposer_agent_id=ctx.agent_id)
 
@@ -343,9 +336,9 @@ class AgentOperations:
     def validate_targets(self, ctx, plan, uow):
         from qorqut.catalog.packages import content_hash, relative_path
         profile = AgentProfile.from_dict(plan.changes[0].values["profile"], self.resolver.registry)
-        self._require_target_authority(ctx, plan.operation_name, profile.agent_id, uow)
+        self._require_target_authority(ctx, profile.agent_id, uow)
         self._validate_role_lifecycle(plan.operation_name, profile)
-        self._recheck(ctx, plan, profile, uow)
+        self._validate_roster(profile, uow)
         self.resolver.packages_for_profile(profile, connection=uow.connection)
         for expectation in plan.expected_targets:
             resource = expectation.resource
@@ -365,7 +358,7 @@ class AgentOperations:
             if digest.removeprefix("sha256:") != (expectation.content_hash or "").removeprefix("sha256:"):
                 raise DomainError("document_conflict", "Reviewed mandatory source changed outside the canonical document path")
 
-    def _retirement_ready(self, identity, profile, uow):
+    def _retirement_ready(self, identity, uow):
         from qorqut_operations.tasks import CLOSED_STATES
 
         closed = set(CLOSED_STATES)
@@ -374,20 +367,14 @@ class AgentOperations:
             if open_tasks:
                 raise DomainError("agent_has_open_tasks", "Reassign or complete outstanding tasks before retiring this agent", details={"project_id": project_id, "task_ids": open_tasks})
 
-    def _recheck(self, ctx, plan, profile, uow):
-        """The roster and manager rules against the profiles as they are now, when validating and when applying."""
-        row = uow.connection.execute("SELECT profile_json FROM agent_profiles WHERE agent_id=?", (profile.agent_id,)).fetchone()
-        before = AgentProfile.from_dict(json.loads(row["profile_json"]), self.resolver.registry, stored=True) if row else None
-        self._validate_roster(plan.operation_name, profile, before, uow)
-
     def apply(self, ctx, plan, uow):
         change = plan.changes[0]
         profile = AgentProfile.from_dict(change.values["profile"], self.resolver.registry)
         identity = profile.agent_id
         repository = uow.repository("agent_profiles")
         expectations = {target.resource: target for target in plan.expected_targets}
-        self._require_target_authority(ctx, plan.operation_name, identity, uow)
-        self._recheck(ctx, plan, profile, uow)
+        self._require_target_authority(ctx, identity, uow)
+        self._validate_roster(profile, uow)
         for effect in plan.changes:
             values = plain(effect.values)
             revision = expectations[effect.resource].revision
@@ -395,7 +382,7 @@ class AgentOperations:
                 uow.repository("principals").update(effect.resource.resource_id, values, expected_revision=revision)
         if change.action == "replace_profile":
             if profile.data["status"] != "active":
-                self._retirement_ready(identity, profile, uow)
+                self._retirement_ready(identity, uow)
             repository.update(identity, {"name": profile.data["name"], "status": profile.data["status"], "profile_json": profile.to_dict()}, expected_revision=profile.revision - 1)
         else:
             raise DomainError("invalid_plan", "Unexpected profile application action")

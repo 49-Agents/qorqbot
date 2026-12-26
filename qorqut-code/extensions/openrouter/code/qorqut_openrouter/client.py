@@ -21,8 +21,6 @@ ACCOUNT_TIMEOUT = 15
 # OpenRouter's own providers stop a transcription after 60 seconds; this waits a little longer than that.
 TRANSCRIPTION_TIMEOUT = 90
 ANSWER_LIMIT = 2 * 1024 * 1024
-# OpenRouter accepts an uploaded recording of up to 25 MB.
-MAX_AUDIO_BYTES = 25 * 1024 * 1024
 # What a browser records, by the media type it reports, and the file extension OpenRouter recognises it by.
 AUDIO_TYPES = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac",
                "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/flac": "flac"}

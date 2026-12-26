@@ -12,7 +12,7 @@ import uuid
 from qorqut_system import locks, private_files
 
 from .errors import ReleaseError
-from .io import atomic_json, canonical, digest, file_digest, durable_makedirs, fsync_directory
+from .io import atomic_json, digest, durable_makedirs, fsync_directory
 
 
 FIELDS = {'schema_version', 'channel_id', 'data_root', 'dataset_id', 'dataset_path', 'source_view',

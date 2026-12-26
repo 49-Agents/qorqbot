@@ -1,10 +1,6 @@
 // Context Map uses only stored directional relationships. Shared SVG helpers live in ctxmap.js.
 const ctxGraphHash = s => Array.from(String(s)).reduce((h, c) => ((h * 31) + c.codePointAt(0)) >>> 0, 0);
 
-function ctxGraphData(d, scope, isRoot) {
-  return ctxRelationshipGraph(d.graph, isRoot ? null : scope.document_id);
-}
-
 function ctxRelationshipGraph(data, topicId) {
   const key=item=>`${item.type}:${item.id}`;
   let edges=data.edges.map(edge=>({...edge,source:key(edge.source),target:key(edge.target),kind:edge.role}));
@@ -64,7 +60,7 @@ function ctxGraphLayout(graph, saved = {}) {
     const cooling = 1 - iteration / 300;
     for (const e of graph.edges) {
       const a = byId.get(e.source), b = byId.get(e.target), dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
-      const length = a.id === graph.rootId && a.kind === "root" ? 285 : e.kind === "contains" ? 155 : 170;
+      const length = e.kind === "contains" ? 155 : 170;
       const f = Math.max(-20, Math.min(20, (dist - length) * .06)) * cooling;
       move(a, dx / dist * f, dy / dist * f); move(b, -dx / dist * f, -dy / dist * f);
     }
@@ -115,13 +111,11 @@ function ctxGraphMermaid(graph) {
 }
 
 function contextGraph(el, graph, opts = {}) {
-  if (opts.knowledgeGraph && typeof contextGlobalKnowledgeGraph === "function")
-    return contextGlobalKnowledgeGraph(el, graph, opts);
+  if (opts.knowledgeGraph) return contextGlobalKnowledgeGraph(el, graph, opts);
   const abort = new AbortController(), listen = (el, name, fn, options = {}) => el.addEventListener(name, fn, { ...options, signal: abort.signal });
   let saved = {};
   try { saved = JSON.parse(ls(opts.storageKey) || "{}") || {}; } catch (_) { /* absent or invalid local view */ }
   const nodes = ctxGraphLayout(graph, saved.positions || {}), byId = new Map(nodes.map(n => [n.id, n]));
-  const byRef = new Map(nodes.filter(n=>n.item?.ref || n.item?.id).map(n=>[n.item.ref || n.item.id,n]));
   const degrees = new Map(nodes.map(n => [n.id, 0]));
   graph.edges.forEach(e => { degrees.set(e.source, degrees.get(e.source) + 1); degrees.set(e.target, degrees.get(e.target) + 1); });
   let selected = byId.has(saved.selected) ? saved.selected : null, neighbors = new Set();
@@ -170,29 +164,27 @@ function contextGraph(el, graph, opts = {}) {
   const root = el.querySelector(".ctxgraph"), canvas = root.querySelector(".ctxgraph-canvas"), svg = root.querySelector(".ctxgraph-network");
   const layer = root.querySelector(".ctxgraph-nodes"), reader = root.querySelector(".ctxgraph-reader"), search = root.querySelector("input[type=search]");
   const results = root.querySelector(".ctxgraph-results"), links = root.querySelector(".ctxgraph-links input"), status = root.querySelector("[role=status]");
-  root.querySelector(".ctxgraph-count").textContent = graph.counts
-    ? `${graph.counts.objects} objects · ${graph.counts.relationships} relationships · ${graph.counts.endpointLinks} endpoint links`
-    : `${nodes.length} nodes · ${graph.edges.length} edges`;
+  root.querySelector(".ctxgraph-count").textContent = `${nodes.length} nodes · ${graph.edges.length} edges`;
   const pairs=new Map();
   graph.edges.forEach(edge=>{const pair=[edge.source,edge.target].sort().join('|');if(!pairs.has(pair))pairs.set(pair,[]);pairs.get(pair).push(edge.id);});
   const edges = graph.edges.map(e => {
     const siblings=pairs.get([e.source,e.target].sort().join('|'));
     const path = svgEl("path", { class: `ctxgraph-edge ${e.kind}`, "data-edge": e.id });
-    if (!e.membership) path.setAttribute('marker-end', `url(#${arrowId})`);
+    path.setAttribute('marker-end', `url(#${arrowId})`);
     root.querySelector(".ctxgraph-edges").append(path); return { ...e, el: path, index:siblings.indexOf(e.id), count:siblings.length };
   });
   const labelCanvas = document.createElement("canvas"), measure = labelCanvas.getContext("2d");
   const measureLabels = () => nodes.forEach(n => {
-    measure.font = `${n.kind === "root" ? "600 13" : "500 11.5"}px Inter, sans-serif`;
+    measure.font = "500 11.5px Inter, sans-serif";
     n.labelW = Math.min(132, Math.max(...n.lines.map(line => measure.measureText(line).width))) + 2;
     n.labelH = n.lines.length * 16;
   });
   nodes.forEach(n => {
-    n.radius = n.kind === "root" ? 22 : n.kind === "topic" || n.kind === "group" ? 13 : n.kind === "person" ? 9 : n.kind === "relationship" ? 8 : 6;
+    n.radius = n.kind === "topic" ? 13 : n.kind === "person" ? 9 : 6;
     const button = document.createElement("button"); button.type = "button";
     button.className = `ctxgraph-node ${String(n.kind).replace(/[^a-zA-Z0-9_-]/g,'-')}`; button.dataset.node = n.id;
     button.style.setProperty("--node-color", n.color); button.style.setProperty("--node-size", `${n.radius * 2}px`);
-    button.setAttribute("aria-label", `${n.label}, ${n.kind === "group" ? "collection" : n.kind}`); button.title = n.label;
+    button.setAttribute("aria-label", `${n.label}, ${n.kind}`); button.title = n.label;
     const dot = document.createElement("span"); dot.className = "ctxgraph-dot"; dot.setAttribute("aria-hidden", "true");
     const label = document.createElement("span"); label.className = "ctxgraph-label"; label.setAttribute("aria-hidden", "true");
     n.lines = mapWrap(String(n.label).replace(/(\S{19})/g, "$1 "), 20, 2);
@@ -217,7 +209,7 @@ function contextGraph(el, graph, opts = {}) {
     const score = b => { let hits = 0; const seen = new Set(); visit(b, key => { for (const other of cells.get(key) || []) if (!seen.has(other)) { seen.add(other); if (overlap(b, other)) hits++; } }); return hits; };
     const visible = nodes.filter(n => isVisible(n) && n.sx > -30 && n.sx < width + 30 && n.sy > -30 && n.sy < height + 30);
     visible.forEach(n => reserve({ x: n.sx - n.radius - 3, y: n.sy - n.radius - 3, w: n.radius * 2 + 6, h: n.radius * 2 + 6 }));
-    const priority = n => n.id === selected ? 0 : neighbors.has(n.id) ? 1 : n.id === graph.rootId ? 2 : n.kind === "topic" || n.kind === "group" ? 3 : 4;
+    const priority = n => n.id === selected ? 0 : neighbors.has(n.id) ? 1 : n.id === graph.rootId ? 2 : n.kind === "topic" ? 3 : 4;
     visible.sort((a, b) => priority(a) - priority(b) || degrees.get(b.id) - degrees.get(a.id));
     visible.forEach(n => {
       const w = n.labelW, h = n.labelH, gap = n.radius + 8;
@@ -269,18 +261,12 @@ function contextGraph(el, graph, opts = {}) {
     const n = byId.get(selected);
     graph.edges.forEach(e => { if (e.source === selected) neighbors.add(e.target); else if (e.target === selected) neighbors.add(e.source); });
     reader.hidden = false;
-    const kind = n.kind === "group" ? "Collection" : n.kind === "root" ? "Project" : n.kind[0].toUpperCase() + n.kind.slice(1);
-    const endpoints = n.kind === "relationship" && Array.isArray(n.item?.endpoints) ? n.item.endpoints : null;
-    const endpointDetails = endpoints ? `<div class="ctxgraph-endpoints"><strong>Stored endpoints (${endpoints.length})</strong>${endpoints.length ? endpoints.map((ref,index)=>{
-      const target=typeof ref==='string'?byRef.get(ref):null, label=target?.label || (typeof ref==='string'?ref:JSON.stringify(ref));
-      return `<div class="ctxgraph-endpoint"><span>${index+1}.</span>${target?`<button type="button" class="quiet" data-select="${esc(target.id)}">${esc(label)}</button>`:`<span>${esc(label)} <small>Unavailable or filtered</small></span>`}</div>`;
-    }).join('') : '<div class="ctxgraph-endpoint"><span>No endpoints recorded.</span></div>'}${n.item.unavailableEndpointCount ? `<small>${n.item.unavailableEndpointCount} endpoint${n.item.unavailableEndpointCount===1?' is':'s are'} unavailable or filtered from this graph.</small>` : ''}${n.item.malformedEndpointCount ? `<small>${n.item.malformedEndpointCount} malformed endpoint${n.item.malformedEndpointCount===1?'':'s'} retained in the source data.</small>` : ''}</div>` : '';
-    reader.innerHTML = `<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">${esc(kind)}${n.role ? ` · ${esc(n.role)}` : ""}${n.external ? " · related topic" : ""}</div><h3>${esc(n.label)}</h3></div><button type="button" data-action="clear" aria-label="Close selection">×</button></div>
-      ${n.tip ? `<p>${esc(n.tip)}</p>` : ""}<div class="ctxgraph-reader-actions">${n.item || n.path != null ? `<button type="button" class="ctxgraph-open" data-action="open">Open ${esc(kind.toLowerCase())} →</button>` : ""}<span>${neighbors.size} connection${neighbors.size === 1 ? "" : "s"}</span></div>${endpointDetails}
+    const kind = n.kind[0].toUpperCase() + n.kind.slice(1);
+    reader.innerHTML = `<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">${esc(kind)}</div><h3>${esc(n.label)}</h3></div><button type="button" data-action="clear" aria-label="Close selection">×</button></div>
+      ${n.tip ? `<p>${esc(n.tip)}</p>` : ""}<div class="ctxgraph-reader-actions">${n.item || n.path != null ? `<button type="button" class="ctxgraph-open" data-action="open">Open ${esc(kind.toLowerCase())} →</button>` : ""}<span>${neighbors.size} connection${neighbors.size === 1 ? "" : "s"}</span></div>
       <div class="ctxgraph-relations">${graph.edges.filter(edge=>edge.source===selected||edge.target===selected).map(edge=>{
         const other=byId.get(edge.source===selected?edge.target:edge.source);
-        const description = edge.membership ? `<div>Endpoint membership · <strong>${esc(other.label)}</strong></div>`
-          : `<div>${esc(edge.source===selected?n.label:other.label)} &rarr; <strong>${esc(contextRoleLabel(edge.role || edge.kind))}</strong> &rarr; ${esc(edge.source===selected?other.label:n.label)}</div>`;
+        const description = `<div>${esc(edge.source===selected?n.label:other.label)} &rarr; <strong>${esc(contextRoleLabel(edge.role || edge.kind))}</strong> &rarr; ${esc(edge.source===selected?other.label:n.label)}</div>`;
         return `<div class="ctxgraph-relation">${description}${edge.context?`<p>${esc(edge.context)}</p>`:''}<button type="button" class="quiet" data-select="${esc(other.id)}">${esc(other.label)}</button>${edge.created_at?`<small>Created ${esc(workDate(edge.created_at))} · Edited ${esc(workDate(edge.updated_at))}</small>`:''}</div>`;
       }).join('')}</div><div class="ctxgraph-reviews"></div>`;
     opts.onSelect?.(n,reader.querySelector('.ctxgraph-reviews'));

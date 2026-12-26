@@ -30,7 +30,6 @@ SOURCE_KINDS = ("general", "action")
 # The filing adapters' source kinds and the controlled GENERAL path of each (``<prefix><source id>.txt``).
 FILING_KINDS = {"document": "foundation/documents/", "instruction": "foundation/instructions/"}
 PROGRAMS = ("context.file", "context.instruct")
-COMPLETION_STATES = ("pending", "applied", "conflict")
 HEX = "NOT GLOB '*[^0-9a-f]*'"
 
 SCHEMA = (

@@ -43,8 +43,6 @@ SCOPES = ("project", "agent", "agent_kind", "global")
 
 SAID_BY = ("owner", "agent_confirmed_by_owner", "owner_selected", "human")
 
-DEFAULT_MAX_USD = 3.0
-
 EXTRACT_PASSES = 3
 
 DROP_TYPES = frozenset((
@@ -262,7 +260,6 @@ def build_core(transcript, project=None, agent=None, kind=None, subagents=()):
     subs = list(subagents)
     by_agent_id = {s["agent_id"]: s for s in subs}
     by_tool_use = {s["tool_use_id"]: s for s in subs if s.get("tool_use_id")}
-    pending = list(subs)
 
     results = {}          # tool_use_id -> (entry, tool_result block)
     for e in lines:

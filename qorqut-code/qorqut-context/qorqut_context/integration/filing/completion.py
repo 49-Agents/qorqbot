@@ -22,8 +22,6 @@ from qorqut_operations.contracts import DomainError, new_id, utc_now
 
 APPLY_STATES = ("running", "applying", "waiting_signoff")
 STOPPED_JOB_STATES = ("cancel_requested", "cancelled")
-FILING_FIELDS = ("filing_id", "source_revision", "input_id", "job_id", "state", "published_commit", "completion_state",
-                 "source_current", "error")
 UNFILED = {"filing_id": None, "source_revision": None, "input_id": None, "job_id": None, "state": "unfiled",
            "published_commit": None, "completion_state": None, "source_current": None, "error": None}
 ERROR_MESSAGE_LIMIT = 500

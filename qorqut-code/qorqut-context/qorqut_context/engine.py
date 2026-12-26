@@ -12,12 +12,12 @@ import shutil
 import stat
 import string
 
-from qorqut_system import locks, platform, private_files
+from qorqut_system import locks, private_files
 
 from .git_store import CONFIG_PATH, CURRENT_CONFIG, FORMAT_VERSION, Git, Snapshot
 from .schema import (Conflict, ContextError, RECORD_KINDS, change_details, digest, encode,
                      identifier, metadata as normalize_metadata, note_record, object_record,
-                     record_path, source_path, text, value_key)
+                     record_path, references, source_path, text, value_key)
 from .search import SQLiteIndex, changes_between, project
 from . import controlled, graph_edits, input_modes as modes, personal, questions, supervised_edits
 
@@ -28,6 +28,7 @@ from . import controlled, graph_edits, input_modes as modes, personal, questions
 import threading as _threading
 _SNAPSHOTS, _SNAPSHOTS_LOCK, _SNAPSHOTS_KEPT = {}, _threading.Lock(), 4
 
+_OPTIONAL_DRAFT_KEYS = ("action", "handoff_note", "action_associations", "record_context", "execution", "questions")
 _INITIALIZING = "initializing"
 _UNVERIFIABLE = ("operation_unavailable",
                  "Context setup status could not be verified. Preserve the repository and runtime, "
@@ -214,6 +215,10 @@ class Context:
     def _save(self, job):
         atomic_write(self.job_path, encode(job))
 
+    def _save_draft(self, job):
+        job.update(phase="draft", error=None)
+        self._save(job)
+
     def _event_directory(self, event_id):
         return self.runtime / "events" / identifier(event_id)
 
@@ -338,15 +343,10 @@ class Context:
                    "event_id": event_id, "base_revision": snapshot.revision, "source_path": path,
                    "plan_digest": edit.marker["plan_digest"], "document_bytes": len(content),
                    "submission_digest": request_digest}
-        existing = snapshot.events.get(event_id)
-        if existing:
-            if existing["submission_digest"] != request_digest:
-                raise Conflict("A published event ID cannot be reused with different input")
-            return {**summary, "status": "published", "published_commit": snapshot.event_commits[event_id]}
-        if pending:
-            if pending["id"] != event_id or pending["submission_digest"] != request_digest:
-                raise Conflict("Complete, retry, or discard the pending event before submitting another")
-            return {**summary, "status": "pending"}
+        submitted = self._submitted(snapshot, pending, event_id, request_digest)
+        if submitted:
+            return {**summary, **({"status": "published", "published_commit": submitted.published_commit}
+                                  if submitted.published_commit else {"status": "pending"})}
         if snapshot.revision != edit.plan["expected_revision"]:
             raise Conflict("Stale expected revision: the published head is not the expected commit")
         if event_id in snapshot.used_ids:
@@ -375,6 +375,21 @@ class Context:
         return {**summary, "status": "ready", "rationale": edit.plan["rationale"], "operations": operations,
                 "result_counts": counts, "cites_supporting_document": cites}
 
+    @staticmethod
+    def _submitted(snapshot, pending, event_id, request_digest):
+        """The same input as already published or pending; ``None`` when it is new, a conflict when the ID or slot is taken."""
+        existing = snapshot.events.get(event_id)
+        if existing:
+            if existing["submission_digest"] != request_digest:
+                raise Conflict("A published event ID cannot be reused with different input")
+            return Submission(event_id, existing["source"]["id"], existing["base_revision"],
+                              snapshot.event_commits[event_id])
+        if pending:
+            if pending["id"] != event_id or pending["submission_digest"] != request_digest:
+                raise Conflict("Complete, retry, or discard the pending event before submitting another")
+            return Submission(pending["id"], pending["source"]["id"], pending["base_revision"])
+        return None
+
     def _admit_general(self, operation, path, content, metadata, submitted_by, event_id,
                        source_bytes, record_context, expected_revision, *, edit=None):
         """Locked GENERAL admission shared by ordinary source changes and controlled edits."""
@@ -394,15 +409,9 @@ class Context:
                                       execution=edit.marker if edit else None)
             request_digest = self._submission_digest(operation, path, content, normalized,
                                                      submitted_by, evidence)
-            if existing:
-                if existing["submission_digest"] != request_digest:
-                    raise Conflict("A published event ID cannot be reused with different input")
-                return Submission(event_id, existing["source"]["id"], existing["base_revision"],
-                                  snapshot.event_commits[event_id])
-            if pending:
-                if pending["id"] != event_id or pending["submission_digest"] != request_digest:
-                    raise Conflict("Complete, retry, or discard the pending event before submitting another")
-                return Submission(pending["id"], pending["source"]["id"], pending["base_revision"])
+            submitted = self._submitted(snapshot, pending, event_id, request_digest)
+            if submitted:
+                return submitted
             required = edit.plan["expected_revision"] if edit else expected_revision
             if required is not None and snapshot.revision != required:
                 raise Conflict("Stale expected revision: the published head is not the expected commit")
@@ -502,7 +511,6 @@ class Context:
         if event_id is not None:
             identifier(event_id)
         if expected_previous_commit is not None:
-            from .schema import references
             if expected_previous_commit == "self":
                 raise ContextError("Expected previous commit must be a full published commit")
             references([expected_previous_commit])
@@ -524,16 +532,9 @@ class Context:
             "action": action, "submitted_by": submitted_by, **evidence})
         with self._lock():
             snapshot, pending = self.snapshot(), self._job()
-            existing = snapshot.events.get(event_id)
-            if existing:
-                if existing["submission_digest"] != request_digest:
-                    raise Conflict("A published event ID cannot be reused with different input")
-                return Submission(event_id, existing["source"]["id"], existing["base_revision"],
-                                  snapshot.event_commits[event_id])
-            if pending:
-                if pending["id"] != event_id or pending["submission_digest"] != request_digest:
-                    raise Conflict("Complete, retry, or discard the pending event before submitting another")
-                return Submission(pending["id"], pending["source"]["id"], pending["base_revision"])
+            submitted = self._submitted(snapshot, pending, event_id, request_digest)
+            if submitted:
+                return submitted
             previous = snapshot.actions.get(action_ref)
             if operation == "add" and previous:
                 raise Conflict("This action_ref already has a source identity, including after withdrawal")
@@ -561,8 +562,7 @@ class Context:
         with self._lock():
             job = self._editable_job(event_id)
             job["handoff_note"] = modes.handoff_note(text, job["source_bytes"])
-            job.update(phase="draft", error=None)
-            self._save(job)
+            self._save_draft(job)
             return {"event_id": event_id, "disposition": job["handoff_note"]["disposition"],
                     "bytes": len(text.encode("utf-8")), "published": False}
 
@@ -574,8 +574,7 @@ class Context:
             output = modes.action_associations(date, summary, associations)
             self._validate_associations(self.snapshot(job["base_revision"]), job, output)
             job["action_associations"] = output
-            job.update(phase="draft", error=None)
-            self._save(job)
+            self._save_draft(job)
             return {"event_id": event_id, "associations": len(associations), "published": False}
 
     @staticmethod
@@ -613,16 +612,20 @@ class Context:
             raise Conflict("Publication base changed; retain or explicitly discard the draft")
         return job
 
+    def _changing(self, event_id, kind, details):
+        """The pending job a record change edits, and its base; refuses developments where none may be recorded."""
+        job = self._editable_job(event_id)
+        if job["input_mode"] == modes.GENERAL and details["developments"]:
+            raise ContextError("GENERAL input cannot record developments")
+        if kind == "note" and details["developments"]:
+            raise ContextError("A note cannot record developments")
+        return job, self.snapshot(job["base_revision"])
+
     def _put(self, event_id, kind, record, *, explanation, citations, support_after, developments=None):
         details = change_details(explanation, citations, support_after,
                                  [] if developments is None else developments)
         with self._lock():
-            job = self._editable_job(event_id)
-            if job["input_mode"] == modes.GENERAL and details["developments"]:
-                raise ContextError("GENERAL input cannot record developments")
-            if kind == "note" and details["developments"]:
-                raise ContextError("A note cannot record developments")
-            snapshot = self.snapshot(job["base_revision"])
+            job, snapshot = self._changing(event_id, kind, details)
             record = dict(record)
             object_id = (record["id"] if "id" in record else
                          self._allocate(snapshot.used_ids | set(job["reserved_ids"])))
@@ -639,8 +642,7 @@ class Context:
             if object_id not in job["reserved_ids"]:
                 job["reserved_ids"].append(object_id)
             job["draft"][key] = {"kind": kind, "id": object_id, "record": record, **details}
-            job.update(phase="draft", error=None)
-            self._save(job)
+            self._save_draft(job)
             return object_id
 
     def put_node(self, event_id, record, **details):
@@ -658,12 +660,7 @@ class Context:
         identifier(object_id)
         details = change_details(explanation, citations, [], [] if developments is None else developments)
         with self._lock():
-            job = self._editable_job(event_id)
-            if job["input_mode"] == modes.GENERAL and details["developments"]:
-                raise ContextError("GENERAL input cannot record developments")
-            if kind == "note" and details["developments"]:
-                raise ContextError("A note cannot record developments")
-            snapshot = self.snapshot(job["base_revision"])
+            job, snapshot = self._changing(event_id, kind, details)
             key = f"{kind}:{object_id}"
             personal.validate_change(snapshot, kind, object_id, snapshot.records(kind).get(object_id), None,
                                      snapshot.nodes, controlled_edit=controlled.binding(job))
@@ -673,8 +670,7 @@ class Context:
                 del job["draft"][key]  # A create followed by a remove has no published object.
             else:
                 job["draft"][key] = {"kind": kind, "id": object_id, "record": None, **details}
-            job.update(phase="draft", error=None)
-            self._save(job)
+            self._save_draft(job)
 
     def remove_node(self, event_id, object_id, **details):
         return self._remove(event_id, "node", object_id, **details)
@@ -699,7 +695,7 @@ class Context:
             if hashlib.sha256(content).hexdigest() != job["input_digest"]:
                 raise ContextError("The durable source input changed after submission")
         self._validate_source(content, job["source_bytes"])
-        mode_outputs = self._validate_mode_output(snapshot, job, objects, content)
+        mode_outputs = self._validate_mode_output(snapshot, job, content)
         self._validate_questions(snapshot, job, {kind: set(found) for kind, found in objects.items()})
         files[job["source"]["path"]] = content
         if snapshot.format_version != FORMAT_VERSION:
@@ -858,7 +854,7 @@ class Context:
                 files[f"graph/catalogs/{kind}s.json"] = encode(catalogs[kind])
         return files, changes, objects
 
-    def _validate_mode_output(self, snapshot, job, objects, content):
+    def _validate_mode_output(self, snapshot, job, content):
         mode = job["input_mode"]
         request = {"input_mode": mode, "operation": job["operation"],
                    "content": job["input_digest"], "submitted_by": job["submitted_by"],
@@ -965,8 +961,7 @@ class Context:
             current.append(entry)
             questions.entries(current, job["source_bytes"])
             job["questions"] = current
-            job.update(phase="draft", error=None)
-            self._save(job)
+            self._save_draft(job)
             return {"event_id": event_id, "staged": True, "duplicate": False, "count": len(current)}
 
     def reset_questions(self, event_id):
@@ -975,8 +970,7 @@ class Context:
             job = self._editable_job(event_id)
             if job.get("questions"):
                 job["questions"] = []
-                job.update(phase="draft", error=None)
-                self._save(job)
+                self._save_draft(job)
             return {"event_id": event_id, "count": 0}
 
     def _publish_questions(self, job, commit):
@@ -1079,7 +1073,7 @@ class Context:
         return digest({key: job[key] for key in (
             "format_version", "id", "base_revision", "submission_digest", "operation", "submitted_by",
             "source", "input_digest", "source_bytes", "input_mode", "previous_source_event", "draft")}
-            | {key: job[key] for key in ("action", "handoff_note", "action_associations", "record_context", "execution", "questions") if key in job})
+            | {key: job[key] for key in _OPTIONAL_DRAFT_KEYS if key in job})
 
     def inspect_draft(self, event_id, *, validate=False):
         """Inspect a pending draft; optionally run publication validation, without publishing.
@@ -1096,7 +1090,7 @@ class Context:
                     "submission_digest": job["submission_digest"],
                     "input_digest": job["input_digest"], "draft": job["draft"],
                     "input_mode": job["input_mode"], "previous_source_event": job["previous_source_event"],
-                    **{key: job[key] for key in ("action", "handoff_note", "action_associations", "record_context", "execution", "questions") if key in job},
+                    **{key: job[key] for key in _OPTIONAL_DRAFT_KEYS if key in job},
                     "digest": self._draft_digest(job), "validated": validate}
 
     def publish(self, event_id, *, expected_draft_digest=None):

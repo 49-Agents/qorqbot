@@ -164,7 +164,7 @@ function expertAgentsMount(p) {
   if (!host) return;
   host.classList.add('xagents-host');
   const s = {sessions: [], groups: [], selected: ls(XA_SELECTED_KEY) || '', loading: true, error: '', signature: '',
-    polledAt: 0, generation: 0, restored: false, files: null, dead: false, renaming: null, lastClick: null, drag: null,
+    polledAt: 0, generation: 0, shown: 0, restored: false, files: null, dead: false, renaming: null, lastClick: null, drag: null,
     pendingPaint: false};
   p.expertAgentsState = s;
   xaScreen = s;
@@ -325,20 +325,22 @@ function expertAgentsMount(p) {
     try {
       data = coreData(await api(`${XA_ENDPOINT}/sessions`));
     } catch (error) {
-      if (!live() || generation !== s.generation) return;
+      if (!live() || generation < s.shown) return;
       s.loading = false;
       s.error = uiFailure(error, { load: true });
       paintNav();
       paintWork();
       return;
     }
-    if (!live() || generation !== s.generation) return;
+    if (!live() || generation < s.shown) return;       // an answer slower than the poll still counts, unless a newer one came
+    s.shown = generation;
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
     const groups = Array.isArray(data.groups) ? data.groups : [];
     const signature = JSON.stringify([sessions, groups]);
+    const failed = !!s.error;
     s.loading = false;
     s.error = '';
-    if (signature === s.signature) return;             // the same answer as last time: nothing is repainted
+    if (signature === s.signature && !failed) return;  // the same answer as last time: nothing is repainted
     s.signature = signature;
     s.sessions = sessions;
     s.groups = groups;

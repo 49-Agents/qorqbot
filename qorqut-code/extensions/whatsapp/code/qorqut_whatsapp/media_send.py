@@ -111,7 +111,6 @@ def thumbnail(data):
         finally:
             source.close()
         try:
-            buffer = io.BytesIO()
             for quality in THUMBNAIL_QUALITIES:
                 buffer = io.BytesIO()
                 image.save(buffer, "JPEG", quality=quality)
@@ -119,8 +118,6 @@ def thumbnail(data):
                     break
         finally:
             image.close()
-    except DomainError:
-        raise
     except Exception as exc:  # Pillow reports corrupt or unsupported input through many exception types.
         raise media_invalid("The file is not a valid JPEG, PNG or WebP image", type(exc).__name__) from None
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")

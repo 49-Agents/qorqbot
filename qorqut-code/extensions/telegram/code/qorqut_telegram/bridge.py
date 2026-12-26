@@ -33,8 +33,6 @@ STATE_DIR_ENV = "QORQUT_TELEGRAM_STATE_DIR"
 DEFAULT_STOP_TIMEOUT = 35
 VERIFY_RETRY_SECONDS = (5, 15, 30, 60)
 POLL_TIMEOUT_SECONDS = 20
-# Telegram keeps undelivered updates for about a day; a gap this long may have lost some.
-OUTAGE_WARNING_SECONDS = 20 * 3600
 # Refusals of the pinned identity. Each one closes every effect (polling, sends, gateway, deletion, direct input and Signoff
 # decisions) until the operator reconfigures; the first two are never repaired automatically.
 MISMATCH_CODES = ("owner_binding_mismatch", "installation_binding_mismatch")
@@ -371,11 +369,6 @@ class TelegramBridge:
             except Exception:  # noqa: BLE001 - local upkeep must never take the service down; the next pass tries again
                 LOGGER.exception("Telegram spool watch failed")
 
-    @property
-    def _thread(self):
-        thread = self._threads.get("control")
-        return thread if thread is not None and thread.is_alive() else None
-
     def stop(self, timeout=DEFAULT_STOP_TIMEOUT):
         """Bounded stop. An in-flight send finishes within its own connect/read timeouts; long polls are aborted."""
         with self._lifecycle:
@@ -690,10 +683,7 @@ class TelegramBridge:
 
     def status(self):
         """Owner status. Counts and states only: no bodies, no tokens, no chat identifiers (an unavailable target is named by its agent ID)."""
-        try:
-            config = self.config if self._selected_path() or self.config.enabled else TelegramConfig()
-        except DomainError:
-            config = TelegramConfig()
+        config = self.config
         result = {"enabled": bool(config.enabled), "state": self._state_label(config), "health": self.health(),
                   "configuration": config.redacted(), "media": self._media_status()}
         if not config.enabled:
@@ -705,7 +695,7 @@ class TelegramBridge:
                               activation_at=state["activation_at"], config_generation=state["config_generation"],
                               outage=state["outage_json"], last_error=state["last_error_json"])
             result["binding"] = self._binding_status(uow, state)
-            result.update(store.status_counts(uow, self.now()))
+            result.update(store.status_counts(uow))
             result["cleanup_failures"] = [self._manual_cleanup(row, config) for row in result["cleanup_failures"]]
             result["signoffs"] = self.signoff_bridge.status_counts(uow)
         return result

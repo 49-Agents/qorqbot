@@ -251,7 +251,7 @@ class LearningOperations(LearningReview):
             require_revision(row, options.expected_revision)
             if current["state"] != "open" or current["filing"]:
                 raise DomainError("invalid_transition", "Instructed decisions require an open, unfiled learning")
-        state = previous_state = previous["state"] if previous else "open"
+        state = previous["state"] if previous else "open"
         feedback = previous["feedback"] if previous else None
         if "feedback" in args and "reasoning" in args and (args["feedback"] or None) != (args["reasoning"] or None):
             raise DomainError("validation_error", "feedback is the legacy name of reasoning; give one of them, or make them equal")

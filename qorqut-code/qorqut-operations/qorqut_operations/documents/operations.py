@@ -25,23 +25,21 @@ from uuid import UUID as UUIDValue, uuid5
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import (DATE, IDENTITY, PAGE, TEXT, UUID, PlanBuilder, apply_records, page,
                                                  ref, require_revision, rows, schema, utc_clock)
-from qorqut_operations.contracts import (DomainError, ExpectedTarget, ResourceRef, canonical_hash, plain)
+from qorqut_operations.contracts import DomainError, ExpectedTarget, ResourceRef, canonical_hash, plain, selected_namespace
 from qorqut_operations.documents.serialization import (BODY, HASH, MAX_TEXT_BYTES, SLUG, slugify, split_document)
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.projects.hierarchy import SUBPROJECTS
 from qorqut_operations.records.associations import TASK_IDS, link_new_resource
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
-from qorqut_operations.records.vocabulary import document_type
 from qorqut_operations.relationships import create_edge
 from qorqut_operations.storage.safe_io import read_bytes as read_file_bytes
 from . import project_notes
 from .project_notes import KIND as PROJECT_NOTE, TARGET, require_target
-from .evidence import MATERIAL_TYPES
 from .journal_access import JOURNAL_KINDS, entries as journal_entries, require_owner
-from .library import READ_ARGUMENTS, SourceLibrary
-from .materials import TAG, TAGS, classification, matches
+from .library import READ_ARGUMENTS, SourceLibrary, identity_presentation
+from .materials import MATERIAL_TYPES, TAG, TAGS, classification, matches
 from .people import AFFILIATION, CONTACT, affiliation_effect, details as person_details, validate_changes as validate_person_changes
-from .relationships import replace_targets
+from .relationships import replace_parent_topics
 
 NOTE_META = schema({"title": TEXT, "date": DATE, "pinned": {"type": "boolean"}, "tags": TAGS, "ordubashy_visible": {"type": "boolean"}, "statuses": {"type": "object", "maxProperties": 2000,
     "propertyNames": {"maxLength": 200000}, "additionalProperties": {"enum": ["todo", "white", "in_progress", "done", "blocked", "cancelled"]}}})
@@ -157,15 +155,11 @@ def append_plan(builder, plan, operation):
     builder.effects.extend(plan.preview["effects"])
 
 
-def project_namespace(ctx, args):
-    return "project:" + ctx.project_id if ctx.project_id else "global"
-
-
 def own_namespace(ctx, args):
     """The namespace of an agent's own documents (a selected Project note target wins), or the selected scope."""
     if args.get(TARGET):
         return "project:" + args[TARGET]
-    return "agent:" + ctx.agent_id if ctx.agent_id else "project:" + ctx.project_id if ctx.project_id else "global"
+    return "agent:" + ctx.agent_id if ctx.agent_id else selected_namespace(ctx, args)
 
 
 def note_folder(folder):
@@ -186,11 +180,6 @@ def note_folder(folder):
     return "/".join(segments)
 
 
-def identity_view(view, row, ctx, uow):
-    """The presentation of a source-only caller: the view exactly as the store composed it."""
-    return view
-
-
 def note_recency(row):
     """A note's recency key: its own note date (metadata ``date``), else its creation time.
 
@@ -209,7 +198,7 @@ class DocumentSources:
     source-only caller). ``item_resolver`` is the host's optional record resolver of a new resource's Task
     associations."""
 
-    def __init__(self, store, library, *, clock=utc_clock, present=identity_view, item_resolver=None):
+    def __init__(self, store, library, *, clock=utc_clock, present=identity_presentation, item_resolver=None):
         if not callable(present):
             raise TypeError("The document sources need a callable present")
         if not isinstance(library, SourceLibrary) or library.store is not store:
@@ -242,7 +231,7 @@ class DocumentSources:
             required = ("document_id",) if "document_id" in properties else (("query",) if name == "context_search" else ())
             found[name] = OperationDescriptor(name, schema(properties, required), effect_kind="read", supports_signoff=False,
                 scope_kinds={"project", "agent_workspace", "global"} if name in GLOBAL_NOTE_OPS else {"project", "global"} if shared else {"project"},
-                resolve_namespace=project_namespace if shared else own_namespace if agent_notes else None,
+                resolve_namespace=selected_namespace if shared else own_namespace if agent_notes else None,
                 global_capability="read_global_context" if shared or name in GLOBAL_NOTE_OPS else None,
                 exposure=frozenset({"dashboard", "worker"}) if name.startswith("context_") and not library else frozenset({"mcp", "dashboard", "worker"}),
                 description=DESCRIPTIONS.get(name, "") + (LOCATED if name in lookups else ""),
@@ -271,22 +260,6 @@ class DocumentSources:
     # -- shared source helpers -------------------------------------------------------------------------------------------
 
     @staticmethod
-    def own_namespace(ctx, args):
-        return own_namespace(ctx, args)
-
-    def active_agent(self, ctx, uow, identity=None, *, write=False):
-        """The active teammate profile a document operation selects (the caller's own by default)."""
-        identity = identity or ctx.agent_id
-        if identity is None:
-            raise DomainError("validation_error", "An agent selector is required for a plan")
-        profile = uow.repository("agent_profiles").get(identity)
-        if profile is None or profile["status"] != "active":
-            raise DomainError("not_found", "Active teammate not found")
-        if write and ctx.principal_kind == "agent" and identity != ctx.agent_id:
-            raise DomainError("forbidden", "Agents can edit only their own documents")
-        return profile
-
-    @staticmethod
     def check_global_notes(operation, ctx, args, uow, operations=GLOBAL_NOTE_OPS):
         if operation not in operations or ctx.project_id is not None or ctx.agent_id:
             return
@@ -302,6 +275,14 @@ class DocumentSources:
             require_target(ctx, args, row["project_id"])
         elif TARGET in args:
             raise DomainError("validation_error", "target_project_id applies only to project-owned notes")
+
+    @staticmethod
+    def _require_note_scope(operation, ctx, row):
+        """A Global note is served only at Global, and Global itself serves only journal entries and agent notes."""
+        if operation in GLOBAL_NOTE_OPS and (row["kind"] == "global_note" or ctx.project_id is None and not ctx.agent_id):
+            if (row["kind"] not in JOURNAL_KINDS | {"agent_note"} or ctx.agent_id
+                    or (row["kind"] == "global_note" and ctx.project_id is not None)):
+                raise DomainError("not_found", "Note is outside the selected scope")
 
     def builder(self, operation, ctx, args, *, namespace=None):
         """The plan builder of one document operation. The namespace follows the operation's scope unless the caller (a host
@@ -390,10 +371,7 @@ class DocumentSources:
             kinds = {"notes_get": NOTE_KINDS,
                 "content_get": {"content", "context_note"}, "context_people_get": {"context_person"}}.get(operation)
             row = self.store.get(ctx, args["document_id"], uow, kinds=kinds)
-            if operation in GLOBAL_NOTE_OPS and (row["kind"] == "global_note" or ctx.project_id is None and not ctx.agent_id):
-                if (row["kind"] not in JOURNAL_KINDS | {"agent_note"} or ctx.agent_id
-                        or (row["kind"] == "global_note" and ctx.project_id is not None)):
-                    raise DomainError("not_found", "Note is outside the selected scope")
+            self._require_note_scope(operation, ctx, row)
             if operation.startswith("context_") and row["kind"] not in CONTEXT_KINDS:
                 raise DomainError("validation_error", "Not a registered context document")
             return {"document": self.present(self.store.view(row, uow), row, ctx, uow)}
@@ -409,7 +387,7 @@ class DocumentSources:
         if args.get("topic_id"):
             topic = self.store.get(ctx, args["topic_id"], uow, kinds={"context_topic"})
             found = [row for row in found if topic["id"] in row["metadata_json"].get("topic_ids", [])]
-        for key in ("type", "applies", "kind", "pinned", "upload_id"):
+        for key in ("kind", "upload_id"):
             if key in args:
                 found = [row for row in found if (row["kind"] if key == "kind" and operation == "context_list" else row["metadata_json"].get(key)) == args[key]]
         if args.get("query"):
@@ -422,26 +400,23 @@ class DocumentSources:
     def _list_notes(self, ctx, args, uow):
         if TARGET in args:
             return self._project_notes(ctx, args, uow)
-        if not ctx.agent_id and not args.get("agent_id"):
+        agent = args.get("agent_id", ctx.agent_id)
+        if not agent:
             if ctx.project_id:
                 raise DomainError("validation_error", "Project notes require target_project_id")
-            if ctx.project_id is None:
-                require_owner(ctx, uow)
-                return [row for row in journal_entries(uow) if row["kind"] in JOURNAL_KINDS]
-
-        found = self.store.collection(ctx, uow, kinds={"agent_note", "project_note", "journal", "global_note"})
-        agent = args.get("agent_id", ctx.agent_id)
-        if agent:
-            self.active_agent(ctx, uow, agent)
-            if ctx.project_id is not None:
-                # Project selection filters attribution. Agent notes live in Global.
-                found = [row for row in rows(uow, "documents", None)
-                         if row["kind"] == "agent_note" and not row.get("archived")
-                         and row["metadata_json"].get("related_project_id") == ctx.project_id]
-            return [row for row in found if row["owning_agent_id"] == agent]
-        if ctx.project_id is None:
-            return [row for row in found if row["kind"] in JOURNAL_KINDS]
-        return found
+            require_owner(ctx, uow)
+            return journal_entries(uow)
+        profile = uow.repository("agent_profiles").get(agent)
+        if profile is None or profile["status"] != "active":
+            raise DomainError("not_found", "Active teammate not found")
+        if ctx.project_id is not None:
+            # Project selection filters attribution. Agent notes live in Global.
+            found = [row for row in rows(uow, "documents", None)
+                     if row["kind"] == "agent_note" and not row.get("archived")
+                     and row["metadata_json"].get("related_project_id") == ctx.project_id]
+        else:
+            found = self.store.collection(ctx, uow, kinds=JOURNAL_KINDS | {"agent_note"})
+        return [row for row in found if row["owning_agent_id"] == agent]
 
     def _project_notes(self, ctx, args, uow):
         """The selected project's own notes; private and related-project notes never qualify."""
@@ -535,7 +510,7 @@ class DocumentSources:
         self.store.adopt(builder, uow, kind=PROJECT_NOTE, path=path, project_id=project_id,
                          metadata=metadata, body_bytes_observed=observed)
 
-    def _topic(self, builder, uow, args, *, operation_name=None):
+    def _topic(self, builder, uow, args):
         tree = CONTEXT_TREE
         parent = self.store.get(builder.ctx, args["parent_id"], uow, kinds={"context_topic"}) if args.get("parent_id") else None
         if parent:
@@ -548,13 +523,12 @@ class DocumentSources:
             raise DomainError("conflict", "Topic already exists")
         identity = self.store.write(builder, uow, kind="context_topic", path=path,
             body="# " + args["title"] + "\n\n" + args.get("about", "") + "\n\n## Summary\n",
-            metadata={"title": args["title"], "tree": tree, "topic": str(PurePosixPath(path).parent.relative_to(tree)), "about": args.get("about", "")}, operation_name=operation_name)
+            metadata={"title": args["title"], "tree": tree, "topic": str(PurePosixPath(path).parent.relative_to(tree)), "about": args.get("about", "")})
         if parent:
-            create_edge(builder, {"type": "topic", "id": identity}, {"type": "topic", "id": parent["id"]}, "part_of", operation_name=operation_name)
-        return identity
+            create_edge(builder, {"type": "topic", "id": identity}, {"type": "topic", "id": parent["id"]}, "part_of")
 
-    def _person(self, builder, uow, args, *, operation_name=None):
-        validate_person_changes(builder.ctx, args)
+    def _person(self, builder, uow, args):
+        validate_person_changes(args)
         name = args["name"].strip()
         if not name: raise DomainError("validation_error", "Person name cannot be blank")
         metadata = {key: value for key, value in args.items() if key in PERSON}
@@ -562,12 +536,12 @@ class DocumentSources:
         metadata.update(person_slug=PurePosixPath(path).stem, title=name, tree="context")
         metadata.setdefault("affiliation", "external")
         if "summary" in args: metadata["summary_owner"] = builder.ctx.principal_id
-        return self.store.write(builder, uow, kind="context_person", path=path, metadata=metadata, body=args.get("notes", ""), operation_name=operation_name)
+        self.store.write(builder, uow, kind="context_person", path=path, metadata=metadata, body=args.get("notes", ""))
 
-    def _note(self, builder, uow, args, *, topic=None, people=None, prepared_people=(), source_refs=None, operation_name=None, kind="context_note"):
-        topic = topic or self.store.get(builder.ctx, args["topic_id"], uow, kinds={"context_topic"})
-        builder.expect(ref("documents", topic["id"], builder.ctx.project_id), topic) if topic.get("revision") else None
-        people = people if people is not None else args.get("people_ids", [])
+    def _note(self, builder, uow, args):
+        topic = self.store.get(builder.ctx, args["topic_id"], uow, kinds={"context_topic"})
+        builder.expect(ref("documents", topic["id"], builder.ctx.project_id), topic)
+        people = args.get("people_ids", [])
         for identity in people:
             row = self.store.get(builder.ctx, identity, uow, kinds={"context_person"})
             builder.expect(ref("documents", identity, builder.ctx.project_id), row)
@@ -578,30 +552,17 @@ class DocumentSources:
         for also_id in args.get("also_topic_ids", []):
             also = self.store.get(builder.ctx, also_id, uow, kinds={"context_topic"})
             builder.expect(ref("documents", also_id, builder.ctx.project_id), also)
-        metadata = {key: value for key, value in args.items() if key in {"title", "tags", "summary", "part", "also_topic_ids", "kind", "url", "material_type", "source_spans", "origin", "occurred_on"}}
-        metadata.update(tree=CONTEXT_TREE, topic_id=topic["id"], people=[*people, *prepared_people],
+        metadata = {key: value for key, value in args.items() if key in {"title", "tags", "summary", "part", "also_topic_ids", "material_type"}}
+        metadata.update(tree=CONTEXT_TREE, topic_id=topic["id"], people=list(people),
                         date=builder.at[:10], by=builder.ctx.principal_id)
         path = self.store.free_path(uow, builder.ctx.project_id, str(PurePosixPath(topic["path"]).parent), builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
-        body = args["body"]
-        origins = list(source_refs or [])
-        identity = self.store.write(builder, uow, kind=kind, path=path, body=body, metadata=metadata, source_refs=origins,
-            operation_name=operation_name)
+        identity = self.store.write(builder, uow, kind="context_note", path=path, body=args["body"], metadata=metadata)
         source = {"type": "material", "id": identity}
-        create_edge(builder, source, {"type": "topic", "id": topic["id"]}, "part_of", operation_name=operation_name)
-        for person_id in dict.fromkeys([*people, *prepared_people]):
-            create_edge(builder, source, {"type": "person", "id": person_id}, "mentions", operation_name=operation_name)
+        create_edge(builder, source, {"type": "topic", "id": topic["id"]}, "part_of")
+        for person_id in dict.fromkeys(people):
+            create_edge(builder, source, {"type": "person", "id": person_id}, "mentions")
         for topic_id in args.get("also_topic_ids", []):
-            create_edge(builder, source, {"type": "topic", "id": topic_id}, "concerns", operation_name=operation_name)
-        for origin in source_refs or []:
-            if origin["resource_type"] == "documents":
-                original = self.store.get(builder.ctx, origin["resource_id"], uow)
-                create_edge(builder, source, {"type": document_type(original), "id": original["id"]}, "extracted_from", operation_name=operation_name)
-            elif origin["resource_type"] in {"signoffs", "tasks", "action_logs"}:
-                resource = origin["resource_type"]
-                original = uow.repository(resource, project_id=builder.ctx.project_id).get(origin["resource_id"], required=True)
-                builder.expect(ref(resource, original["id"], builder.ctx.project_id), original)
-                create_edge(builder, source, {"type": {"signoffs": "signoff", "tasks": "task", "action_logs": "action"}[resource], "id": original["id"]}, "extracted_from", operation_name=operation_name)
-        return identity
+            create_edge(builder, source, {"type": "topic", "id": topic_id}, "concerns")
 
     def prepare(self, operation, ctx, args, options, uow):
         self.check_global_notes(operation, ctx, args, uow)
@@ -620,13 +581,10 @@ class DocumentSources:
             if ctx.project_id is not None:
                 raise DomainError("scope_required", "Create personal entries in the Global journal")
             prefix = str(PurePosixPath("notes", note_folder(args.get("folder"))))
-            kind, namespace = "global_note", "global"
-            project_id, agent_id = ctx.project_id, None
             metadata["ordubashy_visible"] = True
-            if kind in {"project_note", "global_note"}: metadata["date"] = args.get("date", builder.at[:10])
-            path = self.store.free_path(uow, project_id, prefix, builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
-            self.store.write(builder, uow, kind=kind, path=path, body=args["body"], metadata=metadata,
-                             agent_id=agent_id, project_id=project_id, namespace=namespace)
+            metadata["date"] = args.get("date", builder.at[:10])
+            path = self.store.free_path(uow, None, prefix, builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
+            self.store.write(builder, uow, kind="global_note", path=path, body=args["body"], metadata=metadata, namespace="global")
         elif operation == "notes_register":
             self._register_note(builder, uow, args)
         elif operation in {"notes_update", "notes_delete", "context_document_update"}:
@@ -634,10 +592,7 @@ class DocumentSources:
                 "context_document_update": DOCUMENT_UPDATE_KINDS}[operation]
             row = self.store.get(ctx, args["document_id"], uow, kinds=kinds, write=True)
             self.note_target(ctx, args, row)
-            if operation in GLOBAL_NOTE_OPS and (row["kind"] == "global_note" or ctx.project_id is None and not ctx.agent_id):
-                if (row["kind"] not in JOURNAL_KINDS | {"agent_note"} or ctx.agent_id
-                        or (row["kind"] == "global_note" and ctx.project_id is not None)):
-                    raise DomainError("not_found", "Note is outside the selected scope")
+            self._require_note_scope(operation, ctx, row)
             if operation == "context_document_update" and row["project_id"] != ctx.project_id:
                 raise DomainError("forbidden", "Shared project context must belong to the selected project")
             namespace = builder.namespace if row["project_id"] is None else None
@@ -657,11 +612,11 @@ class DocumentSources:
             path = self.store.free_path(uow, ctx.project_id, str(PurePosixPath(topic["path"]).parent), PurePosixPath(row["path"]).stem, builder=builder)
             self.store.write(builder, uow, kind=row["kind"], before=row, path=path,
                 metadata={**row["metadata_json"], "topic_id": topic["id"]}, expected_revision=options.expected_revision, expected_content_hash=args.get("expected_content_hash"))
-            replace_targets(builder, uow, {"type": "material", "id": row["id"]}, "part_of", "topic", [topic["id"]])
+            replace_parent_topics(builder, uow, {"type": "material", "id": row["id"]}, [topic["id"]])
         elif operation == "context_people_create":
             self._person(builder, uow, args)
         elif operation == "context_people_update":
-            validate_person_changes(ctx, args["changes"])
+            validate_person_changes(args["changes"])
             principal = uow.repository("principals").get(args["document_id"])
             if principal and principal["kind"] == "human" and owner_may_act(uow.connection, principal["id"], ctx.project_id):
                 stored = uow.repository("project_person_details", project_id=ctx.project_id).get(principal["id"])
@@ -767,7 +722,7 @@ class DocumentSources:
             if depth > TOPIC_DEPTH: raise DomainError("validation_error", "Moved topic exceeds tree depth")
             metadata = {**item["metadata_json"], "topic": str(path.parent.relative_to(tree))}
             self.store.write(builder, uow, kind=item["kind"], before=item, path=str(path), metadata=metadata, expected_revision=item["revision"])
-        replace_targets(builder, uow, {"type": "topic", "id": row["id"]}, "part_of", "topic", [parent["id"]] if parent else [])
+        replace_parent_topics(builder, uow, {"type": "topic", "id": row["id"]}, [parent["id"]] if parent else [])
 
     def _merge_people(self, builder, uow, args, options):
         keep = self.store.get(builder.ctx, args["document_id"], uow, kinds={"context_person"})

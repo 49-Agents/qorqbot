@@ -33,11 +33,3 @@ button.costs-jump:hover { background:none; color:var(--fg); transform:none; text
   .costs-programs .costs-row > span:nth-child(3) { display:none; }
   .costs-subhead { align-items:flex-start; flex-direction:column; }
 }
-
-/* The shared drawer: wide tables scroll inside their own box, so neither the drawer nor the document gains a horizontal scrollbar. */
-.ov-costs .global-costs { max-width:none; }
-.ov-costs .global-eyebrow { display:none; }
-.ov-costs .costs-subhead { align-items:flex-start; flex-direction:column; }
-.ov-costs .costs-table { overflow-x:auto; }
-.ov-costs .costs-row { min-width:480px; }
-.ov-costs .costs-subtables { gap:28px; margin-top:28px; }

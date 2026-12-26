@@ -11,6 +11,7 @@ from unittest import mock
 import no_real_clients  # noqa: F401 - before every product import
 
 from qorqut import account_state
+from qorqut.managed_runtime import manager
 from qorqut.native_chat.usage_limits import CARRY_ON, UsageLimits
 
 from private_thread_runtime import build_runtime
@@ -48,6 +49,23 @@ class HeldAgents(Limits):
         self.assertFalse(account_state.held(ONE))
         refused(ONE, START)
         self.assertFalse(account_state.held(ONE))
+
+    def test_messages_the_client_dropped_end_neither_the_limit_nor_the_hold(self):
+        host = SimpleNamespace(record={"client": "claude", "state": "ready"})
+        soon = datetime.now(timezone.utc)
+
+        def ended(minutes, outcomes):
+            at = (soon + timedelta(minutes=minutes)).isoformat()
+            last = {"status": "completed", "outcomes": outcomes, "finished_at": at}
+            manager.feed_account_state(ONE, manager.view_of(host, {"client": "claude", "phase": "idle", "last_turn_status": "completed",
+                                                                   "last_turn": last}))
+        refused(ONE, soon, soon + timedelta(hours=9))
+        ended(1, {TWO: "dropped"})
+        self.assertTrue(account_state.held(ONE))
+        self.assertTrue(account_state.limit("claude")["reached"])
+        ended(2, {TWO: "dropped", ONE: "completed"})              # one of them was answered
+        self.assertFalse(account_state.held(ONE))
+        self.assertFalse(account_state.limit("claude")["reached"])
 
     def test_a_running_turn_ends_the_hold_once_the_model_answers_in_it(self):
         refused(ONE, START)

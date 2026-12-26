@@ -42,11 +42,6 @@ def fingerprint(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def fingerprint_of(body: Any, metadata: Any) -> str:
-    """The digest of the source ``body`` and ``metadata`` would be admitted as."""
-    return fingerprint(source_document(body, metadata))
-
-
 def check_size(text: str, limit: int | None) -> int:
     size = len(text.encode("utf-8"))
     if limit is not None and size > limit:

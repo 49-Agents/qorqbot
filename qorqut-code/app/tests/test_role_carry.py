@@ -69,14 +69,9 @@ def skill(skill_id):
 
 
 class RenamedTest(unittest.TestCase):
-    def test_old_tool_names_come_to_the_new_ones_and_gone_ones_are_named(self):
+    def test_old_tool_names_come_to_the_new_ones(self):
         self.assertEqual(role_carry.renamed({"gmail_messages_search": "allow", "tasks_get": "deny"}),
                          {"google_gmail_messages_search": "allow", "tasks_get": "deny"})
-        registry = builtin_registry()
-        self.assertEqual(role_carry.gone_tools(role(policy={"gmail_send": "deny", "tasks_get": "allow"}), registry),
-                         ("google_gmail_send",))
-        self.assertEqual(role_carry.gone_skills(role(skills=[skill("reminders")]), ("other/SKILL.md",)), ("reminders",))
-        self.assertEqual(role_carry.gone_connections(role(connections=["github"]), ()), ("github",))
 
 
 class CarriedRoleTest(unittest.TestCase):

@@ -538,6 +538,13 @@ class ImportCostTests(unittest.TestCase):
             'print(*[name for name in heavy if name in sys.modules])\n')
         self.assertEqual(loaded, [])
 
+    def test_the_prompt_hook_leaves_the_resolver_and_the_database_unloaded(self):
+        self.assertEqual(self.run_python(
+            'import sys\n'
+            'import qorqut.bootstrap.claude_session\n'
+            'heavy = ("qorqut.agents", "qorqut.catalog", "qorqut_operations.storage.database")\n'
+            'print(*[name for name in heavy if name in sys.modules])\n'), [])
+
     def test_the_error_class_alone_does_not_load_the_contracts_until_it_carries_values(self):
         loaded = self.run_python(
             'import sys\n'

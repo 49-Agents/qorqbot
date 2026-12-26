@@ -422,7 +422,7 @@ class StatusNoticeTests(Fixture):
         self.bridge.runtime.signoffs = FakeSignoffs(None, approval_dto(review_project_id=None))
         for expected in (True, False):
             with self.database.transaction() as uow:
-                self.assertEqual(self.bridge.signoff_bridge._status_notices(uow, None, store.get_state(uow), NOW), expected)
+                self.assertEqual(self.bridge.signoff_bridge._status_notices(uow, store.get_state(uow), NOW), expected)
         said = [row["body"] for row in self.read("SELECT body FROM telegram_messages WHERE body LIKE 'Status:%'")]
         self.assertEqual(len(said), len(cases))
         for text in cases:

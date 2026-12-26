@@ -13,11 +13,10 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from qorqut_operations.application.plans import IDENTITY, UUID, schema, timestamp
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, namespace_of
 
 NULLABLE_PROJECT = {"anyOf": [UUID, {"type": "null"}]}
 RECORD_REF = schema({"type": {"const": "task"}, "id": IDENTITY, "project_id": NULLABLE_PROJECT}, ("type", "id"))
-TABLE_REF = schema({"type": {"const": "table"}, "id": UUID, "project_id": NULLABLE_PROJECT}, ("type", "id", "project_id"))
 
 IDENTIFIER_LIMIT, URL_LIMIT, TITLE_LIMIT, EVENT_KEY_LIMIT = 500, 4000, 500, 300
 EVENT_KINDS = ("email", "message", "development")
@@ -31,16 +30,8 @@ SOURCE = schema({"kind": {"enum": list(SOURCE_KINDS)}, "provider": SOURCE_TEXT, 
 FUTURE_TOLERANCE = timedelta(minutes=5)
 
 
-def namespace_of(project_id):
-    return "global" if project_id is None else "project:" + project_id
-
-
 def record_ref(project_id, task_id):
     return {"type": "task", "id": task_id, "project_id": project_id}
-
-
-def table_ref(project_id, table_id):
-    return {"type": "table", "id": table_id, "project_id": project_id}
 
 
 def activity_id(kind, project_id, source_id):

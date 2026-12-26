@@ -20,15 +20,11 @@ EXTERNAL_AUTHOR = "system:external-content"
 UNTRACKED_KINDS = frozenset({"asset", "data_upload", "email_message"})
 
 __all__ = ["BASELINE_AUTHOR", "EXTERNAL_AUTHOR", "HISTORY_TABLES", "UNTRACKED_KINDS", "append_event", "aware", "latest",
-           "namespace", "save_text", "store", "validate_schema"]
+           "namespace", "save_text", "validate_schema"]
 
 
 def namespace(project_id):
     return "project:" + project_id if project_id else "global"
-
-
-def store(connection):
-    return HistoryStore(connection)
 
 
 def latest(connection, space, document_id):
@@ -49,9 +45,7 @@ def aware(value):
     return value if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
 
 
-def save_text(connection, space, document_id, text, author, reason, *, before=None,
-              before_author=BASELINE_AUTHOR, before_reason="History baseline: content before the first tracked change",
-              drift_author=None, drift_reason=None):
+def save_text(connection, space, document_id, text, author, reason, *, before=None, drift_author=None, drift_reason=None):
     """Append text unless it equals the latest version; returns the latest version.
 
     ``before`` is proven pre-change content. With no history yet it becomes a
@@ -63,8 +57,8 @@ def save_text(connection, space, document_id, text, author, reason, *, before=No
     current = latest(connection, space, document_id)
     if before is not None and before != text:
         if current is None:
-            current = history.save_document(space, document_id, before, before_author,
-                                             expected_version=0, reason=before_reason)
+            current = history.save_document(space, document_id, before, BASELINE_AUTHOR, expected_version=0,
+                                            reason="History baseline: content before the first tracked change")
         elif current.content != before and drift_author:
             current = history.save_document(space, document_id, before, drift_author,
                                              expected_version=current.version, reason=drift_reason)

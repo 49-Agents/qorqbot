@@ -23,6 +23,7 @@ try:
 except ImportError:
     SERVICE = False
 
+from qorqut.domains.items.lookup import HostLookup
 from qorqut.domains.learnings.operations import LearningOperations
 from qorqut_operations.background import BackgroundAuthority, Program, ProgramRegistry
 from qorqut_operations.contracts import InvocationContext, OperationResult, Principal
@@ -32,6 +33,8 @@ from qorqut_operations.documents.operations import LOCATED_DOCUMENTS, DocumentSo
 from qorqut_operations.documents.store import DocumentStore
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.records.locate import RecordLookup
+from qorqut_operations.records.lookup import RecordCandidates
+from qorqut_operations.records.vocabulary import RESOURCE_TYPES
 from qorqut_operations.relationships.operations import RelationshipOperations
 from qorqut_operations.relationships.ports import RelationshipPorts, ReviewEdit
 from qorqut_operations.tables.operations import TableOperations
@@ -445,6 +448,18 @@ class RecordLookupTests(Fixture):
 def case_read_operation(name):
     """The read operation whose authority decides where a family may be read."""
     return {'crm': 'tables_get', 'notes': 'notes_get'}.get(name, name + '_get')
+
+
+class CandidateTests(Harness):
+    def test_a_project_and_global_list_their_records_and_every_agent(self):
+        listed = RecordCandidates(RESOURCE_TYPES, HostLookup())
+        agent = {'type': 'agent', 'id': self.agent}
+        for project in (self.alpha, None):
+            task = {'type': 'task', 'id': self.create(project)['id']}
+            ctx = replace(self.owner_ctx, project_id=project)
+            with self.subTest(project=project), self.db.read() as uow:
+                self.assertCountEqual([item for item in listed.candidates(ctx, uow) if item['type'] in ('task', 'agent')], [task, agent])
+                self.assertEqual(list(listed.candidates(ctx, uow, 'agent')), [agent])
 
 
 @unittest.skipUnless(SERVICE, 'Starlette is not installed')

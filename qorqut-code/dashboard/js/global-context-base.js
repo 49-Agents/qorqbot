@@ -75,11 +75,11 @@ function renderGlobalContextObject(host) {
   const route = location.hash, encoded = location.hash.split('/')[4] || '';
   let ref;
   try { ref = decodeURIComponent(encoded); }
-  catch (_) { return globalContextBaseRouteError(host, 'Unavailable'); }
+  catch (_) { return globalContextBaseRouteError(host); }
   pubMountObject(host, {kind: 'root'}, ref, globalContextNav(route));
 }
 
-function globalContextBaseRouteError(host, message) {
-  host.innerHTML = `<section class="global-context-base"><div class="empty global-context-route-error" role="alert">${esc(message)}</div><button type="button" class="bt">Back to Graph</button></section>`;
+function globalContextBaseRouteError(host) {
+  host.innerHTML = `<section class="global-context-base"><div class="empty global-context-route-error" role="alert">Unavailable</div><button type="button" class="bt">Back to Graph</button></section>`;
   host.querySelector('button').onclick = () => { routeTo(globalContextBaseRoute('graph')); };
 }

@@ -18,12 +18,7 @@ from qorqut_system import processes as _processes
 
 SHELLS = frozenset({'bash','zsh','sh','fish'})
 DEV_ROLE = 'dev'
-# The fixed launcher of Dev and of a global worker per trusted profile runtime: the normal configured client, no arguments.
-# Terminals run Claude Code only (the installation's mode never offers Codex here).
-LAUNCH_CLIENTS = {'claude-code':'claude'}
 CLIENT_PROCESSES = {'claude':frozenset({'claude','claude.exe'})}
-# A profile's runtime names the client its terminal must be running for owner input.
-RUNTIME_CLIENTS = {'claude-code':'claude'}
 CLIENT_NAMES = {'claude':'Claude Code'}
 NATIVE_ONLY = 'Terminal control currently requires native host execution'
 CLAUDE_ONLY = 'Only Claude Code agents can run in terminals.'
@@ -41,36 +36,6 @@ def _holds_role(row, role_id):
     value = row.get('profile_json') if isinstance(row, dict) else None
     data = json.loads(value) if isinstance(value, str) else value
     return data if isinstance(data, dict) and (data.get('role') or {}).get('id') == role_id else None
-
-
-def _launch_client(row, role_id):
-    """The launcher from a trusted profile runtime when the profile holds ``role_id``; None for every other role."""
-    data = _holds_role(row, role_id)
-    if data is None:
-        return None
-    client = LAUNCH_CLIENTS.get(data.get('runtime'))
-    if client is None:
-        raise DomainError('unsupported_runtime', CLAUDE_ONLY)
-    return client
-
-
-def dev_client(row):
-    """Dev's launcher from its trusted profile runtime; None for every other role."""
-    return _launch_client(row, DEV_ROLE)
-
-
-def runtime_client(row):
-    """The client (``claude``) a registered profile's runtime runs; None when it is not Claude Code."""
-    value = row.get('profile_json') if isinstance(row, dict) else None
-    data = json.loads(value) if isinstance(value, str) else value
-    return RUNTIME_CLIENTS.get(data.get('runtime')) if isinstance(data, dict) else None
-
-
-def agent_client(row):
-    """The client a registered agent's trusted profile runtime runs, for every role: Dev and a global worker per their own
-    launcher rules, every other agent (Ordubashy and the rest) by its profile runtime. None when the profile names no supported
-    runtime; the caller refuses then."""
-    return dev_client(row) or runtime_client(row)
 
 
 class OwnerInputDeferred(Exception):

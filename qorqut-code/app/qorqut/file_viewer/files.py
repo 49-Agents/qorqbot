@@ -149,18 +149,9 @@ class OpenedFile:
             self.close()
 
     def chunks(self):
-        """The file as it was when opened: at most its opened size, read from the opened descriptor."""
-        self.stream.seek(0)
-        remaining = self.size
-        try:
-            while remaining > 0:
-                chunk = self.stream.read(min(CHUNK, remaining))
-                if not chunk:
-                    return  # The file shrank; the short body tells the client the download is incomplete.
-                remaining -= len(chunk)
-                yield chunk
-        finally:
-            self.close()
+        """The file as it was when opened: at most its opened size. The body of a file that shrank is short, which tells the
+        client that the download is incomplete."""
+        return self.chunks_range(0, self.size)
 
     def close(self):
         self.stream.close()

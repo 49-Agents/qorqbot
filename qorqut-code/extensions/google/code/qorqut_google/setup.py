@@ -94,23 +94,25 @@ class Setup:
     def connection(self) -> dict | None:
         """The public connection record plus ``account_id``, or None while Google is not connected (also when the saved
         file cannot be used: the tools then say not connected, and ``status`` says needs attention)."""
+        record = self._record()
+        return store.public(record) if record is not None else None
+
+    def _record(self) -> dict | None:
         try:
-            record = store.load(self.folder)
+            return store.load(self.folder)
         except DomainError:
             return None
-        return store.public(record) if record is not None else None
 
     def accounts(self) -> tuple:
         """The Gmail account for the email engine: asked after every engine start."""
-        try:
-            record = store.load(self.folder)
-        except DomainError:
-            return ()
-        if record is None:
-            return ()
-        return ({"kind": "gmail", "account_id": store.account_id(record["email"]), "address": record["email"],
-                 "client_id": record["client_id"], "client_secret": record["client_secret"],
-                 "refresh_token": record["refresh_token"]},)
+        record = self._record()
+        return (self._engine_account(record),) if record is not None else ()
+
+    @staticmethod
+    def _engine_account(record) -> dict:
+        return {"kind": "gmail", "account_id": store.account_id(record["email"]), "address": record["email"],
+                "client_id": record["client_id"], "client_secret": record["client_secret"],
+                "refresh_token": record["refresh_token"]}
 
     def _live_pending(self):
         """The pending connect that has not expired, or None; an expired or unusable one is removed."""
@@ -212,15 +214,18 @@ class Setup:
                 "needs_attention": text.NEEDS_ATTENTION}.get(view["state"])
 
     # -- the approval ------------------------------------------------------------------------------------------------------------
+    def _require_unconnected(self):
+        try:
+            connected = store.load(self.folder) is not None
+        except DomainError:
+            connected = True
+        if connected:
+            raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+
     def require_startable(self):
         """Raise unless a new approval makes sense: nothing connected and no unused approval."""
         with self.lock:
-            try:
-                connected = store.load(self.folder) is not None
-            except DomainError:
-                connected = True
-            if connected:
-                raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+            self._require_unconnected()
             if self._approval() is not None:
                 raise DomainError("invalid_transition", text.ALREADY_APPROVED)
 
@@ -242,12 +247,7 @@ class Setup:
         with self.lock:
             if self.stopping.is_set():
                 raise DomainError("operation_unavailable", "Qorqbot is stopping. Try again in a moment.", retryable=True)
-            try:
-                connected = store.load(self.folder) is not None
-            except DomainError:
-                connected = True
-            if connected:
-                raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+            self._require_unconnected()
             approval = self._approval()
             if approval is None or approval["agent_id"] != agent_id:
                 raise DomainError("forbidden", text.NOT_APPROVED)
@@ -343,20 +343,18 @@ class Setup:
     def _after_save(self, record) -> dict:
         """Every step after the key is saved is idempotent and best effort: a failed one is named in the answer and retried by
         the next ``status`` (the grant) or the next engine start (the account hand-over)."""
-        note, account = text.CONNECTED_NOTE, store.account_id(record["email"])
+        note, account = text.CONNECTED_NOTE, self._engine_account(record)
         try:
-            self.engine().put_account({"kind": "gmail", "account_id": account, "address": record["email"],
-                                       "client_id": record["client_id"], "client_secret": record["client_secret"],
-                                       "refresh_token": record["refresh_token"]})
+            self.engine().put_account(account)
         except DomainError as problem:
             LOG.info("The Google account was not handed to the mail engine yet (%s)", problem.code)
             note += text.ENGINE_LATER
         agent_id = record["agent_id"]
         self._steps(("The Google program worker was not registered yet", lambda: self.host.register_worker(reactivate=True)),
-                    *self._grants(agent_id))
+                    self._grant_step(agent_id))
         self._refreshed()          # ready now: its tools reach the agents that hold the grant
         try:
-            self.host.restart(agent_id, text.CONNECTED_NOTICE, "google-connected:" + account)
+            self.host.restart(agent_id, text.CONNECTED_NOTICE, "google-connected:" + account["account_id"])
         except Exception as problem:  # noqa: BLE001 - the session picks Gmail up whenever it next opens
             LOG.info("Ordubashy's session was not restarted after Google was connected (%s)",
                      getattr(problem, "code", type(problem).__name__))
@@ -381,18 +379,12 @@ class Setup:
             return
         if record is not None and record["agent_id"] == agent_id:
             self._steps(("The Google program worker was not registered yet", lambda: self.host.register_worker()),
-                        *self._grants(agent_id))
+                        self._grant_step(agent_id))
 
-    def _holders(self, agent_id) -> tuple:
-        """The agents Gmail access is given to and taken back from: the bound Ordubashy only. A session gets the Google
-        toolkit through the switches written when it starts, never through an automatic grant."""
-        return (agent_id,)
-
-    def _grants(self, agent_id) -> tuple:
-        """One grant step for each holder, so a grant that fails stops no other and the next ``status`` makes it again."""
-        return tuple(("The Google access grant was not made yet",
-                      lambda holder=holder: self.host.grant(holder, GRANTS))
-                     for holder in self._holders(agent_id))
+    def _grant_step(self, agent_id) -> tuple:
+        """Gmail access goes to the bound Ordubashy only. A session gets the Google toolkit through the switches written
+        when it starts, never through an automatic grant. A grant that fails is made again by the next ``status``."""
+        return "The Google access grant was not made yet", lambda: self.host.grant(agent_id, GRANTS)
 
     # -- disconnect ----------------------------------------------------------------------------------------------------------------
     def disconnect(self, *, refresh=True) -> dict:
@@ -422,8 +414,7 @@ class Setup:
             self.failure = None
             if record is not None:
                 # Gmail access goes with the connection: the capability on the Ordubashy it was bound to (the Calendar one is core and may have been given apart) and the program's worker.
-                self._steps(*(("The Google access was not taken back", lambda holder=holder: self.host.revoke(holder, (GRANTS[0],)))
-                              for holder in self._holders(record["agent_id"])),
+                self._steps(("The Google access was not taken back", lambda: self.host.revoke(record["agent_id"], (GRANTS[0],))),
                             ("The Google program worker was not set inactive", lambda: self.host.retire_worker()))
             view = self._status()
         if refresh:
@@ -495,57 +486,38 @@ class RuntimeHost:
             self.gmail.retire_worker()
 
     def grant(self, agent_id, capabilities) -> bool:
-        """The owner's grant of ``capabilities`` on the profile of ``agent_id``: ``agents_update`` of the profile's scope,
-        made as the installation owner. Capabilities already there are left as they are; whether anything was written."""
-        from qorqut.agents.models import GLOBAL_CAPABILITIES
-        from qorqut.management.identity import installation_owner
-        from qorqut_operations.contracts import InvocationContext, InvocationOptions, Principal
-        extension = frozenset(getattr(self.runtime.registry, "extension_global_capabilities", ()))
-        allowed = GLOBAL_CAPABILITIES | extension
-        with self.runtime.database.read() as uow:
-            owner = installation_owner(uow)
-            row = uow.connection.execute("SELECT revision, profile_json FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
-        if row is None:
-            raise DomainError("not_found", "The agent's profile was not found")
-        held = [name for name in json.loads(row["profile_json"]).get("scope", {}).get("global_capabilities", ()) if name in allowed]
-        missing = [name for name in capabilities if name in allowed and name not in held]
-        if not missing:
-            return False
-        revision = row["revision"]
-        result = self.runtime.application.invoke(
-            InvocationContext(Principal(owner, "human"), global_capabilities=allowed, source="dashboard"),
-            "agents_update", {"agent_id": agent_id, "changes": {"scope": {"kind": "ecosystem",
-                                                                          "global_capabilities": sorted({*held, *missing})}}},
-            InvocationOptions(expected_revision=revision, idempotency_key=f"google-setup-grant-{agent_id}-{revision}"))
-        if result.status != "ok":
-            raise DomainError("operation_unavailable", "The Google access grant was not saved")
-        return True
+        """Give the profile of ``agent_id`` the ``capabilities`` it does not hold yet; whether anything was written."""
+        return self._change_capabilities(agent_id, lambda held, allowed: held | (allowed & set(capabilities)), "grant",
+                                         "The Google access grant was not saved")
 
     def revoke(self, agent_id, capabilities) -> bool:
-        """The owner's taking back of ``capabilities`` from the profile of ``agent_id``: ``agents_update`` of the profile's
-        scope, made as the installation owner. Capabilities the profile does not hold are ignored; whether anything was
-        written."""
+        """Take back the ``capabilities`` the profile of ``agent_id`` holds; whether anything was written."""
+        return self._change_capabilities(agent_id, lambda held, allowed: held - set(capabilities), "revoke",
+                                         "The Google access was not taken back")
+
+    def _change_capabilities(self, agent_id, change, action, refused) -> bool:
+        """``agents_update`` of the profile's scope, made as the installation owner, when ``change`` gives other capabilities
+        than the profile holds."""
         from qorqut.agents.models import GLOBAL_CAPABILITIES
         from qorqut.management.identity import installation_owner
         from qorqut_operations.contracts import InvocationContext, InvocationOptions, Principal
-        extension = frozenset(getattr(self.runtime.registry, "extension_global_capabilities", ()))
-        allowed = GLOBAL_CAPABILITIES | extension
+        allowed = GLOBAL_CAPABILITIES | frozenset(getattr(self.runtime.registry, "extension_global_capabilities", ()))
         with self.runtime.database.read() as uow:
             owner = installation_owner(uow)
             row = uow.connection.execute("SELECT revision, profile_json FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
         if row is None:
             raise DomainError("not_found", "The agent's profile was not found")
-        held = [name for name in json.loads(row["profile_json"]).get("scope", {}).get("global_capabilities", ()) if name in allowed]
-        kept = [name for name in held if name not in capabilities]
-        if len(kept) == len(held):
+        held = allowed & set(json.loads(row["profile_json"]).get("scope", {}).get("global_capabilities", ()))
+        wanted = change(held, allowed)
+        if wanted == held:
             return False
         revision = row["revision"]
         result = self.runtime.application.invoke(
             InvocationContext(Principal(owner, "human"), global_capabilities=allowed, source="dashboard"),
-            "agents_update", {"agent_id": agent_id, "changes": {"scope": {"kind": "ecosystem", "global_capabilities": sorted(kept)}}},
-            InvocationOptions(expected_revision=revision, idempotency_key=f"google-setup-revoke-{agent_id}-{revision}"))
+            "agents_update", {"agent_id": agent_id, "changes": {"scope": {"kind": "ecosystem", "global_capabilities": sorted(wanted)}}},
+            InvocationOptions(expected_revision=revision, idempotency_key=f"google-setup-{action}-{agent_id}-{revision}"))
         if result.status != "ok":
-            raise DomainError("operation_unavailable", "The Google access was not taken back")
+            raise DomainError("operation_unavailable", refused)
         return True
 
     def restart(self, agent_id, notice, key):

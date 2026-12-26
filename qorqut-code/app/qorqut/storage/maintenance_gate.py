@@ -30,13 +30,11 @@ import sys
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError, utc_now
-from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.storage.recovery_gate import DatabaseMaintenanceGate, RECOVERY_MESSAGE
 from qorqut_system import locks as file_locks, private_files
 from qorqut_system.errors import PrivateFileError
 
-from qorqut.instance_paths import InstancePaths
 from qorqut.service.ownership import InstanceOwnership
 
 from . import backup_notices, backup_place

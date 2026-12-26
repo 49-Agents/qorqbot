@@ -2,7 +2,7 @@
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from qorqut_operations import local_time
 from qorqut_operations.application import OperationDescriptor

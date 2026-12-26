@@ -9,7 +9,7 @@ They read only the five shared learning tables; no removed issue or engine table
 import base64
 import json
 
-from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id, plain
+from qorqut_operations.contracts import DomainError, canonical_bytes, new_id, plain
 from qorqut_operations.application.plans import page
 
 # The stored state vocabulary, including the states only historical procedural rows still carry.
@@ -20,9 +20,6 @@ AGENDA_RESPONSE_BYTES = 48000
 AGENDA_MAX_CANDIDATES = 20000
 RECENT_WORK_REASONING = 20
 
-# A chunk of one serialized response page; the client concatenates the chunks in order.
-CONTENT_CHUNK_CHARS = 6000
-
 
 def history_snapshot(item):
     return {key: plain(item.get(key)) for key in (
@@ -30,14 +27,13 @@ def history_snapshot(item):
         "reconciled_into", "reconciliations", "reconciliation_reviewed", "superseded_by", "supersession")}
 
 
-def record_history(builder, candidate_id, before, after, work_reasoning=None):
-    """Append one audit record. ``work_reasoning`` is preserved for the historical records that carry it; no retained
-    mutator writes a new work action, and the existing field stays in its own JSON."""
+def record_history(builder, candidate_id, before, after):
+    """Append one audit record. No mutator writes a new work action; the historical records keep theirs in their JSON."""
     identity = new_id()
     builder.record("learning_history", identity, None, {
         "id": identity, "candidate_id": candidate_id, "event": builder.operation,
         "actor_id": builder.ctx.principal_id, "before_json": history_snapshot(before),
-        "after_json": {**history_snapshot(after), **({"work_reasoning": work_reasoning} if work_reasoning else {})},
+        "after_json": history_snapshot(after),
         "created_at": builder.at,
     })
 
@@ -46,22 +42,6 @@ def content_cursor(binding, offset):
     """One position in a serialized response page; the binding proves it belongs to that exact page."""
     return base64.urlsafe_b64encode(canonical_bytes(
         {"kind": "content", "version": 2, "binding": binding, "offset": offset})).decode("ascii")
-
-
-def compact_history_event(event):
-    """A history row with oversized snapshots replaced by an explicit preview, hash and truncation marker.
-
-    Full snapshots stay in the append-only audit. The owner's reasoning is exact text, bounded at its own documented
-    limit, and is never abbreviated.
-    """
-    value = plain(event)
-    for side in ("before_json", "after_json"):
-        snapshot = value[side]
-        for key, content in list(snapshot.items()):
-            if key != "work_reasoning" and len(canonical_bytes(content)) > 2000:
-                snapshot[key] = {"preview": canonical_bytes(content)[:1500].decode("utf-8", errors="ignore"),
-                                 "truncated": True, "hash": canonical_hash(content)}
-    return value
 
 
 def _history_query(uow, project_id, candidate_id, *, columns="*", limit=None, where=""):
@@ -74,13 +54,14 @@ def _history_query(uow, project_id, candidate_id, *, columns="*", limit=None, wh
     return uow.connection.execute(statement, parameters).fetchall()
 
 
-def work_reasoning_of(uow, project_id, candidate_id, limit=RECENT_WORK_REASONING):
+def work_reasoning_of(uow, project_id, candidate_id):
     """The owner's reasoning recorded with each historical work action on one item, newest first."""
     found = _history_query(uow, project_id, candidate_id,
                            columns="id, created_at, json_extract(after_json, '$.work_reasoning') AS reasoning",
-                           where="json_extract(after_json, '$.work_reasoning') IS NOT NULL", limit=limit + 1)
+                           where="json_extract(after_json, '$.work_reasoning') IS NOT NULL",
+                           limit=RECENT_WORK_REASONING + 1)
     return [{**json.loads(raw["reasoning"]), "history_id": raw["id"], "at": raw["created_at"]}
-            for raw in found[:limit]], len(found) <= limit
+            for raw in found[:RECENT_WORK_REASONING]], len(found) <= RECENT_WORK_REASONING
 
 
 def feedback_source(uow, project_id, candidate_id, note):

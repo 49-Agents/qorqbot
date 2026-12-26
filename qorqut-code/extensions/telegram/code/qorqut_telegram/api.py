@@ -34,7 +34,6 @@ from .config import Secret
 LOGGER = logging.getLogger(__name__)
 ALLOWED_UPDATES = ("message", "message_reaction", "callback_query")
 MAX_LONG_POLL_SECONDS = 25
-MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 # Telegram allows bots to download files of at most 20 MiB.
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
@@ -73,10 +72,6 @@ class TelegramApiError(Exception):
         return self.kind in ("timeout", "uncertain")
 
     @property
-    def retryable_before_send(self):
-        return self.kind in ("unreachable", "rate_limited")
-
-    @property
     def message_missing(self):
         text = self.description.lower()
         return self.kind == "refused" and ("message to delete not found" in text or "message not found" in text
@@ -101,9 +96,6 @@ class BotApi:
                      disable_notification=False):
         raise NotImplementedError
 
-    def send_document(self, chat_id, filename, data, caption=None, message_thread_id=None, reply_to_message_id=None):
-        raise NotImplementedError
-
     def send_document_stream(self, chat_id, filename, stream, size, caption=None, message_thread_id=None,
                              reply_to_message_id=None, content_type=None):
         raise NotImplementedError
@@ -116,19 +108,6 @@ class BotApi:
     def edit_message_reply_markup(self, chat_id, message_id, reply_markup): raise NotImplementedError
     def answer_callback_query(self, callback_query_id, text=None): raise NotImplementedError
     def delete_message(self, chat_id, message_id): raise NotImplementedError
-
-
-def _multipart(fields, files):
-    boundary = uuid.uuid4().hex
-    body = bytearray()
-    for name, value in fields.items():
-        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n').encode()
-    for name, (filename, data) in files.items():
-        safe = filename.replace('"', "").replace("\r", "").replace("\n", "")
-        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{safe}"\r\n'
-                 "Content-Type: application/octet-stream\r\n\r\n").encode() + data + b"\r\n"
-    body += f"--{boundary}--\r\n".encode()
-    return f"multipart/form-data; boundary={boundary}", bytes(body)
 
 
 def _interpret(status, payload):
@@ -395,7 +374,7 @@ class HttpBotApi(BotApi):
             except (OSError, AttributeError):
                 pass
 
-    def call(self, method, params=None, *, files=None, read_timeout=None):
+    def call(self, method, params=None, *, read_timeout=None):
         connection = self._connect()
         polling = method == "getUpdates"
         if polling:
@@ -403,14 +382,10 @@ class HttpBotApi(BotApi):
                 self._polling.add(connection)
         try:
             path = f"/bot{self._token.reveal()}/{method}"
-            if files:
-                content_type, body = _multipart({k: (json.dumps(v) if not isinstance(v, str) else v)
-                                                 for k, v in (params or {}).items()}, files)
-            else:
-                content_type, body = "application/json", json.dumps(params or {}, ensure_ascii=False).encode()
+            body = json.dumps(params or {}, ensure_ascii=False).encode()
             connection.sock.settimeout(read_timeout or self.read_timeout)
             try:
-                connection.request("POST", path, body=body, headers={"Content-Type": content_type,
+                connection.request("POST", path, body=body, headers={"Content-Type": "application/json",
                                                                      "Content-Length": str(len(body))})
                 response = connection.getresponse()
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
@@ -517,18 +492,6 @@ class HttpBotApi(BotApi):
         if reply_markup is not None:
             params["reply_markup"] = reply_markup
         return self.call("sendMessage", params)
-
-    def send_document(self, chat_id, filename, data, caption=None, message_thread_id=None, reply_to_message_id=None):
-        if len(data) > MAX_DOCUMENT_BYTES:
-            raise TelegramApiError("refused", "The document exceeds Telegram's 50 MB bot upload limit", error_code=413)
-        params = {"chat_id": str(chat_id)}
-        if message_thread_id is not None:
-            params["message_thread_id"] = str(message_thread_id)
-        if caption:
-            params["caption"] = caption
-        if reply_to_message_id is not None:
-            params["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
-        return self.call("sendDocument", params, files={"document": (filename, data)})
 
     def send_document_stream(self, chat_id, filename, stream, size, caption=None, message_thread_id=None,
                              reply_to_message_id=None, content_type=None):

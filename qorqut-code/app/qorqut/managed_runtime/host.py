@@ -530,15 +530,6 @@ class ManagedHost:
         except OSError:
             pass
 
-    def _set_state(self, value: str):
-        with self._lock:
-            if self.phase_state == value:
-                return
-            self.phase_state = value
-            self.events.append("host_state", {"state": value})
-            self._cond.notify_all()
-        self._publish()
-
     def _write_managed_host_file(self, identity):
         """``<workspace>/.qorqut/managed-host.json``: what the hook side needs to accept a headless claude whose ancestor is
         this host."""
@@ -809,14 +800,11 @@ class ManagedHost:
         self._touch()
 
     def _event_question(self, event):
-        self._add_pending(event, "question")
-
-    def _add_pending(self, event, kind):
         request_id = event.get("request_id")
         if not isinstance(request_id, str) or len(self.pending) >= MAX_PENDING:
             return
         item = {key: value for key, value in event.items() if key != "type"}
-        item.update(kind=kind, tool=item.get("tool") or ("AskUserQuestion" if kind == "question" else None))
+        item.update(kind="question", tool=item.get("tool") or "AskUserQuestion")
         item["request_id"] = request_id
         item.setdefault("input_truncated", False)
         item.setdefault("decision_reason", None)

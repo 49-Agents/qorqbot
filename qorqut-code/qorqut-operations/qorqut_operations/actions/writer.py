@@ -22,11 +22,6 @@ SOURCE_TYPE = "actions"
 EVENT_TYPES = {"add": "created", "edit": "updated", "remove": "withdrawn"}
 
 
-def labels_of(values) -> list[str]:
-    """Tags as the shared catalog stores them (each label once, by normalized key)."""
-    return distinct_labels(values)
-
-
 def _revision_row(builder, action_id, revision, operation, state, *, storage, performer, provenance):
     values = {"project_id": storage, "action_id": action_id, "revision": revision, "operation": operation,
               "snapshot_json": state, "recorded_by": builder.ctx.principal_id, "performed_by": performer,
@@ -54,8 +49,7 @@ def new_action(builder, uow, *, text, category, projects, occurrence, origin, re
         # A project-stored action links only its own project; Global-stored links are Global membership records.
         builder.record("action_projects", link, None, {**link, "created_at": builder.at},
                        project_id=storage if storage == project_id else None, operation_name=operation_name, label=project_id)
-    labels = labels_of(tags)
-    planned = plan_item_tags(builder, uow, "action", identity, storage, labels, created=True)
+    planned = plan_item_tags(builder, uow, "action", identity, storage, distinct_labels(tags), created=True)
     state = models.snapshot(values, projects=projects, tags=planned["tags"], operation="add")
     _revision_row(builder, identity, 1, "add", state, storage=storage, performer=values["performed_by"], provenance=provenance or {})
     return {**values, "revision": 1}
@@ -69,7 +63,7 @@ def change_action(builder, uow, before: dict, *, operation, changes: dict, proje
     current_links = links(uow, identity)
     current_labels = item_labels(uow, storage, "action", before["id"])
     after_links = current_links if projects is None else list(projects)
-    after_labels = current_labels if tags is None else labels_of(tags)
+    after_labels = current_labels if tags is None else distinct_labels(tags)
     row = {**before, **changes}
     if operation == "edit":
         if "action_text" in changes:
@@ -124,4 +118,4 @@ def settle(ctx, plan, uow, *, on_revision) -> list[dict]:
     return settled
 
 
-__all__ = ["EVENT_TYPES", "SOURCE_TYPE", "change_action", "labels_of", "new_action", "settle"]
+__all__ = ["EVENT_TYPES", "SOURCE_TYPE", "change_action", "new_action", "settle"]

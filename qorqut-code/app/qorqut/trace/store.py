@@ -100,7 +100,6 @@ _NUMERIC = re.compile(r"^[+-]?\d+(\.\d+)?$")
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,254}")
 _TABLE_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
-_TABLES = ("events", "event_agents", "events_text", "index_state")
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS events (
   id              TEXT PRIMARY KEY,
@@ -149,7 +148,7 @@ def open_trace(instance_root, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         if not path.is_file():
             raise TraceUnavailable("The Trace has not been built yet")
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             conn.close()
@@ -346,33 +345,32 @@ def set_position(conn: sqlite3.Connection, producer: str, source: str, position,
                      (producer, source, str(position), now_ts()))
 
 
+def _delete_events(conn: sqlite3.Connection, where: str, params: tuple) -> int:
+    ids = [row[0] for row in conn.execute(f"SELECT id FROM events WHERE {where}", params)]
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        conn.execute(f"DELETE FROM event_agents WHERE event_id IN ({','.join('?' * len(chunk))})", chunk)
+        conn.executemany("DELETE FROM events_text WHERE rowid=?", [(fts_rowid(item),) for item in chunk])
+    conn.execute(f"DELETE FROM events WHERE {where}", params)
+    return len(ids)
+
+
 def delete_conversation(conn: sqlite3.Connection, producer: str, conversation_id: str, *, commit: bool = True) -> int:
     """Forget what one conversation produced: its events, their agents and search text, and its position rows
     (``archive:<provider>/<conversation>``)."""
     with _write(conn, commit):
-        ids = [row[0] for row in conn.execute("SELECT id FROM events WHERE producer=? AND conversation_id=?",
-                                                (producer, conversation_id))]
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
-            conn.execute(f"DELETE FROM event_agents WHERE event_id IN ({','.join('?' * len(chunk))})", chunk)
-            conn.executemany("DELETE FROM events_text WHERE rowid=?", [(fts_rowid(item),) for item in chunk])
-        conn.execute("DELETE FROM events WHERE producer=? AND conversation_id=?", (producer, conversation_id))
+        count = _delete_events(conn, "producer=? AND conversation_id=?", (producer, conversation_id))
         conn.executemany("DELETE FROM index_state WHERE producer=? AND source=?",
                          [(producer, f"archive:{provider}/{conversation_id}") for provider in ("claude", "codex")])
-    return len(ids)
+    return count
 
 
 def delete_producer(conn: sqlite3.Connection, producer: str, *, commit: bool = True) -> int:
     """Forget everything one producer wrote: its events, their agents and search text, and its positions."""
     with _write(conn, commit):
-        ids = [row[0] for row in conn.execute("SELECT id FROM events WHERE producer=?", (producer,))]
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
-            conn.execute(f"DELETE FROM event_agents WHERE event_id IN ({','.join('?' * len(chunk))})", chunk)
-            conn.executemany("DELETE FROM events_text WHERE rowid=?", [(fts_rowid(item),) for item in chunk])
-        conn.execute("DELETE FROM events WHERE producer=?", (producer,))
+        count = _delete_events(conn, "producer=?", (producer,))
         conn.execute("DELETE FROM index_state WHERE producer=?", (producer,))
-    return len(ids)
+    return count
 
 
 # ----- sources and bodies ---------------------------------------------------------------------------------------------------
@@ -397,18 +395,14 @@ def parse_source(source: str) -> tuple:
     raise ValueError(f"not a Trace source: {source!r}")
 
 
-def _encode_component(value: str) -> str:
-    from qorqut.native_archive._types import encode_component
-    return encode_component(value)
-
-
 def archive_folder(instance_root, provider: str, conversation_id: str, *, agent_id: str | None = None) -> Path | None:
     """The archive folder of one conversation (``…/transcripts/<provider>/<conversation>/``), or ``None``.
 
     The folder of an agent is named by its id, or by a fixed name for the few global agents that keep one
     (``config/global-agent-workspaces.json``); every agent folder is searched, since a conversation id is unique."""
+    from qorqut.native_archive._types import encode_component
     root = Path(instance_root)
-    encoded = _encode_component(conversation_id)
+    encoded = encode_component(conversation_id)
     agents = root / "operations" / "agents"
     names: list[str] = []
     if agent_id:
@@ -503,7 +497,7 @@ def _read_row(instance_root, table: str, row_id: str) -> dict | None:
     if not path.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
     except sqlite3.Error:
         return None
     conn.row_factory = sqlite3.Row

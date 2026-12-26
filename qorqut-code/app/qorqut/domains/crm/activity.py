@@ -46,7 +46,6 @@ WINDOW = 100
 DISCOVERY_BATCH = 200
 CURSOR_VERSION = 1
 ROLES = ("concerns", "related_to")
-SOURCE_KINDS = ("task", "signoff", "action", "material")
 NOTE_KINDS = ("task", "signoff", "material")
 
 

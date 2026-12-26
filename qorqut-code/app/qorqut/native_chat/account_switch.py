@@ -37,11 +37,11 @@ MOVED = ('<qorqut-account-notice>\nThis is a new conversation: the earlier one s
          'Carry on with your work from your tasks and records. This notice needs no other reply.\n</qorqut-account-notice>')
 
 
-def restart_session(chat, profile, text, key, after) -> bool:
-    """Close the agent's session and open it again (``SessionOpener.restart``), sending ``text`` when given; whether it came
-    back. A failure is logged as a session not restarted ``after`` what happened, and stops nothing else."""
+def restart_session(chat, profile, key, after) -> bool:
+    """Close the agent's session and open it again (``SessionOpener.restart``); whether it came back. A
+    failure is logged as a session not restarted ``after`` what happened, and stops nothing else."""
     try:
-        chat.opener.restart(profile, text, key)
+        chat.opener.restart(profile, None, key)
     except DomainError:
         LOG.info("The session of %s was not restarted after %s", profile["agent_id"], after, exc_info=True)
         return False
@@ -103,7 +103,7 @@ class AccountSwitch:
 
         def one(item):
             profile, kind = item
-            if not restart_session(self.chat, profile, None, f"account:{provider}:{key}", "the sign-in"):
+            if not restart_session(self.chat, profile, f"account:{provider}:{key}", "the sign-in"):
                 return "failed"
             return "continued" if kind in PROBLEM_KINDS else "restarted"
 

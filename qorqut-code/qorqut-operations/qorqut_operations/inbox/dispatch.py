@@ -100,7 +100,7 @@ class BroadcastDispatch:
                     self._finish(uow, delivery, 'denied', _stamp(self.clock()), detail='Cancelled before delivery')
                     continue
                 try:
-                    ctx = self._delivery_context(payload, delivery, uow)
+                    self._delivery_context(payload, delivery, uow)
                 except DomainError as exc:
                     self._finish(uow, delivery, 'denied', _stamp(self.clock()), detail=exc.message)
                     continue

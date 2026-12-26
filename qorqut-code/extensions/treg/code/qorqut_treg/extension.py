@@ -26,7 +26,6 @@ from qorqut.extension_contract import SetupField
 from qorqut.extension_setup import KeySetup
 from qorqut.extensions import Extension
 
-from . import config as settings
 from . import operations
 from .client import TregClient
 

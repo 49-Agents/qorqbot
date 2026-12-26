@@ -137,7 +137,9 @@ class AgenticInboxBridge:
             raise DomainError("validation_error", "Agentic inbox limit must be an integer from 1 to 1000")
         instance_id, cursor, bound = self._cursor(uow)
         # Check the persisted cursor against the feed before any host write,
-        # including when the recipient is unavailable.
+        # including when the recipient is unavailable: a restored or foreign feed
+        # must fail before draining can append events that happen to fill the
+        # missing sequence numbers.
         batch = self._changes_after(cursor, limit=min(100, limit))
         recipient_id = recipient(uow.connection)
         if not bound:
@@ -273,9 +275,6 @@ def attach_agentic_inbox(runtime, layer, inbox):
         connection.execute("SAVEPOINT agentic_inbox_drain")
         started = time.monotonic()
         try:
-            # A restored/foreign feed must fail before draining can append events
-            # that happen to fill the missing sequence numbers.
-            bridge.status(uow)
             result = bridge.reconcile(uow)
         except Exception as error:
             connection.execute("ROLLBACK TO SAVEPOINT agentic_inbox_drain")

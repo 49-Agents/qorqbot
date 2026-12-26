@@ -1,14 +1,5 @@
 /* Focus rows (compact, like the Tasks table) and in-pane source navigation. */
 .agpad .agfocus h2{font-size:12px;margin:8px 0;font-weight:500}
-.agfocus-framing{display:grid;gap:8px;margin:9px 0}
-.agfocus-framing section{border-left:2px solid var(--line-2);padding-left:8px}
-.agfocus-framing section[data-framing=requested_response]{border-left-color:var(--warn)}
-.agfocus-framing p{font-size:11px;margin:0}
-.agfocus-framing:not(:has(section:not([hidden]))){display:none}
-/* Attention: the focused record is an ordinary header block separated by one quiet divider, not a left-bordered framing list. */
-.agfocus-related{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.agfocus .agfocus-related button{display:inline-flex;margin:0;max-width:100%;white-space:normal;text-align:left}
-.agfocus .agfocus-context{margin-top:8px;font-size:10px}
 .agfocus-conversation{cursor:default}
 .agfocus-reference-frame{display:block;width:100%;height:calc(100vh - 210px);min-height:350px;box-sizing:border-box;border:1px solid var(--line-2);border-radius:var(--r-sm);background:var(--surface)}
 .agfocus-desktop-frame{width:100%;height:auto;min-height:0;max-width:100%;margin-inline:auto}
@@ -54,28 +45,8 @@
 
 /* Row: status, scope, title, drag/details/snooze controls. Tasks rhythm comes from .trow
    (css/tasks.css) and the shared column classes; only Focus-specific sizing is here. */
-.agfocus-items{display:flex;flex-direction:column;min-width:0;container:agfocus-rows/inline-size}
 .agfocus-card{margin:0;padding:0;border:0;border-radius:14px;background:none;min-width:0}
 .agfocus-card:focus-visible{outline:0}
-.agfocus-card:focus-visible > .agfocus-row{outline:2px solid var(--fg-2);outline-offset:-2px}
-.agfocus-row{padding-top:0;padding-bottom:0;min-height:32px;display:grid;grid-template-columns:16px 30px clamp(70px,22%,132px) minmax(0,1fr) auto;gap:8px;min-width:0;user-select:none;touch-action:pan-y}
-.agfocus-card:not(.agfocus-collapsed) > .agfocus-row{background:rgba(255,255,255,.03)}
-.agfocus-row .task-project-column{flex:0 0 clamp(76px,22%,132px);width:auto}
-.agfocus-row .agfocus-scope{min-width:0}
-.agfocus-scope-chip{display:inline-flex;align-items:center;min-height:19px;padding:1px 7px;border:1px solid color-mix(in srgb,var(--fg-2) 30%,transparent);border-radius:8px;background:color-mix(in srgb,var(--fg-2) 10%,transparent);color:var(--fg-2);font-size:8px;line-height:1.3}
-.agfocus-global-chip{padding:3px 6px}
-.agfocus-row .agfocus-scope-chip:not(.agfocus-global-chip){display:block;max-width:100%;box-sizing:border-box;min-height:0;padding:1px 7px;line-height:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.agfocus-row .task-headline{display:flex;align-items:center;gap:4px;min-width:0}
-.agfocus-row .ttl{flex:1;min-width:0;font-size:12.6px}
-.agfocus-marker{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px}
-.agfocus-marker .sdot{width:12px;height:12px}
-/* app.css styles every .agfocus button as a pill; the shared Tasks ball opts back out. */
-.agfocus .agfocus-row .agfocus-task-state,.agfocus .agfocus-row .agfocus-task-state:hover{margin:0;min-height:0;border:0;background:none}
-.agfocus-flag{flex:0 1 auto;min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:10px}
-.agfocus .agfocus-row .ttl{white-space:nowrap;margin:0}
-.agfocus-card:not(.agfocus-collapsed) > .agfocus-row .ttl{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding:2px 0}
-.agfocus .agfocus-actions{display:flex;align-items:center;justify-content:flex-end;gap:3px;flex:none;margin:0 0 0 auto}
-.agfocus .agfocus-row .agfocus-actions button{display:inline-flex;align-items:center;justify-content:center;margin:0;width:24px;height:24px;min-height:24px;padding:3px;border:0;background:transparent;font-size:9px}
 
 /* One selected record fills the board below the persistent control row; the items list stays mounted behind it. */
 .agfocus-layout{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;min-width:0;gap:8px}
@@ -95,49 +66,14 @@
 .agfocus-dock[hidden]{display:none}
 /* The shared record workspace fills this dock; its own header and one pane carry the content. */
 .agfocus-dock .agfocus-dock-content{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
-/* Focus framing is a collapsed disclosure above the shared feed; it takes natural, bounded height only when opened. */
-.agfocus .agfocus-context{margin:0 0 4px}
-.agfocus .agfocus-related{margin:0 0 4px;gap:3px}
-.agfocus .agfocus-related button{min-height:22px;padding:2px 5px;font-size:10px}
 
 @media(max-width:600px){.rw-dashboard{padding:8px}}
-/* The pane, not the window, sets the width: narrow panes tighten the row and let a collapsed title take two lines. */
-@container agfocus-rows (max-width:460px){
-  .agfocus-row{grid-template-columns:16px 30px clamp(28px,20%,88px) minmax(0,1fr) auto;gap:2px;padding:0 4px}
-  .agfocus-row .task-project-column{width:100%;min-width:0}
-  .agfocus-row .agfocus-scope-chip:not(.agfocus-global-chip){padding:1px 3px;font-size:7px}
-  .agfocus .agfocus-row .agfocus-actions{gap:0}
-  .agfocus .agfocus-row .agfocus-actions button{width:20px;height:24px;min-height:24px;padding:2px}
-  .agfocus-card.agfocus-collapsed > .agfocus-row .ttl{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
-}
-@container agfocus-rows (max-width:320px){
-  .agfocus-row{grid-template-columns:16px 20px clamp(28px,20%,62px) minmax(0,1fr) auto}
-  .agfocus-row .agfocus-marker{width:20px;height:24px}
-  .agfocus .agfocus-row .agfocus-task-state{width:20px;height:24px;padding:0}
-}
-.agfocus-notification{display:grid;place-items:center;width:6px;min-height:26px;pointer-events:none}
-.agfocus-unread{display:inline-block;flex:none;width:5.5px;height:5.5px;border-radius:50%;background:#fff;pointer-events:none}
-.agfocus .agfocus-unread[hidden]{display:block;visibility:hidden}
-.agfocus .agfocus-flag{font-size:7px;max-width:4em}
-
-
-/* The entire state column is a status hit target, never a row-open target. */
-.agfocus .agfocus-row .agfocus-task-state{width:26px;height:26px;padding:0;flex:none}
 
 /* Shrink only the visible dot; preserve the full state-control hit area. */
 .ball.agfocus-task-state .core{transform:scale(.5);transition:transform 120ms ease}
-.agfocus .agfocus-marker:hover .agfocus-task-state .core,
 .agfocus .agfocus-task-state:focus-visible .core{transform:scale(1)}
 @media (prefers-reduced-motion:reduce){.ball.agfocus-task-state .core{transition:none}}
 
-.agfocus .agfocus-scope[hidden]{display:none}
-
-/* A hidden inherited project badge must not leave the title in its narrow track. */
-.agfocus-row:has(> .agfocus-scope[hidden]) > .task-headline{grid-column:3 / 5}
-.agfocus-row:has(> .agfocus-scope[hidden]) > .agfocus-actions{grid-column:5}
-
-.agfocus .agfocus-row .ttl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.agfocus .agfocus-row .agfocus-actions [data-focus-snooze] { width:26px; height:26px; min-height:26px; padding:0; }
 .agfocus [data-focus-snooze] svg { width:18px; height:18px; }
 
 /* Compact new-attention strip, separate from the persistent board. */
@@ -238,8 +174,6 @@
 .task-create-project [data-project-discard] button+button{margin-left:8px}
 .task-type-confirm{padding:16px}
 .task-type-confirm button+button{margin-left:8px}
-.agfocus-surface-body > .agvb{flex:1;min-height:0}
-.agfocus-surface-body .agvb-frameview{min-height:240px}
 .agfocus-surface-body .agfocus-desktop-view{padding:0 0 10px}
 .agfocus-surfaces .agfocus-surface-chip[aria-pressed="true"]{border-color:var(--fg-2);background:var(--hover)}
 .agpad .tbody > .agfocus.agfocus-surface-open{overflow:hidden}
@@ -279,17 +213,7 @@
 /* The agent status detail (js/agent-fleet.js) still uses this shared detail shell.
    It is unrelated to the removed Focus record-detail mode. */
 .agfocus-detail{padding:14px;min-width:0}
-.agfocus-detail-header{display:flex;align-items:center;gap:10px;margin-bottom:14px}
-.agfocus-detail-header button{flex:none;height:28px;font-size:11px;padding:4px 9px}
-.agfocus-detail-header span{font-size:12px;font-weight:500;overflow-wrap:anywhere}
-.agfocus-detail-body{min-width:0;font-size:12px}
-.agfocus-detail-body .tdetail{padding:0}
-.agfocus-detail-body .tdetail .flds{grid-template-columns:85px minmax(0,1fr)}
-.agfocus-detail-body .tdetail .v{min-width:0;overflow-wrap:anywhere}
 @media(max-width:600px){.agfocus-detail{padding:10px}}
-
-.agfocus .agfocus-row .agfocus-actions .task-workers, .agfocus .agfocus-row .agfocus-actions [data-attention-add], .agfocus .agfocus-row .agfocus-actions [data-task-state-menu] { width:auto; min-width:24px; padding:3px; }
-
 
 /* The pill Close is new chrome; it follows the same reduced-motion preference as the rest of Focus. */
 @media (prefers-reduced-motion:reduce){.agfocus-close,.rw-head.rw-close-first .rw-close{transition:none}}
@@ -306,7 +230,6 @@
 .agfocus-expansion-content{padding:20px 24px;box-sizing:border-box}
 .agfocus-surface-body:has(.rem-detail,.rem-form,.task-create-project,.task-type-confirm){flex:0 1 auto;max-height:100%}
 .agfocus-expansion-content>.rem-detail,.agfocus-expansion-content>.task-create-project,.agfocus-expansion-content>.task-type-confirm{padding:0}
-.agfocus-expansion-content>.rem-form{max-width:680px}
 .task-create-project{max-width:680px}
 .task-create-project form{gap:16px}
 .agfocus-expansion-content:has(> .agent-file-preview){padding:0;overflow:hidden}

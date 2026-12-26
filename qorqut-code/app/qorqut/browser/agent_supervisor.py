@@ -26,7 +26,6 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.request import ProxyHandler, build_opener
 
 from qorqut.bootstrap.agent_browser import SCREEN_HEIGHT, SCREEN_WIDTH
 from qorqut.bootstrap.client import path_has_symlink, write_json_private
@@ -35,7 +34,7 @@ from qorqut_system import platform as _platform
 from qorqut_system import private_files as _private_files
 from qorqut_system import processes as _processes
 
-from .control import owns_listener, process_identity
+from .control import devtools_json, owns_listener, process_identity
 
 EXIT_STOPPED, EXIT_FAILED, EXIT_BUSY, EXIT_CONFIG = 0, 1, 75, 78
 START_TIMEOUT = 40
@@ -207,8 +206,7 @@ def port_free(port: int) -> bool:
 
 def _responds(port: int) -> bool:
     try:
-        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/json/version", timeout=1) as response:
-            return bool(json.load(response).get("webSocketDebuggerUrl"))
+        return bool(devtools_json(port, "/json/version", timeout=1).get("webSocketDebuggerUrl"))
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -221,8 +219,7 @@ def request_close(port: int, timeout: float = 2, pid: int | None = None) -> bool
     try:
         if pid is not None and not owns_listener(pid, port, "127.0.0.1"):
             return False
-        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as response:
-            identity = json.load(response)["webSocketDebuggerUrl"].rsplit("/", 1)[1]
+        identity = devtools_json(port, "/json/version", timeout)["webSocketDebuggerUrl"].rsplit("/", 1)[1]
         from websockets.sync.client import connect
         with connect(f"ws://127.0.0.1:{port}/devtools/browser/{identity}", proxy=None, open_timeout=timeout,
                      close_timeout=1) as devtools:

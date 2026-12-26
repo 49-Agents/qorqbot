@@ -15,11 +15,10 @@ function costsMoney(value) {
   return (number < 0 ? '−$' : '$') + abs.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:abs > 0 && abs < 1 ? 4 : 2});
 }
 
-// `life` is the shared drawer's mount lifecycle ({signal, active}); the embedded page passes none and follows the global route.
-const costsPageActive = life => life ? life.active() : state.scope === 'global' && state.globalTab === 'costs';
-async function renderGlobalCosts(c, life) {
+const costsPageActive = () => state.scope === 'global' && state.globalTab === 'costs';
+async function renderGlobalCosts(c) {
   const generation = ++globalCostsGeneration;
-  const current = () => generation === globalCostsGeneration && c.isConnected && costsPageActive(life);
+  const current = () => generation === globalCostsGeneration && c.isConnected && costsPageActive();
   c.innerHTML = `<section class="pane global-content global-costs" aria-label="Costs">
     <div class="global-eyebrow">Global</div>
     <header class="global-heading"><h1>Costs</h1></header>
@@ -30,7 +29,7 @@ async function renderGlobalCosts(c, life) {
     </div></section>`;
   const load = async () => {
     try {
-      const data = coreData(await post('/root/operations/costs_overview', {}, {signal:life?.signal}));
+      const data = coreData(await post('/root/operations/costs_overview', {}));
       if (!current()) return;
       if (!Array.isArray(data?.sources) || !data.total) throw new Error('Costs are unavailable');
       costsPaintSummary($('#costs-summary', c), data);
@@ -41,7 +40,7 @@ async function renderGlobalCosts(c, life) {
       $('#costs-retry', c).onclick = load;
     }
   };
-  filingCostsMount($('#costs-filing', c), life);
+  filingCostsMount($('#costs-filing', c));
   await load();
 }
 

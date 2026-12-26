@@ -60,25 +60,22 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-import re
 import sqlite3
 import time
+from typing import NamedTuple
 
 from qorqut_operations import local_time
 from qorqut.oncall.actions import unmarked
 
 from . import store
-from .store import ensure_schema, event_id, get_position, norm_ts, now_ts, set_position, upsert  # noqa: F401  (re-exported)
+from .store import ensure_schema, event_id, get_position, norm_ts, now_ts, one_line, set_position, upsert  # noqa: F401  (re-exported)
 
 LOG = logging.getLogger(__name__)
 PRODUCER = "records"
 # Bump when the rules that decide what is emitted change: the next run then rebuilds this producer's rows from scratch, so rows
 # made by older rules never linger.
 LOGIC_VERSION = 1
-KINDS = frozenset({
-    "signoff_answered", "signoff_note", "signoff_draft_edit", "signoff_outcome", "owner_action", "agent_message",
-    "thread_comment", "telegram_in", "inbox_event", "process_start", "process_end", "compaction",
-})
+KINDS = store.RECORDS_KINDS
 # TRACE.md section 4: the owner's own interaction and the messages are shown in full by default; the rest as one line.
 FULL = {"signoff_answered": 1, "signoff_note": 1, "signoff_draft_edit": 1, "signoff_outcome": 0, "owner_action": 1,
         "agent_message": 1, "thread_comment": 1, "telegram_in": 1, "inbox_event": 0, "process_start": 0, "process_end": 0,
@@ -103,7 +100,6 @@ SYSTEM_DISMISS_WINDOW_S = 3.0
 ROTATION_AGE_S = (3500.0, 3700.0)
 NEAR_ROTATION_AGE_S = (3400.0, 3800.0)      # outside the rotation band but close to it: noted in refs, still the owner's
 OVERLAP = timedelta(minutes=10)             # re-read window for timestamp watermarks
-SUMMARY_MAX = 200
 NOTE_AMEND_WINDOW_S = 5.0                   # a note this close to an amend is the amend's own note
 WRITE_BATCH = 500                           # events written to the Trace store per short transaction
 NUDGE_IDS_SHOWN = 20                        # an event nudged hundreds of times names its last attempts, not all of them
@@ -119,7 +115,6 @@ AGENT_CARD = "COALESCE(s.proposer_agent_id, s.proposer_principal_id) IN (SELECT 
 
 _UTC = timezone.utc
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
-_NUMERIC = re.compile(r"^[+-]?\d+(\.\d+)?$")
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -158,11 +153,6 @@ def _try_ts(value) -> str | None:
         return norm_ts(value)
     except (ValueError, OverflowError, OSError):
         return None
-
-
-def clip(text, limit: int = SUMMARY_MAX) -> str:
-    flat = " ".join(str(text if text is not None else "").split())
-    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
 
 
 def loads(text, default=None):
@@ -212,7 +202,7 @@ def make_event(source: str, kind: str, sub: str, ts: str, actor: str, summary: s
         raise ValueError(f"unknown kind {kind!r}")
     refs = {key: value for key, value in (refs or {}).items() if value is not None and value != [] and value != ""}
     members = list(dict.fromkeys(a for a in ([agent_id] if agent_id else []) + list(agents) if a))
-    line = clip(summary) or kind
+    line = one_line(summary) or kind
     body = body if body else None
     return {
         "id": event_id(source, kind, sub), "ts": ts, "ts_end": ts_end,
@@ -441,12 +431,12 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
     lines: list[str] = []
     short = ""
 
-    def note_for(message_id, fallback=""):
+    def note_for(message_id):
         note = notes_by_id.get(message_id) if message_id else None
         if note is not None:
             folded.append(note["id"])
             return note["body"]
-        return fallback or ""
+        return ""
 
     kind = decision.get("kind")
     answers = decision.get("answers")
@@ -473,7 +463,7 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
             if note:
                 line += f"\n  Notes: {note}"
             lines.append(line)
-            shorts.append("Not now" if answer.get("status") == "not_now" else ", ".join(labels) or (clip(note, 40) if note else "-"))
+            shorts.append("Not now" if answer.get("status") == "not_now" else ", ".join(labels) or (one_line(note, 40) if note else "-"))
         short = "Talk first" if decision.get("talk_first") else " | ".join(shorts)
     else:
         labels = _labels(inp.get("choices"), decision.get("selected_choices"))
@@ -490,7 +480,7 @@ def answer_parts(preview: dict, decision: dict, notes_by_id: dict[str, sqlite3.R
             lines.append("Acknowledged (no choice, no note)")
         if note:
             lines.append(f"Notes: {note}")
-        short = "Talk first" if decision.get("talk_first") else ", ".join(labels) or (clip(note, 80) if note else "")
+        short = "Talk first" if decision.get("talk_first") else ", ".join(labels) or (one_line(note, 80) if note else "")
     values = decision.get("draft_values")
     if isinstance(values, dict) and values:
         lines.append(f"Edited draft values (revision {decision.get('draft_revision')}):")
@@ -596,9 +586,7 @@ def signoff_events(ctx: Ctx, s: sqlite3.Row, notes: list[sqlite3.Row], drafts: l
 
     # the outcome
     err = loads(s["error_json"], {}) or {}
-    result = loads(s["apply_result_json"], {}) or {}
-    job_id = (result.get("data") or {}).get("job_id") if isinstance(result.get("data"), dict) else None
-    job_id = job_id or s["execution_job_id"]
+    job_id = card_job_id(s)
     state = s["state"]
     job_state = job["state"] if job is not None else None
     job_finished = _try_ts(job["updated_at"]) if job is not None and job_state not in ACTIVE_JOB_STATES else None
@@ -708,14 +696,14 @@ def reminder_parts(ctx: Ctx, op: str, rem: dict, ts: str | None) -> tuple[str, d
     if not text and rid and ctx.has_table("reminders"):
         row = ctx.c.execute("SELECT text FROM reminders WHERE id=?", (rid,)).fetchone()
         text = row["text"] if row is not None else ""
-    summary = f"{verb} the reminder “{clip(text, 110)}”"
+    summary = f"{verb} the reminder “{one_line(text, 110)}”"
     if until:
         summary += f" until {local_clock(until, ts)}"
     if fired:
         summary += f" (fired {local_clock(fired, ts)})"
     elif op not in SNOOZE_OPS and _try_ts(rem.get("at")):
         summary += f" (due {local_clock(_try_ts(rem.get('at')), ts)})"
-    refs = {"reminder_id": rid, "reminder_text": clip(text, 240), "reminder_state": rem.get("state"), "snoozed_until": until,
+    refs = {"reminder_id": rid, "reminder_text": one_line(text, 240), "reminder_state": rem.get("state"), "snoozed_until": until,
             "occurrence_id": occ["id"] if occ is not None else None, "occurrence_due_at": fired,
             "occurrence_closed_at": _try_ts(occ["closed_at"]) if occ is not None else None}
     return summary, refs
@@ -790,7 +778,7 @@ def src_receipts(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
         events.append(make_event(
             f"db:idempotency_receipts#{r['principal_id']}|{r['target_namespace']}|{op}|{key}",
             "owner_action", "", ts, ctx.actor(r["principal_id"]), summary, agents=agents, refs=refs))
-    return events, {"ts": keep_max(pos.get("ts"), top)}
+    return events, {"ts": top}
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -807,35 +795,35 @@ def _first_task_links(c: sqlite3.Connection, ids) -> dict[str, tuple[str, str | 
     return out
 
 
-class Dismissal:
+class Dismissal(NamedTuple):
     """One dismissed notification and what the rule makes of it."""
-    __slots__ = ("n", "ids", "known", "dismissed", "created", "age", "cls", "flag")
+    n: sqlite3.Row
+    known: list
+    dismissed: str
+    age: float | None
+    cls: str               # replaced | hourly | snooze | owner | no_card
+    flag: str | None       # why it is odd
 
-    def __init__(self, n, ids, known, dismissed, created, age, cls, flag):
-        self.n, self.ids, self.known, self.dismissed, self.created, self.age = n, ids, known, dismissed, created, age
-        self.cls, self.flag = cls, flag      # cls: replaced | hourly | snooze | owner | no_card; flag: why it is odd, or None
 
-
-def _near(times: list, t: float, own_id: str, window: float = SYSTEM_DISMISS_WINDOW_S) -> bool:
-    """Is there an entry (epoch, id) other than `own_id` within `window` seconds of t? `times` is sorted."""
-    i = bisect_left(times, (t - window, ""))
-    while i < len(times) and times[i][0] <= t + window:
+def _near(times: list, t: float, own_id: str) -> bool:
+    """Is there an entry (epoch, id) other than `own_id` within ``SYSTEM_DISMISS_WINDOW_S`` of t? `times` is sorted."""
+    i = bisect_left(times, (t - SYSTEM_DISMISS_WINDOW_S, ""))
+    while i < len(times) and times[i][0] <= t + SYSTEM_DISMISS_WINDOW_S:
         if times[i][1] != own_id:
             return True
         i += 1
     return False
 
 
-def snooze_marks(ctx: Ctx) -> dict[str, list[tuple[float, float, bool]]]:
-    """When each card was snoozed: {card id: [(from, to, window)]} in epoch seconds. A snooze dismisses the card's individual
-    notifications at its own instant. ``signoff_attention.updated_at`` is that instant while nothing has touched the row since
-    (from == to)."""
+def snooze_marks(ctx: Ctx) -> dict[str, list[float]]:
+    """When each card was snoozed: {card id: [epoch seconds]}. A snooze dismisses the card's individual notifications at its own
+    instant. ``signoff_attention.updated_at`` is that instant while nothing has touched the row since."""
     marks: dict[str, list] = defaultdict(list)
     if ctx.has_table("signoff_attention"):
         for r in ctx.c.execute("SELECT signoff_id, updated_at FROM signoff_attention WHERE snoozed_until IS NOT NULL"):
             t = _epoch(_try_ts(r["updated_at"]))
             if t is not None:
-                marks[r["signoff_id"]].append((t, t, False))
+                marks[r["signoff_id"]].append(t)
     return marks
 
 
@@ -874,8 +862,7 @@ def classify_dismissals(ctx: Ctx) -> list[Dismissal]:
             cls = "replaced"
         elif age is not None and ROTATION_AGE_S[0] <= age <= ROTATION_AGE_S[1]:
             cls = "hourly"
-        elif any(lo - SYSTEM_DISMISS_WINDOW_S <= d <= hi + SYSTEM_DISMISS_WINDOW_S and (n["kind"] == "individual" or not window)
-                 for i in ids for lo, hi, window in marks.get(i, ())):
+        elif any(t - SYSTEM_DISMISS_WINDOW_S <= d <= t + SYSTEM_DISMISS_WINDOW_S for i in ids for t in marks.get(i, ())):
             cls = "snooze"
         else:
             cls = "owner"
@@ -885,7 +872,7 @@ def classify_dismissals(ctx: Ctx) -> list[Dismissal]:
                 flag = "dismissed before it was created"
             elif NEAR_ROTATION_AGE_S[0] <= age <= NEAR_ROTATION_AGE_S[1]:
                 flag = f"age {age:.0f} s is near the rotation band"
-        out.append(Dismissal(n, ids, in_extract, dismissed, created, age, cls, flag))
+        out.append(Dismissal(n, in_extract, dismissed, age, cls, flag))
     return out
 
 
@@ -1039,7 +1026,7 @@ def src_thread_comments(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
                   "task_title": title, "project_id": project_id,
                   "recorder_id": r["recorder_id"] if r["recorder_id"] != r["author_id"] else None,
                   "attribution_kind": attr.get("kind"), "audience": attr.get("audience"), "inbox_event_id": r["event_id"]}))
-    return events, {"ts": keep_max(pos.get("ts"), top)}
+    return events, {"ts": top}
 
 
 def src_telegram(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
@@ -1092,7 +1079,7 @@ def src_telegram(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
                   "reply_to_provider_id": r["reply_to_telegram_id"], "update_id": r["update_id"],
                   "agent_message_id": copy[0] if copy else None, "inbox_event_id": copy[1] if copy else None,
                   "signoff_id": signoff_id, "signoff_note_id": note_id}))
-    return events, {"ts": keep_max(pos.get("ts"), top)}
+    return events, {"ts": top}
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1186,7 +1173,7 @@ def src_attention_reminders(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
                   "focus_generation": r["focus_generation"], "sequence": r["sequence"], "state": r["state"],
                   "native_input_id": r["native_input_id"], "source_key": f"attention:{r['id']}",
                   "due_at": _try_ts(r["due_at"]), "not_before": _try_ts(r["not_before"])}))
-    return events, {"ts": keep_max(pos.get("ts"), top)}
+    return events, {"ts": top}
 
 
 # --------------------------------------------------------------------------------------------------------------------

@@ -22,7 +22,6 @@ from .client import BootstrapClient, load_registration, path_has_symlink, write_
 
 from . import agent_browser
 
-CLI_VERSION = agent_browser.VERSION
 RUNTIME_WRAPPER = "run-agent-browser"
 SKILL_NAME = "qorqut-role-browser-control"
 COMMANDS = frozenset("""
@@ -543,7 +542,7 @@ def _emit_observation_error(workspace: Path, directory: Path, request: Observati
     return code
 
 
-def _page_metadata(metadata: dict, budget: int) -> tuple[dict, list[str]]:
+def _page_metadata(metadata: dict) -> tuple[dict, list[str]]:
     page: dict[str, str] = {}
     omitted: list[str] = []
     for key in ("url", "title"):
@@ -562,7 +561,7 @@ def _observation_payload(workspace: Path, evidence: Path, request: ObservationRe
                          metadata: dict, items: list[_SnapshotItem], omitted: int, excluded: int,
                          total: int, next_offset: int | None, critical_omitted: int,
                          oversized_item: _SnapshotItem | None = None) -> dict:
-    page, page_omitted = _page_metadata(metadata, request.budget)
+    page, page_omitted = _page_metadata(metadata)
     payload = {"status": "ok", "mode": request.mode, "observation": evidence.name,
                "page": page, "items": [_public_snapshot_item(item) for item in items],
                "offset": request.offset, "omitted": omitted, "excluded": excluded, "total": total,

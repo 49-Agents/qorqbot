@@ -17,7 +17,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.registry import CatalogEntry
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, selected_namespace
 
 from . import schemas
 from .reader import SharedContextReader
@@ -62,10 +62,6 @@ ENTRIES = (
 )
 
 
-def _namespace(context, _arguments):
-    return "project:" + context.project_id if context.project_id else "global"
-
-
 class SharedContextOperations:
     """Binds one ``SharedContextReader`` to the read descriptors."""
 
@@ -90,7 +86,7 @@ class SharedContextOperations:
                 {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False},
                 OUTPUTS[entry.name], effect_kind="read", supports_signoff=False, exposure=entry.exposure,
                 owner_only=entry.owner_only, description=DESCRIPTIONS[entry.name], scope_kinds=frozenset({"project", "global"}),
-                global_capability="read_global_context", resolve_namespace=_namespace,
+                global_capability="read_global_context", resolve_namespace=selected_namespace,
                 read=lambda ctx, args, options, uow, handler=handler: handler(ctx, args)))
         return tuple(descriptors)
 

@@ -72,6 +72,28 @@ class Executable(unittest.TestCase):
         self.assertFalse(private_files.is_executable(self.root, "link"))
 
 
+class ReadOnly(unittest.TestCase):
+    """The step before a refused removal is tried again."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.path = self.root / "kept"
+        self.path.write_bytes(b"x")
+        os.chmod(self.path, stat.S_IREAD)
+
+    def test_the_owner_may_write_and_remove_the_file_again(self):
+        private_files.clear_read_only(self.path)
+        self.assertTrue(self.path.stat().st_mode & stat.S_IWRITE)
+        self.path.unlink()
+
+    @unittest.skipIf(os.name == "nt", "Windows has no mode bits")
+    def test_nobody_else_gets_a_right(self):
+        os.chmod(self.path, 0o444)
+        private_files.clear_read_only(str(self.path))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o200)
+
+
 class TemporaryNames(unittest.TestCase):
     """The layer's temporary names, files and folders, where ``tempfile`` would leave them or never refuse."""
 

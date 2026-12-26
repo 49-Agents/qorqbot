@@ -13,15 +13,14 @@ from datetime import datetime, timezone
 from qorqut_operations.application.plans import PlanBuilder, apply_records
 from qorqut_operations.background.schedule import RoutineError, parse_cron, zone
 from qorqut_operations.background.schedule import stamp as slot_stamp
-from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id, plain
+from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id
 from qorqut_operations.routines import reads, runs
 from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.schedules.schema import SCHEDULES
-from qorqut.schedules.timing import next_non_fold_slot, prev_non_fold_slot
+from qorqut.schedules.timing import prev_non_fold_slot, stamp
 
 ARCHIVED_REASON = 'Its project is archived'
-NO_PROJECT_REASON = 'It has no active project to run in'
 UNAVAILABLE_REASON = 'program not available'
 GLOBAL_CAPABILITY = 'manage_global_routines'
 STOPPABLE = ('queued', 'running', 'applying', 'waiting_signoff')
@@ -109,7 +108,7 @@ class ScriptService:
         values = self.check(uow, ctx, definition, when)
         if values['when'] is None:
             raise DomainError('validation_error', 'A routine needs a time')
-        now_text = slot_stamp_micro(now or self.clock())
+        now_text = stamp(now or self.clock())
         identity = new_id()
         scope, project = values['scope'], values['project']
         uow.repository('routines', project_id=project).insert({
@@ -134,7 +133,7 @@ class ScriptService:
         definition = {**definition, 'scope': previous['scope']}
         values = self.check(uow, ctx, definition, when, routine_id)
         project = previous['project_id']
-        now_text = slot_stamp_micro(now or self.clock())
+        now_text = stamp(now or self.clock())
         row = values['row']
         why = definition['why'] if 'why' in definition else (previous.get('metadata_json') or {}).get('why', '')
         uow.repository('routines', project_id=project).update(
@@ -307,7 +306,3 @@ class ScriptService:
                 repo.insert({**key, **values})
             else:
                 repo.update(key, values, expected_revision=prior['revision'])
-
-
-def slot_stamp_micro(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')

@@ -77,6 +77,10 @@ READ_ARGUMENTS = schema({
 # The one fixed refusal while WhatsApp is not set up (dormant or unfinished); it names no caller data.
 NOT_SET_UP = ("Personal WhatsApp is not set up. When the owner asks for it, start it with extensions_setup; the owner "
               "links the phone on the WhatsApp card in Settings > Connections.")
+# Every check on the installation itself has passed by then, so it says so: an agent must not read this refusal as "sending
+# is off".
+CHAT_UNKNOWN = ("chat_id is not in the owner's WhatsApp chat list; use the exact chat id that whatsapp_read (action chats) "
+                "returns. This concerns this chat only: WhatsApp sending itself is set up and working")
 _ACTIVE_ORDUBASHY = (
     "SELECT 1 FROM agent_profiles ap JOIN principals pr ON pr.id=ap.agent_id "
     "WHERE ap.agent_id=? AND ap.status='active' AND pr.active=1 AND pr.kind='agent' "
@@ -211,11 +215,7 @@ class WhatsAppSendOperations:
             raise DomainError("forbidden", "The connected WhatsApp account differs from the installation binding")
         chat = client.chat(chat_id)
         if not chat["known"]:
-            # Every check on the installation itself has passed by now, so say so: an agent must not read this refusal
-            # as "sending is off".
-            raise DomainError("not_found", "chat_id is not in the owner's WhatsApp chat list; use the exact chat id that "
-                              "whatsapp_read (action chats) returns. This concerns this chat only: WhatsApp sending "
-                              "itself is set up and working")
+            raise DomainError("not_found", CHAT_UNKNOWN)
         return self._build(ctx, args, settings, chat["name"], uow, facts=self.recipient_facts(chat_id))
 
     def recipient_facts(self, chat_id):

@@ -29,7 +29,3 @@ def skill_metadata(*, agentic_view=None):
             "owner": {"kind": "core", "id": "cleanup-workflow"}, "version": "1",
             "digest": digest, "generated_path": SKILL_DIRECTORIES[0] + "/SKILL.md",
             "expected_discoverability": "project_skill_after_preparation"}
-
-
-def fingerprint(*, agentic_view=None):
-    return {"skill": files_digest(skill_files(agentic_view=agentic_view))}

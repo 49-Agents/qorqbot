@@ -23,7 +23,6 @@ POINTER_FORMAT = "qorqut.native-archive.pointer/1"
 HEADER_FORMAT = "qorqut.native-archive.lineage/1"
 SMALL_LIMIT = 4096
 HEX = re.compile(r"[0-9a-f]{64}")
-EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _RECEIPT_ID = re.compile(r"(claude|codex):([A-Za-z0-9_%-]{1,384}):([1-9][0-9]{0,11})")
 
 _INT_FIELDS = ("generation", "source_device", "source_inode", "source_size", "source_size_end", "length",

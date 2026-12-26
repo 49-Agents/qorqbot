@@ -53,8 +53,8 @@ def now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _is_text(value, *, nonempty=True) -> bool:
-    return isinstance(value, str) and (bool(value) or not nonempty)
+def _is_text(value) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 def _is_pid(value) -> bool:

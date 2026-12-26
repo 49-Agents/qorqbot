@@ -96,7 +96,7 @@ class DocumentReceiptHistory:
             append_event(connection, **pending.pop(document_id))
 
 
-def seed_document(connection, row, data, *, author, operation, plan=None):
+def seed_document(connection, row, data, *, author, operation):
     """Creation of a registered document outside DocumentStore (bootstrap, conversion).
 
     ``data`` must be trusted bytes already in the seed or plan; they are checked
@@ -108,7 +108,7 @@ def seed_document(connection, row, data, *, author, operation, plan=None):
         raise DomainError("document_conflict", "Seeded document bytes do not match the registered hash")
     version = save_text(connection, namespace(row["project_id"]), row["id"], data.decode("utf-8"), author,
                         f"{operation}; documents revision {row['revision']}; created")
-    event = document_event(None, row, actor_id=author, operation=operation, plan=plan)
+    event = document_event(None, row, actor_id=author, operation=operation)
     if event is not None:
         event["data"]["history_version"] = version.version
         append_event(connection, **event)

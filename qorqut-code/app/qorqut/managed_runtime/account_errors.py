@@ -106,7 +106,7 @@ def _local_zone():
     return datetime.now().astimezone().tzinfo
 
 
-def phrase(text, kind=None, provider=None):
+def phrase(text, provider=None):
     """The client's own words for the reset time found at the end of its sentence, or None. ``provider`` is ``claude`` or
     ``codex``; with neither both wordings are tried."""
     if not isinstance(text, str):
@@ -169,7 +169,7 @@ def _parse_phrase(words, now):
 
 def _reset(provider, text, structured):
     """``(resets_at, resets_text)``: the structured time first, the sentence's own time as the fallback and as the words."""
-    words = phrase(text, provider=provider)
+    words = phrase(text, provider)
     return (structured or (parse_phrase(words) if words else None)), words
 
 
@@ -187,9 +187,9 @@ def _says_context_full(provider, text):
     return isinstance(text, str) and bool(pattern.match(" ".join(text.split())))
 
 
-def classify_claude(error=None, api_error=None, status=None, rate_limit_info=None, text=None, terminal_reason=None):
+def classify_claude(error=None, api_error=None, rate_limit_info=None, text=None, terminal_reason=None):
     """The label of a failed Claude Code turn from what the CLI reported: ``error`` and ``api_error`` of its synthetic assistant
-    message, the HTTP ``status`` (None when the request never got an answer), ``rate_limit_info`` (the message's
+    message, ``rate_limit_info`` (the message's
     ``api_error_params.rate_limit_info`` or the last ``rate_limit_event``) and the sentence ``text`` (used only as the reset words
     and, when the CLI sent no code at all, to recognise its known sentence). A full context is told by the result's
     ``terminal_reason`` or by its sentence, whatever code came with it."""

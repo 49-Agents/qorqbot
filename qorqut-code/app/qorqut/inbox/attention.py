@@ -13,7 +13,6 @@ from qorqut_operations.application.plans import PlanBuilder, schema, timestamp
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.team_channel import reject_owner_team_write
-from qorqut.management.service import ManagementService
 from qorqut.read_admission import may_read
 
 ID={'type':'string','minLength':1,'maxLength':200}
@@ -202,7 +201,7 @@ class AttentionBoard:
                 from qorqut_operations.signoffs.notes import note_required
                 signoff=uow.connection.execute('SELECT id,operation_name FROM signoffs WHERE id=?',(binding['id'],)).fetchone()
                 value['rejection_requires_message']=note_required(self.app,uow,signoff) if signoff else True
-            from .private_conversations import EMPTY_STATE,private_index,private_state,source_key
+            from .private_conversations import EMPTY_STATE,private_state,source_key
             # Presentation only: the private channel keeps its own store, and
             # reading these counters writes nothing and restores no card. A list
             # read passes one prefetched index instead of querying per card.

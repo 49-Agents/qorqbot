@@ -19,8 +19,10 @@ from typing import Any
 
 from .common import (
     HISTORY_LIMIT,
+    add_unclaimed,
     describe_cron,
-    json_loads_safe,
+    json_dict,
+    last_firing,
     make_history,
     make_item,
     next_cron_times,
@@ -28,8 +30,11 @@ from .common import (
     principal_name,
     principal_ref,
     project_ref,
+    restamp,
+    scope_of,
     stamp_utc,
     table_exists,
+    unclaimed_firings,
 )
 
 _CALENDAR_ALERT_RE = re.compile(r"^In \d+ min: .+ at \d{1,2}:\d{2} [AP]M$")
@@ -68,23 +73,7 @@ def _display_state(row) -> str:
     return "paused" if row["status"] == "paused" else "scheduled"
 
 
-def _unclaimed_firings(connection, *, limit: int | None = None) -> list:
-    """Firings of reminder schedules the engine did not claim (``skipped_*``, ``claim_failed``), newest first."""
-    if not (table_exists(connection, "schedule_firings") and table_exists(connection, "schedules")):
-        return []
-    sql = (
-        "SELECT f.id, f.schedule_id, f.slot, f.fired_at, f.claim_outcome, f.detail, "
-        "s.name AS schedule_name, s.scope, s.project_id "
-        "FROM schedule_firings f JOIN schedules s ON s.id = f.schedule_id AND s.action_kind = 'message' "
-        "AND json_extract(s.action_ref_json, '$.reminder_id') IS NOT NULL "
-        "WHERE f.claim_outcome != 'claimed' ORDER BY f.fired_at DESC, f.id DESC"
-    )
-    if limit is not None:
-        return connection.execute(sql + " LIMIT ?", (limit,)).fetchall()
-    return connection.execute(sql).fetchall()
-
-
-def _last_firings(connection) -> dict[str, dict[str, Any]]:
+def _last_firings(connection, unclaimed) -> dict[str, dict[str, Any]]:
     latest: dict[str, dict[str, Any]] = {}
     if table_exists(connection, "reminder_occurrences"):
         rows = connection.execute(
@@ -95,26 +84,10 @@ def _last_firings(connection) -> dict[str, dict[str, Any]]:
             rid = row["reminder_id"]
             if rid in latest:
                 continue
-            receipt = json_loads_safe(row["receipt_json"], None)
-            via = receipt.get("kind") if isinstance(receipt, dict) else None
+            via = json_dict(row["receipt_json"]).get("kind")
             outcome = row["close_reason"] or ("published" if row["published_at"] else "pending")
-            latest[rid] = {
-                "at": stamp_utc(parse_utc(row["published_at"] or row["created_at"])),
-                "outcome": outcome,
-                "summary": f"via {via}" if via else None,
-                "cost_usd": None,
-            }
-    seen: set[str] = set()
-    for row in _unclaimed_firings(connection):
-        sid = row["schedule_id"]
-        if sid in seen:
-            continue
-        seen.add(sid)
-        at = stamp_utc(parse_utc(row["fired_at"]))
-        current = latest.get(sid)
-        if current is None or (at and (current["at"] or "") < at):
-            latest[sid] = {"at": at, "outcome": row["claim_outcome"], "summary": row["detail"], "cost_usd": None}
-    return latest
+            latest[rid] = last_firing(restamp(row["published_at"] or row["created_at"]), outcome, f"via {via}" if via else None)
+    return add_unclaimed(latest, unclaimed)
 
 
 def read_reminders(
@@ -136,9 +109,10 @@ def read_reminders(
         }
     tracked_alerts = _tracked_calendar_alert_ids(runtime_directory)
     row_meta: dict[str, dict[str, Any]] = {}
+    unclaimed = unclaimed_firings(connection, "s.action_kind = 'message' AND json_extract(s.action_ref_json, '$.reminder_id') IS NOT NULL")
 
     if table_exists(connection, "reminders") and table_exists(connection, "schedules"):
-        firings = _last_firings(connection)
+        firings = _last_firings(connection, unclaimed)
         has_occurrences = table_exists(connection, "reminder_occurrences")
         last_close = (
             "(SELECT o.close_reason FROM reminder_occurrences o WHERE o.reminder_id = r.id "
@@ -152,14 +126,11 @@ def read_reminders(
             "AND json_extract(s.action_ref_json, '$.reminder_id') IS NOT NULL ORDER BY r.created_at, r.id"
         ).fetchall()
         for row in rows:
-            when = json_loads_safe(row["when_json"], {})
-            if not isinstance(when, dict):
-                when = {}
+            when = json_dict(row["when_json"])
             is_cleanup = row["id"] in cleanup_ids
             is_alert = (not is_cleanup) and _is_calendar_alert(row, tracked_alerts, when)
             system_kind = "browser_cleanup" if is_cleanup else ("calendar_alert" if is_alert else None)
-            legacy = json_loads_safe(row["legacy_ref"], None)
-            ended_by = legacy.get("ended_by") if isinstance(legacy, dict) else None
+            ended_by = json_dict(row["legacy_ref"]).get("ended_by")
             # An item the upgrade ended shows as its own row, with the reason, instead of inside a collapsed line.
             collapse_group = None if ended_by else system_kind
             row_meta[row["id"]] = {
@@ -180,7 +151,6 @@ def read_reminders(
                         when.get("cron"),
                         tz_name,
                         now,
-                        skip_fold=True,
                         first_stored=next_dt,
                     )
                 elif next_dt is not None:
@@ -205,7 +175,6 @@ def read_reminders(
 
             who_item = principal_ref(principals, row["recipient_id"])
             proj = project_ref(projects, row["project_id"])
-            ended_at = stamp_utc(parse_utc(row["updated_at"])) if state in ("dismissed", "cancelled") else None
             items.append(
                 make_item(
                     id=row["id"],
@@ -218,20 +187,16 @@ def read_reminders(
                     when_words=when_words,
                     when_raw=when_raw,
                     timezone=tz_name,
-                    next_at=next_times[0] if next_times else None,
                     next_times=next_times,
                     status=state,
                     status_reason=ended_by or (row["paused_reason"] if state == "paused" else None),
                     created_by=principal_name(principals, row["creator_id"]),
                     created_by_id=row["creator_id"],
-                    approved_by=None,
-                    approval=None,
                     last_firing=firings.get(row["id"]),
                     system_kind=system_kind,
                     collapse_group=collapse_group,
-                    archived_project=bool(proj and proj.get("archived")),
                     time_critical=bool(row["time_critical"]),
-                    ended_at=ended_at,
+                    ended_at=restamp(row["updated_at"]) if state in ("dismissed", "cancelled") else None,
                 )
             )
 
@@ -244,10 +209,8 @@ def read_reminders(
         ).fetchall()
         for row in rows:
             meta = row_meta.get(row["reminder_id"], {})
-            receipt = json_loads_safe(row["receipt_json"], None)
-            via = receipt.get("kind") if isinstance(receipt, dict) else None
+            via = json_dict(row["receipt_json"]).get("kind")
             outcome = row["close_reason"] or ("published" if row["published_at"] else "pending")
-            fired_dt = parse_utc(row["published_at"] or row["created_at"])
             who_item = principal_ref(principals, row["recipient_id"])
             proj = project_ref(projects, row["project_id"])
             history.append(
@@ -259,8 +222,8 @@ def read_reminders(
                     who=[who_item] if who_item else [],
                     scope="project" if row["project_id"] else "global",
                     project=proj,
-                    fired_at=stamp_utc(fired_dt) or row["created_at"],
-                    slot=stamp_utc(parse_utc(row["due_at"])),
+                    fired_at=restamp(row["published_at"] or row["created_at"]) or row["created_at"],
+                    slot=restamp(row["due_at"]),
                     outcome=outcome,
                     summary=f"via {via}" if via else None,
                     system_kind=meta.get("system_kind"),
@@ -268,7 +231,7 @@ def read_reminders(
                 )
             )
 
-    for row in _unclaimed_firings(connection, limit=HISTORY_LIMIT):
+    for row in unclaimed[:HISTORY_LIMIT]:
         meta = row_meta.get(row["schedule_id"], {})
         proj = project_ref(projects, row["project_id"])
         history.append(
@@ -278,10 +241,10 @@ def read_reminders(
                 schedule_id=row["schedule_id"],
                 name=meta.get("text") or row["schedule_name"] or row["schedule_id"],
                 who=[],
-                scope=row["scope"] or ("project" if row["project_id"] else "global"),
+                scope=scope_of(row),
                 project=proj,
-                fired_at=stamp_utc(parse_utc(row["fired_at"])) or row["fired_at"],
-                slot=stamp_utc(parse_utc(row["slot"])),
+                fired_at=restamp(row["fired_at"]) or row["fired_at"],
+                slot=restamp(row["slot"]),
                 outcome=row["claim_outcome"],
                 summary=row["detail"],
                 system_kind=meta.get("system_kind"),

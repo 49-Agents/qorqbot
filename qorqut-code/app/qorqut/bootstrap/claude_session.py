@@ -8,13 +8,10 @@ import json
 from pathlib import Path
 import shlex
 import sys
-import time
 import uuid
 from typing import Callable
 
-from qorqut.catalog.packages import content_hash
-from qorqut_operations.contracts import DomainError, utc_now
-from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
+from qorqut_operations.errors import DomainError
 from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient, load_registration, path_has_symlink,
                      receipt_path as delivery_receipt_path, write_json_private, write_text_private)
 from .transcript_snapshot import run as snapshot_transcript
@@ -280,10 +277,12 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     configuration_hash = None
     if not is_prompt or changed:
         # The session is recorded as having this configuration. A changed one is not delivered again mid-conversation: its
-        # rules, context and skills reach the next conversation through AGENTS.md.
+        # rules, context and skills reach the next conversation through AGENTS.md. Loaded here only: most prompts change nothing,
+        # and each one starts this program again.
+        from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
         if not isinstance(context, str) or not context.strip() or len(context) > MAX_CONTEXT_CHARACTERS:
             raise DomainError("invalid_bootstrap", "Mandatory bootstrap is missing or exceeds its character budget")
-        configuration_hash = content_hash(context.encode())
+        configuration_hash = "sha256:" + hashlib.sha256(context.encode()).hexdigest()
     if is_prompt:
         own = '\n\n'.join(filter(None, (first, intake, reminder)))
         room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
@@ -313,6 +312,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
             output["hookSpecificOutput"]["reloadSkills"] = bool(response.get("reload_skills", True))
     if is_prompt and not changed:
         return output, None, client
+    from qorqut_operations.contracts import utc_now
     receipt = {"registration_id": registration["registration_id"], "session_id": session_id,
                "effective_config_id": config_id, "bundle_hash": configuration_hash,
                "event": lifecycle, "emitted_at": utc_now(), "receipt_path": str(receipt_path)}

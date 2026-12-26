@@ -9,7 +9,7 @@ report naming the reason; one the owner settled is reopened by the owner alone.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -31,6 +31,7 @@ ENTRIES = tuple(CatalogEntry(name, False, 'records',
     frozenset({'dashboard', 'worker'}) if name == 'tasks_outcome_decide' else frozenset({'dashboard', 'worker', 'mcp'}),
     owner_only=name == 'tasks_outcome_decide') for name in NAMES)
 SETTLED = ('satisfied', 'waived')
+UNDELIVERED = 'Verification delivery blocked: no eligible responsible agent'
 NAMED_OUTCOMES = 20
 REOPENED = 'reopened'
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000}
@@ -357,6 +358,13 @@ def outcome_targets(uow, routing, task, outcome):
     return targets
 
 
+def _reported(outcome):
+    """The block somebody reported on this outcome, without what a failed delivery added behind it; None when nobody did."""
+    if outcome['state'] != 'blocked':
+        return None
+    return (outcome['blocker'] or '').partition(UNDELIVERED)[0].removesuffix('; ') or None
+
+
 def reconcile_outcomes(uow, routing, *, now=None, limit=500):
     """Durable checkpoint wakes on the existing Task inbox, not provider retries.
 
@@ -384,13 +392,16 @@ def reconcile_outcomes(uow, routing, *, now=None, limit=500):
             summary='Required outcome needs verification: ' + outcome['description'], required=targets)
         attempt = min(outcome['check_attempts'] + 1, 5)
         exhausted = attempt >= 5
+        reported = _reported(outcome)
         if event_id is not None:
             # Delivered: wake once. The agent answers with proof or a new check time.
             next_check, exhausted = None, False
+            if UNDELIVERED in (outcome['blocker'] or ''):
+                outcome.update(state='blocked' if reported else 'open', blocker=reported)
             blocker = outcome['blocker'] or 'Check time passed: record proof or set a new check time'
         else:
             next_check = None if exhausted else timestamp(lambda: datetime.fromisoformat(at.replace('Z', '+00:00')) + timedelta(minutes=5 * 2 ** (attempt - 1)))
-            blocker = 'Verification delivery blocked: no eligible responsible agent' + ('; retry limit reached' if exhausted else '')
+            blocker = '; '.join([*([reported] if reported else []), UNDELIVERED, *(['retry limit reached'] if exhausted else [])])
         # A reminder reports nothing, so it leaves the revision alone: a report or an owner decision made from the earlier
         # reading still counts. The row was read in this same writing transaction.
         uow.connection.execute('UPDATE task_outcomes SET next_check_at=?,check_attempts=?,last_event_id=?,state=?,blocker=?,'

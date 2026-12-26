@@ -854,12 +854,3 @@ function agpadTick() {
 // A cheap local reconciliation keeps edits in the shared task cache visible.
 // Refresh only the visible agent pane.
 setInterval(agpadTick, 1000);
-
-function agpadInboxAge(at, unavailable = 'Time unavailable') {
-  const checked = Date.parse(at);
-  if (!Number.isFinite(checked)) return unavailable;
-  const minutes = Math.max(0, Math.floor((Date.now() - checked) / 60000));
-  const [amount, unit] = minutes >= 1440 ? [Math.floor(minutes / 1440), 'day']
-    : minutes >= 60 ? [Math.floor(minutes / 60), 'hour'] : [minutes, 'minute'];
-  return `${amount} ${unit}${amount === 1 ? '' : 's'} ago`;
-}

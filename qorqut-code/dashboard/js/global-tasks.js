@@ -141,10 +141,10 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
     host.querySelector('[data-more]')?.addEventListener('click', () => load(true));
   }
 
-  async function changeState(id, requested) {
+  async function changeState(id) {
     const task = rows.find(t => t.id === id);
     if (!task) return;
-    const status = requested || tNext(task.status);
+    const status = tNext(task.status);
     if (!status || !T_STATES.includes(status) || status === task.status) return;
     const snapshot = await taskStateSet(null, task, status);
     if (!current() || !snapshot?.error) return;

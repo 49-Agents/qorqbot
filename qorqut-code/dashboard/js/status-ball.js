@@ -8,4 +8,4 @@ const ntStatusClosed = status => status === "done" || status === "cancelled";  /
 const ntIsTaskLine = raw => /^[ \t]*-/.test(raw || "");
 const ntBallAttr = value => String(value).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const ntBallLabel = status => `Status: ${NT_STATUS_LABEL[status] || status}. Click to change.`;
-const ntBallHtml = (status, i, attrs = "") => `<button type="button" class="ntball ntb-${ntBallAttr(status)}" data-i="${i}" aria-label="${ntBallAttr(ntBallLabel(status))}"${attrs}><span class="ntdot"></span></button>`;
+const ntBallHtml = (status, i) => `<button type="button" class="ntball ntb-${ntBallAttr(status)}" data-i="${i}" aria-label="${ntBallAttr(ntBallLabel(status))}"><span class="ntdot"></span></button>`;

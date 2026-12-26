@@ -5,7 +5,6 @@
 .ac-row-cat { color: var(--fg-2); line-height: 0; padding-top: 2px; }
 .ac-row-text { flex: 1; margin: 0; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .ac-row .ltask { flex: none; width: 26px; height: 26px; padding: 0; background: none; color: var(--fg-2); }
-.ac-edit { height: 26px; padding: 0 10px; }
 .ac-row-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 0 24px; font: 11px/1.3 var(--mono, monospace); color: var(--fg-3); }
 .ac-row-details { margin: 6px 0 0 24px; font-size: 12px; color: var(--fg-2); }
 .ac-row-details p { white-space: pre-wrap; margin: 4px 0; }
@@ -15,8 +14,6 @@
 .ac-row.withdrawn .ac-row-text { text-decoration: line-through; color: var(--fg-3); }
 .ac-withdrawn { font: 10px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-3); border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; white-space: nowrap; }
 .ac-tag { border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; }
-.ac-withdrawn-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-2); }
-.ac-tags { margin: 8px 0; }
 .ac-row-discussion { margin-top: 8px; font-size: 12px; }
 .ac-row-discussion summary { cursor: pointer; color: var(--fg-2); }
 .ac-revisions { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; margin: 8px 0; }

@@ -1395,7 +1395,8 @@ def run_dashboard_files(files, jobs, run_dir, serial, per_file):
         reader = TapReader(progress)
         command = [node, "--test", "--test-reporter=tap",
                    "--test-concurrency=%d" % (1 if serial or per_file else jobs)]
-        command.append("--test-timeout=%d" % (DASHBOARD_FILE_SECONDS * 1000))
+        # The time limit fails a test but leaves its timers running, and they would keep its file open for good.
+        command += ["--test-timeout=%d" % (DASHBOARD_FILE_SECONDS * 1000), "--test-force-exit"]
         command.extend(str(REPO_ROOT / name) for name in group)
         log_path = run_dir / ("worker-dashboard-%d.log" % (index + 1))
         invalid_utf8 = False

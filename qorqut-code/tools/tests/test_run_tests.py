@@ -1535,7 +1535,7 @@ test('passed', () => {})
 const test = require('node:test')
 test.todo('pending', () => { throw Error('expected') })
 test('real # TODO in title', () => { throw Error('original message') })
-test('cancel me', () => new Promise(() => {}))
+test('cancel me', { timeout: 200 }, () => new Promise(() => {}))
 test.skip('skipped', () => {})
 """, 1, (4, 0, 1, 1, 1, 1))
         for text in ("real", "TODO in title", "original message", "cancel me", "cancelled"):
@@ -1585,7 +1585,8 @@ test('never ends', () => new Promise(() => { setInterval(() => {}, 1000) }))
         summary = out.getvalue()
         self.assertEqual(status, 1, summary)
         self.assertIn("suite dashboard: 2 files, 3 tests\n  passed 2, failed 0, errors 1,", summary)
-        self.assertRegex(summary, r"a-stuck\.test\.js — cancelled: test timed out after 2000ms")
+        # Node versions differ in what they time out: the file, or the test in it.
+        self.assertRegex(summary, r"(a-stuck\.test\.js|never ends) — cancelled: test timed out after 2000ms")
 
 
 class GitChanges(unittest.TestCase):

@@ -15,11 +15,6 @@
 .agent-workspace-app .agsplit.phone-compact .agpad .agfocus { min-width:0; min-height:0; padding:0; }
 .agent-workspace-app .agsplit.phone-compact .agpad .agfocus > header,
 .agent-workspace-app .agsplit.phone-compact .agpad .agfocus > .attention-queue { zoom:1; }
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus .agfocus-actions { opacity:1; pointer-events:auto; }
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus .agfocus-row { min-height:44px; gap:6px; }
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus .agfocus-marker,
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus .agfocus-row .agfocus-task-state { min-height:44px; }
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus .agfocus-row .agfocus-scope { position:static; grid-row:2; justify-self:start; max-width:100%; opacity:1; pointer-events:auto; }
 .agent-workspace-app .agsplit.phone-compact .agpad .agfocus-dock,
 .agent-workspace-app .agsplit.phone-compact .agpad .agfocus-dock-content,
 .agent-workspace-app .agsplit.phone-compact .agpad .rw,
@@ -30,8 +25,7 @@
 .agent-workspace-app .agsplit.phone-compact .agpad .rw .rw-head .rw-close,
 .agent-workspace-app .agsplit.phone-compact .agpad .rw .rw-head .rw-open-thread { min-width:44px; min-height:44px; }
 .agent-workspace-app .agsplit.phone-compact .agpad .rw-dashboard { overflow:auto; overscroll-behavior:contain; }
-.agent-workspace-app .agsplit.phone-compact .agpad .tdetail .flds,
-.agent-workspace-app .agsplit.phone-compact .agpad .agfocus-detail-body .tdetail .flds { grid-template-columns:minmax(0,1fr); gap:4px; }
+.agent-workspace-app .agsplit.phone-compact .agpad .tdetail .flds { grid-template-columns:minmax(0,1fr); gap:4px; }
 .agent-workspace-app .agsplit.phone-compact .agpad .rw-dashboard :is(p, h3, h4, dd, a) { overflow-wrap:anywhere; }
 .agent-workspace-app .agsplit.phone-compact .agpad .record-actions,
 .agent-workspace-app .agsplit.phone-compact .agpad .task-inline-actions { flex-wrap:wrap; gap:8px; }

@@ -29,15 +29,14 @@ SHA256 = re.compile(r'[a-f0-9]{64}')  # matched against the whole value (fullmat
 UNRESOLVED = 'Unresolved historical source identity'
 
 
-def human(uow, identity, project_id, *, owner_only=False):
+def human(uow, identity):
     actor = uow.repository('principals').get(identity) if identity else None
     if not actor or actor['kind'] != 'human':
         return None
     installation = uow.repository('installation').get('service')
-    owner = bool(installation and installation['owner_principal_id'] == identity)
-    if owner_only and not owner:
+    if not installation or installation['owner_principal_id'] != identity:
         return None
-    return {'id': identity, 'name': actor['display_name'], 'role': 'owner' if owner else 'human'}
+    return {'id': identity, 'name': actor['display_name'], 'role': 'owner'}
 
 
 def counted(state, retry_failed=False):
@@ -154,7 +153,7 @@ def snapshots(uow, seen, *, retry_failed=False, limit=50):
         if kind == 'signoff_response':
             row = uow.repository('signoffs', project_id=project_id).get(identity, required=True)
             decision = row['decision_json']
-            actor = human(uow, decision.get('by'), project_id, owner_only=True)
+            actor = human(uow, decision.get('by'))
             if not actor or decision.get('kind') not in {'approve', 'reject', 'respond'}:
                 continue
             blocks = _blocks(decision.get('notes') if decision['kind'] == 'respond' else decision.get('feedback'), actor)
@@ -174,7 +173,7 @@ def snapshots(uow, seen, *, retry_failed=False, limit=50):
             packet = contribution(kind, identity, project_id, actor, at, blocks, context)
         else:
             note = uow.repository('thread_messages', project_id=project_id).get(identity, required=True)
-            actor = human(uow, note.get('author_id'), project_id, owner_only=True)
+            actor = human(uow, note.get('author_id'))
             if not actor or not note['body'].strip():
                 continue
             blocks = _blocks(note['body'], actor)

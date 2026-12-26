@@ -23,9 +23,8 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 
-from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_bytes
 from qorqut_operations.documents.journal_access import JOURNAL_KINDS
 from qorqut_operations.items import UNAVAILABLE as ITEM_UNAVAILABLE
@@ -35,9 +34,7 @@ from qorqut_operations.tasks.schema import CLOSED_STATES
 
 from . import access
 
-SECTIONS = ("all", "work", "signoffs", "actions", "documents", "tables", "automation", "other")
 DOCUMENT_TYPES = frozenset({"material", "person", "topic"})
-DOCUMENT_KINDS = {"context_topic": "topic", "context_person": "person"}
 # Documents whose registered kind has an existing authorized read of that record. ``context_upload`` is a mutation
 # staging an upload and runtime records such as working memory are never inventory documents.
 SKIPPED_DOCUMENTS = frozenset({"context_upload", "context_map", "context_index", "working_memory",
@@ -62,8 +59,6 @@ PAGE_EXAMINE = 4
 AUTHORIZATION_BUDGET = 500
 # The reason a candidate cannot be shown is never disclosed: only these mean "skip it silently".
 SKIP = frozenset(access.UNAVAILABLE) | ITEM_UNAVAILABLE | {"project_archived"}
-# A whole family the caller may not read is omitted, never disclosed and never fatal to the rest of the page.
-FAMILY_SKIP = SKIP | {"forbidden", "scope_required"}
 
 
 def normalized(**values) -> dict:
@@ -91,12 +86,6 @@ def owned(uow, item, project_id):
 def target_key(item) -> tuple:
     """Deduplication identity: the target's own scope is part of its identity, never its bare ID."""
     return item["type"], item["id"], item.get("project_id")
-
-
-def item_key(item) -> tuple:
-    """The total inventory order key: timestamp desc, then type, true owning scope and canonical id ascending."""
-    ts = item.get("updated_at") or item.get("created_at") or ""
-    return ts, item["type"], "" if item.get("project_id") is None else item["project_id"], item["id"]
 
 
 def _instant(ts):
@@ -823,14 +812,5 @@ class Inventory:
         raise DomainError("operation_unavailable", "This document has no read operation")
 
 
-def list_schema():
-    return schema({"project_id": UUID,
-                   "scope": {"enum": ["project", "global"]},
-                   "section": {"enum": list(SECTIONS)}, "root_tasks_only": {"type": "boolean"},
-                   "include_closed": {"type": "boolean"}, "include_archived": {"type": "boolean"},
-                   "cursor": {"type": "string", "maxLength": 2000},
-                   "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, ("project_id",))
-
-
-__all__ = ["DOCUMENT_TYPES", "Inventory", "MAX_LIMIT", "SECTIONS", "association", "list_schema", "normalized",
+__all__ = ["DOCUMENT_TYPES", "Inventory", "MAX_LIMIT", "association", "normalized",
            "owned", "section_of", "target_key"]

@@ -15,11 +15,9 @@ from qorqut_operations.storage.specs import TableSpec
 OWNER = "extension-deliveries"
 TABLE = "extension_deliveries"
 INDEX = "extension_deliveries_entry"
-POINTS = ("start", "owner_message", "after_tool", "stop", "timed")
-# ``in_effect`` is not a delivery: it marks when a ``timed`` entry came into effect for the agent, the anchor of its first
-# nudge one ``every`` later (each later one is anchored at the last delivery).
-PLACES = ("shown", "rest_file", "in_effect")
 
+# In ``place``, ``in_effect`` is not a delivery: it marks when a ``timed`` entry came into effect for the agent, the anchor
+# of its first nudge one ``every`` later (each later one is anchored at the last delivery).
 SCHEMA = (
     """CREATE TABLE extension_deliveries (
     id TEXT PRIMARY KEY,

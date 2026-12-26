@@ -13,7 +13,6 @@ Watcher) is found by its role; a repeatable one (session) by its name.
 from __future__ import annotations
 
 import hashlib
-import json
 
 from qorqut_operations.contracts import DomainError, new_id, plain, utc_now
 from qorqut_operations.document_history.files import seed_document
@@ -50,8 +49,7 @@ def _existing(connection, role_id, name):
     return None
 
 
-def ensure_agent(runtime, *, name, display_name, role, scope, assignment_brief, plugins=(), agent_runtime=None,
-                 tool_policy=None, presentation=None) -> str:
+def ensure_agent(runtime, *, name, display_name, role, scope, assignment_brief, plugins=(), agent_runtime=None) -> str:
     """The agent id of the active holder, created first when there is none; its workspace files are completed either way."""
     role = plain(role)
     if role["id"] not in roles.SUPPORTED_GLOBAL_ROLES:
@@ -68,7 +66,7 @@ def ensure_agent(runtime, *, name, display_name, role, scope, assignment_brief, 
                  "display_name": display_name, "status": "active",
                  "runtime": agent_runtime or default_runtime(role["id"], uow), "role": role, "scope": plain(scope),
                  "assignment_brief": assignment_brief, "plugins": plain(list(plugins)),
-                 "tool_policy": tool_policy or {"overrides": {}}, "presentation": dict(presentation or {}),
+                 "tool_policy": {"overrides": {}}, "presentation": {},
                  "created_at": utc_now()}, resolver.registry)
             resolver.packages_for_profile(profile, connection=uow.connection)
             uow.repository("principals").insert({"id": identity, "kind": "agent", "created_at": profile.data["created_at"],

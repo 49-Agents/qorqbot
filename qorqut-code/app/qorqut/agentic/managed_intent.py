@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 
 from qorqut import file_identity
-from qorqut.private_files import read_private_file
 from qorqut_agentic.changes import normalize_attribution
 from qorqut_agentic.store import Store, _verify_layout
 from qorqut_agentic.util import iso, new_id
@@ -348,27 +347,3 @@ def _read_retained(paths, raw, prior_raw):
         return _validate(paths, intent, prior_raw, prior)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         raise _conflict('Invalid retained managed intent: ' + str(exc)) from exc
-
-
-def encode(paths, intent, prior_raw):
-    validate(paths, intent, prior_raw)
-    raw = canonical(intent) + b'\n'
-    if len(raw) > MAX_INTENT_BYTES:
-        raise _conflict('Managed intent exceeds size bound')
-    return raw
-
-
-def decode(paths, raw, prior_raw):
-    if not isinstance(raw, bytes) or len(raw) > MAX_INTENT_BYTES:
-        raise _conflict('Invalid managed intent bytes')
-    try:
-        intent = json.loads(raw, object_pairs_hook=_unique)
-        if canonical(intent) + b'\n' != raw:
-            raise ValueError('Noncanonical managed intent')
-        return validate(paths, intent, prior_raw)
-    except (ValueError, TypeError) as exc:
-        raise _conflict('Invalid managed intent encoding: ' + str(exc)) from exc
-
-
-def read(paths, path, prior_raw):
-    return decode(paths, read_private_file(path, max_bytes=MAX_INTENT_BYTES), prior_raw)

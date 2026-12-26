@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 import secrets
@@ -17,7 +16,6 @@ from qorqut.bootstrap.client import path_has_symlink
 from qorqut_operations.contracts import DomainError, Principal, canonical_bytes
 from qorqut_system import locks, private_files
 
-COOKIE_NAME = "qorqut_session"
 SESSION_SECONDS = 12 * 60 * 60
 
 
@@ -345,11 +343,3 @@ class OriginPolicy:
             raise DomainError("invalid_origin", "This browser origin is not permitted")
         if mutation and (supplied is None or normalize_origin(supplied) != origin or request.headers.get("sec-fetch-site") not in (None, "same-origin")):
             raise DomainError("csrf_required", "Owner mutations require the same browser origin")
-
-    def local_bootstrap(self, request):
-        try:
-            return (request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
-                    and (request.url.hostname == "localhost" or ipaddress.ip_address(request.url.hostname).is_loopback)
-                    and request.headers.get("sec-fetch-site") in (None, "none", "same-origin"))
-        except ValueError:
-            return False

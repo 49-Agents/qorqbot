@@ -108,8 +108,6 @@ class HostBoards:
         return None
 
 
-# A delegated Task in one of these states is a result or a blocker Ordubashy answers for.
-OVERSIGHT_STATES = frozenset({"done", "cancelled", "blocked"})
 # The states in which an agent has stopped working on a Task: finished, given up, or parked.
 STOPPED = ("done", "cancelled", "blocked", "waiting")
 

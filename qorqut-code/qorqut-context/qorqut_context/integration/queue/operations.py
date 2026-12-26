@@ -18,7 +18,7 @@ from qorqut_operations.application.registry import CatalogEntry, OperationDescri
 from qorqut_context.integration.queue.outcomes import TerminalOutcomes, require_outcomes
 from qorqut_context.integration.queue.queue import (OPERATIONS, STATES, detail, general_arguments, general_values, input_view,
                                                    list_inputs, lookup, no_executions, public_payload)
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import DomainError, new_id, plain, selected_namespace
 
 QUEUE_ENTRIES = (CatalogEntry("context_queue_list", False, "read"), CatalogEntry("context_queue_get", False, "read"),
                  CatalogEntry("context_queue_submit", True, "records"), CatalogEntry("context_queue_retry", True, "records"),
@@ -62,11 +62,6 @@ CONTROL_INPUT = schema({"input_id": UUID, "expected_state": {"enum": list(STATES
                         "rationale": {"type": "string", "minLength": 1, "maxLength": 2000}}, ("input_id", "expected_state"))
 
 
-def queue_namespace(ctx, arguments):
-    """The caller's own namespace: its selected project, otherwise Global (which needs a global capability)."""
-    return "project:" + ctx.project_id if ctx.project_id else "global"
-
-
 def decide(uow, row, intent: str, expected_state: str) -> tuple[str, str, dict | None]:
     """The control's immediate status, the input's next state and its resolution, from the input's current state."""
     if row["state"] != expected_state:
@@ -102,7 +97,7 @@ class ContextQueueOperations:
         return CatalogContribution("context-queue", QUEUE_ENTRIES, self.descriptors())
 
     def descriptors(self):
-        common = dict(scope_kinds=SCOPE_KINDS, global_capability="read_global_context", resolve_namespace=queue_namespace)
+        common = dict(scope_kinds=SCOPE_KINDS, global_capability="read_global_context", resolve_namespace=selected_namespace)
         page_output = schema({"items": {"type": "array", "items": INPUT_OUTPUT}, "next_cursor": NULLABLE_TEXT,
                               "queue_blocked": {"type": "boolean"}, "blocked_input_id": NULLABLE_TEXT},
                              ("items", "next_cursor", "queue_blocked", "blocked_input_id"))

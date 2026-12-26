@@ -19,7 +19,6 @@ from qorqut_operations.contracts import DomainError
 from qorqut.composition.locations import agent_workspace_of
 from .operations import BROWSER_OPERATION
 from .targets import DESKTOP_KEY, DESKTOP_TARGETS, BrowserTargets
-from .turns import BrowserTurnQueue
 
 # What a stateless native handle names when it is the caller's own configured browser.
 OWN = "own"
@@ -48,7 +47,6 @@ logger = logging.getLogger(__name__)
 class BrowserAccess:
     def __init__(self, runtime):
         self.runtime = runtime
-        self.turns = getattr(runtime, "browser_turns", None) or BrowserTurnQueue()
         self.targets = BrowserTargets(runtime)
         self.clock = time.monotonic
         self._session_ensure_lock = threading.Lock()
@@ -69,15 +67,10 @@ class BrowserAccess:
         config = installation_config()
         return config['browser_runtime'] if config else str(component(self.runtime.paths, 'app') / 'tools/browser')
 
-    def configured_control(self, principal, action, *, consumer_id=None, turn_id=None, lease_id=None):
-        """Main-session access to the agent's configured browser is lease-free; nothing is stored."""
-        browser_key = "configured:" + principal.id
-        if action == "acquire":
-            return {"turn": {"id": None, "lease_id": None, "state": "owning"},
-                    "target": self._worker_target(browser_key, principal.id)}
-        if action in {"renew", "release"}:
-            return {"turn": {"id": None, "lease_id": None, "state": "owning" if action == "renew" else "released"}}
-        raise DomainError("validation_error", "Unsupported configured browser action")
+    def configured_control(self, principal):
+        """Main-session access to the agent's configured browser is lease-free; nothing is stored, renewed or released."""
+        return {"turn": {"id": None, "lease_id": None, "state": "owning"},
+                "target": self._worker_target("configured:" + principal.id, principal.id)}
 
     @staticmethod
     def _digest(text):
@@ -91,17 +84,13 @@ class BrowserAccess:
         return ("b" + self._digest("configured:" + principal_id + ":" + surface_id)
                 + self._digest(principal_id + ":" + consumer + ":" + surface_id))
 
-    def owns_native_handle(self, principal_id, handle):
-        return (isinstance(handle, str) and re.fullmatch(r"b[a-f0-9]{12}", handle) is not None
-                and handle[1:7] == self._digest("configured:" + principal_id))
-
     def native_target(self, principal_id, handle):
         """What a stateless native handle of this principal names: ``OWN`` (its configured browser), the surface ID of a managed
         desktop it selected, or ``None`` when the handle is not a stateless one of this principal."""
-        if self.owns_native_handle(principal_id, handle):
-            return OWN
         if not isinstance(handle, str) or re.fullmatch(r"b[a-f0-9]{12}", handle) is None:
             return None
+        if handle[1:7] == self._digest("configured:" + principal_id):
+            return OWN
         def names(selected):
             return handle[1:7] == self._digest("configured:" + principal_id + ":" + selected)
         return (next((surface for surface in DESKTOP_TARGETS if names(surface)), None)
@@ -175,44 +164,30 @@ class BrowserAccess:
             data = active_global(uow.connection, principal_id)
         return data is not None and data["role"]["id"] == SESSION_ROLE
 
-    def _ensure_lock(self):
-        lock = getattr(self, "_session_ensure_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._session_ensure_lock = lock
-        return lock
-
     def _set_session_ensure_backoff(self, *, failed):
-        clock = getattr(self, "clock", time.monotonic)
-        with self._ensure_lock():
-            self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF if failed else 0.0
+        with self._session_ensure_lock:
+            self._session_ensure_until = self.clock() + _SESSION_ENSURE_BACKOFF if failed else 0.0
 
     def _ensure_session_browser(self):
         """Run owner-side browser ensure once at a time with short failure backoff; returns True when acquire should retry."""
-        manager = getattr(self.runtime, "browser_manager", None)
-        if manager is None:
-            return False
-        clock = getattr(self, "clock", time.monotonic)
-        seen_epoch = getattr(self, "_session_ensure_epoch", 0)
-        with self._ensure_lock():
-            epoch = getattr(self, "_session_ensure_epoch", 0)
-            if seen_epoch != epoch:
+        seen_epoch = self._session_ensure_epoch
+        with self._session_ensure_lock:
+            if seen_epoch != self._session_ensure_epoch:
                 return True
-            if clock() < getattr(self, "_session_ensure_until", 0.0):
+            if self.clock() < self._session_ensure_until:
                 return False
             try:
-                ran = self._run_owner_ensure(manager)
+                ran = self._run_owner_ensure(self.runtime.browser_manager)
             except Exception as exc:
                 if isinstance(exc, DomainError):
                     logger.debug("Automatic session browser ensure failed (%s)", exc.code)
                 else:
                     logger.warning("Automatic session browser ensure failed", exc_info=True)
-                self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF
-                return False
+                ran = False
             if not ran:
-                self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF
+                self._session_ensure_until = self.clock() + _SESSION_ENSURE_BACKOFF
                 return False
-            self._session_ensure_epoch = epoch + 1
+            self._session_ensure_epoch += 1
             self._session_ensure_until = 0.0
             return True
 
@@ -435,10 +410,8 @@ class BrowserAccess:
         """The browsers the configured Ordubashy can select by id, as ``{id, label}``: the managed Global desktops, then each
         session's tabs in the Shared browser under the session's agent ID. Read only: it takes no turn, lease or handle and returns no URL or endpoint."""
         self.authorize_ordubashy(actor)
-        with self.runtime.database.read() as uow:
-            browsers = self.targets.catalog(uow, actor.principal.id)
-        return {"browsers": browsers + [{"id": agent, "label": self._worker_label(agent, name)}
-                                        for agent, name in self.worker_browsers(actor.principal.id).items()]}
+        return {"browsers": self.targets.catalog() + [{"id": agent, "label": self._worker_label(agent, name)}
+                                                     for agent, name in self.worker_browsers(actor.principal.id).items()]}
 
     def _worker_label(self, agent, name):
         """A worker's entry is its tabs in the Shared browser. A worker that is not connected to it yet (or whose record
@@ -494,7 +467,6 @@ class BrowserAccess:
             raise DomainError("validation_error", "Unsupported browser action")
         if body.get("project_id") is not None:
             raise DomainError("validation_error", "browser_turn takes no project_id; projects have no browsers")
-        import uuid
         if not actor.registration_id or not actor.credential_id:
             raise DomainError("forbidden", "Native MCP browser access requires a registered agent's configured browser")
         browser_id = body.get("browser_id")

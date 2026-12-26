@@ -50,9 +50,6 @@ CODEX_MARKER = "# Managed by qorqut owner-session preparation"
 CODEX_END = "# End qorqut owner-session preparation"
 CODEX_NEWLINE = "# Original config final newline:"
 MODES = {CREDENTIAL: 0o600, HEADERS: 0o700}
-# Every file preparation may create or rewrite in a prepared root, and the folders it may create for them.
-MANAGED_FILES = (CREDENTIAL, HEADERS, REGISTRATION, ".mcp.json", *INSTRUCTION_FILES, ".gitignore", CODEX_CONFIG)
-MANAGED_DIRECTORIES = (DIRECTORY, CODEX_CONFIG.split("/")[0])
 VERSION = 1
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,512}$")
 

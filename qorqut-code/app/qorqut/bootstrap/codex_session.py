@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import uuid
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.errors import DomainError
 from qorqut_system import platform, private_files
 from .client import load_registration
 from .transcript_snapshot import run as snapshot_transcript

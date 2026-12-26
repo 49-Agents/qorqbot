@@ -76,7 +76,6 @@ UNSUCCESSFUL = (REJECTED, 'failed', 'blocked')
 # and ``applied`` once it was carried out) or a request was answered (``answered``); what the answer says is not read.
 # Pending, rejected, failed, conflicted and cancelled do not, and neither does a replaced Signoff.
 SIGNOFF_DECIDED = ('approved', 'applied', 'answered')
-OUTCOME_LIMIT = 256
 TITLE_CLIP, TEXT_CLIP, NOTE_CLIP = 60, 100, 150
 # What a hook event is told as, and the events whose texts stay with a step while it is in hand.
 EVENT_KINDS = {'started': 'plan_step_started', 'done': 'plan_step_done', 'submitted': 'plan_step_submitted',

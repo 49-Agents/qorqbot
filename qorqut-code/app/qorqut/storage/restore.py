@@ -119,6 +119,8 @@ class Nightly:
     def listed(folder):
         rows = []
         for path in sorted(Path(os.path.realpath(folder)).glob("*/generation.json")):
+            if path.parent.name.startswith(maintenance_gate.UNFINISHED_COPY):
+                continue
             try:
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 rows.append({"id": saved["generation_id"], "created_at": saved["created_at"],
@@ -254,8 +256,8 @@ def _alone(paths):
 
 def _same(first, second):
     if first.is_symlink() or second.is_symlink():
-        return (first.is_symlink() and second.is_symlink()
-                and private_files.read_link(first) == private_files.read_link(second))
+        return first.is_symlink() and second.is_symlink() and (
+            private_files.read_link(first) == private_files.read_link(second))
     if first.is_dir() and second.is_dir():
         return all(_entries(Path(parent)) == _entries(second / Path(parent).relative_to(first))
                    and all(_same(Path(parent) / name, second / Path(parent).relative_to(first) / name) for name in names)

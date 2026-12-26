@@ -9,7 +9,7 @@ from qorqut_operations.application.plans import PlanBuilder, apply_records
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.projects.archive import ProjectArchive
 from qorqut_operations.storage.database import Database
-from qorqut_operations.tasks.outcomes import read_items, reconcile_outcomes, record_verified
+from qorqut_operations.tasks.outcomes import UNDELIVERED, read_items, reconcile_outcomes, record_verified
 from qorqut_operations.tasks.writes import TaskWrites
 from task_harness import Harness
 
@@ -337,6 +337,55 @@ class OutcomeTests(Harness):
         self.assertIn('no eligible', row['blocker'])
         with self.db.transaction() as uow:
             self.assertEqual(reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-02-01T00:00:00Z'), [])
+
+    def test_a_wake_delivered_after_a_blocked_delivery_reopens_the_outcome(self):
+        task = self.task(None)
+        item = self.add(task)
+        own = self.add(task, 'own', next_check_at='2099-01-01T00:30:00Z')
+        self.ok(self.report(task, own, blocker='Vendor has not answered', next_check_at='2099-01-01T00:30:00Z'))
+
+        def activate(active):
+            with self.db.transaction() as uow:
+                uow.connection.execute("UPDATE agent_profiles SET status=?", ('active' if active else 'inactive',))
+                uow.connection.execute("UPDATE principals SET active=? WHERE kind='agent'", (int(active),))
+        activate(False)
+        with self.db.transaction() as uow:
+            result, = reconcile_outcomes(uow, self.tasks.ports.routing, now=FUTURE)
+        self.assertIsNone(result['event_id'])
+        self.assertEqual(self.outcome(task, item['id'])['state'], 'blocked')
+        activate(True)
+        with self.db.transaction() as uow:
+            for result in reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-01-01T01:00:00Z'):
+                self.assertIsNotNone(result['event_id'])
+        current = self.outcome(task, item['id'])
+        self.assertEqual((current['state'], current['blocker']),
+                         ('open', 'Check time passed: record proof or set a new check time'))
+        # A blocker somebody recorded is not the delivery's to clear.
+        current = self.outcome(task, own['id'])
+        self.assertEqual((current['state'], current['blocker']), ('blocked', 'Vendor has not answered'))
+
+    def test_a_reported_blocker_is_kept_through_failed_deliveries(self):
+        task = self.task(None)
+        item = self.add(task)
+        self.ok(self.report(task, item, blocker='Vendor has not answered', next_check_at=FUTURE))
+
+        def activate(active):
+            with self.db.transaction() as uow:
+                uow.connection.execute("UPDATE agent_profiles SET status=?", ('active' if active else 'inactive',))
+                uow.connection.execute("UPDATE principals SET active=? WHERE kind='agent'", (int(active),))
+
+        def check(at):
+            with self.db.transaction() as uow:
+                result, = reconcile_outcomes(uow, self.tasks.ports.routing, now=at)
+            row, = self.rows('SELECT state,blocker FROM task_outcomes WHERE id=?', item['id'])
+            return result['event_id'], row['state'], row['blocker']
+        activate(False)
+        for at in ('2099-01-01T01:00:00Z', '2099-01-01T02:00:00Z'):         # said once, however often it fails
+            self.assertEqual(check(at), (None, 'blocked', 'Vendor has not answered; ' + UNDELIVERED))
+        activate(True)
+        event, state, blocker = check('2099-01-01T03:00:00Z')
+        self.assertIsNotNone(event)
+        self.assertEqual((state, blocker), ('blocked', 'Vendor has not answered'))
 
     def test_task_tick_runs_outcome_check_without_touching_requested_deadline(self):
         task = self.task(None, due='2098-12-31')

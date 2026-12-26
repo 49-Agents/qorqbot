@@ -286,7 +286,6 @@ class InboxService(OperationsInboxService):
             if expected_generation is not None and (type(expected_generation) is not int or expected_generation != generation):
                 raise DomainError('inbox_generation_stale', 'Inbox ownership changed during verification')
             same = row and row['consumer_id'] == consumer
-            rebound = False
             if not same and not owner_selection and self.startup_owned(ctx.principal_id, consumer, uow):
                 raise DomainError('inbox_session_superseded', 'This session was replaced; retire its helpers')
             if owner_selection and binding is None:
@@ -302,7 +301,6 @@ class InboxService(OperationsInboxService):
                     if old_state != 'dead':
                         raise DomainError('inbox_binding_ambiguous', 'Same session has a different live or unknown native process identity')
                     generation += 1
-                    rebound = True
                 if not same and row and not owner_selection:
                     raise DomainError('inbox_selection_required',
                         "The agent's conversation is awaiting host verification")
@@ -326,7 +324,7 @@ class InboxService(OperationsInboxService):
             return {'inbox_consumer_id':consumer,'inbox_generation':generation,
                     'inbox_desired_state':row['desired_state'] if row else 'running'}
 
-    def pending_owner_conversations(self, ctx, session_id, uow, *, page_size=100):
+    def pending_owner_conversations(self, ctx, session_id, uow):
         """Whether this exact configured coordinator or worker session has visible pending owner deliveries.
 
         Inspect a finite, keyset-paginated snapshot, stopping at the first
@@ -336,8 +334,6 @@ class InboxService(OperationsInboxService):
         Page memory is bounded; worst-case authorization work is proportional to
         the pending private backlog.
         """
-        if type(page_size) is not int or not 1 <= page_size <= 200:
-            raise DomainError('validation_error', 'Private inbox page size must be between 1 and 200')
         ctx = self.context(ctx, uow)
         private = getattr(self.app, 'private_conversations', None)
         if private is None or private.participants(uow)[1] != ctx.principal_id:
@@ -367,8 +363,8 @@ class InboxService(OperationsInboxService):
                 "SELECT e.* FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id "
                 "WHERE d.agent_id=? AND d.acknowledged_at IS NULL "
                 "AND e.source_type='owner_conversations' AND e.id>? AND e.id<=? "
-                "ORDER BY e.id ASC LIMIT ?",
-                (ctx.principal_id, cursor, maximum, page_size)).fetchall()
+                "ORDER BY e.id ASC LIMIT 100",
+                (ctx.principal_id, cursor, maximum)).fetchall()
             if not rows:
                 return False
             for row in rows:

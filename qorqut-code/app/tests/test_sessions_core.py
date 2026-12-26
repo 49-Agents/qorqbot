@@ -255,6 +255,19 @@ class SessionCase(ExperienceCase):
         args = {'title': 'Draft the note', 'brief': 'Write the note.', **values}
         return self.ok('sessions_start', args, ctx=self.manager)['session']
 
+    def schedule(self, **values):
+        """A session one run of a schedule queued: the saved start is the default one with ``values``."""
+        schedule_id, stamp = new_id(), '2026-11-22T00:00:00.000000Z'
+        ref = {'title': 'Nightly', 'type': 'general', 'brief': 'Do it.', 'toolkits': [], **values}
+        with self.runtime.database.transaction() as uow:
+            uow.repository('schedules', project_id=None).insert({
+                'id': schedule_id, 'scope': 'global', 'project_id': None, 'name': 'nightly', 'created_by': self.owner,
+                'created_at': stamp, 'updated_by': self.owner, 'updated_at': stamp, 'when_json': {'kind': 'daily'},
+                'occurrence_count': 0, 'next_at': None, 'last_slot': None, 'action_kind': 'session',
+                'action_ref_json': ref, 'status': 'active', 'paused_reason': None, 'paused_by': None,
+                'approval_json': None, 'legacy_ref': None})
+            return self.sessions.start_scheduled(uow, {'id': schedule_id, 'action_ref_json': ref})
+
     def row(self, identity):
         with self.runtime.database.read() as uow:
             return session_store.get(uow.connection, identity)
@@ -577,6 +590,15 @@ class SessionServiceTests(SessionCase):
         self.refused('sessions_model_set', {'session_id': identity, 'model': 'no-such-model'}, ctx=self.manager)
         self.refused('sessions_model_set', {'session_id': identity}, ctx=self.manager)
         self.refused('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.ctx_of(identity), code='forbidden')
+
+    def test_a_model_set_on_a_scheduled_session_that_is_not_settled_is_refused_and_the_session_opens_as_its_schedule_says(self):
+        identity = self.schedule(effort='high')
+        self.refused('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.manager, code='busy')
+        self.refused('sessions_model_set', {'session_id': identity, 'effort': 'low'}, ctx=self.manager, code='busy')
+        self.tickle()
+        row = self.row(identity)
+        self.assertEqual((row['state'], row['model'], row['effort']), ('running', 'sonnet', 'high'))
+        self.assertEqual([item['text'] for item in self.chat.opened], ['Do it.'])
 
     def test_an_ended_session_is_deactivated_after_its_capture(self):
         identity = self.start()['id']

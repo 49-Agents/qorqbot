@@ -6,7 +6,7 @@ from dataclasses import asdict
 import math
 import re
 
-from .input_modes import GENERAL, ACTION
+from .input_modes import ACTION
 from .schema import Conflict, ContextError, encode, identifier, text, value_key
 
 

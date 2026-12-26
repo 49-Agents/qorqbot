@@ -40,7 +40,7 @@ from qorqut.outbound_files.validation import validate_sha256
 from . import binding as installation
 from . import media_send
 from .client import validate_chat_id
-from .operations import PROGRAM
+from .operations import CHAT_UNKNOWN, PROGRAM
 
 OPERATION = "whatsapp_send_file"
 PREVIEW_TYPE = "whatsapp_account"
@@ -51,8 +51,6 @@ DESCRIPTION = instruction_text('file-operations-propose-sending-one-file-from-th
 CAPTIONLESS = ("audio", "voice")
 PRUNE_DAYS = 14
 PRUNE_SECONDS = PRUNE_DAYS * 24 * 60 * 60
-CHAT_UNKNOWN = ("chat_id is not in the owner's WhatsApp chat list; use the exact chat id that whatsapp_read (action chats) "
-                "returns. This concerns this chat only: WhatsApp sending itself is set up and working")
 NO_FILE = "file no longer available; propose again"
 UNAVAILABLE = "The file could not be prepared; propose again"
 TEMPORARY = ".proposed-"
@@ -259,7 +257,7 @@ class WhatsAppFileOperations:
             mime = self._kind_check(folder, temporary, kind, authorized.filename)
             self.outbox.keep(folder, temporary, copied.sha256, copied.size)
             pending.pop_all()
-            thumbnail = self._thumbnail(folder, copied.sha256, kind) if kind == "image" else ""
+            thumbnail = self._thumbnail(folder, copied.sha256) if kind == "image" else ""
             self.outbox.prune(folder)
         return {"sha256": copied.sha256, "name": authorized.filename, "kind": kind, "mime": mime, "size": copied.size,
                 "thumbnail": thumbnail, "caption": caption}
@@ -274,7 +272,8 @@ class WhatsAppFileOperations:
         finally:
             os.close(descriptor)
 
-    def _thumbnail(self, folder, sha256, kind):
+    @staticmethod
+    def _thumbnail(folder, sha256):
         descriptor = private_files.open_entry(folder, sha256, READ_FLAGS)
         try:
             with os.fdopen(descriptor, "rb", closefd=False) as stream:

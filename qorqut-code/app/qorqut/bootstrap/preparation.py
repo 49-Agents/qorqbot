@@ -79,7 +79,7 @@ def runtime_compatibility(runtime: str, version: str) -> dict:
             "verification": "version_and_generated_contract", "live_session_observed": False}
 
 
-def checkpoint_protocols(versions: dict, reports: dict) -> dict:
+def checkpoint_protocols(reports: dict) -> dict:
     """Per-client protocol 1 enablement, recorded in the local registration."""
     from .features import checkpoint_supported
     return {runtime: 1 if reports[runtime]["supported"] and checkpoint_supported(_agent_cli(provider)) else 0
@@ -212,7 +212,7 @@ class Projection:
     metadata: dict
 
 
-def _project_code_root(resolver, data, project) -> Path | None:
+def _project_code_root(resolver, project) -> Path | None:
     """The project's existing code tree, or ``None`` when it has none; every global may carry out explicitly assigned code work."""
     code = project_code(resolver.paths, project)
     if path_has_symlink(code) or (code.exists() and not code.is_dir()):
@@ -225,9 +225,8 @@ def skill_projection(resolver, data, originals=None) -> tuple[dict, dict]:
     view = resolver.require_agentic_view()
 
     def read():
-        available = frozenset(tool["canonical_operation"] for tool in data["tools"] if tool["available"])
         metadata, bodies = resolver.managed_skills(
-            data, selection=data["agentic_selection"], available_operations=available,
+            data, selection=data["agentic_selection"],
             in_effect=tuple(tuple(item) for item in data.get("extensions_in_effect", ())), originals=originals)
         files = {directory + name + "/" + relative_path(path): body
                  for name, resources in bodies.items() for path, body in resources.items()
@@ -341,7 +340,7 @@ def agent_zshrc(launch_settings: str, consent_marker: str, workspace: str, trust
             + _cli_wrappers(launch_settings, consent_marker, workspace, trust_command))
 
 
-def start_parts(resolver, data: dict, instructions, skill_files: dict, *, always_skills: bool, inbox_available: bool,
+def start_parts(data: dict, instructions, skill_files: dict, *, always_skills: bool, inbox_available: bool,
                 work_loop: str = "") -> dict:
     """What AGENTS.md carries beyond the workspace text, as ``behavior.workspace.documents`` takes it: the managed rules, the
     startup context, the always-loaded skills and, last, the ``work_loop`` it is given (``agents/role_workflow.py``).
@@ -453,7 +452,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         # Every active project; no membership is assumed.
         projects = uow.connection.execute("SELECT * FROM projects WHERE archived_at IS NULL ORDER BY id").fetchall()
         for project in projects:
-            code_root = _project_code_root(resolver, data, project)
+            code_root = _project_code_root(resolver, project)
             if code_root is not None:
                 code_roots.append(code_root)
             folder = project_root(resolver.paths, project)
@@ -555,7 +554,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         inbox_available=inbox_available, session=session,
         guidance="".join(connection.guidance(agentic_view=view)
                          for server, connection in extension_connections.items() if server in prepared),
-        **start_parts(resolver, data, instructions, start_skill_files, always_skills=always_skills,
+        **start_parts(data, instructions, start_skill_files, always_skills=always_skills,
                       inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy, session=session)))
     codex_targets = {
         'bootstrap': [executable, '-I', '-m', 'qorqut.bootstrap.claude_session',
@@ -833,7 +832,7 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
     instance_guidance = seed_instance_guidance(resolver, data)
     projection = build_projection(resolver, config, registration_id=registration_id, endpoint=endpoint,
         interpreter=interpreter, capture_transcripts=capture_transcripts,
-        checkpoint_protocol=checkpoint_protocols(versions, reports),
+        checkpoint_protocol=checkpoint_protocols(reports),
         interpreter_validator=interpreter_validator, codex_permission_mode=codex_permission_mode,
         previous_connections=old.get("prepared_connections", old.get("external_connections", [])))
     if registration and not migrate_legacy:

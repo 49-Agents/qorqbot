@@ -1,8 +1,6 @@
 """Update admission and recovery against a temporary package and instance."""
 from contextlib import redirect_stderr, redirect_stdout
-import fcntl
 import hashlib
-import importlib.util
 import io
 import json
 import os

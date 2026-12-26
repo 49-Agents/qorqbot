@@ -81,13 +81,14 @@ def beneath(tasks, task_id) -> list[dict]:
     return found
 
 
-def check(ctx, uow, arguments, before, current, *, blocked_by=()) -> list[dict]:
-    """Refuse a write that breaks a rule above; returns the open work to close along with ``current`` (usually none)."""
+def check(ctx, uow, arguments, before, current, *, at, blocked_by=()) -> list[dict]:
+    """Refuse a write made ``at`` this time that breaks a rule above; returns the open work to close along with ``current``
+    (usually none). A snooze that has passed was woken once already and brings nobody back."""
     was, now = (before["status"] if before else None), current["status"]
     agent = ctx.principal_kind == "agent"
     parent_id = current.get("parent_id")
     if agent and work(current):
-        if (now in PARKED and was != now and not current.get("snoozed_until") and not current.get("due")
+        if (now in PARKED and was != now and not (current.get("snoozed_until") or "") > at and not current.get("due")
                 and not (now == "blocked" and blocked_by)):
             raise DomainError("validation_error",
                               f"A {now} Task needs the time you come back to it: set snoozed_until or due in the same write"
@@ -135,7 +136,7 @@ def check(ctx, uow, arguments, before, current, *, blocked_by=()) -> list[dict]:
     return []
 
 
-def closed_values(task, status, at) -> dict:
+def closed_values(status, at) -> dict:
     """The recorded change of a Task closed along with its parent."""
     values = {"status": status, "updated_at": at}
     if status == "done":

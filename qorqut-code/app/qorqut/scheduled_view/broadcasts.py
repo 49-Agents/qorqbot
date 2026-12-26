@@ -16,15 +16,21 @@ from qorqut_operations.background.schedule import RoutineError
 
 from .common import (
     HISTORY_LIMIT,
+    add_unclaimed,
+    json_dict,
     json_loads_safe,
+    last_firing,
     make_history,
     make_item,
     parse_utc,
     principal_name,
     principal_ref,
     project_ref,
+    restamp,
+    scope_of,
     stamp_utc,
     table_exists,
+    unclaimed_firings,
 )
 from .workflows import _describe_when, _resolve_approval, _workflow_next_times
 
@@ -63,49 +69,19 @@ def _delivery_groups(connection) -> dict[str, dict[str, Any]]:
         outcome = deliveries[0]["state"] if len(states) == 1 else "mixed"
         timestamps = [parse_utc(d["finished_at"] or d["created_at"]) for d in deliveries]
         timestamps = [t for t in timestamps if t is not None]
-        latest[bid] = {
-            "at": stamp_utc(max(timestamps)) if timestamps else None,
-            "outcome": outcome,
-            "summary": f"Occurrence {occ} ({len(deliveries)} recipient{'s' if len(deliveries) != 1 else ''})",
-            "cost_usd": None,
-        }
+        latest[bid] = last_firing(stamp_utc(max(timestamps)) if timestamps else None, outcome,
+                                  f"Occurrence {occ} ({len(deliveries)} recipient{'s' if len(deliveries) != 1 else ''})")
     return latest
 
 
-def _unclaimed_firings(connection, *, limit: int | None = None) -> list:
-    """Firings of message schedules the engine did not claim (``skipped_*``, ``claim_failed``), newest first."""
-    if not (table_exists(connection, "schedule_firings") and table_exists(connection, "schedules")):
-        return []
-    sql = (
-        "SELECT f.id, f.schedule_id, f.slot, f.fired_at, f.claim_outcome, f.detail, "
-        "s.name AS schedule_name, s.scope, s.project_id, s.action_ref_json "
-        "FROM schedule_firings f JOIN schedules s ON s.id = f.schedule_id AND s.action_kind = 'message' "
-        "AND json_extract(s.action_ref_json, '$.reminder_id') IS NULL "
-        "WHERE f.claim_outcome != 'claimed' ORDER BY f.fired_at DESC, f.id DESC"
-    )
-    if limit is not None:
-        return connection.execute(sql + " LIMIT ?", (limit,)).fetchall()
-    return connection.execute(sql).fetchall()
-
-
-def _last_firings(connection, bid_by_schedule: dict[str, str]) -> dict[str, dict[str, Any]]:
+def _last_firings(connection, bid_by_schedule: dict[str, str], unclaimed) -> dict[str, dict[str, Any]]:
     """Latest delivery or unclaimed firing per schedule id, whichever is newer."""
     by_broadcast = _delivery_groups(connection)
     latest: dict[str, dict[str, Any]] = {}
     for schedule_id, bid in bid_by_schedule.items():
         if bid in by_broadcast:
             latest[schedule_id] = by_broadcast[bid]
-    seen: set[str] = set()
-    for row in _unclaimed_firings(connection):
-        sid = row["schedule_id"]
-        if sid in seen:
-            continue
-        seen.add(sid)
-        at = stamp_utc(parse_utc(row["fired_at"]))
-        current = latest.get(sid)
-        if current is None or (at and (current["at"] or "") < at):
-            latest[sid] = {"at": at, "outcome": row["claim_outcome"], "summary": row["detail"], "cost_usd": None}
-    return latest
+    return add_unclaimed(latest, unclaimed)
 
 
 def read_broadcasts(
@@ -120,6 +96,7 @@ def read_broadcasts(
     history: list[dict[str, Any]] = []
     names_by_broadcast: dict[str, str] = {}
     schedule_by_broadcast: dict[str, str] = {}
+    unclaimed = unclaimed_firings(connection, "s.action_kind = 'message' AND json_extract(s.action_ref_json, '$.reminder_id') IS NULL")
 
     if table_exists(connection, "schedules"):
         has_payload = table_exists(connection, "broadcasts")
@@ -134,17 +111,14 @@ def read_broadcasts(
         ).fetchall()
         bid_by_schedule: dict[str, str] = {}
         for row in rows:
-            action = json_loads_safe(row["action_ref_json"], {})
-            bid_by_schedule[row["id"]] = str(action.get("broadcast_id") or row["id"]) if isinstance(action, dict) else row["id"]
-        firings = _last_firings(connection, bid_by_schedule)
+            bid_by_schedule[row["id"]] = str(json_dict(row["action_ref_json"]).get("broadcast_id") or row["id"])
+        firings = _last_firings(connection, bid_by_schedule, unclaimed)
         for row in rows:
             bid = bid_by_schedule[row["id"]]
             display_name = row["name"] or bid
             names_by_broadcast[bid] = display_name
             schedule_by_broadcast[bid] = row["id"]
-            when = json_loads_safe(row["when_json"], {})
-            if not isinstance(when, dict):
-                when = {}
+            when = json_dict(row["when_json"])
             recipients_raw = json_loads_safe(row["recipients_json"], [])
             who = []
             for rec in recipients_raw if isinstance(recipients_raw, list) else []:
@@ -154,19 +128,12 @@ def read_broadcasts(
                         who.append(ref)
             status, status_reason = _display_status(row)
             tz_name = when.get("timezone")
-            if status == "ended":
-                next_times: list[str] = []
-            else:
-                next_times = _workflow_next_times(row, when, now, tz_name or "UTC")
             raw = {**when, "delivery": row["delivery"], "occurrence_count": row["occurrence_count"], "next_at": row["next_at"]}
             if when.get("kind") == "interval":
                 try:
                     raw["every_seconds"] = int(interval_period(when).total_seconds())
                 except RoutineError:
                     pass
-            proj = project_ref(projects, row["project_id"])
-            approved_by, approval_info = _resolve_approval(connection, row["approval_json"], principals)
-            ended_at = stamp_utc(parse_utc(row["updated_at"])) if status == "ended" else None
             items.append(
                 make_item(
                     id=row["id"],
@@ -174,22 +141,19 @@ def read_broadcasts(
                     name=display_name,
                     text=row["message"] if row["message"] is not None else display_name,
                     who=who,
-                    scope=row["scope"] or ("project" if row["project_id"] else "global"),
-                    project=proj,
+                    scope=scope_of(row),
+                    project=project_ref(projects, row["project_id"]),
                     when_words=_describe_when(when),
                     when_raw=raw,
                     timezone=tz_name,
-                    next_at=next_times[0] if next_times else None,
-                    next_times=next_times,
+                    next_times=_workflow_next_times(row, when, now, tz_name or "UTC") if status != "ended" else [],
                     status=status,
                     status_reason=status_reason,
                     created_by=principal_name(principals, row["created_by"]),
                     created_by_id=row["created_by"],
-                    approved_by=approved_by,
-                    approval=approval_info,
+                    approval=_resolve_approval(connection, row["approval_json"], principals)[1],
                     last_firing=firings.get(row["id"]),
-                    archived_project=bool(proj and proj.get("archived")),
-                    ended_at=ended_at,
+                    ended_at=restamp(row["updated_at"]) if status == "ended" else None,
                 )
             )
 
@@ -244,14 +208,13 @@ def read_broadcasts(
                     scope="project" if scope_proj_id else "global",
                     project=proj,
                     fired_at=stamp_utc(fired_dt) or deliveries[0]["created_at"],
-                    slot=stamp_utc(parse_utc(slot)) if slot else None,
+                    slot=restamp(slot),
                     outcome=outcome,
                     summary=" · ".join(summary_parts),
                 )
             )
 
-    for row in _unclaimed_firings(connection, limit=HISTORY_LIMIT):
-        proj = project_ref(projects, row["project_id"])
+    for row in unclaimed[:HISTORY_LIMIT]:
         history.append(
             make_history(
                 id=row["id"],
@@ -259,10 +222,10 @@ def read_broadcasts(
                 schedule_id=row["schedule_id"],
                 name=row["schedule_name"] or row["schedule_id"],
                 who=[],
-                scope=row["scope"] or ("project" if row["project_id"] else "global"),
-                project=proj,
-                fired_at=stamp_utc(parse_utc(row["fired_at"])) or row["fired_at"],
-                slot=stamp_utc(parse_utc(row["slot"])),
+                scope=scope_of(row),
+                project=project_ref(projects, row["project_id"]),
+                fired_at=restamp(row["fired_at"]) or row["fired_at"],
+                slot=restamp(row["slot"]),
                 outcome=row["claim_outcome"],
                 summary=row["detail"],
             )
