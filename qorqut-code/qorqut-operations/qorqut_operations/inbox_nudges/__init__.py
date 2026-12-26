@@ -6,7 +6,7 @@ supplies the verified native binding and the current event authorization (``Visi
 and settles each attempt with what the transport reported. Eligibility is event-based: an event is announced at most once to a
 native conversation. See ``state`` for the rule."""
 
-from .contracts import (ATTEMPT_STATES, DEFERRED_RETRY_SECONDS, FAILED_RETRY_SECONDS, MINIMUM_REPEAT_SECONDS, NUDGE_TEXT,
+from .contracts import (ATTEMPT_STATES, DEFERRED_RETRY_SECONDS, FAILED_RETRY_SECONDS, MINIMUM_REPEAT_SECONDS,
                         PENDING_SAMPLE, STATUS_NOTE, UNAVAILABLE_RETRY_SECONDS, Binding, Observation, Outcome, Reservation,
                         Waiting, source_key)
 from .ports import Visibility
@@ -15,5 +15,5 @@ from .service import InboxNudges
 from .state import Policy
 
 __all__ = ["ATTEMPT_STATES", "Binding", "DEFERRED_RETRY_SECONDS", "FAILED_RETRY_SECONDS", "InboxNudges", "MINIMUM_REPEAT_SECONDS",
-           "NUDGE_TEXT", "OWNER", "Observation", "Outcome", "PENDING_SAMPLE", "Policy", "REQUIRED_TABLES", "Reservation",
+           "OWNER", "Observation", "Outcome", "PENDING_SAMPLE", "Policy", "REQUIRED_TABLES", "Reservation",
            "STATUS_NOTE", "UNAVAILABLE_RETRY_SECONDS", "Visibility", "Waiting", "source_key", "storage_contribution"]

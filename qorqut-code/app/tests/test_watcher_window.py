@@ -3,9 +3,12 @@ the receipt its report asks for. The Trace file is the synthetic fixture of ``te
 import json
 import tempfile
 import unittest
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from qorqut_operations.contracts import InvocationOptions, new_id, plain
 
+from qorqut.native_chat import store as chat
+from qorqut.native_chat.contracts import InputRequest
 from qorqut.trace import read
 from qorqut.trace.tools import Trace
 from qorqut.watcher.operations import Watcher
@@ -50,14 +53,26 @@ class WindowCase(ExperienceCase):
                 'started_at': slot, 'seen_at': None, 'finished_at': None, 'result_json': None})
         return identity
 
-    def session(self, name):
+    def session(self, name, client='claude'):
         """An agent that is a session Ordubashy manages, named ``name.lower()`` in ``event`` and ``said``."""
         identity = self.ids[name.lower()] = self.agent(f'session-{name.lower()}', name).principal_id
         with self.runtime.database.transaction() as uow:
             uow.connection.execute(
                 'INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,toolkits_json,client,model,'
-                "folder,created_at) VALUES(?,'general',?,?,'running','[]','{}','[]','claude','sonnet','/session',?)",
-                (identity, name, self.lead, T(0)))
+                "folder,created_at) VALUES(?,'general',?,?,'running','[]','{}','[]',?,'sonnet','/session',?)",
+                (identity, name, self.lead, client, T(0)))
+
+    def sent(self, agent, text):
+        """The input that delivers a message of Ordubashy's to a session."""
+        agent = self.ids[agent]
+        request = InputRequest(agent, 'direct_message', new_id(), text, principal_id=self.lead)
+        with self.runtime.database.transaction() as uow:
+            binding = {'agent_id': agent, 'provider': 'claude', 'conversation_id': 's1', 'id': 'binding'}
+            uow.connection.execute(
+                'INSERT INTO native_sessions(id,agent_id,provider,conversation_id,generation,transport,process_pid,'
+                'process_started,observed_at,verified_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                ('binding', agent, 'claude', 's1', 1, 'terminal', 1, 'started', T(0), T(0)))
+            return chat.insert_input(uow.connection, binding, request, chat.request_hash(request), state='submitting')['id']
 
     def event(self, ts, kind, summary, agent='lead', **more):
         return self.store.add(ts, kind, summary, agent=self.ids[agent], **more)
@@ -229,16 +244,24 @@ class WindowCase(ExperienceCase):
         self.message(self.owner, self.lead, 'UNSHOWN-human', T(2, 3))
         self.message(self.worker, self.lead, 'UNSHOWN-old', T(9, 1))
 
-        # A session: its manager's brief and follow-up are recorded as the owner's; what the owner typed to it stays.
+        # A session: its manager's brief and follow-up are recorded as the owner's; what the owner typed to it stays, also
+        # when it opens a conversation.
         self.session('Scout')
-        self.said(T(3, 0), 'UNSHOWN-brief: count the chairs.', 'scout', conversation='s1')
-        self.said(T(3, 1), 'Count the tables too.', 'scout', conversation='s1')
+        self.said(T(3, 0), 'UNSHOWN-brief: count the chairs.', 'scout', conversation='s1',
+                  refs={'record_uuid': str(uuid5(NAMESPACE_URL, 'brief'))})
+        self.said(T(3, 1), 'Count the tables too.', 'scout', conversation='s1', refs={'record_uuid': str(uuid4())})
         self.said(T(3, 2), 'Message from your manager:\n\nUNSHOWN-follow-up', 'scout', conversation='s1',
-                  refs={'native_input_id': 'i1'})
-        self.said(T(3, 3), 'And the lamps.', 'scout', conversation='s2', refs={'native_input_id': 'i2'})
+                  refs={'record_uuid': str(uuid4()), 'native_input_id': self.sent('scout', 'UNSHOWN-follow-up')})
+        self.said(T(3, 3), 'And the lamps.', 'scout', conversation='s2', refs={'record_uuid': str(uuid4())})
+
+        # Codex keeps no uuid of ours: there the first message and one that says so are the manager's.
+        self.session('Ranger', 'codex')
+        for minute, text in enumerate(('UNSHOWN-codex-brief', 'Message from your manager: UNSHOWN-codex-follow-up', 'Count the doors.')):
+            self.said(T(3, 4, minute), text, 'ranger', conversation='c1', refs={'record_uuid': str(uuid4())})
 
         report = self.window()['report']
         self.assertNotIn('UNSHOWN', report)
+        self.assertIn('Count the doors.', report)
         lines = report.split('\n')
 
         def line(words):

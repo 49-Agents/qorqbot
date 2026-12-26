@@ -19,8 +19,7 @@ What the timeline holds, and nothing else (no thinking, reads, nudges, inbox eve
 - Ordubashy's tool calls that change something, one line each, 200. A call inside ``operations_batch`` is opened from the
   batch's body and counts by its own name;
 - the owner to any other agent: ``owner_message``, 300. What a session is handed is recorded as the owner's whoever wrote
-  it, so its manager's words are left out: the brief that opened it, which is the first message of a conversation and has
-  no native input of its own, and each later one, which says it is from the manager.
+  it, so the messages its manager sent it are left out (``read.message_sender``; for Codex ``codex_manager_words``).
 
 An entry reads "time  names  kind  [id]  text". A cut one ends with "… (trace_open <id>)", a cut message with
 "… (agents_messages_list)", whose id is the message's public id.
@@ -216,9 +215,10 @@ class Window:
 
     # ----- the Trace --------------------------------------------------------------------------------------------------
 
-    def managers_words(self, uow, trace, found) -> set:
-        """The ids among ``found`` of the ``owner_message`` events that hand a session its manager's words."""
-        sessions = {row['id'] for row in uow.connection.execute(f'SELECT id FROM {SESSIONS}')}
+    def codex_manager_words(self, uow, trace, found) -> set:
+        """The ids among ``found`` of the ``owner_message`` events that hand a Codex session its manager's words. Codex keeps no
+        uuid of ours on a message, so its place and text tell: the first of a conversation, or one that says so."""
+        sessions = {row['id'] for row in uow.connection.execute(f"SELECT id FROM {SESSIONS} WHERE client='codex'")}
         ids = [mark.id for mark in found if mark.kind == 'owner_message' and mark.agent_id in sessions]
         if not ids:
             return set()
@@ -247,10 +247,10 @@ class Window:
             mark.id for mark in found
             if (mark.kind == 'telegram_in' and mark.refs.get('signoff_note_id') in notes)
             or (mark.kind == 'owner_message' and mark.agent_id == lead and mark.refs.get('signoff_note_id') in notes | replies))
-        others = self.managers_words(uow, trace, found)
+        others = self.codex_manager_words(uow, trace, found)
         items = []
         for mark in found:
-            if mark.id in folds.consumed or mark.id in others:
+            if mark.id in folds.consumed or mark.id in others or view.sender(mark):
                 continue
             batch = False
             if mark.kind == 'tool_call':

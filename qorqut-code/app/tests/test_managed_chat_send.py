@@ -34,7 +34,7 @@ from qorqut.native_archive import CaptureError
 from qorqut.native_chat import arbiter as arbiter_module, chat as chat_module, commands, nudges, schema, store
 from qorqut.native_chat.arbiter import AgentLocks, InputArbiter
 from qorqut.native_chat.chat import MANAGED_FIELDS, NativeChat
-from qorqut.native_chat.contracts import InputRequest, InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS, TYPE_CHAT
+from qorqut.native_chat.contracts import InputRequest, InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS, TYPE_CHAT, TYPE_TELEGRAM
 from qorqut.native_chat.probe import Observation, SessionProbe
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
@@ -88,7 +88,7 @@ class Database:
                     raise AssertionError(f"missing {table} row {identity}")
                 return dict(row) if row is not None else None
             return SimpleNamespace(get=get)
-        return SimpleNamespace(connection=self.connection, repository=repository)
+        return SimpleNamespace(connection=self.connection, repository=repository, require_write=lambda: None)
 
     def count(self, table):
         return self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -304,6 +304,18 @@ class SendOpenTests(ChatCase):
         live = store.live_session(self.db.connection, AGENT)
         self.assertEqual((live["id"], live["transport"], live["conversation_id"]), (result["binding"]["binding_id"], "managed", CONVERSATION))
         self.assertEqual((result["input"]["session_id"], self.inputs()), (live["id"], 1))
+
+    def test_a_notice_waits_while_the_agent_hands_over_and_the_owners_message_does_not(self):
+        self.open()
+        handing_over = {AGENT}
+        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in handing_over)
+        with mock.patch.object(self.arbiter, "_attempt", return_value="attempted") as attempt:
+            held = self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events.")
+            self.assertEqual((held.state, held.reason, attempt.called), ("deferred", "session_starting", False))
+            self.assertEqual(self.arbiter.submit(InputRequest(AGENT, TYPE_TELEGRAM, "telegram:one", "Stop all sends.",
+                                                              principal_id=OWNER)), "attempted")
+            handing_over.clear()
+            self.assertEqual(self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), "attempted")
 
     def test_a_message_to_a_closed_agent_at_its_usage_limit_is_not_what_opens_it(self):
         account_state.reset_for_tests()

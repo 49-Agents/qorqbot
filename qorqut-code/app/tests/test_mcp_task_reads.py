@@ -10,10 +10,12 @@ from unittest.mock import PropertyMock, patch
 from uuid import uuid4
 
 from qorqut.composition.assembly import host_assembly
+from qorqut.domains.tasks.ports import HostHandovers
 from qorqut.service.changes import ChangeFeed
 from qorqut.transport import mcp
 from qorqut.transport.mcp_presentation import present, split_detail
 from qorqut_operations.application.engine import Application
+from qorqut_operations.application.plans import timestamp
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal
 from qorqut_operations.items import ItemContribution, ItemResolver
@@ -86,7 +88,7 @@ class TaskHarness(unittest.TestCase):
         lookup = NS(resource=noop, resolve=noop, relationship_item=noop, fingerprint=noop)
         items = ItemResolver(self.app, [ItemContribution("test", ("task",), lookup)],
                              candidates=NS(candidates=lambda *a: ()))
-        self.tasks = TaskOperations(self.app, items, ports=ports())
+        self.tasks = TaskOperations(self.app, items, ports=ports(handovers=HostHandovers()))
         for descriptor in self.tasks.descriptors():
             self.registry.register(descriptor)
 
@@ -133,7 +135,7 @@ def task(**overrides):
         "parent": {"id": "task-0", "title": "Parent", "status": "open"},
         "children": [child(number) for number in range(2, 9)], "children_has_more": False,
         "status_line": "Waiting on the key.", "next_step": "Harbor retries after the owner sends the key.",
-        "note_count": 20, "notes_next_cursor": "cursor-1", "notes": [note(number) for number in range(1, 8)],
+        "note_count": 20, "notes_next_cursor": "cursor-1", "notes": [note(number) for number in range(7, 0, -1)],
         "tags": ["billing"], "fields": {"budget": 10}, "kind": "request_to_owner",
         "overview": "Long maintained summary.", "outcomes": [{"id": "outcome-1"}],
         "related_tasks": [{"id": "task-9"}], "stalled": False,
@@ -149,32 +151,52 @@ class TaskGetPresentationTests(unittest.TestCase):
     def test_the_decision_fields_survive_and_the_rest_is_full_detail(self):
         shown = self.shown(task())
 
-        for key in ("id", "revision", "project_id", "project_name", "title", "status", "work_status", "kind",
-                    "created_by", "created_by_name",
-                    "assignee_ids", "assignees", "worker_ids", "workers", "blocked_by", "blockers",
-                    "unresolved_blockers", "due", "snoozed_until", "status_line", "next_step",
+        for key in ("id", "revision", "project_id", "project_name", "title", "status", "kind", "created_by",
+                    "assignee_ids", "workers", "blockers", "unresolved_blockers", "due", "snoozed_until", "status_line", "next_step",
                     "input_needed", "input_requests", "input_version", "input_request_missing", "parent"):
             self.assertIn(key, shown)
-        self.assertEqual(shown["assignees"], [{"id": "agent-1", "kind": "agent", "name": "Harbor"}])
+        self.assertEqual(shown["assignee_ids"], ["agent-1"])
         self.assertEqual(shown["workers"], [{"id": "agent-1", "kind": "agent", "display_name": "Harbor"},
                                             {"id": "owner-1", "kind": "human", "display_name": "Robin"}])
         for key in ("tags", "fields", "overview", "blocks", "outcomes", "related_tasks", "stalled",
-                    "follow_up", "snoozed"):
+                    "follow_up", "snoozed", "work_status", "assignees", "worker_ids", "blocked_by", "created_by_name"):
             self.assertNotIn(key, shown)
 
+    def test_a_field_that_says_something_of_its_own_stays(self):
+        other = {"id": "agent-2", "kind": "agent", "name": "Quay"}
+        shown = self.shown(task(work_status="open", assignee_ids=["agent-2"], assignees=[other], created_by="agent-3",
+                                created_by_name="Pier", blockers=[]))
+
+        self.assertEqual((shown["work_status"], shown["assignees"], shown["created_by_name"], shown["blocked_by"]),
+                         ("open", [other], "Pier", ["task-8"]))
+        self.assertNotIn("assignee_ids", shown)
+
     def test_notes_keep_the_newest_three_and_every_note_holding_the_owner_s_words(self):
-        notes = [note(1), note(2, author="owner-1", name="Robin", kind="human"),
-                 note(3, attribution={"kind": "explicit_owner_statement"}),
-                 note(4), note(5), note(6), note(7)]
+        notes = [note(7), note(6), note(5), note(4),
+                 note(3, attribution={"kind": "explicit_owner_statement", "statement_text": "Do it today"}),
+                 note(2, author="owner-1", name="Robin", kind="human"), note(1)]
         shown = self.shown(task(notes=notes))
 
-        self.assertEqual([item["id"] for item in shown["notes"]], ["note-2", "note-3", "note-5", "note-6", "note-7"])
+        self.assertEqual([item["id"] for item in shown["notes"]], ["note-7", "note-6", "note-5", "note-3", "note-2"])
         self.assertEqual([item["body"] for item in shown["notes"]],
-                         ["note 2", "note 3", "note 5", "note 6", "note 7"])
+                         ["note 7", "note 6", "note 5", "note 3", "note 2"])
+        self.assertEqual(shown["notes"][3]["attribution"]["statement_text"], "Do it today")
         self.assertEqual(shown["notes_omitted"], 2)
-        self.assertIn('response_detail="full"', shown["notes_omitted_read"])
+        self.assertIn("response_detail=full", shown["notes_omitted_read"])
         self.assertEqual(shown["note_count"], 20)
-        self.assertEqual(shown["notes_next_cursor"], "cursor-1")
+
+    def test_two_handover_notes_of_each_author_stay_and_the_older_ones_are_counted(self):
+        def handover(number, text, **who):
+            return note(number, body="Handoff: " + text, **who)
+        notes = [handover(9, "the owner's message of 9 Dec, 10:00 is partly. Unchanged."), note(8), note(7), note(6),
+                 handover(5, "unchanged since then"), handover(4, "the draft is in the folder"), handover(3, "an older state"),
+                 handover(2, "what the session found", author="session-1", name="Dock"), handover(1, "the first state")]
+        handovers = [f"note-{number}" for number in (1, 2, 3, 4, 5, 9)]
+        shown = present("tasks_get", {"status": "ok", "data": {"task": task(notes=notes), "handover_notes": handovers}},
+                        "compact")["data"]["task"]
+
+        self.assertEqual([item["id"] for item in shown["notes"]], ["note-9", "note-8", "note-7", "note-4", "note-2"])
+        self.assertEqual((shown["older_handover_notes"], shown["notes_omitted"]), (3, 1))
 
     def test_children_are_a_count_and_the_first_five(self):
         shown = self.shown(task())
@@ -245,10 +267,38 @@ class TaskReadIntegrationTests(TaskHarness):
 
         requested = self.agent_read("tasks_get", task_id=made["id"], notes_limit=2)["task"]
         self.assertEqual([row["body"] for row in requested["notes"]], ["Third comment", "Second comment"])
-        self.assertTrue(requested["notes_next_cursor"])
+        self.assertNotIn("notes_next_cursor", requested)
+        self.assertEqual(requested["note_count"], 3)
 
         empty = self.task(None, title="A Task without comments")
         self.assertEqual(self.agent_read("tasks_get", task_id=empty["id"])["task"]["notes"]["count"], 0)
+
+    def test_only_what_a_filing_wrote_is_a_handover_note(self):
+        made = self.commented_task()
+        for number in range(1, 5):
+            if number == 2:                     # the first note only reads like one: nothing was filed before it
+                at = timestamp()
+                with self.db.transaction() as uow:
+                    uow.repository("compactions", project_id=None).insert(dict(id="filing", agent_id=self.lead, reason="context",
+                        requested_at=at, request_json={}, listed_from=at, listed_until=at, filed_at=at, filing_json={},
+                        opened_at=None, opened_json=None))
+            self.ok(self.invoke(self.lead, "tasks_comment", {"task_id": made["id"], "text": f"Handoff: state {number}"}))
+
+        written = [f"Handoff: state {number}" for number in range(1, 5)]
+        def handovers(data):
+            return sorted(row["body"] for row in data["notes"] if row["body"].startswith("Handoff"))
+        read = self.agent_read("tasks_get", task_id=made["id"], notes_limit=10)["task"]
+        self.assertEqual(handovers(read), ["Handoff: state 1", "Handoff: state 3", "Handoff: state 4"])
+        self.assertEqual(read["older_handover_notes"], 1)
+        full = self.agent_read("tasks_get", task_id=made["id"], notes_limit=10, response_detail="full")
+        self.assertEqual(handovers(full["task"]), written)
+        self.assertNotIn("handover_notes", full)
+        # Who reads the conversation asks for the notes: these reads leave none out.
+        for operation in ("tasks_notes_list", "tasks_thread_get"):
+            self.assertEqual(handovers(self.agent_read(operation, task_id=made["id"])), written)
+        owner = self.invoke(self.owner, "tasks_get", {"task_id": made["id"], "notes_limit": 10}).data
+        self.assertEqual(handovers(owner["task"]), written)
+        self.assertNotIn("handover_notes", owner)
 
     def test_owner_dashboard_read_still_gets_notes(self):
         made = self.commented_task()
@@ -293,7 +343,7 @@ class TaskReadIntegrationTests(TaskHarness):
                                  [("Verify open", "open")])
                 self.assertEqual(shown["outcomes"][0]["revision"], items[2]["revision"])
                 self.assertEqual(shown["outcomes"][0]["evidence_key"], items[2]["evidence_key"])
-                self.assertEqual(shown["outcomes_settled"], pointer)
+                self.assertEqual(shown["outcomes_settled"], pointer if "response_detail" in arguments else 2)
         for arguments in ({}, {"response_detail": "full"}):
             with self.subTest(include_settled_outcomes=True, arguments=arguments):
                 shown = self.agent_read("tasks_get", task_id=made["id"], include_settled_outcomes=True, **arguments)["task"]
@@ -323,9 +373,8 @@ class TaskReadIntegrationTests(TaskHarness):
         receipt = self.agent_read("tasks_outcome_report", task_id=made["id"], outcome_id=item["id"],
                                   expected_outcome_revision=item["revision"], evidence_key=item["evidence_key"],
                                   reference="Delivery receipt checked", label="verified", idempotency_key=str(uuid4()))
-        follow = receipt["task"]["next_read"]
-        self.assertTrue(follow["arguments"]["include_settled_outcomes"])
-        task = self.agent_read(follow["operation"], **follow["arguments"])["task"]
+        self.assertEqual(receipt["task"]["outcomes"][0]["state"], "satisfied")
+        task = self.agent_read("tasks_get", task_id=made["id"], response_detail="full", include_settled_outcomes=True)["task"]
         self.assertEqual([(row["state"], row["evidence_reference"]) for row in task["outcomes"]],
                          [("satisfied", "Delivery receipt checked")])
 
@@ -465,7 +514,8 @@ class TaskNotesListPresentationTests(unittest.TestCase):
         self.assertEqual(shown[1]["recorder_id"], "agent-1")
         self.assertEqual(shown[1]["recorder_name"], "Harbor")
         self.assertEqual(shown[0]["body"], "note 1")
-        self.assertEqual(shown[0]["audience"], "working")
+        self.assertNotIn("attribution", shown[0])
+        self.assertEqual(shown[1]["attribution"], {"kind": "explicit_owner_statement"})
         self.assertNotIn("item_type", shown[0])
         self.assertNotIn("item_id", shown[0])
 

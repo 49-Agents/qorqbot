@@ -19,10 +19,12 @@ Provenance rules, applied to every record:
   completed ``qorqut`` MCP tool call; Claude: a ``tool_result`` JSON envelope). It is a notice entry that carries only the
   message IDs the result named; the reader checks them against the stored messages. It is never a user input, a reply, a turn
   origin or user work, and it changes no projector state.
-* A successful ``request_user_input`` result is the archived source of an agent presentation: an ordinary agent message with
-  identity-only references below it (``Entry.references``). It is derived only from the provider's own tool result for that
-  tool (Codex: a completed ``qorqut`` MCP tool call; Claude: a ``tool_result`` JSON envelope), never from assistant prose, quoted
-  JSON, a failed result or user text. It is never a completion, a user input or a turn origin, and changes no projector state.
+* The ``user_input`` of a successful result is the archived source of an agent presentation: an ordinary agent message with
+  identity-only references below it (``Entry.references``). ``request_user_input`` returns it, and so does a call that raised a
+  card with a ``chat_message``, alone or inside ``operations_batch``; the ``user_input`` of any other result is that
+  tool's data. It is derived only from the provider's own tool result
+  (Codex: a ``qorqut`` MCP tool call; Claude: a ``tool_result`` JSON envelope), never from assistant prose, quoted JSON, a failed
+  result or user text. It is never a completion, a user input or a turn origin, and changes no projector state.
 * A reply is complete only at the provider's own end-of-turn evidence. Narration before a tool call, tool-only records, owner
   echoes and system notices are never completions.
 * Every completion is a visible assistant entry of its own record, so a client can show the reply it acknowledges. The one
@@ -84,10 +86,11 @@ _INTERRUPT_RECORD = re.compile(r"\[Request interrupted by user(?: for tool use)?
 _SYNTHETIC_MODEL = "<synthetic>"
 _FILLER_TEXT = "No response requested."
 MAX_ENTRY_CHARS = 200_000
-SEND_SERVER = "qorqut"
+SERVERS = frozenset({"qorqut", "bazarlyk"})
 SEND_TOOL = "agents_message_send"
 INPUT_TOOL = "request_user_input"
-MAX_INPUTS = 8               # presentations one record can show
+INPUT_ANSWER = frozenset({"user_input", "tabs", "cards", "next"})      # all that tool answers with
+MAX_INPUTS = 20              # presentations one result can show: as many as one batch has calls
 MAX_RECEIPTS = 20            # successful sends one record can show
 MAX_RECEIPT_CHARS = 100_000  # a full-detail receipt echoes the message body; anything larger is not a receipt
 COMPLETING_STOPS = frozenset({"end_turn", "stop_sequence"})
@@ -178,55 +181,71 @@ def _result_receipts(content: Any) -> list[str]:
     return [found for found in map(_send_receipt, _result_texts(content)) if found]
 
 
-def _user_input(text: Any) -> dict | None:
-    """The presentation of one successful ``request_user_input`` result, or ``None``. Only a text that is itself the JSON success
-    envelope counts (``status`` ok and ``data`` holding ``user_input`` and at most ``tabs`` and ``next``, the page titles and the
-    guidance told to the agent only and never shown), never quoted or embedded JSON. A result archived before ``next`` existed
-    has only ``user_input`` and, for tabs, ``tabs``."""
+def _user_inputs(text: Any, *, failed: bool = False) -> list[dict]:
+    """The presentations one tool result holds. Only a text that is itself the JSON envelope counts, never quoted or embedded
+    JSON: the envelope of one call, or of ``operations_batch`` with one result per call. A batch fails as a whole when one of
+    its calls does, so of a ``failed`` result only the calls of a batch count, each by its own status."""
     if not isinstance(text, str) or len(text) > MAX_RECEIPT_CHARS or '"user_input"' not in text:
-        return None  # the cheap tests first: nearly every tool result is some other output
+        return []  # the cheap tests first: nearly every tool result is some other output
     try:
         value = json.loads(text)
     except (ValueError, RecursionError):
-        return None
-    data = value.get("data") if isinstance(value, dict) and value.get("status") == "ok" else None
-    if not isinstance(data, dict) or not {"user_input"} <= set(data) <= {"user_input", "tabs", "next"}:
-        return None
-    return user_input.presentation(data["user_input"])
+        return []
+    data = value.get("data") if isinstance(value, dict) else None
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        rows = [] if failed else [{"result": value}]
+    return [found for row in rows if isinstance(row, dict)
+            for found in [_user_input(row.get("result"), row.get("operation"))] if found]
 
 
-def _result_inputs(content: Any) -> list[dict]:
-    return [found for found in map(_user_input, _result_texts(content)) if found]
+def _user_input(result: Any, operation: str | None = None) -> dict | None:
+    """The presentation in the envelope of one call that succeeded or raised a card, or ``None``: the whole answer of
+    ``request_user_input``, or the line over the one card a call raised. What stands beside ``user_input`` in ``data`` is for the
+    agent only and never shown. ``operation`` is the call's name where the result says it."""
+    data = result.get("data") if isinstance(result, dict) and result.get("status") in ("ok", "signoff_required") else None
+    shown = user_input.presentation(data.get("user_input")) if isinstance(data, dict) else None
+    if shown is None or (set(data) <= INPUT_ANSWER and operation in (None, INPUT_TOOL)):
+        return shown
+    return shown if [reference["type"] for reference in shown["references"]] == [user_input.TYPE_SIGNOFF] else None
+
+
+def _result_inputs(content: Any, *, failed: bool = False) -> list[dict]:
+    """The presentations of one tool result, as many as one batch has calls."""
+    return [found for text in _result_texts(content) for found in _user_inputs(text, failed=failed)][:MAX_INPUTS]
 
 
 def _unique_receipts(found: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(found))[:MAX_RECEIPTS]
 
 
-def _claude_results(content: Any, found: Callable[[Any], list]) -> list:
-    """What ``found`` reads from the successful ``tool_result`` blocks of one Claude user record, in block order."""
+def _failed_block(block: dict) -> bool:
+    return bool(block.get("is_error") or block.get("isError"))
+
+
+def _claude_results(content: Any) -> list[dict]:
+    """The ``tool_result`` blocks of one Claude user record, in block order."""
     if not isinstance(content, list):
         return []
-    return [item for block in content
-            if isinstance(block, dict) and block.get("type") == "tool_result"
-            and not block.get("is_error") and not block.get("isError")
-            for item in found(block.get("content"))]
+    return [block for block in content if isinstance(block, dict) and block.get("type") == "tool_result"]
 
 
 def _claude_receipts(content: Any) -> tuple[str, ...]:
     """The unique successful send receipts of one Claude user record's ``tool_result`` blocks, in block order."""
-    return _unique_receipts(_claude_results(content, _result_receipts))
+    return _unique_receipts(found for block in _claude_results(content) if not _failed_block(block)
+                            for found in _result_receipts(block.get("content")))
 
 
 def _claude_inputs(content: Any) -> tuple[dict, ...]:
-    """The presentations of one Claude user record's successful ``request_user_input`` results, in block order."""
-    return tuple(_claude_results(content, _result_inputs)[:MAX_INPUTS])
+    """The presentations of one Claude user record's tool results, in block order."""
+    return tuple(found for block in _claude_results(content)
+                 for found in _result_inputs(block.get("content"), failed=_failed_block(block)))
 
 
 def _codex_result(item: dict, tool: str) -> Any:
     """The result content of one completed Codex ``McpToolCall`` item of ``tool``; a failed call or MCP error has none."""
     result = item.get("result")
-    if (item.get("server") not in {SEND_SERVER, "bazarlyk"} or item.get("tool") != tool or item.get("status") != "completed"
+    if (item.get("server") not in SERVERS or item.get("tool") != tool or item.get("status") != "completed"
             or item.get("error") or not isinstance(result, dict) or result.get("isError")):
         return None
     return result.get("content")
@@ -238,8 +257,12 @@ def _codex_receipts(item: dict) -> tuple[str, ...]:
 
 
 def _codex_inputs(item: dict) -> tuple[dict, ...]:
-    """The presentations of one completed Codex ``request_user_input`` call."""
-    return tuple(_result_inputs(_codex_result(item, INPUT_TOOL))[:MAX_INPUTS])
+    """The presentations of one Codex ``McpToolCall`` item."""
+    result = item.get("result")
+    if item.get("server") not in SERVERS or not isinstance(result, dict):
+        return ()
+    failed = item.get("status") != "completed" or bool(item.get("error") or result.get("isError"))
+    return tuple(_result_inputs(result.get("content"), failed=failed))
 
 
 @dataclass(frozen=True)
@@ -286,7 +309,7 @@ class Entry:
     marker_type: str | None = None
     turn_end: bool = False
     receipts: tuple[str, ...] = ()  # message IDs a successful ``agents_message_send`` result named (a notice without text)
-    # A ``request_user_input`` presentation: ``text`` is its message and these are its identity-only references, each
+    # A presentation (``user_input``): ``text`` is its message and these are its identity-only references, each
     # ``(type, id, project_id)`` in order. ``None`` for every other entry; an empty tuple is a message with no references.
     references: tuple[user_input.Key, ...] | None = None
     command: bool = False  # a slash command the user typed (``/compact``): shown as a user entry, but it asks the agent nothing

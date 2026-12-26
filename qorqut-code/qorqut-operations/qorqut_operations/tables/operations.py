@@ -155,7 +155,9 @@ class TableOperations:
             "tables_list": ({**PAGE, "query": TEXT, "include_archived": {"type": "boolean"},
                              "topic": LABEL, "table_kind": {"enum": list(crm_model.KINDS)}}, ()),
             "tables_get": ({"table_id": UUID}, ("table_id",)),
-            "tables_rows_list": ({**PAGE, "table_id": UUID, "query": {**TEXT, "description": HELP}, "equals": CELLS, "order_by": KEY, "descending": {"type": "boolean"}}, ("table_id",)),
+            "tables_rows_list": ({**PAGE, "table_id": UUID, "query": {**TEXT, "description": HELP}, "equals": CELLS, "order_by": KEY, "descending": {"type": "boolean"},
+                                  "columns": {"type": "array", "items": KEY, "minItems": 1, "maxItems": 100,
+                                              "description": "Return only the cells of these columns."}}, ("table_id",)),
             "tables_history": ({**PAGE, "table_id": UUID}, ("table_id",)),
         }
         scoped = dict(scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context", resolve_namespace=table_namespace)
@@ -242,9 +244,18 @@ class TableOperations:
             return {"items": selected, "next_cursor": cursor}
         if operation == "tables_get":
             return {"table": self.view(ctx, table, uow)}
+        columns = columns_checked(table["columns_json"])
+        if args.get("columns"):
+            unknown = set(args["columns"]) - columns.keys()
+            if unknown:
+                raise DomainError("validation_error", "columns names an unknown column", details={"columns": sorted(unknown)})
+            found = self.read(operation, ctx, {key: value for key, value in args.items() if key != "columns"}, uow)
+            for item in found["items"]:
+                if "cells" in item:             # a CRM entry this reader may not see has none
+                    item["cells"] = {key: value for key, value in item["cells"].items() if key in args["columns"]}
+            return found
         if table["table_kind"] == "crm":
             return self.crm_service().list_entries(ctx, table, args, uow, operation)
-        columns = columns_checked(table["columns_json"])
         equals = args.get("equals", {})
         cells_checked(equals, columns)
         # Numbers compare by value (1 == 1.0). JSON distinguishes e.g. true from 1.

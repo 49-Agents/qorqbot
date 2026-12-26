@@ -54,7 +54,9 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [environment-unavailable](messages/environment-unavailable.md) | environment | conditional |
 | [extension-hook-rest](messages/extension-hook-rest.md) | extension_hooks.py | conditional |
 | [extension-hook-text](messages/extension-hook-text.md) | extension_hooks.py | conditional |
-| [inbox-nudge](messages/inbox-nudge.md) | inbox_nudges/contracts.py | conditional |
+| [inbox-nudge](messages/inbox-nudge.md) | native_chat/nudges.py | conditional |
+| [inbox-nudge-more](messages/inbox-nudge-more.md) | native_chat/nudges.py | conditional |
+| [inbox-nudge-rows](messages/inbox-nudge-rows.md) | native_chat/nudges.py | conditional |
 | [initial-learning-assignment](messages/initial-learning-assignment.md) | bootstrap/initialize.py | conditional |
 | [initial-ordubashy-assignment](messages/initial-ordubashy-assignment.md) | bootstrap/initialize.py | conditional |
 | [initial-watcher-assignment](messages/initial-watcher-assignment.md) | bootstrap/initialize.py | conditional |

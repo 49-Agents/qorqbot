@@ -70,6 +70,7 @@ ACTIONS = frozenset({'PreToolUse', 'PostToolUse', 'PostToolUseFailure'})
 BOOKKEEPING = frozenset({'agent_work_update', 'inbox_acknowledge', 'inbox_resolve', 'tasks_comment', 'tasks_update',
     'notes_create', 'notes_update', 'operations_describe', 'agents_message_recipients',
     'actions_record', 'actions_correct', 'actions_withdraw'})
+HANDOFF = 'compaction_handoff_file'
 # Claude native tools that neither edit files nor run commands; subagent tools report their own hooks.
 CLAUDE_READS = frozenset({'Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'ToolSearch',
     'TodoWrite', 'Skill', 'Monitor', 'Agent', 'Task', 'TaskOutput', 'BashOutput', 'KillShell', 'TaskStop',
@@ -1292,6 +1293,25 @@ def skill_gate_main(registration_path):
         pass
 
 
+def handoff_closes(hook):
+    """Whether this call filed the handoff its conversation is closed for (``domains/compaction_handoff.py``), called alone or
+    in a batch. A refused filing, and one nobody asked for, closes nothing."""
+    tool, blocks = hook.get('tool_name'), hook.get('tool_response')
+    if (hook.get('hook_event_name') != 'PostToolUse' or not isinstance(tool, str)
+            or HANDOFF not in skill_gate_operations(operation_name(tool), hook.get('tool_input'))):
+        return False
+    for block in blocks if isinstance(blocks, list) else ():
+        try:
+            data = json.loads(block['text'])['data']
+            rows = data['results'] if operation_name(tool) != HANDOFF else [{'operation': HANDOFF, 'result': {'data': data}}]
+            if any(row['operation'] == HANDOFF and (row.get('result', {}).get('data') or {}).get('closes_conversation') is True
+                   for row in rows):
+                return True
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return False
+
+
 def main():
     deadline = time.monotonic() + ATTENTION_SECONDS
     parser=argparse.ArgumentParser(description=__doc__)
@@ -1321,6 +1341,11 @@ def main():
         if isinstance(specific,dict) and specific.get('permissionDecision')=='deny':
             # A refusal outranks a pending background delivery, which stays for the next event.
             emit_attention(hook,args.registration,args.runtime,output,sys.stdout,deadline=deadline)
+            return
+        if args.runtime=='claude-code' and handoff_closes(hook):
+            # The turn ends here, without another request (Codex would go on). A pending reminder or background delivery
+            # is not spent on a conversation that is over: it stays for the next one.
+            sys.stdout.write(json.dumps({'continue':False,'stopReason':'Handoff filed'},separators=(',',':'))+'\n')
             return
         try:
             from qorqut.bootstrap.activity_context import emit

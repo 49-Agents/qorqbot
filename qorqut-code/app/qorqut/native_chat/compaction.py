@@ -607,6 +607,7 @@ class CompactionController:
         self._flows: dict[str, dict] = {}
         self._measured: dict[str, tuple] = {}      # agent -> (transcript, its size, tokens) where the host has no numbers
         self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
+        self._held: dict[str, tuple] = {}          # agent -> (conversation, when its first notice was held)
         self._exits: dict[str, threading.Lock] = {}  # agent -> one exit from its block at a time
         self._checked = float("-inf")
 
@@ -737,6 +738,19 @@ class CompactionController:
     def under_way(self, agent_id) -> bool:
         """Whether this agent's conversation is being replaced, from the ask for a handoff until the fresh one has its opening."""
         return agent_id in self._flows
+
+    def holds_notices(self, agent_id) -> bool:
+        """Whether the application's own notices wait for the fresh conversation: one sent now would start one more turn in the
+        conversation that is closed. For ``ASK_SECONDS`` from the first one held in a conversation and no longer, so a
+        replacement that does not come to an end never keeps an agent without notices."""
+        flow = self._flows.get(agent_id)
+        if flow is None:
+            return False
+        conversation, since = self._held.get(agent_id, (None, None))
+        if conversation != flow["session"]:
+            since = self._clock()
+            self._held[agent_id] = (flow["session"], since)
+        return self._clock() - since < ASK_SECONDS
 
     # ----- blocked: a fresh conversation failed on a full context too ---------------------------------------------------
 
@@ -1324,7 +1338,8 @@ class CompactionController:
             with self._write() as uow:
                 self.runtime.application.ensure_writes_open(uow)
                 flow["row"], request = self.handoff.ask(self._context(flow["agent_id"], uow), uow,
-                                                        reason=flow.get("reason", REASON), context=context)
+                                                        reason=flow.get("reason", REASON), context=context,
+                                                        ends_turn=flow["client"] == table.CLAUDE)
             flow["text"] = wrapped(REQUEST_TAG, (AGAIN if flow["asks"] > 1 else "") + request)
         try:
             reply = host.client.send(flow["text"], self._message_uuid(flow["row"], flow["asks"]), True)
@@ -1336,7 +1351,8 @@ class CompactionController:
             self._accepted(flow)
 
     def _stopping(self, flow, host, status, now) -> None:
-        """The handoff is filed (or given up on): the conversation is replaced once its turn has ended. A turn that goes on is
+        """The handoff is filed (or given up on): the conversation is replaced once its turn has ended, and with it the turn of
+        an input that waited in the client meanwhile: closed before that, its text would reach nobody. A turn that goes on is
         interrupted after ``STOP_SECONDS``, and replaced shortly after whatever it does. A conversation that is over
         (``ended``) is replaced at once: nothing is left to wait for, and nothing is stopped."""
         waited = now - flow["stopping"]

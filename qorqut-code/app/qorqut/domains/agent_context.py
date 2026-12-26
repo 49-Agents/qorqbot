@@ -2,6 +2,7 @@
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 import json
+import logging
 
 from qorqut.agents import roles
 from qorqut.agents.global_scope import effective_project_ids, reaches_project
@@ -10,10 +11,13 @@ from qorqut_operations.contracts import DomainError, Principal, canonical_hash
 from qorqut_operations.application.plans import schema, UUID, timestamp, utc_clock
 
 SELECTOR = {'agent_id': UUID}
+PROJECTS_HEADING = "Projects: goals and decisions that hold now"
+logger = logging.getLogger(__name__)
 
 
-def coordinator_projects_section(uow, allowed_project_ids) -> str:
-    """Active Projects (parents before subprojects) with current goal and standing decisions, never writing deliveries."""
+def coordinator_projects_section(uow, allowed_project_ids):
+    """``(text, told)``: active Projects (parents before subprojects) with current goal and standing decisions, and the
+    timeline revision of each Project the text says that of. Reads only: ``AgentContext.opened`` records what was told."""
     from qorqut.composition import public_ids as host_public_ids
     from qorqut_operations.timeline import state as timeline_state
 
@@ -23,7 +27,7 @@ def coordinator_projects_section(uow, allowed_project_ids) -> str:
         allowed = set(allowed_project_ids)
         rows = [row for row in rows if row["id"] in allowed]
     if not rows:
-        return "Projects: goals and decisions that hold now\nNo active projects."
+        return PROJECTS_HEADING + "\nNo active projects.", {}
     known = {row["id"] for row in rows}
     children = {}
     for row in rows:
@@ -46,13 +50,14 @@ def coordinator_projects_section(uow, allowed_project_ids) -> str:
              for entry in (*([held["goal"]] if held["goal"] else ()), *held["decisions"])]
     public = host_public_ids.names(uow, pairs) if pairs else {}
 
-    lines = ["Projects: goals and decisions that hold now"]
+    lines, told = [PROJECTS_HEADING], {}
     empty = []
     for project, held in states:
         goal, decisions = held["goal"], held["decisions"]
         if not goal and not decisions:
             empty.append(project["name"])
             continue
+        told[project["id"]] = held["revision"]
         lines.append(f'Project "{project["name"]}":')
         if goal:
             lines.append(
@@ -66,7 +71,7 @@ def coordinator_projects_section(uow, allowed_project_ids) -> str:
                     f'({timeline_state.day(row["created_at"])})')
     if empty:
         lines.append("Projects with no goal or decision: " + ", ".join(empty))
-    return "\n".join(lines)
+    return "\n".join(lines), told
 
 
 class AgentContext:
@@ -237,7 +242,7 @@ class AgentContext:
                             f"states=[\"pending\"], cursor=\"{meta['signoffs_rest_cursor']}\", limit=50).")
                     if rest_lines:
                         extra_sections.append('\n'.join(rest_lines))
-                    extra_sections.append(coordinator_projects_section(uow, ctx.allowed_project_ids))
+                    extra_sections.append(coordinator_projects_section(uow, ctx.allowed_project_ids)[0])
                 else:
                     page = inventory.page(limit=5)
                 context = {'agent_id': identity, 'project_id': ctx.project_id,
@@ -259,3 +264,22 @@ class AgentContext:
         if include_material:
             result['material'] = context if rendered else None
         return result
+
+    def opened(self, agent_id, session_id, text):
+        """The native session ``session_id`` took up ``text`` as its first message. When that text holds the Projects section
+        as it stands now, its conversation knows those goals and decisions, and the first Task read of each Project need not
+        repeat them. Any other text records nothing, and neither does a failure: the read then sends them again."""
+        if PROJECTS_HEADING not in text:
+            return
+        try:
+            ctx = self.resolver.invocation_context(Principal(agent_id, 'agent'))
+            with self.app.database.read() as uow:
+                ctx = self.app.current_context(ctx, uow)
+                session = uow.connection.execute('SELECT conversation_id FROM native_sessions WHERE id=? AND agent_id=?',
+                                                 (session_id, agent_id)).fetchone()
+                section, told = coordinator_projects_section(uow, ctx.allowed_project_ids)
+            _, found, rest = text.partition(section)
+            if session and found and (not rest or rest.startswith(('\n\n', '\n</'))):
+                self.resolver.timeline_delivery.started(agent_id, session['conversation_id'], told)
+        except Exception:  # noqa: BLE001 - the conversation is open; only a later read is longer
+            logger.exception('What the start text of %s told could not be recorded', agent_id)

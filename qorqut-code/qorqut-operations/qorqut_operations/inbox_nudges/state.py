@@ -278,6 +278,12 @@ def unread(uow, attempt_id: str, now: str) -> None:
                                                  json.dumps(evidence, sort_keys=True, separators=(",", ":")), now))
 
 
+def ended_unread(uow, attempt_id: str) -> bool:
+    """Whether ``unread`` was recorded for this attempt."""
+    return uow.connection.execute("SELECT 1 FROM inbox_nudge_evidence WHERE attempt_id=? AND state=? "
+                                  "AND json_extract(outcome_json,'$.reason')='ended_unread'", (attempt_id, STALE)).fetchone() is not None
+
+
 def unsettled(uow, agent_id: str | None = None, states: tuple[str, ...] = (PREPARED, UNCERTAIN)) -> list[dict]:
     """Attempts that need reconciliation with the native input record: reservations and uncertain deliveries by default."""
     bad = [state for state in states if state not in ATTEMPT_STATES]

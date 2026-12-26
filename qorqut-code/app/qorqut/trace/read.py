@@ -48,6 +48,8 @@ from zoneinfo import ZoneInfo
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.native_chat.store import sender_of
+
 from . import store, transcripts
 
 PAGE_CHARACTERS = 30_000        # the result bound of docs/TRACE.md section 5; the MCP layer cuts at 40,000
@@ -129,12 +131,14 @@ def read_event_body(instance_root, event, trace=None) -> str | None:
 class Ctx:
     """What the page builders need besides the store: the owner's zone, a name for an agent id and the body readers.
     ``event_body(event, trace)`` (when set) reads the body of an event; ``body(source)`` is the source-only form. ``trace`` is the
-    open read connection that ``event_body`` may read ``events_text`` from (``bound``)."""
+    open read connection that ``event_body`` may read ``events_text`` from (``bound``). ``sender(event)`` (when set) is the agent
+    an ``owner_message`` is really from (``message_sender``)."""
     zone: ZoneInfo
     names: Callable[[str], str]
     body: Callable[[str], 'str | None']
     event_body: 'Callable | None' = None
     trace: 'sqlite3.Connection | None' = None
+    sender: Callable = lambda event: None
 
     def name(self, agent_id):
         return self.names(agent_id) or agent_id
@@ -363,6 +367,21 @@ def who(value, ctx) -> str:
     if value and value.startswith('agent:'):
         return ctx.name(value[6:])
     return value or ''
+
+
+def message_sender(connection, event) -> 'str | None':
+    """The agent an ``owner_message`` is really from; ``None`` for the owner. A session's transcript records what its manager
+    sends it as its user's words, and so does the event. ``connection`` is the service's store."""
+    if event.kind != 'owner_message' or not event.agent_id:
+        return None
+    return sender_of(connection, event.agent_id, event.refs.get('native_input_id'),
+                     event.refs.get('client_id') or event.refs.get('record_uuid'))
+
+
+def actor(event, ctx) -> str:
+    """The name of who an event is from."""
+    sender = ctx.sender(event)
+    return ctx.name(sender) if sender else who(event.actor, ctx)
 
 
 def failed(event) -> bool:
@@ -643,7 +662,7 @@ class Rendered:
 
 
 def head_line(event, ctx, kind=None):
-    names = [who(event.actor, ctx)]
+    names = [actor(event, ctx)]
     if event.target:
         names.append(who(event.target, ctx))
     return f'{clock(event.ts, ctx.zone)}  {" → ".join(names)}  {kind or event.kind}'
@@ -850,7 +869,7 @@ def cut_row(rendered, heading, room) -> str:
 # ----- trace_open ------------------------------------------------------------------------------------------------------
 
 def event_view(event, ctx) -> dict:
-    return {'id': event.id, 'time': clock(event.ts, ctx.zone), 'actor': who(event.actor, ctx), 'target': who(event.target, ctx) or None,
+    return {'id': event.id, 'time': clock(event.ts, ctx.zone), 'actor': actor(event, ctx), 'target': who(event.target, ctx) or None,
             'kind': event.kind, 'summary': event.summary, 'shown_in_full_by_default': bool(event.full),
             'ended': clock(event.ts_end, ctx.zone) if event.ts_end else None, 'conversation': event.conversation_id,
             'turn': event.turn_id, 'refs': event.refs, 'source': event.source}

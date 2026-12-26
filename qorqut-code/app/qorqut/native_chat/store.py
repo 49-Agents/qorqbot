@@ -450,6 +450,35 @@ def input_by_message_uuid(conn, agent_id: str, message_uuid: str):
     return dict(row) if row else None
 
 
+def sender_of(conn, agent_id: str, input_id: str | None, key: str | None) -> str | None:
+    """The agent that really sent a message this agent's client recorded as its user's; ``None`` for the owner, and whenever
+    no record says otherwise.
+
+    An input names its sender (``principal_id``; its ``origin`` is the owner's for every input that is not a system notice).
+    The brief that opens a session and the message that reopens one have no input: the service hands them to the host under
+    a uuid derived from the request (``ManagedRuntime.first_message_uuid``, version 5), and a client gives what is typed into
+    it a random one. They are from the session's manager. ``key`` is the uuid of the message's record. ``input_id`` was matched
+    by the words, so it gives way to the input that was delivered as this very message."""
+    sent = conn.execute("SELECT principal_id,json_extract(evidence_json,'$.message_uuid') AS uuid FROM native_inputs WHERE id=?",
+                        (input_id,)).fetchone() if input_id else None
+    if sent is not None and key and sent["uuid"] not in (None, key):
+        sent = input_by_message_uuid(conn, agent_id, key) or sent
+    if sent is None:
+        session = conn.execute("SELECT manager_id FROM sessions WHERE id=?", (agent_id,)).fetchone()
+        if session is None or not key:
+            return None
+        sent = input_by_message_uuid(conn, agent_id, key)
+        if sent is None:
+            return session["manager_id"] if derived_uuid(key) else None
+    agent = conn.execute("SELECT id FROM principals WHERE id=? AND kind='agent'", (sent["principal_id"],)).fetchone()
+    return agent["id"] if agent else None
+
+
+def derived_uuid(key: str) -> bool:
+    """Whether the service made this message uuid from the request (version 5); a client's own are random or time-ordered."""
+    return len(key) == 36 and key[14] == "5"
+
+
 def claim_input(conn, row: dict) -> bool:
     """The durable crash boundary: waiting to submitting, only while no earlier waiting input of the agent is ahead of it.
     From here this code never types the input again."""
@@ -630,8 +659,9 @@ def insert_owner_turn(conn, *, lineage: Lineage, kind: str, key: str, session_id
     """One pointer per native user turn of one conversation lineage: where the turn's record starts in the archive payload and
     when it was written. Returns the row, or ``None`` when that turn is already indexed. The text is never stored.
 
-    ``via`` is the type of the delivered owner input that typed this exact text into this conversation (the oldest one not yet
-    matched), or ``typed`` when there is none: text entered in the agent's own terminal, or an input whose typed form differed.
+    ``via`` is the type of the delivered owner input that typed this exact text into this conversation (the one delivered
+    as this message, else the oldest one not yet matched), or ``typed`` when there is none: text entered in the agent's own
+    terminal, or an input whose typed form differed.
     A turn with no match that falls while a private input was being delivered may be that input, whose text must never be read
     back, so it is stored ``redacted`` and without its length."""
     identity = lineage.turn_id(kind, key)
@@ -640,8 +670,9 @@ def insert_owner_turn(conn, *, lineage: Lineage, kind: str, key: str, session_id
     scope = (lineage.agent_id, lineage.provider, lineage.conversation_id, *_DELIVERED, occurred_at)
     source = conn.execute(
         "SELECT i.id,i.input_type " + _CONVERSATION_INPUTS + "AND i.sensitive=0 AND json_extract(i.metadata_json,'$.text_sha256')=? "
-        "AND NOT EXISTS (SELECT 1 FROM native_owner_turns t WHERE t.input_id=i.id) ORDER BY i.sequence LIMIT 1",
-        (*scope, digest)).fetchone()
+        "AND NOT EXISTS (SELECT 1 FROM native_owner_turns t WHERE t.input_id=i.id) "
+        "ORDER BY COALESCE(json_extract(i.evidence_json,'$.message_uuid')=?,0) DESC,i.sequence LIMIT 1",
+        (*scope, digest, key)).fetchone()
     redacted = False
     if source is None:
         earliest = (_moment(occurred_at) - timedelta(seconds=PRIVATE_MARGIN_SECONDS)).isoformat(timespec="microseconds").replace("+00:00", "Z")

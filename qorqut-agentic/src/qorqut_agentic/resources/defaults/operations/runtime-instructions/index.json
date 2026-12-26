@@ -498,9 +498,31 @@
       "path": "messages/inbox-nudge.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "inbox_nudges/contracts.py",
+      "trigger": "native_chat/nudges.py",
       "audience": "registered agent",
       "previous_source": "qorqut-code/qorqut-operations/qorqut_operations/inbox_nudges/contracts.py:20"
+    },
+    {
+      "id": "inbox-nudge-more",
+      "path": "messages/inbox-nudge-more.md",
+      "parameters": [
+        "COUNT"
+      ],
+      "status": "conditional",
+      "trigger": "native_chat/nudges.py",
+      "audience": "registered agent",
+      "previous_source": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-rows",
+      "path": "messages/inbox-nudge-rows.md",
+      "parameters": [
+        "NOW"
+      ],
+      "status": "conditional",
+      "trigger": "native_chat/nudges.py",
+      "audience": "registered agent",
+      "previous_source": "native_chat/nudges.py"
     },
     {
       "id": "initial-learning-assignment",

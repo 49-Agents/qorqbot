@@ -31,7 +31,8 @@ document.addEventListener('owner-timeline-toggle', event => {
   for (const button of document.querySelectorAll('[data-owner-timeline-toggle]')) button.setAttribute('aria-checked', String(event.detail.shown));
 });
 
-// Every message in [since, until], oldest first. `agentId` limits chat messages to one agent's chat.
+// Every message in [since, until], oldest first. `agentId` limits chat messages to one agent's chat; what others sent that
+// agent is listed there too, and is not yours.
 async function ownerTimelineLoad({since, until, agentId, signal} = {}) {
   const items = [], cursors = new Set();
   let cursor = null, pages = 0;
@@ -39,7 +40,7 @@ async function ownerTimelineLoad({since, until, agentId, signal} = {}) {
     const data = coreData(await post('/root/operations/conversation_history_search', {scope: 'global', since, until, limit: 100, text_limit: 600,
       ...(agentId ? {agent_id: agentId} : {}), ...(cursor ? {cursor} : {})}, signal ? {signal} : undefined));
     if (!Array.isArray(data.items)) throw Error('Invalid messages response');
-    items.push(...data.items);
+    items.push(...data.items.filter(item => item.by === 'owner'));
     cursor = data.next_cursor || null;
     if (cursor && cursors.has(cursor)) throw Error('Message pagination did not advance.');
     if (cursor) cursors.add(cursor);

@@ -44,9 +44,10 @@ class AgentDiagnostics:
         return self
 
     def describe(self, ctx, args, options, uow):
-        from qorqut.transport.mcp import tool_schema
+        from qorqut.transport.mcp import shows_cards, tool_schema
         instructions = self.runtime.resolver.require_agentic_view().tool_instructions()
         owner_route = ctx.owner_session_project_id is not None
+        cards = shows_cards(self.runtime.application, ctx, uow)
         tools = []
         for name in args['names']:
             try:
@@ -79,7 +80,8 @@ class AgentDiagnostics:
                     **({'only_with': 'project_id'} if in_project else {}),
                     'description': instructions.description(descriptor.description),
                     'input_schema': instructions.metadata(tool_schema(self.runtime.registry, name,
-                                                                      asks_owner=decision.mode == 'signoff'))})
+                                                                      asks_owner=decision.mode == 'signoff',
+                                                                      shows_cards=cards))})
             except DomainError as error:
                 tools.append({'name': name, 'available': False, 'reason': error.code})
         plugins = []

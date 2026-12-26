@@ -1,4 +1,4 @@
-"""The inbox nudge backend: an advisory to a running native session that it has pending, authorized inbox events.
+"""The inbox nudge backend: an advisory to a running native session with its new, authorized inbox events.
 
 The engine (``qorqut_operations.inbox_nudges``) keeps the durable need, the immutable attempts and the event coverage: which
 pending events were already announced (or possibly announced) to one native conversation. This module is the host side of it
@@ -8,8 +8,10 @@ and nothing else:
 * ``NudgeBackend`` is one bounded thread, independent of any Chat view. Each pass it finds the agents that have pending events,
   turns the verified native binding into the engine's typed value, reserves at most one notice per agent, sends it through the
   one input arbiter (``admit_nudge``: system origin, ``inbox_nudge`` marker, the reserved exact binding) and settles the attempt
-  with exactly what the transport reported. Chat inputs, replies and the native work/user counters neither rearm nor hold back a
-  notice: only an event not yet announced to the conversation makes one due. The ``Observation`` it passes is diagnostic only.
+  with exactly what the transport reported. The notice shows the rows ``inbox_list`` would give of the events it covers, built just
+  before it is typed; once it was typed they count as delivered to the conversation (``qorqut.inbox.delivery``). Chat inputs,
+  replies and the native work/user counters neither rearm nor hold back a notice: only an event not yet announced to the
+  conversation makes one due. The ``Observation`` it passes is diagnostic only.
 
 Nothing here stops an agent, acknowledges an event, or changes a Task, Action, Signoff or routine. A closed managed session is an
 agent asleep: when something authorized is waiting for it (the engine says ``offline``), the pass asks the session opener
@@ -27,16 +29,21 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 import logging
 import threading
 import time
 from typing import Callable
 
+from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, Principal
+from qorqut_operations.inbox import intake
 from qorqut_operations.inbox_nudges import Binding, InboxNudges, Observation, Outcome, Reservation, Waiting, source_key
 from qorqut_operations.storage.database import labelled
 
 from qorqut.agents.roles import WATCHER_ROLE, profile_role
+from qorqut.inbox.delivery import InboxDelivery
+from qorqut.transport import lean
 
 from . import store
 from .arbiter import StaleSession
@@ -47,6 +54,9 @@ LOG = logging.getLogger(__name__)
 PASS_SECONDS = 3.0
 REVALIDATE_SECONDS = 30.0
 MAX_RECEIPT_KEYS = 12
+# The rows one notice shows: about 1,200 tokens, at four characters each. The first row may be longer, up to what fits one native
+# input with the words around it: the agent has to read that row next in any case.
+ROWS_CHARS, FIRST_ROW_CHARS = 4800, 14000
 # Reasons the transport gives when it can never send to this exact session: the nudge is visibly unavailable, never retried at once.
 UNAVAILABLE_REASONS = frozenset({"unsupported_transport", "unsupported_target", "unsupported_runtime", "capture_disabled",
                                  "terminal_unavailable"})
@@ -248,6 +258,32 @@ class HostVisibility:
             except DomainError:
                 LOG.debug("Inbox event %s is not provably visible to %s", row["id"], agent_id, exc_info=True)
         return granted
+
+    def rows(self, uow, agent_id: str, events) -> list[dict]:
+        """What ``inbox_list`` shows this agent of exactly ``events``."""
+        ctx = self._context(uow, agent_id)
+        return [] if ctx is None else intake.of_events(self.inbox, ctx, uow, events)
+
+
+def versions(answer: dict) -> list:
+    """What a notice's rows stand for: each event, its version and its state."""
+    return [(item["id"], item.get("source_version"), item.get("status")) for item in answer["data"]["items"]]
+
+
+def quoted(value) -> str:
+    """JSON as a notice shows it. No text in it can close the marker the notice is typed behind (``<``), and no client takes a
+    word of it for a file to attach (`` @``)."""
+    return json.dumps(value, separators=(",", ":")).replace("<", "\\u003c").replace(" @", " \\u0040")
+
+
+def fitting(items: list) -> list:
+    """The first of ``items``, as many as one notice shows."""
+    size = 0
+    for count, item in enumerate(items):
+        size += len(quoted(item))
+        if size > (ROWS_CHARS if count else FIRST_ROW_CHARS):
+            return items[:count]
+    return items
 
 
 def _scalar(value) -> bool:
@@ -581,10 +617,39 @@ class NudgeBackend:
                 "SELECT 1 FROM inbox_events WHERE source_type='agent_messages' AND actor_id=? AND id IN ("
                 + ",".join("?" * len(events)) + ") LIMIT 1", (coordinator, *events)).fetchone() is not None
 
+    def _answer(self, delivery: InboxDelivery, reservation: Reservation) -> dict:
+        return delivery.announced(self.engine.visibility, reservation.agent_id, reservation.binding.conversation_id,
+                                  reservation.event_ids)
+
+    def _notice(self, delivery: InboxDelivery, reservation: Reservation) -> tuple[str, dict | None, list | None]:
+        """The text to type now, the ``inbox_list`` answer it shows, and what it was built from (``versions``). Rows that cannot
+        be built never hold the notice back: it then shows none and sends the agent to ``inbox_list``."""
+        instructions = self.runtime.resolver.require_agentic_view().runtime_instructions()
+        lines, shown, built, left = [], None, None, len(reservation.event_ids)
+        try:
+            answer = self._answer(delivery, reservation)
+            rows = fitting(answer["data"]["items"])
+            if rows:
+                # Made leaner only now: what fits was measured on the longer rows, so the notice can only be shorter.
+                page = lean.shape(lean.Call(self.runtime, reservation.agent_id, reservation.binding.conversation_id, "inbox_list", {}),
+                                  {**answer, "data": {**answer["data"], "items": rows}})
+                lines = [instructions.render("inbox-nudge-rows", NOW=local_time.shown(self.engine.now())), quoted(page["data"])]
+                shown, built = page, versions(answer)       # counts as delivered, so only once its text is there
+            left = len(answer["data"]["items"]) - len(rows)
+        except Exception:
+            LOG.warning("The rows of an inbox notice for %s could not be built", reservation.agent_id, exc_info=True)
+        if left:
+            try:
+                lines.append(instructions.render("inbox-nudge-more", COUNT=str(left)))
+            except KeyError:        # an installation whose texts are older than this service: the notice still goes out
+                LOG.warning("This installation has no text for the rows an inbox notice does not show")
+                lines.append(f"{left} not shown here: call `inbox_list`.")
+        return "\n".join([instructions.render("inbox-nudge"), *lines]), shown, built
+
     def _send(self, session: dict, reservation: Reservation) -> str:
         stale: dict[str, bool] = {}
-        reservation = replace(reservation, text=self.runtime.resolver.require_agentic_view()
-            .runtime_instructions().render("inbox-nudge"))
+        delivery = InboxDelivery(self.runtime)
+        text, shown, built = self._notice(delivery, reservation)
 
         def checkpoint() -> None:
             # The freshest check there is: the exact binding and some covered event still pending and authorized, under the
@@ -592,18 +657,28 @@ class NudgeBackend:
             if not self.engine.validate(reservation.attempt_id, reservation.binding):
                 stale["now"] = True
                 raise StaleSession()
+            # A row that was handled, changed or withdrawn since the text was made is not typed: the next pass makes it anew.
+            if built is not None and versions(self._answer(delivery, reservation)) != built:
+                self.engine.cancel(reservation.attempt_id, "rows_changed")
+                stale["now"] = True
+                raise StaleSession()
 
         metadata = {"nudge_attempt": reservation.attempt_id, "nudge_kind": reservation.kind}
         if self.extensions_found and self._carries_message(reservation):
             metadata["message_turn"] = True
         result = self.arbiter.admit_nudge(
-            reservation.agent_id, reservation.source_key, reservation.text, expected_binding=session["id"],
+            reservation.agent_id, reservation.source_key, text, expected_binding=session["id"],
             metadata=metadata, on_checkpoint=checkpoint)
         if stale:
             return "stale"
         outcome = outcome_of(result, reservation.binding)
         if isinstance(outcome, Outcome):
             self.engine.settle(reservation.attempt_id, outcome)
+            if outcome.state == STATE_SUBMITTED and shown is not None:
+                try:
+                    delivery.record(reservation.agent_id, reservation.binding.conversation_id, shown, attempt=reservation.attempt_id)
+                except Exception:  # the next ``inbox_list`` shows the rows whole once more
+                    LOG.warning("The rows shown to %s could not be recorded", reservation.agent_id, exc_info=True)
             return outcome.state
         self.engine.cancel(reservation.attempt_id, outcome)
         return "stale"

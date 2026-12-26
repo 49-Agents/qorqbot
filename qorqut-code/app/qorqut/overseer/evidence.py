@@ -2016,6 +2016,8 @@ class HostScanner:
         from qorqut.native_chat.projection import (Lineage, Projector, ProjectorState, SPEAKER_AGENT, SPEAKER_NOTICE,
                                                       SPEAKER_USER, MAX_ENTRY_CHARS)
         from qorqut.native_chat.reader import proven_type, bound_completion
+        from qorqut.native_chat.user_input import stored_key
+        from dataclasses import replace
         from .provenance import native_event_id
         agent, provider, conversation = identity
         pre = self._locator(namespace, "transcript", _key(identity), agent_id=agent, provider=provider,
@@ -2137,6 +2139,7 @@ class HostScanner:
                         if entry.references is not None:
                             # Presentations can carry reference identities, but a referenced Overseer
                             # source is not eligible and unknown reference types are withheld.
+                            entry = replace(entry, references=tuple(stored_key(uow, key) for key in entry.references))
                             safe = True
                             for kind, ref_id, project_id in entry.references:
                                 if kind == "delta" or (kind == "agent" and ref_id in self.journal.overseer_ids):

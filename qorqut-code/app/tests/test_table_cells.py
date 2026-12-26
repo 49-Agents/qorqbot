@@ -27,6 +27,15 @@ class TableCellTests(Fixture):
         self.assertEqual(self.rows(equals={'n': None}), cells[2:3])
         self.assertEqual(self.rows(equals={'j': {'a': 1, 'b': 2}}), cells[3:])
 
+    def test_only_the_columns_asked_for_come_back_and_a_page_goes_on_with_others(self):
+        self.create([{'id': 'name', 'name': 'Name', 'type': 'text'}, {'id': 'city', 'name': 'City', 'type': 'text'}])
+        self.ok(self.write('tables_rows_write', rows=[{'cells': {'name': name, 'city': 'Aalen'}} for name in ('Ayla', 'Bren')]))
+        read = lambda **args: self.ok(self.invoke(self.lead, 'tables_rows_list', {'table_id': self.table_id, 'limit': 1, **args}))
+        first = read(columns=['name'])
+        self.assertEqual([dict(row['cells']) for row in first['items']], [{'name': 'Ayla'}])
+        self.assertEqual([dict(row['cells']) for row in read(columns=['city'], cursor=first['next_cursor'])['items']], [{'city': 'Aalen'}])
+        self.refused(self.invoke(self.lead, 'tables_rows_list', {'table_id': self.table_id, 'columns': ['town']}), 'unknown column')
+
     def test_a_search_that_finds_nothing_names_what_equals_hid_or_how_it_may_be_spelled(self):
         self.create([{'id': 'name', 'name': 'Name', 'type': 'text'}, {'id': 'city', 'name': 'City', 'type': 'text'}])
         self.ok(self.write('tables_rows_write', rows=[{'cells': {'city': 'Aalen', 'name': 'Brennik'}}, {'cells': {'city': 'Boden', 'name': 'Ayla\nSorrel'}}]))

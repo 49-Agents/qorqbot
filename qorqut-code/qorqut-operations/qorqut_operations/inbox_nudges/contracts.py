@@ -7,20 +7,11 @@ keeps the durable need, the immutable attempts and their evidence.
 
 from __future__ import annotations
 
-from qorqut_agentic.behavior.seeds import runtime_text as runtime_seed
-
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from qorqut_operations.contracts import DomainError, canonical_hash, plain
-
-# What the notice says. It names no event, source or count, so nothing it carries can disclose an unavailable item, and it
-# states the delivery semantics the agent must follow: direct user work first, the existing MCP inbox tools, explicit exact
-# acknowledgement. It is advisory: it is not an approval, an acknowledgement or a task.
-NUDGE_TEXT = (
-    runtime_seed('inbox-nudge')
-)
 
 PROVIDERS = ("claude", "codex")
 # How a native session is reached: the registered terminal, a shared Codex server, or the headless Claude of a managed runtime host.
@@ -144,8 +135,7 @@ class Observation:
 @dataclass(frozen=True)
 class Reservation:
     """One notice reserved for exactly one session, covering ``event_ids`` (the bounded batch eligible when it was made).
-    ``source_key`` is the native input key; ``text`` is what is typed (the transport adds its own system marker). ``cycle`` is
-    the need's activation count, a diagnostic."""
+    ``source_key`` is the native input key; what is typed is the host's. ``cycle`` is the need's activation count, a diagnostic."""
 
     attempt_id: str
     agent_id: str
@@ -154,7 +144,6 @@ class Reservation:
     kind: str
     binding: Binding
     event_ids: tuple[int, ...]
-    text: str = NUDGE_TEXT
 
     @property
     def source_key(self) -> str:

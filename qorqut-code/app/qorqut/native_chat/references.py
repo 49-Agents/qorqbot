@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from qorqut_operations.records.public_ids import is_public
+
 TYPE_TASK, TYPE_SIGNOFF, TYPE_BROWSER, TYPE_PROJECT, TYPE_DELTA, TYPE_TAB = (
     "task", "signoff", "browser", "project", "delta", "tab")
 TYPES = (TYPE_TASK, TYPE_SIGNOFF, TYPE_BROWSER, TYPE_PROJECT, TYPE_DELTA, TYPE_TAB)
@@ -32,6 +34,11 @@ TAB = re.compile(UUID.pattern[:-1] + r":[0-9A-F]{32}$")
 Key = tuple[str, str, "str | None"]
 
 
+def _record_id(value: Any) -> bool:
+    """A record's internal UUID, or its public id: the tool's results show an agent the public one."""
+    return isinstance(value, str) and (UUID.fullmatch(value) is not None or is_public(value))
+
+
 class InputError(ValueError):
     """The input is not a valid ``request_user_input`` argument; the message is safe to show the caller."""
 
@@ -44,17 +51,17 @@ def _reference(raw: Any) -> dict:
         project = identity  # A Project names itself.
     if kind not in TYPES:
         raise InputError("Reference type must be task, signoff, browser, project, delta or tab")
-    pattern = SURFACE_ID if kind == TYPE_BROWSER else TASK_ID if kind == TYPE_TASK else TAB if kind == TYPE_TAB else UUID
-    if not isinstance(identity, str) or not pattern.fullmatch(identity):
-        raise InputError("A task reference id is its Task id; a signoff, project or delta reference id is its UUID; a "
+    pattern = {TYPE_BROWSER: SURFACE_ID, TYPE_TASK: TASK_ID, TYPE_TAB: TAB}.get(kind)
+    if not (_record_id(identity) if pattern is None else isinstance(identity, str) and pattern.fullmatch(identity)):
+        raise InputError("A task, signoff, project or delta reference id is that record's id; a "
                          "browser reference id is a managed Global browser id from browser_turn list, never an agent ID; a tab "
                          "reference id is the reference printed by the browser command tab-reference")
     if kind in (TYPE_DELTA, TYPE_TAB) and project is not None:
         raise InputError("A delta or tab reference is {type, id} only; its project_id is absent or null")
-    if project is not None and (not isinstance(project, str) or not UUID.fullmatch(project)):
-        raise InputError("project_id is the record's owning project UUID, or null for Global")
+    if project is not None and not _record_id(project):
+        raise InputError("project_id is the id of the record's owning project, or null for Global")
     if kind == TYPE_PROJECT and project != identity:
-        raise InputError("A project reference is {type: project, id: PROJECT_UUID}; a stated project_id is that same UUID")
+        raise InputError("A project reference is {type: project, id: PROJECT_ID}; a stated project_id is that same id")
     return {"type": kind, "id": identity, "project_id": project}
 
 
@@ -107,9 +114,9 @@ def presentation(value: Any) -> dict | None:
 
 
 def _retired(raw: Any) -> bool:
-    """A stored reference of a retired type in the exact form the tool returned: ``{type, id, project_id: null}``, a UUID id."""
+    """A stored reference of a retired type in the exact form the tool returned: ``{type, id, project_id: null}``."""
     return (isinstance(raw, dict) and set(raw) == {"type", "id", "project_id"} and raw["type"] in RETIRED_TYPES
-            and isinstance(raw["id"], str) and bool(UUID.fullmatch(raw["id"])) and raw["project_id"] is None)
+            and _record_id(raw["id"]) and raw["project_id"] is None)
 
 
 def unavailable(kind: str, identity: str, project_id: str | None) -> dict:

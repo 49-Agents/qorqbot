@@ -15,6 +15,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from qorqut_operations.contracts import DomainError, Principal
 
 from qorqut.bootstrap import compaction_opening
+from qorqut.domains.compaction_handoff import ENDS_TURN, STOP_AFTER
 from qorqut.instance_paths import InstancePaths
 from qorqut.native_chat import compaction, projection
 from qorqut.native_chat.compaction import CompactionController, limit, transcript_tail
@@ -250,6 +251,26 @@ class NativeCompactionTests(HandoffCase):
         self.assertEqual((watching.sent, self.rows_of(watcher), self.opener.replaced), ([], [], []))
         self.assertEqual(len(self.session.sent), 1)
         self.assertIn('compaction_handoff_file', self.session.sent[0])
+
+    def test_notices_wait_for_the_fresh_conversation_but_never_longer_than_the_time_to_file(self):
+        held = lambda: self.controller.holds_notices(self.lead)
+        self.assertFalse(held())
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.assertTrue(held())
+        self.file_handoff()
+        self.session.end_turn()
+        self.step()
+        self.step()
+        self.assertEqual((self.managed.host.record["session_id"], held()), (NEW, False))
+        # A replacement that does not come to an end: the host of this conversation never takes the request.
+        self.fill(session=self.managed.host)
+        self.managed.host.refuse = True
+        self.step()
+        self.assertTrue(held())
+        self.step(compaction.ASK_SECONDS)
+        self.assertEqual((self.controller.under_way(self.lead), held()), (True, False))
 
     def test_queued_opening_recovers_after_the_successor_and_controller_restart(self):
         self.say("Pay the creators today.", 10)
@@ -1108,6 +1129,29 @@ class NativeCompactionTests(HandoffCase):
         self.step(1.0)
         self.assertTrue(self.rows()[0]['opened_at'])
         self.assertEqual(self.controller._flows, {})
+
+    def test_the_turn_of_an_input_that_waited_in_the_client_is_let_finish(self):
+        self.say('Pay the creators today.', 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.session.phase = 'working'                     # an input that waited in the client began its own turn
+        self.step(1.0)
+        self.assertEqual((self.session.interrupts, self.managed.closed, self.opener.replaced), (0, [], []))
+        self.session.phase = 'idle'
+        self.step(1.0)
+        self.assertEqual((self.session.interrupts, self.managed.closed, len(self.opener.replaced)), (0, ['graceful'], 1))
+
+    def test_only_a_client_that_ends_the_turn_itself_is_told_so(self):
+        codex = self.join()
+        codex.kind = 'codex'
+        self.fill()
+        self.fill(session=codex)
+        self.step()
+        for session, said, unsaid in ((self.session, ENDS_TURN, STOP_AFTER), (codex, STOP_AFTER, ENDS_TURN)):
+            self.assertIn(said, session.sent[0])
+            self.assertNotIn(unsaid, session.sent[0])
 
     def test_a_turn_that_goes_on_after_the_filing_is_interrupted_and_then_replaced(self):
         self.say('Pay the creators today.', 10)

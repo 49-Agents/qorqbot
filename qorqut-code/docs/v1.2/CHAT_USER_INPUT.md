@@ -43,7 +43,16 @@ archived presentation source. Native Chat projects it as an ordinary agent messa
 with the tool's message and `entry.references` below, never as a completed native
 reply or a new user turn. Use existing transcript identity, ordering and pagination;
 no schema or second message store. Accept provider tool-result envelopes only,
-not assistant prose, quoted JSON, failed tool results or arbitrary user text.
+not assistant prose, quoted JSON, failed calls or arbitrary user text.
+
+A call that raises a card shows it in the same request: `signoffs_input_create`, and every
+call that waits for the owner's approval, take an optional `chat_message`. Once the card
+exists the transport calls `request_user_input` with that text and that card, and puts the
+`user_input` and `next` it returns into `data` beside the call's own receipt. The text is
+no part of the call: not of its arguments, its idempotency key or what the owner approves.
+A refused call shows nothing. A line that is not shown (no card was raised, the card is
+from before this call, Chat refused it) is one entry in `warnings`; the call itself has
+succeeded. The field is offered only to a caller who may use `request_user_input`.
 Support Claude and Codex, bounded windows, repeated reads and multiple result
 blocks without dropping the presentation. Existing outgoing-agent-message entries
 and reply/unread accounting must stay correct.
@@ -190,10 +199,13 @@ label, state, endpoint, credential, approval or answer, and the call writes noth
 
 The successful tool result in the agent's own transcript is the only source (`native_chat/projection.py`):
 
-- Claude: a `user` record's `tool_result` blocks that are not errors; Codex: a completed `McpToolCall` item of server `qorqut`,
-  tool `request_user_input`, with no error. The text must itself be the JSON success envelope (`status` ok, `data` holding
-  `user_input` and at most `tabs` and `next`, which never project; a result archived without `next` projects the same) and must re-validate to its own normalized form. Assistant prose, user text, quoted or embedded JSON, failed
-  results, other tools and any other shape do not project.
+- Claude: a `user` record's `tool_result` blocks; Codex: an `McpToolCall` item of the `qorqut` server. The text must itself be the
+  JSON envelope of one call (`status` `ok`, or `signoff_required` for a card that was just raised) or of `operations_batch`, whose
+  calls each count by their own status, also when another one failed. `data.user_input` must re-validate to its own normalized
+  form; what stands beside it in `data` is for the agent and never projects. Assistant prose, user text, quoted or embedded JSON,
+  failed calls and any other shape do not project.
+- An id in `user_input` is the public id the agent was shown, or an internal id in older results. Both are accepted, and
+  `UserInput.owner_references` finds the record when the page is read; an id that names nothing reads as unavailable.
 - Each presentation is an ordinary `agent` message (`partial: false`, `completion_sequence: null`) with `references` on the
   entry. It is not a completed reply, a user turn, unread work or an outgoing agent-message notice: reply, work and user
   counters never move. Identity is the existing record identity plus `#input<n>` for the n-th result of a record, so ids,

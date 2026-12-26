@@ -7,6 +7,7 @@ import unittest
 
 from qorqut_operations.inbox_nudges import InboxNudges, Outcome, Reservation, Waiting, schema as nudge_schema
 
+from qorqut.composition import inbox_deliveries
 from qorqut.native_chat import schema, store
 from qorqut.native_chat.arbiter import system_marker
 from qorqut.native_chat.captures import Indexer, StepResult
@@ -25,6 +26,7 @@ class UnreadNoticeTests(unittest.TestCase):
         for statement in ("CREATE TABLE principals(id TEXT PRIMARY KEY)", "CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY)",
                           "CREATE TABLE inbox_events(id INTEGER PRIMARY KEY)",
                           "CREATE TABLE inbox_deliveries(agent_id TEXT, event_id INTEGER, acknowledged_at TEXT)",
+                          "CREATE TABLE public_ids(id TEXT, kind TEXT, target TEXT)", *inbox_deliveries.SCHEMA,
                           "INSERT INTO principals VALUES('agent')", "INSERT INTO agent_profiles VALUES('agent')",
                           *schema.SCHEMA, *nudge_schema.SCHEMA):
             self.conn.execute(statement)
@@ -58,6 +60,9 @@ class UnreadNoticeTests(unittest.TestCase):
         """A notice of one new event, accepted by the client of ``session``. Returns its text as it was sent."""
         self.conn.execute("INSERT INTO inbox_events VALUES(?)", (event_id,))
         self.conn.execute("INSERT INTO inbox_deliveries VALUES(?,?,NULL)", (AGENT, event_id))
+        self.conn.execute("INSERT INTO public_ids VALUES(?,'inbox_event',?)", (f"row-{event_id}", str(event_id)))
+        self.conn.execute("INSERT INTO inbox_conversation_deliveries VALUES(?,'session',?,1,'pending','now')",
+                          (AGENT, f"row-{event_id}"))
         reserved = self.engine.prepare(AGENT, binding_of(session))
         self.assertEqual(reserved.event_ids, (event_id,))
         request = InputRequest(AGENT, TYPE_NUDGE, reserved.source_key, "Read your inbox.")
@@ -92,6 +97,8 @@ class UnreadNoticeTests(unittest.TestCase):
         self.end(first, [{"type": "queue-operation", "operation": "enqueue", "sessionId": "session", "content": read},
                          {"type": "attachment", "sessionId": "session", "uuid": "a", "attachment": attachment},
                          {"type": "queue-operation", "operation": "enqueue", "sessionId": "session", "content": lost}])
+        # The rows of the notice that was read stay delivered; those of the lost one are shown whole again.
+        self.assertEqual([row[0] for row in self.conn.execute("SELECT event_id FROM inbox_conversation_deliveries")], ["row-1"])
         second = self.bind(2)
         again = self.engine.prepare(AGENT, binding_of(second))
         self.assertIsInstance(again, Reservation)

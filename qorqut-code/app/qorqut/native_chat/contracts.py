@@ -44,7 +44,8 @@ def managed_menu_command(text: str) -> str | None:
         return None
     return word
 
-# Application origin of an input. It states who the application says wrote it. It is never inferred from the transcript:
+# Application origin of an input: the owner's side or a system notice. Who sent it is its ``principal_id``: a message of Ordubashy's
+# to a session is of the owner's side and names Ordubashy (``store.sender_of``). The origin is never inferred from the transcript:
 # providers record every input as a user turn and give no origin, so a native user entry carries no origin of its own.
 ORIGIN_OWNER = "owner"
 ORIGIN_SYSTEM = "system"

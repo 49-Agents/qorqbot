@@ -373,7 +373,21 @@
       "kind": "instruction",
       "path": "messages/inbox-nudge.md",
       "description": "inbox nudge",
-      "when_to_use": "inbox_nudges/contracts.py"
+      "when_to_use": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-more",
+      "kind": "instruction",
+      "path": "messages/inbox-nudge-more.md",
+      "description": "inbox nudge more",
+      "when_to_use": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-rows",
+      "kind": "instruction",
+      "path": "messages/inbox-nudge-rows.md",
+      "description": "inbox nudge rows",
+      "when_to_use": "native_chat/nudges.py"
     },
     {
       "id": "initial-learning-assignment",

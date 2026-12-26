@@ -5,7 +5,9 @@
 time window or the owner's last N messages:
 
 * ``chat``: every agent's native conversation. The index (``native_owner_turns``) holds where each turn starts in the
-  transcript archive; the text is read from the archive for this answer and is stored nowhere else.
+  transcript archive; the text is read from the archive for this answer and is stored nowhere else. What the service typed
+  there for somebody else (the brief and messages Ordubashy or a schedule sends a session) is not the owner's: it is counted
+  as left out, and listed with its real sender only for the agent it was sent to (``agent_id``).
 * ``thread``: the private owner–Ordubashy channel of a Task, Signoff, Table, Project or Focus Reference.
 * ``note``: what the owner wrote personally in a Task or Table discussion, on a Signoff or on a Focus card.
 
@@ -31,6 +33,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, partial
 import hashlib
+from itertools import islice
 import json
 import re
 from time import monotonic
@@ -44,11 +47,14 @@ from qorqut.agents.global_scope import active_global
 from qorqut.agents.roles import WORKER_ROLES
 from qorqut.domains.card_outcomes import TRIED_STATES, CardOutcomes
 from qorqut.inbox.private_conversations import UNAVAILABLE
+from qorqut.managed_runtime.clients import TAKE_UP_WORK
 from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.native_archive import CaptureError
 from qorqut.native_chat import store
 from qorqut.native_chat.projection import SPEAKER_AGENT, SPEAKER_USER
 from qorqut.native_chat.reader import ConversationReader
+from qorqut.sessions.schema import SESSIONS
+from qorqut.sessions.service import Sessions
 
 CHANNELS = ("chat", "thread", "note")
 DEFAULT_HOURS = 24
@@ -57,7 +63,7 @@ PAGE_LIMIT = 100
 DEFAULT_LIMIT = 50
 TEXT_LIMIT = 2000
 FULL_TEXT_LIMIT = 200_000
-PAGE_CHARACTERS = 40_000
+PAGE_CHARACTERS = 36_000         # of the messages of one page as JSON: more, and the transport would cut some that the cursor passes
 PREVIEW = 180
 RECORDS_PER_ITEM = 5
 RECORD_SCAN = 2000
@@ -84,9 +90,12 @@ SEARCH_SCAN = 6000
 LOOK_DAYS = 30
 LOOK_SECONDS = 2
 LEFT_OUT = {"by": "other_side", "channels": "other_channels", "agent_id": "other_agents"}
+MANAGER_WORDS = Sessions.wording("").strip()       # how a later message of a session's manager begins
+SESSIONS_NAMED = 5      # the sessions a search names whose messages it left out
 MAX_WORDS = 12
 EXCERPT = 240
 WORD = re.compile(r"\w+", re.UNICODE)
+MINUTE = re.compile(r".*T\d\d:\d\d(Z|[+-]\d\d:\d\d)")
 SIDES = ("owner", "ordubashy")
 
 SEARCH_DESCRIPTION = (
@@ -101,9 +110,8 @@ SEARCH_DESCRIPTION = (
     "at most), or hours, or since/until (ISO-8601 with a UTC offset). by narrows the search to one side: by: owner returns "
     "only what the owner wrote, by: ordubashy only what Ordubashy wrote. Without by, both are searched and Ordubashy's own "
     "replies are most of the hits. "
-    "Each item has id, at, channel (chat, thread or note), "
-    "by (owner or ordubashy), the agent whose chat it is or the source it was written on, excerpt (a part of the "
-    "text around the first word found) and chars. An excerpt is not the message: read it with conversation_history_get(id) "
+    "Each item has excerpt, a part of the text around the first word found, and chars, the whole length, when that is not all "
+    "of it. An excerpt is not the message: read it with conversation_history_get(id) "
     "before you rely on it or quote it. more: true means more messages matched than limit (10 by default, 50 at most): add a "
     "word or shorten the period. searched_from is the oldest moment that was searched. No items means only that no searched "
     "message of that period holds every word. It never means the thing was not said. "
@@ -111,25 +119,30 @@ SEARCH_DESCRIPTION = (
     "other_channels, other_agents, or older, up to 30 days back), matches (at least that many when more is true) and with, "
     "the complete call that shows them. near_spellings names words in the messages it read that are spelled like yours, and "
     "where they stand; they are not matches and may be another name, so read the message first. "
-    "WITHOUT query it lists: the owner's exact messages, oldest first, across every agent's chat (channel chat), the private "
-    "owner threads (thread) and the owner's own notes in Task or Table discussions, on Signoffs and on Focus cards (note). "
-    "Choose the period with hours (default 24), days, since/until or last_n (the newest N messages). Each item has id, at, "
-    "channel, by (owner), via (chat only: chat, direct_message, or typed for text entered in the agent's "
-    "terminal), the agent or source it was written to, text (cut at text_limit, 2000 by default; read the rest with "
-    "conversation_history_get), chars, truncated, redacted (a possibly private input: no text) and followed_by: the reply "
-    "that came after it, the first of the record changes the addressed agent wrote before the owner's next message there "
-    "(record_count: how many) and outcomes: the cards it raised in that time and its Telegram messages to the owner, each "
-    "with who it went to, its result (completed or applied: carried out, at done_at; sent) and the owner's answer "
-    "(outcome_count: how many). For a message on a record, outcomes are the cards linked to that record. conversation_history_get(id) reads more. "
+    "WITHOUT query it lists: the owner's exact messages, oldest first, across every agent's chat, the private "
+    "owner threads and the owner's own notes in Task or Table discussions, on Signoffs and on Focus cards. "
+    "Choose the period with hours (default 24), days, since/until or last_n (the newest N messages). Each item has text (cut at "
+    "text_limit, 2000 by default; then chars is the whole length and conversation_history_get(id) reads the rest), redacted for "
+    "a possibly private input (no text, and what followed was not looked up) and followed_by, what was recorded after it: "
+    "reply, how the answer that came after it begins; first_change, the first of the record changes the addressed agent wrote "
+    "before the owner's next message there (record_count: how many, when more); and outcomes: the cards it raised in that time "
+    "and its Telegram messages to the owner, each with who it went to, its result (completed or applied: carried out, at done_at; "
+    "sent) and the owner's answer (outcome_count: how many, when more). For a message on a record, outcomes are the cards linked "
+    "to that record. conversation_history_get(id) reads more. "
     "followed_by is matched by time and place, not by meaning: read the records before you call an ask done, and never call "
-    "one undone because nothing was matched. nothing_matched counts the items where nothing was. Follow next_cursor. "
-    "In both: chat_covered_from is when indexing of the owner's chat messages began; the owner's chat messages before it are "
-    "not read. gaps names what could not be read. Changes nothing and marks nothing read.")
+    "one undone because nothing was matched. Follow next_cursor, without last_n. "
+    "In both, an item has id, whose start is the channel (chat, reply, thread or a note), at (UTC, to the minute; an until "
+    "to the minute includes that minute), by when the owner did not write it, agent when it was not in Ordubashy's chat, via "
+    "when it came over Telegram or as a broadcast, and source, the record it was written on. "
+    "What Ordubashy, a schedule or the service sent to a session or another agent is not the owner's: left_out counts it "
+    "(to_sessions), and agent_id with that agent's id lists or searches it. "
+    "gaps names what could not be read; chat_not_indexed_before is when indexing of the owner's chat messages began. "
+    "Changes nothing and marks nothing read.")
 GET_DESCRIPTION = (
     "One message by its id, with its full text (up to 200000 characters). The owner and Ordubashy read any message "
-    "conversation_history_search returned: an owner message comes with followed_by (up to 100 lines of each kind), and a chat reply with after, the owner "
-    "message it came after in that chat. A worker reads only what the owner wrote in that worker's own chat, by the id its "
-    "handoff opening gives, and gets the message alone. Changes nothing.")
+    "conversation_history_search returned: a message to an agent comes with followed_by (up to 100 lines of each kind), and a chat reply with after, the owner "
+    "message it came after in that chat. A worker reads only what was written to it in its own chat, by the id its "
+    "handoff opening gives, and gets the message alone. by says who wrote it. Changes nothing.")
 
 TIME = {"type": "string", "minLength": 1, "maxLength": 40}
 LIST_SCHEMA = schema({
@@ -193,7 +206,7 @@ SEARCH_ROWS = {
 # ``by``: the rows of one side. A kind of row that side never writes is not read at all.
 SIDE_ROWS = {
     "owner": {"chat": "", "thread": " AND author_role='owner'", "note": ""},
-    "ordubashy": {"reply": "", "thread": " AND author_role<>'owner'"},
+    "ordubashy": {"chat": "", "reply": "", "thread": " AND author_role<>'owner'"},
 }
 # The channel an item id was written in, from its prefix: a note says on what it was written, and a ``reply:`` is a chat
 # reply (a search hit; the list of the owner's messages holds the owner's side only).
@@ -301,26 +314,35 @@ class OwnerInputs:
         rows = reading.rows(channels, window, limit + 1, args.get("agent_id"), newest="last_n" in args)
         more = len(rows) > limit
         rows = rows[:limit] if "last_n" not in args else rows[-limit:]
-        items, used, consumed = [], 0, None
-        text_limit = args.get("text_limit", TEXT_LIMIT)
-        for position, row in enumerate(rows):
-            consumed = row
-            item = reading.item(row, text_limit)
-            if item is None:
-                continue
-            items.append(item)
-            used += len(item["text"] or "")
-            if used >= PAGE_CHARACTERS and position + 1 < len(rows):
-                more = True
+        if more and "last_n" in args:
+            window = {**window, "since": rows[0]["at"]}         # the newest N reach back to here
+        fits = len(rows)
+        while True:
+            items, used, read = [], 0, 0
+            for read, row in enumerate(rows[:fits], 1):
+                item = reading.item(row, args.get("text_limit", TEXT_LIMIT))
+                if item is None:
+                    continue
+                items.append(item)
+                used += len(item["text"] or "")
+                if used >= PAGE_CHARACTERS:
+                    break
+            reading.follow(items, window["until"])
+            items = _merge_broadcasts(items)
+            size = len(json.dumps(items, separators=(",", ":"), default=str))
+            if size <= PAGE_CHARACTERS or read <= 1:
                 break
-        reading.follow(items, window["until"])
-        items = _merge_broadcasts(items)
-        next_cursor = None
-        if more and consumed is not None and "last_n" not in args:
-            next_cursor = _encode({**window, "after": [consumed["at"], consumed["item"]], "filters": _filters(args)})
+            fits = max(1, min(read - 1, read * PAGE_CHARACTERS // size))
+        consumed = rows[read - 1] if read else None
+        # A page that was full before its last row goes on from there, also one of the newest N.
+        unread = consumed is not None and (consumed is not rows[-1] or more and "last_n" not in args)
+        next_cursor = _encode({**window, "after": [consumed["at"], consumed["item"]], "filters": _filters(args)}) if unread else None
+        others = [row for row in reading.others.values() if row["at"] >= window["since"] and (
+            not unread or (row["at"], row["item"]) <= (consumed["at"], consumed["item"]))]
         covered, gaps = self.coverage(reading, channels, window)
         return {"since": window["since"], "until": window["until"], "channels": channels, "items": items,
                 "nothing_matched": sum(1 for item in items if item["followed_by"].get("note") == NOTHING_MATCHED),
+                **({"left_out": [_to_sessions(others)]} if others else {}),
                 "chat_covered_from": covered, "gaps": gaps, "next_cursor": next_cursor}
 
     @staticmethod
@@ -344,9 +366,14 @@ class OwnerInputs:
         window = self.window(args)
         channels = [name for name in CHANNELS if name in args.get("channels", CHANNELS)]
         items, more, searched_from, read = self.find(reading, args, window, words)
+        reached = items[-1]["at"] if more else searched_from
+        others = [row for row in reading.others.values() if row["at"] >= reached and words.held(reading.text(row))]
         unfound = {}
         if not items:
             searched_from, unfound = self.unfound(reading, args, window, words, searched_from, read)
+        if others:
+            agents = list(dict.fromkeys(row["agent_id"] for row in sorted(others, key=lambda row: row["at"], reverse=True)))
+            unfound["left_out"] = [{**_to_sessions(others), "agent_ids": agents[:SESSIONS_NAMED]}, *unfound.get("left_out", ())]
         covered, gaps = self.coverage(reading, channels, window)
         # ``searched_from`` is later than ``since`` when the period held more messages than one search reads, and earlier
         # when a search that found nothing looked further back and found nothing there either.
@@ -423,16 +450,16 @@ class OwnerInputs:
         return searched_from, {**({"left_out": left_out} if left_out else {}), **({"near_spellings": near} if near else {})}
 
     def own(self, reading, identity):
-        """One owner message in the calling worker's own chat, alone. Every other id gets one refusal, whether it exists or not."""
+        """One message to the calling worker in its own chat, alone. Every other id gets one refusal, whether it exists or not."""
         rows = reading.connection.execute(f"SELECT * FROM ({ROWS['chat']}) WHERE item=:item AND agent_id=:agent",
                                           {"owner": reading.owner, "item": identity, "agent": reading.ctx.principal_id}).fetchall()
         if len(rows) != 1:
-            raise DomainError("forbidden", "You may read here only the owner's messages in your own chat")
+            raise DomainError("forbidden", "You may read here only the messages sent to you in your own chat")
         item = reading.item({**dict(rows[0]), "channel": "chat"}, FULL_TEXT_LIMIT)
         if item is None:
             raise DomainError("operation_unavailable", "The text of this message cannot be read from the archive now",
                               details={"gaps": list(reading.gaps.values())})
-        return {key: item[key] for key in ("id", "at", "channel", "text", "chars", "truncated", "redacted")}
+        return {key: item[key] for key in ("id", "at", "channel", "by", "text", "chars", "truncated", "redacted")}
 
     def get(self, ctx, args, options, uow):
         if ctx.principal_kind == "agent" and reads_own_messages(uow.connection, ctx.principal_id):
@@ -454,7 +481,7 @@ class OwnerInputs:
                 raise DomainError("operation_unavailable", "The text of this message cannot be read from the archive now",
                                   details={"gaps": list(reading.gaps.values())})
             raise DomainError("not_found", "This message does not exist or is not readable now")
-        if item["by"] == "owner" and channel != "message":
+        if channel == "chat" or item["by"] == "owner" and channel != "message":
             reading.follow([item], stamp(self.clock()), PAGE_LIMIT)
         else:
             item.pop("_row", None)
@@ -469,20 +496,21 @@ class OwnerInputs:
         table = MESSAGE_ROWS if channel == "chat" and channel_of(source_id) == "message" else ROWS[channel]
         rows = reading.connection.execute(f"SELECT * FROM ({table}) WHERE item=:item",
                                           {"owner": reading.owner, "item": source_id}).fetchall()
-        row = dict(rows[0]) if len(rows) == 1 else None
-        if row is None or (row.get("redacted") if channel == "chat"
+        row = {**dict(rows[0]), "channel": channel} if len(rows) == 1 else None
+        if row is None or (row.get("redacted") or "via" in row and reading.sender(row) if channel == "chat"
                            else reading.source(row["source_type"], row["source_id"], row["project_id"]) is None):
             raise DomainError("not_found", "This message does not exist or is not readable now")
         return {"at": row["at"], "owner": reading.owner, "project_id": row.get("project_id"), "agent_id": row.get("agent_id"),
                 "conversation_id": row.get("conversation_id")}
 
     def addressed(self, ctx, uow, *, since, until, ids=(), limit=PAGE_LIMIT):
-        """The owner's messages to the calling agent itself, oldest first: its own chat and, for the coordinator, the private
+        """The messages to the calling agent itself, oldest first: its own chat and, for the coordinator, the private
         owner threads and the owner's notes on cards, Tasks and focus cards. The newest ``limit`` of each written in
         ``[since, until)``, and the ones named by ``ids`` whenever they were written. Each is
-        ``{id, at, channel, place, text, redacted}``; ``text`` is None for a possibly private input and for a message that
-        cannot be read now, so a message never drops out of the list for that. For any agent in person, and for the owner,
-        whose messages are the coordinator's. A compaction handoff answers for exactly these."""
+        ``{id, at, channel, by, place, text, redacted}``; ``text`` is None for a possibly private input and for a message that
+        cannot be read now, so a message never drops out of the list for that. ``by`` is who wrote it: a session works from
+        what its manager or a schedule sent it, so those are here with the owner's. For any agent in person, and for the
+        owner, whose messages are the coordinator's. A compaction handoff answers for exactly these."""
         reading, agent, sources = self._addressee(ctx, uow)
         window = {"since": since, "until": until, "after": (FIRST, FIRST)}
         rows = {row["item"]: row for channel, owner_of in sources
@@ -530,7 +558,7 @@ class OwnerInputs:
         given in hours does not slide between pages."""
         if "cursor" in args:
             if "last_n" in args:
-                raise DomainError("validation_error", "last_n returns one page; it takes no cursor")
+                raise DomainError("validation_error", "Give next_cursor without last_n")
             value = _decode(args["cursor"])
             if value.get("filters") != _filters(args):
                 raise DomainError("validation_error", "The cursor belongs to a read with other arguments")
@@ -538,14 +566,16 @@ class OwnerInputs:
         if sum(name in args for name in ("hours", "days", "since")) > 1:
             raise DomainError("validation_error", "Give one of hours, days or since")
         now = self.clock()
-        until = moment(args["until"], "until") if "until" in args else now
+        until = asked = moment(args["until"], "until") if "until" in args else now
+        if MINUTE.fullmatch(args.get("until", "")):
+            until += timedelta(minutes=1)       # agents are shown times to the minute; one given back skips no message of it
         if "since" in args:
             since = moment(args["since"], "since")
         elif "days" in args:
-            since = until - timedelta(days=args["days"])
+            since = asked - timedelta(days=args["days"])
         elif "hours" in args or "last_n" not in args:
             # A search looks back over days; the list is of the last day.
-            since = until - timedelta(hours=args.get("hours", SEARCH_DAYS * 24 if "query" in args else DEFAULT_HOURS))
+            since = asked - timedelta(hours=args.get("hours", SEARCH_DAYS * 24 if "query" in args else DEFAULT_HOURS))
         else:
             since = datetime(1970, 1, 1, tzinfo=timezone.utc)
         if since >= until:
@@ -564,14 +594,15 @@ class _Reading:
     def __init__(self, service, ctx, uow, owner, coordinator):
         self.service, self.ctx, self.uow, self.owner, self.coordinator = service, ctx, uow, owner, coordinator
         self.connection = uow.connection
-        self.sources, self.agents, self.archives, self.gaps, self.texts = {}, {}, {}, {}, {}
+        self.sources, self.agents, self.archives, self.gaps, self.texts, self.senders = {}, {}, {}, {}, {}, {}
+        self.others = {}        # the chat messages ``rows`` left out because the owner did not write them, by item
 
     # ----- rows ------------------------------------------------------------------------------------------------------
 
     def rows(self, channels, window, limit, agent_id, *, newest, both=False, by=None):
         """The next ``limit`` rows of the period across the channels in time order; the newest ``limit`` for ``last_n``.
         ``both`` reads both sides of the conversation: Ordubashy's chat replies and thread messages too. ``by``
-        keeps one side of them."""
+        keeps one side of them. A chat message the owner did not write is among them only for the ``agent_id`` it was sent to."""
         table, found = SEARCH_ROWS if both else ROWS, []
         for channel in channels:
             if agent_id is not None and channel != "chat":
@@ -584,26 +615,77 @@ class _Reading:
                 if by is not None and name not in SIDE_ROWS[by]:
                     continue
                 side = SIDE_ROWS[by][name] if by is not None else ""
-                found.extend({**dict(row), "channel": channel, "reply": name == "reply"} for row in self.connection.execute(
-                    f"SELECT * FROM ({table[name]}) WHERE {where}{side} ORDER BY {order} LIMIT :limit",
+                read = ({**dict(row), "channel": channel, "reply": name == "reply"} for row in self.connection.execute(
+                    f"SELECT * FROM ({table[name]}) WHERE {where}{side} ORDER BY {order}",
                     {"owner": self.owner, "coordinator": self.coordinator, "since": window["since"], "until": window["until"],
-                     "after_at": window["after"][0], "after_item": window["after"][1], "agent": agent_id, "limit": limit}))
+                     "after_at": window["after"][0], "after_item": window["after"][1], "agent": agent_id}))
+                found.extend(islice((row for row in read if name != "chat" or self.wanted(row, agent_id, by)), limit))
         found.sort(key=lambda row: (row["at"], row["item"]), reverse=newest)
         found = found[:limit]
         return found[::-1] if newest else found
+
+    def wanted(self, row, agent_id, by):
+        """Whether ``rows`` returns this chat message; one it leaves out only because the owner did not write it is kept in
+        ``others``."""
+        mine = self.sender(row) is None
+        if by is not None and mine != (by == "owner"):
+            return False
+        if mine or agent_id is not None:
+            return True
+        self.others[row["item"]] = row
+        return False
+
+    def sender(self, row):
+        """Who wrote a chat message that is not the owner's: ``ordubashy``, ``schedule`` (the brief of the session it started)
+        or ``service`` (its line that starts an agent's work). ``None`` for the owner, and whenever nothing shows otherwise."""
+        if row["item"] not in self.senders:
+            self.senders[row["item"]] = self._sender(row)
+        return self.senders[row["item"]]
+
+    def _sender(self, row):
+        agent, session = row["agent_id"], self.sessions.get(row["agent_id"])
+        sent = store.sender_of(self.connection, agent, row["input_id"], row["identity_key"]) is not None
+        if not sent and not row["redacted"] and row["via"] == "typed" and (
+                row["provider"] == "codex" or store.derived_uuid(row["identity_key"])) and (
+                store.input_by_message_uuid(self.connection, agent, row["identity_key"]) is None):
+            # Codex keeps no uuid of ours on a message: its text and place tell there. An input delivered as this message has
+            # told already.
+            text = self.text(row) or ""
+            if text.strip() == TAKE_UP_WORK:
+                return "service"
+            sent = session is not None and (self.opens(row) or text.startswith(MANAGER_WORDS))
+        if not sent:
+            return None
+        return "schedule" if session is not None and session["schedule_id"] and self.opens(row) else "ordubashy"
+
+    @cached_property
+    def sessions(self):
+        return {row["id"]: row for row in self.connection.execute(f"SELECT id,schedule_id FROM {SESSIONS}")}
+
+    def opens(self, row):
+        """Whether no message came to this agent before this one."""
+        return self.connection.execute("SELECT 1 FROM native_owner_turns WHERE agent_id=? AND (occurred_at,id)<(?,?) LIMIT 1",
+                                       (row["agent_id"], row["at"], row["id"])).fetchone() is None
+
+    def side(self, row):
+        """Who wrote a row: ``owner`` or ``ordubashy``, and for a chat message also ``schedule`` or ``service``. The thread
+        table stores Ordubashy's messages under the role name ``coordinator``; the answer names him."""
+        if row["channel"] == "chat":
+            return "ordubashy" if row.get("reply") else self.sender(row) or "owner"
+        return "owner" if (row.get("author_role") or "owner") == "owner" else "ordubashy"
 
     # ----- one item --------------------------------------------------------------------------------------------------
 
     def item(self, row, text_limit):
         """The public item of one row, or ``None`` when its place is not readable now."""
-        base = {"id": row["item"], "at": row["at"], "channel": row["channel"], "by": side(row)}
+        base = {"id": row["item"], "at": row["at"], "channel": row["channel"], "by": self.side(row)}
         if row["channel"] == "chat":
             agent = self.agent(row["agent_id"])
             if row["redacted"]:
                 return {**base, "via": row["via"], "agent": agent, "text": None, "chars": None, "truncated": False,
                         "redacted": True, "followed_by": {"reply": None, "records": [], "outcomes": [], "note": NOT_LOOKED_UP},
                         "_row": row}
-            text = self.turn_text(row)
+            text = self.text(row)
             if text is None:
                 return None
             return {**base, "via": row["via"], "agent": agent, **_text(text, text_limit), "redacted": False, "_row": row}
@@ -615,10 +697,10 @@ class _Reading:
         return {**base, "source": source, **_text(row["body"], text_limit), "redacted": False, "_row": row}
 
     def message(self, row):
-        """One row as a compaction handoff lists it: where it was written and its whole text."""
+        """One row as a compaction handoff lists it: who wrote it, where, and its whole text."""
         item = self.item(row, FULL_TEXT_LIMIT) or {}
         source = item.get("source")
-        return {"id": row["item"], "at": row["at"], "channel": row["channel"],
+        return {"id": row["item"], "at": row["at"], "channel": row["channel"], "by": self.side(row),
                 "place": source and {key: source[key] for key in ("type", "id", "project_id", "title")},
                 "text": item.get("text"), "redacted": bool(item.get("redacted"))}
 
@@ -704,7 +786,7 @@ class _Reading:
         if row["channel"] != "chat":
             return row["body"]
         if row["item"] not in self.texts:
-            self.texts[row["item"]] = (self.reply_text(row) if row["reply"] else
+            self.texts[row["item"]] = (self.reply_text(row) if row.get("reply") else
                                        None if row["redacted"] else self.turn_text(row))
         return self.texts[row["item"]]
 
@@ -746,7 +828,7 @@ class _Reading:
         found = {"excerpt": excerpt(text, words), "chars": len(text)}
         if row["channel"] == "chat":
             if not row["reply"]:
-                return {**base, "by": "owner", "via": row["via"], "agent": self.agent(row["agent_id"]), **found}
+                return {**base, "by": self.side(row), "via": row["via"], "agent": self.agent(row["agent_id"]), **found}
             turn = self.asked(row)
             if turn is not None and turn["redacted"]:
                 return None
@@ -754,7 +836,7 @@ class _Reading:
         source = self.source(row["source_type"], row["source_id"], row["project_id"])
         if source is None:
             return None
-        return {**base, "by": side(row), "source": source, **found}
+        return {**base, "by": self.side(row), "source": source, **found}
 
     def reply(self, row, text_limit):
         """One chat reply in full with the owner message it came after, or ``None`` when it cannot be returned now."""
@@ -929,12 +1011,9 @@ class _Reading:
             (row["at"], until, kind, row["source_id"], row["project_id"]), "ORDER BY s.created_at"))
 
 
-def side(row):
-    """Who wrote a row: ``owner`` or ``ordubashy``. The thread table stores Ordubashy's messages under the role name
-    ``coordinator``; the answer names him."""
-    if row["channel"] == "chat":
-        return "ordubashy" if row.get("reply") else "owner"
-    return "owner" if (row.get("author_role") or "owner") == "owner" else "ordubashy"
+def _to_sessions(rows):
+    """What a read says of the messages it left out because they are not the owner's, and how to read them."""
+    return {"why": "to_sessions", "matches": len(rows), "with": {"agent_id": "the session's id"}}
 
 
 def _text(text, limit):

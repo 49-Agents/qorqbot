@@ -66,7 +66,7 @@ Producer `transcript`: one pass over each archived transcript, Claude Code and C
 
 | kind | from | default |
 |---|---|---|
-| `owner_message` | the owner's chat or Telegram input in this agent's session (`refs.via` chat / telegram / typed) | full |
+| `owner_message` | the owner's chat or Telegram input in this agent's session (`refs.via` chat / telegram / typed). What a session got from its manager is recorded the same way; a read names the manager as its actor | full |
 | `owner_interrupt` | "[Request interrupted by user]" | full |
 | `assistant_text` | the agent's text; `refs.final` true when it ends the turn (a reply) | full if final, else one line |
 | `thinking` | a thinking block; summary "thinking · N s · T tokens"; body = its text when the transcript has any | one line |

@@ -251,6 +251,38 @@ class OrdubashyStartupBriefingTests(Harness):
         self.assertIn('Alpha internal fact', chain)
         self.assertIn('Progress: Alpha progress note', chain)
 
+    def test_a_start_text_is_recorded_for_its_conversation_only_when_it_holds_what_stands_now(self):
+        item = {'type': 'project', 'id': self.alpha, 'project_id': self.alpha}
+        conversation, other, session = str(uuid4()), str(uuid4()), str(uuid4())
+
+        def file(kind, text):
+            with self.db.transaction() as uow:
+                filing.write(uow.connection, item, [{'action': 'add', 'kind': kind, 'text': text}], [],
+                             created_by=self.agent, at='2026-12-05T10:00:00Z')
+        file('decision', 'Keep SQLite')
+        file('fact', 'Alpha internal fact')
+        with self.db.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO native_sessions(id,agent_id,provider,conversation_id,generation,transport,process_pid,process_started,"
+                "observed_at,verified_at) VALUES(?,?,'claude',?,1,'managed',1,'1',?,?)", (session, self.agent, conversation, STAMP, STAMP))
+        task = self._create_task(self.agent, self.alpha, 'Alpha work')
+        delivery = self.resolver.timeline_delivery = TimelineDelivery(NS(database=self.db))
+        first = lambda who: delivery.chain(self.agent, who, task).split('\n\n')[0]
+        text = 'You were woken.\n\n<start>\n' + self._bootstrap(self.agent)['rendered'] + '\n</start>'
+
+        self.agent_context.opened(self.agent, session, 'You were woken.')
+        self.assertIn('Keep SQLite', first(conversation))
+        delivery.reset(self.agent, conversation)
+        self.agent_context.opened(self.agent, session, text)
+        self.assertNotIn('Keep SQLite', first(conversation))
+        self.assertIn('Keep SQLite', first(other))
+        delivery.reset(self.agent, conversation)
+        # A decision filed between composing the text and the opening: the text no longer holds what stands.
+        file('decision', 'Ship on Fridays')
+        self.agent_context.opened(self.agent, session, text)
+        self.assertIn('Ship on Fridays', first(conversation))
+        self.assertIn('Keep SQLite', first(str(uuid4())))
+
     def test_non_coordinator_startup_is_unchanged(self):
         for i in range(7):
             self._create_task(self.worker, None, f'Worker task {i}')

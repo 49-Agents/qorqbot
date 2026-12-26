@@ -12,7 +12,7 @@ from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDe
 
 from qorqut.composition.review_exceptions import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.policy import resolve_operation_policy
-from qorqut.domains.compaction_handoff import CompactionHandoff, NAME
+from qorqut.domains.compaction_handoff import CLOSES, GOES_ON, CompactionHandoff, NAME
 
 import test_owner_inputs as inputs
 from test_single_source import Fixture
@@ -295,8 +295,8 @@ class CompactionHandoffTests(HandoffCase):
             _, request = self.tool.ask(self.ctx(self.lead), uow)
         self.assertIn('After it answers that the handoff is filed, stop without writing anything more: what you write in this '
                       'turn is not shown to the owner.', request)
-        self.assertIn('An entry whose Task has not changed since your last handoff writes nothing on the Task: start its note '
-                      'with "Unchanged" and move on.', self.registry.get(NAME).description)
+        self.assertIn('If a Task has not changed since your last handoff, start its note with "Unchanged" and nothing is written '
+                      'on it.', self.registry.get(NAME).description)
 
     def test_filing_writes_each_note_and_next_step_onto_its_task_and_keeps_the_handoff(self):
         self.say('Pay the creators today.', 10)
@@ -574,6 +574,21 @@ class CompactionHandoffTests(HandoffCase):
         row, = self.rows()
         self.assertEqual([entry['status'] for entry in row['filing_json']['messages']], ['done'])
 
+    def test_only_the_conversation_that_was_asked_for_its_handoff_is_told_that_it_closes(self):
+        running = 'qorqut.domains.compaction_handoff.store.live_session'
+        self.say('Pay the creators today.', 10)
+        entries = [{'id': 'm1', 'status': 'done', 'note': 'All paid.'}]
+        unasked = self.filed(entries)
+        self.assertEqual((unasked['closes_conversation'], unasked['next']), (False, GOES_ON))
+        with self.db.transaction() as uow:
+            self.tool.ask(self.ctx(self.lead), uow, context={'session_id': 'asked', 'asks': 1})
+        with mock.patch(running, return_value={'conversation_id': 'asked'}):
+            asked = self.filed(entries)
+        self.assertEqual((asked['closes_conversation'], asked['next']), (True, CLOSES))
+        # The row an earlier conversation left waiting is filled by the one running now, which nobody closes.
+        with mock.patch(running, return_value={'conversation_id': 'later'}):
+            self.assertFalse(self.filed(entries)['closes_conversation'])
+
     def test_a_handoff_filed_unasked_answers_up_to_the_newest_message_it_gives_a_status(self):
         self.say('Pay the creators today.', 10)
         self.say('And book the car in.', 20)
@@ -701,11 +716,11 @@ class CompactionHandoffTests(HandoffCase):
         self.assertEqual([message['text'] for message in self.form()], ['Find me a dentist.'])
 
     def test_context_ask_text_is_unchanged_and_owner_ask_adds_its_note(self):
-        from qorqut.domains.compaction_handoff import ASK, HOLDS_COORDINATOR
+        from qorqut.domains.compaction_handoff import ASK, HOLDS_COORDINATOR, STOP_AFTER
         with self.db.transaction() as uow:
             _, context_request = self.tool.ask(self.ctx(self.lead), uow)
         self.assertEqual(context_request, ASK.format(messages='(none in this period: give an empty list for messages)',
-                                                     holds=HOLDS_COORDINATOR))
+                                                     holds=HOLDS_COORDINATOR, end=STOP_AFTER))
         with self.db.transaction() as uow:
             self.tool.opened(uow, self.tool.rows(uow, self.lead)[0]['id'], ())
             _, owner_request = self.tool.ask(self.ctx(self.lead), uow, reason='owner',
@@ -845,6 +860,12 @@ class UnlistedMessagesTests(unittest.TestCase):
         text, _ = self.opening_after(self.worker, self.runtime.worker, 103)
         self.assertIn('3 in chat, from 2026-11-12 09:00 UTC to 2026-11-12 09:02 UTC.', text)
         self.assertNotIn('conversation_history', text)
+
+    def test_a_message_another_agent_sent_is_named_as_its_own(self):
+        self.turn(self.worker, 'Book the hall.', inputs.at(9), via='chat', sender=self.lead)
+        text, _ = self.opening_after(self.worker, self.runtime.worker, 1)
+        self.assertIn('chat, from Ordubashy] Book the hall.', text)
+        self.assertIn('chat] Request 0.', text)
 
     def test_nothing_left_out_gives_no_line(self):
         text, _ = self.opening_after(self.lead, self.runtime.coordinator, 100)
