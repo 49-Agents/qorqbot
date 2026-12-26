@@ -412,6 +412,45 @@ test('a question row answers with its first choice, named on the button; an Appr
   r.dispose();
 });
 
+// The card's own checks (js/signoffs.js), which the rows of the Signoffs list use too.
+const cardSource=fs.readFileSync(path.join(__dirname,'../js/signoffs.js'),'utf8');
+const cardChecks=vm.runInNewContext(['sgIsDraftReview','sgDraftValues','sgDraftProblem','sgCompletePreview'].map(name=>{
+  const from=cardSource.indexOf(`function ${name}(`),line=cardSource.slice(from,cardSource.indexOf('\n',from));
+  return line.endsWith('}')?line:cardSource.slice(from,cardSource.indexOf('\n}',from)+2);}).join('\n')
+  +'\nfunction sgProposal(){return null;}\n({sgIsDraftReview,sgDraftValues,sgDraftProblem,sgCompletePreview})');
+
+test('the Signoffs list: a draft and a plain change are approved from their row, as on their card', async()=>{
+  const draft=(id,n,form={},value='The text')=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',preview:{changes:[]},input:{kind:'draft_review',selection_mode:'none',choices:[],
+    explanation:'Why',draft_fields:[{id:'body',label:'Text',value,required:true}],...form}},n);
+  const choices=[{id:'c0',label:'Apply'},{id:'c1',label:'Only two'}];
+  const r=rig([draft('d1',1),draft('d2',2,{selection_mode:'single',choices}),draft('d3',3,{selection_mode:'single',selection_required:true,choices}),
+    draft('d4',4,{notes_required:true}),draft('d5',5,{},''),
+    sig('a1',{operation_name:'project_archive',preview:preview('project',{state:'archived'},{rationale:'It is finished'})},6),
+    sig('a2',{operation_name:'project_archive',preview:{changes:[]}},7)],cardChecks);
+  await tick();await tick();await r.click({signoffGroup:'approval'});await tick();
+  const html=()=>r.list().box.innerHTML,button=id=>html().match(new RegExp(`<button[^>]*data-approve-id="${id}"[^>]*>(?:<span[^>]*>)?([^<]*)`));
+  assert.deepEqual(['d1','d2','d3','d4','d5','a1','a2'].map(id=>button(id)?.[1]??null),['Approve','Approve','Apply',null,null,'Approve',null]);
+  assert.match(button('d3')[0],/focus-queue-answer"/);assert.doesNotMatch(button('d2')[0],/focus-queue-answer"/);
+  assert.match(r.row('d1'),/ title="d1\nWhy"/);assert.match(r.row('a1'),/ title="a1\nIt is finished"/);
+  assert.doesNotMatch(r.row('d1'),/focus-queue-said/,'the row of a draft stays one line');
+  const fields=id=>({proposal_revision:1,payload_hash:'h'+id,expected_status_revision:3,idempotency_key:'key-1'}),sent=url=>r.posts[r.urls.indexOf(url)];
+  // What the owner edited and saved on the card is what is approved.
+  const saved={values:{body:'Edited by the owner'}},read=r.context.sgReadSignoff;
+  r.context.sgReadSignoff=async(base,id)=>({...await read(base,id),...(id==='d1'?{draft_review:saved}:{})});
+  await r.clickApprove('d1',{rowAction:'answer',choiceId:''});await tick();
+  assert.deepEqual(sent('/root/signoffs/d1/respond'),{...fields('d1'),notes:'',selected_choices:[],draft_values:saved.values,draft_answer:'approve'});
+  await r.clickApprove('d3',{rowAction:'answer',choiceId:'c0'});await tick();
+  assert.deepEqual(sent('/root/signoffs/d3/respond'),{...fields('d3'),notes:'',selected_choices:['c0'],draft_values:{body:'The text'},draft_answer:'approve'});
+  await r.clickApprove('a1',{rowAction:'approve'});await tick();
+  assert.deepEqual(sent('/root/signoffs/a1/approve'),{...fields('a1'),feedback:null});
+  assert.deepEqual(r.opened,[]);
+  // A required text he emptied and saved: nothing is sent, and the row says where to answer.
+  saved.values={body:''};r.urls.length=r.posts.length=0;
+  await r.clickApprove('d1',{rowAction:'answer',choiceId:''});await tick();
+  assert.ok(!r.urls.includes('/root/signoffs/d1/respond'));assert.match(html(),/Answer it on its card\./);
+  r.dispose();
+});
+
 test('right-click on a Signoff row clears its notification, and sets it again on a second click', async()=>{
   const r=rig([kinds.message('m1',10),kinds.message('m2',20)]);await tick();await tick();
   await r.click({signoffGroup:'message'});

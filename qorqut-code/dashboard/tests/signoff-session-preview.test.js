@@ -17,10 +17,10 @@ const fixture = pathToFileURL(path.join(__dirname, 'fixtures/signoff-session-pre
 
 test('a session start with its structured preview passes the dashboard approval gate', () => {
   const source = fs.readFileSync(path.join(__dirname, '../js/signoffs.js'), 'utf8');
-  const start = source.indexOf('  function completePreview(s) {');
-  const end = source.indexOf('  function appliedRefresh(s, slug) {', start);
+  const start = source.indexOf('function sgCompletePreview(s) {');
+  const end = source.indexOf('function sgCreateView(options) {', start);
   assert.ok(start >= 0 && end > start, 'the dashboard approval gate is present');
-  const completePreview = vm.runInNewContext(source.slice(start, end) + '\ncompletePreview', {
+  const completePreview = vm.runInNewContext(source.slice(start, end) + '\nsgCompletePreview', {
     sgIsDraftReview: s => s.category === 'input_request' && s.input?.kind === 'draft_review',
     sgProposal: () => null,
   });
