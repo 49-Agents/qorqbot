@@ -25,16 +25,18 @@ class RequestTimingTests(unittest.IsolatedAsyncioTestCase):
         timing = RequestTiming()
         token = REQUEST_TIMING.set(timing)
         self.addCleanup(REQUEST_TIMING.reset, token)
-        limiter, started = anyio.CapacityLimiter(1), threading.Event()
+        limiter, started, finished = anyio.CapacityLimiter(1), threading.Event(), threading.Event()
 
         def work():
             started.set()
             time.sleep(.05)
+            finished.set()
         async with anyio.create_task_group() as group:
             for _ in range(3):
                 group.start_soon(lambda: run_sync(work, limiter=limiter))
             while not started.is_set():
                 await anyio.sleep(.001)
+            finished.wait(10)                                   # a busy machine can take longer than the 50 ms
             time.sleep(.2)                                      # the event loop is busy while a worker has its answer
         self.assertGreater(timing.queue_seconds, .1)            # the second waited for one call, the third for two
         self.assertGreater(timing.resume_seconds, .1)

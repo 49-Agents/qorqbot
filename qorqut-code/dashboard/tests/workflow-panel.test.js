@@ -68,7 +68,11 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
   ];
   const {browser,page,errors}=await panelFixture({sessions});
   try {
-    const expectedToday=await page.evaluate(iso=>new Date(iso).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),todayAt.toISOString());
+    const expectedToday=await page.evaluate(iso=>{
+      const d=new Date(iso),time=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+      // Just after midnight, twelve minutes ago was yesterday.
+      return d.toDateString()===new Date().toDateString()?time:`${d.toLocaleDateString([],{month:'short',day:'numeric'})}, ${time}`;
+    },todayAt.toISOString());
     const expectedOlder=await page.evaluate(iso=>{
       const d=new Date(iso);
       return `${d.toLocaleDateString([],{month:'short',day:'numeric'})}, ${d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`;
