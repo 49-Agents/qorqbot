@@ -152,7 +152,8 @@ jobs:
       - name: Run Mac runtime and launcher tests
         id: suite
         continue-on-error: true
-        timeout-minutes: 30
+        # The app tests alone take 30 to 40 minutes on this Mac.
+        timeout-minutes: 75
         env:
           # The managed host tests start real host processes that import the tests' own fake driver: the host takes its
           # import path from this variable (-I below makes the test process itself ignore it).
