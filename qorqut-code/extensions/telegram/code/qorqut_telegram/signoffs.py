@@ -66,7 +66,7 @@ REFUSED_REPLIES = {"too_long": "That reply is longer than 16000 characters, so i
                    "control_characters": "That reply contains terminal control characters, so it was not recorded.",
                    "empty": "That reply had no text to record."}
 # Their preview holds the recipient and the words of a personal message, which stay in the app.
-PRIVATE_OPERATIONS = ("whatsapp_send", "whatsapp_send_file", "slack_send")
+PRIVATE_OPERATIONS = ("whatsapp_send", "whatsapp_send_file", "slack_send", "imessage_send")
 # What a Signoff proposes now, and what a post froze of it.
 _proposed = itemgetter("proposal_revision", "payload_hash", "status_revision")
 _posted = itemgetter("proposal_revision", "payload_hash", "expected_status_revision")

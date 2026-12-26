@@ -498,6 +498,9 @@ class ClaudeSpecialToolTests(unittest.TestCase):
         row = one(self.rows_for("mcp__whatsapp-personal__whatsapp_read", {"action": "messages", "chat_id": "c1"}, content), "tool_call")
         self.assertEqual(row["refs"]["tool"], "whatsapp_read")
         self.assertIn("→ 1 chats, 2 messages", row["summary"])
+        row = one(self.rows_for("mcp__qorqut__imessage_read", {"action": "messages", "chat_id": "c1"}, content), "tool_call")
+        self.assertEqual((row["refs"]["tool"], row["refs"]["imessage_chat_id"]), ("imessage_read", "c1"))
+        self.assertIn("→ 1 chats, 2 messages", row["summary"])
 
     def test_inbox_calls_carry_the_inbox_event_ids(self):
         listed = one(self.rows_for("mcp__qorqut__inbox_list", {}, envelope(items=[{"id": 4}, {"id": 5}])), "tool_call")

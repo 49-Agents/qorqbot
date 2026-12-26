@@ -113,6 +113,8 @@ const extensionCards = (() => {
 
   // A pairing extension whose manifest lists `setup.fields` takes those values on the card before a code can be shown
   // (Telegram's bot token): the same form and the same request as a key's, while the card is not set up.
+  // iMessage has no code and no phone to link: its set-up only checks what macOS allows, so its button says so.
+  const startLabel = item => item.id === 'imessage' ? 'Turn on' : 'Link a phone';
   const fieldsAtStart = item => Array.isArray(item.setup?.fields) && item.setup.fields.length > 0;
   function form(item, esc) {
     const wanted = kind(item) === 'key' || (kind(item) === 'pairing' && item.status === 'not_set_up' && fieldsAtStart(item));
@@ -144,13 +146,13 @@ const extensionCards = (() => {
     if (item.status === 'setting_up') return [{kind: 'cancel', label: 'Cancel', quiet: true}];
     if (item.status === 'not_set_up') {
       return fieldsAtStart(item)
-        ? [{kind: 'key', label: 'Set up'}, {kind: 'start', label: 'Link a phone', quiet: true}]
-        : [{kind: 'start', label: 'Link a phone'}];
+        ? [{kind: 'key', label: 'Set up'}, {kind: 'start', label: startLabel(item), quiet: true}]
+        : [{kind: 'start', label: startLabel(item)}];
     }
     return item.status === 'needs_attention' ? [{kind: 'start', label: 'Try again'}] : [];
   }
   // The word the card shows beside its status once the pairing is done; the status chip stays "Ready".
-  const linked = item => kind(item) === 'pairing' && item.status === 'ready' ? 'Linked' : null;
+  const linked = item => kind(item) === 'pairing' && item.status === 'ready' && item.id !== 'imessage' ? 'Linked' : null;
   // Whether the card reads its code and status again now: a usable pairing card that is setting up.
   const pairingPolls = item => usable(item) && kind(item) === 'pairing' && item.status === 'setting_up';
   // The code while setting up (`image` is an object URL of the PNG, none while there is no code) or the word "Linked".

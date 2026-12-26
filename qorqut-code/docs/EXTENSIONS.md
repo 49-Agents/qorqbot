@@ -12,7 +12,7 @@ Fastmail calendar); the owner makes one API token in Fastmail and Ordubashy hand
 (`telegram`): Ordubashy makes a bot with @BotFather and hands in its token, the owner opens the pairing link the card shows
 and presses Start, and Signoffs and urgent notices come into that same chat. Paper remains outside the publication
 repository.
-treg, OpenRouter, Slack, WhatsApp, Google, Fastmail and Telegram are under the [contract](EXTENSION-CONTRACT.md): each is one built-in folder that Qorqbot finds at
+treg, OpenRouter, Slack, WhatsApp, iMessage, Google, Fastmail and Telegram are under the [contract](EXTENSION-CONTRACT.md): each is one built-in folder that Qorqbot finds at
 start, not a distribution to select (see the last bullet). Installed distributions are selected once by the trusted
 installation configuration, for example:
 
@@ -88,7 +88,9 @@ installation configuration, for example:
   wakes him about a direct message or a mention). Its two keys are a key set-up, and its listener runs only while Slack is
   ready and switched on for an agent. See its [README](../extensions/slack/README.md). WhatsApp is a built-in folder in the
   same way (`qorqut-code/extensions/whatsapp/`): nothing selects it, and the compiled helper program is a file of its `code/`
-  package that the download builder puts there from the helper build's wheel, with no wheel installed. Telegram is a
+  package that the download builder puts there from the helper build's wheel, with no wheel installed. iMessage
+  (`qorqut-code/extensions/imessage/`) reads the Messages app and sends through it, only when Qorqbot runs on a Mac, and shares
+  WhatsApp's reading, privacy and set-up code. See its [README](../extensions/imessage/README.md). Telegram is a
   built-in folder as well (`qorqut-code/extensions/telegram/`): its set-up is a pairing whose one field is the bot token
   Ordubashy gets from @BotFather, with his own `telegram_setup` tool, and a new installation speaks in the one private chat
   the pairing links, which carries Ordubashy, Signoffs and urgent notices. Its nine tables are the extension's own; a store

@@ -120,15 +120,17 @@ function waPrivacyBody(state, esc) {
 }
 // Mounted by js/connectors.js inside the card of a ready WhatsApp, with the dashboard's `post`, `coreData` and `esc`
 // (the route answers the dashboard envelope `{status, data}`, so `coreData` unwraps it and throws on a refusal).
-function waPrivacyMount(container, helpers) {
+// iMessage's card shows the same panel over its own route and in its own words (`page`; its assets/imessage.js).
+const WA_PAGE = {route: WA_PRIVACY, said: WA_PRIVACY_SAID, hideAsk: WA_HIDE_ASK, off: WA_OFF};
+function waPrivacyMount(container, helpers, page = WA_PAGE) {
   const post = helpers && helpers.post, coreData = helpers && helpers.coreData, esc = helpers && helpers.esc;
   if (!container || typeof post !== 'function' || typeof coreData !== 'function' || typeof esc !== 'function') return;
   // The query last sent, the cursor of the last page, and the answer being shown.
   const state = {query: '', next: '', connected: false, rules: [], chats: []};
   let busy = false, searchTimer = 0, seen = false;
   container.innerHTML = `<section class="wa-privacy" aria-label="Chat privacy">
-    <p class="wa-said">${esc(WA_PRIVACY_SAID)}</p>
-    <p class="wa-said wa-off" data-wa-off hidden>${esc(WA_OFF)}</p>
+    <p class="wa-said">${esc(page.said)}</p>
+    <p class="wa-said wa-off" data-wa-off hidden>${esc(page.off)}</p>
     <p class="cx-note" data-wa-error role="alert" hidden></p>
     <div class="wa-search" data-wa-search hidden><input type="search" data-wa-query placeholder="Search chats"
       aria-label="Search chats" spellcheck="false" autocomplete="off"></div>
@@ -152,7 +154,7 @@ function waPrivacyMount(container, helpers) {
     if (busy) return false;
     waiting(true);
     try {
-      const answer = coreData(await post(WA_PRIVACY, request));
+      const answer = coreData(await post(page.route, request));
       state.connected = answer?.connected !== false;
       state.rules = Array.isArray(answer?.rules) ? answer.rules : [];
       state.chats = (append ? state.chats : []).concat(Array.isArray(answer?.chats) ? answer.chats : []);
@@ -190,14 +192,16 @@ function waPrivacyMount(container, helpers) {
     const chatId = choice.dataset.waChat, mode = choice.dataset.waMode;
     if (typeof chatId !== 'string' || !chatId || !WA_MODES.has(mode)) return;
     // Hiding deletes the chat's stored messages and downloads: the owner is asked first, and may say no.
-    if (mode === 'hidden' && (typeof window.confirm !== 'function' || !window.confirm(WA_HIDE_ASK))) return;
+    if (mode === 'hidden' && (typeof window.confirm !== 'function' || !window.confirm(page.hideAsk))) return;
     void setMode(chatId, mode);
   });
   void list('', false);
 }
 
 // The card of a ready WhatsApp offers one more button, "Chat privacy", which opens this panel inside the card.
-if (typeof registerConnectionPanel === 'function')
+if (typeof registerConnectionPanel === 'function') {
   registerConnectionPanel('whatsapp', {label: 'Chat privacy', mount: waPrivacyMount});
+  window.chatPrivacyMount = waPrivacyMount;
+}
 
 })();

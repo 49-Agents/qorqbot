@@ -417,16 +417,16 @@ def mail_read(tool, inp, payload, refs) -> str:
     return main + (f" · from {shown}" if shown else "")
 
 
-def whatsapp_read(inp, data, refs) -> str:
+def chat_read(service, inp, data, refs) -> str:
     data = data if isinstance(data, dict) else {}
     counts = [f"{len(data[name])} {name}" for name in ("chats", "messages", "changes") if isinstance(data.get(name), list)]
     if isinstance(data.get("chats"), list):
         names = [chat["name"] for chat in data["chats"] if isinstance(chat, dict) and chat.get("name")]
-        refs.update(present(whatsapp_chats=names[:8]))
-    refs.update(present(**{f"whatsapp_{key}": inp.get(key) for key in ("action", "chat_id", "query")}))
+        refs.update(present(**{f"{service}_chats": names[:8]}))
+    refs.update(present(**{f"{service}_{key}": inp.get(key) for key in ("action", "chat_id", "query")}))
     action, chat, query = (scalar_text(inp.get(key)) for key in ("action", "chat_id", "query"))
-    return "whatsapp " + " ".join(filter(None, (action, query and f'"{query}"', chat and f"chat={chat}",
-                                                counts and "→ " + ", ".join(counts))))
+    return " ".join(filter(None, (service, action, query and f'"{query}"', chat and f"chat={chat}",
+                                  counts and "→ " + ", ".join(counts))))
 
 
 def browser_summary(inp) -> str:
@@ -646,8 +646,8 @@ class Parser:
             main = browser_summary(inp)
         elif kind == "email_read":
             main = gmail_read(tool, inp, data, refs) if server == GMAIL_SERVER else mail_read(tool, inp, payload, refs)
-        elif tool == "whatsapp_read":
-            main = whatsapp_read(inp, data, refs)
+        elif tool in ("whatsapp_read", "imessage_read"):
+            main = chat_read(tool.removesuffix("_read"), inp, data, refs)
         elif kind == "agent_message_sent":
             name = message.get("recipient_name") or inp.get("to")
             ids = [ident for ident in (message.get("recipient_id"), inp.get("to_agent_id")) if ident and isinstance(ident, str)]

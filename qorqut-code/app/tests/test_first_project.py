@@ -34,7 +34,7 @@ class FirstProjectTest(unittest.TestCase):
         self.export = root / "export"
         self.paths, self.created = seeded_instance(
             root / "instance", self.export, repository=REPOSITORY, commit=commit,
-            removed=("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"))
+            removed=("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram"))
 
     def sql(self, statement, parameters=()):
         with closing(sqlite3.connect(self.paths.database)) as connection, connection:

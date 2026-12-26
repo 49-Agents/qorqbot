@@ -123,7 +123,8 @@ Environment, Projects and About & privacy; there is a search box at the top.
   - For Shared Chrome, Ordubashy can check or repair the browser with `agent_browser_manage` and open a site's sign-in page with `website_sign_in`. The owner signs in through the Shared browser in the **Browser** view. Other agents ask Ordubashy for help.
   - Shared Chrome sites opened for sign-in are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. **Connect a website** there opens your Chat with the request written for the owner to send. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
   - **Extensions** are extra tools that run inside Qorqbot, so they work the same in Claude Code and Codex. They are
-    listed below the websites, each with its status: OpenRouter, treg, WhatsApp, Google and Slack.
+    listed below the websites, each with its status: OpenRouter, treg, WhatsApp, Google and Slack,
+    and iMessage on a Mac.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
     microphone beside Send, or Ctrl+Shift+Space, speak, and press again; the words appear in the message box to check
     before sending, and Escape discards a recording. It uses the owner's own OpenRouter account, which pays OpenRouter
@@ -148,6 +149,9 @@ Environment, Projects and About & privacy; there is a search box at the top.
     that card, never in Chat. The owner can also press **Link a phone** on the card. The rest finishes by itself:
     Ordubashy gets a notice when WhatsApp is ready, and **Disconnect** on the card unlinks it. If the card says it needs
     attention because it cannot be linked on that computer, it cannot be linked there.
+  - **iMessage** (only when Qorqbot runs on a Mac) lets Ordubashy read the Messages app there; sending always needs the
+    owner's approval in a Signoff. The owner presses **Turn on** on the card, or asks Ordubashy. macOS must allow it in
+    System Settings > Privacy & Security: Full Disk Access to read, Automation to send. The card names a missing one.
   - **Google** connects the owner's Gmail and Google Calendar to Qorqbot, so Ordubashy reads and searches their mail,
     tidies it (labels, archive, bin, drafts), is told when new mail arrives and reads and changes their calendar without
     the browser. Sending an email always needs the owner's approval in a Signoff. When the owner asks for it, Ordubashy

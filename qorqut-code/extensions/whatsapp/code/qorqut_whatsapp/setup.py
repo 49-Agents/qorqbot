@@ -538,7 +538,9 @@ class Setup:
 
 
 class RuntimeHost:
-    """What finishing needs from the running installation, by the same means as the documented manual steps."""
+    """What finishing needs from the running installation, by the same means as the documented manual steps. iMessage uses
+    it for its own send operation."""
+    operation, prefix, label = OPERATION, "whatsapp", "WhatsApp"
 
     def __init__(self, runtime):
         self.runtime = runtime
@@ -568,7 +570,7 @@ class RuntimeHost:
         return row["revision"], json.loads(row["profile_json"]).get("tool_policy", {}).get("overrides", {})
 
     def grant(self, agent_id) -> bool:
-        """The owner's grant of ``whatsapp_send`` (mode signoff) on the Ordubashy profile, made as the installation owner
+        """The owner's grant of the send ``operation`` (mode signoff) on the Ordubashy profile, made as the installation owner
         through ``permissions_set``. An explicit decision already there, a deny included, is left as it is."""
         from qorqut.agents.models import GLOBAL_CAPABILITIES
         from qorqut.management.identity import installation_owner
@@ -576,14 +578,14 @@ class RuntimeHost:
         with self.runtime.database.read() as uow:
             owner = installation_owner(uow)
             revision, overrides = self._profile(uow, agent_id)
-        if OPERATION in overrides:
-            return overrides[OPERATION] != "deny"
+        if self.operation in overrides:
+            return overrides[self.operation] != "deny"
         result = self.runtime.application.invoke(
             InvocationContext(Principal(owner, "human"), global_capabilities=GLOBAL_CAPABILITIES, source="dashboard"),
-            "permissions_set", {"agent_id": agent_id, "overrides": {**overrides, OPERATION: "signoff"}},
-            InvocationOptions(expected_revision=revision, idempotency_key=f"whatsapp-setup-grant-{agent_id}-{revision}"))
+            "permissions_set", {"agent_id": agent_id, "overrides": {**overrides, self.operation: "signoff"}},
+            InvocationOptions(expected_revision=revision, idempotency_key=f"{self.prefix}-setup-grant-{agent_id}-{revision}"))
         if result.status != "ok":
-            raise DomainError("operation_unavailable", "The WhatsApp send grant was not saved")
+            raise DomainError("operation_unavailable", f"The {self.label} send grant was not saved")
         return True
 
     def attention(self, note):

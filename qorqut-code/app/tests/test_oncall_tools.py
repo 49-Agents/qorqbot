@@ -38,7 +38,7 @@ from test_trace_transcripts import FakeDatabase, Feed, one, user
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 # Built-in connectors these tests do not use, kept out of the disposable installation.
-UNUSED = ("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram")
+UNUSED = ("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram")
 
 
 class Gate:

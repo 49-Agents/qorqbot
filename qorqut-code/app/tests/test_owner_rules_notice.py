@@ -459,7 +459,7 @@ class ChangedPreferencesInstallationTest(unittest.TestCase):
         self.addCleanup(remove_tree, root)
         paths, created = seeded_instance(
             root / 'instance', root / 'export', repository=REPOSITORY, commit=commit,
-            removed=('openrouter', 'slack', 'whatsapp', 'google', 'mail', 'fastmail', 'telegram'))
+            removed=('openrouter', 'slack', 'whatsapp', 'imessage', 'google', 'mail', 'fastmail', 'telegram'))
         runtime = build_runtime(root / 'export', paths=paths, make_tables=True)
         attach_background(runtime, runtime.programs).start = lambda: None
         runtime.context_services.start = runtime.signoffs.start = lambda: None

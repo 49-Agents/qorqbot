@@ -69,10 +69,11 @@ class BuilderUnitTests(unittest.TestCase):
         for name in build_dmg.ELECTRON_SOURCES:
             self.assertTrue((build_dmg.ELECTRON / name).exists(), name)
 
-    def test_the_signed_app_may_use_the_microphone_and_says_why(self):
+    def test_the_signed_app_may_use_the_microphone_and_messages_and_says_why(self):
         with open(build_dmg.ENTITLEMENTS, 'rb') as handle:
             entitlements = plistlib.load(handle)
         self.assertIs(entitlements['com.apple.security.device.audio-input'], True)
+        self.assertIs(entitlements['com.apple.security.automation.apple-events'], True)
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
             (project / 'node_modules/electron').mkdir(parents=True)
@@ -81,6 +82,7 @@ class BuilderUnitTests(unittest.TestCase):
                 config = build_dmg.builder_config(project, project, '1.7.0', project / 'icon.icns', project / 'bg.png',
                                                   project / 'payload', identity)
                 self.assertEqual(config['mac']['extendInfo']['NSMicrophoneUsageDescription'], build_dmg.MICROPHONE_USE)
+                self.assertEqual(config['mac']['extendInfo']['NSAppleEventsUsageDescription'], build_dmg.MESSAGES_USE)
                 self.assertIn('permissions.js', config['files'])
             self.assertEqual(config['mac']['entitlements'], str(build_dmg.ENTITLEMENTS))
             self.assertEqual(config['mac']['entitlementsInherit'], str(build_dmg.ENTITLEMENTS))

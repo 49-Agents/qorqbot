@@ -99,7 +99,7 @@ class RoleAdoptionTest(unittest.TestCase):
         self.export = root / "export"
         self.paths, _ = seeded_instance(
             root / "instance", self.export, repository=REPOSITORY, commit=commit,
-            removed=("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"))
+            removed=("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram"))
         self.shipped = list(role_carry.shipped_roles())
         # Versions count from the shipped Ordubashy role, so a later release of it does not change what is tested.
         major, minor, last = map(int, yaml.safe_load((self.export / ROLES / "ordubashy/role.yaml").read_text())["version"].split("."))

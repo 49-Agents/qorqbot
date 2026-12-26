@@ -1,0 +1,18 @@
+contract: 1
+id: imessage
+name: iMessage
+summary: Ordubashy reads the Messages app on this Mac to catch you up. Sending a message always needs your approval.
+version: 1.0.0
+delivery: built-in
+platforms: [mac]
+requires:
+  qorqbot: ">=1.7.0"
+  extensions: [whatsapp]
+code:
+  factory: qorqut_imessage.extension:create
+setup:
+  kind: pairing
+  guide: instructions/setup.md
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

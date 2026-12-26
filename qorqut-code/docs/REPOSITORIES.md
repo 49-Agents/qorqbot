@@ -47,6 +47,7 @@ Historical issue-bridge records describe that retired integration.
 |---|---|
 | Host `extensions/fastmail` | Built-in Fastmail extension under the contract (`extension.yaml`, `plugin/`, `code/`): `fastmail_*` account operations through the built-in email engine, Fastmail CalDAV for the generic calendar operations, and the offline export of legacy mail records; dormant until the owner's Fastmail API token is given. |
 | Host `extensions/whatsapp` | Built-in WhatsApp extension under the contract (`extension.yaml`, `plugin/`, `code/`) and the source of its native helper, dormant until it is set up. |
+| Host `extensions/imessage` | Built-in iMessage extension under the contract (`extension.yaml`, `plugin/`, `code/`), for a Mac only: reads the Messages app and sends what the owner approves, with WhatsApp's shared code; dormant until it is turned on. |
 | Host `extensions/treg` | Built-in treg extension under the contract (`extension.yaml`, `plugin/`, `code/`), dormant until it is set up. |
 | Host `extensions/openrouter` | Built-in OpenRouter extension under the contract (`extension.yaml`, `plugin/`, `code/`; voice input in Chat), dormant until the owner connects their own OpenRouter account. |
 | Host `extensions/slack` | Built-in Slack extension under the contract (`extension.yaml`, `plugin/`, `code/`), dormant until the owner's two Slack keys are given. |
