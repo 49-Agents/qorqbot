@@ -111,7 +111,7 @@ function chatSessionsPanelMount(composer, {agent, visible, onChange, workingTag,
         const avatar = document.createElement('span'); avatar.className = 'wfpanel-agent-mark';
         avatar.innerHTML = identityAvatar('agent', item.title || 'Session', {agent_id: item.id, seed: item.id}, item.title || 'Session');
         const title = document.createElement('button'); title.type = 'button'; title.className = 'quiet wfpanel-session-title';
-        title.textContent = item.title; title.addEventListener('click', event => { event.stopPropagation(); openSession(item); });
+        title.textContent = title.title = item.title || 'Session'; title.addEventListener('click', event => { event.stopPropagation(); openSession(item); });
         const started = sessionStartTime(item.created_at);
         const state = document.createElement('span');
         state.className = 'wfpanel-session-state';

@@ -20,7 +20,10 @@
 .agwork-row .task-type-marker { cursor: inherit; }
 .agwork-main { flex: 1; min-width: 0; padding: 4px 0; }
 /* Titles are set like the rest of the pane (the Explorer's rows): regular weight, the page's own letter spacing. */
-.agwork-row .agwork-main .ttl { display: block; font-weight: 400; letter-spacing: inherit; }
+.agwork-row .agwork-main .ttl { display: block; font-weight: 400; line-height: 20px; letter-spacing: inherit; }
+/* With a line under the title, the mark stays level with the title: the main column's 4px, then half of the title's 20px line. */
+.agwork-row:has(.agwork-line:not(.agwork-said)) > :is(.ball, .task-type-marker, .agwork-main) { align-self: flex-start; }
+.agwork-row:has(.agwork-line:not(.agwork-said)) > :is(.ball, .task-type-marker) { margin-top: calc(4px + (20px - 30px) / 2); }
 .agwork-body .agwork-line { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; font-size: var(--text-xs); }
 .agwork-where { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
 .agwork-body .agwork-project { flex: none; margin: 0; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
@@ -35,6 +38,8 @@
 .agwork-body .agwork-line.agwork-said { display: none; }
 @media (hover: none) {
   .agwork-body .agwork-row .agwork-said { display: block; }
+  .agwork-row:has(.agwork-line) > :is(.ball, .task-type-marker, .agwork-main) { align-self: flex-start; }
+  .agwork-row:has(.agwork-line) > :is(.ball, .task-type-marker) { margin-top: calc(4px + (20px - 30px) / 2); }
   .agwork-body .agwork-card .agwork-said { display: -webkit-box; }
 }
 /* Fingers: the circle takes taps in a 44px square around it, and a row is tall enough to hold that square. */
@@ -68,7 +73,7 @@
   .agwork-chip-word, .agwork-new-word { display: none; }
   .agwork-new { width: 32px; padding: 0; }
   .agwork-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto auto; gap: 0 8px; padding-block: 5px; }
-  .agwork-row > .ball, .agwork-row > .task-type-marker { grid-area: 1 / 1; }
+  .agwork-row.agwork-row > :is(.ball, .task-type-marker) { grid-area: 1 / 1; align-self: center; margin-top: 0; }
   .agwork-row > .agwork-main { display: contents; }
   .agwork-row .agwork-main .ttl { grid-area: 1 / 2; }
   .agwork-row > .task-chip { grid-area: 1 / 3; }

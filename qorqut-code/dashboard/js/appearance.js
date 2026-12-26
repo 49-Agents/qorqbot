@@ -25,6 +25,15 @@ const appearance = (() => {
     apply(next);
     return next;
   }
+  // Safari on an iPhone or iPad zooms the page in on a text field that is tapped. The limit stops only that: two fingers still zoom
+  // there. On Android it would stop those too, so it is not set for other devices.
+  function keepScaleOnFocus() {
+    if (typeof navigator === 'undefined') return;
+    const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const viewport = apple && document.querySelector?.('meta[name="viewport"]');
+    if (viewport) viewport.content = 'width=device-width, initial-scale=1, maximum-scale=1';
+  }
+  keepScaleOnFocus();
   media?.addEventListener?.('change', () => { if (read().theme === 'system') apply(); });
   apply();
   return {get: read, set, THEMES, SIZES};

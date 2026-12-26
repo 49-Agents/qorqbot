@@ -33,13 +33,13 @@ select.picker { padding-right: 26px; }
 
 /* A finger needs 44px: on a touch screen every button, tab, list row and picker gets at least that, whatever size its own file
    gives it for a pointer. Left out: the cells of dense grids (Journal squares, calendar days and events, table and CRM cells, the
-   Weekly Report's bars), the Focus strip, which fits its 44px icons to the width, and small marks on a picture, whose touch area
-   grows without the mark. */
+   Weekly Report's bars), the Focus strip, which fits its 44px icons to the width, small marks on a picture and the Work rows' status
+   circles, whose touch area grows without the mark, and the Sessions strip, whose rows are 44px tall themselves. */
 @media (pointer: coarse) {
   :is(button, .btn, .btn-main, .btn-line, [role="tab"], select, .cmenu .ci, .trow, [role="menuitem"], [role="menuitemradio"], [role="option"]):not(
-    .jrhcell, .calendar-event, .calendar-monthday, .agent-nav-chart-day, .crm-grid *, .data-grid *, .attention-queue *, .uprm) { min-height: 44px !important; }
+    .jrhcell, .calendar-event, .calendar-monthday, .agent-nav-chart-day, .crm-grid *, .data-grid *, .attention-queue *, .uprm, .wfpanel-head, .wfpanel-session-title, :where(.agwork-body .ball)) { min-height: 44px !important; }
   :is(button, .btn, .btn-main, .btn-line, [role="tab"]):not(
-    .jrhcell, .calendar-event, .calendar-monthday, .agent-nav-chart-day, .crm-grid *, .data-grid *, .attention-queue *, .uprm) { min-width: 44px !important; }
+    .jrhcell, .calendar-event, .calendar-monthday, .agent-nav-chart-day, .crm-grid *, .data-grid *, .attention-queue *, .uprm, .wfpanel-head, .wfpanel-session-title, :where(.agwork-body .ball)) { min-width: 44px !important; }
   .seg, .picker { height: auto; }
   .uprm::after { content: ""; position: absolute; inset: -12px; }
   input:not([type="checkbox"], [type="radio"]), textarea, select { font-size: 16px; }

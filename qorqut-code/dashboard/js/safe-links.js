@@ -22,15 +22,19 @@ function safeFileReference(raw) {
 // Projects and Tables have UUIDs. A Task id has no fixed shape (new ones are five characters, older ones UUIDs or slugs),
 // so it is held only to the length and character rules of a stored id.
 const SAFE_LINK_RECORD_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// The six-character name agents write for any record (qorqut_operations/records/public_ids.py); letter case does not count.
+const SAFE_LINK_SHORT_ID = /^[2-9a-hjkmnp-z]{6}$/i;
 // The read-only table route: /tables/view?table_id=<id>[&project_id=<id>]. Returns {tableId, projectId} for a stated project and
 // {tableId} for an id alone, which finds the table from its id; repeated, unknown, or malformed parameters are invalid.
+// The page knows Projects by UUID only, so a Project given by its short name is left for the table's own id to find.
 function tableViewRoute(search) {
   const params = new URLSearchParams(search), keys = [...params.keys()];
   const count = name => keys.filter(key => key === name).length;
   const tableId = params.get('table_id'), projectId = params.get('project_id');
+  const named = id => SAFE_LINK_RECORD_UUID.test(id || '') || SAFE_LINK_SHORT_ID.test(id || '');
   if (count('table_id') !== 1 || count('project_id') > 1 || keys.some(key => !['table_id', 'project_id'].includes(key))
-    || !SAFE_LINK_RECORD_UUID.test(tableId || '') || (count('project_id') === 1 && !SAFE_LINK_RECORD_UUID.test(projectId || ''))) return null;
-  return count('project_id') ? {tableId, projectId} : {tableId};
+    || !named(tableId) || (count('project_id') === 1 && !named(projectId))) return null;
+  return SAFE_LINK_RECORD_UUID.test(projectId || '') ? {tableId, projectId} : {tableId};
 }
 function openTaskRoute(search) {
   const params = new URLSearchParams(search), keys = [...params.keys()];

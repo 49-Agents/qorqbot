@@ -207,6 +207,7 @@ function chatViewReferenceChips(body, {includeExternalLinks = true} = {}) {
   let run = null;
   for (const link of body.querySelectorAll('a.safe-link')) {
     if (link.classList.contains('safe-image-link')) continue; // already shown inline
+    if (link.dataset.tableReference !== undefined) continue; // already a table reference
     const target = chatViewReferenceTarget(link.href);
     if (!target || (!includeExternalLinks && !target.viewer) || seen.has(target.url.href)) continue;
     seen.add(target.url.href);
@@ -236,10 +237,11 @@ function chatViewReferenceChips(body, {includeExternalLinks = true} = {}) {
   return chips.childElementCount ? chips : null;
 }
 
-// Promote validated same-origin table viewer links into canonical table references.
+// Promote validated same-origin table viewer links into canonical table references, which show the table's own name. A link that
+// is part of a sentence also stays in it, so the sentence keeps its words; one that stands alone is only the reference.
 function chatViewExtractTableLinks(body) {
-  const refs = [], seen = new Set();
-  for (const link of [...body.querySelectorAll('a.safe-link')]) {
+  const refs = [], links = [], seen = new Set();
+  for (const link of body.querySelectorAll('a.safe-link')) {
     let url;
     try { url = new URL(link.href, location.origin); } catch (_) { continue; }
     if (url.origin !== location.origin || url.pathname !== '/tables/view' || url.hash) continue;
@@ -247,11 +249,19 @@ function chatViewExtractTableLinks(body) {
     if (!route) continue;
     const value = {type: 'table', id: route.tableId, ...(route.projectId === undefined ? {} : {project_id: route.projectId})};
     const key = chatViewReferenceKey(value);
-    link.remove();
+    links.push(link);
     if (seen.has(key)) continue;
     seen.add(key);
-    refs.push({key: `table-link:${key}`, label: '', value});
+    refs.push({key: `table-link:${key}`, label: link.textContent.trim(), value});
   }
+  for (const link of links) link.dataset.tableReference = '';
+  const inSentence = link => {
+    const block = (link.closest('p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, .gc-heading, .gchat-text') || body).cloneNode(true);
+    for (const own of block.querySelectorAll('[data-table-reference]')) own.remove();
+    return /[\p{L}\p{N}]/u.test(block.textContent);
+  };
+  const alone = links.filter(link => !inSentence(link));
+  for (const link of alone) link.remove();
   body.normalize();
   return refs;
 }
@@ -335,7 +345,9 @@ function chatViewReferenceRuntime() {
       const raw = await post(`${scope.path}/operations/${item.ref.type === 'table' ? 'tables_get' : 'tasks_get'}`,
         item.ref.type === 'table' ? {table_id: item.ref.id, ...(scope.key === 'global' ? {scope: 'global'} : {})} : {task_id: item.ref.id});
       const data = coreData(raw), value = item.ref.type === 'table' ? data?.table : data?.task;
-      if (!value || String(value.id) !== String(item.ref.id)) throw Object.assign(new Error('Reference unavailable.'), {code: 'not_found'});
+      // A table link may name its table by the short id; the answer carries the full one.
+      const short = item.ref.type === 'table' && SAFE_LINK_SHORT_ID.test(item.ref.id);
+      if (!value || (!short && String(value.id) !== String(item.ref.id))) throw Object.assign(new Error('Reference unavailable.'), {code: 'not_found'});
       item.result = {data: value};
     }).catch(error => { item.result = chatViewReferenceFailureIsDenied(error) ? {denied: true} : {error: true}; }).finally(() => {
       active--; if (reads.get(item.key) === item) { item.status = 'settled'; for (const [el, update] of item.subscribers) if (el.isConnected) update(item.result); item.subscribers.clear(); } pump();
@@ -349,10 +361,10 @@ function chatViewReferenceRuntime() {
       if (item.status === 'settled') { if (element?.isConnected) update(item.result); return item.result; }
       if (element) item.subscribers.set(element,update); return null;
     },
-    // The project a settled read of a table named by its id alone reported (null is Global), or undefined before it settles.
-    projectOf(ref) {
+    // The full id and project (null is Global) that a settled read of a table named by its id alone reported, or null before it settles.
+    located(ref) {
       const item = reads.get(chatViewReferenceKey(ref)), data = item?.status === 'settled' ? item.result?.data : null;
-      return data && Object.hasOwn(data, 'project_id') ? data.project_id ?? null : undefined;
+      return data && Object.hasOwn(data, 'project_id') ? {id: data.id, project_id: data.project_id ?? null} : null;
     },
     retain(keys) { const keep = new Set(keys); for (const [key,item] of reads) if (!keep.has(key)) { reads.delete(key); item.subscribers.clear(); }
       for (let i=queue.length-1;i>=0;i--) if (reads.get(queue[i].key)!==queue[i]) queue.splice(i,1); },
@@ -1093,7 +1105,7 @@ function mountChatView(host, options = {}) {
         const paint = result => {
           const current = node?._referenceByKey?.get(ref.key)?.value;
           if (!current || chatViewReferenceKey(current)!==requestedKey) return;
-          chatViewPaintReference(button,current,ref.disabled ? {unresolved:true} : result,onOpen); button.dataset.refKey=ref.key;
+          chatViewPaintReference(button,{...current,label:current.label || ref.label},ref.disabled ? {unresolved:true} : result,onOpen); button.dataset.refKey=ref.key;
         };
         paint(ref.disabled ? {unresolved:true} : referenceRuntime.read(ref.value,button,paint));
       } else {
@@ -1533,8 +1545,8 @@ function mountChatView(host, options = {}) {
       const reference = entryNode._referenceByKey?.get(ref.dataset.refKey) || entryNode._entry?.references?.find(item => item.key === ref.dataset.refKey);
       let value = reference?.value;
       if (value?.type === 'table' && !Object.hasOwn(value, 'project_id') && !value.project_slug) {
-        const project = referenceRuntime.projectOf(value);
-        value = project === undefined ? null : {...value, project_id: project};
+        const located = referenceRuntime.located(value);
+        value = located && {...value, ...located};
       }
       if (reference && value && !reference.disabled && !ref.disabled && typeof options.onReference === 'function') openRef(options.onReference, value, entryNode.dataset.id);
       return;

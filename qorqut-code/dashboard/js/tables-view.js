@@ -1,4 +1,4 @@
-// Read-only owner table page for /tables/view?table_id=<uuid>[&project_id=<uuid>]. It runs alone (no application shell) and
+// Read-only owner table page for /tables/view?table_id=<id>[&project_id=<id>]. It runs alone (no application shell) and
 // reads through the same owner operations as the Tables screen: tables_get, then 50-row tables_rows_list pages.
 (() => {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -7,10 +7,9 @@
   const status = $('tv-status'), wrap = $('tv-wrap'), foot = $('tv-foot'), more = $('tv-more'), count = $('tv-count');
   const fail = text => { status.textContent = text; status.hidden = false; wrap.hidden = true; foot.hidden = true; };
 
-  const query = new URLSearchParams(location.search), keys = [...query.keys()];
-  const tableId = query.get('table_id'), projectId = query.get('project_id');
-  if (new Set(keys).size !== keys.length || keys.some(key => key !== 'table_id' && key !== 'project_id')
-    || !UUID.test(tableId || '') || (projectId !== null && !UUID.test(projectId))) return fail('This table link is not valid.');
+  const route = tableViewRoute(location.search);
+  if (!route) return fail('This table link is not valid.');
+  const {tableId, projectId = null} = route;
 
   const call = async (path, body) => {
     let response;
@@ -67,7 +66,7 @@
       $('tv-title').textContent = table.title;
       $('tv-note').textContent = table.archived ? 'Archived, read only' : 'Read only';
       // The same table in Focus (js/agent-focus.js agfocusOpenLinkedItem); without a project it is Global's.
-      $('tv-open').href = `/?table_id=${tableId}${table.project_id ? `&project_id=${encodeURIComponent(table.project_id)}` : ''}#/global/agents`;
+      $('tv-open').href = `/?table_id=${encodeURIComponent(table.id)}${table.project_id ? `&project_id=${encodeURIComponent(table.project_id)}` : ''}#/global/agents`;
       $('tv-open').hidden = false;
       wrap.querySelector('thead').innerHTML = '';
       const head = document.createElement('tr');
@@ -83,7 +82,7 @@
         if (loading) return;
         loading = true; more.disabled = true;
         try {
-          const page = await call(path + (crm ? 'crm_entries_list' : 'tables_rows_list'), { table_id: tableId, limit: PAGE, ...(cursor ? { cursor } : {}) });
+          const page = await call(path + (crm ? 'crm_entries_list' : 'tables_rows_list'), { table_id: table.id, limit: PAGE, ...(cursor ? { cursor } : {}) });
           for (const row of page.items) {
             const tr = document.createElement('tr');
             if (crm) { crmRow(tr, row); body.appendChild(tr); continue; }

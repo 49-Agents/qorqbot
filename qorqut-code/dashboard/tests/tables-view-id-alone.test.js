@@ -46,3 +46,9 @@ test('a table link that states its project reads from that project', {skip: !ava
     ['/api/project/acme/operations/tables_get', {table_id: TABLE}],
     ['/api/project/acme/operations/tables_rows_list', {table_id: TABLE, limit: 50}]]);
 });
+
+test('a table link with the short id finds the table and reads its rows by the full id', {skip: !available}, async () => {
+  assert.deepEqual(await visit('table_id=abc234'), [
+    ['/api/root/operations/tables_get', {table_id: 'abc234'}],
+    ['/api/root/operations/tables_rows_list', {table_id: TABLE, limit: 50}]]);
+});

@@ -48,6 +48,8 @@ iframe[data-native-pdf] { zoom:calc(1 / var(--dashboard-text-zoom, 1) / var(--ag
 
 /* ============================================================ base */
 * { box-sizing: border-box; }
+/* A phone held sideways would otherwise enlarge some lines of text and not others. */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 html, body { height: 100%; margin: 0; overflow: hidden; }
 body {
   background: var(--bg); color: var(--fg);

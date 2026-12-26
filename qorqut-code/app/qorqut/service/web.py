@@ -13,6 +13,7 @@ from starlette.routing import BaseRoute, Match, Mount, NoMatchFound, Route
 from starlette.staticfiles import StaticFiles
 
 from qorqut_operations.contracts import DomainError, OperationResult, new_id
+from qorqut_operations.records.public_ids import is_public
 from qorqut.transport.auth import Authentication, OriginPolicy
 from qorqut.transport.http import HTTPAPI
 from qorqut.transport.mcp import MCPTransport
@@ -240,9 +241,10 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     async def tables_view(request):
         query = request.query_params
         keys = sorted(key for key, _ in query.multi_items())
-        if keys not in (["table_id"], ["project_id", "table_id"]) or not all(map(UUID_SELECTOR.fullmatch, query.values())):
+        if keys not in (["table_id"], ["project_id", "table_id"]) or not all(
+                UUID_SELECTOR.fullmatch(value) or is_public(value) for value in query.values()):
             return JSONResponse({"status": "error", "error": {"code": "invalid_request",
-                "message": "Use /tables/view?table_id=<UUID> with an optional project_id=<UUID>."}},
+                "message": "Use /tables/view?table_id=<table id> with an optional project_id=<project id>."}},
                 status_code=400, headers={"Cache-Control": "no-store"})
         return _file(root / "tables-view.html")
 
