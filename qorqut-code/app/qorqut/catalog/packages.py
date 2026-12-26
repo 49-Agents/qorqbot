@@ -1,45 +1,66 @@
-"""Authored package validation; no manifest can load executable handlers."""
-
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
 import stat
-from collections import OrderedDict
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
 from threading import Lock
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator
 
+from qorqut import retired_operations
 from qorqut_operations.contracts import DomainError, freeze
 from qorqut_operations.storage.database import unit_memo
 from qorqut_operations.storage.structured import parse_yaml
-from qorqut import retired_operations
 from qorqut_system import platform, private_files
 
-
-
-# The files a managed skill may hold and the front matter it may have, for a package skill and an extension's skill alike.
 SKILL_FILE_SUFFIXES = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".png", ".jpg", ".jpeg", ".webp"})
-EXAMPLE_FILE_SUFFIXES = SKILL_FILE_SUFFIXES | {".html", ".css", ".js", ".mjs", ".ts", ".tsx", ".jsx",
-                                               ".py", ".svg", ".srt", ".woff2"}
+EXAMPLE_FILE_SUFFIXES = SKILL_FILE_SUFFIXES | {".html", ".css", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".py", ".svg",
+                                               ".srt", ".woff2"}
 SKILL_FRONTMATTER_KEYS = frozenset({"name", "description", "read_for", "user-invocable", "disable-model-invocation"})
+PACKAGE_CACHE_LIMIT = 64
+_FOLDER_TIME_IS_LATE = platform.family() == "windows"
+
+ID = {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"}
+VERSION = {"type": "string", "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+$"}
+_TEXT = {"type": "string"}
+
+
+def _object(required, properties):
+    return {"type": "object", "additionalProperties": False, "required": required, "properties": properties}
+
+
+_BASE = {"schema_version": {"const": 1}, "id": ID, "version": VERSION,
+         "scope_kinds": {"type": "array", "items": {"enum": ["project", "ecosystem"]}, "uniqueItems": True,
+                         "minItems": 1},
+         "skills": {"type": "array", "items": _object(["id", "path"], {"id": ID, "path": _TEXT}), "maxItems": 32}}
+ROLE_SCHEMA = _object([*_BASE, "brief", "scope_brief", "default_tool_policy"], {
+    **_BASE, "brief": _TEXT, "scope_brief": {"const": "ecosystem-agent"},
+    "external_connections": {"type": "array", "items": ID, "uniqueItems": True, "maxItems": 4},
+    "default_tool_policy": {"type": "object", "additionalProperties": {"enum": ["allow", "signoff", "deny"]}}})
+PLUGIN_SCHEMA = _object([*_BASE, "description", "config_schema", "tools", "rules"], {
+    **_BASE, "description": {"type": "string", "minLength": 1, "maxLength": 600},
+    "config_schema": _TEXT, "tools": _TEXT, "rules": _TEXT})
+
+
+def _error(message):
+    raise DomainError("invalid_artifact", message)
 
 
 def skill_metadata_problem(metadata, name, path, *, also=()) -> str | None:
-    """Why a skill's front matter is refused, or None. ``name`` is the name it must have (``also``: older names accepted)."""
+    """``name`` is the name the front matter must have; ``also`` accepts older names."""
     if not isinstance(metadata, dict) or set(metadata) - SKILL_FRONTMATTER_KEYS:
         return f"Procedure-only skill has unsupported frontmatter: {path}"
-    if (metadata.get("name") not in (name, *also) or not isinstance(metadata.get("description"), str)
-            or not 1 <= len(metadata["description"]) <= 600):
+    description = metadata.get("description")
+    if metadata.get("name") not in (name, *also) or not isinstance(description, str) or not 1 <= len(description) <= 600:
         return f"Skill metadata must name {name} and contain a bounded description"
     if "read_for" in metadata:
-        # The kind of work the skill is for: the start instructions list it so the skill gets read before that work.
         read_for = metadata["read_for"]
         if not isinstance(read_for, str) or "\n" in read_for.strip() or not 1 <= len(read_for.strip()) <= 160:
             return "Skill read_for must be one line of 1 to 160 characters"
@@ -49,57 +70,52 @@ def skill_metadata_problem(metadata, name, path, *, also=()) -> str | None:
     return None
 
 
-def _skill_file_suffixes(in_skill: str | PurePosixPath) -> frozenset[str]:
-    parts = PurePosixPath(in_skill).parts
-    return EXAMPLE_FILE_SUFFIXES if len(parts) > 1 and parts[0] == "examples" else SKILL_FILE_SUFFIXES
-
-
 def skill_file_problem(path, data, *, in_skill=None) -> str | None:
-    """Why one file of a skill is refused for its kind or content, or None. Symbolic links and executable files are
-    refused by whoever reads the files from disk."""
+    """``in_skill`` is the path below the skill's folder; only examples/ may hold source files."""
+    parts = PurePosixPath(path if in_skill is None else in_skill).parts
+    suffixes = EXAMPLE_FILE_SUFFIXES if len(parts) > 1 and parts[0] == "examples" else SKILL_FILE_SUFFIXES
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix not in _skill_file_suffixes(path if in_skill is None else in_skill):
+    if suffix not in suffixes:
         return f"Executable or unsupported skill file: {path}"
-    if suffix in {".md", ".txt"} and b"!`" in data:
+    if suffix in (".md", ".txt") and b"!`" in data:
         return f"Executable skill substitutions are not supported: {path}"
     return None
 
 
+def _frontmatter(text):
+    return re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.S)
+
+
+def _skill_problem(metadata, name, path, files):
+    return skill_metadata_problem(metadata, name, path) or next(
+        filter(None, (skill_file_problem(file, data) for file, data in sorted(files.items()))), None)
+
+
 def extension_skill(entry, files) -> tuple[str, dict | None, str | None]:
-    """``(name, front matter, problem)`` of a skill entry of an installed extension's package in the agentic layer, read
-    as ``files`` by path below the skill's folder: it is named ``qorqut-plugin-<entry id>`` and held to the rules of a
-    package skill. The extension registry judges a layer copy with it at start, the resolver each composition."""
+    """(name, front matter, problem) of an extension's skill; ``files`` are keyed by path below its folder."""
     name = "qorqut-plugin-" + entry["entry_id"]
-    text = files.get("SKILL.md", b"")
     try:
-        match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text.decode("utf-8"), re.S)
+        match = _frontmatter(files.get("SKILL.md", b"").decode("utf-8"))
         frontmatter = parse_yaml(match[1]) if match else None
     except UnicodeDecodeError:
         return name, None, f"Skill text is not UTF-8: {entry['path']}"
     except DomainError as exc:
         return name, None, f"{exc.message}: {entry['path']}"
-    problem = skill_metadata_problem(frontmatter, name, entry["path"]) or next(
-        filter(None, (skill_file_problem(path, data) for path, data in sorted(files.items()))), None)
-    return name, frontmatter, problem
+    return name, frontmatter, _skill_problem(frontmatter, name, entry["path"], files)
 
 
 def native_skill_frontmatter(kind, name, files) -> dict:
-    """The front matter of the skill ``name`` of a role, a plugin or the core, read as ``files`` by path below the
-    skill's folder as an agent would receive them. Raises ``invalid_agentic_skill`` for a skill no agent can be given:
-    the resolver composes with it, and a publication that writes an owner's rule for a skill is checked with it."""
     try:
-        match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", files["SKILL.md"].decode("utf-8"), re.S)
+        match = _frontmatter(files["SKILL.md"].decode("utf-8"))
         frontmatter = parse_yaml(match[1]) if match else {}
     except (UnicodeDecodeError, DomainError) as exc:
         raise DomainError("invalid_agentic_skill", "Managed native skill has invalid frontmatter") from exc
-    if kind == "plugin":
-        problem = skill_metadata_problem(frontmatter, name, "SKILL.md") or next(
-            filter(None, (skill_file_problem(path, data, in_skill=path) for path, data in sorted(files.items()))), None)
-        if problem:
-            raise DomainError("invalid_agentic_skill", problem)
+    if kind == "plugin" and (problem := _skill_problem(frontmatter, name, "SKILL.md", files)):
+        raise DomainError("invalid_agentic_skill", problem)
     if (not isinstance(frontmatter, dict) or frontmatter.get("name") != name
             or not isinstance(frontmatter.get("description"), str)):
-        raise DomainError("invalid_agentic_skill", "Managed native skill must retain its registered name and description")
+        raise DomainError("invalid_agentic_skill",
+                          "Managed native skill must retain its registered name and description")
     return frontmatter
 
 
@@ -108,42 +124,17 @@ def content_hash(data: bytes) -> str:
 
 
 def files_digest(files: Mapping[str, bytes]) -> str:
-    index = {name: content_hash(data) for name, data in sorted(files.items())}
+    index = {name: content_hash(data) for name, data in files.items()}
     return content_hash(json.dumps(index, sort_keys=True, separators=(",", ":")).encode())
-
-
-def _error(message: str) -> None:
-    raise DomainError("invalid_artifact", message)
 
 
 def relative_path(value: str) -> str:
     if not isinstance(value, str) or not value or "\\" in value:
         _error("Artifact paths must be nonempty relative POSIX paths")
     path = PurePosixPath(value)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in value.split("/")):
+    if path.is_absolute() or {"", ".", ".."} & set(value.split("/")):
         _error(f"Unsafe artifact path: {value}")
     return str(path)
-
-
-ID = {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"}
-VERSION = {"type": "string", "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+$"}
-SKILL = {"type": "object", "additionalProperties": False, "required": ["id", "path"],
-         "properties": {"id": ID, "path": {"type": "string"}}}
-BASE = {"schema_version": {"const": 1}, "id": ID, "version": VERSION,
-        "scope_kinds": {"type": "array", "items": {"enum": ["project", "ecosystem"]},
-                        "uniqueItems": True, "minItems": 1},
-        "skills": {"type": "array", "items": SKILL, "maxItems": 32}}
-ROLE_SCHEMA = {"type": "object", "additionalProperties": False,
-    "required": [*BASE, "brief", "scope_brief", "default_tool_policy"],
-    "properties": {**BASE, "brief": {"type": "string"},
-        "scope_brief": {"const": "ecosystem-agent"},
-        "external_connections": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
-                                 "uniqueItems": True, "maxItems": 4},
-        "default_tool_policy": {"type": "object", "additionalProperties": {"enum": ["allow", "signoff", "deny"]}}}}
-PLUGIN_SCHEMA = {"type": "object", "additionalProperties": False,
-    "required": [*BASE, "description", "config_schema", "tools", "rules"],
-    "properties": {**BASE, "description": {"type": "string", "minLength": 1, "maxLength": 600},
-        "config_schema": {"type": "string"}, "tools": {"type": "string"}, "rules": {"type": "string"}}}
 
 
 def validate_schema(value: Any, schema: dict, label: str) -> None:
@@ -162,34 +153,16 @@ class ArtifactPackage:
     skills: tuple[Mapping[str, Any], ...]
 
     @property
-    def id(self) -> str:
+    def id(self):
         return self.manifest["id"]
 
     @property
-    def version(self) -> str:
+    def version(self):
         return self.manifest["version"]
 
     @property
-    def ref(self) -> dict:
+    def ref(self):
         return {"id": self.id, "version": self.version, "digest": self.digest}
-
-
-def _descriptor(registry: Any, name: str) -> Any:
-    try:
-        descriptor = registry.metadata(name)
-    except (KeyError, DomainError):
-        _error(f"Unknown canonical operation: {name}")
-    if descriptor is None or descriptor.name != name:
-        _error(f"Unknown canonical operation: {name}")
-    return descriptor
-
-
-def _known(registry: Any, name: str) -> bool:
-    try:
-        descriptor = registry.metadata(name)
-    except (KeyError, DomainError):
-        return False
-    return descriptor is not None and descriptor.name == name
 
 
 def validate_policy(policy: Mapping[str, str], registry: Any) -> None:
@@ -197,18 +170,21 @@ def validate_policy(policy: Mapping[str, str], registry: Any) -> None:
         if mode not in {"allow", "signoff", "deny"}:
             _error(f"Invalid policy mode for {name}: {mode}")
         if name in retired_operations.REMOVED:
-            continue  # a role published before a tool was removed still lists it; the tool no longer exists, so nothing is granted
-        # Denying a tool that this installation does not have (an extension's tool, e.g. Paper's, where that extension
-        # is not installed) grants nothing and changes nothing, so it is accepted; allowing or staging one is refused.
-        if mode == "deny" and not _known(registry, name):
-            continue
-        descriptor = _descriptor(registry, name)
+            continue  # published roles may still list removed tools
+        try:
+            descriptor = registry.metadata(name)
+        except (KeyError, DomainError):
+            descriptor = None
+        if descriptor is None or descriptor.name != name:
+            if mode == "deny":  # e.g. a tool of an extension that is not installed
+                continue
+            _error(f"Unknown canonical operation: {name}")
         if mode == "signoff" and not descriptor.supports_signoff:
             _error(f"Operation {name} does not support deterministic signoff")
 
 
 def artifact_file(root: Path, name: str) -> bytes:
-    """Read one publishable file under a resolved package root with the same checks as loading."""
+    """``root`` must already be resolved."""
     path = root / name
     if any(part.is_symlink() for part in [path, *path.parents] if part != root.parent):
         _error(f"Symlinks are not publishable: {name}")
@@ -221,7 +197,6 @@ def artifact_file(root: Path, name: str) -> bytes:
 
 
 def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> ArtifactPackage:
-    """Snapshot selected authored bytes. Published reads use the same validator."""
     if kind not in {"role", "plugin"}:
         _error("Artifact kind must be role or plugin")
     try:
@@ -230,13 +205,12 @@ def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> 
         raise DomainError("missing_artifact", "Registered artifact source is missing") from exc
     files: dict[str, bytes] = {}
 
-    def read(name: str) -> bytes:
+    def read(name):
         name = relative_path(name)
-        data = artifact_file(root, name)
-        files[name] = data
-        return data
+        files[name] = artifact_file(root, name)
+        return files[name]
 
-    def decoded(name: str) -> str:
+    def decoded(name):
         try:
             return read(name).decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -269,73 +243,52 @@ def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> 
                     or not isinstance(definition.get("hidden", False), bool)):
                 _error(f"Invalid plugin tool definition: {alias}")
 
-    skills = []
-    seen = set()
+    skills = {}
     for entry in manifest["skills"]:
-        if entry["id"] in seen:
-            _error(f"Duplicate skill ID: {entry['id']}")
-        seen.add(entry["id"])
+        identity = entry["id"]
+        if identity in skills:
+            _error(f"Duplicate skill ID: {identity}")
         path = relative_path(entry["path"])
         if PurePosixPath(path).name != "SKILL.md":
             _error(f"Skill path must name SKILL.md: {path}")
-        body = decoded(path)
-        frontmatter = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", body, re.S)
-        if not frontmatter:
+        match = _frontmatter(decoded(path))
+        if not match:
             _error(f"Skill requires YAML frontmatter: {path}")
-        metadata = parse_yaml(frontmatter[1])
-        name = f"qorqut-{kind}-{entry['id']}"
-        # Published artifacts are immutable; a host rename does not rewrite their bytes or pins.
-        problem = skill_metadata_problem(metadata, name, path, also=(f"bazarlyk-{kind}-{entry['id']}",))
-        if problem:
+        metadata = parse_yaml(match[1])
+        name = f"qorqut-{kind}-{identity}"
+        # Published artifacts are immutable, so the host's older name stays accepted.
+        if problem := skill_metadata_problem(metadata, name, path, also=(f"bazarlyk-{kind}-{identity}",)):
             _error(problem)
-        subtree = root / PurePosixPath(path).parent
-        for child in sorted(subtree.rglob("*")):
+        folder = str(PurePosixPath(path).parent)
+        for child in sorted((root / folder).rglob("*")):
             if child.is_symlink():
                 _error(f"Skill contains a symlink: {child.relative_to(root)}")
             if not child.is_file():
                 continue
-            in_skill = child.relative_to(subtree).as_posix()
-            if child.suffix.lower() not in _skill_file_suffixes(in_skill) or private_files.mode_of(child.stat(), mask=0o111):
+            in_skill = child.relative_to(root / folder).as_posix()
+            file = child.relative_to(root).as_posix()
+            if skill_file_problem(file, b"", in_skill=in_skill) or private_files.mode_of(child.stat(), mask=0o111):
                 _error(f"Executable or unsupported skill file: {child.relative_to(root)}")
-            child_path = child.relative_to(root).as_posix()
-            problem = skill_file_problem(child_path, read(child_path), in_skill=in_skill)
-            if problem:
+            if problem := skill_file_problem(file, read(file), in_skill=in_skill):
                 _error(problem)
-        selected = {key: value for key, value in files.items() if key.startswith(str(PurePosixPath(path).parent) + "/")}
-        skills.append({"id": entry["id"], "name": name, "description": metadata["description"],
-                       "source_path": path, "subtree": str(PurePosixPath(path).parent),
-                       "materialization_hash": files_digest(selected)})
+        skills[identity] = {
+            "id": identity, "name": name, "description": metadata["description"], "source_path": path,
+            "subtree": folder, "materialization_hash": files_digest(
+                {file: data for file, data in files.items() if file.startswith(folder + "/")})}
     if len(files) > 200 or sum(map(len, files.values())) > 5_000_000:
         _error("Artifact exceeds the bounded file count or total size")
     if kind == "role":
-        # A role published before a tool was removed still lists it; its bytes and digest stay as published, but the policy
-        # that the resolver reads has no entry for a tool that does not exist (the operation policy refuses an unknown allow).
-        manifest = {**manifest, "default_tool_policy":
-                    retired_operations.without_removed(manifest["default_tool_policy"], registry)}
-    return ArtifactPackage(kind, freeze(manifest), manifest_path,
-                           MappingProxyType(files), files_digest(files), tuple(freeze(skill) for skill in skills))
-
-
-PACKAGE_CACHE_LIMIT = 64
-
-# A folder's entry in a directory scan can carry timestamps older than the folder's own, so a folder's own
-# facts are read through ``lstat`` there.
-_FOLDER_TIME_IS_LATE = platform.family() == "windows"
+        # Bytes and digest stay as published; only the policy drops removed tools.
+        manifest = {**manifest, "default_tool_policy": retired_operations.without_removed(
+            manifest["default_tool_policy"], registry)}
+    return ArtifactPackage(kind, freeze(manifest), manifest_path, MappingProxyType(files), files_digest(files),
+                           tuple(freeze(skill) for skill in skills.values()))
 
 
 class Catalog:
-    """Registered published artifacts; development source paths are never authority.
-
-    Validated packages are memoized per process. A read reuses a package only
-    while the store's file inventory (names, sizes, modification times, inodes,
-    link status) is identical to the one recorded at verification; any change
-    re-reads and re-hashes the bytes, and a mismatch falls back to the full
-    load, which reports the exact conflict as before. Only the YAML parsing
-    and schema validation of unchanged bytes are skipped.
-    """
+    """Registered published artifacts; a validated package is reused while its store's inventory is unchanged."""
 
     def __init__(self, database: Any, runtime_root: Path, registry: Any):
-        """``runtime_root`` is the instance's runtime directory; published artifacts live under ``artifacts/``."""
         self.database = database
         self.root = Path(runtime_root).resolve()
         self.registry = registry
@@ -343,7 +296,8 @@ class Catalog:
         self._packages_lock = Lock()
 
     def artifact_path(self, package: ArtifactPackage) -> Path:
-        return self.root / "artifacts" / (package.kind + "s") / package.id / package.version / package.digest.removeprefix("sha256:")
+        return (self.root / "artifacts" / (package.kind + "s") / package.id / package.version
+                / package.digest.removeprefix("sha256:"))
 
     def get(self, kind: str, ref: Mapping[str, str], *, connection=None) -> ArtifactPackage:
         if connection is None:
@@ -358,16 +312,13 @@ class Catalog:
         root = Path(row["stored_path"])
         if not root.resolve().is_relative_to(self.root / "artifacts"):
             _error("Published artifact is outside its registered store")
-        metadata = json.loads(row["metadata_json"])
-        key = (kind, ref["id"], ref["version"], ref["digest"], str(root), metadata["manifest_path"])
+        manifest_path = json.loads(row["metadata_json"])["manifest_path"]
+        key = (kind, ref["id"], ref["version"], ref["digest"], str(root), manifest_path)
         with self._packages_lock:
             cached = self._packages.get(key)
         if cached is not None:
             package, signature = cached
-            # One operation resolves the same pinned package several times inside its unit. Taking the store's
-            # inventory lists and stats every published file, so a package confirmed unchanged stands for the
-            # rest of that unit (see ``unit_memo``); the next unit takes the inventory again.
-            memo = unit_memo()
+            memo = unit_memo()  # one unit of work takes the store's inventory once
             if memo is not None and memo.get((self, "package", key)) is package:
                 return package
             current = self._signature(root)
@@ -376,10 +327,11 @@ class Catalog:
                 if memo is not None:
                     memo[(self, "package", key)] = package
                 return package
-        package = load_package(root, metadata["manifest_path"], kind, self.registry)
+        package = load_package(root, manifest_path, kind, self.registry)
         if package.digest != ref["digest"]:
             raise DomainError("artifact_conflict", f"Published bytes changed: {kind} {ref['id']}@{ref['version']}")
-        if self._published_files(root) != set(package.files):
+        if {item.relative_to(root).as_posix() for item in root.rglob("*")
+                if item.is_file() or item.is_symlink()} != set(package.files):
             raise DomainError("artifact_conflict", f"Published file set changed: {kind} {ref['id']}")
         self._remember(key, package, self._signature(root))
         return package
@@ -395,88 +347,61 @@ class Catalog:
 
     @staticmethod
     def _signature(root: Path):
-        """Cheap inventory of everything under the store root, or None when unreadable."""
+        """Stat inventory of everything below ``root``, or None when unreadable."""
+        entries = []
         try:
-            entries = []
             pending = [(os.path.realpath(root, strict=True), "")]
             while pending:
                 directory, prefix = pending.pop()
                 with os.scandir(directory) as found:
                     for entry in found:
                         info = entry.stat(follow_symlinks=False)
-                        is_directory = stat.S_ISDIR(info.st_mode)
-                        if _FOLDER_TIME_IS_LATE and is_directory:
-                            # A folder's own entry in the scan can carry timestamps older than its own (this
-                            # system writes them outside the enumeration data), so the folder is read as the
-                            # walk it replaced reads it.
+                        is_folder = stat.S_ISDIR(info.st_mode)
+                        if is_folder and _FOLDER_TIME_IS_LATE:  # a Windows scan can report older folder times
                             info = os.lstat(entry.path)
-                        relative = prefix + entry.name
-                        # The scan's stat carries no file number on Windows (0); ``entry.inode()`` reads it there.
-                        # Elsewhere the number is the stat's own, which a scan's number can differ from at a mount point.
-                        entries.append((relative, stat.S_ISLNK(info.st_mode),
-                                        info.st_size, info.st_mtime_ns, info.st_ino or entry.inode(), info.st_mode))
-                        if is_directory:
-                            pending.append((entry.path, relative + "/"))
+                        name = prefix + entry.name
+                        # A Windows scan reports file number 0.
+                        entries.append((name, stat.S_ISLNK(info.st_mode), info.st_size, info.st_mtime_ns,
+                                        info.st_ino or entry.inode(), info.st_mode))
+                        if is_folder:
+                            pending.append((entry.path, name + "/"))
         except OSError:
             return None
         return tuple(sorted(entries))
 
     @staticmethod
-    def _published_files(root: Path) -> set[str]:
-        return {item.relative_to(root).as_posix() for item in root.rglob("*") if item.is_file() or item.is_symlink()}
-
-    @staticmethod
     def _unchanged(root: Path, package: ArtifactPackage) -> bool:
-        """True only when the store still holds exactly the validated regular files and bytes.
-
-        Any difference falls back to the full load, which reports the exact
-        conflict. The resolved root has no symlinked ancestors by construction.
-        """
         try:
             root = root.resolve(strict=True)
-            actual = set()
-            for item in root.rglob("*"):
-                if item.is_symlink():
-                    return False
-                if item.is_file():
-                    actual.add(item.relative_to(root).as_posix())
-            if actual != set(package.files):
+            items = list(root.rglob("*"))
+            if any(item.is_symlink() for item in items) or set(package.files) != {
+                    item.relative_to(root).as_posix() for item in items if item.is_file()}:
                 return False
-            files = {}
-            for name in package.files:
-                data = (root / name).read_bytes()
-                if len(data) > 1_000_000:
-                    return False
-                files[name] = data
+            files = {name: (root / name).read_bytes() for name in package.files}
         except OSError:
             return False
-        return files_digest(files) == package.digest
+        return all(len(data) <= 1_000_000 for data in files.values()) and files_digest(files) == package.digest
 
 
-_DECLARED_TOOLS: dict[str, frozenset[str]] = {}
-_DECLARED_TOOLS_LOCK = Lock()
+_DECLARED_TOOLS: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
 
 
 def _plugin_tools(package):
-    with _DECLARED_TOOLS_LOCK:
-        known = _DECLARED_TOOLS.get(package.digest)
-    if known is not None:
-        return known
-    definitions = parse_yaml(package.files[package.manifest["tools"]].decode())["tools"]
-    tools = (frozenset(value["tool"] for value in definitions.values()),
-             frozenset(value["tool"] for value in definitions.values() if not value.get("hidden")))
-    with _DECLARED_TOOLS_LOCK:
+    known = _DECLARED_TOOLS.get(package.digest)
+    if known is None:
+        definitions = parse_yaml(package.files[package.manifest["tools"]].decode())["tools"].values()
+        known = (frozenset(value["tool"] for value in definitions),
+                 frozenset(value["tool"] for value in definitions if not value.get("hidden")))
         if len(_DECLARED_TOOLS) >= PACKAGE_CACHE_LIMIT:
             _DECLARED_TOOLS.clear()
-        _DECLARED_TOOLS[package.digest] = tools
-    return tools
+        _DECLARED_TOOLS[package.digest] = known
+    return known
 
 
 def declared_plugin_tools(package):
-    """Direct capability grants belong to the exact published package, not just its ID."""
     return _plugin_tools(package)[0]
 
 
 def visible_plugin_tools(package):
-    """Discovery subset: hidden aliases stay callable but are never listed."""
+    """Without the hidden aliases, which stay callable."""
     return _plugin_tools(package)[1]

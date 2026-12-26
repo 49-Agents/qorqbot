@@ -1,27 +1,41 @@
-"""Ordubashy's owner-facing board. References and handoffs, never authority."""
-
-from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from urllib.parse import urlsplit
+import uuid
 
+from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp
-from qorqut.agents.global_scope import active_global
-from qorqut.agents.roles import ORDUBASHY_ROLE
+from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 from qorqut_operations.items import UNAVAILABLE
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 
+from qorqut.agents.global_scope import active_global
+from qorqut.agents.roles import ORDUBASHY_ROLE
+
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000}
+BROWSER_PHASES = {'running', 'active', 'finished', 'failed'}
 
 
 def item_schema(kinds):
-    """A Focus reference of any registered item kind (the neutral kinds and the selected extensions' typed ones)."""
     return schema({'type': {'enum': list(kinds)}, 'id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-        'project_id': {'anyOf': [UUID, {'type': 'null'}]}, 'reason': TEXT, 'needs_input': {'type': 'boolean'}},
-        ('type', 'id', 'reason'))
+                   'project_id': {'anyOf': [UUID, {'type': 'null'}]}, 'reason': TEXT, 'needs_input': {'type': 'boolean'}},
+                  ('type', 'id', 'reason'))
+
+
+def valid_desktop_url(value):
+    if not isinstance(value, str) or not value or len(value) > 4096 or any(ord(c) < 33 for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme in {'http', 'https'} and url.hostname and not url.username and not url.password:
+            url.port  # raises ValueError when invalid
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 class FocusService:
@@ -31,27 +45,27 @@ class FocusService:
         self.desktop_url = lambda: None
 
     def register(self):
-        common = dict(supports_signoff=False, scope_kinds=frozenset({'global'}), exposure=frozenset({'dashboard'}),
-            global_capability='read_global_context', resolve_namespace=lambda c, a: 'global')
+        from .attention import AttentionBoard
         shared = {'scope': {'const': 'global'}, 'consumer_id': UUID,
-            'expected_focus_revision': {'type': 'integer', 'minimum': 0}}
+                  'expected_focus_revision': {'type': 'integer', 'minimum': 0}}
         operations = {
             'focus_show': ({'status': {'type': 'string', 'maxLength': 2000},
-                'items': {'type': 'array', 'maxItems': 20, 'items': item_schema(self.items.kinds)}}, ('status', 'items'),
-                instruction_text('focus-replace-your-ordered-focus-cards-with-current-object')),
+                            'items': {'type': 'array', 'maxItems': 20, 'items': item_schema(self.items.kinds)}},
+                           ('status', 'items'), instruction_text('focus-replace-your-ordered-focus-cards-with-current-object')),
             'focus_clear': ({}, (), instruction_text('focus-clear-focus-and-explicitly-cancel-pending-browser-input')),
             'focus_browser_input': ({'prompt': TEXT, 'app': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-                'tab': {'type': 'string', 'minLength': 1, 'maxLength': 500}}, ('prompt', 'app', 'tab'),
-                instruction_text('focus-ask-the-owner-for-browser-input-on-the')),
+                                     'tab': {'type': 'string', 'minLength': 1, 'maxLength': 500}}, ('prompt', 'app', 'tab'),
+                                    instruction_text('focus-ask-the-owner-for-browser-input-on-the')),
         }
-        # A card names its record by type and id; its project is found from the id.
         cards = References(Ref(('items', '*')), kinds={**KINDS, 'signoff': reference_kind(self.signoffs)})
         for name, (fields, required, description) in operations.items():
-            self.app.registry.register(OperationDescriptor(name, schema({**shared, **fields},
-                ('consumer_id', 'expected_focus_revision', *required)), **common, description='Ordubashy only: ' + description,
+            self.app.registry.register(OperationDescriptor(
+                name, schema({**shared, **fields}, ('consumer_id', 'expected_focus_revision', *required)),
+                supports_signoff=False, scope_kinds=frozenset({'global'}), exposure=frozenset({'dashboard'}),
+                global_capability='read_global_context', resolve_namespace=lambda c, a: 'global',
+                description='Ordubashy only: ' + description,
                 complete_references=cards if name == 'focus_show' else None,
                 prepare=lambda c, a, o, u, op=name: self.prepare(op, c, a, u), apply=self.apply))
-        from .attention import AttentionBoard
         self.board = AttentionBoard(self).register()
         return self
 
@@ -75,7 +89,7 @@ class FocusService:
     def resolve(self, ctx, item, uow):
         project_id = item['project_id']
         if project_id is not None and (project_id not in ctx.allowed_project_ids
-                or not self.inbox.reaches_project(ctx, project_id, uow)):
+                                       or not self.inbox.reaches_project(ctx, project_id, uow)):
             raise DomainError('not_found', 'Focus item is unavailable')
         selected = replace(ctx, project_id=project_id, review_project_id=project_id)
         if (handler := self.inbox.sources.for_type(item['type'])) is not None and handler.reference is not None:
@@ -85,39 +99,42 @@ class FocusService:
             row = self.signoffs._row(selected, item['id'], uow)
             if row['review_project_id'] != project_id:
                 raise DomainError('not_found', 'Choose the signoff’s actual review scope')
-            resolved = {'label': row['preview_json']['title'], 'state': row['state'], 'revision': row['status_revision'], 'category': row['category'],
-                'resource_type': 'signoffs', 'resource_id': item['id']}
+            resolved = {'label': row['preview_json']['title'], 'state': row['state'], 'revision': row['status_revision'],
+                        'category': row['category'], 'resource_type': 'signoffs', 'resource_id': item['id']}
         else:
             resolved = self.items.resolve(selected, {'type': item['type'], 'id': item['id']}, uow, allow_busy=True)
         project = uow.repository('projects').get(project_id) if project_id else None
         card = {**item, 'label': resolved.get('label', item['id']), 'state': resolved.get('state'),
-            'revision': resolved['revision'], 'resource_type': resolved['resource_type'],
-            'category': resolved.get('category'), 'summary': resolved.get('summary', ''),
-            'project_slug': project['slug'] if project else None, 'project_name': project['name'] if project else 'Global'}
+                'revision': resolved['revision'], 'resource_type': resolved['resource_type'],
+                'category': resolved.get('category'), 'summary': resolved.get('summary', ''),
+                'project_slug': project['slug'] if project else None,
+                'project_name': project['name'] if project else 'Global'}
         if item['type'] == 'task':
             card['task_type'] = resolved.get('task_type', 'task')
             if card['task_type'] == 'customer':
                 card.update(customer_kind=resolved.get('customer_kind'), customer_state=resolved.get('customer_state', ''))
         if item['type'] == 'table':
-            # A CRM and a general Table are one native source kind; the kind lets a client choose its expansion. The row is
-            # read only after the item resolver has authorized this caller's read of the Table.
-            card['table_kind'] = uow.repository('data_tables', project_id=project_id).get(item['id'], required=True)['table_kind']
+            card['table_kind'] = uow.repository('data_tables', project_id=project_id).get(
+                item['id'], required=True)['table_kind']
         if resolved.get('deep_link'):
             card['deep_link'] = resolved['deep_link']
         return card
 
     def validate(self, op, ctx, args, uow):
-        self.board.context(ctx,uow)
-        raise DomainError('upgrade_required', 'Use focus_present, focus_edit, focus_move and focus_set_archived; legacy browser Done remains available')
+        self.board.context(ctx, uow)
+        raise DomainError('upgrade_required', 'Use focus_present, focus_edit, focus_move and focus_set_archived; '
+                                              'legacy browser Done remains available')
+
     def prepare(self, op, ctx, args, uow):
-        ctx, _ = self.validate(op, ctx, args, uow)
-        return PlanBuilder(ctx, op, args, 'Update Ordubashy Focus', namespace='global', affected_scope={'kind': 'global'}).build()
+        ctx = self.validate(op, ctx, args, uow)[0]
+        return PlanBuilder(ctx, op, args, 'Update Ordubashy Focus', namespace='global',
+                           affected_scope={'kind': 'global'}).build()
 
     def write(self, ctx, row, changes, uow):
-        repo = uow.repository('agent_focus')
-        if not repo.get(ctx.principal_id):
-            return repo.insert({'agent_id': ctx.principal_id, 'revision': 1, **changes})
-        return repo.update(ctx.principal_id, changes, expected_revision=row['revision'])
+        repository = uow.repository('agent_focus')
+        if not repository.get(ctx.principal_id):
+            return repository.insert({'agent_id': ctx.principal_id, 'revision': 1, **changes})
+        return repository.update(ctx.principal_id, changes, expected_revision=row['revision'])
 
     def apply(self, ctx, plan, uow):
         args = plain(plan.arguments)
@@ -129,7 +146,8 @@ class FocusService:
             changes.update(status='', items_json=[], browser_json=None)
         else:
             changes['browser_json'] = {'request_id': new_id(), 'state': 'pending',
-                **{key: args[key].strip() for key in ('prompt', 'app', 'tab')}, 'created_at': changes['updated_at']}
+                                       **{key: args[key].strip() for key in ('prompt', 'app', 'tab')},
+                                       'created_at': changes['updated_at']}
         self.write(ctx, row, changes, uow)
         return self.snapshot(ctx, uow)
 
@@ -144,13 +162,13 @@ class FocusService:
             except DomainError as error:
                 if error.code not in UNAVAILABLE:
                     raise
-                # Do not retain formerly visible source labels or agent-authored reasons.
-                cards.append({'unavailable': True})
-        session_owner = uow.connection.execute('SELECT consumer_id FROM native_session_owners WHERE agent_id=?', (ctx.principal_id,)).fetchone()
+                cards.append({'unavailable': True})  # no formerly visible label or reason
+        session = uow.connection.execute('SELECT consumer_id FROM native_session_owners WHERE agent_id=?',
+                                         (ctx.principal_id,)).fetchone()
         return {'revision': row['revision'], 'status': row['status'], 'items': cards,
-            'browser': row['browser_json'], 'activity': row['activity_json'], 'browser_busy': self.busy(row),
-            'updated_at': row['updated_at'], 'stale': bool(row['updated_at'] and (not session_owner
-                or session_owner['consumer_id'] != row['consumer_id']))}
+                'browser': row['browser_json'], 'activity': row['activity_json'], 'browser_busy': self.busy(row),
+                'updated_at': row['updated_at'],
+                'stale': bool(row['updated_at'] and (not session or session['consumer_id'] != row['consumer_id']))}
 
     def owner_context(self, owner, agent_id, uow):
         owner = self.app.current_context(replace(owner, project_id=None, review_project_id=None), uow)
@@ -161,9 +179,9 @@ class FocusService:
         return owner, self.context(agent, uow)
 
     def owner_snapshot(self, owner, agent_id):
+        from .attention import AttentionBoard
         with self.app.database.read() as uow:
-            owner, ctx = self.owner_context(owner, agent_id, uow)
-            from .attention import AttentionBoard
+            owner = self.owner_context(owner, agent_id, uow)[0]
             return AttentionBoard(self).read(owner, {}, uow)
 
     def owner_done(self, owner, agent_id, request_id, note=''):
@@ -176,27 +194,29 @@ class FocusService:
             browser = row['browser_json']
             if not browser or browser['request_id'] != request_id:
                 raise DomainError('revision_conflict', 'This browser input request was replaced or cancelled; refresh Focus')
+            done = {'completed': True, 'request_id': request_id}
             if browser['state'] == 'done':
-                return {'completed': True, 'request_id': request_id}  # Lost-response retry: no second message.
+                return done
             args = {'scope': 'global', 'to_agent_id': agent_id, 'message':
-                f"Browser input completed by owner [Focus {request_id}].\nApp: {browser['app']}\nTab: {browser['tab']}\n"
-                f"Requested input: {browser['prompt']}\nOwner note: {note.strip() or '(none)'}\n"
-                'This is input completion, not approval for any protected action. Inspect the page before continuing.'}
+                    f"Browser input completed by owner [Focus {request_id}].\nApp: {browser['app']}\nTab: {browser['tab']}\n"
+                    f"Requested input: {browser['prompt']}\nOwner note: {note.strip() or '(none)'}\n"
+                    'This is input completion, not approval for any protected action. Inspect the page before continuing.'}
             messages = self.inbox.messages
-            plan = messages.prepare(owner, args, InvocationOptions(), uow)
-            messages.apply(owner, plan, uow)
+            messages.apply(owner, messages.prepare(owner, args, InvocationOptions(), uow), uow)
             self.write(ctx, row, {'browser_json': {**browser, 'state': 'done', 'note': note.strip(),
-                'completed_at': timestamp(self.inbox.clock)}, 'updated_at': timestamp(self.inbox.clock)}, uow)
-            return {'completed': True, 'request_id': request_id}
+                                                   'completed_at': timestamp(self.inbox.clock)},
+                                  'updated_at': timestamp(self.inbox.clock)}, uow)
+            return done
 
     def owner_document(self, owner, agent_id, document_id):
+        from .attention import decode
         with self.app.database.read() as uow:
             owner, ctx = self.owner_context(owner, agent_id, uow)
-            items=list(self.row(ctx,uow)['items_json'])
-            from .attention import decode
+            items = list(self.row(ctx, uow)['items_json'])
             for stored in uow.connection.execute('SELECT * FROM focus_cards'):
-                card=decode(stored)
-                items.extend([ref for ref in [card['source'],card['context'],(card['reference'] or {}).get('target'),*card['references']] if ref and 'id' in ref])
+                card = decode(stored)
+                refs = [card['source'], card['context'], (card['reference'] or {}).get('target'), *card['references']]
+                items.extend(ref for ref in refs if ref and 'id' in ref)
             for item in items:
                 if item['id'] != document_id:
                     continue
@@ -215,12 +235,11 @@ class FocusService:
 
     def browser_activity(self, ctx, consumer_id, command, command_id, phase):
         from qorqut.bootstrap.browser import COMMANDS
-        import uuid
         try:
             consumer_id, command_id = str(uuid.UUID(consumer_id)), str(uuid.UUID(command_id))
         except (ValueError, TypeError, AttributeError):
             raise DomainError('validation_error', 'Browser consumer and command IDs must be UUIDs')
-        if not isinstance(command, str) or command not in COMMANDS or not isinstance(phase, str) or phase not in {'running', 'active', 'finished', 'failed'}:
+        if not isinstance(command, str) or command not in COMMANDS or not isinstance(phase, str) or phase not in BROWSER_PHASES:
             raise DomainError('validation_error', 'Invalid browser activity')
         with self.app.database.transaction() as uow:
             self.app.ensure_writes_open(uow)
@@ -233,31 +252,17 @@ class FocusService:
             if phase == 'running':
                 if row['browser_json'] and row['browser_json']['state'] == 'pending':
                     raise DomainError('input_pending', 'Browser is with the owner. Wait for Done; do not automate or detach')
-                activity = row['activity_json']
-                if self.busy(row) and activity.get('consumer_id') != consumer_id:
+                if self.busy(row) and row['activity_json'].get('consumer_id') != consumer_id:
                     raise DomainError('browser_busy', 'Another browser command is still running')
             elif not row['activity_json'] or row['activity_json']['command_id'] != command_id:
                 raise DomainError('revision_conflict', 'Browser command activity was superseded')
             now = timestamp(self.inbox.clock)
-            until = (datetime.fromisoformat(now.replace('Z', '+00:00')) + timedelta(seconds=60)).astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
-            activity = {'command': command, 'command_id': command_id, 'consumer_id': consumer_id,
-                        'phase': phase, 'at': now, 'until': until}
+            end = datetime.fromisoformat(now.replace('Z', '+00:00')) + timedelta(seconds=60)
+            activity = {'command': command, 'command_id': command_id, 'consumer_id': consumer_id, 'phase': phase,
+                        'at': now, 'until': end.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')}
             if not uow.repository('agent_focus').get(ctx.principal_id):
                 uow.repository('agent_focus').insert({'agent_id': ctx.principal_id, 'revision': 1, 'updated_at': None})
-            # Telemetry does not change the presentation CAS revision or owner request binding.
-            import json
-            uow.connection.execute('UPDATE agent_focus SET activity_json=? WHERE agent_id=?', (json.dumps(activity), ctx.principal_id))
+            # Telemetry leaves the presentation revision alone.
+            uow.connection.execute('UPDATE agent_focus SET activity_json=? WHERE agent_id=?',
+                                   (json.dumps(activity), ctx.principal_id))
             return {'recorded': True}
-
-
-def valid_desktop_url(value):
-    if not isinstance(value, str) or not value or len(value) > 4096 or any(ord(c) < 33 for c in value):
-        return None
-    try:
-        url = urlsplit(value)
-        if url.scheme in {'http', 'https'} and url.hostname and not url.username and not url.password:
-            _ = url.port
-            return value
-    except ValueError:
-        pass
-    return None

@@ -1,9 +1,3 @@
-"""The reminder side of a claimed schedule slot: one occurrence, superseding an uncleared earlier one.
-
-The schedules engine decides WHEN (a ``message`` schedule whose ``action_ref_json`` names a ``reminder_id``) and calls
-``claim`` inside its own write unit. Nothing here selects due reminders and nothing delivers: the reminder pass publishes the
-pending occurrence afterwards (``ReminderService.publish_pending``). Plain functions over a connection, so the engine's
-handler needs no service instance."""
 from qorqut_operations.contracts import new_id
 
 from qorqut.agents.roles import is_session
@@ -16,8 +10,7 @@ def close_occurrence(connection, occurrence_id, reason, stamp):
 
 
 def claim(connection, reminder_id, slot, now):
-    """``(produced_ref, outcome)`` for one claimed slot. The occurrence carries the slot as its ``due_at``, the open earlier
-    one is closed ``superseded`` and the reminder row points at the new one. A session recipient gets nothing."""
+    """``(produced_ref, outcome)`` for a slot the schedules engine claimed, inside its write unit; delivery comes later."""
     row = connection.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
     if row is None:
         raise RuntimeError(f"Missing reminder payload {reminder_id}")

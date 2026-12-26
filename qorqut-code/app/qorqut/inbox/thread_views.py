@@ -1,8 +1,8 @@
-"""Read-only thread navigation and related-record projections. No conversation or source writes."""
 import json
 
 from qorqut_operations.contracts import DomainError, InvocationOptions
-from .private_conversations import UNAVAILABLE, has_unread, read_cursor
+
+from .private_conversations import MAX_SEQUENCE, UNAVAILABLE, has_unread, read_cursor
 
 CONTEXT_NOTES = 5
 
@@ -15,53 +15,46 @@ def owner_context(service, ctx, uow):
 
 
 def project(service, ctx, source, uow):
-    """Canonical source authorization precedes every label, including list previews."""
     selected = service.select(ctx, source.get('project_id'), uow)
     if source['type'] == 'reference':
         service.source_check(selected, 'reference', source['id'], uow)
-        row = uow.connection.execute('SELECT display_name,reference_json,reason FROM focus_cards WHERE id=?', (source['id'],)).fetchone()
+        row = uow.connection.execute('SELECT display_name,reference_json,reason FROM focus_cards WHERE id=?',
+                                     (source['id'],)).fetchone()
         reference = json.loads(row['reference_json'] or '{}')
         return {**source, 'label': row['display_name'] or reference.get('title') or 'Reference',
                 'summary': row['reason'], 'url': (reference.get('target') or {}).get('url'),
                 'project_name': 'Global', 'project_slug': None}
     if source['type'] == 'project':
-        # The one Project guard: identity, current reach, archive state and project_record_get policy including deny.
         from qorqut.domains.projects import access as project_access
         source = project_access.validate_public_reference(source)
-        _, row = project_access.guard(selected, service.app, uow, project_id=source['id'],
-                                      operation='project_record_get')
+        row = project_access.guard(selected, service.app, uow, project_id=source['id'], operation='project_record_get')[1]
         summary = (row.get('config_json') or {}).get('one_liner')
         return {**source, 'label': row['name'], 'summary': ' '.join(summary.split()) if isinstance(summary, str) else '',
                 'url': None, 'project_name': row['name'], 'project_slug': row['slug']}
     result = service.app.attention.legacy.resolve(selected, source, uow)
     if source['type'] == 'action':
-        action = service.app.registry.get('actions_get').read(selected, {'action_id': source['id']}, InvocationOptions(), uow)['action']
+        action = service.app.registry.get('actions_get').read(
+            selected, {'action_id': source['id']}, InvocationOptions(), uow)['action']
         result.update(label=action['summary'], summary=action['text'])
     return result
 
 
 def task_context(service, ctx, source, uow, audience=None):
-    """What an opened Task/Story conversation shows first: the current overview and the newest progress notes.
-
-    The one canonical ``tasks_get`` read in the source's own scope (the caller's read policy for it was already checked by
-    ``service.resolve``), so field projection, note authors, dates and references are exactly the Task's own. Writes nothing."""
     project_id = source['project_id']
     selected = service.select(ctx, project_id, uow)
-    task = service.app.registry.get('tasks_get').read(
-        selected, {'task_id': source['id'], 'notes_limit': CONTEXT_NOTES, **({'audience': audience} if audience else {}),
-                   **({'scope': 'global'} if project_id is None else {})},
-        InvocationOptions(), uow)['task']
-    project = uow.repository('projects').get(project_id) if project_id else None
+    args = {'task_id': source['id'], 'notes_limit': CONTEXT_NOTES, **({'audience': audience} if audience else {}),
+            **({'scope': 'global'} if project_id is None else {})}
+    task = service.app.registry.get('tasks_get').read(selected, args, InvocationOptions(), uow)['task']
+    found = uow.repository('projects').get(project_id) if project_id else None
     return {'title': task['title'], 'task_type': task['task_type'], 'status': task['status'], 'overview': task['overview'],
-            'revision': task['revision'], 'project_slug': project['slug'] if project else None,
-            **{key: task[key] for key in ('input_requests', 'input_needed', 'input_version', 'input_request_missing', 'work_status')},
+            'revision': task['revision'], 'project_slug': found['slug'] if found else None,
+            **{key: task[key] for key in ('input_requests', 'input_needed', 'input_version', 'input_request_missing',
+                                          'work_status')},
             'notes': task['notes'], 'notes_next_cursor': task['notes_next_cursor'],
-            # With ``notes_audience: owner`` the notes are what is for the owner; this is how many working notes were left out.
             **({'notes_hidden': task['notes_hidden']} if 'notes_hidden' in task else {})}
 
 
 def timeline_part(service, ctx, item, uow):
-    """``{'timeline': ...}``: what holds now on the item, shown above its thread; nothing when it has none to show."""
     owner = getattr(service.app, 'timeline_owner', None)
     if owner is None:
         return {}
@@ -73,26 +66,30 @@ def timeline_part(service, ctx, item, uow):
         raise
 
 
+def _readable(service, ctx, source, uow):
+    try:
+        return project(service, ctx, source, uow)
+    except DomainError as error:
+        if error.code in UNAVAILABLE:
+            return None
+        raise
+
+
 def directory(service, ctx, args, uow):
     ctx = owner_context(service, ctx, uow)
     limit = args.get('limit', 50)
-    # Scan a bounded page. A cursor can accompany an empty page if all its sources became inaccessible.
+    # One bounded page: it may be empty yet carry a cursor when its sources became unreadable.
     rows = uow.connection.execute(
         "SELECT c.*,m.body,m.summary,m.created_at AS message_at,m.author_role,m.sequence AS message_sequence "
         "FROM owner_conversations c JOIN owner_conversation_messages m ON m.conversation_id=c.id "
         "AND m.sequence=c.latest_sequence WHERE c.peer_agent_id IS NULL "
         "AND m.author_role IN ('owner','coordinator') AND m.sequence<? ORDER BY m.sequence DESC LIMIT ?",
-        (args.get('before', 9223372036854775807), limit + 1)).fetchall()
+        (args.get('before', MAX_SEQUENCE), limit + 1)).fetchall()
     items = []
     for row in rows[:limit]:
         source = {'type': row['source_type'], 'id': row['source_id'], 'project_id': row['project_id']}
-        try:
-            service.resolve(ctx, {'source': source}, uow)
-            resolved = project(service, ctx, source, uow)
-        except DomainError as error:
-            if error.code in UNAVAILABLE:
-                continue
-            raise
+        if not service.channel_available(ctx, source, uow) or (resolved := _readable(service, ctx, source, uow)) is None:
+            continue
         items.append({'id': row['id'], 'source': source, 'resolved_source': resolved,
                       'latest_sequence': row['message_sequence'], 'last_message_at': row['message_at'],
                       'preview': (row['summary'] or row['body'])[:500], 'author_role': row['author_role'],
@@ -102,22 +99,21 @@ def directory(service, ctx, args, uow):
 
 def related(service, ctx, args, uow):
     ctx = owner_context(service, ctx, uow)
-    _, source = service.resolve(ctx, args, uow)
+    source = service.resolve(ctx, args, uow)[1]
     from qorqut_operations.signoffs.sources import source_key
     inputs = service.app.signoffs.sources.pending(ctx, [source], uow)[source_key(source)]
-    if source['type'] == 'project':
-        # A Project's related records are its owned inventory plus its explicit links, deduplicated by the same
-        # scoped identity and paged independently of older messages.
+    offset = args.get('offset', 0)
+    kind, identity, project_id = source['type'], source['id'], source['project_id']
+    if kind == 'project':
         projects = getattr(service.app, 'projects', None)
         if projects is None:
             raise DomainError('operation_unavailable', 'Project records are not installed')
-        result = {**projects.related(ctx, source['id'], args, uow), 'input_requests': inputs}
-        if not args.get('offset', 0):
-            result.update(timeline_part(service, ctx, {'type': 'project', 'id': source['id'], 'project_id': source['id']}, uow))
+        result = {**projects.related(ctx, identity, args, uow), 'input_requests': inputs}
+        if not offset:
+            result.update(timeline_part(service, ctx, {'type': 'project', 'id': identity, 'project_id': identity}, uow))
         return result
-    kind, identity, project_id = source['type'], source['id'], source['project_id']
-    # All candidates come from stored links, never guessed from matching titles/text. Each candidate is independently
-    # authorized below. UNION/GROUP BY collapse records linked in several ways; the earliest stored link places the row.
+    limit = args.get('limit', 50)
+    # Candidates come from stored links only, each authorized below; the earliest link places a record.
     rows = uow.connection.execute("""
         WITH candidates(type,id,project_id,created_at) AS (
           SELECT to_type,to_id,project_id,created_at FROM relationships
@@ -148,21 +144,14 @@ def related(service, ctx, args, uow):
         ) SELECT type,id,project_id,min(created_at) AS created_at FROM candidates
           WHERE type IS NOT NULL AND id IS NOT NULL AND NOT(type=:kind AND id=:id AND project_id IS :project)
           GROUP BY type,id,project_id ORDER BY created_at DESC,type,id,project_id LIMIT :limit OFFSET :offset
-        """, {'kind': kind, 'id': identity, 'project': project_id, 'limit': args.get('limit', 50) + 1,
-              'offset': args.get('offset', 0)}).fetchall()
-    limit, items = args.get('limit', 50), []
+        """, {'kind': kind, 'id': identity, 'project': project_id, 'limit': limit + 1, 'offset': offset}).fetchall()
+    items = []
     for row in rows[:limit]:
-        binding = {key: row[key] for key in ('type', 'id', 'project_id')}
-        try:
-            view = project(service, ctx, binding, uow)
-        except DomainError as error:
-            if error.code in UNAVAILABLE:
-                continue
-            raise
-        items.append({**view, 'created_at': row['created_at']})
-    result = {'items': items, 'next_offset': args.get('offset', 0) + limit if len(rows) > limit else None,
-              'input_requests': inputs}
-    if kind == 'task' and not args.get('offset', 0):
+        view = _readable(service, ctx, {key: row[key] for key in ('type', 'id', 'project_id')}, uow)
+        if view is not None:
+            items.append({**view, 'created_at': row['created_at']})
+    result = {'items': items, 'next_offset': offset + limit if len(rows) > limit else None, 'input_requests': inputs}
+    if kind == 'task' and not offset:
         result['context'] = task_context(service, ctx, source, uow, args.get('notes_audience'))
-        result.update(timeline_part(service, ctx, {'type': 'task', 'id': source['id'], 'project_id': project_id}, uow))
+        result.update(timeline_part(service, ctx, {'type': 'task', 'id': identity, 'project_id': project_id}, uow))
     return result

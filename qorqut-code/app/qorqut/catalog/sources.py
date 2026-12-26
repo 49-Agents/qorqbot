@@ -1,37 +1,32 @@
-"""Owner-configured source locations; package contents remain independently pinned."""
-
 import json
 import os
 from pathlib import Path
 
 from qorqut_operations.contracts import DomainError
+
 from .packages import ID, relative_path, validate_schema
 
-
+_NAME = {"type": "string", "minLength": 1}
 SOURCE_SCHEMA = {
     "type": "object", "minProperties": 1, "propertyNames": ID,
     "additionalProperties": {
         "type": "object", "additionalProperties": False,
         "required": ["kind", "path", "manifest"],
-        "properties": {
-            "kind": {"enum": ["role", "plugin"]},
-            "path": {"type": "string", "minLength": 1},
-            "manifest": {"type": "string", "minLength": 1},
-            "repository": {"type": "string", "minLength": 1},
-        },
+        "properties": {"kind": {"enum": ["role", "plugin"]}, "path": _NAME, "manifest": _NAME, "repository": _NAME},
     },
 }
 
 
 def load_sources(workspace, *, paths=None, config_path=None):
-    """Entries resolve against ``workspace``; the default map file is the ``app`` component's, from explicit ``paths``."""
+    """{source id: (kind, folder below ``workspace``, manifest path)}."""
     workspace = Path(workspace).resolve()
     selected = config_path or os.environ.get("QORQUT_PACKAGE_SOURCES")
     if not selected:
         if paths is None:
-            raise DomainError("invalid_configuration", "Select a package source map or pass the explicit instance paths")
+            raise DomainError("invalid_configuration",
+                              "Select a package source map or pass the explicit instance paths")
         from qorqut.installation import component
-        selected = component(paths, 'app') / 'package-sources.json'
+        selected = component(paths, "app") / "package-sources.json"
     path = Path(selected)
     try:
         definitions = json.loads(path.read_text())

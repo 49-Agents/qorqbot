@@ -1,29 +1,21 @@
-"""Owner-only personal status labels for calendar events, kept outside provider data and operational records.
-
-A label (pending, completed, cancelled or rescheduled) is a dashboard tracking note. The provider stays authoritative for
-the event, its guests and its schedule: nothing here reads or writes a provider, notifies a guest, answers an invitation or
-moves an event. The installation owner's labels live in one private, bounded file under the runtime's dashboard-preferences
-directory, outside versioned releases, the operational database and Git history.
-
-A label is identified by connection, calendar, event and occurrence start; the last is empty for a nonrecurring event. Every
-save names the revision it was based on, so an older browser can never overwrite a newer edit, and carries a request ID, so a
-retry after a lost response replays the saved item instead of applying twice.
-"""
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import stat
 import time
-from contextlib import contextmanager
-from datetime import date, datetime, timezone
-from pathlib import Path
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks, private_files
 from qorqut_system.errors import PrivateFileError
+
 from qorqut.management.identity import installation_owner
+
+from .providers import digest
 
 logger = logging.getLogger(__name__)
 
@@ -32,75 +24,69 @@ MAX_ITEMS = 10000
 ID_LIMIT = 2000
 REQUEST_ID_LIMIT = 200
 LOCK_SECONDS = 10.0
-STORE_VERSION = 1
-PUBLIC_FIELDS = ('connection_id', 'calendar_id', 'event_id', 'occurrence_start', 'status', 'revision')
-REQUEST_FIELDS = ('connection_id', 'calendar_id', 'event_id', 'occurrence_start', 'status', 'expected_revision', 'request_id')
-STORED_FIELDS = frozenset((*PUBLIC_FIELDS, 'request_id', 'request_hash'))
+ID_FIELDS = ('connection_id', 'calendar_id', 'event_id')
+TARGET_FIELDS = (*ID_FIELDS, 'occurrence_start')
+PUBLIC_FIELDS = (*TARGET_FIELDS, 'status', 'revision')
+REQUEST_FIELDS = (*TARGET_FIELDS, 'status', 'expected_revision', 'request_id')
 
-# ASCII digits only: Python's \d also matches other scripts' digits.
+# ASCII digits only: ``\d`` also matches other scripts' digits.
 _DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
-_INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,3})?)?(?:Z|[+-](?P<offset_hours>[0-9]{2}):(?P<offset_minutes>[0-9]{2}))')
-_HASH = re.compile(r'[0-9a-f]{64}')
+_INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,3})?)?'
+                      r'(?:Z|[+-](?P<hours>[0-9]{2}):(?P<minutes>[0-9]{2}))')
 
 
 def canonical_occurrence(value):
-    """The occurrence start as stored: empty, an exact ISO date, or a UTC ISO instant in milliseconds. None when invalid."""
+    """As stored: '', an ISO date or a UTC instant in milliseconds; None when invalid."""
     if value == '':
         return ''
     try:
         if _DATE.fullmatch(value):
             return date.fromisoformat(value).isoformat()
-        instant = _INSTANT.fullmatch(value)
-        # fromisoformat folds an overflowing offset (+05:99) into a different instant, so bound its parts first.
-        if instant and (instant['offset_hours'] or '00') <= '23' and (instant['offset_minutes'] or '00') <= '59':
-            moment = datetime.fromisoformat(value)
-            if moment.tzinfo is not None:
-                return moment.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        found = _INSTANT.fullmatch(value)
+        # ``fromisoformat`` folds an overflowing offset (+05:99) into another instant, so bound its parts first.
+        if found and (found['hours'] or '00') <= '23' and (found['minutes'] or '00') <= '59':
+            moment = datetime.fromisoformat(value).astimezone(timezone.utc)
+            return moment.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     except (ValueError, OverflowError):
         pass
     return None
 
 
-def _text(value, limit):
-    if not isinstance(value, str) or not 1 <= len(value) <= limit:
-        return False
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError:
-        return False
-    return True
+def _field_error(name, value):
+    if name == 'occurrence_start':
+        if not isinstance(value, str) or canonical_occurrence(value) is None:
+            return 'must be empty, YYYY-MM-DD, or an ISO date-time with a UTC offset'
+    elif name == 'status':
+        if value not in STATUSES:
+            return 'must be one of ' + ', '.join(STATUSES)
+    elif name == 'expected_revision':
+        if type(value) is not int or value < 0:
+            return 'must be an integer of at least 0'
+    else:
+        limit = REQUEST_ID_LIMIT if name == 'request_id' else ID_LIMIT
+        # A lone surrogate cannot be encoded.
+        if not isinstance(value, str) or not 1 <= len(value) <= limit or re.search(r'[\ud800-\udfff]', value):
+            return f'must be a nonempty string of at most {limit} characters'
 
 
 def validated_save(change):
-    """The exact, normalized save request, or a field-by-field validation error."""
     if not isinstance(change, dict):
         raise DomainError('validation_error', 'Supply a calendar status request object')
     errors = {name: 'unknown field' for name in sorted(set(change) - set(REQUEST_FIELDS))}
     errors.update({name: 'required' for name in REQUEST_FIELDS if name not in change})
-    present = {name: change[name] for name in REQUEST_FIELDS if name in change}
-    for name in ('connection_id', 'calendar_id', 'event_id'):
-        if name in present and not _text(present[name], ID_LIMIT):
-            errors[name] = f'must be a nonempty string of at most {ID_LIMIT} characters'
-    if 'occurrence_start' in present and (not isinstance(present['occurrence_start'], str)
-                                           or canonical_occurrence(present['occurrence_start']) is None):
-        errors['occurrence_start'] = 'must be empty, YYYY-MM-DD, or an ISO date-time with a UTC offset'
-    if 'status' in present and present['status'] not in STATUSES:
-        errors['status'] = 'must be one of ' + ', '.join(STATUSES)
-    if 'expected_revision' in present and (type(present['expected_revision']) is not int or present['expected_revision'] < 0):
-        errors['expected_revision'] = 'must be an integer of at least 0'
-    if 'request_id' in present and not _text(present['request_id'], REQUEST_ID_LIMIT):
-        errors['request_id'] = f'must be a nonempty string of at most {REQUEST_ID_LIMIT} characters'
+    errors.update({name: error for name in REQUEST_FIELDS
+                   if name in change and (error := _field_error(name, change[name]))})
     if errors:
         raise DomainError('validation_error', 'Calendar status request fields are invalid', field_errors=errors)
     return {**change, 'occurrence_start': canonical_occurrence(change['occurrence_start'])}
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, separators=(',', ':'), sort_keys=True).encode()).hexdigest()
+    return digest(value, separators=(',', ':'))
 
 
 def _key(item):
-    return _digest([item['connection_id'], item['calendar_id'], item['event_id'], item['occurrence_start']])
+    return _digest([item[name] for name in TARGET_FIELDS])
 
 
 def _public(item):
@@ -111,12 +97,16 @@ def _unreadable(reason):
     return DomainError('operation_failed', f'Saved calendar statuses {reason}; nothing was changed')
 
 
+def _failed(message, reason):
+    """Log the exception being handled and return the error to raise."""
+    logger.exception(message)
+    return _unreadable(reason)
+
+
 def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError('duplicate key')
-        value[key] = item
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('duplicate key')
     return value
 
 
@@ -124,63 +114,64 @@ def _reject_constant(value):
     raise ValueError('nonfinite number')
 
 
-def _stored_item(key, item):
-    return (isinstance(item, dict) and set(item) == STORED_FIELDS
-            and all(_text(item[name], ID_LIMIT) for name in ('connection_id', 'calendar_id', 'event_id'))
-            and isinstance(item['occurrence_start'], str) and canonical_occurrence(item['occurrence_start']) == item['occurrence_start']
-            and item['status'] in STATUSES and type(item['revision']) is int and item['revision'] >= 1
-            and _text(item['request_id'], REQUEST_ID_LIMIT)
-            and isinstance(item['request_hash'], str) and _HASH.fullmatch(item['request_hash'])
+def _stored(key, item):
+    return (isinstance(item, dict) and set(item) == {*PUBLIC_FIELDS, 'request_id', 'request_hash'}
+            and not any(_field_error(name, item[name]) for name in (*TARGET_FIELDS, 'status', 'request_id'))
+            and canonical_occurrence(item['occurrence_start']) == item['occurrence_start']
+            and type(item['revision']) is int and item['revision'] >= 1
+            and isinstance(item['request_hash'], str) and re.fullmatch('[0-9a-f]{64}', item['request_hash'])
             and key == _key(item))
 
 
 def _parse(data):
     try:
         document = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_constant)
-    except (ValueError, UnicodeError, RecursionError):
+    except (ValueError, RecursionError):
         raise _unreadable('are not valid JSON') from None
-    if (not isinstance(document, dict) or set(document) != {'version', 'items'} or type(document['version']) is not int
-            or document['version'] != STORE_VERSION or not isinstance(document['items'], dict)
-            or len(document['items']) > MAX_ITEMS):
+    if not (isinstance(document, dict) and set(document) == {'version', 'items'} and type(document['version']) is int
+            and document['version'] == 1 and isinstance(document['items'], dict) and len(document['items']) <= MAX_ITEMS):
         raise _unreadable('have an unrecognized layout')
-    if not all(_stored_item(key, item) for key, item in document['items'].items()):
+    if not all(_stored(key, item) for key, item in document['items'].items()):
         raise _unreadable('contain an invalid entry')
     return document['items']
 
 
-def _owner_name(owner_id):
+def _owner_stem(owner_id):
     if not isinstance(owner_id, str) or not owner_id:
         raise DomainError('forbidden', 'Calendar statuses are owner-only')
-    return hashlib.sha256(owner_id.encode()).hexdigest()
+    return hashlib.sha256(owner_id.encode()).hexdigest() + '.calendar-statuses'
 
 
-def _open_directory(runtime_directory, *, create):
-    """The preferences directory as a folder handle (every later access is relative to it), or None when absent and not created."""
-    directory = Path(runtime_directory) / 'dashboard-preferences'
+@contextmanager
+def _folder(runtime_directory, create):
+    """The preferences folder handle, or None when it is absent and not to be created."""
     try:
-        folder = private_files.open_folder(directory, create=create)
+        folder = private_files.open_folder(Path(runtime_directory) / 'dashboard-preferences', create=create)
     except FileNotFoundError:
         if create:
             raise _unreadable('cannot be stored') from None
-        return None
+        folder = None
     except OSError:
-        logger.exception('Calendar status directory is not usable')
-        raise _unreadable('cannot be reached') from None
-    if not private_files.is_mine(private_files.stat_folder(folder)):
+        raise _failed('Calendar status directory is not usable', 'cannot be reached') from None
+    if folder is None:
+        yield None
+        return
+    try:
+        if not private_files.is_mine(private_files.stat_folder(folder)):
+            raise _unreadable('are in a directory owned by another user')
+        yield folder
+    finally:
         folder.close()
-        raise _unreadable('are in a directory owned by another user')
-    return folder
 
 
 def _load(directory, name):
-    """The stored items; empty only when the file does not exist. Anything unreadable is an error, never an empty set."""
+    """The stored items; empty only without a file, so an unreadable store is never taken for an empty one."""
     try:
         descriptor = private_files.open_read(directory, name)
     except FileNotFoundError:
         return {}
     except OSError:
-        logger.exception('Calendar statuses could not be opened')
-        raise _unreadable('could not be opened') from None
+        raise _failed('Calendar statuses could not be opened', 'could not be opened') from None
     try:
         with os.fdopen(descriptor, 'rb') as stream:
             status = private_files.stat_folder(stream.fileno())
@@ -188,42 +179,16 @@ def _load(directory, name):
                 raise _unreadable('are not a private regular file')
             data = stream.read()
     except OSError:
-        logger.exception('Calendar statuses could not be read')
-        raise _unreadable('could not be read') from None
+        raise _failed('Calendar statuses could not be read', 'could not be read') from None
     return _parse(data)
-
-
-def _remove(directory, name):
-    private_files.remove_entry(directory, name, missing_ok=True)
-
-
-def _replace(directory, name, items, prefix):
-    """Write a private temporary file, flush it, swap it in atomically, then flush the directory entry.
-
-    A failure before the swap changes nothing. Once the swap has happened the new store is visible, so a failure to
-    flush the directory leaves the outcome uncertain rather than undone."""
-    payload = json.dumps({'version': STORE_VERSION, 'items': items}, separators=(',', ':'), sort_keys=True).encode()
-    try:
-        private_files.replace_entry(directory, name, payload, mode=0o600, prefix=prefix)
-    except OSError:
-        logger.exception('Calendar statuses could not be saved')
-        raise _unreadable('could not be saved') from None
-    try:
-        private_files.sync_folder(directory)
-    except OSError:
-        logger.exception('Calendar status directory could not be flushed after the swap')
-        raise DomainError('operation_failed', 'The calendar status may have been saved but could not be confirmed durable; '
-                          'reload it and retry with the same request ID', retryable=True) from None
 
 
 @contextmanager
 def _locked(directory, name):
-    """Exclusive cross-process lock for one owner's store; a stuck holder becomes a retryable error, not a hung request."""
     try:
         handle = locks.open_lock(directory, name)
     except (OSError, PrivateFileError):
-        logger.exception('Calendar status lock could not be opened')
-        raise _unreadable('could not be locked') from None
+        raise _failed('Calendar status lock could not be opened', 'could not be locked') from None
     try:
         deadline = time.monotonic() + LOCK_SECONDS
         while True:
@@ -243,58 +208,56 @@ def _locked(directory, name):
 
 
 def read_statuses(runtime_directory, owner_id):
-    """Every saved item of the owner, ordered by target. A missing store is the legitimate empty set."""
-    prefix = _owner_name(owner_id)
-    directory = _open_directory(runtime_directory, create=False)
-    if directory is None:
-        return []
-    try:
-        items = _load(directory, prefix + '.calendar-statuses.json')
-    finally:
-        directory.close()
-    return [_public(item) for item in sorted(items.values(), key=lambda item: (
-        item['connection_id'], item['calendar_id'], item['event_id'], item['occurrence_start']))]
+    name = _owner_stem(owner_id) + '.json'
+    with _folder(runtime_directory, False) as directory:
+        items = {} if directory is None else _load(directory, name)
+    ordered = sorted(items.values(), key=lambda item: [item[field] for field in TARGET_FIELDS])
+    return [_public(item) for item in ordered]
 
 
 def save_status(runtime_directory, owner_id, change):
-    """Apply one revision-checked, idempotent save and return the saved public item."""
     request = validated_save(change)
-    prefix = _owner_name(owner_id)
-    content = {name: request[name] for name in REQUEST_FIELDS if name != 'request_id'}
-    request_hash = _digest(content)
-    directory = _open_directory(runtime_directory, create=True)
-    try:
-        with _locked(directory, prefix + '.calendar-statuses.lock'):
-            # Every writer of this owner's store holds the lock, so a leftover temporary file belongs to a crashed writer.
-            temporary = '.' + prefix + '.calendar-statuses-'
-            for leftover in (name for name in private_files.list_entries(directory) if name.startswith(temporary)):
-                _remove(directory, leftover)
-            name = prefix + '.calendar-statuses.json'
-            items = _load(directory, name)
-            for item in items.values():
-                if item['request_id'] == request['request_id']:
-                    if item['request_hash'] != request_hash:
-                        raise DomainError('idempotency_conflict', 'This request ID was already used for different content')
-                    return _public(item)
-            target = {field: request[field] for field in ('connection_id', 'calendar_id', 'event_id', 'occurrence_start')}
-            key = _key(target)
-            current = items.get(key)
-            revision = current['revision'] if current else 0
-            if request['expected_revision'] != revision:
-                raise DomainError('revision_conflict', 'This status changed elsewhere; refresh and try again',
-                                  current_revision=revision)
-            if current is None and len(items) >= MAX_ITEMS:
-                raise DomainError('validation_error', f'The limit of {MAX_ITEMS} saved calendar statuses is reached')
-            saved = {**target, 'status': request['status'], 'revision': revision + 1,
-                     'request_id': request['request_id'], 'request_hash': request_hash}
-            _replace(directory, name, {**items, key: saved}, temporary)
-            return _public(saved)
-    finally:
-        directory.close()
+    stem = _owner_stem(owner_id)
+    name, temporary = stem + '.json', f'.{stem}-'
+    request_hash = _digest({field: request[field] for field in REQUEST_FIELDS if field != 'request_id'})
+    with _folder(runtime_directory, True) as directory, _locked(directory, stem + '.lock'):
+        # Every writer holds the lock, so a leftover temporary file is a crashed writer's.
+        for leftover in private_files.list_entries(directory):
+            if leftover.startswith(temporary):
+                private_files.remove_entry(directory, leftover, missing_ok=True)
+        items = _load(directory, name)
+        for item in items.values():
+            if item['request_id'] == request['request_id']:
+                if item['request_hash'] != request_hash:
+                    raise DomainError('idempotency_conflict', 'This request ID was already used for different content')
+                return _public(item)
+        target = {field: request[field] for field in TARGET_FIELDS}
+        key = _key(target)
+        current = items.get(key)
+        revision = current['revision'] if current else 0
+        if request['expected_revision'] != revision:
+            raise DomainError('revision_conflict', 'This status changed elsewhere; refresh and try again',
+                              current_revision=revision)
+        if current is None and len(items) >= MAX_ITEMS:
+            raise DomainError('validation_error', f'The limit of {MAX_ITEMS} saved calendar statuses is reached')
+        saved = {**target, 'status': request['status'], 'revision': revision + 1,
+                 'request_id': request['request_id'], 'request_hash': request_hash}
+        payload = json.dumps({'version': 1, 'items': {**items, key: saved}}, separators=(',', ':'), sort_keys=True)
+        try:
+            private_files.replace_entry(directory, name, payload.encode(), mode=0o600, prefix=temporary)
+        except OSError:
+            raise _failed('Calendar statuses could not be saved', 'could not be saved') from None
+        # The swap is visible now: a failed flush leaves the outcome uncertain, not undone.
+        try:
+            private_files.sync_folder(directory)
+        except OSError:
+            logger.exception('Calendar status directory could not be flushed after the swap')
+            raise DomainError('operation_failed', 'The calendar status may have been saved but could not be confirmed '
+                              'durable; reload it and retry with the same request ID', retryable=True) from None
+        return _public(saved)
 
 
 def statuses(runtime, ctx, change=None):
-    """The owner's saved statuses, or with `change` one saved item. The installation owner is verified before any file access."""
     with runtime.database.read() as uow:
         owner = installation_owner(uow)
     if ctx.principal_kind != 'human' or not owner or ctx.principal_id != owner:

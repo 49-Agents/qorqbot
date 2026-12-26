@@ -1,27 +1,10 @@
-"""Offline, reversible removal of durable delegation: its five tables and their indexes.
-
-Durable delegation (``operational_assignments`` and the rows that hung on them) is gone. This transform only changes the
-schema, forward: it drops the tables; backward: it creates them again, empty, from the definitions recorded below. The rows
-are not touched here. They are exported first, by ``export_delegation`` (``qorqut/migration/delegation_export.py``), which the
-upgrade's pre-step calls with the archive folder before any drop.
-
-It runs after the transform that takes the delegation columns and foreign keys out of ``agent_messages`` and ``browser_turns``
-(nothing that stays refers to these tables then), and the chain derives the states from before it with ``restore``: the
-owner group ``delegation`` comes back in the place it had, between ``inbox`` and ``browser``.
-"""
-from __future__ import annotations
-
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
-
 from qorqut.migration import removal
+from qorqut.migration._steps import keys
 
 NAME = 'delegation_tables'
-OWNER = 'delegation'
-TABLES = ('operational_assignments', 'operational_assignment_events', 'operational_delegation_bindings',
-          'operational_action_receipts', 'operational_event_claims')
-# The tables as they were, in creation order, each followed by its indexes.
-DEFINITIONS = (
+_DEFINITIONS = (
     """CREATE TABLE operational_assignments (
  id TEXT PRIMARY KEY,
  parent_principal_id TEXT NOT NULL REFERENCES principals(id),
@@ -123,18 +106,12 @@ DEFINITIONS = (
     """CREATE INDEX operational_event_claims_assignment ON operational_event_claims(assignment_id,state,event_id)""",
 )
 OBJECTS = frozenset()
-REMOVES = frozenset(
-    ('table', name) for name in TABLES
-) | frozenset(('index', sql.split()[2]) for sql in DEFINITIONS if sql.startswith('CREATE INDEX'))
-# Where the owner group stood: ahead of the contribution of this owner.
-BEFORE = 'browser'
-SPECS = {
-    'operational_assignments': TableSpec(('id',)),
+TABLES = tuple(name for kind, name in keys(_DEFINITIONS) if kind == 'table')
+# A union, not one set of all keys: ``removal.drop`` drops the tables in the set's own order, which depends on how it was built.
+REMOVES = frozenset(('table', name) for name in TABLES) | frozenset(item for item in keys(_DEFINITIONS) if item[0] == 'index')
+_SPECS = {table: TableSpec(('id',)) for table in TABLES} | {
     'operational_assignment_events': TableSpec(('id',), mutable=False, revision_column=None),
-    'operational_delegation_bindings': TableSpec(('id',)),
-    'operational_action_receipts': TableSpec(('id',)),
-    'operational_event_claims': TableSpec(('event_id',), revision_column='revision'),
-}
+    'operational_event_claims': TableSpec(('event_id',))}
 
 
 def strip(contribution):
@@ -142,7 +119,7 @@ def strip(contribution):
 
 
 def restore(contributions):
-    return removal.restored(contributions, StorageContribution(OWNER, SPECS, {}, DEFINITIONS), before=BEFORE)
+    return removal.restored(contributions, StorageContribution('delegation', _SPECS, schema=_DEFINITIONS), before='browser')
 
 
 def forward(connection, objects):
@@ -150,9 +127,8 @@ def forward(connection, objects):
 
 
 def backward(connection):
-    removal.recreate(connection, DEFINITIONS)
+    removal.recreate(connection, _DEFINITIONS)
 
 
 def held_rows(connection):
-    """Reverting recreates the tables empty, so it drops nothing."""
     return 0

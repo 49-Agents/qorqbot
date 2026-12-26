@@ -1,16 +1,7 @@
-"""The execution-state vocabulary of a Signoff and its SQL mirror (generic: no provider adapter contributes to it).
-
-An internal change is ``not_started`` until it settles as applied, conflicted or failed. A stored platform-action
-Signoff (the engine's generic state machine) reports the state its ``execution_json`` records."""
-
 from qorqut.background.unconfirmed_send import sent_nothing
 
 EXECUTION_STATES = ("not_applicable", "not_started", "applied", "conflicted", "failed", "awaiting_approval", "queued",
                     "dispatched", "completed", "canceled", "reconciliation_required")
-
-
-# The one word for an approved action. Its stored ``state`` is ``applied`` as soon as its job is queued, which says nothing
-# yet about what became of it.
 SHOWN = {"queued": "approved", "dispatched": "approved", "failed": "failed", "canceled": "cancelled",
          "reconciliation_required": "not_confirmed"}
 WORDS = {"applied": "carried out", "conflicted": "outdated, nothing was carried out", "failed": "failed",
@@ -19,13 +10,12 @@ WORDS = {"applied": "carried out", "conflicted": "outdated, nothing was carried 
 
 
 def shown_state(signoff):
-    """The state an agent reads for a Signoff read model: carried out, failed and not confirmed told apart."""
+    """A stored ``applied`` only says the job was queued; this tells what became of it."""
     state = signoff.get("state")
     return SHOWN.get(signoff.get("execution_state"), state) if state == "applied" else state
 
 
 def outcome_text(row):
-    """What came of a proposed action, with the reason, or None while nothing did. ``row`` is a decoded Signoff row."""
     if row["category"] == "input_request" or row["state"] not in ("applied", "conflicted", "failed"):
         return None
     words = WORDS.get(shown_state({"state": row["state"], "execution_state": execution_state(row)}))
@@ -36,7 +26,6 @@ def outcome_text(row):
 
 
 def job_state(job):
-    """The execution state a job that ended leaves on the Signoff that started it."""
     if job["state"] == "succeeded":
         return "completed"
     if ((job["error_json"] or {}).get("code") == "external_unconfirmed"
@@ -45,28 +34,21 @@ def job_state(job):
     return "canceled" if job["state"] == "cancelled" else "failed"
 
 
-def _internal_change_execution_state(row):
-    if row["state"] == "applied":
-        state = (row.get("execution_json") or {}).get("state")
-        if state:
-            return state
-        data = (row.get("apply_result_json") or {}).get("data")
-        if isinstance(data, dict) and data.get("job_id") is not None:
-            return "queued"
-        return "applied"
-    return row["state"] if row["state"] in {"conflicted", "failed"} else "not_started"
-
-
 def execution_state(row, uow=None):
     if row["category"] == "input_request":
         return "not_applicable"
     if uow is not None:
-        return uow.connection.execute("SELECT " + execution_sql("s") + " FROM signoffs s WHERE s.id=?", (row["id"],)).fetchone()[0]
+        return uow.connection.execute("SELECT " + execution_sql("s") + " FROM signoffs s WHERE s.id=?",
+                                      (row["id"],)).fetchone()[0]
     if row["category"] == "internal_change":
-        return _internal_change_execution_state(row)
-    state = row["execution_json"].get("state")
-    if state:
-        return state
+        if (state := row["state"]) != "applied":
+            return state if state in {"conflicted", "failed"} else "not_started"
+        if recorded := (row.get("execution_json") or {}).get("state"):
+            return recorded
+        data = (row.get("apply_result_json") or {}).get("data")
+        return "queued" if isinstance(data, dict) and data.get("job_id") is not None else "applied"
+    if recorded := row["execution_json"].get("state"):
+        return recorded
     if row["superseded_by_id"] or row["state"] == "rejected":
         return "canceled"
     return {"pending": "awaiting_approval", "approved": "not_started", "applied": "queued",
@@ -74,7 +56,6 @@ def execution_state(row, uow=None):
 
 
 def execution_sql(alias):
-    # Fixed internal alias, never caller SQL. Mirrors execution_state for pagination.
     if alias != "s":
         raise ValueError("Unsupported SQL alias")
     return """(CASE WHEN s.category = 'input_request' THEN 'not_applicable' WHEN s.category = 'internal_change' THEN

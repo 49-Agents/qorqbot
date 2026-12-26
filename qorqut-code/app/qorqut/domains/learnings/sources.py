@@ -1,237 +1,167 @@
-"""Read submitted human contributions, with context kept separate from evidence.
-
-No notification state, drafts, result projections, personal files or model calls.
-Legacy session_id/transcript_hash scan columns also hold namespaced source keys
-and contribution hashes; existing transcript cursors remain untouched.
-
-One Global stream (v1.2 G022/G023): the Global pass reads Global and every active
-project, keeping each contribution's original project attribution and hash. Its
-Global scan key is ``kind:id`` for a Global contribution and
-``project:<project id>:kind:id`` for a project one, so equal ids in two
-workspaces never collapse. A project's own earlier scan state is read where it
-is, by that project and ``kind:id``; it is never copied or reset.
-
-A Task note migrated from a v1 Task or Story note has a new ID. When its migration provenance is
-exact, its v1 progress under the original ``task_note``/``story_note`` key and scope
-is consulted too (Manager decision 2422); see ``historical``.
-"""
 import json
 import re
+from itertools import islice
 from uuid import NAMESPACE_URL, uuid5
 
 from qorqut_operations.contracts import DomainError, canonical_hash
 
-KINDS = ('signoff_response', 'task_note')
-MAX_SOURCE_CHARS = 160000
-# The v1 note tables the v1.2 migration projected into Task notes, with the contribution kind v1 recorded for each.
-MIGRATED = {'task_notes': 'task_note', 'story_events': 'story_note'}
-SHA256 = re.compile(r'[a-f0-9]{64}')  # matched against the whole value (fullmatch)
-UNRESOLVED = 'Unresolved historical source identity'
-
-
-def human(uow, identity):
-    actor = uow.repository('principals').get(identity) if identity else None
-    if not actor or actor['kind'] != 'human':
-        return None
-    installation = uow.repository('installation').get('service')
-    if not installation or installation['owner_principal_id'] != identity:
-        return None
-    return {'id': identity, 'name': actor['display_name'], 'role': 'owner'}
+KINDS = ("signoff_response", "task_note")
+MIGRATED = {"task_notes": "task_note", "story_events": "story_note"}  # v1 note table -> its v1 contribution kind
+UNRESOLVED = "Unresolved historical source identity"
+_ACTIVE = "IN (SELECT id FROM projects WHERE archived_at IS NULL)"
+# One union ordered by time, so a prolific source or project cannot take every slot of a pass.
+_WAITING = f"""SELECT COALESCE(s.review_project_id, '') scope, 'signoff_response' kind, s.id, json_extract(s.decision_json,'$.at') at
+    FROM signoffs s WHERE (s.review_project_id IS NULL OR s.review_project_id {_ACTIVE}) AND s.decision_json IS NOT NULL
+    AND s.legacy_evidence_json IS NULL
+    AND s.operation_name NOT IN ('whatsapp_send', 'whatsapp_send_file', 'slack_send', 'imessage_send')
+    UNION ALL SELECT COALESCE(n.project_id, ''), 'task_note', n.id, n.created_at FROM thread_messages n
+    WHERE (n.project_id IS NULL OR n.project_id {_ACTIVE}) AND n.item_type='task' AND n.kind='comment'
+    ORDER BY at, scope, kind, id"""
+_PRECEDING = """SELECT id,body,author_id created_by,created_at FROM thread_messages WHERE project_id IS ? AND item_type='task'
+    AND item_id=? AND kind='comment' AND (created_at,id)<(?,?) ORDER BY created_at DESC,id DESC LIMIT 3"""
 
 
 def counted(state, retry_failed=False):
-    """Whether a saved scan state stops its source at that same hash: a retry does not, nor a paused one under retry_failed."""
-    status = state.get('status')
-    return status != 'retry' and not (retry_failed and status == 'needs_attention')
+    """Whether a saved scan state stops its source at that same hash."""
+    return state.get("status") not in (("retry", "needs_attention") if retry_failed else ("retry",))
 
 
-def scan_key(project_id, kind, identity):
-    """The Global scan key of one contribution."""
-    key = kind + ':' + identity
-    return key if project_id is None else 'project:' + project_id + ':' + key
-
-
-def digest(kind, identity, project_id, actor, at, blocks):
-    # Parent task edits and reminder activity must not replay a contribution.
-    return canonical_hash({'kind': kind, 'id': identity, 'project_id': project_id,
-                           'actor_id': actor['id'], 'at': at, 'blocks': blocks})
+def _digest(kind, identity, project_id, actor, at, blocks):
+    return canonical_hash({"kind": kind, "id": identity, "project_id": project_id, "actor_id": actor["id"], "at": at,
+                           "blocks": blocks})
 
 
 def contribution(kind, identity, project_id, actor, at, blocks, context, *, resource_id=None):
-    source = {'kind': kind, 'id': identity, 'resource_id': resource_id or identity,
-              'project_id': project_id, 'actor_id': actor['id'], 'actor_name': actor['name'],
-              'actor_role': actor['role'], 'at': at}
-    source['hash'] = digest(kind, identity, project_id, actor, at, blocks)
-    return {'key': scan_key(project_id, kind, identity), 'hash': source['hash'], 'source': source,
-            'blocks': blocks, 'context': context}
+    digest = _digest(kind, identity, project_id, actor, at, blocks)
+    source = {"kind": kind, "id": identity, "resource_id": resource_id or identity, "project_id": project_id,
+              "actor_id": actor["id"], "actor_name": actor["name"], "actor_role": actor["role"], "at": at, "hash": digest}
+    key = f"{kind}:{identity}"
+    return {"key": key if project_id is None else f"project:{project_id}:{key}", "hash": digest, "source": source,
+            "blocks": blocks, "context": context}
 
 
-def _signoff_context(row):
-    context = {'title': row['preview_json'].get('title'), 'explanation': row['preview_json'].get('explanation'),
-               'proposal': row['preview_json'], 'category': row['category'],
-               'proposal_revision': row['proposal_revision'], 'payload_hash': row['payload_hash']}
+def _owner(uow, identity):
+    actor = uow.repository("principals").get(identity) if identity else None
+    if actor and actor["kind"] == "human":
+        installation = uow.repository("installation").get("service")
+        if installation and installation["owner_principal_id"] == identity:
+            return {"id": identity, "name": actor["display_name"], "role": "owner"}
+
+
+def _provenance(note):
+    """The v1 source of a migrated note when its attribution is exact and the note's id is that source's mapping."""
+    stored = note.get("attribution_json")
+    stored = json.loads(stored) if isinstance(stored, str) else stored
+    origin, keys = stored.get("migration") if isinstance(stored, dict) else None, ("source_table", "source_id", "source_sha256")
+    if not isinstance(origin, dict) or set(origin) != set(keys):
+        return None
+    table, source_id, sha = values = [origin[key] for key in keys]
+    if not all(isinstance(value, str) for value in values) or table not in MIGRATED or not source_id \
+            or not re.fullmatch("[a-f0-9]{64}", sha):
+        return None
+    mapping = json.dumps([table, note["project_id"], source_id], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return dict(zip(keys, values)) if note["id"] == str(uuid5(NAMESPACE_URL, "qorqut-v1.2/migration/" + mapping)) else None
+
+
+def _signoff_blocks(row, decision):
+    text = decision.get("notes" if decision["kind"] == "respond" else "feedback")
+    blocks = [{"role": "owner", "text": text}] if text and text.strip() else []
+    choices = {choice["id"]: choice for choice in row["preview_json"].get("input", {}).get("choices", [])}
+    for choice_id in decision.get("selected_choices", []):
+        if choice_id not in choices:
+            raise DomainError("invalid_learning_source", "Saved choice does not belong to its question")
+        choice = choices[choice_id]
+        blocks.append({"role": "owner_selected", "choice_id": choice_id, "text": f"{choice['label']}: {choice['explanation']}"})
+    return blocks
+
+
+def _signoff_context(row, decision):
+    preview = row["preview_json"]
+    return {"title": preview.get("title"), "explanation": preview.get("explanation"), "proposal": preview,
+            **{key: row[key] for key in ("category", "proposal_revision", "payload_hash")}, "decision": decision["kind"]}
+
+
+def _note_context(uow, note, tasks):
+    parent = tasks.get(note["item_id"], required=True)
+    context = {key: parent[key] for key in ("id", "title", "description", "status") if key in parent}
+    group = tasks.get(parent["parent_id"]) if parent.get("parent_id") else None
+    if group:
+        context["group"] = {key: group[key] for key in ("id", "title", "status")}
+    context["preceding_notes"] = [dict(row) for row in uow.connection.execute(
+        _PRECEDING, (note["project_id"], parent["id"], note["created_at"], note["id"]))]
     return context
 
 
-def _blocks(text, actor):
-    return [{'role': actor['role'], 'text': text}] if text and text.strip() else []
+def _eligible(uow, seen, retry_failed):
+    for scope, kind, identity, at in uow.connection.execute(_WAITING):
+        project_id = scope or None
 
+        def scanned(key, project=project_id):
+            return uow.repository("learning_scan_state", project_id=project).get(key)
 
-def migration_identity(table, project_id, source_id):
-    """The deterministic thread message ID the v1.2 migration gave a v1 note."""
-    parts = json.dumps([table, project_id, source_id], sort_keys=True, ensure_ascii=False, separators=(',', ':'))
-    return str(uuid5(NAMESPACE_URL, 'qorqut-v1.2/migration/' + parts))
-
-
-def provenance(note):
-    """The v1 source of a migrated note, when its stored attribution is exact; otherwise None (never proof of anything).
-
-    Identity evidence only: the attribution names a v1 note table and ID, the capture digest is well formed, and the note's
-    own ID is that source's migration mapping in this same scope. Whether the content is unchanged is a separate question."""
-    attribution = note.get('attribution_json')
-    attribution = json.loads(attribution) if isinstance(attribution, str) else attribution
-    origin = attribution.get('migration') if isinstance(attribution, dict) else None
-    if not isinstance(origin, dict) or set(origin) != {'source_table', 'source_id', 'source_sha256'}:
-        return None
-    table, source_id, sha = origin['source_table'], origin['source_id'], origin['source_sha256']
-    if (not isinstance(table, str) or table not in MIGRATED or not isinstance(source_id, str) or not source_id
-            or not isinstance(sha, str) or not SHA256.fullmatch(sha)
-            or note['id'] != migration_identity(table, note['project_id'], source_id)):
-        return None
-    return {'source_table': table, 'source_id': source_id, 'source_sha256': sha}
-
-
-def historical(uow, note, actor, at, blocks, retry_failed):
-    """What the v1 progress of a migrated note proves: ``processed``, ``unresolved`` or nothing (ordinary current intake).
-
-    Only the original scope's scan row under the original kind and ID is read, and only its stored hash is evidence: the v1
-    contribution hash recomputed from this note's scope, author, time and exact body. A match proves the same content was
-    processed (``processed`` when that row counts as complete). A Task note's body was projected unchanged, so a mismatch
-    proves a change and it enters once like any current source. A Story note's body was rewritten with its title folded in,
-    so a mismatch proves nothing either way: it stays ``unresolved``, never extracted and never marked complete."""
-    origin = provenance(note)
-    if origin is None:
-        return None
-    kind = MIGRATED[origin['source_table']]
-    prior = uow.repository('learning_scan_state', project_id=note['project_id']).get(kind + ':' + origin['source_id'])
-    if prior is None:
-        return None                                  # no v1 progress: not known to have been processed
-    if prior['transcript_hash'] == digest(kind, origin['source_id'], note['project_id'], actor, at, blocks):
-        return 'processed' if counted(prior['state_json'], retry_failed) else None
-    return 'unresolved' if kind == 'story_note' else None
-
-
-def done(uow, project_id, kind, identity, value, seen, retry_failed):
-    """This exact contribution hash already completed, in Global scan state or (for a project one) its project's own."""
-    if seen.get(scan_key(project_id, kind, identity)) == value:
-        return True
-    prior = uow.repository('learning_scan_state', project_id=project_id).get(kind + ':' + identity) if project_id else None
-    return bool(prior and prior['transcript_hash'] == value and counted(prior['state_json'], retry_failed))
+        is_note = kind == "task_note"
+        row = uow.repository("thread_messages" if is_note else "signoffs", project_id=project_id).get(identity, required=True)
+        decision = None if is_note else row["decision_json"]
+        actor = _owner(uow, row.get("author_id") if is_note else decision.get("by"))
+        if not actor or not is_note and decision.get("kind") not in ("approve", "reject", "respond"):
+            continue
+        if is_note:
+            blocks = [{"role": "owner", "text": row["body"]}] if row["body"].strip() else []
+        else:
+            blocks = _signoff_blocks(row, decision)
+        if not blocks:
+            continue
+        packet = contribution(kind, identity, project_id, actor, at, blocks, {}, resource_id=row["item_id"] if is_note else None)
+        digest = packet["hash"]
+        # The Global state is asked first: a contribution counted there costs no second read inside the transaction.
+        if seen.get(packet["key"]) == digest:
+            continue
+        prior = scanned(f"{kind}:{identity}") if project_id else None
+        if prior and prior["transcript_hash"] == digest and counted(prior["state_json"], retry_failed):
+            continue
+        if origin := _provenance(row) if is_note else None:
+            v1_kind, v1_id = MIGRATED[origin["source_table"]], origin["source_id"]
+            prior = scanned(f"{v1_kind}:{v1_id}")
+            if prior and prior["transcript_hash"] == _digest(v1_kind, v1_id, project_id, actor, at, blocks):
+                if counted(prior["state_json"], retry_failed):
+                    continue
+            elif prior and v1_kind == "story_note":
+                # The migration rewrote story bodies, so a differing hash proves nothing: hand it over unread, once.
+                paused = scanned(packet["key"], None)
+                if not (paused and paused["transcript_hash"] == digest
+                        and paused["state_json"].get("status") == "needs_attention"):
+                    yield {**packet, "unresolved": {**origin, "legacy_key": f"story_note:{v1_id}"}}
+                continue
+        context = _note_context(uow, row, uow.repository("tasks", project_id=project_id)) if is_note \
+            else _signoff_context(row, decision)
+        if project_id:
+            project = uow.repository("projects").get(project_id, required=True)
+            context["project"] = {key: project[key] for key in ("id", "slug", "name")}
+        yield {**packet, "context": context}
 
 
 def snapshots(uow, seen, *, retry_failed=False, limit=50):
-    """The Global pass's bounded selection over Global and every active project.
+    """Unprocessed owner contributions of Global and every active project, oldest first.
 
-    ``seen`` is the Global scan state's counted hashes. A contribution whose current hash completed there or in its own
-    project is skipped; a changed one is eligible again. Only the decision or note an earlier contribution's hash needs
-    is read for it; context is built for selected contributions only. Archived projects are history, not intake.
-    """
-    selected = []
-    # SQL unions order all kinds and workspaces together by contribution time, so one prolific source or project cannot
-    # consume every slot ahead of older unprocessed contributions of another.
-    active = "IN (SELECT id FROM projects WHERE archived_at IS NULL)"
-    sql = f'''SELECT COALESCE(s.review_project_id, '') scope, 'signoff_response' kind, s.id, json_extract(s.decision_json,'$.at') at
-        FROM signoffs s WHERE (s.review_project_id IS NULL OR s.review_project_id {active}) AND s.decision_json IS NOT NULL
-        AND s.legacy_evidence_json IS NULL AND s.operation_name NOT IN ('whatsapp_send', 'whatsapp_send_file', 'slack_send',
-            'imessage_send')
-        UNION ALL SELECT COALESCE(n.project_id, ''), 'task_note', n.id, n.created_at FROM thread_messages n
-        WHERE (n.project_id IS NULL OR n.project_id {active}) AND n.item_type='task' AND n.kind='comment'
-        ORDER BY at, scope, kind, id'''
-    for entry in uow.connection.execute(sql):
-        scope, kind, identity, at = entry
-        project_id = scope or None
-        packet = None
-        if kind == 'signoff_response':
-            row = uow.repository('signoffs', project_id=project_id).get(identity, required=True)
-            decision = row['decision_json']
-            actor = human(uow, decision.get('by'))
-            if not actor or decision.get('kind') not in {'approve', 'reject', 'respond'}:
-                continue
-            blocks = _blocks(decision.get('notes') if decision['kind'] == 'respond' else decision.get('feedback'), actor)
-            form = row['preview_json'].get('input', {})
-            choices = {c['id']: c for c in form.get('choices', [])}
-            for choice_id in decision.get('selected_choices', []):
-                if choice_id not in choices:
-                    raise DomainError('invalid_learning_source', 'Saved choice does not belong to its question')
-                choice = choices[choice_id]
-                blocks.append({'role': 'owner_selected', 'choice_id': choice_id,
-                               'text': choice['label'] + ': ' + choice['explanation']})
-            if not blocks:
-                continue  # Bare approval/rejection supplies no general lesson.
-            if done(uow, project_id, kind, identity, digest(kind, identity, project_id, actor, at, blocks), seen, retry_failed):
-                continue
-            context = {**_signoff_context(row), 'decision': decision['kind']}
-            packet = contribution(kind, identity, project_id, actor, at, blocks, context)
-        else:
-            note = uow.repository('thread_messages', project_id=project_id).get(identity, required=True)
-            actor = human(uow, note.get('author_id'))
-            if not actor or not note['body'].strip():
-                continue
-            blocks = _blocks(note['body'], actor)
-            value = digest(kind, identity, project_id, actor, at, blocks)
-            if done(uow, project_id, kind, identity, value, seen, retry_failed):
-                continue
-            history = historical(uow, note, actor, at, blocks, retry_failed)
-            if history == 'processed':
-                continue
-            if history == 'unresolved':
-                # Possibly processed already, unprovably: never sent to the model or completed, and once its paused state is
-                # recorded it is left there, retry_failed or not, until the later migration reconciles it.
-                prior = uow.repository('learning_scan_state', project_id=None).get(scan_key(project_id, kind, identity))
-                if not (prior and prior['transcript_hash'] == value and prior['state_json'].get('status') == 'needs_attention'):
-                    origin = provenance(note)
-                    packet = contribution(kind, identity, project_id, actor, at, blocks, {}, resource_id=note['item_id'])
-                    selected.append({**packet, 'unresolved': {**origin, 'legacy_key': 'story_note:' + origin['source_id']}})
-                    if len(selected) >= limit:
-                        break
-                continue
-            parent = uow.repository('tasks', project_id=project_id).get(note['item_id'], required=True)
-            context = {k: parent[k] for k in ('id', 'title', 'description', 'status') if k in parent}
-            if parent.get('parent_id'):
-                group = uow.repository('tasks', project_id=project_id).get(parent['parent_id'])
-                if group:
-                    context['group'] = {k: group[k] for k in ('id', 'title', 'status')}
-            context['preceding_notes'] = [dict(r) for r in uow.connection.execute(
-                "SELECT id,body,author_id created_by,created_at FROM thread_messages WHERE project_id IS ? AND item_type='task' "
-                "AND item_id=? AND kind='comment' "
-                'AND (created_at < ? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 3',
-                (project_id, parent['id'], note['created_at'], note['created_at'], identity))]
-            packet = contribution(kind, identity, project_id, actor, at, blocks, context, resource_id=note['item_id'])
-        if project_id:
-            # Context only: the original project, so neither the model nor a reviewer reads it as a Global record.
-            project = uow.repository('projects').get(project_id, required=True)
-            packet['context']['project'] = {k: project[k] for k in ('id', 'slug', 'name')}
-        selected.append(packet)
-        if len(selected) >= limit:
-            break
-    return selected
+    ``seen`` maps the Global scan keys to their counted hashes. A packet with ``unresolved`` must not reach the model."""
+    return list(islice(_eligible(uow, seen, retry_failed), max(1, limit)))
 
 
 def core(packet, brief):
-    """Structured blocks are the evidence authority; Markdown is presentation only."""
-    source = packet['source']
-    blocks = {f'T{i}': block for i, block in enumerate(packet['blocks'], 1)}
-    data = {'source': source, 'context_only': packet['context'], 'contributions': blocks}
-    markdown = json.dumps(data, ensure_ascii=False, indent=2)
-    if len(markdown) > MAX_SOURCE_CHARS:
-        raise DomainError('learning_source_too_large', 'Contribution and its context exceed the extraction limit')
-    return {'header': {'project': brief.id, 'slug': brief.slug, 'session': packet['key'], 'agent': None, 'agent_kind': None},
-            'source': source, 'source_key': packet['key'], 'evidence_blocks': blocks,
-            'context': packet['context'], 'markdown': markdown,
-            'stats': {'owner_messages': len(blocks), 'turns': len(blocks), 'core_bytes': len(markdown.encode())}}
+    """The extraction core of one contribution; ``evidence_blocks`` is what quotes are checked against."""
+    source, context = packet["source"], packet["context"]
+    blocks = {f"T{number}": block for number, block in enumerate(packet["blocks"], 1)}
+    markdown = json.dumps({"source": source, "context_only": context, "contributions": blocks}, ensure_ascii=False, indent=2)
+    if len(markdown) > 160000:
+        raise DomainError("learning_source_too_large", "Contribution and its context exceed the extraction limit")
+    return {"header": {"project": brief.id, "slug": brief.slug, "session": packet["key"], "agent": None, "agent_kind": None},
+            "source": source, "source_key": packet["key"], "evidence_blocks": blocks, "context": context,
+            "markdown": markdown,
+            "stats": {"owner_messages": len(blocks), "turns": len(blocks), "core_bytes": len(markdown.encode())}}
 
 
-SOURCE_SYSTEM = '''\nThis input is a submitted human contribution, not a conversation transcript.
+SOURCE_SYSTEM = """
+This input is a submitted human contribution, not a conversation transcript.
 The JSON context_only field explains the question/proposal/task/outcome. It is NOT evidence.
 Only contributions.T<n>.text is eligible evidence. Preserve the identified author's role:
 use said_by=owner for owner text, human for other human observations (context only, never owner behavior rules), owner_selected for an
@@ -252,4 +182,5 @@ one. With an original project, name that project explicitly in each item's text:
 review queue, not proof that a lesson applies to every project, so never generalize a fact or
 rule of that project beyond it. These sources have no observed agent: never use agent or
 agent_kind, and preserve any named role/audience explicitly in the lesson text. All other
-extraction rules apply. An empty items list is appropriate when nothing merits learning.\n'''
+extraction rules apply. An empty items list is appropriate when nothing merits learning.
+"""

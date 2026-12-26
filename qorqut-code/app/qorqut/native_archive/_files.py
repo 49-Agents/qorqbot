@@ -1,18 +1,4 @@
-"""Descriptor-relative archive files: a symlink is never followed, ancestors included.
-
-Adapted from the v2.2 donor ``app/qorqut_app/native/transcripts/_files.py`` at
-``qorqut-v2.2/qorqut-code`` commit df7daa7fddf387a7e91212f5ed831b32c0735f96 (exact
-descriptor-relative traversal from ``/`` that never follows a link, and regular-file checks).
-Differences: only the final
-component of the archive root may be created (its parent must already exist, so a mistaken
-root cannot fabricate a directory tree), writers publish immutable files with ``link`` instead
-of replacing, appends use positional writes, and the source is opened with a stable identity
-check. Nothing here caches a path or resolves one with ``realpath``.
-
-The folder, file and lock operations are the system layer's
-(``qorqut_system.private_files`` and ``qorqut_system.locks``); this module keeps the walk from ``/``
-and the archive's own shapes. Folders here are the opened folder numbers its caller keeps.
-"""
+"""Descriptor-relative archive files; a symlink is never followed, ancestors included."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -25,38 +11,40 @@ from uuid import uuid4
 
 from qorqut_system import locks, private_files
 
+from ._types import CaptureError
+
 FILE_READ = os.O_RDONLY | private_files.nonblocking_file_flag()
 TEMP_PREFIX = ".tmp-"
+SPECIAL = (errno.ELOOP, errno.ENXIO, errno.EISDIR)
+SOURCE_SPECIAL = "the transcript source is a symlink or special file"
 
 
 class UnsafePath(Exception):
-    """A symlink, special file or non-directory ancestor where a plain entry is required."""
-
-
-class LockTimeout(Exception):
     pass
 
 
-def _open_dir(name: str, parent, *, create: bool = False) -> private_files.Folder:
+@contextmanager
+def _refusing(message, codes=SPECIAL):
     try:
-        return private_files.open_child_folder(parent, name, create=create)
+        yield
     except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise UnsafePath(f"{name!r} is a symlink or not a directory") from error
+        if error.errno in codes:
+            raise UnsafePath(message) from error
         raise
 
 
-def open_directory_chain(path: str, *, create_last: bool = False):
-    """Open ``path`` one component at a time from its own root; create at most its final component."""
+def open_dir(parent, name, create=False):
+    with _refusing(f"{name!r} is a symlink or not a directory", (errno.ELOOP, errno.ENOTDIR)):
+        return private_files.open_child_folder(parent, name, create=create)
+
+
+def open_directory_chain(path, create_last=False):
+    """Only the final component may be created."""
     pure = PurePath(path)
-    parts = pure.parts
-    folder = private_files.open_folder(parts[0] if pure.is_absolute() else "/")
+    folder = private_files.open_folder(pure.parts[0] if pure.is_absolute() else "/")
     try:
-        for index, part in enumerate(parts[1:], 1):
-            if create_last and index == len(parts) - 1:
-                child = _open_dir(part, folder, create=True)
-            else:
-                child = _open_dir(part, folder)
+        for index, part in enumerate(pure.parts[1:], 2):
+            child = open_dir(folder, part, create_last and index == len(pure.parts))
             folder.close()
             folder = child
         return folder
@@ -65,11 +53,8 @@ def open_directory_chain(path: str, *, create_last: bool = False):
         raise
 
 
-def open_child_directory(parent, name: str, *, create: bool = False):
-    return _open_dir(name, parent, create=create)
-
-
-def _checked_regular(fd: int, name: str) -> os.stat_result:
+def _regular(fd, name):
+    """Closes ``fd`` when it refuses it."""
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
@@ -77,136 +62,113 @@ def _checked_regular(fd: int, name: str) -> os.stat_result:
     return info
 
 
-def open_regular(folder, name: str, flags: int = FILE_READ, mode: int = 0o600) -> int:
-    """Open an existing (or, with ``O_CREAT``, new) regular file; refuse symlinks and special files."""
-    try:
-        fd = private_files.open_entry(folder, name, flags, mode=mode)
-    except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENXIO, errno.EISDIR}:
-            raise UnsafePath(f"{name!r} is a symlink or special file") from error
-        raise
-    _checked_regular(fd, name)
+def open_regular(folder, name, flags=FILE_READ):
+    with _refusing(f"{name!r} is a symlink or special file"):
+        fd = private_files.open_entry(folder, name, flags, mode=0o600)
+    _regular(fd, name)
     return fd
 
 
-def read_small(folder, name: str, limit: int) -> bytes | None:
-    """Whole content of a small regular file, or None when absent."""
+@contextmanager
+def opened(folder, name):
+    fd = open_regular(folder, name)
     try:
-        fd = open_regular(folder, name)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_small(folder, name, limit):
+    try:
+        with opened(folder, name) as fd:
+            if os.fstat(fd).st_size > limit:
+                raise UnsafePath(f"{name!r} is larger than its bound")
+            return pread_full(fd, limit + 1, 0)
     except FileNotFoundError:
         return None
-    try:
-        if os.fstat(fd).st_size > limit:
-            raise UnsafePath(f"{name!r} is larger than its bound")
-        return pread_full(fd, limit + 1, 0)
-    finally:
-        os.close(fd)
 
 
-def file_size(folder, name: str) -> int:
+def file_size(folder, name):
     try:
-        fd = open_regular(folder, name)
+        with opened(folder, name) as fd:
+            return os.fstat(fd).st_size
     except FileNotFoundError:
         return 0
-    try:
-        return os.fstat(fd).st_size
-    finally:
-        os.close(fd)
 
 
 def pread_full(fd: int, size: int, offset: int) -> bytes:
-    """Up to ``size`` bytes at ``offset`` (short only at end of file)."""
+    """Short only at end of file."""
     chunks = []
-    remaining = size
-    while remaining > 0:
-        data = private_files.read_at(fd, remaining, offset)
-        if not data:
-            break
+    while size > 0 and (data := private_files.read_at(fd, size, offset)):
         chunks.append(data)
         offset += len(data)
-        remaining -= len(data)
+        size -= len(data)
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
-def pwrite_full(fd: int, data: bytes | memoryview, offset: int) -> None:
+def pwrite_full(fd, data, offset):
     view = memoryview(data)
     while view:
         written = private_files.write_at(fd, view, offset)
-        view = view[written:]
-        offset += written
+        view, offset = view[written:], offset + written
 
 
-def fsync_directory(fd: int) -> None:
-    private_files.sync_folder(fd)
+def unlink_quietly(folder, name):
+    private_files.remove_entry(folder, name, missing_ok=True)
 
 
-def stage_temporary(folder, content: bytes) -> str:
-    """Write ``content`` to a private, fsynced temporary file; the caller publishes or discards it."""
+def remove_files(folder, prefix=""):
+    for name in private_files.list_entries(folder):
+        if name.startswith(prefix):
+            unlink_quietly(folder, name)
+
+
+def stage_temporary(folder, content):
     name = TEMP_PREFIX + uuid4().hex
     fd = private_files.open_entry(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode=0o600)
     try:
-        pwrite_full(fd, content, 0)
-        os.fsync(fd)
+        try:
+            pwrite_full(fd, content, 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     except BaseException:
-        os.close(fd)
         unlink_quietly(folder, name)
         raise
-    os.close(fd)
     return name
 
 
-def publish_immutable(source, temporary: str, target, name: str) -> None:
-    """Make ``temporary`` visible as ``name`` unless ``name`` exists; the temporary is always removed."""
+def publish_immutable(source, temporary, target, name):
+    """Fails when ``name`` exists; the temporary is removed either way."""
     try:
         private_files.link_entry(source, temporary, name, target_folder=target)
     finally:
         unlink_quietly(source, temporary)
-    fsync_directory(target)
+    private_files.sync_folder(target)
 
 
-def replace_atomic(folder, temporary: str, name: str) -> None:
+def replace_atomic(folder, temporary, name):
     private_files.rename_entry(folder, temporary, name)
-    fsync_directory(folder)
-
-
-def unlink_quietly(folder, name: str) -> None:
-    private_files.remove_entry(folder, name, missing_ok=True)
-
-
-def remove_temporaries(folder) -> None:
-    for name in private_files.list_entries(folder):
-        if name.startswith(TEMP_PREFIX):
-            unlink_quietly(folder, name)
-
-
-def remove_all_files(folder) -> None:
-    for name in private_files.list_entries(folder):
-        unlink_quietly(folder, name)
+    private_files.sync_folder(folder)
 
 
 @contextmanager
-def exclusive_lock(folder, name: str, timeout: float):
-    """Process-safe advisory lock on ``name`` (flock on its own open description, so threads exclude too)."""
-    try:
+def exclusive_lock(folder, name, timeout):
+    with _refusing(f"{name!r} is a symlink or special file"):
         handle = locks.open_lock(folder, name, create=True)
-    except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENXIO, errno.EISDIR}:
-            raise UnsafePath(f"{name!r} is a symlink or special file") from error
-        raise
-    if not stat.S_ISREG(os.fstat(handle.descriptor).st_mode):
-        handle.close()
-        raise UnsafePath(f"{name!r} is not a regular file")
     try:
+        if not stat.S_ISREG(os.fstat(handle.descriptor).st_mode):
+            raise UnsafePath(f"{name!r} is not a regular file")
         deadline = time.monotonic() + timeout
         while True:
             try:
                 handle.acquire(exclusive=True, wait=False)
                 break
             except OSError as error:
-                if error.errno not in {errno.EAGAIN, errno.EACCES}:
+                if error.errno not in (errno.EAGAIN, errno.EACCES):
                     raise
                 if time.monotonic() >= deadline:
-                    raise LockTimeout(name) from None
+                    raise CaptureError("archive_busy", "Another capture holds this archive", retryable=True) from None
                 time.sleep(0.005)
         yield
     finally:
@@ -214,49 +176,36 @@ def exclusive_lock(folder, name: str, timeout: float):
 
 
 class Source:
-    """An opened transcript source: a regular file reached without following any symlink.
+    """A transcript source; its parent stays open so that the name can be checked again after reading."""
 
-    The parent folder stays open so the same name can be checked again after reading to prove the
-    path still names the file that was read.
-    """
-
-    def __init__(self, parent, name: str, fd: int):
-        self.parent, self.name, self.fd = parent, name, fd
-
-    @classmethod
-    def open(cls, path: str) -> "Source":
+    def __init__(self, path):
         pure = PurePath(path)
-        parent = open_directory_chain(str(pure.parent))
+        self.name = pure.name
+        self.parent = open_directory_chain(str(pure.parent))
         try:
-            info = private_files.stat_entry(parent, pure.name)
+            info = private_files.stat_entry(self.parent, self.name)
             if not stat.S_ISREG(info.st_mode):
-                raise UnsafePath("the transcript source is a symlink or special file")
-            try:
-                fd = private_files.open_entry(parent, pure.name, FILE_READ)
-            except OSError as error:
-                if error.errno in {errno.ELOOP, errno.ENXIO}:
-                    raise UnsafePath("the transcript source is a symlink or special file") from error
-                raise
-            opened = _checked_regular(fd, pure.name)
-            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                os.close(fd)
+                raise UnsafePath(SOURCE_SPECIAL)
+            with _refusing(SOURCE_SPECIAL, (errno.ELOOP, errno.ENXIO)):
+                self.fd = private_files.open_entry(self.parent, self.name, FILE_READ)
+            current = _regular(self.fd, self.name)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                os.close(self.fd)
                 raise UnsafePath("the transcript source changed while it was opened")
         except BaseException:
-            parent.close()
+            self.parent.close()
             raise
-        return cls(parent, pure.name, fd)
 
-    def stat(self) -> os.stat_result:
+    def stat(self):
         return os.fstat(self.fd)
 
-    def path_identity(self) -> tuple[int, int] | None:
-        """Identity of what the source *name* refers to now (None when it vanished or is not plain)."""
+    def path_identity(self):
         try:
             info = private_files.stat_entry(self.parent, self.name)
         except FileNotFoundError:
             return None
         return (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else None
 
-    def close(self) -> None:
+    def close(self):
         os.close(self.fd)
         self.parent.close()

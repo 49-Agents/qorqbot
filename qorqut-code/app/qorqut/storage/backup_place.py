@@ -1,7 +1,3 @@
-"""Where the backups of the nightly kind go: ``config/backup.json``, or the place inside the installation.
-
-The file has one field, ``{"folder": "/media/disk/qorqbot-backups"}``. It is read at the start of the service. Whether its
-folder is there and holds only backups is looked at before each backup. Nothing here makes or changes a folder."""
 import json
 import os
 from pathlib import Path
@@ -24,87 +20,92 @@ def _refused(message):
     return DomainError("invalid_configuration", message, details={"owner_message": message})
 
 
-def configured(paths):
-    """The folder that the file names, with its links resolved, or ``None`` without a file."""
+def _resolved(path):
+    return Path(os.path.realpath(path))
+
+
+def _configured(paths):
+    """``None`` without a file."""
     try:
-        with (paths.instance_root / FILE).open("rb") as source:
+        with open(paths.instance_root / FILE, "rb") as source:
             value = json.loads(source.read(16 * 1024))
-        if set(value) != {"folder"} or not Path(value["folder"]).is_absolute():
-            raise ValueError
-        folder, operations = (Path(os.path.realpath(path)) for path in (value["folder"], paths.operations))
-        if folder.is_relative_to(operations) and folder != operations / ".runtime/backups":
+        named, operations = Path(value["folder"]), _resolved(paths.operations)
+        folder = _resolved(named)
+        inside = folder.is_relative_to(operations) and folder != operations / ".runtime/backups"
+        if len(value) > 1 or inside or not named.is_absolute():
             raise ValueError
         return folder
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, KeyError) as error:
         raise _refused(WRONG) from error
 
 
-def holds_only_backups(folder):
-    """Refuse a folder with anything else in it: it is made private, and nothing of the owner's may be mixed with backups."""
+def _only_backups(folder):
     for entry in os.scandir(folder):
-        if entry.name.startswith(".incomplete-") or entry.name == ".DS_Store":      # macOS writes that one into any folder it shows
+        if entry.name.startswith(".incomplete-") or entry.name == ".DS_Store":  # macOS writes that one into any folder
             continue
         try:
-            backup = str(UUID(entry.name)) == entry.name and entry.is_dir(follow_symlinks=False)
+            if str(UUID(entry.name)) == entry.name and entry.is_dir(follow_symlinks=False):
+                continue
         except ValueError:
-            backup = False
-        if not backup:
-            raise _refused(ONLY_BACKUPS)
+            pass
+        raise _refused(ONLY_BACKUPS)
 
 
-def check(folder):
-    """Whether a configured ``folder`` can take tonight's backup. It is never made here: the copy could land on another disk."""
+def _check(folder):
+    """The folder is never made: with its disk away, the backup would land on another one."""
     try:
-        if folder.is_dir():
-            return holds_only_backups(folder)
-    except OSError:     # a disk that does not answer, or a folder that cannot be read
-        pass
-    raise _refused(NOT_THERE)
+        there = folder.is_dir()
+        if there:
+            _only_backups(folder)
+    except OSError:
+        there = False
+    if not there:
+        raise _refused(NOT_THERE)
 
 
 def for_nightly(paths):
-    """The folder for the nightly job, ``None`` for the place inside, and the look at it before each backup. A wrong file
-    stops no start: every backup is then refused with the reason, and none goes to another place."""
+    """A wrong file stops no start: ``check`` raises its error. The folder is ``None`` for the place inside."""
+    folder = problem = None
     try:
-        folder = configured(paths)
+        folder = _configured(paths)
     except DomainError as error:
-        wrong = error
+        problem = error
 
-        def look():
-            raise wrong
-        return None, look
-    return folder, lambda: None if folder is None else check(folder)
+    def check():
+        if problem:
+            raise problem
+        if folder:
+            _check(folder)
+    return folder, check
 
 
-def home(paths):
-    """The whole Qorqbot folder: the package that holds this installation, or the installation's own folder."""
-    root = Path(os.path.realpath(paths.instance_root))
+def _home(paths):
+    """The package around the installation, where there is one."""
+    root = _resolved(paths.instance_root)
     return root.parent if (root.parent / "qorqbot").is_file() and (root.parent / "runtime").is_dir() else root
 
 
 def chosen(paths, folder):
-    """The folder of ``backup --to``, with its links resolved. Nothing is made or changed yet."""
-    folder = Path(os.path.realpath(folder))
-    if folder.is_relative_to(home(paths)):
+    folder = _resolved(folder)
+    if folder.is_relative_to(_home(paths)):
         raise _refused(INSIDE)
     if not folder.parent.is_dir():
         raise _refused(f"The folder above {folder} is not there. Is the disk connected?")
-    if folder.exists():
-        if not folder.is_dir():
-            raise _refused(ONLY_BACKUPS)
-        holds_only_backups(folder)
+    if folder.is_dir():
+        _only_backups(folder)
+    elif folder.exists():
+        raise _refused(ONLY_BACKUPS)
     return folder
 
 
 def told(paths):
-    """What the owner is told about the place of the nightly backups, or ``None`` when they go to a folder outside."""
+    """``None`` when the place is a good one outside."""
     try:
-        folder = configured(paths)
-        if folder is None or folder.is_relative_to(home(paths)):
+        folder = _configured(paths)
+        if folder is None or folder.is_relative_to(_home(paths)):
             return KEPT_INSIDE
-        check(folder)
+        _check(folder)
     except DomainError as error:
         return error.message
-    return None

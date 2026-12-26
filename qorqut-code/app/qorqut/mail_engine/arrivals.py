@@ -1,31 +1,3 @@
-"""Service ``mail_arrivals``: one inbox note, at most every 10 minutes, for the configured Ordubashy when new mail arrives.
-
-Every 60 seconds each arrival source (the built-in email engine, always, and any ``Extension.mail_arrival_sources`` of the
-selection) is looked at. The cursors, and the time of the last note, live in
-``<instance>/private/extensions/mail/arrival-cursors.json`` (a cursor is a count and a random epoch word, not a secret). A source
-seen for the first time starts at its ``latest`` and notes nothing, and so does a source whose numbering went back (a new engine
-database, which also gets a new epoch): only mail that arrives while Qorqbot is looking is ever noted.
-
-The owner's rule is at most ONE note to Ordubashy per 10 minutes in total, across all sources and mailboxes. When the last note
-was written 600 seconds ago or more (or none was ever written) the sources are asked for all mail after their cursors and, if
-there is any, ONE merged event is written through the core ``emit_event`` (as a due reminder is): ``source_type="mail_arrivals"``,
-``event_type="new_mail"``, the summary "N new mails" and, in the inbox item's ``mail`` field, one entry per mailbox with its
-count and who each mail is from and its subject (20 entries in all at most, then how many more). Never a body. Until the 10
-minutes are up nothing is read and no cursor moves: the mail keeps collecting at its source and goes into the next note.
-
-The event is written first and the cursors and the note time second, in one write of the one file, so a crash between them
-repeats a note at worst: the event's ``source_id`` names the exact ranges of mail within each cursor's epoch, and an event that
-already exists for them is not written twice (the next pass only records that it was written). A new epoch never collides with
-an older source's numbers.
-
-Each pass also looks at the built-in engine's own word for its accounts. When an account's saved access begins or ceases to be
-refused, the extensions that list mail accounts report their status anew, so their cards say it without anybody asking.
-
-``source_handler`` is the SourceHandler of ``mail_arrivals``: only the configured, active, Global, non-delegated Ordubashy
-sees these events, in no project and for nobody else. What the nudge backend does with an event of a source it has no rule for
-(it waits while Ordubashy is on a Todo focus) is left as it is.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -34,7 +6,7 @@ import logging
 import secrets
 import threading
 import time
-from pathlib import Path
+from types import SimpleNamespace
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.discussion import emit_event
@@ -44,45 +16,24 @@ from .client import engine_directory
 
 LOGGER = logging.getLogger(__name__)
 
-SOURCE_TYPE = "mail_arrivals"
-EVENT_TYPE = "new_mail"
-BUILT_IN = "mail_engine"
-REFUSED = "reconnect_required"          # the engine's state of an account whose saved access the provider refuses
+SOURCE_TYPE, EVENT_TYPE = "mail_arrivals", "new_mail"
+REFUSED = "reconnect_required"  # the engine's state of an account whose saved access the provider refuses
 CURSOR_FILE = "arrival-cursors.json"
-INTERVAL_SECONDS = 60.0
-FIRST_PASS_SECONDS = 10.0
-NOTE_SPACING_SECONDS = 600.0
-PAGE = 200
-PAGES_PER_PASS = 50
-LIST_LIMIT = 20
-SENDER_LIMIT, SUBJECT_LIMIT, ADDRESS_LIMIT = 120, 200, 120
+INTERVAL_SECONDS, FIRST_PASS_SECONDS, NOTE_SPACING_SECONDS = 60.0, 10.0, 600.0
+PAGE, PAGES_PER_PASS, LIST_LIMIT = 200, 50, 20
 
 
-def _plain(value, limit) -> str:
-    """One short line of printable text: whitespace and control characters collapsed, cut to ``limit``."""
-    text = "".join(" " if not character.isprintable() else character for character in str(value or ""))
+def _plain(value, limit):
+    text = "".join(char if char.isprintable() else " " for char in str(value or ""))
     return " ".join(text.split())[:limit]
 
 
-def _epoch() -> str:
-    """A new random word for a cursor that starts (again): the numbers of one engine database never meet those of another."""
-    return secrets.token_hex(4)
-
-
-class BuiltInSource:
-    """The built-in engine as an arrival source."""
-
-    name = BUILT_IN
-
-    def __init__(self, engine):
-        self.engine = engine
-
-    def arrivals(self, after, limit):
-        return self.engine.arrivals(after, limit)
+def _cursor(seq):
+    # A new random epoch keeps this numbering apart from any earlier one of the same source.
+    return {"seq": seq, "epoch": secrets.token_hex(4)}
 
 
 def source_handler():
-    """``SourceHandler("mail_arrivals")``: visible to the configured Ordubashy only; ``mail`` shows the list."""
     from qorqut.extensions import SourceHandler
     from qorqut.management.identity import configured_ordubashy
 
@@ -101,10 +52,8 @@ def source_handler():
 
 
 class Arrivals:
-    """``Arrivals(runtime, *, engine=None, sources=None, interval=60.0, spacing=600.0, clock=time.time)``: ``runtime.database``,
-    ``runtime.paths`` and ``runtime.selection``. ``engine`` is the ``client.Engine`` of the built-in source; ``sources``
-    replaces the whole list of sources (tests); ``spacing`` is the least time between two notes; ``clock`` is wall-clock seconds
-    (the time of the last note is kept across restarts)."""
+    """At most one note per ``spacing`` seconds for all sources together; ``clock`` is wall-clock seconds, kept
+    across restarts. ``sources`` replaces the whole list of sources."""
 
     def __init__(self, runtime, *, engine=None, sources=None, interval=INTERVAL_SECONDS, first_pass=FIRST_PASS_SECONDS,
                  spacing=NOTE_SPACING_SECONDS, clock=time.time):
@@ -118,17 +67,15 @@ class Arrivals:
         self.problems = {}
         self.refused = None                             # the engine's refused accounts at the last look; None before the first
 
-    # -- the service -----------------------------------------------------------------------------------------------
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
     def start(self):
         with self.guard:
-            if self.running():
-                return
-            self.stopping.clear()
-            self.thread = threading.Thread(target=self._run, name="mail-arrivals", daemon=True)
-            self.thread.start()
+            if not self.running():
+                self.stopping.clear()
+                self.thread = threading.Thread(target=self._run, name="mail-arrivals", daemon=True)
+                self.thread.start()
 
     def stop(self, timeout=5):
         self.stopping.set()
@@ -145,7 +92,7 @@ class Arrivals:
             wait = self.interval
             try:
                 self.run_once()
-            except Exception as problem:  # noqa: BLE001 - a failed pass never ends the loop
+            except Exception as problem:
                 LOGGER.warning("A mail arrivals pass failed (%s)", type(problem).__name__)
             try:
                 self.look_at_accounts()
@@ -170,145 +117,121 @@ class Arrivals:
                 setups.kept(extension.id)
         self.refused = refused
 
-    # -- one pass --------------------------------------------------------------------------------------------------
     def sources(self):
         if self._sources is not None:
             return tuple(self._sources)
-        built_in = (BuiltInSource(self.engine),) if self.engine is not None else ()
+        built_in = [] if self.engine is None else [SimpleNamespace(name="mail_engine", arrivals=self.engine.arrivals)]
         return (*built_in, *getattr(self.runtime.selection, "mail_arrival_sources", ()))
 
     def run_once(self) -> int:
-        """One pass over every source; returns how many inbox events were written (0 or 1). One source failing never stops
-        the others, and mail that could not be read this time is read at the next note."""
         state, now = self._load(), self.clock()
-        due = self._due(state, now)
-        changed, found = False, []
+        cursors, last = state["cursors"], state["last_note_at"]
+        due = last is None or not 0 <= now - last < self.spacing  # a note from the future: the clock was set back
+        before, found, outcome = dict(cursors), [], None
         for source in self.sources():
             try:
-                collected = self._collect(source, state, due)
-                self.problems.pop(source.name, None)
-            except Exception as problem:  # noqa: BLE001 - quiet about a source that is down; say it once per kind of failure
+                batch = self._collect(source, cursors, due)
+            except Exception as problem:
                 kind = getattr(problem, "code", type(problem).__name__)
                 if self.problems.get(source.name) != kind:
                     self.problems[source.name] = kind
                     LOGGER.warning("Mail arrivals source %s is not answering (%s)", source.name, kind)
                 continue
-            changed = changed or collected["changed"]
-            if collected["items"]:
-                found.append(collected)
-        written = 0
+            self.problems.pop(source.name, None)
+            if batch:
+                found.append(batch)
         if found:
+            # The event first, cursors and note time second: a crash in between repeats a note at worst.
             outcome = self._write(found)
-            written = 1 if outcome == "written" else 0
-            for collected in found:                     # the event first, the cursors and the note time second
-                state["cursors"][collected["source"]] = {"seq": collected["seq"], "epoch": collected["epoch"]}
+            cursors.update({batch["source"]: {"seq": batch["seq"], "epoch": batch["epoch"]} for batch in found})
             if outcome != "nobody":
                 state["last_note_at"] = now
-            changed = True
-        if changed:
+        if found or cursors != before:
             self._save(state)
-        return written
+        return int(outcome == "written")
 
-    def _due(self, state, now) -> bool:
-        """Whether a note may be written now: none was written yet, the last one is ``spacing`` seconds old or more, or the
-        recorded time is in the future (the clock was set back, so the record cannot be trusted)."""
-        last = state["last_note_at"]
-        return last is None or now - last >= self.spacing or now < last
-
-    def _collect(self, source, state, due) -> dict:
-        """What one source has after its cursor, when a note may be written now. ``changed``: the cursors moved without a note
-        (a source seen first, one whose numbering went back, or one whose mail was all pruned) and are to be saved."""
-        name, cursors = source.name, state["cursors"]
-        result = {"source": name, "items": [], "seq": None, "epoch": None, "changed": False}
-        entry = cursors.get(name)
-        if entry is None:
-            # Always at once, even before a note may be written: mail from now on must not fall below the cursor.
+    def _collect(self, source, cursors, due):
+        name = source.name
+        if name not in cursors:
+            # Even when no note is due, so that mail from now on is not skipped.
             latest = source.arrivals(0, 1)["latest"]
             if latest is not None:
-                cursors[name] = {"seq": latest, "epoch": _epoch()}
-                result["changed"] = True
-            return result
+                cursors[name] = _cursor(latest)
+            return None
         if not due:
-            return result
-        after, epoch = entry["seq"], entry["epoch"]
+            return None
+        after, epoch = cursors[name]["seq"], cursors[name]["epoch"]
         reached, items = after, []
         for _ in range(PAGES_PER_PASS):
             page = source.arrivals(reached, PAGE)
             latest = page["latest"]
             if latest is None:
-                return result                          # not supported, or nothing to say: keep the cursor
+                return None
             if latest < after:
-                # The source's numbering went back (its database was made again): start from where it is now.
-                cursors[name] = {"seq": latest, "epoch": _epoch()}
-                result["changed"] = True
-                return result
-            fresh = [item for item in page["items"] if isinstance(item, dict) and type(item.get("seq")) is int and item["seq"] > reached]
-            items.extend(fresh)
+                cursors[name] = _cursor(latest)
+                return None
+            fresh = [item for item in page["items"]
+                     if isinstance(item, dict) and type(item.get("seq")) is int and item["seq"] > reached]
+            items += fresh
             reached = max([reached, *(item["seq"] for item in fresh)])
             if len(page["items"]) < PAGE:
-                reached = max(reached, latest)         # nothing is left after this page: mail pruned in between is passed over
+                reached = max(reached, latest)  # mail pruned in between is passed over
                 break
         if items:
-            result.update(items=items, seq=reached, epoch=epoch)
-        elif reached > after:
+            return {"source": name, "items": items, "seq": reached, "epoch": epoch}
+        if reached > after:
             cursors[name] = {"seq": reached, "epoch": epoch}
-            result["changed"] = True
-        return result
+        return None
 
-    # -- the note --------------------------------------------------------------------------------------------------
     def _write(self, found) -> str:
-        """Write the ONE event for all collected mail. ``"written"``; ``"exists"`` when this exact mail was already noted before a
-        crash; ``"nobody"`` when there is no configured Ordubashy to tell (the mail is then passed over)."""
-        mailboxes, total, shown = [], 0, 0
-        for collected in found:
+        """``"written"``, ``"exists"`` (noted before a crash) or ``"nobody"`` (no Ordubashy: the mail is passed over)."""
+        mailboxes, shown = [], 0
+        for batch in found:
             groups = {}
-            for item in collected["items"]:
+            for item in batch["items"]:
                 groups.setdefault(str(item.get("account_id") or ""), []).append(item)
             for items in groups.values():
-                # Mailbox after mailbox, each with its own count; 20 lines in all, then "and M more".
-                lines = [{"sender": _plain(item.get("sender"), SENDER_LIMIT), "subject": _plain(item.get("subject"), SUBJECT_LIMIT)}
+                lines = [{"sender": _plain(item.get("sender"), 120), "subject": _plain(item.get("subject"), 200)}
                          for item in items[:LIST_LIMIT - shown]]
-                mailboxes.append({"address": _plain(items[0].get("address"), ADDRESS_LIMIT), "count": len(items), "messages": lines})
-                total, shown = total + len(items), shown + len(lines)
+                shown += len(lines)
+                mailboxes.append({"address": _plain(items[0].get("address"), 120), "count": len(items),
+                                  "messages": lines})
+        total = sum(box["count"] for box in mailboxes)
         mail = {"count": total, "mailboxes": mailboxes, "shown": shown, "more": total - shown}
-        if mail["more"]:
-            mail["and_more"] = f"and {mail['more']} more"
-        ranges = "|".join(f"{c['source']}:{c['epoch']}:{min(i['seq'] for i in c['items'])}-{c['seq']}" for c in found)
+        if total > shown:
+            mail["and_more"] = f"and {total - shown} more"
+        ranges = "|".join(f"{b['source']}:{b['epoch']}:{min(i['seq'] for i in b['items'])}-{b['seq']}" for b in found)
         source_id = "m" + hashlib.sha256(ranges.encode()).hexdigest()[:32]
-        summary = f"{total} new {'mail' if total == 1 else 'mails'}"
         with self.runtime.database.transaction(operation="mail_arrivals.write") as uow:
             from qorqut.management.identity import configured_ordubashy
+
             agent_id = configured_ordubashy(uow)
             if agent_id is None:
                 return "nobody"
             if uow.connection.execute("SELECT 1 FROM inbox_events WHERE source_type=? AND source_id=? LIMIT 1",
                                       (SOURCE_TYPE, source_id)).fetchone():
                 return "exists"
-            made = emit_event(uow, project_id=None, source_type=SOURCE_TYPE, source_id=source_id, source_revision=1, actor_id=None,
-                              event_type=EVENT_TYPE, summary=summary, required=[agent_id], visibility={"mail": mail})
-            return "written" if made is not None else "nobody"
+            made = emit_event(uow, project_id=None, source_type=SOURCE_TYPE, source_id=source_id, source_revision=1,
+                              actor_id=None, event_type=EVENT_TYPE,
+                              summary=f"{total} new {'mail' if total == 1 else 'mails'}",
+                              required=[agent_id], visibility={"mail": mail})
+            return "nobody" if made is None else "written"
 
-    # -- the cursors and the note time -----------------------------------------------------------------------------
-    def _path(self) -> Path:
-        return engine_directory(self.runtime.paths)
-
-    def _load(self) -> dict:
-        """``{"cursors": {source name: {"seq": count, "epoch": word}}, "last_note_at": seconds or None}``. A missing, damaged or
-        unreadable file is no cursors at all: every source then starts at its latest and notes nothing, which is the safe way to
-        lose a cursor (and the next mail is noted at once, as the first one is)."""
+    def _load(self):
+        """``{"cursors": {source: {"seq", "epoch"}}, "last_note_at": seconds | None}``; an unusable file is empty."""
         try:
-            raw = files.read_private(self._path() / CURSOR_FILE, max_bytes=65536)
+            raw = files.read_private(engine_directory(self.runtime.paths) / CURSOR_FILE, max_bytes=65536)
             data = json.loads(raw) if raw else {}
         except (DomainError, ValueError, UnicodeError):
             data = {}
         data = data if isinstance(data, dict) else {}
-        cursors = data.get("cursors") if isinstance(data.get("cursors"), dict) else {}
-        last = data.get("last_note_at")
-        return {"cursors": {name: {"seq": value["seq"], "epoch": value["epoch"]} for name, value in cursors.items()
-                            if isinstance(name, str) and isinstance(value, dict) and type(value.get("seq")) is int and value["seq"] >= 0
-                            and isinstance(value.get("epoch"), str) and value["epoch"].isalnum() and len(value["epoch"]) <= 32},
-                "last_note_at": float(last) if type(last) in (int, float) and last >= 0 else None}
+        saved, last, cursors = data.get("cursors"), data.get("last_note_at"), {}
+        for name, value in (saved.items() if isinstance(saved, dict) else ()):
+            seq, epoch = (value.get("seq"), value.get("epoch")) if isinstance(value, dict) else (None, None)
+            if type(seq) is int and seq >= 0 and isinstance(epoch, str) and epoch.isalnum() and len(epoch) <= 32:
+                cursors[name] = {"seq": seq, "epoch": epoch}
+        return {"cursors": cursors, "last_note_at": float(last) if type(last) in (int, float) and last >= 0 else None}
 
     def _save(self, state):
-        directory = files.private_directory(self._path())
-        files.write_private(directory, CURSOR_FILE, json.dumps({"version": 3, **state}, sort_keys=True).encode())
+        directory = files.private_directory(engine_directory(self.runtime.paths))
+        files.write_private(directory, CURSOR_FILE, files.encoded({"version": 3, **state}))

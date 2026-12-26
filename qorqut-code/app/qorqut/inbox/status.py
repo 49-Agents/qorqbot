@@ -1,12 +1,3 @@
-"""The ``status`` counts of ``inbox_list``: whether anything is new, needs the owner, is unaccounted for, was
-not told to him, or is work of his that nothing will bring up again.
-
-Every caller gets ``new``. The other counts are about the owner's input, so only the current Ordubashy gets them. Counting
-reads stored states and times, never the text of a message, and it changes nothing. The oldest few ``untold`` and
-``idle_work`` items are named by the agent's own clause label or the Task title.
-"""
-from __future__ import annotations
-
 import json
 from types import SimpleNamespace
 
@@ -23,15 +14,14 @@ from qorqut.watcher.stalled import Stalled
 
 BLANK_HANDLER = "blank-ack-v1"
 CHANNELS = {"owner_chat": "chat", "owner_thread": "thread", "owner_note": "note"}
-# How many of the oldest untold and idle items the status names, and how long a name may be.
-SHOWN = 5
+SHOWN = 5  # how many of the oldest untold and idle items are named
 TITLE_MAX = 80
-# The ``source_ref`` forms of an outcome the owner asked for: what a message or card of his was recorded as.
+# ``source_ref`` prefixes of an outcome the owner asked for.
 OWNER_SOURCES = ("owner-chat", "owner-note", "owner-thread", "signoff-submission", "signoff")
 
 
 def counts(service, ctx, uow, last_read):
-    """The counts for this caller. ``last_read`` is when its last list read began, or ``None`` before the first one."""
+    """``last_read`` is when the caller's last list read began, or None before the first one."""
     found = {"new": new(service, ctx, uow, last_read)}
     if intake.keeps_ledger(ctx, uow):
         start = started_at(uow)
@@ -46,21 +36,26 @@ def counts(service, ctx, uow, last_read):
     return found
 
 
+def _visible(service, ctx, rows, uow):
+    return sum(bool(service.event_visible(ctx, row, uow)) for row in rows)
+
+
+def _owner_inputs(service):
+    return OwnerInputs(SimpleNamespace(application=service.app, private_conversations=service.app.private_conversations))
+
+
 def new(service, ctx, uow, last_read):
-    """What came in since then and is still to be handled: inbox events, and the owner's messages in the caller's own chat. A
-    chat message counts from when the server indexed it, which is after it was written."""
+    """Unhandled events and own-chat owner messages since then (a chat message counts from its indexing)."""
     rows = uow.connection.execute(
         "SELECT e.* FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id WHERE d.agent_id=? AND e.created_at>=? "
         "AND (d.acknowledged_at IS NULL OR EXISTS (SELECT 1 FROM signoff_submission_state s WHERE s.event_id=e.id "
         "AND s.status<>'handled'))", (ctx.principal_id, last_read or "")).fetchall()
     chat = uow.connection.execute("SELECT count(*) FROM native_owner_turns WHERE agent_id=? AND redacted=0 AND indexed_at>=?",
                                   (ctx.principal_id, last_read or started_at(uow))).fetchone()[0]
-    return chat + sum(bool(service.event_visible(ctx, row, uow)) for row in rows)
+    return chat + _visible(service, ctx, rows, uow)
 
 
 def needs_owner(app, uow):
-    """The owner's pending decisions and questions, and the blockers on open Tasks whose next actor is the owner. Something
-    that only asks to be read and acknowledged is neither."""
     owner = installation_owner(uow)
     if owner is None:
         return 0
@@ -72,15 +67,12 @@ def needs_owner(app, uow):
 
 
 def unaccounted(service, ctx, uow, start):
-    """The owner's messages that reached Ordubashy at or after ``start`` and are not handled: every ask validly recorded and
-    the set declared complete. A message that cannot be read now is left out."""
     rows = uow.connection.execute(
         "SELECT e.* FROM signoff_submissions p JOIN signoff_submission_state s ON s.submission_id=p.id "
         "JOIN inbox_events e ON e.id=s.event_id JOIN inbox_deliveries d ON d.event_id=e.id "
         "WHERE d.agent_id=? AND p.created_at>=? AND s.status<>'handled'", (ctx.principal_id, start)).fetchall()
-    total = sum(bool(service.event_visible(ctx, row, uow)) for row in rows)
-    reading = OwnerInputs(SimpleNamespace(application=service.app, private_conversations=service.app.private_conversations)).caller(
-        ctx, uow)
+    total = _visible(service, ctx, rows, uow)
+    reading = _owner_inputs(service).caller(ctx, uow)
     for kind, channel in CHANNELS.items():
         rows = uow.connection.execute(
             f"SELECT r.* FROM ({ROWS[channel]}) r WHERE r.at>=:start AND NOT EXISTS (SELECT 1 FROM intake_ledger l "
@@ -96,7 +88,6 @@ def unaccounted(service, ctx, uow, start):
 
 
 def reached(uow, ctx, notes):
-    """Those of the notes that are Ordubashy's to record by themselves: an event brought them, and no submission carries them."""
     events = intake.message_events(uow, notes)
     listed = json.dumps([event for found in events.values() for event in found])
     brought, carried = ({row[0] for row in uow.connection.execute(query, values)} for query, values in (
@@ -107,7 +98,6 @@ def reached(uow, ctx, notes):
 
 
 def needs_attention(uow, ctx):
-    """The inputs with an item refused three times and not corrected, or with a reopened ask."""
     submissions = uow.connection.execute(
         "SELECT s.submission_id FROM signoff_submission_state s JOIN inbox_deliveries d ON d.event_id=s.event_id "
         "WHERE d.agent_id=? AND s.status<>'handled'", (ctx.principal_id,)).fetchall()
@@ -119,8 +109,6 @@ def needs_attention(uow, ctx):
 
 
 def untold(service, ctx, uow):
-    """The results and blockers the owner was not told of, oldest message first, each as ``inbox_resolve`` takes it with
-    ``source``: ``{kind, id, clause, title}``. A record that cannot be read now is left out."""
     owed = ("EXISTS (SELECT 1 FROM json_each({0}.dispositions_json) d WHERE json_type(d.value,'$.told')='null' "
             "OR json_type(d.value,'$.told.unlinked') IS NOT NULL)")
     rows = uow.connection.execute(
@@ -133,7 +121,7 @@ def untold(service, ctx, uow):
     found = []
     if not rows:
         return found
-    owner_inputs = OwnerInputs(SimpleNamespace(application=service.app, private_conversations=service.app.private_conversations))
+    owner_inputs = _owner_inputs(service)
     for row in rows:
         source = (row["kind"], row["id"])
         if row["event"] is None:
@@ -155,9 +143,7 @@ def untold(service, ctx, uow):
 
 
 def idle_work(service, ctx, uow, start):
-    """How many open Tasks the owner asked for since ``start`` nothing will bring up again, and the oldest few as
-    ``{id, title}``. No live session works on them, a check of theirs has passed or neither a check nor a
-    reminder is to come, and they wait for nobody, by the waits the Watcher's stalled Tasks are judged by."""
+    """``(count, oldest [{id, title}])`` of open Tasks the owner asked for that nothing will bring up again."""
     now = service.clock()
     unsettled = "FROM task_outcomes o WHERE o.task_id=t.id AND o.state NOT IN ('satisfied','waived')"
     rows = [dict(row) for row in uow.connection.execute(
@@ -183,10 +169,6 @@ def idle_work(service, ctx, uow, start):
 
 
 def blank_acknowledged(uow, start):
-    """The answers the server closed by itself because they said nothing. They are never counted as handled work."""
     return uow.connection.execute(
         "SELECT count(*) FROM signoff_submissions p JOIN signoff_submission_state s ON s.submission_id=p.id "
         "WHERE s.handler_version=? AND p.created_at>=?", (BLANK_HANDLER, start)).fetchone()[0]
-
-
-__all__ = ["counts"]
