@@ -37,15 +37,16 @@
 .wfpanel > .mchat-activity .mchat-dots { flex:none; width:20px; justify-content:center; }
 .wfpanel > .mchat-activity .mchat-stop { height:20px; min-height:0; padding:0 9px; font-weight:400; }
 .wfpanel-agents { padding:0 0 6px; }
-.wfpanel-agent { display:flex; align-items:baseline; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:var(--text-xs); line-height:1.5; }
+/* A session is always one line: its name is cut short, the time, state and duration never are. */
+.wfpanel-agent { display:flex; align-items:center; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:var(--text-xs); line-height:1.5; }
 .wfpanel-agent-mark { display:flex; align-items:center; justify-content:center; flex:none; width:16px; height:18px; margin-right:7px; }
 .wfpanel-agent-mark .identity-avatar { width:16px; height:16px; border:0; background:none; }
 .wfpanel-agent-mark .identity-avatar svg { width:16px; height:16px; }
-.wfpanel button.wfpanel-session-title { display:inline-block; flex:0 1 auto; height:auto; min-width:0; min-height:0; padding:0; border:0; border-radius:2px; background:none; box-shadow:none; color:var(--fg); font:inherit; text-align:left; overflow-wrap:anywhere; }
+.wfpanel button.wfpanel-session-title { display:block; flex:0 1 auto; height:auto; min-width:0; min-height:0; margin:-4px 0; padding:4px 0; border:0; border-radius:2px; background:none; box-shadow:none; color:var(--fg); font:inherit; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 @media (hover:hover) { .wfpanel button.wfpanel-session-title:hover { background:none; text-decoration:underline; } }
 .wfpanel button.wfpanel-session-title:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
 .wfpanel-session-sep, .wfpanel-session-time { flex:none; color:var(--fg-2); white-space:pre; }
-.wfpanel-session-state { flex:none; color:var(--fg); }
+.wfpanel-session-state { flex:none; color:var(--fg); white-space:nowrap; }
 .wfpanel-session-state:has(.mchat-dots) { display:inline-flex; align-items:center; height:1lh; }
 .wfpanel-session-duration { flex:none; margin-left:auto; padding-left:12px; color:var(--fg-2); font-variant-numeric:tabular-nums; white-space:nowrap; }
 
@@ -58,5 +59,10 @@
   .wfpanel-context-row > .wfpanel-usage { margin-top:calc((1cap - 21px) / 2); }
   .wfpanel-context-row > .gchat-working-tag, .wfpanel button.wfpanel-head { margin-top:calc((1cap - 24px) / 2); }
   .wfpanel-agent { min-height:24px; padding:calc((24px - 1cap) / 2) 0; }
-  .wfpanel-agent-mark, .wfpanel-session-state:has(.mchat-dots) { align-self:flex-start; height:1cap; }
+  .wfpanel-agent-mark, .wfpanel-session-state:has(.mchat-dots) { height:1cap; }
+}
+/* Fingers: the whole height of a 44px row is the session's button. */
+@media (pointer:coarse) {
+  .wfpanel-agent { min-height:44px; padding:0; }
+  .wfpanel button.wfpanel-session-title { align-self:stretch; margin:0; padding:0; }
 }

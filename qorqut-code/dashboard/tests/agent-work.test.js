@@ -532,3 +532,20 @@ test('a Task record keeps its timeline default and has no Actions or Signoffs ro
   assert.equal(await page.evaluate(() => calls.filter(([url]) => url.endsWith('/project_items_list')).length), 0);
   assert.deepEqual(errors, []);
 }));
+
+test('on a touch screen the status circle is level with the title, also with a line under it', {skip: !available}, withBrowser(async browser => {
+  const newPage = browser.newPage.bind(browser);
+  browser.newPage = options => newPage({...options, hasTouch: true, isMobile: true});
+  const {page} = await fixture(browser);
+  await page.evaluate(() => { LAYER.beta.push({...LAYER.beta[0], id: 'b2', title: 'Two lines', status: 'working', status_line: 'What it is doing'}); });
+  await mount(page);
+  for (const width of [900, 390]) {
+    await page.evaluate(width => { document.querySelector('#agpad').style.width = width + 'px'; }, width);
+    const rows = await page.evaluate(() => [...document.querySelectorAll('.agwork-row:has(.ball)')].map(row => {
+      const middle = node => { const box = node.getBoundingClientRect(); return box.top + box.height / 2; };
+      return {title: row.querySelector('.ttl').textContent, off: middle(row.querySelector('.core')) - middle(row.querySelector('.ttl'))};
+    }));
+    assert.ok(rows.some(row => row.title === 'Two lines'));
+    for (const row of rows) assert.ok(Math.abs(row.off) <= 1, `${width}: ${JSON.stringify(row)}`);
+  }
+}));

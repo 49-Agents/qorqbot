@@ -124,7 +124,9 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
         const duration=row.querySelector('.wfpanel-session-duration');
         const rRect=row.getBoundingClientRect();
         const mRect=mark.getBoundingClientRect();
-        const tRect=title.getBoundingClientRect();
+        // The title is clipped a little outside its text, so that no letter is cut: its text box is compared.
+        const tBox=title.getBoundingClientRect(),pad=parseFloat(getComputedStyle(title).paddingTop);
+        const tRect={top:tBox.top+pad,bottom:tBox.bottom-pad};
         const tmRect=time.getBoundingClientRect();
         const sRect=state.getBoundingClientRect();
         const dRect=duration.getBoundingClientRect();
@@ -248,6 +250,26 @@ browserTest('durations format <1 min, min, h min from started_at else created_at
     await page.evaluate(()=>{window.api=async url=>{requests.push(url);return new Promise(()=>{});};});
     await page.clock.runFor(30000);
     assert.deepEqual(await page.locator('.wfpanel-session-duration').allTextContents(),['1 min','12 min','1 h 5 min']);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('a session with a long name stays on one line, with its marks level',async()=>{
+  const at=minutes=>new Date(Date.now()-minutes*60000).toISOString();
+  const {browser,page,errors}=await panelFixture({sessions:[
+    {id:'long',title:'Garden show, hall C: seed sellers, tool makers, greenhouse builders, florists and everyone else',state:'running',created_at:at(35)},
+    {id:'short',title:'Short',state:'blocked',created_at:at(107)}]});
+  try{
+    await page.evaluate(()=>{document.querySelector('#pane').style.width='390px';});
+    const rows=await page.evaluate(()=>[...document.querySelectorAll('.wfpanel-agent')].map(row=>{
+      const middle=node=>{const box=node.getBoundingClientRect();return box.top+box.height/2;};
+      const parts=[...row.querySelectorAll('.wfpanel-agent-mark,.wfpanel-session-title,.wfpanel-session-time,.wfpanel-session-state,.wfpanel-session-duration')].map(middle);
+      return {height:row.getBoundingClientRect().height,spread:Math.max(...parts)-Math.min(...parts),fits:row.scrollWidth<=row.clientWidth};
+    }));
+    assert.equal(rows.length,2);
+    assert.ok(Math.abs(rows[0].height-rows[1].height)<1,JSON.stringify(rows));
+    for(const row of rows){assert.ok(row.spread<=1,JSON.stringify(row));assert.equal(row.fits,true);}
+    assert.match(await page.locator('.wfpanel-session-title').first().getAttribute('title'),/everyone else$/);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });
