@@ -1,6 +1,7 @@
 """The notice of what Ordubashy still owes when a turn ends. Synthetic data only."""
 from types import SimpleNamespace as NS
 import json
+import time
 import unittest
 
 from qorqut.inbox.owed_notice import OwedNotice
@@ -55,6 +56,7 @@ class OwedNoticeTests(unittest.TestCase):
     def test_an_unrecorded_card_answer_is_named_once_and_nothing_when_all_is_settled(self):
         event, before = self.card(), utc_now()
         self.assertEqual(self.end(), 0)                        # not shown to this conversation yet
+        time.sleep(0.005)                                      # SQLite compares these times in whole milliseconds
         public = self.show(event)
         self.assertEqual(self.end(before), 0)                  # shown only after the turn that ended
         self.assertEqual(self.end(), 1)
