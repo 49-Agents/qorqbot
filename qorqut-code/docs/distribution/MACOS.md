@@ -240,7 +240,7 @@ and agent-browser, so the app needs nothing installed on the Mac.
 - The app log is `~/Qorqbot/launcher.log`; the server log stays in
   `instance/logs/application.log`.
 
-Building needs Node.js 22+ with npm (Electron and electron-builder are pinned
+Building needs Node.js 22.12+ with npm (Electron and electron-builder are pinned
 in `electron/package-lock.json`) and librsvg for the icon and the disk image
 window's background (`dmg-background.svg`). `build_dmg.py` prepares those and
 the archive, then electron-builder packages and signs the app and lays out the
