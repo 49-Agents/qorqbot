@@ -10,7 +10,7 @@ const contextFiling = (() => {
   const ROUTE = '/root/context-filing';
   const CLIENTS = ['claude', 'codex'];
   const NAMES = {claude: 'Claude Code', codex: 'Codex'};
-  const DEFAULTS = {claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-terra'};
+  const DEFAULTS = {claude: 'claude-sonnet-5-6', codex: 'gpt-6.1-terra'};
   const MODEL_MAX = 100;
   const MODEL_OK = /^[A-Za-z0-9._:/\[\]][A-Za-z0-9._:/\[\]-]*$/;
   const LABEL = 'Context filing';

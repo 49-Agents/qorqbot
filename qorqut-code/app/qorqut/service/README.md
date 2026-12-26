@@ -189,7 +189,7 @@ stopped only by the owner of the instance lifetime, registers the dedicated driv
 missing Context. `--context-config` names an explicit JSON file of the library's `RunnerConfig` fields, which then decides alone;
 without it, filing follows the owner's Context filing row in Settings > Agents (`shared_context/filing_client.py`,
 `<runtime>/context-filing.json`): Automatic by default, which files with the client Ordubashy uses (else whichever of Claude Code
-and Codex is ready), on `claude-sonnet-5-5` or `gpt-6.1-terra` unless the owner names a model, chosen again at every attempt
+and Codex is ready), on `claude-sonnet-5-6` or `gpt-6.1-terra` unless the owner names a model, chosen again at every attempt
 and started with the owner's own sign-in, as an agent session is. The library's effort and limits apply either way. The old `qorqut-contextbase` package, `ContextBaseService` and `CONTEXT_FILER_MODE` are retired.
 
 The following service-specific rationale is retained for maintainers:

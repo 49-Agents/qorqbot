@@ -93,7 +93,7 @@ class LoaderTests(ModelListCase):
         seeded = session_models.seed_document(source)
         by_name = {item["name"]: item for item in seeded["models"]}
         self.assertEqual(seeded["default"], "sonnet")
-        self.assertEqual(by_name["sonnet"], {"name": "sonnet", "client": "claude", "model": "claude-sonnet-5-5"})
+        self.assertEqual(by_name["sonnet"], {"name": "sonnet", "client": "claude", "model": "claude-sonnet-5-6"})
         self.assertEqual(by_name["haiku"]["model"], "claude-haiku-5-5")
         self.assertEqual(by_name["gpt-6-luna"], {"name": "gpt-6-luna", "client": "codex", "model": "gpt-6-luna"})
         self.assertEqual(by_name["acme-glm"], {"name": "acme-glm", "client": "claude", "command": self.wrapper})
