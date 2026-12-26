@@ -28,7 +28,11 @@ const pageStart = (() => {
     names.set(`${base}?limit=30`, 'chat').set(`${base}/options`, 'chat-options').set(`${base}/models`, 'chat-models');
   };
   const parts = new Map();    // name -> {line: a promise of the part or null, give, at: when it arrived}
-  let stream = null;
+  let stream = null, place;
+  // Where the change stream (js/events.js) goes on from: the position of the change feed, {seq, nonce}, before any part was read, and
+  // the views it feeds as their parts brought them, name -> {tag, data}. It waits for those: what changes meanwhile comes after.
+  const VIEWS = 4, from = {at: null, views: {}}, placed = new Promise(resolve => { place = resolve; });
+  const position = () => Promise.race([placed, new Promise(resolve => setTimeout(resolve, PATIENCE_MS))]).then(() => from);
   // A change the page knows of (js/core.js `dataChanged`) makes the parts void that can show it: whoever waits for one asks for
   // itself, at once. The stream goes on for the others. Without `kinds` every part is void, and the stream ends.
   function drop(kinds = null) {
@@ -40,6 +44,8 @@ const pageStart = (() => {
   function arrived(text, linked) {
     if (!text.trim()) return;
     const line = JSON.parse(text), part = parts.get(line.part);
+    if (line.part === 'position') from.at = line.body;
+    if (line.tag) { from.views[line.part] = {tag: line.tag, data: line.body.data}; if (Object.keys(from.views).length === VIEWS) place(); }
     if (!part) return;
     const lead = line.part === 'agents' && !linked && line.body?.data?.agents?.find?.(agent => agent?.role?.id === 'ordubashy');
     if (lead) nameChat(lead.agent_id);
@@ -67,9 +73,16 @@ const pageStart = (() => {
         }
       }
     } catch (_) { /* An older server, a broken stream or a change: whoever still waits asks for itself. */ }
+    place();
     if (stream !== mine) return;
     for (const [name, part] of parts) if (part.at === null) { parts.delete(name); part.give(null); }
     setTimeout(() => { if (stream === mine) drop(); }, FRESH_MS);
+  }
+  // An answer that the change stream brought (js/live-views.js) stands for its part from now on, as if it had just been read.
+  function give(name, data) {
+    const path = name === 'reminders-due' ? null : [...names].find(([, part]) => part === name)[0], line = {path, status: 200, body: {status: 'ok', data}};
+    parts.get(name)?.give(line);
+    parts.set(name, {line: Promise.resolve(line), give() {}, at: performance.now()});
   }
   // Resolves to a Response: the part's, exactly as its own request would have been answered, or the one of `ask()`.
   function read(key, ask) {
@@ -102,6 +115,6 @@ const pageStart = (() => {
 
   // An agent's id is a UUID; a link that names anything else opens the coordinator.
   const link = new URLSearchParams(location.search), linked = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.exec(link.get('agent') || '')?.[0] || null;
-  if (!link.has('agent-pane-embed')) void begin(linked);
-  return {read, drop, shown: () => shown(), settled, later};
+  if (!link.has('agent-pane-embed')) void begin(linked); else place();
+  return {read, give, position, drop, shown: () => shown(), settled, later};
 })();

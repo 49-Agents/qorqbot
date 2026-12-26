@@ -362,8 +362,10 @@ class StartTests(ScreenCase):
         answer = self.get('/root/start?parts=' + ','.join(parts) + (f'&agent={agent}' if agent else ''))
         self.assertEqual(answer.status_code, 200, answer.text)
         self.assertEqual(answer.headers['cache-control'], 'private, no-store')
-        *lines, end = [json.loads(line) for line in answer.text.splitlines()]
+        position, *lines, end = [json.loads(line) for line in answer.text.splitlines()]
         self.assertEqual(end, {'end': True})
+        changes = self.runtime.changes
+        self.assertEqual(position, {'part': 'position', 'body': {'seq': changes.position(), 'nonce': changes.nonce}})
         return lines
 
     @staticmethod
@@ -453,7 +455,7 @@ class StartTests(ScreenCase):
                 await state['release'].wait()
 
         def listen(lines, leave):
-            if lines and 'release' in state:
+            if lines[1:] and 'release' in state:
                 state.setdefault('first', [line.get('part') for line in lines])
                 state['release'].set()
         names = ['project', 'session', 'testing-mode', 'display-preferences', 'onboarding', 'extensions']
@@ -461,7 +463,7 @@ class StartTests(ScreenCase):
         lines = self.stream(names, answer, listen)
         self.assertNotIn('project', state['first'])
         self.assertEqual(begun, [start.PARTS[name] for name in names])
-        self.assertEqual({line['part'] for line in lines[:-1]}, set(names))
+        self.assertEqual({line['part'] for line in lines[1:-1]}, set(names))
         self.assertEqual(lines[-1], {'end': True})
         after = self.counted()
         self.assertEqual(after['count'], before.get('count', 0) + 1)
@@ -488,6 +490,6 @@ class StartTests(ScreenCase):
             begun.append(path)
             await anyio.sleep(0.05 * len(begun))
         names = [name for name in start.PARTS if name not in start.OF_AGENT | {'reminders-due'}]
-        lines = self.stream(names, answer, lambda lines, leave: leave() if lines else None)
+        lines = self.stream(names, answer, lambda lines, leave: leave() if lines[1:] else None)
         self.assertLess(len(begun), 7)
         self.assertNotIn({'end': True}, lines)

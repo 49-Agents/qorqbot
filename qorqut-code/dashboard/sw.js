@@ -32,6 +32,8 @@ let creatingGeneration = null;
 let knownPins = null;
 let pinsLoad = null;
 let pinsQueue = Promise.resolve();
+// generation -> its opened cache. A page asks for some 150 files at once: each costs one call to the browser's storage, not three.
+const openGenerations = new Map();
 
 function isRootShellPath(path) {
   return /^\/[^/]+$/.test(path) && ROOT_SHELL_EXTENSIONS.includes(path.slice(path.lastIndexOf('.')).toLowerCase());
@@ -171,7 +173,7 @@ async function deleteGenerationsExcept(...keep) {
   const kept = new Set(keep.filter(Boolean));
   const names = await caches.keys();
   await Promise.all(names.filter(name => name.startsWith(GENERATION_PREFIX) && name !== META_CACHE && !kept.has(name))
-    .map(name => caches.delete(name)));
+    .map(name => { openGenerations.delete(name); return caches.delete(name); }));
 }
 
 // A stored copy is keyed by URL alone. `Vary` would otherwise stop a navigation request from matching the plain GET the
@@ -188,6 +190,13 @@ async function remember(cache, path, response) {
 }
 
 // ---------------------------------------------------------------- serving the shell
+function openGeneration(generation) {
+  if (!openGenerations.has(generation)) {
+    openGenerations.set(generation, caches.open(generation).catch(error => { openGenerations.delete(generation); throw error; }));
+  }
+  return openGenerations.get(generation);
+}
+
 async function answerShell(request, path, clientId, resultingClientId) {
   // A navigation starts a new load: it takes the current generation and pins the new page to it. Everything else a page
   // asks for later uses the page's own generation, so a check that switches generations cannot change it mid-load.
@@ -195,23 +204,23 @@ async function answerShell(request, path, clientId, resultingClientId) {
   if (!navigation) {
     const pinned = await pinnedGeneration(clientId);
     if (pinned) {
-      const exists = await caches.has(pinned);
+      const exists = openGenerations.has(pinned) || await caches.has(pinned);
       if (exists) {
-        const cached = await (await caches.open(pinned)).match(absolute(path));
+        const cached = await (await openGeneration(pinned)).match(absolute(path));
         if (cached) return cached;
       }
       // This page's generation is missing the file: the network answers, and the copy is kept only in that same
       // generation, never in a newer one.
       const response = await fetch(request);
       if (exists && response.ok && response.type === 'basic' && !response.redirected) {
-        try { await remember(await caches.open(pinned), path, response.clone()); } catch (_) { /* not fatal for this load */ }
+        try { await remember(await openGeneration(pinned), path, response.clone()); } catch (_) { /* not fatal for this load */ }
       }
       return response;
     }
   }
   const generation = await currentGeneration();
   if (generation) {
-    const cached = await (await caches.open(generation)).match(absolute(path));
+    const cached = await (await openGeneration(generation)).match(absolute(path));
     if (cached) {
       if (navigation && resultingClientId) await pinClient(resultingClientId, generation);
       if (path === '/') await learnShellPaths(cached.clone());

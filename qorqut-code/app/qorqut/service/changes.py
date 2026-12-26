@@ -70,16 +70,18 @@ def _coarse_kinds_for_operation(operation):
 
 
 class Subscriber:
-    __slots__ = ("queue", "dropped")
+    __slots__ = ("queue", "dropped", "wake")
 
-    def __init__(self):
-        self.queue, self.dropped = queue.Queue(maxsize=256), False
+    def __init__(self, wake):
+        self.queue, self.dropped, self.wake = queue.Queue(maxsize=256), False, wake
 
     def offer(self, event):
         try:
             self.queue.put_nowait(event)
         except queue.Full:
             self.dropped = True
+        if self.wake is not None:
+            self.wake()
 
 
 class ChangeFeed:
@@ -87,6 +89,7 @@ class ChangeFeed:
         self._lock = threading.Lock()
         self._seq = itertools.count(1)
         self._ring = deque(maxlen=RING_SIZE)
+        self._left_ring = 0  # the newest sequence the ring no longer holds
         self._versions = {}  # (kind, scope) -> seq
         self._watched = {}  # table -> the kinds it raises
         self._watched_names = frozenset()
@@ -170,6 +173,8 @@ class ChangeFeed:
         """With the lock held, so that a new subscriber finds an event either in the ring or in its queue. ``project_id`` is that of the
         transaction, which most operations leave open; ``scopes`` names for each kind the projects, or ``global``, of what changed."""
         event = {"seq": seq, "tables": tables, "kinds": kinds, "project_id": project_id, "operation": operation, **more}
+        if len(self._ring) == self._ring.maxlen:
+            self._left_ring = self._ring[0]["seq"]
         self._ring.append(event)
         return event, list(self._subscribers)
 
@@ -224,6 +229,10 @@ class ChangeFeed:
         """The latest published sequence, for ``unchanged_since``."""
         return self._last_seq
 
+    def mark(self):
+        """The position as a page gets it: read before what the page reads, ``resume`` goes on from there."""
+        return {"seq": self._last_seq, "nonce": self.nonce}
+
     def unchanged_since(self, names, position):
         """Whether nothing published after ``position`` wrote one of these tables; an unwatched name says no."""
         with self._lock:
@@ -264,8 +273,9 @@ class ChangeFeed:
             if listener in self._listeners:
                 self._listeners.remove(listener)
 
-    def subscribe(self):
-        subscriber = Subscriber()
+    def subscribe(self, wake=None):
+        """``wake()`` is called after each event, on the committing thread."""
+        subscriber = Subscriber(wake)
         with self._lock:
             self._subscribers.add(subscriber)
         return subscriber
@@ -283,6 +293,14 @@ class ChangeFeed:
         if last_event_id < ring[0]["seq"] - 1 if ring else last_event_id != 0:
             return None
         return [event for event in ring if event["seq"] > last_event_id]
+
+    def resume(self, nonce, position):
+        """The events after a ``position`` that this process gave out with its ``nonce``; None like ``replay_since``. Unlike an event's
+        id, a position may be that of a commit without an event."""
+        with self._lock:
+            if nonce != self.nonce or position < self._left_ring:
+                return None
+            return [event for event in self._ring if event["seq"] > position]
 
     def start_external_writer_ticker(self, connect):
         """``connect()`` opens a connection for this thread alone."""

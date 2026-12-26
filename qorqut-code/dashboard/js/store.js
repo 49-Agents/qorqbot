@@ -14,8 +14,9 @@
 // under-matching misses a real change and is not.
 const storeSubs = new Set();
 const storePending = new Set();
-function storeMatches(sub, kind, scope) {
-  return sub.kinds.has(kind) && (sub.scope == null || scope == null || sub.scope === scope);
+// `scopes`: one scope, or those of a change event, where 'global' is what belongs to no project and so can show in any.
+function storeMatches(sub, kind, scopes) {
+  return sub.kinds.has(kind) && (sub.scope == null || scopes == null || [scopes].flat().some(scope => scope === sub.scope || scope === 'global'));
 }
 const STORE_DEBOUNCE_MS = 250, STORE_MAX_WAIT_MS = 1000;
 function storeClearTiming(sub) { clearTimeout(sub.timer); sub.timer = null; sub.first = null; }
@@ -45,9 +46,11 @@ function onChange(kinds, scope, handler, {now = false} = {}) {
   storeSubs.add(sub);
   return () => { sub.disposed = true; storeSubs.delete(sub); storePending.delete(sub); storeClearTiming(sub); };
 }
+// The id by which a change event names the project; null, so every project, while the page does not know it.
+const changeScope = slug => { const project = (state.projects || []).find(one => one.slug === slug); return project?.id || project?.project_id || null; };
 // events.js's own ingestion API; a view calls onChange, never these directly.
-function storeNotify(kind, scope) {
-  for (const sub of storeSubs) if (storeMatches(sub, kind, scope)) storeFire(sub);
+function storeNotify(kind, scopes) {
+  for (const sub of storeSubs) if (storeMatches(sub, kind, scopes)) storeFire(sub);
 }
 // A page's own successful write announces itself the same way the server's change event will, so both land in one debounced run
 // of each subscriber instead of every view reading again by itself.

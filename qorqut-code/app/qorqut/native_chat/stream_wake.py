@@ -4,40 +4,12 @@ import asyncio
 import threading
 import weakref
 
+from qorqut.transport.shared import Shared, Wake
+
 from . import store
 
 _LOCK = threading.Lock()
 _BY_FEED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-class Wake:
-    """``set`` is for any thread, everything else for the loop of the stream."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop, agent_id: str):
-        self.agent_id = agent_id
-        self._loop, self._event = loop, asyncio.Event()
-        self._guard, self._under_way = threading.Lock(), False  # one call to the loop is enough until the next ``clear``
-
-    def set(self) -> None:
-        with self._guard:
-            already, self._under_way = self._under_way, True
-        if not already:
-            try:
-                self._loop.call_soon_threadsafe(self._event.set)
-            except RuntimeError:
-                pass  # the loop is closed, and the stream with it
-
-    def clear(self) -> None:
-        """Before a read, so that a commit during it is read next."""
-        with self._guard:
-            self._under_way = False
-        self._event.clear()
-
-    def is_set(self) -> bool:
-        return self._event.is_set()
-
-    async def wait(self) -> None:
-        await self._event.wait()
 
 
 class StreamWakes:
@@ -45,6 +17,7 @@ class StreamWakes:
 
     def __init__(self):
         self._guard, self._open = threading.Lock(), set()
+        self.pages = Shared()  # (owner, agent, entries) -> the page the streams send, and when its read began
 
     def _wake(self, concerns) -> None:
         with self._guard:
@@ -56,7 +29,7 @@ class StreamWakes:
         """Runs on the committing thread, which knows the agents that its commit advanced."""
         agents = store.take_bumped()
         if agents:
-            self._wake(lambda wake: wake.agent_id in agents)
+            self._wake(lambda wake: wake.of in agents)
 
     def notify(self) -> None:
         """Another process wrote, and nothing says for which agent."""
