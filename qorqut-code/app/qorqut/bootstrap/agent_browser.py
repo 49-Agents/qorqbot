@@ -475,6 +475,12 @@ def translate(args, endpoint=""):
     return translated
 
 
+# Each session has a background helper of its own. The tool's default idle limit skips a helper that is attached to a Chrome
+# the tool did not start, which is every helper here, so without a limit of our own they stay until the host restarts. As long
+# as ``idle_tabs.IDLE_LIMIT``: refs do not outlive the helper, nor the tab's page being unloaded.
+HELPER_IDLE_LIMIT = "30m"
+
+
 def command(executable, session, endpoint, directory, args, *, pinned=False):
     """Translate the prepared launcher surface without exposing lifecycle overrides.
 
@@ -485,7 +491,7 @@ def command(executable, session, endpoint, directory, args, *, pinned=False):
     config = Path(directory) / "agent-browser.json"
     config.write_text("{}\n")
     return [str(executable), "--config", str(config), "--session", session,
-            *(["--pin-tab"] if pinned else []), "--cdp", endpoint, *translated]
+            *(["--pin-tab"] if pinned else []), "--idle-timeout", HELPER_IDLE_LIMIT, "--cdp", endpoint, *translated]
 
 
 TAB_GONE_ADVICE = "Open a new tab with tab-new <url> and continue there."
