@@ -1,41 +1,51 @@
-"""Verified working-tree snapshots for rehearsal and coordinated data cutover."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 import tarfile
 from typing import Any
 
 from qorqut_operations.contracts import canonical_hash, freeze, plain
 from qorqut_system import private_files
+from qorqut_system.errors import PrivateFileError
 from .authority import AuthorityError
 
+LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
-IMPORTER_VERSION = "1"
+
+def _invalid(message):
+    return AuthorityError("snapshot_invalid", message)
+
+
+def _stream_digest(stream):
+    value = hashlib.sha256()
+    while block := stream.read(1 << 20):
+        value.update(block)
+    return value.hexdigest()
 
 
 def _digest(path: Path) -> str:
-    value = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(block)
-    return value.hexdigest()
+        return _stream_digest(stream)
 
 
 def _relative(value: str) -> PurePosixPath:
     if not isinstance(value, str):
-        raise AuthorityError("snapshot_invalid", "Snapshot paths must be strings.")
+        raise _invalid("Snapshot paths must be strings.")
     path = PurePosixPath(value)
-    if (not value or "\\" in value or "\0" in value
-            or path.is_absolute() or ".." in path.parts or path.as_posix() != value
-            or value == "."):
-        raise AuthorityError("snapshot_invalid", "Snapshot contains an invalid relative path.")
+    if value in ("", ".") or set(value) & {"\\", "\0"} or path.is_absolute() or ".." in path.parts or str(path) != value:
+        raise _invalid("Snapshot contains an invalid relative path.")
     return path
+
+
+def _is_count(value, limit=float("inf")):
+    return type(value) is int and 0 <= value <= limit
 
 
 @dataclass(frozen=True)
@@ -44,31 +54,26 @@ class SourceManifest:
 
     def __post_init__(self):
         data = plain(self.data)
-        if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
-                or data.get("schema_version") != SCHEMA_VERSION or data.get("importer_version") != IMPORTER_VERSION
-                or not isinstance(data.get("source_root"), str) or not Path(data["source_root"]).is_absolute()
-                or not isinstance(data.get("files"), list) or not isinstance(data.get("projects"), list)):
-            raise AuthorityError("snapshot_invalid", "Unsupported source manifest.")
-        names = set()
+        if not (isinstance(data, dict) and type(data.get("schema_version")) is int and data["schema_version"] == 1
+                and data.get("importer_version") == "1"
+                and isinstance(data.get("source_root"), str) and Path(data["source_root"]).is_absolute()
+                and isinstance(data.get("files"), list) and isinstance(data.get("projects"), list)):
+            raise _invalid("Unsupported source manifest.")
+        names, slugs = set(), set()
         for item in data["files"]:
             if not isinstance(item, dict):
-                raise AuthorityError("snapshot_invalid", "Source manifest entries must be objects.")
-            name = str(_relative(item.get("path")))
-            if (name in names or type(item.get("size")) is not int or item["size"] < 0
-                    or type(item.get("mode")) is not int or item["mode"] & ~0o777
-                    or not isinstance(item.get("sha256"), str) or len(item["sha256"]) != 64
-                    or any(char not in "0123456789abcdef" for char in item["sha256"])):
-                raise AuthorityError("snapshot_invalid", "Invalid or duplicate source manifest entry.")
+                raise _invalid("Source manifest entries must be objects.")
+            name, digest = str(_relative(item.get("path"))), item.get("sha256")
+            if not (name not in names and _is_count(item.get("size")) and _is_count(item.get("mode"), 0o777)
+                    and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
+                raise _invalid("Invalid or duplicate source manifest entry.")
             names.add(name)
-        projects = set()
         for project in data["projects"]:
-            if not isinstance(project, dict) or not isinstance(project.get("slug"), str):
-                raise AuthorityError("snapshot_invalid", "Invalid project discovery metadata.")
-            slug = project["slug"]
-            # The one recognized shape: the project's folder, ``projects/<slug>``.
-            if _relative(project.get("root")).parts != ("projects", slug) or slug in projects:
-                raise AuthorityError("snapshot_invalid", "Duplicate or invalid project discovery metadata.")
-            projects.add(slug)
+            if not isinstance(project, dict) or not isinstance(slug := project.get("slug"), str):
+                raise _invalid("Invalid project discovery metadata.")
+            if _relative(project.get("root")).parts != ("projects", slug) or slug in slugs:
+                raise _invalid("Duplicate or invalid project discovery metadata.")
+            slugs.add(slug)
         data["files"].sort(key=lambda item: item["path"])
         object.__setattr__(self, "data", freeze(data))
 
@@ -84,42 +89,30 @@ class SourceManifest:
         return plain(self.data)
 
 
-def _read_manifest(snapshot: Path) -> SourceManifest:
-    try:
-        if snapshot.is_symlink() or (snapshot / "manifest.json").is_symlink():
-            raise ValueError
-        return SourceManifest(json.loads((snapshot / "manifest.json").read_text(encoding="utf-8")))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise AuthorityError("snapshot_invalid", "The saved source manifest is invalid.") from exc
-
-
 def verify_snapshot(snapshot: str | Path) -> SourceManifest:
     snapshot = Path(snapshot)
-    manifest = _read_manifest(snapshot)
-    expected = {item["path"]: item for item in manifest.data["files"]}
-    seen = set()
-    archive = snapshot / "sources.tar"
+    saved, archive = snapshot / "manifest.json", snapshot / "sources.tar"
+    try:
+        if snapshot.is_symlink() or saved.is_symlink():
+            raise ValueError
+        manifest = SourceManifest(json.loads(saved.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise _invalid("The saved source manifest is invalid.") from exc
     if archive.is_symlink():
-        raise AuthorityError("snapshot_invalid", "Snapshot archive cannot be a symbolic link.")
+        raise _invalid("Snapshot archive cannot be a symbolic link.")
+    missing = {item["path"]: item for item in manifest.data["files"]}
     try:
         with tarfile.open(archive, mode="r:") as source:
             for member in source:
-                name = str(_relative(member.name))
-                entry = expected.get(name)
-                if (name in seen or entry is None or not member.isfile()
-                        or member.size != entry["size"] or member.mode != entry["mode"]):
-                    raise AuthorityError("snapshot_invalid", "Snapshot entries do not match the source manifest.")
-                stream = source.extractfile(member)
-                digest = hashlib.sha256()
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-                if digest.hexdigest() != entry["sha256"]:
-                    raise AuthorityError("snapshot_invalid", "Snapshot content does not match its source hash.")
-                seen.add(name)
-        if seen != set(expected):
-            raise AuthorityError("snapshot_invalid", "Snapshot is missing source files.")
+                entry = missing.pop(str(_relative(member.name)), None)
+                if entry is None or not member.isfile() or (member.size, member.mode) != (entry["size"], entry["mode"]):
+                    raise _invalid("Snapshot entries do not match the source manifest.")
+                if _stream_digest(source.extractfile(member)) != entry["sha256"]:
+                    raise _invalid("Snapshot content does not match its source hash.")
     except (tarfile.TarError, OSError) as exc:
-        raise AuthorityError("snapshot_invalid", "Snapshot archive cannot be verified.") from exc
+        raise _invalid("Snapshot archive cannot be verified.") from exc
+    if missing:
+        raise _invalid("Snapshot is missing source files.")
     return manifest
 
 
@@ -127,27 +120,49 @@ def _fsync_directory(path):
     private_files.fsync_directory(path)
 
 
+def folder_modes(folders, files):
+    """``{path: mode}`` of the recorded folders; each must be a parent of one of ``files``, else ``ValueError``."""
+    parents = {str(parent) for name in files for parent in PurePosixPath(name).parents if parent.parts}
+    modes = {}
+    for item in folders:
+        path, mode = item["path"], item["mode"]
+        if path not in parents or path in modes or not _is_count(mode, 0o777):
+            raise ValueError("A recorded folder is not valid")
+        modes[path] = mode
+    return modes
+
+
+def set_folder_modes(root, modes):
+    """Returns the folders that did not take their mode and stay private; that is no failure of a restore."""
+    kept = []
+    # Deepest first: a parent that loses its search right would hide its children.
+    for path in sorted(modes, key=lambda name: -name.count("/")):
+        try:
+            private_files.set_private(root / path, mode=modes[path])
+        except (OSError, PrivateFileError):
+            kept.append(path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace"))
+    if kept:
+        LOGGER.warning("restore_folders_kept_private count=%d", len(kept))
+    return sorted(kept)
+
+
 def restore_snapshot(snapshot: str | Path, destination: str | Path) -> SourceManifest:
-    """Restore to an empty isolated directory, never merge over live project data."""
     snapshot, destination = Path(snapshot), Path(destination).absolute()
     manifest = verify_snapshot(snapshot)
     if destination.is_symlink() or destination.exists() and any(destination.iterdir()):
         raise AuthorityError("restore_not_empty", "Restore requires an empty separate directory.")
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_files.make_private_folders(destination)
     with tarfile.open(snapshot / "sources.tar", mode="r:") as archive:
         for member in archive:
             target = destination / _relative(member.name)
             if not target.resolve().is_relative_to(destination.resolve()):
-                raise AuthorityError("snapshot_invalid", "Restore path escapes its destination.")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as output:
-                source = archive.extractfile(member)
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    output.write(block)
+                raise _invalid("Restore path escapes its destination.")
+            private_files.make_private_folders(target.parent)
+            with os.fdopen(private_files.create_file(target.parent, target.name), "wb") as output:
+                shutil.copyfileobj(archive.extractfile(member), output)
                 output.flush()
                 os.fsync(output.fileno())
             private_files.set_private(target, mode=member.mode & 0o777)
-    for entry in manifest.data["files"]:
-        if _digest(destination / entry["path"]) != entry["sha256"]:
-            raise AuthorityError("snapshot_invalid", "Restored file does not match the source snapshot.")
+    if any(_digest(destination / entry["path"]) != entry["sha256"] for entry in manifest.data["files"]):
+        raise _invalid("Restored file does not match the source snapshot.")
     return manifest

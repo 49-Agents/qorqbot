@@ -1,0 +1,22 @@
+contract: 1
+id: telegram
+name: Telegram
+summary: You talk to Ordubashy, and get Signoffs and urgent notices, in your own Telegram. Nothing is sent to anyone else.
+version: 1.0.0
+delivery: built-in
+platforms: [linux, mac]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_telegram.extension:create
+setup:
+  kind: pairing
+  guide: instructions/setup.md
+  tools: [telegram_setup]
+  fields:
+    - id: bot_token
+      label: Bot token from @BotFather
+      secret: true
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

@@ -34,6 +34,27 @@ def numbered(items):
 
 
 class ClaudeParsing(unittest.TestCase):
+    def test_hidden_fields_are_neither_shapes_nor_evidence_of_repetition(self):
+        tool = "mcp__qorqut__personal_get"
+        args = [{"CANARY-" + str(i): "value"} for i in range(3)]
+        claude = [use(str(i), tool, arg) for i, arg in enumerate(args)]
+        codex = [{"type": "response_item", "payload": {"type": "function_call", "name": tool,
+                  "arguments": json.dumps(arg), "call_id": str(i)}} for i, arg in enumerate(args)]
+        for provider, records in (("claude", claude), ("codex", codex)):
+            found = tc.calls(records, provider=provider)
+            self.assertEqual(len(found), 3)
+            self.assertNotIn("CANARY", str(found))
+            self.assertEqual(tc.repeats(found), [])
+
+    def test_private_arguments_and_errors_do_not_reach_learning_digests(self):
+        for tool in ("personal_set", "mcp__qorqut__personal_get", "qorqut.owner_directive_capture",
+                     "owner_directives_list", "instruction_progress_get", "instruction_receipt_record"):
+            records = [use("private", tool, {"statement": "PRIVATE-CANARY"}),
+                       result("private", "PRIVATE-CANARY", is_error=True)]
+            calls = tc.calls(records)
+            self.assertTrue(calls)
+            self.assertNotIn("PRIVATE-CANARY", str(calls))
+
     def test_ok_error_interrupt_and_missing_result(self):
         records = [
             use("1", "Bash", {"command": "ls"}), result("1", [{"type": "text", "text": "a"}]),

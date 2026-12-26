@@ -2,16 +2,19 @@
 (a key) examples in a temporary store and agentic layer. Qorqbot does not load the code part yet, so the tests build the
 handler and the service from the example's code directly."""
 import importlib
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import sys
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from qorqut import connectors, extension_connections
 from qorqut.extension_private import PrivateFolder
@@ -25,11 +28,36 @@ from qorqut_system import private_files
 from test_extension_registry import APPLIER, ORDUBASHY, StoreCase
 
 KEYED = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "keyed"
-sys.path.insert(0, str(KEYED / "code"))
 
-from qorqut_keyed import extension as keyed  # noqa: E402
 
+def _load_keyed_example():
+    """Load the example without making its package visible to extension discovery."""
+    source = KEYED / "code" / "qorqut_keyed" / "extension.py"
+    spec = importlib.util.spec_from_file_location("_keyed_example", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+keyed = _load_keyed_example()
 OWNER = SetupStart("owner")
+
+
+class KeyedImportTest(unittest.TestCase):
+    def test_setup_import_preserves_existing_package_and_duplicate_paths(self):
+        package = ModuleType("qorqut_keyed")
+        package.__path__ = []
+        extension = package.extension = ModuleType("qorqut_keyed.extension")
+        code = str(KEYED / "code")
+        incoming = [code, *sys.path, code]
+        with patch.object(sys, "path", incoming.copy()), patch.dict(
+                sys.modules, {"qorqut_keyed": package, "qorqut_keyed.extension": extension}):
+            example = runpy.run_path(__file__)["keyed"]
+            self.assertEqual(sys.path, incoming)
+            self.assertIs(sys.modules["qorqut_keyed"], package)
+            self.assertIs(sys.modules["qorqut_keyed.extension"], extension)
+            self.assertIs(package.extension, extension)
+            self.assertEqual(example.create().status(), {"token_saved": False})
 
 
 class Spy:
@@ -278,35 +306,32 @@ class ConnectionsTest(KeyedCase):
         [entry] = self.read(lambda connection: extension_connections.items(found, connection))
         self.assertEqual((entry["status"], entry["can_set_up"]), ("needs_attention", False))
 
-    def test_the_connectors_view_adds_contract_entries_after_todays(self):
+    def test_the_connectors_view_lists_every_found_extension_as_a_contract_entry(self):
         runtime = SimpleNamespace(selection=SimpleNamespace(extensions=()), database=self.database,
                                   extension_registry=self.start())
-        today = connectors.view(runtime)
-        self.assertEqual([item["id"] for item in today["connectors"]],
-                         ["openrouter", "whatsapp", "google", "slack"])
-        self.assertEqual(today, connectors.view(SimpleNamespace(selection=SimpleNamespace(extensions=()))))
-        # A folder named like one of today's extensions whose manifest cannot be read leaves today's card.
-        broken = self.downloaded / "whatsapp"
+        self.assertEqual(connectors.view(runtime)["connectors"], [])
+        # A folder whose manifest cannot be read is listed, with the status that says it needs attention.
+        broken = self.downloaded / "google"
         broken.mkdir(parents=True)
         (broken / "extension.yaml").write_text("contract: [\n")
         runtime.extension_registry = self.start()
-        self.assertEqual(runtime.extension_registry.get("whatsapp").status, "needs_attention")
-        self.assertEqual(connectors.view(runtime), today)
+        self.assertEqual(runtime.extension_registry.get("google").status, "needs_attention")
+        self.assertEqual([(item["id"], item["kind"], item["status"]) for item in connectors.view(runtime)["connectors"]],
+                         [("google", "contract", "needs_attention")])
         shutil.rmtree(broken)
         self.place_keyed()
-        # A converted extension shows once, by its contract entry.
-        whatsapp = self.place(name="whatsapp")
-        self.manifest(whatsapp, lambda data: data.update(id="whatsapp", name="WhatsApp"))
-        skills = whatsapp / "plugin" / "skills"
-        (skills / "network").rename(skills / "whatsapp")
-        skill = skills / "whatsapp" / "SKILL.md"
-        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-whatsapp"))
+        # A fine folder of the same name shows once, with its own entry, beside the others.
+        google = self.place(name="google")
+        self.manifest(google, lambda data: data.update(id="google", name="Google"))
+        skills = google / "plugin" / "skills"
+        (skills / "network").rename(skills / "google")
+        skill = skills / "google" / "SKILL.md"
+        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-google"))
         runtime.extension_registry = self.start()
-        self.assertEqual(runtime.extension_registry.get("whatsapp").refused_findings, ())
+        self.assertEqual(runtime.extension_registry.get("google").refused_findings, ())
         items = connectors.view(runtime)["connectors"]
         self.assertEqual([(item["id"], item["kind"]) for item in items],
-                         [("openrouter", "extension"), ("google", "extension"), ("slack", "extension"),
-                          ("keyed", "contract"), ("whatsapp", "contract")])
+                         [("google", "contract"), ("keyed", "contract")])
 
     def test_actions_are_checked_for_their_shape(self):
         parse = extension_connections.parse_action
@@ -321,6 +346,65 @@ class ConnectionsTest(KeyedCase):
         with self.assertRaises(DomainError) as refusal:
             parse({"action": "accept", "values": {"token": 5, "canary-value": "x"}})
         self.assertNotIn("canary-value", refusal.exception.message)
+
+
+class PairingLinkTest(KeyedCase):
+    """The address a pairing hands the owner's card: served for that kind only, in the answer to ``refresh``, and put
+    nowhere else -- not in the status, its note, or the card entry the list gives."""
+
+    ADDRESS = "https://t.me/example_owner_bot?start=one-time-code"
+
+    def setUp(self):
+        super().setUp()
+        self.place_keyed(lambda data: data["setup"].update(
+            kind="pairing", fields=[{"id": "token", "label": "Token", "secret": True}]))
+        self.found = self.start()
+        link = self.ADDRESS
+
+        class Pairing:
+            status = staticmethod(lambda: SetupStatus("setting_up", "Open the link.", link=link))
+            start = staticmethod(lambda request: SetupStatus("setting_up", "Open the link.", link=link))
+            image = staticmethod(lambda: None)
+            cancel = staticmethod(lambda: SetupStatus("not_set_up", "Not set up yet."))
+            accept = staticmethod(lambda values: SetupStatus("setting_up", "Open the link.", link=link))
+            disconnect = staticmethod(lambda: SetupStatus("not_set_up", "Not set up yet."))
+        self.setups = ExtensionSetups(self.found, lambda ext_id: Pairing() if ext_id == "keyed" else None)
+
+    def test_the_link_is_served_for_a_pairing_and_never_stored(self):
+        self.assertEqual(self.setups.link("keyed"), self.ADDRESS)
+        self.assertEqual(self.setups.start("keyed", OWNER).status, "setting_up")
+        entry = self.setups.status("keyed")
+        self.assertEqual((entry.status, entry.note), ("setting_up", "Open the link."))
+        self.assertNotIn(self.ADDRESS, json.dumps(self.row("keyed"), default=str))
+        [card] = self.read(lambda connection: extension_connections.items(self.found, connection))
+        self.assertEqual(card["setup"]["kind"], "pairing")
+        self.assertNotIn("link", card["setup"])
+        self.assertEqual(self.row("keyed")["note"], "Open the link.")
+
+    def test_only_a_pairing_has_one_and_only_an_http_address_is_served(self):
+        for bad in ("javascript:alert(1)", "t.me/x", "https://", "ftp://t.me/x", "https://t.me/a b"):
+
+            class Pairing:
+                status = staticmethod(lambda bad=bad: SetupStatus("setting_up", "Open the link.", link=bad))
+            setups = ExtensionSetups(self.found, lambda ext_id, handler=Pairing(): handler)
+            self.assertIsNone(setups.link("keyed"), bad)
+        # A handler that reports no address at all offers none, and the pairings that do are served as they are.
+        class Bare:
+            status = staticmethod(lambda: SetupStatus("setting_up", "Open the link."))
+        self.assertIsNone(ExtensionSetups(self.found, lambda ext_id: Bare()).link("keyed"))
+        self.assertEqual(self.setups.link("keyed"), self.ADDRESS)
+
+    def test_a_key_set_up_is_never_asked_for_one(self):
+        self.place_renamed("plain")            # the same example under another id, with its key set-up
+        found = self.start()
+        asked = []
+
+        class Handler:
+            def status(self):
+                asked.append("status")
+                return SetupStatus("not_set_up", "Not set up yet.")
+        self.assertIsNone(ExtensionSetups(found, lambda ext_id: Handler()).link("plain"))
+        self.assertEqual(asked, [])
 
 
 class KeptNewTest(KeyedCase):
@@ -380,7 +464,7 @@ class FreshModuleCase(KeyedCase):
                                          if name.split(".")[0] in ("qorqut_keyed", "qorqut_second")}
         for name in modules:
             del sys.modules[name]
-        # The example's own folder (put on the path for the other tests) would otherwise give the module first.
+        # A caller may already have the example on the path ahead of the placed copy.
         sys.path[:] = [entry for entry in sys.path if entry != str(KEYED / "code")]
 
         def restore():
@@ -442,6 +526,25 @@ class LoadCodeTest(FreshModuleCase):
             self.discover(), NO_EXTENSIONS, recorded=(record_contribution(), contribution_of(row)))
         self.assertEqual((selection.ids, loaded["keyed"].tables), (("keyed",), None))
 
+    def test_a_tool_that_setup_tools_names_must_be_a_tool_the_extension_declares(self):
+        from qorqut import extension_registry
+        from qorqut.bootstrap.extension_tables import _sentence
+        self.place_keyed(lambda data: data["setup"].update(tools=["keyed_status"]))
+        found, selection, loaded = self.load()
+        self.assertEqual((selection.ids, found[0].findings, found[0].manifest.setup_tools), (("keyed",), (), ("keyed_status",)))
+        # The tool is declared by the code: the folder passes the manifest rules but names one the code does not declare.
+        for name in [name for name in sys.modules if name.split(".")[0] == "qorqut_keyed"]:
+            del sys.modules[name]
+        shutil.rmtree(self.downloaded / "keyed")
+        self.place_keyed(lambda data: data["setup"].update(tools=["keyed_status", "keyed_undeclared"]))
+        found, selection, loaded = self.load()
+        sentence = "Its code could not be loaded: every tool its `setup.tools` names must be a tool it declares."
+        self.assertEqual((selection.ids, loaded, found[0].findings), ((), {}, (sentence,)))
+        self.assertEqual(extension_registry.load_finding("setup_tools", "keyed"), sentence)
+        # A staged change loads the code in a process of its own, which answers the kind only: the same sentence is written.
+        manifest = SimpleNamespace(id="keyed", factory="qorqut_keyed.extension:create")
+        self.assertEqual(_sentence({"fault": "setup_tools", "detail": None}, manifest), ("setup_tools", sentence))
+
     def test_a_folder_that_is_refused_or_cannot_run_here_is_not_loaded(self):
         self.place_keyed(lambda data: data.update(platforms=["mac"]))
         found, selection, loaded = self.load()
@@ -460,9 +563,14 @@ class LoadCodeTest(FreshModuleCase):
                  (catalog.format("undeclared_probe"),
                   "Its code could not be loaded: its tool names must start with 'keyed_'."),
                  ("\nKeyed.catalog = lambda self: 1 / 0\n", "Its code could not be loaded: ZeroDivisionError."),
-                 ("\nKeyed.owner_routes = lambda self: ()\n", NOT_YET.format("owner_routes")),
+                 # Owner routes are a part of the contract now (test_extension_owner_routes.py); the other kinds of route are not.
+                 ("\nKeyed.integration_routes = lambda self: ()\n", NOT_YET.format("integration_routes")),
+                 ("\nKeyed.agent_routes = lambda self: ()\n", NOT_YET.format("agent_routes")),
                  # The object is judged as the selection will call it: a part set on the instance counts too.
-                 (on_instance.format("global_capabilities"), NOT_YET.format("global_capabilities")),
+                 (on_instance.format("owner_notifications"),
+                  "Its owner_notifications() does not meet the rule for it: it must be None or one transport with a "
+                  "publish method, and at most one extension may give one."),
+                 (on_instance.format("item_kinds"), NOT_YET.format("item_kinds")),
                  (on_instance.format("storage"), NO_TABLES),
                  ("\nKeyed.tables = lambda self: 1 / 0\n", "Its code could not be loaded: ZeroDivisionError."),
                  (tables.format("CREATE TABLE other_items (id TEXT)"), "Its table other_items is not named keyed_…"),
@@ -671,7 +779,7 @@ class GatedServiceTest(KeyedCase):
             "INSERT INTO principals(id,kind,display_name,created_at,updated_at) VALUES(?,'agent','w','now','now')", (worker,)))
         self.write(lambda uow: uow.connection.execute(
             "INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,'now','now')", (worker, worker, "worker", "/w/worker", json.dumps({"role": {"id": "global-worker"}}))))
+            "VALUES(?,?,?,?,?,'now','now')", (worker, worker, "worker", "/w/worker", json.dumps({"role": {"id": "session"}}))))
         self.write(lambda uow: self.found.switch("keyed", worker, True, uow=uow))
         self.assertEqual(self.inner.events[2:], ["start"])
         self.status("needs_attention")
@@ -808,6 +916,32 @@ class GatedServiceTest(KeyedCase):
         self.assertEqual(extension.status(), {"token_saved": False})
         self.assertEqual(extension.setup_handler().status(), SetupStatus("not_set_up"))
         self.assertFalse((self.paths.instance_root / "private").exists())
+
+
+class GuideIntroTest(unittest.TestCase):
+    """The first paragraph of a set-up guide, for the card of a sign-in or pairing extension: never a heading."""
+
+    def intro(self, text, kind="pairing"):
+        registry = SimpleNamespace(plugin_file=lambda extension_id, name: None if text is None else text.encode())
+        entry = SimpleNamespace(id="linked", manifest=SimpleNamespace(setup_kind=kind, setup_guide="instructions/setup.md"))
+        return extension_connections.guide_intro(registry, entry)
+
+    def test_leading_headings_are_skipped(self):
+        self.assertEqual(self.intro("# Setting up\n\nPair it  with\nyour phone.\n\n1. Start."), "Pair it with your phone.")
+        self.assertEqual(self.intro("# Setting up\n\n## Before you start\n\nPair it.\n"), "Pair it.")
+        self.assertEqual(self.intro("# Setting up\nPair it.\n\nMore."), "Pair it.")
+
+    def test_a_guide_that_starts_with_a_paragraph_gives_that_paragraph(self):
+        self.assertEqual(self.intro("Pair it with your phone.\n\n# Later\n\nMore."), "Pair it with your phone.")
+
+    def test_a_guide_with_nothing_but_headings_or_nothing_readable_gives_none(self):
+        self.assertIsNone(self.intro("# Setting up\n\n## Before\n"))
+        self.assertIsNone(self.intro(""))
+        self.assertIsNone(self.intro(None))
+
+    def test_only_the_sign_in_and_pairing_kinds_have_one(self):
+        self.assertIsNone(self.intro("Pair it.", kind="key"))
+        self.assertEqual(self.intro("Pair it.", kind="sign-in"), "Pair it.")
 
 
 if __name__ == "__main__":

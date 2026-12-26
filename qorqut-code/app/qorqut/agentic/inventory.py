@@ -1,62 +1,124 @@
-"""Inventory explicit offline v1.3 asset roots without importing their code."""
-
-from __future__ import annotations
-
 import ast
-import json
 from copy import deepcopy
+from functools import cache
+import json
 import posixpath
 import re
 from urllib.parse import unquote, urlsplit
+
+from qorqut import source_snapshot
 from qorqut_agentic.behavior import sources as instruction_sources
+from qorqut_operations.contracts import DomainError
 
-from .support import ImportFailure, Source, absolute, decoded, digest, encoded, identifier, read_yaml, relative
-
+from .support import (ImportFailure, Source, absolute, canonical, decoded, digest, encoded, identifier, read_yaml, relative)
+from .text import INDEX_PATHS, parse_index, render_text
 
 SOURCE_IDS = {"host", "roles", "email", "content", "content-library", "paper", "fastmail", "telegram", "whatsapp"}
-ROLE_IDS = ("ordubashy", "global-worker", "learning-applier")
+ROLE_IDS = ("ordubashy", "global-worker", "session", "learning-applier", "watcher")
+# Sources recorded by older bindings lack these roles, and their inventories have to be derived again unchanged.
+LATER_ROLE_IDS = frozenset({"watcher", "session", "global-worker"})
 CONTENT_SKILLS = ("content-creation", "content-foundations", "content-gallery",
                   "content-demand-thinking", "pull-framework", "pull-framework-content")
-HOST_PYTHON = ("agents/role_workflow.py", "agents/cleanup_workflow.py", "agents/context.py", "agents/engineering.py", "inbox/defaults.py", "bootstrap/email_guidance.py")
+HOST_PYTHON = ("agents/role_workflow.py", "agents/cleanup_workflow.py", "agents/context.py", "agents/engineering.py",
+               "inbox/defaults.py", "bootstrap/email_guidance.py")
+_AREAS = {"imported-roles": "roles", "overseer-role-skills": "overseer",
+          **dict.fromkeys(("imported-role-skills", "imported-host-builtins", "imported-host-builtins-templates",
+                           "runtime-instructions", "tool-instructions"), "operations")}
+_EMAIL_HOME = "EMAIL_MANAGEMENT_HOME"
+_EMAIL_MODULE = "/bootstrap/email_guidance.py"
+_EMAIL_RENDER = '''text = body.decode("utf-8", "strict")
+parameters = ("EMAIL_MANAGEMENT_HOME",) if PLACEHOLDER in text else ()
+values = {"EMAIL_MANAGEMENT_HOME": str(home(paths, agentic_view=agentic_view))} if parameters else {}
+return render_text(text, parameters, values).encode("utf-8")'''
+_SNAPSHOT = "native/provenance-snapshot/"
+_PENDING = "pending_host_composition"
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def package_area(package_id):
-    if package_id == "imported-roles":
-        return "roles"
-    if package_id == "overseer-role-skills":
-        return "overseer"
-    if package_id in {"imported-role-skills", "imported-host-builtins", "imported-host-builtins-templates", "runtime-instructions", "tool-instructions"}:
-        return "operations"
-    return "plugins"
+    return _AREAS.get(package_id, "plugins")
 
 
 def package_path(package_id):
     identifier(package_id)
-    return "user-preferences" if package_id == "user-preferences" else f"{package_area(package_id)}/{package_id}"
+    return package_id if package_id == "user-preferences" else f"{package_area(package_id)}/{package_id}"
+
+
+def is_preferences(entries, files=("SKILL.md",)):
+    """Whether these are the entries (and files) of the user-preferences package, which holds one fixed skill."""
+    return (len(entries) == 1 and isinstance(entries[0], dict) and "SKILL.md" in files
+            and [entries[0].get(key) for key in ("id", "kind", "path")] == ["preferences", "skill", "SKILL.md"])
+
+
+def same_entries(entries, package):
+    supplied = {(entry.get("id"), entry.get("kind"), entry.get("path")) for entry in entries}
+    return len(supplied) == len(entries) and supplied == {(e["id"], e["kind"], e["path"]) for e in package["entries"]}
+
+
+def _renamed(path, old, new):
+    return path.replace(f"app/{old}/", f"app/{new}/", 1)
+
+
+def _calls(tree, *names):
+    return [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names]
+
+
+def _constant(node, value):
+    return isinstance(node, ast.Constant) and node.value == value
+
+
+def _renders(call, source_id, parameters):
+    """Whether this ``render``/``bundled`` call names the source and passes exactly the declared parameters."""
+    return (len(call.args) == (3 if call.func.id == "render" else 2) and _constant(call.args[-2], source_id)
+            and {keyword.arg for keyword in call.keywords} == set(parameters))
+
+
+def _targets(node):
+    return node.targets if isinstance(node, ast.Assign) else [node.target]
+
+
+def _literal(node):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError):
+        return None
+
+
+def _keyword_only(function):
+    return {argument.arg for argument in function.args.kwonlyargs}
+
+
+def _ids(tree):
+    return {id(node) for node in ast.walk(tree)}
+
+
+def _refs(package):
+    return [f"{package['id']}/{entry['id']}" for entry in package["entries"]]
 
 
 class Inventory:
+    # Both are set only to replay a retained update, whose inventory still used what is retired now.
+    include_retired_aliases = False
+    include_retired_builtin_skills = False
+
     def __init__(self, *, relocated_instructions=True, host_package="qorqut"):
         if host_package not in {"bazarlyk", "qorqut"}:
             raise ValueError("Unknown host package")
-        self.host_package = host_package
-        self.sources, self.packages, self.bindings, self.diagnostics, self.assets = {}, {}, [], [], []
-        self.native_ids = {}
-        self.declarations, self.composition = {}, {}
-        self.relocated_instructions = relocated_instructions
+        self.host_package, self.relocated_instructions = host_package, relocated_instructions
+        self.sources, self.packages, self.native_ids, self.declarations, self.composition = {}, {}, {}, {}, {}
+        self.bindings, self.diagnostics, self.assets = [], [], []
 
     def supplier(self, source, path):
+        """The source and path that really hold ``path`` of ``source``: relocated instructions live in ``roles``."""
         if not self.relocated_instructions:
             return source, path
-        lookup = path.replace("app/bazarlyk/", "app/qorqut/", 1) if source.id == "host" else path
-        target = instruction_sources.location(source.id, lookup)
-        if target is not None and source.id == "host" and self.host_package == "bazarlyk":
-            target = target.replace("app/qorqut/", "app/bazarlyk/", 1)
+        host = source.id == "host"
+        target = instruction_sources.location(source.id, _renamed(path, "bazarlyk", "qorqut") if host else path)
         if target is None:
             return source, path
         if "roles" not in self.sources:
             raise ImportFailure("missing_source", "Agentic instruction sources are required")
-        return self.sources["roles"], target
+        return self.sources["roles"], _renamed(target, "qorqut", self.host_package) if host else target
 
     def read(self, source, path):
         supplier, target = self.supplier(source, path)
@@ -70,538 +132,462 @@ class Inventory:
         supplier, target = self.supplier(source, path)
         return bool(self.alias_paths(source.id, path)) or supplier.exists(target)
 
-    # A new inventory never takes a file from a retired alias; replaying a retained intent does (managed_witness).
-    include_retired_aliases = False
-
     def alias_paths(self, source_id, root):
-        retired = self.include_retired_aliases
-        if source_id == "host" and self.host_package == "bazarlyk":
-            return tuple(path.replace("app/qorqut/", "app/bazarlyk/", 1) for path in
-                         instruction_sources.paths(source_id, root.replace("app/bazarlyk/", "app/qorqut/", 1),
-                                                   include_retired=retired))
-        return instruction_sources.paths(source_id, root, include_retired=retired)
+        old_host = source_id == "host" and self.host_package == "bazarlyk"
+        found = instruction_sources.paths(source_id, _renamed(root, "bazarlyk", "qorqut") if old_host else root,
+                                          include_retired=self.include_retired_aliases)
+        return tuple(_renamed(path, "qorqut", "bazarlyk") for path in found) if old_host else found
 
     def source_paths(self, source, root, **options):
-        if not self.relocated_instructions:
-            return source.tree(root, **options)
-        relocated = self.alias_paths(source.id, root)
-        physical = source.tree(root, **options) if not root or source.exists(root) else ()
-        if not physical and not relocated:
-            return source.tree(root, **options)
-        return sorted(set(physical) | set(relocated))
+        aliases = self.alias_paths(source.id, root) if self.relocated_instructions else ()
+        if self.relocated_instructions and root and not source.exists(root) and aliases:
+            return sorted(aliases)
+        return sorted({*source.tree(root, **options), *aliases})
 
     def attempt(self, source, function, *args, **kwargs):
         try:
             return function(*args, **kwargs)
         except ImportFailure as exc:
             source.issue(exc.code, exc.message, **exc.details)
-            return None
         except (UnicodeError, SyntaxError) as exc:
             source.issue("invalid_source", "Source declaration is not valid UTF-8/Python", reason=str(exc))
-            return None
 
     def package(self, package_id, owner, enabled):
         if package_id not in self.packages:
-            self.packages[package_id] = dict(id=package_id, path=package_path(package_id), name=package_id,
-                description=f"Offline native assets for {owner}; metadata is not authority.",
-                native={"owner": owner, "enabled": enabled, "offline_only": True}, entries=[], files={})
+            self.packages[package_id] = {
+                "id": package_id, "path": package_path(package_id), "name": package_id,
+                "description": f"Offline native assets for {owner}; metadata is not authority.",
+                "native": {"owner": owner, "enabled": enabled, "offline_only": True}, "entries": [], "files": {}}
         return self.packages[package_id]
 
     def put(self, source, package, path, *, kind="resource", template=False, destination=None, data=None,
             symbol=None, line=None, status="preserved"):
         body = self.read(source, path) if data is None else data
-        destination = destination or "native/" + path
-        relative(destination)
+        destination = relative(destination or "native/" + path)
         sha = digest(body)
-        previous = package["files"].get(destination)
-        if previous and previous["sha256"] != sha:
+        if package["files"].get(destination, {"sha256": sha})["sha256"] != sha:
             raise ImportFailure("duplicate_destination", "Different assets have the same destination", path=path)
         supplier, target = self.supplier(source, path)
-        provenance = dict(source_id=supplier.id, path=target, commit=supplier.commit,
-                          source_sha256=supplier.used.get(target, sha), symbol=symbol, line=line)
-        row = dict(**provenance, sha256=sha, destination=f"{package['path']}/{destination}",
-                   package_id=package["id"], kind=kind, native_owner=source.owner,
-                   template=template, enabled=package["native"]["enabled"] and not template, status=status)
+        provenance = {"source_id": supplier.id, "path": target, "commit": supplier.commit,
+                      "source_sha256": supplier.used.get(target, sha), "symbol": symbol, "line": line}
+        row = {**provenance, "sha256": sha, "destination": f"{package['path']}/{destination}", "package_id": package["id"],
+               "kind": kind, "native_owner": source.owner, "template": template,
+               "enabled": package["native"]["enabled"] and not template, "status": status}
         if supplier is not source:
             row["native_source"] = {"source_id": source.id, "path": path}
-        existing_row = next((item for item in self.assets if item["destination"] == row["destination"]
-                             and item["source_id"] == supplier.id and item["path"] == target), None)
-        if existing_row is None:
+        same = ("destination", "source_id", "path")
+        known = next((item for item in self.assets if all(item[key] == row[key] for key in same)), None)
+        if known is None:
             self.assets.append(row)
         elif kind != "resource":
-            existing_row.update(row)
-        package["files"][destination] = dict(content_base64=encoded(body), sha256=sha, provenance=provenance)
+            known.update(row)
+        package["files"][destination] = {"content_base64": encoded(body), "sha256": sha, "provenance": provenance}
         return destination
 
     def entry(self, source, package, path, kind="skill", *, template=False, entry_id=None, **kwargs):
         destination = self.put(source, package, path, kind=kind, template=template, **kwargs)
-        entry_id = entry_id or "asset-" + digest(destination.encode())[:20]
-        found = next((entry for entry in package["entries"] if entry["path"] == destination), None)
-        if found:
-            return f"{package['id']}/{found['id']}"
+        for known in package["entries"]:
+            if known["path"] == destination:
+                return f"{package['id']}/{known['id']}"
         description = f"Native {kind}: {path}"
         if kind == "skill" and not template:
             try:
-                text = decoded(package["files"][destination]["content_base64"]).decode("utf-8", "strict")
+                text = decoded(package["files"][destination]["content_base64"]).decode("utf-8")
             except UnicodeError as exc:
                 raise ImportFailure("invalid_skill", "SKILL.md must be UTF-8", path=path) from exc
             if text.startswith("---\n"):
-                parts = text.split("\n---", 2)
-                if len(parts) < 2:
+                head, closed, _ = text.partition("\n---")
+                if not closed:
                     raise ImportFailure("invalid_frontmatter", "Unclosed SKILL.md frontmatter", path=path)
-                frontmatter = read_yaml(parts[0][4:].encode())
-                if isinstance(frontmatter.get("description"), str) and frontmatter["description"].strip():
-                    description = frontmatter["description"]
-        package["entries"].append(dict(id=identifier(entry_id), kind="template" if template else kind,
-            path=destination, description=description, when_to_use=description,
-            native={"source_id": source.id, "owner": source.owner, "template": template,
-                    "enabled": package["native"]["enabled"] and not template}))
+                stated = read_yaml(head[4:].encode()).get("description")
+                if isinstance(stated, str) and stated.strip():
+                    description = stated
+        entry_id = identifier(entry_id or "asset-" + digest(destination.encode())[:20])
+        package["entries"].append({
+            "id": entry_id, "kind": "template" if template else kind, "path": destination,
+            "description": description, "when_to_use": description,
+            "native": {"source_id": source.id, "owner": source.owner, "template": template,
+                       "enabled": package["native"]["enabled"] and not template}})
         return f"{package['id']}/{entry_id}"
 
     def tree(self, source, package, root, *, template=False, destination_prefix="native/", advertise=True):
+        """Put every file below ``root``; the refs of the advertised skills by source path."""
         refs = {}
         for path in self.source_paths(source, root, root_resources=not root):
-            target = destination_prefix + path
-            if posixpath.basename(path) == "SKILL.md" and advertise:
-                refs[path] = self.entry(source, package, path, template=template, destination=target)
+            options = {"template": template, "destination": destination_prefix + path}
+            if advertise and posixpath.basename(path) == "SKILL.md":
+                refs[path] = self.entry(source, package, path, **options)
             else:
-                self.put(source, package, path, template=template, destination=target)
+                self.put(source, package, path, **options)
         return refs
 
     def binding(self, source, native_id, package, refs, *, kind, template=False, **extra):
-        key = (kind, native_id)
         identity = (source.id, package["id"])
-        if key in self.native_ids and self.native_ids[key] != identity:
+        if self.native_ids.get((kind, native_id), identity) != identity:
             source.issue("duplicate_native_id", "Native ID has incompatible owners", native_id=native_id)
-        self.native_ids[key] = identity
-        self.bindings.append(dict(kind=kind, native_id=native_id, source_id=source.id,
-            owner=source.owner, package_id=package["id"], entry_refs=sorted(set(refs)),
-            enabled=package["native"]["enabled"] and not template, template=template, **extra))
+        self.native_ids[kind, native_id] = identity
+        self.bindings.append({
+            "kind": kind, "native_id": native_id, "source_id": source.id, "owner": source.owner, "package_id": package["id"],
+            "entry_refs": sorted(set(refs)), "enabled": package["native"]["enabled"] and not template,
+            "template": template, **extra})
 
     def native_manifest(self, source, package, path, *, base="", template=False, role=False, canonical=None):
         body = self.read(source, path)
         manifest = read_yaml(body)
         native_id = identifier(manifest.get("id"))
         self.put(source, package, path, data=body, kind="manifest", template=template)
-        refs, skill_bindings = [], []
-        resolve = lambda value: relative(posixpath.join(base, relative(value)))
+
+        def located(value):
+            return relative(posixpath.join(base, relative(value)))
+
+        refs, bound = [], {}
         if role:
-            brief = resolve(manifest.get("brief"))
-            refs.append(self.entry(source, package, brief, "instruction"))
+            refs.append(self.entry(source, package, located(manifest.get("brief")), "instruction"))
         else:
             for field in ("tools", "rules", "config_schema"):
-                value = resolve(manifest.get(field))
-                self.put(source, package, value, kind="metadata", template=template)
+                self.put(source, package, located(manifest.get(field)), kind="metadata", template=template)
         skills = manifest.get("skills", [])
         if not isinstance(skills, list):
             raise ImportFailure("invalid_manifest", "skills must be a list", path=path)
-        seen = set()
         for skill in skills:
             if not isinstance(skill, dict):
                 raise ImportFailure("invalid_manifest", "skill must be a mapping", path=path)
-            skill_id, skill_path = identifier(skill.get("id")), resolve(skill.get("path"))
-            if skill_id in seen:
+            skill_id, skill_path = identifier(skill.get("id")), located(skill.get("path"))
+            if skill_id in bound:
                 raise ImportFailure("duplicate_native_id", "Duplicate skill ID within native manifest", path=path)
-            seen.add(skill_id)
             if posixpath.basename(skill_path) != "SKILL.md":
                 raise ImportFailure("invalid_manifest", "Native skill path must end in SKILL.md", path=skill_path)
-            if canonical is not None:
-                target_path = f"skills/{skill_id}/SKILL.md"
-                target = canonical["files"].get("native/" + target_path)
-                if target is None:
-                    raise ImportFailure("missing_canonical_skill", "Native content skill has no adapted entry", path=skill_path)
-                source_bytes = self.read(source, skill_path)
-                ref = next(f"{canonical['id']}/{e['id']}" for e in canonical["entries"] if e["path"] == "native/" + target_path)
-                # Original native bytes remain reconstructable, but never enter the active catalog as a second skill.
-                self.tree(source, package, posixpath.dirname(skill_path), advertise=False,
-                          destination_prefix="native/provenance-snapshot/" )
-                choice = dict(native_skill_id=skill_id, canonical_entry=ref,
-                    original_sha256=digest(source_bytes), canonical_sha256=target["sha256"],
-                    adaptation="qorqut-content/PROVENANCE.md", snapshot_only=True,
-                    provenance_snapshot="native/provenance-snapshot/" + skill_path)
+            folder, extra = posixpath.dirname(skill_path), {}
+            if canonical is None:
+                ref = self.tree(source, package, folder, template=template)[skill_path]
             else:
-                found = self.tree(source, package, posixpath.dirname(skill_path), template=template)
-                ref = found[skill_path]
-                choice = dict(native_skill_id=skill_id, canonical_entry=ref)
+                # The adapted skill stays the only active one; the original is kept beside it as a snapshot.
+                target = f"native/skills/{skill_id}/SKILL.md"
+                if target not in canonical["files"]:
+                    raise ImportFailure("missing_canonical_skill", "Native content skill has no adapted entry", path=skill_path)
+                original = self.read(source, skill_path)
+                ref = next(f"{canonical['id']}/{entry['id']}" for entry in canonical["entries"] if entry["path"] == target)
+                self.tree(source, package, folder, advertise=False, destination_prefix=_SNAPSHOT)
+                extra = {"original_sha256": digest(original), "canonical_sha256": canonical["files"][target]["sha256"],
+                         "adaptation": "qorqut-content/PROVENANCE.md", "snapshot_only": True,
+                         "provenance_snapshot": _SNAPSHOT + skill_path}
             refs.append(ref)
-            skill_bindings.append(choice)
+            bound[skill_id] = {"native_skill_id": skill_id, "canonical_entry": ref, **extra}
         self.binding(source, native_id, package, refs, kind="role" if role else "plugin", template=template,
-                     manifest_path=path, skills=skill_bindings)
+                     manifest_path=path, skills=list(bound.values()))
         return refs
 
     def declared(self, source, package, index_path, source_paths):
-        """Inventory a closed Markdown subtree and prove each declared source call site."""
-        from .text import parse_index, render_text
-        from qorqut_operations.contracts import DomainError
-
+        """Import the indexed Markdown fragments, each proven by an exact renderer call at its declared source site."""
         if not self.exists(source, index_path):
             return
         self.put(source, package, index_path, kind="metadata")
-        index_body = self.read(source, index_path)
-        entries = parse_index(index_body)
-        agentic_supplied = json.loads(index_body)["schema_version"] == 2
-        prefix = posixpath.dirname(index_path) + "/"
-        indexed = set()
-        trees, sites = {}, {}
+        index = self.read(source, index_path)
+        entries = parse_index(index)
+        relocated = json.loads(index)["schema_version"] == 2
+        folder = posixpath.dirname(index_path)
+
+        @cache
+        def parsed(raw):
+            return ast.parse(raw.decode("utf-8"))
+
+        @cache
+        def renderers(raw, symbol):
+            nodes = [parsed(raw)]
+            for part in symbol.split("."):
+                nodes = [node for parent in nodes for node in getattr(parent, "body", [])
+                         if isinstance(node, (*_FUNCTIONS, ast.ClassDef)) and node.name == part
+                         or isinstance(node, (ast.Assign, ast.AnnAssign))
+                         and any(isinstance(target, ast.Name) and target.id == part for target in _targets(node))]
+            return [call for node in nodes for call in _calls(node, "render", "bundled")
+                    if len(call.args) >= 2 and isinstance(call.args[-1], ast.Constant)]
+
         for entry in entries:
-            path, site = entry["path"], entry["source_site"]
-            if agentic_supplied and instruction_sources.location(source.id, path) is None:
+            path, site, parameters = entry["path"], entry["source_site"], entry["parameters"]
+            if relocated and instruction_sources.location(source.id, path) is None:
                 raise ImportFailure("invalid_text_index", "Agentic-supplied declaration has no canonical source alias", path=path)
             source_path, symbol = site.split(":")
-            if not path.startswith(prefix) or source_path not in source_paths:
+            if not path.startswith(folder + "/") or source_path not in source_paths:
                 raise ImportFailure("invalid_text_index", "Declaration is outside the bounded source contract", path=path, source_site=site)
-            text = self.read(source, path).decode("utf-8", "strict")
+            text = self.read(source, path).decode("utf-8")
             try:
-                render_text(text, entry["parameters"], {name: "" for name in entry["parameters"]})
+                render_text(text, parameters, dict.fromkeys(parameters, ""))
             except DomainError as exc:
                 raise ImportFailure("invalid_text_index", exc.message, path=path) from exc
             raw = self.read(source, source_path)
-            # Several fragments share one source site. Reuse only parsing of
-            # exact bytes read during this inventory; validate each call below.
-            site_key = (raw, symbol)
-            if site_key not in sites:
-                if raw not in trees:
-                    trees[raw] = ast.parse(raw.decode("utf-8", "strict"))
-                nodes = [trees[raw]]
-                for part in symbol.split("."):
-                    found = []
-                    for parent in nodes:
-                        for node in getattr(parent, "body", []):
-                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == part:
-                                found.append(node)
-                            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                                if any(isinstance(target, ast.Name) and target.id == part for target in targets):
-                                    found.append(node)
-                    nodes = found
-                sites[site_key] = [n for root in nodes for n in ast.walk(root) if isinstance(n, ast.Call)
-                                  and isinstance(n.func, ast.Name) and n.func.id in {"render", "bundled"}
-                                  and len(n.args) >= 2 and isinstance(n.args[-1], ast.Constant)]
-            calls = [n for n in sites[site_key] if n.args[-1].value == path]
-            valid = [n for n in calls if len(n.args) == (3 if n.func.id == "render" else 2)
-                     and isinstance(n.args[-2], ast.Constant) and n.args[-2].value == source.id
-                     and {k.arg for k in n.keywords} == set(entry["parameters"])]
-            if not valid or len(valid) != len(calls):
+            calls = [call for call in renderers(raw, symbol) if call.args[-1].value == path]
+            if not calls or not all(_renders(call, source.id, parameters) for call in calls):
                 raise ImportFailure("unresolved_source_site", "No exact renderer call with declared parameters at source_site", path=path, source_site=site)
             self.entry(source, package, path, "instruction", entry_id=entry["id"])
-            row = next(a for a in self.assets if
-                       (a.get("native_source") or {"source_id": a["source_id"], "path": a["path"]})
-                       == {"source_id": source.id, "path": path})
-            row.update(parameters=entry["parameters"], source_site=site,
-                       source_site_sha256=digest(raw), source_site_lines=sorted(n.lineno for n in valid))
-            self.declarations[(source.id, path)] = entry
-            self.composition.setdefault((source.id, source_path), []).append(dict(
-                asset_path=path, parameters=entry["parameters"], source_site=site,
-                lines=sorted(n.lineno for n in valid), source_sha256=digest(raw)))
-            indexed.add(path)
-        for path in self.source_paths(source, prefix.rstrip("/")):
+            native, lines, sha = {"source_id": source.id, "path": path}, sorted(call.lineno for call in calls), digest(raw)
+            row = next(asset for asset in self.assets
+                       if (asset.get("native_source") or {key: asset[key] for key in native}) == native)
+            row.update(parameters=parameters, source_site=site, source_site_sha256=sha, source_site_lines=lines)
+            self.declarations[source.id, path] = entry
+            self._compose(source, source_path, asset_path=path, parameters=parameters, source_site=site, lines=lines, source_sha256=sha)
+        indexed = {entry["path"] for entry in entries}
+        for path in self.source_paths(source, folder):
             if path.endswith(".md") and path not in indexed:
                 source.issue("undeclared_instruction", "Markdown fragment is absent from its index", path=path)
 
+    def _compose(self, source, path, **contract):
+        self.composition.setdefault((source.id, path), []).append(contract)
+
     def _declared_calls(self, source, path, tree):
-        """Return only independently checked calls; unknown render calls stay pending."""
-        valid, unresolved = set(), []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in {"render", "bundled"}:
-                continue
-            # Email's byte renderer is a separate explicit contract, not a Markdown index call.
-            if path.endswith("/bootstrap/email_guidance.py"):
-                continue
-            count = 3 if node.func.id == "render" else 2
-            args = node.args
-            declaration = self.declarations.get((source.id, args[-1].value)) if args and isinstance(args[-1], ast.Constant) else None
-            if (len(args) == count and declaration is not None
-                    and isinstance(args[-2], ast.Constant) and args[-2].value == source.id
-                    and {k.arg for k in node.keywords} == set(declaration["parameters"])):
-                valid.update(id(child) for child in ast.walk(node))
-            else:
-                unresolved.append(dict(line=node.lineno, status="pending_host_composition", reason="undeclared renderer call"))
-        return valid, unresolved
+        """The ids of all nodes inside declared renderer calls, and a pending record for every other renderer call."""
+        covered, unresolved = set(), []
+        if not path.endswith(_EMAIL_MODULE):  # Its byte renderer has its own contract, see email_composition.
+            for call in _calls(tree, "render", "bundled"):
+                last = call.args[-1] if call.args else None
+                declaration = self.declarations.get((source.id, last.value)) if isinstance(last, ast.Constant) else None
+                if declaration is not None and _renders(call, source.id, declaration["parameters"]):
+                    covered |= _ids(call)
+                else:
+                    unresolved.append({"line": call.lineno, "status": _PENDING, "reason": "undeclared renderer call"})
+        return covered, unresolved
 
     def builtin_skill_composition(self, source, package, path, tree):
-        skill_path = {
-            f"app/{self.host_package}/agents/role_workflow.py": f"app/{self.host_package}/agents/skills/role/SKILL.md",
-            f"app/{self.host_package}/agents/cleanup_workflow.py": f"app/{self.host_package}/agents/skills/cleanup/SKILL.md",
-        }.get(path)
-        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-        if skill_path is None or "skill_files" not in functions:
+        agents = f"app/{self.host_package}/agents/"
+        skills = {agents + "cleanup_workflow.py": agents + "skills/cleanup/SKILL.md"}
+        if self.include_retired_builtin_skills:
+            skills[agents + "role_workflow.py"] = agents + "skills/role/SKILL.md"
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        if path not in skills or "skill_files" not in functions:
             return
-        calls = [n for n in ast.walk(functions["skill_files"]) if isinstance(n, ast.Call)
-                 and isinstance(n.func, ast.Name) and n.func.id == "read_resource"
-                 and len(n.args) == 3 and ast.unparse(n.args[0]) == "agentic_view"
-                 and isinstance(n.args[1], ast.Constant) and n.args[1].value == "host"
-                 and isinstance(n.args[2], ast.Constant) and n.args[2].value == skill_path]
-        compatible = all(name in functions and "agentic_view" in {a.arg for a in functions[name].args.kwonlyargs}
-                         for name in ("skill_files", "skill_metadata"))
-        if not calls or not compatible or "native/" + skill_path not in package["files"]:
-            source.issue("pending_host_composition", "Built-in skill lacks its managed resource contract", path=path, severity="pending")
+        skill = skills[path]
+        lines = [call.lineno for call in _calls(functions["skill_files"], "read_resource")
+                 if len(call.args) == 3 and ast.unparse(call.args[0]) == "agentic_view"
+                 and _constant(call.args[1], "host") and _constant(call.args[2], skill)]
+        if (not lines or "native/" + skill not in package["files"]
+                or not all(name in functions and "agentic_view" in _keyword_only(functions[name])
+                           for name in ("skill_files", "skill_metadata"))):
+            source.issue(_PENDING, "Built-in skill lacks its managed resource contract", path=path, severity="pending")
             return
-        self.composition.setdefault((source.id, path), []).append(dict(asset_path=skill_path, parameters=[],
-            source_site=path + ":skill_files", lines=[n.lineno for n in calls], source_sha256=digest(self.read(source, path))))
+        self._compose(source, path, asset_path=skill, parameters=[], source_site=path + ":skill_files", lines=lines,
+                      source_sha256=digest(self.read(source, path)))
 
     def email_guide(self, source, package, root):
-        """Import the canonical guide from explicit offline bytes, never instance discovery."""
+        """Import the email guide from the supplied ``root``, or from the package's own factory template when None."""
         from qorqut.bootstrap import email_guidance
-        from .text import render_text
-        from qorqut_operations.contracts import DomainError
 
-        prefix = "skills/email-management/instance-template/"
         if root is not None:
-            # An authored snapshot is not a factory template: it needs only the common entry files and keeps whatever else it holds.
-            required = set(email_guidance.GUIDE_FILES)
+            required, prefix = set(email_guidance.GUIDE_FILES), ""
             source = Source("email-guidance", root, source.owner, source.enabled, self.diagnostics)
             self.sources[source.id] = source
-            prefix = ""
             files = self.source_paths(source, "", root_resources=True)
         else:
             version = read_yaml(self.read(source, "plugin.yaml")).get("version")
-            required = email_guidance.template_files(version)
+            required, prefix = email_guidance.template_files(version), "skills/email-management/instance-template/"
             if required is None:
                 raise ImportFailure("unsupported_email_guidance", "Email Management package version has no known factory template",
                                     version=str(version))
-            files = [prefix + path for path in sorted(required)]
-        relative_files = {path.removeprefix(prefix) for path in files}
-        if not required <= relative_files:
-            raise ImportFailure("missing_email_guidance", "Offline email guide lacks required files",
-                                missing=sorted(required - relative_files))
+            files = [prefix + name for name in sorted(required)]
+        missing = set(required) - {path.removeprefix(prefix) for path in files}
+        if missing:
+            raise ImportFailure("missing_email_guidance", "Offline email guide lacks required files", missing=sorted(missing))
         if len(files) > 2048:
             raise ImportFailure("oversized_resource", "Offline email guide has too many resources")
         size = 0
         for path in files:
-            name = path.removeprefix(prefix)
-            data = self.read(source, path)
+            name, data = path.removeprefix(prefix), self.read(source, path)
             size += len(data)
             if size > 64 * 1024 * 1024:
                 raise ImportFailure("oversized_resource", "Offline email guide exceeds 64 MiB")
             if path.endswith(".md"):
                 try:
-                    text = data.decode("utf-8", "strict")
-                    parameters = ["EMAIL_MANAGEMENT_HOME"] if "{{EMAIL_MANAGEMENT_HOME}}" in text else []
-                    render_text(text, parameters, {parameter: "" for parameter in parameters})
+                    text = data.decode("utf-8")
+                    values = {_EMAIL_HOME: ""} if "{{%s}}" % _EMAIL_HOME in text else {}
+                    render_text(text, values, values)
                 except (UnicodeError, DomainError) as exc:
                     raise ImportFailure("invalid_email_guidance", "Offline email guidance has invalid text/placeholders", path=path) from exc
-            kwargs = dict(destination="guidance/email/" + name, data=data,
-                          symbol="email-guidance" if source.id == "email" else None)
+            options = {"destination": "guidance/email/" + name, "data": data,
+                       "symbol": "email-guidance" if source.id == "email" else None}
             if name == "SKILL.md":
-                self.entry(source, package, path, "instruction", entry_id="email-guidance", **kwargs)
+                self.entry(source, package, path, "instruction", entry_id="email-guidance", **options)
             else:
-                self.put(source, package, path, **kwargs)
+                self.put(source, package, path, **options)
 
     def email_composition(self, source, path, tree):
-        """Check the explicit email source contract and canonical home lookup without execution."""
-        from .text import render_text
-        from qorqut_operations.contracts import DomainError
-
-        expected = dict(schema_version=1, parameters=["EMAIL_MANAGEMENT_HOME"],
-                        discovery_source="skills/email-management/SKILL.md",
-                        canonical_package="imported-email-management", canonical_path="guidance/email/SKILL.md")
-        declarations = [node for node in tree.body if isinstance(node, ast.Assign)
-                        and any(isinstance(t, ast.Name) and t.id == "EMAIL_COMPOSITION" for t in node.targets)]
-        try:
-            declared = ast.literal_eval(declarations[0].value) if len(declarations) == 1 else None
-        except (TypeError, ValueError):
-            declared = None
+        """Whether the module declares and implements the one email rendering contract; its code is only compared."""
+        expected = {"schema_version": 1, "parameters": [_EMAIL_HOME], "discovery_source": "skills/email-management/SKILL.md",
+                    "canonical_package": "imported-email-management", "canonical_path": "guidance/email/SKILL.md"}
+        declared = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == "EMAIL_COMPOSITION" for target in node.targets)]
         functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-        if declared != expected or not {"render", "home", "skill_files"} <= functions.keys():
+        if (len(declared) != 1 or _literal(declared[0]) != expected
+                or not all(name in functions and "agentic_view" in _keyword_only(functions[name])
+                           for name in ("render", "home", "skill_files"))):
             return False
-        if any("agentic_view" not in {a.arg for a in functions[name].args.kwonlyargs} for name in ("render", "home", "skill_files")):
-            return False
-        # A declared name alone is not coverage. Verify the actual one-pass implementation
-        # shape and canonical lookup; these AST expressions are compared, never evaluated.
-        render_body = functions["render"].body
-        if render_body and isinstance(render_body[0], ast.Expr) and isinstance(render_body[0].value, ast.Constant):
-            render_body = render_body[1:]
-        expected_render = ast.parse('''text = body.decode("utf-8", "strict")
-parameters = ("EMAIL_MANAGEMENT_HOME",) if PLACEHOLDER in text else ()
-values = {"EMAIL_MANAGEMENT_HOME": str(home(paths, agentic_view=agentic_view))} if parameters else {}
-return render_text(text, parameters, values).encode("utf-8")''').body
-        if [ast.dump(n) for n in render_body] != [ast.dump(n) for n in expected_render]:
-            return False
-        home_calls = [n for n in ast.walk(functions["home"]) if isinstance(n, ast.Call)
-                      and ast.unparse(n.func) == "agentic_view.layer.catalog.read_resource"]
-        if not any([arg.value for arg in n.args if isinstance(arg, ast.Constant)] == [
-                expected["canonical_package"], expected["canonical_path"]] for n in home_calls):
-            return False
-        home_returns = [n for n in ast.walk(functions["home"]) if isinstance(n, ast.Return)]
-        if len(home_returns) != 1 or ast.unparse(home_returns[0].value) != "Path(agentic_view.layer.root) / Path(root_path).parent":
-            return False
-        email = self.sources.get("email")
-        if email is None:
+        body, home = functions["render"].body, list(ast.walk(functions["home"]))
+        if isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            body = body[1:]
+        lookups = [[argument.value for argument in node.args if isinstance(argument, ast.Constant)] for node in home
+                   if isinstance(node, ast.Call) and ast.unparse(node.func) == "agentic_view.layer.catalog.read_resource"]
+        returns = [ast.unparse(node.value) if node.value else None for node in home if isinstance(node, ast.Return)]
+        if ([ast.dump(node) for node in body] != [ast.dump(node) for node in ast.parse(_EMAIL_RENDER).body]
+                or [expected["canonical_package"], expected["canonical_path"]] not in lookups
+                or returns != ["Path(agentic_view.layer.root) / Path(root_path).parent"] or "email" not in self.sources):
             return False
         try:
-            discovery = self.read(email, expected["discovery_source"]).decode("utf-8", "strict")
-            render_text(discovery, expected["parameters"], {"EMAIL_MANAGEMENT_HOME": ""})
+            discovery = self.read(self.sources["email"], expected["discovery_source"]).decode("utf-8")
+            render_text(discovery, [_EMAIL_HOME], {_EMAIL_HOME: ""})
         except (UnicodeError, DomainError, ImportFailure):
             return False
-        self.composition[(source.id, path)] = [dict(**expected, source_sha256=digest(self.read(source, path)),
-                                                   status="declared_email_composition")]
+        self.composition[source.id, path] = [{**expected, "source_sha256": digest(self.read(source, path)),
+                                              "status": "declared_email_composition"}]
         return True
 
     def isolate_templates(self):
-        """Separate inactive seeds/provenance while retaining exact native relative paths."""
+        """Move templates and provenance snapshots of each package into its inactive ``-templates`` package."""
         for package in list(self.packages.values()):
-            package_id = package["id"]
-            rows = [row for row in self.assets if row["package_id"] == package_id and
-                    (row["template"] or "/native/provenance-snapshot/" in row["destination"])]
+            package_id, root = package["id"], package["path"] + "/"
+            rows = [row for row in self.assets if row["package_id"] == package_id
+                    and (row["template"] or "/" + _SNAPSHOT in row["destination"])]
             if not rows:
                 continue
-            inactive_id = package_id + "-templates"
-            inactive = self.package(inactive_id, package["native"]["owner"], False)
-            moved = {row["destination"].removeprefix(f"{package['path']}/") for row in rows}
+            inactive = self.package(package_id + "-templates", package["native"]["owner"], False)
+            moved = {row["destination"].removeprefix(root) for row in rows}
             for path in moved:
                 inactive["files"][path] = package["files"].pop(path)
-            retained = []
-            refs = {}
+            retained, refs = [], {}
             for entry in package["entries"]:
-                if entry["path"] in moved:
-                    entry["native"].update(template=True, enabled=False)
-                    if entry["kind"] != "template":
-                        entry["kind"] = "template"
-                    inactive["entries"].append(entry)
-                    refs[f"{package_id}/{entry['id']}"] = f"{inactive_id}/{entry['id']}"
-                else:
+                if entry["path"] not in moved:
                     retained.append(entry)
+                    continue
+                entry["native"].update(template=True, enabled=False)
+                entry["kind"] = "template"
+                inactive["entries"].append(entry)
+                refs[f"{package_id}/{entry['id']}"] = f"{inactive['id']}/{entry['id']}"
             package["entries"] = retained
             for row in rows:
-                row.update(package_id=inactive_id, destination=row["destination"].replace(
-                    f"{package['path']}/", f"{inactive['path']}/", 1), enabled=False, template=True)
+                row.update(package_id=inactive["id"], enabled=False, template=True,
+                           destination=row["destination"].replace(root, inactive["path"] + "/", 1))
             for binding in self.bindings:
+                own = binding["package_id"] == package_id
                 binding["entry_refs"] = [refs.get(ref, ref) for ref in binding["entry_refs"]]
                 for skill in binding.get("skills", []):
                     skill["canonical_entry"] = refs.get(skill["canonical_entry"], skill["canonical_entry"])
-                    if binding["package_id"] == package_id and skill.get("provenance_snapshot") in moved:
-                        skill["provenance_package_id"] = inactive_id
-                if binding["package_id"] == package_id and binding.get("template"):
-                    binding.update(package_id=inactive_id, enabled=False)
-                elif binding["package_id"] == package_id:
-                    binding["entry_refs"] = [ref for ref in binding["entry_refs"] if not ref.startswith(inactive_id + "/")]
+                    if own and skill.get("provenance_snapshot") in moved:
+                        skill["provenance_package_id"] = inactive["id"]
+                if own and binding.get("template"):
+                    binding.update(package_id=inactive["id"], enabled=False)
+                elif own:
+                    binding["entry_refs"] = [ref for ref in binding["entry_refs"] if not ref.startswith(inactive["id"] + "/")]
 
     def embedded(self, source, package, path, *, metadata=False):
+        """Import instruction texts written inside a Python module and record what cannot be proven complete.
+
+        ``metadata`` is for connector modules, whose declarations are kept as evidence too. Nothing is evaluated."""
         raw = self.read(source, path)
         try:
             text = raw.decode("utf-8")
             tree = ast.parse(text)
         except (UnicodeError, SyntaxError) as exc:
             raise ImportFailure("invalid_python", "Cannot parse instruction source", path=path) from exc
+        nodes = list(ast.walk(tree))
         covered, records = self._declared_calls(source, path, tree)
         self.builtin_skill_composition(source, package, path, tree)
-        email_contract = path.endswith("/bootstrap/email_guidance.py") and self.email_composition(source, path, tree)
-        has_contract = bool(self.composition.get((source.id, path)))
-        # Operational validation errors are diagnostics, never instruction fragments.
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "DomainError":
-                covered.update(id(child) for child in ast.walk(node))
-        for container in ast.walk(tree):
-            if isinstance(container, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if container.body and isinstance(container.body[0], ast.Expr):
-                    covered.add(id(container.body[0].value))  # Documentation is not an authored prompt.
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+        email = path.endswith(_EMAIL_MODULE)
+        email_declared = email and self.email_composition(source, path, tree)
+        contracts = self.composition.get((source.id, path))
+
+        def pending(message):
+            source.issue(_PENDING, message, path=path, severity="pending")
+
+        def record(node, status=_PENDING, **fields):
+            records.append({**fields, "line": node.lineno, "status": status})
+
+        def segment(node):
+            return ast.get_source_segment(text, node)
+
+        def extract(name, value, line):
+            self.entry(source, package, path, "instruction", data=value.encode(), symbol=name, line=line,
+                       destination=f"native/extracted/{path}/{name}.txt")
+
+        def prose(node):
+            return [part for part in ast.walk(node) if isinstance(part, ast.Constant) and isinstance(part.value, str)
+                    and part.value and id(part) not in covered]
+
+        for call in _calls(tree, "DomainError"):  # Validation messages are not instructions, and neither are docstrings.
+            covered |= _ids(call)
+        for node in nodes:
+            if isinstance(node, (ast.Module, ast.ClassDef, *_FUNCTIONS)) and node.body and isinstance(node.body[0], ast.Expr):
+                covered.add(id(node.body[0].value))
+        for node in nodes:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None or id(node.value) in covered:
                 continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            name = ast.unparse(targets[0])
-            try:
-                value = ast.literal_eval(node.value)
-            except (ValueError, TypeError):
-                value = None
-            is_instruction = any(word in name.upper() for word in ("INSTRUCTIONS", "GUIDANCE", "NOTE", "PROMPT"))
-            if id(node.value) in covered:
-                continue
-            if isinstance(value, str) and is_instruction and value:
-                if has_contract:
-                    records.append(dict(symbol=name, line=node.lineno, status="pending_host_composition",
-                                        reason="New embedded instruction has no Markdown declaration"))
-                    continue
-                destination = f"native/extracted/{path}/{name}.txt"
-                self.entry(source, package, path, "instruction", data=value.encode(), destination=destination,
-                           symbol=name, line=node.lineno)
-                covered.update(id(child) for child in ast.walk(node.value))
-            elif not metadata and (is_instruction or name in {"work", "bundle", "orientation"}) and value is None and not has_contract:
-                records.append(dict(symbol=name, line=node.lineno,
-                                    expression=ast.get_source_segment(text, node.value),
-                                    status="pending_host_composition"))
-            elif metadata and isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in targets):
-                # Source expressions are evidence only; no eval, imported module, or executable tool entry.
-                records.append(dict(symbol=name, line=node.lineno, expression=ast.get_source_segment(text, node.value),
-                                    literal=value, status="native_metadata"))
+            targets = _targets(node)
+            name, value = ast.unparse(targets[0]), _literal(node.value)
+            instruction = any(word in name.upper() for word in ("INSTRUCTIONS", "GUIDANCE", "NOTE", "PROMPT"))
+            if instruction and value and isinstance(value, str):
+                if contracts:
+                    record(node, symbol=name, reason="New embedded instruction has no Markdown declaration")
+                else:
+                    extract(name, value, node.lineno)
+                    covered |= _ids(node.value)
+            elif metadata:
+                if isinstance(node, ast.Assign) and all(isinstance(target, ast.Name) for target in targets):
+                    record(node, "native_metadata", symbol=name, expression=segment(node.value), literal=value)
+            elif value is None and not contracts and (instruction or name in {"work", "bundle", "orientation"}):
+                record(node, symbol=name, expression=segment(node.value))
         if metadata:
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "orientation":
-                    calls = [n for n in ast.walk(node) if isinstance(n, ast.Call) and id(n) in covered]
-                    leftovers = [n for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)
-                                 and n.value and id(n) not in covered]
-                    if not calls or leftovers:
-                        records.append(dict(symbol=node.name, line=node.lineno,
-                                            expression=ast.get_source_segment(text, node),
-                                            status="pending_host_composition"))
-                        source.issue("pending_host_composition", "Native orientation lacks complete declared composition",
-                                     path=path, severity="pending")
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "guidance":
-                    leftovers = [n for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)
-                                 and n.value and id(n) not in covered]
-                    if has_contract and leftovers:
-                        source.issue("pending_host_composition", "Native guidance contains undeclared prose", path=path, severity="pending")
-                    returns = [n for n in ast.walk(node) if isinstance(n, ast.Return)]
-                    if len(returns) == 1:
-                        try:
-                            value = ast.literal_eval(returns[0].value)
-                        except (ValueError, TypeError):
-                            value = None
-                        if isinstance(value, str):
-                            self.entry(source, package, path, "instruction", data=value.encode(), symbol=node.name,
-                                       line=returns[0].lineno, destination=f"native/extracted/{path}/guidance.txt")
-                            covered.update(id(n) for n in ast.walk(returns[0]))
-            # Record operation/connection declaration calls as non-executable metadata.
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
-                        "OperationDescriptor", "CatalogEntry", "NativeConnection", "CalendarProvider"}:
-                    records.append(dict(line=node.lineno, expression=ast.get_source_segment(text, node),
-                                        status="native_metadata"))
+            for node in nodes:
+                if not isinstance(node, _FUNCTIONS):
+                    continue
+                if node.name == "orientation":
+                    if prose(node) or not any(isinstance(part, ast.Call) and id(part) in covered for part in ast.walk(node)):
+                        record(node, symbol=node.name, expression=segment(node))
+                        pending("Native orientation lacks complete declared composition")
+                elif node.name == "guidance":
+                    if contracts and prose(node):
+                        pending("Native guidance contains undeclared prose")
+                    returns = [part for part in ast.walk(node) if isinstance(part, ast.Return)]
+                    value = _literal(returns[0].value) if len(returns) == 1 and returns[0].value else None
+                    if isinstance(value, str):
+                        extract(node.name, value, returns[0].lineno)
+                        covered |= _ids(returns[0])
+            for call in _calls(tree, "OperationDescriptor", "CatalogEntry", "NativeConnection", "CalendarProvider"):
+                record(call, "native_metadata", expression=segment(call))
+            if (any(item["status"] == _PENDING for item in records)
+                    and not any(issue["code"] == _PENDING and issue.get("path") == path for issue in source.diagnostics)):
+                pending("Undeclared native composition")
         else:
-            # Long authored fragments inside composition logic are not a fully rendered prompt.
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) >= 80
-                        and id(node) not in covered and node is not getattr(tree.body[0], "value", None)):
-                    records.append(dict(line=node.lineno, text=node.value, status="pending_host_composition"))
-            if path.endswith("/bootstrap/email_guidance.py"):
-                # The only rendered instruction is the supplied native skill with an instance path substitution.
-                if not email_contract:
-                    records = [dict(symbol=node.name, line=node.lineno,
-                                    expression=ast.get_source_segment(text, node), status="pending_host_composition")
-                               for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "render"]
+            for node in prose(tree):
+                if len(node.value) >= 80 and node is not getattr(tree.body[0], "value", None):
+                    record(node, text=node.value)
+            if email and not email_declared:
+                records = []
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name == "render":
+                        record(node, symbol=node.name, expression=segment(node))
             if records:
-                source.issue("pending_host_composition", "Dynamic host instruction composition requires later integration",
-                             path=path, severity="pending")
-        if metadata and any(r["status"] == "pending_host_composition" for r in records) and not any(
-                d["code"] == "pending_host_composition" and d.get("path") == path for d in source.diagnostics):
-            source.issue("pending_host_composition", "Undeclared native composition", path=path, severity="pending")
-        if has_contract:
-            from .support import canonical
-            self.put(source, package, path, kind="metadata", data=canonical({
-                "status": "declared_composition", "source_sha256": digest(raw),
-                "contracts": self.composition[(source.id, path)]}),
-                destination=f"native/extracted/{path}/composition.json", status="declared_composition")
+                pending("Dynamic host instruction composition requires later integration")
+
+        def evidence(name, value, status):
+            self.put(source, package, path, kind="metadata", data=canonical(value), status=status,
+                     destination=f"native/extracted/{path}/{name}.json")
+
+        if contracts:
+            evidence("composition", {"status": "declared_composition", "source_sha256": digest(raw), "contracts": contracts},
+                     "declared_composition")
         if records:
-            from .support import canonical
-            self.put(source, package, path, kind="metadata", data=canonical(records),
-                     destination=f"native/extracted/{path}/source-records.json",
-                     status="pending_host_composition" if any(r["status"] == "pending_host_composition" for r in records) else "metadata")
+            evidence("source-records", records, _PENDING if any(item["status"] == _PENDING for item in records) else "metadata")
 
     def links(self):
         for package in self.packages.values():
-            for path, item in package["files"].items():
+            files = package["files"]
+            for path, item in files.items():
                 if not path.endswith(".md") or "/provenance-snapshot/" in path:
                     continue
-                text = decoded(item["content_base64"]).decode("utf-8", "replace")
-                for link in re.findall(r"\]\(([^\s)]+)(?:\s+[^)]*)?\)", text):
+                for link in re.findall(r"\]\(([^\s)]+)(?:\s+[^)]*)?\)", decoded(item["content_base64"]).decode("utf-8", "replace")):
                     url = urlsplit(link.strip("<>"))
                     if url.scheme or url.netloc or not url.path:
                         continue
                     target = posixpath.normpath(posixpath.join(posixpath.dirname(path), unquote(url.path)))
-                    if target not in package["files"] and not any(p.startswith(target.rstrip("/") + "/") for p in package["files"]):
-                        self.diagnostics.append(dict(code="missing_resource", message="Referenced local resource is not preserved",
-                            source_id=item["provenance"]["source_id"], path=item["provenance"]["path"],
-                            target=target, severity="error"))
+                    if target not in files and not any(name.startswith(target.rstrip("/") + "/") for name in files):
+                        self.diagnostics.append({"code": "missing_resource", "message": "Referenced local resource is not preserved",
+                                                 **{key: item["provenance"][key] for key in ("source_id", "path")},
+                                                 "target": target, "severity": "error"})
 
     def finish(self):
         self.isolate_templates()
@@ -609,309 +595,320 @@ return render_text(text, parameters, values).encode("utf-8")''').body
         for package in self.packages.values():
             package["entries"].sort(key=lambda entry: entry["id"])
             package["files"] = dict(sorted(package["files"].items()))
+        destinations = {asset["destination"] for asset in self.assets}
         for asset in self.assets:
+            destination, package = asset["destination"], self.packages[asset["package_id"]]
             if asset["kind"] in {"skill", "template"}:
-                prefix = posixpath.dirname(asset["destination"]) + "/"
-                asset["resources"] = sorted({row["destination"] for row in self.assets
-                                             if row["destination"].startswith(prefix)
-                                             and row["destination"] != asset["destination"]})
-            package = self.packages[asset["package_id"]]
-            refs = {f"{package['id']}/{entry['id']}" for entry in package["entries"]
-                    if asset["destination"] == f"{package['path']}/{entry['path']}"
-                    or (entry["kind"] in {"skill", "template"} and asset["destination"].startswith(
-                        f"{package['path']}/" + posixpath.dirname(entry["path"]) + "/"))}
-            asset["native_bindings"] = [{"kind": b["kind"], "native_id": b["native_id"]}
-                                        for b in self.bindings if refs.intersection(b["entry_refs"])
-                                        or (not refs and b["package_id"] == package["id"])]
-        records = [self.sources[key].record() for key in sorted(self.sources)]
-        errors = [issue for issue in self.diagnostics if issue["severity"] == "error"]
-        pending = [issue for issue in self.diagnostics if issue["severity"] == "pending"]
-        return dict(schema_version=2, sources=records, packages=list(self.packages.values()),
-                    bindings=self.bindings, assets=self.assets, diagnostics=self.diagnostics,
-                    coverage=dict(complete=not errors and not pending, errors=len(errors), pending=len(pending),
-                                  asset_count=len(self.assets), package_count=len(self.packages)),
-                    source_digest=digest(records))
+                folder = posixpath.dirname(destination) + "/"
+                asset["resources"] = sorted(path for path in destinations if path.startswith(folder) and path != destination)
+            refs = set()
+            for entry, ref in zip(package["entries"], _refs(package)):
+                if destination == f"{package['path']}/{entry['path']}" or (
+                        entry["kind"] in {"skill", "template"}
+                        and destination.startswith(f"{package['path']}/{posixpath.dirname(entry['path'])}/")):
+                    refs.add(ref)
+            asset["native_bindings"] = [
+                {"kind": binding["kind"], "native_id": binding["native_id"]} for binding in self.bindings
+                if refs.intersection(binding["entry_refs"]) or not refs and binding["package_id"] == package["id"]]
+        records = [source.record() for _, source in sorted(self.sources.items())]
+        errors, pending = (sum(issue["severity"] == severity for issue in self.diagnostics) for severity in ("error", "pending"))
+        return {"schema_version": 2, "sources": records, "packages": list(self.packages.values()), "bindings": self.bindings,
+                "assets": self.assets, "diagnostics": self.diagnostics,
+                "coverage": {"complete": not errors and not pending, "errors": errors, "pending": pending,
+                             "asset_count": len(self.assets), "package_count": len(self.packages)},
+                "source_digest": digest(records)}
+
+
+def _bundle_manifest(source, path, body):
+    return {"content_base64": encoded(body), "sha256": digest(body), "source_id": source.id, "source_path": path}
+
+
+def _read_bundle(inv, source, package, message, **details):
+    path = package["path"] + "/agentic.yaml"
+    body = inv.read(source, path)
+    manifest = read_yaml(body)
+    if manifest.get("id") != package["id"] or not isinstance(manifest.get("entries"), list):
+        raise ImportFailure("invalid_manifest", message, **details)
+    return manifest["entries"], _bundle_manifest(source, path, body)
+
+
+def _import_role(inv, source, roles, role_id):
+    path = f"roles/imported-roles/native/roles/{role_id}/role.yaml"
+    manifest = read_yaml(inv.read(source, path))
+    if identifier(manifest.get("id")) != role_id:
+        raise ImportFailure("invalid_manifest", "Role ID does not match its path", path=path)
+    inv.put(source, roles, path, kind="manifest", destination=f"native/roles/{role_id}/role.yaml")
+    brief = relative(manifest.get("brief"))
+    if not brief.startswith(posixpath.dirname(path) + "/"):
+        raise ImportFailure("invalid_manifest", "Role brief is outside its bundle", path=brief)
+    refs = [inv.entry(source, roles, brief, "instruction", destination=brief.removeprefix(roles["path"] + "/"))]
+    skills = []
+    for skill in manifest.get("skills", []):
+        skill_id, skill_path = identifier(skill.get("id")), relative(skill.get("path"))
+        package = inv.packages["overseer-role-skills" if skill_id == "learning-application" else "imported-role-skills"]
+        root = package["path"] + "/"
+        if not skill_path.startswith(root + "native/skills/") or not skill_path.endswith("/SKILL.md"):
+            raise ImportFailure("invalid_manifest", "Role skill is outside its canonical package", path=skill_path)
+        added = {item: (inv.entry if item == skill_path else inv.put)(source, package, item, destination=item.removeprefix(root))
+                 for item in inv.source_paths(source, posixpath.dirname(skill_path))}
+        refs.append(added[skill_path])
+        skills.append({"native_skill_id": skill_id, "canonical_entry": refs[-1]})
+    inv.binding(source, role_id, roles, refs, kind="role", manifest_path=path, skills=skills)
+
+
+def _check_bundle(inv, source, package):
+    path = package["path"] + "/agentic.yaml"
+    entries, manifest = _read_bundle(inv, source, package, "Invalid bundled package manifest", path=path)
+    if not same_entries(entries, package):
+        raise ImportFailure("invalid_manifest", "Bundle entries disagree with native bindings", path=path)
+    package["manifest_file"] = manifest
+
+
+def _import_library(inv, source, package_id):
+    package = inv.package(package_id, source.owner, True)
+    root = package["path"] + "/"
+    entries, manifest = _read_bundle(inv, source, package, "Invalid runtime instruction manifest")
+    refs = []
+    for entry in entries:
+        path = relative(entry["path"])
+        if entry.get("kind") != "instruction" or not (
+                path.startswith("messages/") or package_id == "tool-instructions" and path == "messages.json"):
+            raise ImportFailure("invalid_manifest", "Invalid runtime instruction entry")
+        refs.append(inv.entry(source, package, root + path, "instruction", destination=path, entry_id=entry["id"]))
+    for path in ("index.json", "README.md"):
+        inv.put(source, package, root + path, destination=path)
+    package["manifest_file"] = manifest
+    inv.binding(source, package_id, package, refs, kind="builtin")
+
+
+def _compose_roles(inv, source):
+    packages = [inv.package(name, source.owner, True) for name in ("imported-roles", "imported-role-skills", "overseer-role-skills")]
+    for role in ROLE_IDS:
+        if role not in LATER_ROLE_IDS or inv.exists(source, f"roles/imported-roles/native/roles/{role}/role.yaml"):
+            inv.attempt(source, _import_role, inv, source, packages[0], role)
+    for package in packages:
+        inv.attempt(source, _check_bundle, inv, source, package)
+    if inv.relocated_instructions:
+        for package_id in ("runtime-instructions", "tool-instructions"):
+            inv.attempt(source, _import_library, inv, source, package_id)
+
+
+def _compose_host(inv, source, selected):
+    package = inv.package("imported-host-builtins", source.owner, True)
+    root = f"app/{inv.host_package}/"
+    inv.attempt(source, inv.tree, source, package, root + "agents/skills")
+    inv.attempt(source, inv.tree, source, package, root + "bootstrap/instructions", advertise=False, template=True)
+    for path in sorted(package["files"]):
+        if "/bootstrap/instructions/" in path and path.endswith(".md"):
+            inv.entry(source, package, path.removeprefix("native/"), "instruction", template=True)
+    modules = [root + path for path in HOST_PYTHON]
+    inv.attempt(source, inv.declared, source, package, root + "agentic/assets/index.json", modules)
+    for path in modules:
+        inv.attempt(source, inv.embedded, source, package, path)
+    inv.binding(source, "host", package, _refs(package), kind="builtin")
+    terminal = "agent-terminal-control"  # Retired; only sources of older recorded inventories still ship it.
+    if inv.exists(source, f"app/plugins/{terminal}/plugin.yaml"):
+        inv.attempt(source, inv.native_manifest, source, inv.package("imported-terminal-control", terminal, terminal in selected),
+                    f"app/plugins/{terminal}/plugin.yaml", base="app")
+    _compose_template(inv, source, package, "app/templates/plugins/basic")
+
+
+def _compose_template(inv, source, package, root):
+    inv.attempt(source, inv.native_manifest, source, package, root + "/plugin.yaml", base=root, template=True)
+    inv.attempt(source, inv.tree, source, package, root, template=True)
+
+
+def _compose_email(inv, source, guidance_root):
+    package = inv.package("imported-email-management", source.owner, source.enabled)
+    inv.attempt(source, inv.native_manifest, source, package, "plugin.yaml")
+    inv.attempt(source, inv.email_guide, source, package, guidance_root)
+    # The factory template inside the plugin, its nested SKILL.md included, is inactive provenance.
+    for entry in package["entries"]:
+        if "/instance-template/" in entry["path"]:
+            entry["kind"] = "template"
+            entry["native"].update(template=True, enabled=False)
+    for asset in inv.assets:
+        if asset["package_id"] == package["id"] and "/instance-template/" in asset["destination"]:
+            asset.update(template=True, enabled=False)
+
+
+def _compose_content(inv, source):
+    package = inv.package("imported-content", source.owner, source.enabled)
+    for skill in CONTENT_SKILLS:
+        inv.attempt(source, inv.tree, source, package, "skills/" + skill)
+    inv.attempt(source, inv.tree, source, package, "experiences/case-studies", advertise=False)
+    inv.attempt(source, inv.put, source, package, "PROVENANCE.md", kind="provenance")
+    inv.binding(source, "content", package, _refs(package), kind="extension")
+    _compose_template(inv, source, package, "templates/creative-channel")
+    if "content-library" not in inv.sources:
+        source.issue("missing_source", "Content requires the supplied content-library metadata source")
+
+
+def _compose_metadata(inv, source, modules):
+    package = inv.package(f"imported-{source.id}-metadata", source.owner, source.enabled)
+    paths = [f"qorqut_{source.id}/{module}.py" for module in modules]
+    inv.attempt(source, inv.declared, source, package, INDEX_PATHS[source.id], paths)
+    for path in paths:
+        inv.attempt(source, inv.embedded, source, package, path, metadata=True)
+    for tree in ("docs", "skills"):
+        if inv.exists(source, tree):
+            inv.attempt(source, inv.tree, source, package, tree, advertise=tree == "skills")
+    empty = not package["entries"]
+    inv.binding(source, source.id, package, _refs(package), kind="extension", metadata_only=empty)
+    source.issue("metadata_only" if empty else "metadata_and_guidance",
+                 "No standalone skill is supplied; provider code is excluded", severity="info")
+
+
+def _compose_connector(inv, source, index_paths):
+    package = inv.package(f"imported-{source.id}", source.owner, source.enabled)
+    index = next((path for path in index_paths if inv.exists(source, path)), index_paths[0])
+    inv.attempt(source, inv.declared, source, package, index, {f"qorqut_{source.id}/extension.py"})
+    if not package["entries"]:
+        source.issue("missing_resource", "Selected connector has no declared guidance", path=index)
+    inv.binding(source, source.id, package, _refs(package), kind="extension")
+
+
+def _compose_custom(inv, descriptor):
+    if (not isinstance(descriptor, dict) or set(descriptor) != {"id", "root", "owner", "kind", "enabled"}
+            or descriptor["kind"] not in {"plugin", "skill"} or not isinstance(descriptor["enabled"], bool)
+            or not isinstance(descriptor["owner"], str) or not descriptor["owner"]):
+        raise ImportFailure("invalid_sources", "Custom descriptor requires id/root/owner/kind/enabled")
+    source_id = "custom-" + identifier(descriptor["id"])
+    if source_id in inv.sources:
+        raise ImportFailure("duplicate_native_id", "Duplicate custom source ID", source_id=source_id)
+    source = Source(source_id, descriptor["root"], descriptor["owner"], descriptor["enabled"], inv.diagnostics)
+    inv.sources[source_id] = source
+    package = inv.package("imported-" + source_id, source.owner, source.enabled)
+    if descriptor["kind"] == "plugin":
+        inv.attempt(source, inv.native_manifest, source, package, "plugin.yaml")
+    elif inv.exists(source, "SKILL.md"):
+        ref = inv.entry(source, package, "SKILL.md")
+        inv.attempt(source, inv.tree, source, package, "", advertise=False)
+        inv.binding(source, descriptor["id"], package, [ref], kind="skill")
+    else:
+        source.issue("missing_resource", "Custom skill root has no SKILL.md", path="SKILL.md")
+
+
+def _missing(inv, source_id, message):
+    inv.diagnostics.append({"code": "missing_source", "message": message, "source_id": source_id, "path": None, "severity": "error"})
 
 
 def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
-    """Compose inventory from supplied source readers without executing source code."""
-    if "roles" in inv.sources:
-        source = inv.sources["roles"]
-        role_package = inv.package("imported-roles", source.owner, True)
-        skill_packages = {"operations": inv.package("imported-role-skills", source.owner, True),
-                          "overseer": inv.package("overseer-role-skills", source.owner, True)}
-        for role in ROLE_IDS:
-            def import_role(role_id):
-                path = f"roles/imported-roles/native/roles/{role_id}/role.yaml"
-                manifest = read_yaml(inv.read(source, path))
-                native_id = identifier(manifest.get("id"))
-                if native_id != role_id:
-                    raise ImportFailure("invalid_manifest", "Role ID does not match its path", path=path)
-                inv.put(source, role_package, path, kind="manifest", destination=f"native/roles/{role_id}/role.yaml")
-                brief = relative(manifest.get("brief"))
-                if not brief.startswith("roles/imported-roles/native/roles/" + role_id + "/"):
-                    raise ImportFailure("invalid_manifest", "Role brief is outside its bundle", path=brief)
-                logical = brief.removeprefix("roles/imported-roles/")
-                refs = [inv.entry(source, role_package, brief, "instruction", destination=logical)]
-                skills = []
-                for skill in manifest.get("skills", []):
-                    skill_id = identifier(skill.get("id"))
-                    skill_path = relative(skill.get("path"))
-                    area = "overseer" if skill_id == "learning-application" else "operations"
-                    package = skill_packages[area]
-                    prefix = package["path"] + "/"
-                    if not skill_path.startswith(prefix + "native/skills/") or not skill_path.endswith("/SKILL.md"):
-                        raise ImportFailure("invalid_manifest", "Role skill is outside its canonical package", path=skill_path)
-                    logical_skill = skill_path.removeprefix(prefix)
-                    for item in inv.source_paths(source, posixpath.dirname(skill_path)):
-                        target = item.removeprefix(prefix)
-                        if item == skill_path:
-                            ref = inv.entry(source, package, item, destination=target)
-                        else:
-                            inv.put(source, package, item, destination=target)
-                    refs.append(ref)
-                    skills.append(dict(native_skill_id=skill_id, canonical_entry=ref))
-                inv.binding(source, native_id, role_package, refs, kind="role", manifest_path=path, skills=skills)
-            inv.attempt(source, import_role, role)
-        # The shipped manifests are the canonical bundle definitions. Preserve
-        # their exact bytes while independently checking their inventory bindings.
-        for package in (role_package, *skill_packages.values()):
-            def import_bundle_manifest(package):
-                path = package["path"] + "/agentic.yaml"
-                body = inv.read(source, path)
-                manifest = read_yaml(body)
-                if manifest.get("id") != package["id"] or not isinstance(manifest.get("entries"), list):
-                    raise ImportFailure("invalid_manifest", "Invalid bundled package manifest", path=path)
-                supplied = {(e.get("id"), e.get("kind"), e.get("path")) for e in manifest["entries"]}
-                expected = {(e["id"], e["kind"], e["path"]) for e in package["entries"]}
-                if supplied != expected or len(supplied) != len(manifest["entries"]):
-                    raise ImportFailure("invalid_manifest", "Bundle entries disagree with native bindings", path=path)
-                package["manifest_file"] = dict(content_base64=encoded(body), sha256=digest(body),
-                                                source_id=source.id, source_path=path)
-            inv.attempt(source, import_bundle_manifest, package)
-        def import_instruction_library(package_id):
-            package = inv.package(package_id, source.owner, True)
-            prefix = package["path"] + "/"
-            body = inv.read(source, prefix + "agentic.yaml")
-            manifest = read_yaml(body)
-            if manifest.get("id") != package["id"] or not isinstance(manifest.get("entries"), list):
-                raise ImportFailure("invalid_manifest", "Invalid runtime instruction manifest")
-            refs = []
-            for entry in manifest["entries"]:
-                path = relative(entry["path"])
-                if entry.get("kind") != "instruction" or not (path.startswith("messages/") or
-                        package_id == "tool-instructions" and path == "messages.json"):
-                    raise ImportFailure("invalid_manifest", "Invalid runtime instruction entry")
-                refs.append(inv.entry(source, package, prefix + path, "instruction",
-                                      destination=path, entry_id=entry["id"]))
-            for path in ("index.json", "README.md"):
-                inv.put(source, package, prefix + path, destination=path)
-            package["manifest_file"] = dict(content_base64=encoded(body), sha256=digest(body),
-                source_id=source.id, source_path=prefix + "agentic.yaml")
-            inv.binding(source, package_id, package, refs, kind="builtin")
+    """Compose the inventory from ``inv.sources``. The order of the steps is the order of the recorded lists.
 
-        for package_id in (("runtime-instructions", "tool-instructions") if inv.relocated_instructions else ()):
-            inv.attempt(source, import_instruction_library, package_id)
-    if "host" in inv.sources:
-        source = inv.sources["host"]
-        package = inv.package("imported-host-builtins", source.owner, True)
-        host_root = f"app/{inv.host_package}/"
-        inv.attempt(source, inv.tree, source, package, host_root + "agents/skills")
-        inv.attempt(source, inv.tree, source, package, host_root + "bootstrap/instructions", advertise=False, template=True)
-        for path in sorted(package["files"]):
-            if "/bootstrap/instructions/" in path and path.endswith(".md"):
-                inv.entry(source, package, path.removeprefix("native/"), "instruction", template=True)
-        inv.attempt(source, inv.declared, source, package, host_root + "agentic/assets/index.json",
-                    {host_root + path for path in HOST_PYTHON})
-        for path in HOST_PYTHON:
-            inv.attempt(source, inv.embedded, source, package, host_root + path)
-        inv.binding(source, "host", package, [f"{package['id']}/{e['id']}" for e in package["entries"]], kind="builtin")
-        terminal = inv.package("imported-terminal-control", "agent-terminal-control", "agent-terminal-control" in selected)
-        # This native manifest deliberately uses app-relative paths.
-        inv.attempt(source, inv.native_manifest, source, terminal, "app/plugins/agent-terminal-control/plugin.yaml", base="app")
-        template = package
-        inv.attempt(source, inv.native_manifest, source, template, "app/templates/plugins/basic/plugin.yaml",
-                    base="app/templates/plugins/basic", template=True)
-        inv.attempt(source, inv.tree, source, template, "app/templates/plugins/basic", template=True)
-    if "email" in inv.sources:
-        source = inv.sources["email"]
-        package = inv.package("imported-email-management", source.owner, source.enabled)
-        inv.attempt(source, inv.native_manifest, source, package, "plugin.yaml")
-        inv.attempt(source, inv.email_guide, source, package, email_guidance_root)
-        # The original instance copy is inactive provenance, including its nested SKILL.md.
-        for entry in package["entries"]:
-            if "/instance-template/" in entry["path"]:
-                entry["kind"] = "template"
-                entry["native"].update(template=True, enabled=False)
-        for asset in inv.assets:
-            if asset["package_id"] == package["id"] and "/instance-template/" in asset["destination"]:
-                asset.update(template=True, enabled=False)
-    if "content" in inv.sources:
-        source = inv.sources["content"]
-        package = inv.package("imported-content", source.owner, source.enabled)
-        for skill in CONTENT_SKILLS:
-            inv.attempt(source, inv.tree, source, package, "skills/" + skill)
-        inv.attempt(source, inv.tree, source, package, "experiences/case-studies", advertise=False)
-        inv.attempt(source, inv.put, source, package, "PROVENANCE.md", kind="provenance")
-        inv.binding(source, "content", package, [f"{package['id']}/{e['id']}" for e in package["entries"]], kind="extension")
-        inv.attempt(source, inv.native_manifest, source, package, "templates/creative-channel/plugin.yaml",
-                    base="templates/creative-channel", template=True)
-        inv.attempt(source, inv.tree, source, package, "templates/creative-channel", template=True)
-        if "content-library" not in inv.sources:
-            source.issue("missing_source", "Content requires the supplied content-library metadata source")
-    if "content-library" in inv.sources:
-        source = inv.sources["content-library"]
-        package = inv.packages.get("imported-content")
+    The content, content-library, paper and terminal steps serve recorded inventories only and must stay for them."""
+    sources = inv.sources
+    if "roles" in sources:
+        _compose_roles(inv, sources["roles"])
+    if "host" in sources:
+        _compose_host(inv, sources["host"], selected)
+    if "email" in sources:
+        _compose_email(inv, sources["email"], email_guidance_root)
+    if "content" in sources:
+        _compose_content(inv, sources["content"])
+    if "content-library" in sources:
+        source, package = sources["content-library"], inv.packages.get("imported-content")
         if package is None:
             source.issue("missing_source", "Content library requires canonical qorqut-content assets")
         else:
-            # Keep each original native path under its own source-relative subtree.
             inv.attempt(source, inv.native_manifest, source, package, "plugin.yaml", canonical=package)
-    if "content" in selected and "content" not in inv.sources:
-        inv.diagnostics.append(dict(code="missing_source", message="Selected content source was not supplied",
-                                    source_id="content", path=None, severity="error"))
-    for source_id in ("paper", "fastmail"):
-        if source_id not in inv.sources:
-            if source_id in selected:
-                inv.diagnostics.append(dict(code="missing_source", message="Selected extension source was not supplied",
-                                            source_id=source_id, path=None, severity="error"))
-            continue
-        source = inv.sources[source_id]
-        package = inv.package(f"imported-{source_id}-metadata", source.owner, source.enabled)
-        paths = ("qorqut_paper/native.py", "qorqut_paper/extension.py", "qorqut_paper/outreach.py") if source_id == "paper" else (
-            "qorqut_fastmail/operations.py", "qorqut_fastmail/extension.py")
-        if source_id == "paper":
-            inv.attempt(source, inv.declared, source, package, "qorqut_paper/agentic-assets/index.json", set(paths))
-        else:
-            inv.attempt(source, inv.declared, source, package, "qorqut_fastmail/resources/index.json", set(paths))
-        for path in paths:
-            inv.attempt(source, inv.embedded, source, package, path, metadata=True)
-        for tree in ("docs", "skills"):
-            if inv.exists(source, tree):
-                inv.attempt(source, inv.tree, source, package, tree, advertise=tree == "skills")
-        inv.binding(source, source_id, package, [f"{package['id']}/{e['id']}" for e in package["entries"]],
-                    kind="extension", metadata_only=not package["entries"])
-        source.issue("metadata_only" if not package["entries"] else "metadata_and_guidance",
-                     "No standalone skill is supplied; provider code is excluded", severity="info")
-    for source_id, guidance_path in (("telegram", "qorqut_telegram/resources/telegram-replies.md"),
-                                     ("whatsapp", "qorqut_whatsapp/guidance.md")):
-        if source_id not in inv.sources:
-            if source_id in selected:
-                inv.diagnostics.append(dict(code="missing_source", message="Selected connector guidance source was not supplied",
-                                            source_id=source_id, path=None, severity="error"))
-            continue
-        source = inv.sources[source_id]
-        package = inv.package(f"imported-{source_id}", source.owner, source.enabled)
-        index_path = "qorqut_telegram/resources/index.json" if source_id == "telegram" else "qorqut_whatsapp/index.json"
-        inv.attempt(source, inv.declared, source, package, index_path, {f"qorqut_{source_id}/extension.py"})
-        if not package["entries"]:
-            source.issue("missing_resource", "Selected connector has no declared guidance", path=index_path)
-        inv.binding(source, source_id, package, [f"{package['id']}/{entry['id']}" for entry in package["entries"]], kind="extension")
+    if "content" in selected and "content" not in sources:
+        _missing(inv, "content", "Selected content source was not supplied")
+    # Telegram exports made before its contract folder keep the index below resources/.
+    for source_id, compose, argument, label in (
+            ("paper", _compose_metadata, ("native", "extension", "outreach"), "extension"),
+            ("fastmail", _compose_metadata, ("operations", "extension"), "extension"),
+            ("telegram", _compose_connector, (INDEX_PATHS["telegram"], "qorqut_telegram/resources/index.json"), "connector guidance"),
+            ("whatsapp", _compose_connector, (INDEX_PATHS["whatsapp"],), "connector guidance")):
+        if source_id in sources:
+            compose(inv, sources[source_id], argument)
+        elif source_id in selected:
+            _missing(inv, source_id, f"Selected {label} source was not supplied")
     if not isinstance(custom_sources, (list, tuple)):
         raise ImportFailure("invalid_sources", "custom_sources must be explicit descriptors")
     for descriptor in custom_sources:
-        if (not isinstance(descriptor, dict) or set(descriptor) != {"id", "root", "owner", "kind", "enabled"}
-                or descriptor["kind"] not in {"plugin", "skill"} or not isinstance(descriptor["enabled"], bool)
-                or not isinstance(descriptor["owner"], str) or not descriptor["owner"]):
-            raise ImportFailure("invalid_sources", "Custom descriptor requires id/root/owner/kind/enabled")
-        source_id = "custom-" + identifier(descriptor["id"])
-        if source_id in inv.sources:
-            raise ImportFailure("duplicate_native_id", "Duplicate custom source ID", source_id=source_id)
-        source = Source(source_id, descriptor["root"], descriptor["owner"], descriptor["enabled"], inv.diagnostics)
-        inv.sources[source_id] = source
-        package = inv.package("imported-" + source_id, source.owner, source.enabled)
-        if descriptor["kind"] == "plugin":
-            inv.attempt(source, inv.native_manifest, source, package, "plugin.yaml")
-        else:
-            if inv.exists(source, "SKILL.md"):
-                ref = inv.entry(source, package, "SKILL.md")
-                # The supplied root is the resource boundary, with private/runtime exclusions.
-                inv.attempt(source, inv.tree, source, package, "", advertise=False)
-                inv.binding(source, descriptor["id"], package, [ref], kind="skill")
-            else:
-                source.issue("missing_resource", "Custom skill root has no SKILL.md", path="SKILL.md")
-    # Detect extra skill/manifests in supplied native asset areas. Source code, docs and tests are not asset roots.
-    for source_id, source in inv.sources.items():
-        roots = {"host": (f"app/{inv.host_package}/agents/skills", "app/plugins", "app/templates/plugins"),
-                 "roles": ("roles/imported-roles/native/roles", "operations/imported-role-skills/native/skills", "overseer/overseer-role-skills/native/skills"), "content": ("skills", "templates"),
-                 "email": ("skills",), "content-library": ("skills",)}.get(source_id, ())
-        if source_id.startswith("custom-"):
-            roots = ("skills", "critic", "templates")
-        for root in roots:
-            if not inv.exists(source, root):
-                continue
-            paths = inv.attempt(source, inv.source_paths, source, root) or []
-            for path in paths:
-                if path.rsplit("/", 1)[-1] in {"SKILL.md", "role.yaml", "plugin.yaml"} and path not in source.classified:
+        _compose_custom(inv, descriptor)
+    asset_roots = {
+        "host": (f"app/{inv.host_package}/agents/skills", "app/plugins", "app/templates/plugins"),
+        "roles": ("roles/imported-roles/native/roles", "operations/imported-role-skills/native/skills",
+                  "overseer/overseer-role-skills/native/skills"),
+        "content": ("skills", "templates"), "email": ("skills",), "content-library": ("skills",)}
+    for source_id, source in sources.items():
+        custom = ("skills", "critic", "templates") if source_id.startswith("custom-") else ()
+        for root in asset_roots.get(source_id, custom):
+            for path in (inv.attempt(source, inv.source_paths, source, root) or ()) if inv.exists(source, root) else ():
+                if posixpath.basename(path) in {"SKILL.md", "role.yaml", "plugin.yaml"} and path not in source.classified:
                     source.issue("unclassified_asset", "Candidate asset has not been classified", path=path)
     return deepcopy(inv.finish())
 
 
+def _export_components(export_root, components, source_roots, installed):
+    """The export component of each supplied source, whose root must be where the export keeps that source."""
+    from .installation import SOURCES, connector_root
+
+    by_name, result = {component["name"]: component for component in components}, {}
+    for key, path in source_roots.items():
+        if key in installed:
+            if absolute(path) != absolute(installed[key]["root"]):
+                raise ValueError("Installed source root does not match its distribution: " + key)
+            continue
+        name = SOURCES.get(key, "qorqut-code")
+        if key == "fastmail" and name not in by_name:
+            name = "qorqut-code"  # Fastmail is a contract folder of the code in later exports.
+        component = by_name.get(name)
+        if component is not None:
+            expected = export_root / component["destination"]
+            if key == "roles":
+                expected /= "src/qorqut_agentic/resources/defaults"
+            elif key != "host" and name == "qorqut-code":
+                expected = connector_root(expected, key)
+        if component is None or absolute(path) != expected:
+            raise ValueError("Source root does not match its export component: " + key)
+        result[key] = component
+    return result
+
+
 def inventory_sources(source_roots, selected_extensions, custom_sources=(), *, email_guidance_root=None, export_root=None, installed_sources=()):
-    """Inventory supplied roots. Source IDs: host, roles, email; optional content,
-    content-library, paper, fastmail. Custom descriptors: id/root/owner/kind/enabled.
-    All output paths are relative. No source Python is ever imported or executed.
-    """
+    """``source_roots`` maps SOURCE_IDS to folders; a custom source is ``{id, root, owner, kind: plugin|skill, enabled}``."""
+    from . import installed_sources as wheels
+
     if not isinstance(source_roots, dict) or set(source_roots) - SOURCE_IDS:
         raise ImportFailure("invalid_sources", "Unknown source IDs", allowed=sorted(SOURCE_IDS))
-    if not isinstance(selected_extensions, (list, tuple, set)) or any(not isinstance(s, str) for s in selected_extensions):
+    if not isinstance(selected_extensions, (list, tuple, set)) or any(not isinstance(item, str) for item in selected_extensions):
         raise ImportFailure("invalid_selection", "selected_extensions must be an explicit collection of IDs")
     selected = set(selected_extensions)
-    from .installed_sources import installed_source, CONNECTORS
-    if set(installed_sources) - (CONNECTORS & selected) or set(installed_sources) - source_roots.keys():
+    if set(installed_sources) - (wheels.CONNECTORS & selected & source_roots.keys()):
         raise ImportFailure("invalid_selection", "Installed instruction sources must be explicitly selected connectors")
-    installed = {key: installed_source(key) for key in installed_sources}
-    if selected - {"content", "paper", "fastmail", "telegram", "whatsapp", "email-management", "agent-terminal-control"}:
+    installed = {key: wheels.installed_source(key) for key in installed_sources}
+    if selected - wheels.CONNECTORS - {"content", "paper", "email-management", "agent-terminal-control"}:
         raise ImportFailure("invalid_selection", "Unknown selected extension", ids=sorted(selected))
-    export_components, manifest_digest = {}, None
+    components, verified = {}, (None, None)
     if export_root is not None:
-        from qorqut.source_snapshot import validate_export
         try:
             export_root = absolute(export_root)
-            manifest, manifest_digest = validate_export(export_root)
-            by_name = {c["name"]: c for c in manifest["components"]}
-            names = {"host": "qorqut-code", "roles": "qorqut-agentic", "email": "email-management",
-                     "content": "qorqut-content", "content-library": "content-library", "paper": "qorqut-paper", "fastmail": "qorqut-fastmail", "telegram": "qorqut-code", "whatsapp": "qorqut-code"}
-            for key, path in source_roots.items():
-                if key in installed:
-                    if absolute(path) != absolute(installed[key]["root"]):
-                        raise ValueError("Installed source root does not match its distribution: " + key)
-                    continue
-                component = by_name.get(names[key])
-                expected = export_root / component["destination"] if component else None
-                if key == "roles" and expected is not None:
-                    expected = expected / "src/qorqut_agentic/resources/defaults"
-                elif key in {"telegram", "whatsapp"} and expected is not None:
-                    expected = expected / "extensions" / key
-                if component is None or absolute(path) != expected:
-                    raise ValueError("Source root does not match its export component: " + key)
-                export_components[key] = component
+            verified = source_snapshot.validate_export(export_root)
+            components = _export_components(export_root, verified[0]["components"], source_roots, installed)
         except (OSError, ValueError) as exc:
             raise ImportFailure("invalid_export", str(exc)) from exc
     inv = Inventory()
     for required in ("host", "roles", "email"):
         if required not in source_roots:
-            inv.diagnostics.append(dict(code="missing_source", message="Required source was not supplied",
-                                        source_id=required, path=None, severity="error"))
+            _missing(inv, required, "Required source was not supplied")
     for source_id, root in source_roots.items():
         owner = {"email": "email-management", "content-library": "content"}.get(source_id, source_id)
-        enabled = source_id in {"host", "roles"} or owner in selected
         try:
-            inv.sources[source_id] = Source(source_id, root, owner, enabled, inv.diagnostics,
-                export_component=export_components.get(source_id), manifest_digest=manifest_digest,
+            inv.sources[source_id] = Source(
+                source_id, root, owner, source_id in {"host", "roles"} or owner in selected, inv.diagnostics,
+                export_component=components.get(source_id), manifest_digest=verified[1],
                 installed_distribution=installed.get(source_id))
         except ImportFailure as exc:
-            inv.diagnostics.append(dict(code=exc.code, message=exc.message, source_id=source_id,
-                                        severity="error", **exc.details))
+            inv.diagnostics.append({"code": exc.code, "message": exc.message, "source_id": source_id, "severity": "error", **exc.details})
     result = _compose_inventory(inv, selected, custom_sources, email_guidance_root)
-    if any(installed_source(key) != value for key, value in installed.items()):
+    if any(wheels.installed_source(key) != value for key, value in installed.items()):
         raise ImportFailure("installed_source_changed", "Installed wheel RECORD changed during capture")
     if export_root is not None:
-        # Reject any edit while the used assets were being captured; never
-        # turn newly observed bytes into a replacement expected digest.
         try:
-            after, after_digest = validate_export(export_root)
-            if after != manifest or after_digest != manifest_digest:
+            if source_snapshot.validate_export(export_root) != verified:
                 raise ValueError("Export manifest changed during capture")
         except (OSError, ValueError) as exc:
             raise ImportFailure("invalid_export", str(exc)) from exc

@@ -1,7 +1,6 @@
-"""One bounded project briefing assembled from the caller's own authorized reads."""
+"""One true page of a Project, worked out from the caller's own authorized reads each time it is asked. Nothing is stored."""
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
-from collections import Counter
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -9,30 +8,96 @@ import json
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions
 from qorqut_operations.application.plans import schema, timestamp, utc_clock
-from qorqut_operations.tasks import TaskOperations
+from qorqut_operations.local_time import local_date, shown
+from qorqut_operations.records.locate import ScopeReach
 
-WINDOW_DAYS = 14
+# A result is cut by the transport at 40,000 characters, so the page stays below that. Only open Tasks are left out to
+# fit, the last of their order first, and never so far that fewer than MIN_TASKS are shown.
+PAGE_CHARACTERS = 30000
+MIN_TASKS = 10
+FINISHED = 8
+# How long a failed background job, or a failed run of a shared routine, stays on the page.
+FAILED_DAYS = 14
 STUCK_AFTER = timedelta(hours=1)
-# Hard bound on the compact JSON answer; per-section caps keep it well below.
-MAX_CHARACTERS = 10000
-CAPS = {"context": 6, "blocked": 5, "active": 6, "paused": 3, "groups": 5, "routines": 5, "jobs": 3,
-        "signoffs": 5, "owner_tasks": 4, "done": 4, "agents": 6, "work": 3, "notes": 4}
+# Open Tasks in the order the page lists them.
+GROUPS = ("needs_owner", "blocked", "active", "waiting")
 DESCRIPTION = (instruction_text('project-briefing-one-bounded-snapshot-of-a-project-the'))
-
-
-def clip(value, limit, *, lines=False):
-    text = str(value or "")
-    text = ("\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip()) if lines
-            else " ".join(text.split()))
-    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
-
-
-def when(value):
-    return str(value)[:10] if value else None
 
 
 def compact(value):
     return {key: item for key, item in value.items() if item not in (None, [], {}, "")}
+
+
+def blocked(task):
+    return not task.get("snoozed") and bool(task.get("unresolved_blockers") or task["status"] == "blocked")
+
+
+def group(task):
+    """Where an open Task stands. As in the app, a parked Task does not ask for the owner by being the owner's; a card
+    that waits for the owner's answer asks whether the Task is parked or not."""
+    if task.get("input_needed") or task["status"] == "needs_input" or (task.get("user_needed") and not task.get("snoozed")):
+        return "needs_owner"
+    if blocked(task):
+        return "blocked"
+    return "waiting" if task.get("snoozed") or task["status"] == "waiting" else "active"
+
+
+def ordered(tasks):
+    """By group; inside one by the date the Task wakes or is due (undated last), then the latest changed first."""
+    recent = sorted(tasks, key=lambda task: task.get("updated_at") or "", reverse=True)
+    dated = sorted(recent, key=lambda task: (task.get("snoozed") and task.get("snoozed_until")) or task.get("due") or "9999")
+    return [(name, task) for name in GROUPS for task in dated if group(task) == name]
+
+
+def line(task, sessions):
+    waits = set(task.get("unresolved_blockers") or ())
+    return compact({"id": task["id"], "title": task["title"], "status": task["status"],
+        "status_line": task.get("status_line"), "next_step": task.get("next_step"),
+        "workers": [worker["display_name"] for worker in task.get("workers") or () if worker.get("display_name")],
+        "sessions": sessions.get(task["id"]),
+        "blocked_by": [{"id": row["id"], "title": row["title"], "status": row["status"]}
+                       for row in task.get("blockers") or () if row["id"] in waits],
+        "wake": local_date(task["snoozed_until"]) if task.get("snoozed") else None,
+        "due": task.get("due")})
+
+
+def words(when):
+    """A schedule's timing in a few words."""
+    if when.get("kind") == "once":
+        return "once " + str(shown(when.get("at")))
+    if when.get("kind") == "interval":
+        return f"every {when.get('every')} {when.get('unit')}"
+    return " ".join(filter(None, ("cron", when.get("cron"), when.get("timezone"))))
+
+
+def size(page):
+    # As the transport writes it, where a character outside ASCII takes six.
+    return len(json.dumps(page, separators=(",", ":"), default=str))
+
+
+def fit(page, rows, skipped, total):
+    """Put the open Tasks on the page. When it would be too long the last ones are left out, and it says how many and how
+    to get them."""
+    def place(count):
+        listed = {"open": total}
+        for name, row in rows[:count]:
+            listed.setdefault(name, []).append(row)
+        page["tasks"] = listed
+        page.pop("not_shown", None)
+        if count < len(rows):
+            page["not_shown"] = {"open_tasks": len(rows) - count,
+                                 "how": f"call project_briefing for this Project with skip_tasks={skipped + count}"}
+        return size(page) <= PAGE_CHARACTERS
+    if place(len(rows)):
+        return
+    fits, most = min(MIN_TASKS, len(rows)), len(rows) - 1
+    while fits < most:
+        middle = (fits + most + 1) // 2
+        if place(middle):
+            fits = middle
+        else:
+            most = middle - 1
+    place(fits)
 
 
 class ProjectBriefing:
@@ -40,318 +105,225 @@ class ProjectBriefing:
         self.app, self.clock = application, clock
 
     def register(self, registry):
-        registry.register(OperationDescriptor("project_briefing", schema({}), effect_kind="read",
-            supports_signoff=False, exposure=frozenset({"mcp", "dashboard"}), description=DESCRIPTION, read=self.read))
+        registry.register(OperationDescriptor("project_briefing", schema({"skip_tasks": {"type": "integer", "minimum": 1}}),
+            effect_kind="read", supports_signoff=False, exposure=frozenset({"mcp", "dashboard"}), description=DESCRIPTION,
+            read=self.read))
         return self
 
     def read(self, ctx, args, options, uow):
-        if ctx.delegation_assignment_id is not None:
-            raise DomainError("forbidden", "Delegated workers read explicit records, not project briefings")
-        return _Briefing(self.app, ctx, uow, self.clock()).build()
+        return _Page(self.app, ctx, uow, self.clock()).build(args.get("skip_tasks", 0))
 
 
-class _Briefing:
+class _Page:
     def __init__(self, app, ctx, uow, now):
         self.app, self.ctx, self.uow, self.now = app, ctx, uow, now
-        self.since = (now - timedelta(days=WINDOW_DAYS)).isoformat().replace("+00:00", "Z")
-        self.names, self.owners, self.unavailable = {}, set(), {}
-        self.tasks = None
+        self.project_id = ctx.project_id
+        # Sessions and schedules are Global records; they are read as the caller would read them there.
+        self.at_global = replace(ctx, project_id=None, review_project_id=None)
+        self.since = (now - timedelta(days=FAILED_DAYS)).isoformat().replace("+00:00", "Z")
+        self.unavailable = {}
 
-    def call(self, name, args=None):
+    def call(self, name, args=None, *, ctx=None):
         """Run one domain read with the caller's own authorization."""
+        ctx = ctx or self.ctx
         descriptor = self.app.registry.get(name)
         arguments = self.app.registry.bind_arguments(name, args or {})
-        namespace = self.app.namespace(self.ctx, descriptor, arguments)
-        ctx = replace(self.ctx, project_id=None) if namespace == "global" else self.ctx
+        namespace = self.app.namespace(ctx, descriptor, arguments)
+        if namespace == "global":
+            ctx = replace(ctx, project_id=None, review_project_id=None)
         self.app.authorize(ctx, descriptor, (), self.uow, namespace=namespace)
         return descriptor.read(ctx, arguments, InvocationOptions(), self.uow)
 
-    def gated(self, name, build):
-        """A bounded query gated by the caller's grant for the equivalent read; None when denied."""
-        try:
-            self.app.authorize(self.ctx, self.app.registry.get(name), (), self.uow,
-                               namespace="project:" + self.ctx.project_id)
-            return build()
-        except DomainError:
-            return None
+    def every(self, name, key, args, *, ctx=None):
+        """All rows of a paged read."""
+        rows, cursor = [], None
+        while True:
+            found = self.call(name, {**args, **({"cursor": cursor} if cursor else {})}, ctx=ctx)
+            rows += found[key]
+            cursor = found.get("next_cursor")
+            if not cursor:
+                return rows
 
-    def section(self, key, build):
+    def allowed(self, name):
+        """A direct query of this Project is allowed only to a caller of the equivalent read."""
+        self.app.authorize(self.ctx, self.app.registry.get(name), (), self.uow, namespace="project:" + self.project_id)
+
+    def query(self, sql, *values):
+        return self.uow.connection.execute(sql, values).fetchall()
+
+    def section(self, name, build):
+        """What ``build`` returns; None, and the reason under ``unavailable``, when the caller may not read it."""
         try:
             return build()
         except DomainError as error:
-            self.unavailable[key] = error.code
-            return {"unavailable": error.code}
+            self.unavailable[name] = error.code
+            return None
 
-    def optional(self, build, default=None):
-        try:
-            return build()
-        except DomainError:
-            return default
-
-    def name(self, identity):
-        return self.names.get(identity, identity)
-
-    def learn_names(self, identities):
-        """Display names for assignees outside assignees_list, such as Global agents."""
-        missing = sorted({identity for identity in identities if identity not in self.names})
-        if missing:
-            marks = ",".join("?" for _ in missing)
-            self.names.update({row["id"]: row["display_name"] for row in self.uow.connection.execute(
-                f"SELECT id, display_name FROM principals WHERE id IN ({marks})", missing)})
-
-    def build(self):
-        project = self.uow.repository("projects").get(self.ctx.project_id, required=True)
-        people = self.optional(lambda: self.call("assignees_list")["assignees"], [])
-        self.names = {row["id"]: row["display_name"] for row in people}
-        self.owners = {row["id"] for row in people if row["kind"] == "human" and row.get("is_owner")}
+    def build(self, skip):
+        project = self.uow.repository("projects").get(self.project_id, required=True)
         config = project.get("config_json") or {}
         config = json.loads(config) if isinstance(config, str) else config
-        result = {"project": compact({"id": project["id"], "slug": project["slug"], "name": project["name"],
-                                       "one_liner": clip(config.get("one_liner"), 200)}),
-                  "as_of": timestamp(lambda: self.now), "window_days": WINDOW_DAYS}
-        for key, build in (("context", self.context), ("open_work", self.open_work), ("work_groups", self.work_groups),
-                           ("processes", self.processes), ("waiting_on_owner", self.waiting_on_owner),
-                           ("done_recently", self.done_recently), ("agents", self.agents), ("notes", self.notes)):
-            result[key] = self.section(key, build)
+        page = {"project": compact({"id": project["id"], "name": project["name"] or project["slug"],
+                                     "one_liner": config.get("one_liner")}),
+                "as_of": shown(timestamp(lambda: self.now))}
+        tasks = self.section("tasks", self.open_tasks)
+        sessions = self.section("sessions", self.sessions) if tasks else None
+        rows = [(name, line(task, sessions or {})) for name, task in ordered(tasks or ())[skip:]]
+        listed = {"open": len(tasks)} if tasks is not None else None
+        if skip:
+            # A continuation carries only the Tasks the earlier page left out.
+            page.update(compact({"tasks": listed}))
+        else:
+            runs = self.section("routines", self.routine_runs) or {}
+            own = set()
+            sections = {"holds": self.section("holds", self.holds), "tasks": listed,
+                "cards": self.section("cards", lambda: self.cards(tasks or ())),
+                "recurring": self.section("recurring", lambda: self.recurring(runs, own)),
+                "failed": self.failed(runs, own),
+                "finished": self.section("finished", self.finished) if tasks is not None else None,
+                "subprojects": self.section("subprojects", self.subprojects)}
+            page.update(compact(sections))
         if self.unavailable:
-            result["unavailable"] = self.unavailable
-        result["note"] = (self.app.policy.agent_resolver.require_agentic_view().runtime_instructions().render('project-briefing-evidence'))
-        return bound(result)
+            page["unavailable"] = self.unavailable
+        page["note"] = (self.app.policy.agent_resolver.require_agentic_view().runtime_instructions().render('project-briefing-evidence'))
+        if tasks is not None:
+            fit(page, rows, skip, len(tasks))
+        return page
 
-    def context(self):
-        """The one shared published Context graph, by the same bounded ``context_home`` page every agent reads."""
-        home = self.call("context_home", {"limit": CAPS["context"]})
-        more = "context_home (follow page.next_cursor); context_find; context_object(ref)"
-        if home["status"] != "ready":
-            return compact({"status": home["status"], "reason": (home.get("reason") or {}).get("code"), "more": more})
-        return compact({"status": "ready", "revision": home["revision"], "empty": home["empty"], "totals": home["totals"],
-            "nodes": [{"ref": node["ref"], "summary": clip(node["summary"], 120)} for node in home["nodes"]],
-            "more": more})
+    def open_tasks(self, ctx=None):
+        """Every open Task of the scope, parked ones included."""
+        return self.every("tasks_list", "tasks", {"include_closed": False, "snooze_filter": "all", "limit": 200}, ctx=ctx)
 
-    def task(self, row):
-        return compact({"id": row["id"], "title": clip(row["title"], 90), "status": row["status"], "due": row.get("due"),
-                        "assignees": [self.name(identity) for identity in row.get("assignee_ids", [])]})
+    def sessions(self):
+        """The titles of the open sessions that name each Task."""
+        found = {}
+        for row in self.call("sessions_list", {"state": "active"}, ctx=self.at_global)["sessions"]:
+            for identity in row.get("task_ids") or ():
+                found.setdefault(identity, []).append(row["title"])
+        return found
 
-    def open_work(self):
-        listing = self.call("tasks_list", {"include_closed": False, "snooze_filter": "all", "limit": 200})
-        self.tasks = listing["tasks"]
-        self.learn_names(identity for row in self.tasks for identity in row.get("assignee_ids", []))
-        awake = [row for row in self.tasks if not row.get("snoozed")]
-        today = timestamp(lambda: self.now)[:10]
-        titles = {row["id"]: clip(row["title"], 60) for row in self.tasks}
-        blocked = [row for row in awake if row.get("unresolved_blockers") or row["status"] == "blocked"]
-        blocked_ids = {row["id"] for row in blocked}
-        recent = sorted(awake, key=lambda row: row.get("updated_at") or "", reverse=True)
-        active = sorted((row for row in recent if not row.get("paused") and row["id"] not in blocked_ids),
-                        key=lambda row: (row.get("due") is None, row.get("due") or ""))
-        paused = [row for row in recent if row.get("paused") and row["id"] not in blocked_ids]
-        return compact({"total": len(self.tasks), "complete": not listing.get("next_cursor"),
-            "by_status": dict(sorted(Counter(row["status"] for row in awake).items())),
-            "snoozed": len(self.tasks) - len(awake),
-            "overdue": sum(1 for row in awake if row.get("due") and row["due"] < today),
-            "blocked": [{**self.task(row), **compact({"blocked_by": [{"id": identity, "title": titles.get(identity)}
-                        for identity in row.get("unresolved_blockers", [])]})} for row in blocked[:CAPS["blocked"]]],
-            "active": [self.task(row) for row in active[:CAPS["active"]]],
-            "paused": [self.task(row) for row in paused[:CAPS["paused"]]],
-            "more": 'tasks_list(include_closed=false, snooze_filter="all"); tasks_get(task_id)'})
+    def holds(self):
+        """The Project's timeline: what holds now, each with its date. Of the progress notes only the latest stands."""
+        state = self.call("timeline_get", {"item": {"type": "project", "id": self.project_id,
+                                                    "project_id": self.project_id}})["state"]
 
-    def work_groups(self):
-        """Parent Tasks of the open work, with how many open child Tasks each groups (read from ``open_work``'s listing)."""
-        by_id = {row["id"]: row for row in self.tasks}
-        groups = {}
-        for row in self.tasks:
-            parent = row.get("parent_id")
-            if parent:
-                group = groups.setdefault(parent, {"id": parent, "open_children": 0})
-                group["open_children"] += 1
-                group["title"] = clip((by_id.get(parent) or row.get("parent") or {}).get("title"), 80)
-        rows = sorted(groups.values(), key=lambda group: (-group["open_children"], group["id"]))
-        return compact({"total": len(rows),
-            "items": [compact(group) for group in rows[:CAPS["groups"]]],
-            "more": "tasks_list(parent_id=...); tasks_get(task_id) lists a Task's children"})
+        def entry(row):
+            return compact({"date": local_date(row["created_at"]), "text": row["text"],
+                            "blocking": row.get("blocking") or None}) if row else None
+        return compact({"goal": entry(state["goal"]), "decisions": [entry(row) for row in state["decisions"]],
+                        "facts": [entry(row) for row in state["facts"]], "latest": entry(state["progress"]),
+                        "questions": [entry(row) for row in state["questions"]]})
 
-    def processes(self):
-        result, found = {}, False
-        routines = self.optional(lambda: self.call("routines_list", {"limit": 100})["items"])
-        if routines is not None:
-            found = True
-            result["routines"] = [compact({"id": row["id"], "name": clip(row["name"], 60), "status": row["status"],
-                "schedule": row.get("schedule"), "program": row.get("program") or row.get("job_kind")})
-                for row in sorted(routines, key=lambda row: row["status"] != "active")[:CAPS["routines"]]]
-        runs = self.gated("routines_runs", self.run_summary)
-        if runs is not None:
-            found = True
-            own = {row["id"] for row in routines or []}
-            for item in result.get("routines", []):
-                item.update({key: value for key, value in runs.get(item["id"], {}).items()
-                             if key not in {"name", "program", "shared"}})
-            shared = [value for key, value in runs.items() if key not in own and value.get("shared")]
-            result["shared_routines"] = [{key: value for key, value in item.items() if key != "shared"}
-                                         for item in shared[:CAPS["routines"]]]
-        jobs = self.gated("jobs_get", self.jobs)
-        if jobs is not None:
-            found = True
-            result.update(jobs)
-        if not found:
-            raise DomainError("policy_denied", "Routine and job reads are not available")
-        result["more"] = "routines_list; routines_runs(routine_id); jobs_get(job_id)"
-        return result
+    def cards(self, tasks):
+        """Cards waiting for the owner that no open Task row stands for; a report to read is one of them."""
+        rows = self.every("signoffs_list", "items", {"states": ["pending"], "limit": 100})
+        stood = {request.get("id") for task in tasks for request in task.get("input_requests") or ()}
 
-    def run_summary(self):
-        # routine_runs_project_started bounds this to one project's recent window.
-        rows = self.uow.connection.execute(
-            "SELECT routine_id, namespace, MAX(started_at) AS last_at, state, COUNT(*) AS runs, SUM(state='failed') AS failed, "
-            "json_extract(result_json,'$.definition.name') AS name, json_extract(result_json,'$.definition.program') AS program "
-            "FROM routine_runs WHERE project_id=? AND started_at>=? GROUP BY routine_id ORDER BY last_at DESC",
-            (self.ctx.project_id, self.since)).fetchall()
-        return {row["routine_id"]: compact({"name": clip(row["name"], 60), "program": row["program"],
-                "last_run": when(row["last_at"]), "last_state": row["state"], "runs_14d": row["runs"],
-                "failed_14d": row["failed"] or None, "shared": row["namespace"] == "global" or None}) for row in rows}
+        def kind(row):
+            if row.get("input_kind") == "acknowledge":
+                return "report"
+            if row["category"] == "input_request":
+                return "question"
+            return "approval" if row["category"] == "platform_action" else "change"
+        return [compact({"id": row["id"], "kind": kind(row), "title": row.get("title")})
+                for row in rows if row.get("actionable") and row["id"] not in stood]
+
+    def routine_runs(self):
+        """The latest run of each script routine that ran for this Project."""
+        self.allowed("schedules_history")
+        return {row["routine_id"]: row for row in self.query(
+            "SELECT routine_id, namespace, MAX(started_at) AS at, state, json_extract(result_json,'$.definition.name') AS name "
+            "FROM routine_runs WHERE project_id=? GROUP BY routine_id", self.project_id)}
+
+    def recurring(self, runs, own):
+        """Every schedule, not ended, that belongs to the Project or to one of its Tasks. A schedule that names neither is
+        counted and never guessed. ``own`` receives the ids of those listed."""
+        rows = [row for status in ("active", "paused")
+                for row in self.every("schedules_list", "schedules", {"status": status, "limit": 200}, ctx=self.at_global)]
+        mine = {row["id"] for row in self.query("SELECT id FROM tasks WHERE project_id=?", self.project_id)}
+        items, unnamed = [], 0
+        for row in rows:
+            if row.get("paused_reason") == "finished":
+                continue
+            reminder = row.get("reminder") or {}
+            link = reminder.get("linked_item") or {}
+            tasks = (row.get("action") or {}).get("task_ids") or []
+            named = [identity for identity in tasks if identity in mine]
+            if link.get("type") == "task" and link.get("id") in mine and link.get("project_id") in (None, self.project_id):
+                named.append(link["id"])
+            if (named or self.project_id in (row.get("project_id"), reminder.get("project_id"))
+                    or (link.get("type"), link.get("id")) == ("project", self.project_id)):
+                own.add(row["id"])
+                run = runs.get(row["id"])
+                items.append(compact({"id": row["id"], "name": row["name"], "kind": row["kind"], "when": words(row["when"]),
+                    "next": shown(row.get("next_at")) if row["status"] == "active" else None,
+                    "status": "paused" if row["status"] == "paused" else None,
+                    "last_run": f"failed {local_date(run['at'])}" if run and run["state"] == "failed" else None,
+                    "task_ids": list(dict.fromkeys(named))}))
+            elif row["status"] == "active" and not (row.get("project_id") or reminder.get("project_id") or tasks or link
+                                                    or reminder.get("link_available") is False):
+                unnamed += 1
+        items.sort(key=lambda item: (item.get("status") == "paused", item.get("next") or "9999"))
+        return compact({"items": items, "unlinked": f"{unnamed} other active schedules name no Project or Task and are not "
+                                                    "shown (schedules_list)" if unnamed else None})
 
     def jobs(self):
-        connection, project = self.uow.connection, self.ctx.project_id
-        failed = connection.execute("SELECT id, kind, attempts, error_json, updated_at FROM jobs WHERE state='failed' "
-            "AND project_id=? AND updated_at>=? ORDER BY updated_at DESC, id DESC", (project, self.since)).fetchall()
+        """Background jobs of this Project that failed lately or are stuck: one line per kind, with how many."""
+        self.allowed("jobs_get")
+        failed = self.query("SELECT kind, CASE WHEN json_valid(error_json) THEN json_extract(error_json,'$.code') END AS error, "
+            "COUNT(*) AS count, MAX(updated_at) AS at, id FROM jobs WHERE state='failed' AND project_id=? AND updated_at>=? "
+            "GROUP BY 1, 2 ORDER BY at DESC", self.project_id, self.since)
         stale = (self.now - STUCK_AFTER).isoformat().replace("+00:00", "Z")
-        stuck = connection.execute("SELECT id, kind, state, updated_at FROM jobs WHERE state IN "
+        stuck = self.query("SELECT kind, state, COUNT(*) AS count, MIN(updated_at) AS since, id FROM jobs WHERE state IN "
             "('queued','running','applying','cancel_requested') AND project_id=? AND updated_at<? "
-            "AND (next_retry_at IS NULL OR next_retry_at<?) ORDER BY updated_at LIMIT ?",
-            (project, stale, timestamp(lambda: self.now), CAPS["jobs"] + 1)).fetchall()
-        running = connection.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('running','applying') AND project_id=?",
-                                     (project,)).fetchone()[0]
+            "AND (next_retry_at IS NULL OR next_retry_at<?) GROUP BY kind, state ORDER BY since",
+            self.project_id, stale, timestamp(lambda: self.now))
+        return compact({
+            "jobs": [compact({"kind": row["kind"], "error": row["error"], "count": row["count"], "last": local_date(row["at"]),
+                              "job_id": row["id"]}) for row in failed],
+            "stuck_jobs": [{"kind": row["kind"], "state": row["state"], "count": row["count"],
+                            "since": local_date(row["since"]), "job_id": row["id"]} for row in stuck]})
 
-        def code(value):
-            try:
-                return (json.loads(value) or {}).get("code") if value else None
-            except (TypeError, ValueError, AttributeError):
-                return None
-        return compact({"running_jobs": running, "failed_jobs_14d": len(failed),
-            "failed_jobs": [compact({"id": row["id"], "kind": row["kind"], "error": code(row["error_json"]),
-                "at": when(row["updated_at"])}) for row in failed[:CAPS["jobs"]]],
-            "stuck_jobs": [{"id": row["id"], "kind": row["kind"], "state": row["state"], "since": row["updated_at"]}
-                           for row in stuck[:CAPS["jobs"]]]})
+    def failed(self, runs, own):
+        """Failed work of the Project that no other section shows; absent when there is none."""
+        shared = [compact({"name": row["name"] or identity, "last_run": local_date(row["at"])})
+                  for identity, row in runs.items()
+                  if identity not in own and row["namespace"] == "global" and row["state"] == "failed" and row["at"] >= self.since]
+        return compact({**(self.section("jobs", self.jobs) or {}), "shared_routines": shared})
 
-    def waiting_on_owner(self):
-        result, found = {}, False
-        listing = self.optional(lambda: self.call("signoffs_list", {"states": ["pending"], "limit": 50}))
-        if listing is not None:
-            found = True
-            # Reports waiting to be read are not decisions; they are counted on their own line.
-            to_read = listing.get("to_read", 0)
-            rows = [row for row in listing["items"] if row.get("actionable") and row.get("input_kind") != "acknowledge"]
+    def done(self, project_id, limit):
+        return self.query("SELECT id, title, status, latest_completed_at, "
+            "json_extract(fields_json,'$.\"$task\".status_line') AS status_line FROM tasks WHERE project_id=? AND status='done' "
+            "AND archived=0 AND latest_completed_at IS NOT NULL ORDER BY latest_completed_at DESC, id LIMIT ?", project_id, limit)
 
-            def kind(row):
-                if row["category"] == "input_request":
-                    return "question"
-                return "approval" if row["category"] == "platform_action" else "change"
-            attention = lambda row: (not row["attention"].get("blocking"), not row["attention"].get("urgent"))
-            result["pending_signoffs"] = max(listing["counts"].get("pending", len(rows) + to_read) - to_read, 0)
-            result["to_read"] = to_read or None
-            result["by_kind"] = dict(sorted(Counter(kind(row) for row in rows).items()))
-            result["signoffs"] = [compact({"id": row["id"], "kind": kind(row), "title": clip(row.get("title"), 90),
-                "by": row.get("proposer_display_name"), "at": when(row.get("created_at")),
-                "urgent": row["attention"].get("urgent") or None, "blocking": row["attention"].get("blocking") or None})
-                for row in sorted(rows, key=attention)[:CAPS["signoffs"]]]
-        if self.tasks is not None and self.owners:
-            found = True
-            owned = [row for row in self.tasks if not row.get("snoozed") and self.owners & set(row.get("assignee_ids", []))]
-            result["owner_tasks"] = len(owned)
-            result["owner_task_items"] = [self.task(row) for row in owned[:CAPS["owner_tasks"]]]
-        if not found:
-            raise DomainError("policy_denied", "Signoff and task reads are not available")
-        result["more"] = 'signoffs_list(states=["pending"]); signoffs_get(signoff_id)'
-        return compact(result)
+    def finished(self):
+        rows = self.done(self.project_id, FINISHED)
+        if not rows:
+            return None
+        total = self.query("SELECT COUNT(*) FROM tasks WHERE project_id=? AND status='done' AND archived=0", self.project_id)[0][0]
+        return compact({"total": total,
+            "latest": [compact({"id": row["id"], "title": row["title"], "status": row["status"],
+                                "date": local_date(row["latest_completed_at"]), "status_line": row["status_line"]})
+                       for row in rows],
+            "more": 'tasks_list(statuses=["done"])' if total > len(rows) else None})
 
-    def done_recently(self):
-        result, found = {}, False
-        if self.tasks is not None:
-            found = True
-            config, _ = TaskOperations.configuration(self.ctx, self.uow)
-            closed = [state["name"] for state in config["states"] if state.get("kind") == "closed"]
-            marks = ",".join("?" for _ in closed) or "NULL"
-            rows = self.uow.connection.execute("SELECT t.id, t.title, c.completed_at FROM task_completions c "
-                "JOIN tasks t ON t.project_id=c.project_id AND t.id=c.task_id WHERE c.project_id=? AND c.completed_at>=? "
-                f"AND t.archived=0 AND t.status IN ({marks}) ORDER BY c.completed_at DESC, t.id",
-                (self.ctx.project_id, self.since, *closed)).fetchall()
-            result["tasks_completed"] = len(rows)
-            result["tasks"] = [{"id": row["id"], "title": clip(row["title"], 90), "at": when(row["completed_at"])}
-                               for row in rows[:CAPS["done"]]]
-        logs = self.optional(lambda: self.call("actions_list", {"since": self.since[:10], "limit": CAPS["done"]}))
-        if logs is not None:
-            found = True
-            result["log"] = [compact({"at": when(row["occurred"].get("instant") or row["occurred"].get("date")),
-                                      "tag": ", ".join(row.get("tags", [])) or None,
-                                      "summary": clip(row.get("summary"), 110)}) for row in logs["actions"]]
-            result["log_more"] = bool(logs.get("next_cursor")) or None
-        outcomes = self.gated("signoffs_list", lambda: self.app.signoffs.recent_outcomes(
-            self.ctx, self.uow, since=self.since, limit=CAPS["done"]) if self.app.signoffs else None)
-        if outcomes is not None:
-            found = True
-            result["signoff_outcomes_14d"] = outcomes["count"]
-            result["signoff_outcomes"] = [compact({"id": row["id"], "title": clip(row.get("title"), 80),
-                "state": row["state"], "execution": row.get("execution_state"), "at": when(row.get("updated_at"))})
-                for row in outcomes["items"]]
-        if not found:
-            raise DomainError("policy_denied", "Task, log and Signoff reads are not available")
-        result["more"] = f'actions_list(since="{self.since[:10]}"); tasks_list(statuses=["done"]); signoffs_get(signoff_id)'
-        return compact(result)
-
-    def agents(self):
-        # The project view lists the active globals with only this project's visible work; the brief keeps the ones
-        # with current work here, never an idle global merely because it can reach the project.
-        listing = self.call("agents_activity_list", {"limit": 50})
-
-        def work_of(row):
-            current = row.get("current_work")
-            if current is not None:  # A worker's one shared assignment; its old session list is never a second one.
-                # Its source is redacted to no project when this reader cannot read it, so only work visibly belonging to
-                # this project is briefed (the global team view keeps the public text).
-                item = current.get("item")
-                if not item or item.get("project_id") != self.ctx.project_id:
-                    return []
-                return [clip(item.get("summary") or item.get("title") or item.get("blocked_reason") or "Task in progress", 100)
-                        + (" (blocked)" if item.get("blocked") else "")]
-            return [clip(item.get("summary"), 100) + (" (blocked)" if item.get("blocked") else "")
-                    for session in row.get("sessions", []) for item in session.get("items", [])]
-        rows = [row for row in listing["agents"] if work_of(row)]
-
-        def view(row):
-            return compact({"agent_id": row["agent_id"], "name": row.get("display_name") or row.get("name"),
-                "role": row.get("role_id"), "state": row.get("state"), "last_seen": row.get("last_seen_at"),
-                "work": work_of(row)[:CAPS["work"]]})
-        return {"items": [view(row) for row in rows[:CAPS["agents"]]], "more": "agents_activity_list"}
-
-    def notes(self):
-        rows = self.call("notes_list", {"target_project_id": self.ctx.project_id, "limit": 50})["items"]
-        rows = sorted(rows, key=lambda row: row.get("updated_at") or "", reverse=True)
-        return {"items": [{"id": row["id"], "title": clip((row.get("metadata") or {}).get("title"), 80),
-                           "updated": when(row.get("updated_at"))} for row in rows[:CAPS["notes"]]],
-                "more": "notes_list(target_project_id=..., tag=...); notes_get(document_id)"}
-
-
-def bound(result):
-    """Drop trailing list items from the largest lists until the answer fits."""
-    def size():
-        return len(json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str))
-    trimmed = False
-    while size() > MAX_CHARACTERS:
-        lists = []
-
-        def walk(value):
-            if isinstance(value, dict):
-                for item in value.values():
-                    walk(item)
-            elif isinstance(value, list):
-                if len(value) > 1:
-                    lists.append(value)
-                for item in value:
-                    walk(item)
-        walk(result)
-        if not lists:
-            break
-        largest = max(lists, key=lambda value: len(json.dumps(value, ensure_ascii=False, default=str)))
-        largest.pop()
-        trimmed = True
-    if trimmed:
-        result["trimmed"] = True
-    return result
+    def subprojects(self):
+        """One line for each Project below this one whose Tasks the caller may list. The others are not named."""
+        rows = self.query("WITH RECURSIVE below(id) AS (SELECT id FROM projects WHERE parent_id=? AND archived_at IS NULL "
+            "UNION SELECT p.id FROM projects p JOIN below ON p.parent_id=below.id WHERE p.archived_at IS NULL) "
+            "SELECT p.id, p.name, p.slug FROM below JOIN projects p ON p.id=below.id ORDER BY p.name, p.id", self.project_id)
+        # An owner session stays in its Project, as in a Task search.
+        if not rows or self.ctx.owner_session_project_id is not None:
+            return None
+        reach = ScopeReach(self.app, self.ctx, self.uow, "tasks_list")
+        lines = []
+        for row in rows:
+            if not reach.can_read(row["id"]):
+                continue
+            tasks = self.open_tasks(replace(self.ctx, project_id=row["id"], review_project_id=row["id"]))
+            last = next(iter(self.done(row["id"], 1)), None)
+            lines.append(compact({"id": row["id"], "name": row["name"] or row["slug"], "open": len(tasks),
+                "blocked": sum(map(blocked, tasks)) or None,
+                "needs_owner": sum(group(task) == "needs_owner" for task in tasks) or None,
+                "latest_finished": {"title": last["title"], "date": local_date(last["latest_completed_at"])} if last else None}))
+        return lines

@@ -1,13 +1,10 @@
-"""Tasks: fixed states, one shared snooze, parents, informational dependencies and the one discussion writer."""
+from .ports import TaskPorts
+from .schema import CLOSED_STATES, storage_contribution
 
-from .events import SOURCE_TYPE, announce, routes
-from .models import DEFAULT_CONFIG, STATE_DEFINITIONS, TAG_REFERENCE, full_config, normalize_snooze, snooze_view
-from .operations import TASK_ENTRIES, TaskOperations
-from .ports import AssigneeRules, NoteReferences, Routing, TaskPorts
-from .schema import CLOSED_STATES, KINDS, PAUSED_STATES, STATES, storage_contribution
-from .snooze import reconcile_snoozes
 
-__all__ = ["AssigneeRules", "CLOSED_STATES", "DEFAULT_CONFIG", "KINDS", "NoteReferences", "PAUSED_STATES",
-           "Routing", "SOURCE_TYPE", "STATES", "STATE_DEFINITIONS", "TAG_REFERENCE", "TASK_ENTRIES", "TaskOperations",
-           "TaskPorts", "announce", "full_config", "normalize_snooze", "reconcile_snoozes", "routes", "snooze_view",
-           "storage_contribution"]
+def __getattr__(name):
+    # Loaded on first use: the operations import modules that need this package themselves.
+    if name not in ("TASK_ENTRIES", "TaskOperations"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from . import operations
+    return getattr(operations, name)

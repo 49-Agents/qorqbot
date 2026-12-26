@@ -1,152 +1,148 @@
-"""``personal_set``: the owner's record changed by naming the facts that change, not by rewriting the record.
-
-The owner's record is one person node whose attributes are its facts. ``context_edit`` changes it only with a plan that
-carries the whole record, so a one-line fact meant reading the record, copying every unrelated attribute into a
-``put_node`` and adding support and citations by hand. ``personal_set`` takes the facts (a field, its values and whether
-they are added, replace what is there or are removed), the statement they come from, its source and its date, and builds
-that plan itself from the published record: same node, same summary unless one is given, every other attribute kept,
-the present support kept and this edit cited as ``self``.
-
-Nothing else is new. The plan is admitted by ``GraphEdits.prepare`` exactly as a ``context_edit`` plan is: the same
-personal-record authority (the configured Ordubashy only), the same binding and queue input, the same driver and the same
-published event. The record's relationships to other nodes stay with ``context_edit``.
-
-The edit waits its turn in the shared queue like any other input. When its turn comes it is published on the head. If
-something ahead of it changed the owner's record, its change is merged onto the current record field by field
-(``graph_edit.merged_put``); only a change to a field (or support entry) it also changes refuses it as ``stale_base``, and the
-driver then discards it with a notice, nothing saved, so the caller reads the record again and sends the facts again.
-"""
-
 from __future__ import annotations
 
+import json
+
 from qorqut_agentic.behavior.tool_help import text as instruction_text
-
-from qorqut_context.integration.reading.schemas import PERSONAL_HIDDEN
-from qorqut_context import graph_edits as library
-from qorqut_context.schema import value_key
 from qorqut_operations.application.plans import schema
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import canonical_hash, plain
 
-NAME = "personal_set"
-MODES = ("add", "replace", "remove")
+from ...graph_edits import FORMAT
+from ...schema import pick, value_key
+from ..queue.queue import require
+from ..reading.schemas import PERSONAL_HIDDEN
+from .graph_edit import PERSONAL_OPERATION as NAME
+
 EXPLANATION_WORDS = 150
 
-_VALUE = {"type": ["string", "number", "boolean"]}
-FACT = schema({
-    "field": {"type": "string", "minLength": 1, "maxLength": 200,
-              "description": instruction_text('personal-edit-the-field-s-name-an-existing-field-is')},
-    "values": {"type": "array", "items": _VALUE, "maxItems": 100},
-    "mode": {"enum": list(MODES), "default": "add",
-             "description": instruction_text('personal-edit-add-keeps-what-the-field-holds-and-adds')}}, ("field",))
+
+def _text(limit, **more):
+    return {"type": "string", "minLength": 1, "maxLength": limit, **more}
+
+
+_MODES = ["add", "replace", "remove"]
+_FACT = schema({
+    "field": _text(200, description=instruction_text("personal-edit-the-field-s-name-an-existing-field-is")),
+    "values": {"type": "array", "items": {"type": ["string", "number", "boolean"]}, "maxItems": 100},
+    "mode": {"enum": _MODES, "default": "add",
+             "description": instruction_text("personal-edit-add-keeps-what-the-field-holds-and-adds")}}, ("field",))
 INPUT = schema({
-    "facts": {"type": "array", "items": FACT, "minItems": 1, "maxItems": 40},
-    "summary": {"type": "string", "minLength": 1, "maxLength": 1000,
-                "description": instruction_text('personal-edit-a-new-one-line-summary-of-the-owner')},
-    "statement": {"type": "string", "minLength": 1, "maxLength": 8000,
-                  "description": instruction_text('personal-edit-the-owner-s-own-words-or-the-source')},
-    "source": {"type": "string", "minLength": 1, "maxLength": 500,
-               "description": instruction_text('personal-edit-where-it-was-said-a-thread-form-message')},
+    "facts": {"type": "array", "items": _FACT, "minItems": 1, "maxItems": 40},
+    "summary": _text(1000, description=instruction_text("personal-edit-a-new-one-line-summary-of-the-owner")),
+    "statement": _text(8000, description=instruction_text("personal-edit-the-owner-s-own-words-or-the-source")),
+    "source": _text(500, description=instruction_text("personal-edit-where-it-was-said-a-thread-form-message")),
     "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-             "description": instruction_text('personal-edit-the-day-it-was-said-yyyy-mm-dd')}}, ("statement",))
+             "description": instruction_text("personal-edit-the-day-it-was-said-yyyy-mm-dd")}}, ("statement",))
+_OUTPUT = {"status": {"const": "queued"}, "fields": {"type": "array", "items": {"type": "string"}},
+           "note": {"type": "string"}, "input": {"type": "object"}, "execution": {"type": "object"}}
+OUTPUT = schema(_OUTPUT, tuple(_OUTPUT))
 
 
-def _invalid(field: str, message: str) -> DomainError:
-    return DomainError("validation_error", message, field_errors={field: message})
+def _need(condition, field, message):
+    require(condition, message, field_errors={field: message})
+
+
+def _name(field):
+    return " ".join(field.split())
+
+
+def _keyed(values):
+    return {value_key(value): value for value in values}
 
 
 def merged(record: dict, arguments: dict) -> tuple[dict, list[str]]:
-    """The record after ``arguments`` and the names of the fields that changed (``summary`` among them when it did).
-
-    A field named in a different case than the record holds it is that same field. ``add`` keeps what is there, ``replace``
-    makes the field exactly the given values and ``remove`` takes the given values out, or the whole field when none are
-    given. A fact the record already holds, or a removal of what it does not hold, changes nothing."""
-    attributes = {name: list(members) for name, members in record["attributes"].items()}
-    held = {name.casefold(): name for name in attributes}
-    changed, seen = [], set()
+    """The record after ``arguments`` and the names of the fields that changed, ``summary`` among them."""
+    attributes, changed, named = {name: list(values) for name, values in record["attributes"].items()}, [], set()
+    spelled = {name.casefold(): name for name in attributes}  # A field keeps the case the record holds it in.
     for index, fact in enumerate(arguments.get("facts") or ()):
-        where = f"facts[{index}]"
-        name = " ".join(fact["field"].split())
-        if not name:
-            raise _invalid(f"{where}.field", "A fact names its field")
-        if name.casefold() in {hidden.casefold() for hidden in PERSONAL_HIDDEN}:
-            raise _invalid(f"{where}.field", f"{name} is the record's own type marker, not a fact about the owner")
-        if name.casefold() in seen:
-            raise _invalid(f"{where}.field", f"{name} is named twice; give each field once")
-        seen.add(name.casefold())
-        name = held.setdefault(name.casefold(), name)
-        mode, values = fact.get("mode", "add"), list(fact.get("values") or ())
-        if any(isinstance(value, str) and not value.strip() for value in values):
-            raise _invalid(f"{where}.values", "A value is not empty text")
-        if mode != "remove" and not values:
-            raise _invalid(f"{where}.values", f"{mode} needs at least one value; use mode remove to take a field out")
-        before = attributes.get(name, [])
-        keys = {value_key(value) for value in values}
-        if mode == "replace":
-            after = values
-        elif mode == "add":
-            present = {value_key(value) for value in before}
-            after = before + [value for value in values if value_key(value) not in present]
+        field, values_field, name = f"facts[{index}].field", f"facts[{index}].values", _name(fact["field"])
+        key, mode, values = name.casefold(), fact.get("mode", "add"), fact.get("values") or ()
+        _need(name, field, "A fact names its field")
+        _need(key not in map(str.casefold, PERSONAL_HIDDEN), field,
+              f"{name} is the record's own type marker, not a fact about the owner")
+        _need(key not in named, field, f"{name} is named twice; give each field once")
+        _need(all(not isinstance(value, str) or value.strip() for value in values), values_field, "A value is not empty text")
+        _need(values or mode == "remove", values_field,
+              f"{mode} needs at least one value; use mode remove to take a field out")
+        named.add(key)
+        name = spelled.setdefault(key, name)
+        given, before = _keyed(values), _keyed(attributes.get(name, ()))
+        if mode == "remove":
+            after = {kept: value for kept, value in before.items() if given and kept not in given}
         else:
-            after = [value for value in before if value_key(value) not in keys] if values else []
-        # The library keeps the first of equal values, so compare what it would store.
-        after = list({value_key(value): value for value in after}.values())
-        if [value_key(value) for value in after] == [value_key(value) for value in before]:
+            after = given if mode == "replace" else {**before, **given}
+        if list(after) == list(map(value_key, attributes.get(name, ()))):
             continue
-        if after:
-            attributes[name] = after
-        else:
-            attributes.pop(name, None)
         changed.append(name)
+        if after:
+            attributes[name] = list(after.values())
+        else:
+            del attributes[name]
     summary = arguments.get("summary", record["summary"])
-    if summary != record["summary"]:
-        changed.append("summary")
-    return {"id": record["id"], "summary": summary, "attributes": attributes}, changed
+    return ({"id": record["id"], "summary": summary, "attributes": attributes},
+            changed + (["summary"] if summary != record["summary"] else []))
 
 
-def _words(text: str, limit: int) -> str:
-    words = text.split()
-    return text if len(words) <= limit else " ".join(words[:limit - 1]) + " …"
+def pending_removals(snapshot, arguments, uow) -> dict:
+    """By folded field name, the queued personal edits that go first and the hashes of the values to remove (none: all).
+
+    The new edit is planned on the published record, so ``plan_on`` repeats these removals on what those edits publish."""
+    owner = snapshot.personal_context_node
+    wanted = {_name(fact["field"]).casefold(): [canonical_hash(value_key(value)) for value in fact.get("values", ())]
+              for fact in arguments.get("facts", ()) if fact.get("mode") == "remove"}
+    queued = uow.connection.execute(
+        "SELECT edit.reserved_event_id, json_extract(edit.plan_json, '$.operations[0].record.attributes') "
+        "FROM context_graph_edits edit JOIN context_inputs i ON i.id = edit.input_id "
+        "WHERE i.state NOT IN ('published','discarded') AND json_extract(edit.attribution_json, '$.operation') = ? "
+        "AND json_extract(edit.plan_json, '$.operations[0].record.id') = ? ORDER BY i.sequence",
+        (NAME, owner)).fetchall() if wanted and owner else ()
+    if not queued:
+        return {}
+    held = set()
+    for attributes in (snapshot.nodes[owner]["attributes"], *(json.loads(row[1]) for row in queued)):
+        for name, values in attributes.items():
+            chosen = wanted.get(key := _name(name).casefold())
+            if chosen == [] or chosen and any(canonical_hash(value_key(value)) in chosen for value in values):
+                held.add(key)
+    events = [row[0] for row in queued]
+    return {key: {"events": events, "values": wanted[key]} for key in sorted(held)}
 
 
-def plan_for(snapshot, arguments: dict) -> tuple[dict, list[str]]:
-    """The ``qorqut-graph-edit-v1`` plan that makes ``arguments`` true of the published record, and the changed fields."""
-    node_id = snapshot.personal_context_node
-    stored = snapshot.nodes.get(node_id) if node_id else None
-    if stored is None:
-        raise DomainError("operation_unavailable", "This installation has no personal record to update")
-    record, changed = merged({"id": node_id, "summary": stored["summary"], "attributes": stored["attributes"]}, arguments)
-    if not changed:
-        raise DomainError("no_change", "The record already holds exactly this, so nothing was saved. Read personal_get to see it.")
-    origin = "".join((f" Stated {arguments['date']}." if arguments.get("date") else "",
-                      f" Source: {arguments['source']}." if arguments.get("source") else ""))
-    explanation = _words(f"Owner's record updated ({', '.join(changed)}).{origin}", EXPLANATION_WORDS)
-    operation = {"op": "put_node", "record": record, "explanation": explanation, "citations": ["self"],
-                 "support_after": [*snapshot.support.get(("node", node_id), ()), "self"]}
-    return {"format": library.FORMAT, "expected_revision": snapshot.revision,
-            "rationale": f"{arguments['statement']}{origin}", "operations": [operation]}, changed
-
-
-OUTPUT = schema({"status": {"const": "queued"}, "fields": {"type": "array", "items": {"type": "string"}},
-                 "note": {"type": "string"}, "input": {"type": "object"}, "execution": {"type": "object"}},
-                ("status", "fields", "note", "input", "execution"))
+def plan_for(snapshot, arguments: dict, *, removals=None) -> tuple[dict, list[str]]:
+    """The graph-edit plan that makes ``arguments`` true of the published record, and the names of the changed fields."""
+    owner = snapshot.personal_context_node
+    stored = owner and snapshot.nodes.get(owner)
+    require(stored, "This installation has no personal record to update", "operation_unavailable")
+    record, changed = merged({"id": owner, **pick(stored, "summary", "attributes")}, arguments)
+    folded = set(map(str.casefold, changed))
+    changed += [key for key in removals or () if key not in folded]
+    require(changed, "The record already holds exactly this, so nothing was saved. Read personal_get to see it.", "no_change")
+    origin = "".join(f" {label} {arguments[name]}." for label, name in (("Stated", "date"), ("Source:", "source"))
+                     if arguments.get(name))
+    explanation = f"Owner's record updated ({', '.join(changed)}).{origin}"
+    words = explanation.split()
+    if len(words) > EXPLANATION_WORDS:
+        explanation = " ".join(words[:EXPLANATION_WORDS - 1]) + " …"
+    return {"format": FORMAT, "expected_revision": snapshot.revision, "rationale": arguments["statement"] + origin,
+            "operations": [{"op": "put_node", "record": record, "explanation": explanation, "citations": ["self"],
+                            "support_after": [*snapshot.support.get(("node", owner), ()), "self"]}]}, changed
 
 
 class PersonalEdits:
-    """Prepare and apply ``personal_set`` over the composed ``GraphEdits``."""
+    """``personal_set``: a queued graph edit of the owner's record, built from the facts that change."""
 
     def __init__(self, graph_edits):
         self.edits = graph_edits
 
     def prepare(self, ctx, arguments, options, uow, clock):
         arguments = plain(arguments)
-        if not arguments.get("facts") and "summary" not in arguments:
-            raise _invalid("facts", "Give at least one fact, or a new summary")
-        plan, _ = plan_for(self.edits._head(), arguments)
-        return self.edits.prepare(ctx, arguments, options, uow, clock, operation=NAME, edit=plan, title="Personal Record Update")
+        _need(arguments.get("facts") or "summary" in arguments, "facts", "Give at least one fact, or a new summary")
+        snapshot = self.edits._head()
+        removals = pending_removals(snapshot, arguments, uow)
+        return self.edits.prepare(ctx, arguments, options, uow, clock, operation=NAME, title="Personal Record Update",
+                                  edit=plan_for(snapshot, arguments, removals=removals)[0], pending_removals=removals)
 
     def apply(self, ctx, plan, uow) -> dict:
-        result = self.edits.apply(ctx, plan, uow)
-        arguments = plain(plan.arguments)
-        fields = [" ".join(fact["field"].split()) for fact in arguments.get("facts") or ()]
-        return {"status": "queued", "fields": fields + (["summary"] if "summary" in arguments else []),
-                "note": instruction_text('personal-edit-queued-with-nothing-ahead-it-publishes-within'), **result}
+        result, arguments = self.edits.apply(ctx, plan, uow), plain(plan.arguments)
+        return {"status": "queued", "fields": [*(_name(fact["field"]) for fact in arguments.get("facts") or ()),
+                                               *(name for name in ("summary",) if name in arguments)],
+                "note": instruction_text("personal-edit-queued-with-nothing-ahead-it-publishes-within"), **result}

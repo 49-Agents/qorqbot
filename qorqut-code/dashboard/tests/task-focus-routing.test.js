@@ -9,7 +9,7 @@ function harness(embedded=false){
  const calls=[],errors=[],project={id:'p1',slug:'acme'};
  const ctx={state:{scope:'global',globalTab:'agents',project:'acme',projects:[project]},embeddedAgentPane:embedded,parent:{agentOpenRecordReference:async ref=>{calls.push(ref);return true;}},
   loadGlobalAgentProfiles:async()=>[{agent_id:'ord',role:{id:'ordubashy'}}],globalRosterAgent:()=>true,selectGlobal:async()=>{},globalAgentsNavigate:async(id,{view})=>{ctx._agpad.view=view;return true;},
-  _agpad:{agentId:'ord',view:'focus'},agfocusOpenRecord:async(p,ref)=>{calls.push(ref);return true;},toast:m=>errors.push(m)};
+  _agpad:{agentId:'ord',view:'focus'},agfocusOpenRecord:async(p,ref)=>{calls.push(ref);return true;},say:m=>errors.push(m)};
  vm.createContext(ctx);vm.runInContext(reference+'\n'+helper,ctx);return {ctx,calls,errors};
 }
 function plain(v){return JSON.parse(JSON.stringify(v));}
@@ -37,7 +37,7 @@ test('progress references preserve scope and beforeOpen refusal',async()=>{
 test('work links preserve canonical scope through the shared task opener',async()=>{
  const {ctx,calls}=harness();ctx.modal=()=>{throw Error('unexpected overlay');};
  const s=read('work-groups'),a=s.indexOf('async function workOpenLink('),b=s.indexOf('// An unsaved creation form',a);
- const c=s.indexOf('async function taskLinkOpen('),d=s.indexOf('// The shared chain-link glyph',c);
+ const c=s.indexOf('async function taskLinkOpen('),d=s.indexOf('// The chain-link glyph used',c);
  vm.runInContext(s.slice(a,b)+'\n'+s.slice(c,d),ctx);
  await ctx.workOpenLink({project:'acme',error:e=>{throw e;}},{resource_type:'tasks',resource_id:'x'});
  await ctx.workOpenLink({project:null,error:e=>{throw e;}},{resource_type:'tasks',resource_id:'y'});
@@ -71,9 +71,9 @@ test('task links and other record links open in Focus',async()=>{
  assert.doesNotMatch(reference,/attentionBoard/);
 });
 test('a task reference inside Focus opens in the Focus record workspace, not a board',async()=>{
- const source=read('agent-focus'),start=source.indexOf('async function agfocusOpenPairedReference('),end=source.indexOf('function agfocusActive(',start);
+ const source=read('agent-focus'),start=source.indexOf('async function agfocusOpenPairedReference('),end=source.indexOf('// A one-time canonical Task link',start);
  assert.ok(start>=0 && end>start);
- const ctx={toast:()=>{},_agpad:null,agpadSurfaceClose:async()=>{},agentOpenRecordReference:async()=>false,
+ const said=[];const ctx={say:(text,options)=>said.push([text,options.error]),document:{querySelector:()=>null},_agpad:null,agpadSurfaceClose:async()=>{},agentOpenRecordReference:async()=>false,
   rwRecordFromItem:({source})=>({source,key:source.type+':'+source.id}),agfocusWorkspaceMode:async()=>true,agfocusShowDock:()=>{}};
  vm.createContext(ctx);vm.runInContext(source.slice(start,end),ctx);
  const navigated=[];const pane={focusWorkspace:{alive:()=>true,navigate:async(target,opts)=>{navigated.push([target.source.type,target.source.id,opts.parentTable]);return true;}}};
@@ -82,6 +82,7 @@ test('a task reference inside Focus opens in the Focus record workspace, not a b
  ctx.rwRecordFromItem=({source})=>({source,scopeMissing:true});
  assert.equal(await ctx.agfocusOpenRecord(pane,{type:'task',id:'task2',project_id:'gone'}),false);
  assert.equal(navigated.length,1);
+ assert.deepEqual(said,[['This project is not available to you.',true]]);
 });
 test('native Chat task references use the shared thread opener and ignore stale mounts',async()=>{
  const {ctx}=harness();const opens=[];

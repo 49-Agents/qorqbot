@@ -9,7 +9,7 @@ from an export copy so it can run on every platform the suite runs on.
 What it proves, in order:
 
 * the dashboard answers on the port it was given;
-* ``GET /api/root/agents`` answers as the owner and names both default agents;
+* ``GET /api/root/agents`` answers as the owner and names every default agent;
 * a request carrying a foreign ``Origin`` is refused;
 * an agent's folder can be prepared while the service runs, and the preparation writes the
   client's own ``.mcp.json``;
@@ -36,42 +36,29 @@ from pathlib import Path
 
 import uvicorn
 
-from qorqut.agentic.installation import initialize_installation, prepare_installation
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.bootstrap.preparation import MINIMUM_CLAUDE_VERSION
-from qorqut.bootstrap.initialize import COMPONENT_SOURCES, seed_instance
-from qorqut.extensions import NO_EXTENSIONS
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.main import assemble
-from qorqut.source_snapshot import validate_export
 from qorqut.transport.auth import AuthenticatedPrincipal
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-EXPORTOR = REPOSITORY / "qorqut-code" / "tools" / "export-unified.py"
 AGENT = "ordubashy"
 
 
 def export_checkout(destination: Path) -> str:
     """Write a copy of this checkout at ``destination``; return the commit it was made from."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("qorqut_export_unified", EXPORTOR)
-    exporter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(exporter)
     commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"],
                             check=True, capture_output=True, text=True).stdout.strip()
-    exporter.export(REPOSITORY, commit, destination)
+    from instance_template import export_copy
+    export_copy(REPOSITORY, commit, destination)
     return commit
 
 
-def install(destination: Path, export: Path) -> tuple[InstancePaths, dict]:
+def install(destination: Path, export: Path, commit: str) -> tuple[InstancePaths, dict]:
     """Initialise an instance from the export there, and seed its default agents."""
-    manifest, _ = validate_export(export)
-    sources = {item["name"]: item["destination"] for item in manifest["components"]}
-    components = {name: (export / sources[source] / part).resolve()
-                  for name, (source, part) in COMPONENT_SOURCES.items()}
-    paths = InstancePaths(destination, components)
-    initialize_installation(paths, prepare_installation(export, ()))
-    return paths, seed_instance(paths, export, NO_EXTENSIONS, "Owner")
+    from instance_template import seeded_instance
+    return seeded_instance(destination, export, repository=REPOSITORY, commit=commit, source_export=export)
 
 
 class Readable:
@@ -142,9 +129,9 @@ class ServerFirstStartTest(unittest.TestCase):
 
     def test_a_first_start_answers_the_dashboard_the_owner_and_one_agent_tools(self):
         export = self.workspace / "export"
-        export_checkout(export)
-        paths, seeded = install(self.workspace / "instance", export)
-        self.assertEqual(sorted(seeded["agents"]), ["learning-applier", AGENT])
+        commit = export_checkout(export)
+        paths, seeded = install(self.workspace / "instance", export, commit)
+        self.assertEqual(sorted(seeded["agents"]), ["learning-applier", AGENT, "watcher"])
 
         port = self.free_port()
         origin = f"http://127.0.0.1:{port}"
@@ -173,10 +160,9 @@ class ServerFirstStartTest(unittest.TestCase):
 
         status, body = self.get(port, "/api/root/agents")
         self.assertEqual(status, 200, f"The owner's agent list did not answer: {body[:200]!r}")
-        data = json.loads(body)
-        named = json.dumps(data)
-        for agent in (AGENT, "learning-applier"):
-            self.assertIn(agent, named, f"The owner's agent list does not name {agent}")
+        agents = {agent["name"]: agent for agent in json.loads(body)["data"]["agents"]}
+        self.assertIn("coordinate_projects", agents[AGENT]["scope"]["global_capabilities"])
+        self.assertNotIn("coordinate_projects", agents["learning-applier"]["scope"]["global_capabilities"])
 
         status, body = self.get(port, "/api/root/agents", {"Origin": "http://refused.invalid"})
         self.assertEqual(status, 403, f"A foreign origin was not refused: {status} {body[:200]!r}")

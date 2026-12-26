@@ -1,5 +1,5 @@
 """A history snapshot checks and serializes only the tables whose rows changed; the history it writes is the same."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
@@ -35,6 +35,9 @@ class Database:
             yield SimpleNamespace(writable=False, connection=connection, database=self)
         finally:
             connection.close()
+
+    def observe(self, name):
+        return nullcontext()
 
     def write(self, sql, *parameters):
         connection = self.connect()

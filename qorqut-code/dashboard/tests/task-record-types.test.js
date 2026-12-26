@@ -3,6 +3,8 @@
 // sends the type and its values with the Task's other custom fields, and with no type active is exactly as before.
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require.resolve('../js/tasks.js'),'utf8');
+// The id form of a Context reference and its address, which the record field code uses.
+const contextSources=['../js/context-published.js','../js/global-context-base.js'].map(file=>fs.readFileSync(require.resolve(file),'utf8'));
 const slice=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert.ok(a>=0&&b>a,from);return source.slice(a,b);};
 const helpers=slice('// Record types extensions add on top','// A Customer\'s free-text state label.');
 const editor=slice('// `overviewOwned`','function taskEmailOpen(');
@@ -17,7 +19,7 @@ function context(types=[]){
  const ctx={TASK_TYPE_LABELS:LABELS,esc,customerFieldsHtml:()=>'<fieldset data-task-customer hidden></fieldset>',
   uiReads:{read:async(key,loader)=>loader()},workCall:async()=>({record_types:ctx.served||types}),customerStatesMount:()=>({load(){},dispose(){}}),
   customerFieldsRead:()=>({customer_kind:'person',customer_state:'',customer_profile:{}}),Node:{TEXT_NODE:3},JSON};
- vm.createContext(ctx);vm.runInContext(helpers+editor+';this.taskTypeLabel=taskTypeLabel;this.taskRecordTypes=()=>taskRecordTypes;',ctx);
+ vm.createContext(ctx);for(const code of contextSources)vm.runInContext(code,ctx);vm.runInContext(helpers+editor+';this.taskTypeLabel=taskTypeLabel;this.taskRecordTypes=()=>taskRecordTypes;',ctx);
  return ctx;
 }
 async function loaded(types){const ctx=context(types);assert.equal(await ctx.taskRecordTypesLoad(),types.length>0);return ctx;}
@@ -59,6 +61,15 @@ test('each type gets one details fieldset drawn from its fields',async()=>{
  assert.match(html,/<input type="checkbox" data-record-field="vip" data-record-kind="bool" checked> VIP/);
  assert.match(html,/type="number" step="1" data-record-field="rank" data-record-kind="int" autocomplete="off" value="3"/);
  assert.match(html,/<legend>Flagged details<\/legend>/);
+});
+
+test('a field that names a Context object keeps its editable input and gets a link to the object',async()=>{
+ const ctx=await loaded([CONNECTION]);
+ const html=ctx.taskRecordFieldsHtml({fields:{met_at:'node:ab12c'}});
+ assert.match(html,/<div class="task-record-ref"><label class="ef-label">Where we met<input class="editable-field" type="text" data-record-field="met_at"[^>]*value="node:ab12c"><\/label><a class="task-context-link" href="#\/global\/context\/object\/node%3Aab12c">Open in Context<\/a><\/div>/);
+ // Only the exact reference is one.
+ for(const met_at of ['node:AB12C','node:ab12c4','source:ab12c',' node:ab12c','node:ab12c"><b>'])
+  assert.doesNotMatch(ctx.taskRecordFieldsHtml({fields:{met_at}}),/Open in Context|<b>/,met_at);
 });
 
 test('changes carry the record type and its values only when they changed',async()=>{
@@ -210,4 +221,20 @@ test('a field the owner did not touch keeps its stored value exactly',async()=>{
  assert.match(html,/data-record-field="closeness" data-record-kind="enum"><option value=""><\/option><option value="very close" selected>very close<\/option><option value="close" >close<\/option>/);
  assert.match(html,/data-record-field="level" data-record-kind="enum"><option value=""><\/option><option value="9" selected>9<\/option><option value="1" >1<\/option>/);
  assert.match(ctx.taskRecordFieldsHtml({fields:{closeness:'close'}}),/<option value=""><\/option><option value="close" selected>close<\/option><option value="friendly" >friendly/);
+});
+test('the list is read once when a shown Task has a record type, and never without one',async()=>{
+ const ctx=context();let reads=0,answer;
+ ctx.uiReads.read=()=>{reads++;return new Promise((resolve,reject)=>answer={resolve,reject});};
+ const painted=[],tick=()=>new Promise(resolve=>setImmediate(resolve));
+ const record={task_type:'customer',record_type:'connection'},paint=name=>()=>painted.push(`${name}: ${ctx.taskTypeLabel(record)}`);
+ ctx.taskRecordTypesFor([],paint('none'));ctx.taskRecordTypesFor([{task_type:'customer'},{task_type:'task',record_type:null}],paint('none'));
+ assert.equal(reads,0);
+ // A failed read is tried again by the next view; two views that wait for one read are both painted again.
+ ctx.taskRecordTypesFor([record],paint('failed'));answer.reject(new Error('Down'));await tick();
+ ctx.taskRecordTypesFor([{},record],paint('list'));ctx.taskRecordTypesFor([record],paint('detail'));
+ assert.equal(reads,2);
+ answer.resolve({record_types:[CONNECTION]});await tick();
+ assert.deepEqual(painted,['list: Connection','detail: Connection']);
+ ctx.taskRecordTypesFor([record],paint('later'));await tick();
+ assert.equal(reads,2);assert.equal(painted.length,2);
 });

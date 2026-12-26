@@ -1,7 +1,7 @@
 """Shared fakes for the Gmail tool tests (no test here contacts Google, Fastmail or any network).
 
 ``FakeEngine`` stands in for ``qorqut.mail_engine.client.Engine`` (lane C): canned answers by method and path, every call
-recorded. ``FakeHost`` is the ``google`` extension's side of the interface (``connection()``, ``engine()``, ``agent_id()``).
+recorded. ``FakeHost`` is the ``google`` extension's side of the interface (``connections()``, ``engine()``, ``agent_id()``).
 ``runtime`` builds the real store, program registry, background authority and operation registry around the real ``Gmail``
 hooks, so a proposal is built, queued and applied the way the host does it.
 """
@@ -9,6 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 import hashlib
 import json
+
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 
 from qorqut_operations.application import Application
 from qorqut_operations.application.registry import OperationRegistry
@@ -18,6 +25,8 @@ from qorqut_operations.contracts import DomainError, InvocationContext, Principa
 from qorqut_operations.storage.database import Database
 
 from qorqut.composition.assembly import host_assembly
+from qorqut.extension_private import PrivateFolder
+from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
 
 from qorqut_google.gmail import Gmail
@@ -65,10 +74,10 @@ class FakeEngine:
 class FakeHost:
     def __init__(self, engine=None, connection=CONNECTION, agent=None):
         self.engine_ = engine if engine is not None else FakeEngine()
-        self.connection_, self.agent = connection, agent
+        self.connection_, self.agent, self.further = connection, agent, []
 
-    def connection(self):
-        return dict(self.connection_) if self.connection_ is not None else None
+    def connections(self):
+        return tuple(dict(item) for item in (self.connection_, *self.further) if item is not None)
 
     def engine(self):
         return self.engine_
@@ -90,7 +99,10 @@ def runtime(root: Path, host):
     """A real store and registries with the Gmail hooks registered; the owner and the program workers exist."""
     database = Database(root / "operations.sqlite", assembly=host_assembly(ChangeFeed())).initialize_target()
     programs, registry = ProgramRegistry(), OperationRegistry()
-    holder = SimpleNamespace(database=database, programs=programs, registry=registry, application=SimpleNamespace(), resolver=None)
+    holder = SimpleNamespace(database=database, programs=programs, registry=registry, resolver=None,
+                             application=SimpleNamespace(current_context=lambda ctx, uow: ctx),
+                             paths=InstancePaths(root, {}), domains=None,
+                             extension_private=lambda extension_id: PrivateFolder(root, extension_id))
     hooks = Gmail(host)
     hooks.register(holder)
     programs.freeze()

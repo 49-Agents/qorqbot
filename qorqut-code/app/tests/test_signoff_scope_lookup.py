@@ -16,8 +16,9 @@ from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal, plain
 from qorqut_operations.items import ItemContribution, ItemResolver
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
+from qorqut_operations.records import public_ids
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import LOCATED, SignoffLookup, reference_kind
 from qorqut_operations.signoffs.service import SignoffService
@@ -26,7 +27,6 @@ from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.tasks import TaskOperations
 
 from test_task_change_records import ports as task_ports
-from test_task_project_lookup import Delegation
 
 STAMP = '2026-11-10T12:00:00Z'
 ELSEWHERE = 'Proposal does not exist in any review scope you can reach'
@@ -70,7 +70,7 @@ class Harness(unittest.TestCase):
                 active=1, created_at=STAMP, updated_at=STAMP))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.agent, principal_id=self.agent,
                 name='ordubashy', workspace='/tmp/ordubashy',
-                status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                status='active', profile_json={'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                 created_at=STAMP, updated_at=STAMP))
             for project, name in ((self.alpha, 'Alpha'), (self.beta, 'Beta'), (self.gamma, 'Gamma')):
@@ -292,45 +292,6 @@ class SignoffScopeLookupTests(Harness):
             self.assertEqual(self.call('signoffs_get', {'signoff_id': mine['id']}, ctx=session).status, 'ok')
             self.refused(self.call('signoffs_get', {'signoff_id': elsewhere['id']}, ctx=session), HERE)
 
-    def test_a_delegated_worker_is_looked_up_only_in_the_scope_its_assignment_binds(self):
-        mine, elsewhere, general = self.ask(self.alpha), self.ask(self.beta), self.ask(None)
-        worker_of = lambda project: self.worker(Delegation(self.agent, project, ('signoffs_get',), ()))
-        worker = worker_of(self.alpha)
-        with self.db.read() as uow:
-            for signoff, namespace in ((mine, 'project:' + self.alpha), (elsewhere, None), (general, None)):
-                arguments = {'signoff_id': signoff['id']}
-                self.assertEqual(self.signoffs.lookup(worker, arguments, uow), (arguments, namespace))
-            # A selection of its own is never looked up, and never told where the Signoff is.
-            selected = replace(worker, project_id=self.beta, review_project_id=self.beta)
-            self.assertEqual(self.signoffs.lookup(selected, {'signoff_id': mine['id']}, uow), ({'signoff_id': mine['id']}, None))
-        # Through the engine: the worker reads its assignment's Signoff by id alone, and one reviewed elsewhere keeps the
-        # call's own answer, which says nothing about where that Signoff is.
-        read = self.call('signoffs_get', {'signoff_id': mine['id']}, ctx=worker)
-        self.assertEqual((read.status, read.data['signoff']['review_project_id']), ('ok', self.alpha), read.to_dict())
-        refused = self.call('signoffs_get', {'signoff_id': elsewhere['id']}, ctx=worker)
-        self.assertEqual(refused.error['code'], 'scope_required', refused.to_dict())
-        self.assertNotIn('details', refused.error)
-        # A Global assignment finds a Global Signoff, stated as scope=global, and nothing in a project.
-        worker = worker_of(None)
-        with self.db.read() as uow:
-            self.assertEqual(self.signoffs.lookup(worker, {'signoff_id': general['id']}, uow),
-                             ({'signoff_id': general['id'], 'scope': 'global'}, 'global'))
-            self.assertEqual(self.signoffs.lookup(worker, {'signoff_id': mine['id']}, uow), ({'signoff_id': mine['id']}, None))
-
-    def worker(self, delegation):
-        """The context of a delegated worker of the agent, whose assignment the application now knows."""
-        self.app.delegation = delegation
-        with self.db.transaction() as uow:
-            # The parent agent holds the capability to delegate; its worker acts under the parent's own profile.
-            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json, "
-                                   "'$.scope.global_capabilities', json('[\"read_global_context\",\"manage_delegated_assignments\"]')) "
-                                   "WHERE agent_id=?", (self.agent,))
-        delegation.selector_kinds = lambda operation: {'signoff_id': 'signoffs'}
-        scope = delegation.assignment_row['scope_json']
-        scope['record_ids']['signoffs'] = AnyRecord()
-        scope['kind'] = 'project' if delegation.assignment_row['project_id'] else 'global'
-        return delegation.context(self.agent_ctx)
-
     # -- which operations --------------------------------------------------------------------------------------------
 
     def test_every_agent_operation_naming_one_signoff_locates_it_and_says_so(self):
@@ -338,14 +299,17 @@ class SignoffScopeLookupTests(Harness):
                    if isinstance(descriptor.locate_scope, SignoffLookup)}
         self.assertEqual(set(located), {'signoffs_get', 'signoffs_notes_list', 'signoffs_comment', 'signoffs_attention_set',
                                         'signoffs_input_cancel', 'signoffs_source_link', 'signoffs_source_unlink',
-                                        'signoffs_reject'})
+                                        'signoffs_reject',
+                                        # Owner-submission handling.
+                                        'signoffs_submission_block', 'signoffs_submission_claim', 'signoffs_submission_track',
+                                        'signoffs_submission_resolve', 'signoffs_submission_handle'})
         for name, descriptor in located.items():
             self.assertIs(descriptor.locate_scope, self.signoffs.lookup, name)
             self.assertTrue(descriptor.description.endswith(LOCATED), name)
             self.assertIn('signoff_id', descriptor.input_schema['required'], name)
         self.assertIn('Pass signoff_id alone', LOCATED)
-        for name in ('signoffs_list', 'signoffs_input_create'):
-            self.assertIsNone(self.registry.get(name).locate_scope, name)
+        self.assertIsNone(self.registry.get('signoffs_list').locate_scope)
+        self.assertEqual(self.registry.get('signoffs_input_create').locate_scope, self.signoffs.inputs.locate_source)
 
     def test_the_hook_leaves_calls_it_does_not_decide_untouched(self):
         signoff = self.ask(self.alpha)
@@ -372,10 +336,15 @@ class TransportLookupTests(Harness):
         def agent_context(principal, *, diagnostic=False, project_id=None, session_registration_id=None,
                           review_project_id=None):
             return replace(base, project_id=project_id, review_project_id=review_project_id)
-        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context)
+        # The scope options' public ids are read from the database.
+        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
-        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
-                        delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()))
+
+    def shown(self, internal):
+        """Agents over MCP are shown a record's public id, never its internal one."""
+        with self.db.read() as uow:
+            return public_ids.registered(uow.connection, internal)
 
     def send(self, name, arguments):
         return asyncio.run(self.transport._single_result(name, arguments, self.actor))
@@ -385,7 +354,7 @@ class TransportLookupTests(Harness):
         for chosen, project in ((signoff, self.alpha), (general, None)):
             read = self.send('signoffs_get', {'signoff_id': chosen['id']})
             self.assertEqual(read['status'], 'ok', read)
-            self.assertEqual(read['data']['signoff']['id'], chosen['id'])
+            self.assertEqual(read['data']['signoff']['id'], self.shown(chosen['id']))
             written = self.send('signoffs_comment', {'signoff_id': chosen['id'], 'text': 'Over MCP.',
                                                      'idempotency_key': str(uuid4())})
             self.assertEqual(written['status'], 'ok', written)
@@ -433,3 +402,127 @@ class AnyRecord:
 
 if __name__ == '__main__':
     unittest.main()
+
+class SignoffSearchTests(Harness):
+    def seed(self, count, *, operation='whatsapp_send', preview=None, target='edwin@example.com', project=None, state='pending'):
+        import json
+        original = self.ask(project, key=str(uuid4()), ctx=self.owner_ctx if project == self.gamma else None)
+        ids = [str(uuid4()) for _ in range(count)]
+        with self.db.transaction() as uow:
+            columns = [row[1] for row in uow.connection.execute('PRAGMA table_info(signoffs)')]
+            substitutions = {'id': '?', 'updated_sequence': '?', 'operation_name': '?', 'preview_json': '?',
+                             'expected_targets_json': '?', 'state': '?', 'request_key': 'NULL'}
+            select = ','.join(substitutions.get(column, column) for column in columns)
+            maximum = uow.connection.execute('SELECT MAX(updated_sequence) FROM signoffs').fetchone()[0]
+            sql = f"INSERT INTO signoffs ({','.join(columns)}) SELECT {select} FROM signoffs WHERE id=?"
+            uow.connection.executemany(sql, [(sid, operation,
+                json.dumps(preview or {'title': 'Sent message', 'explanation': 'Hello Edwin'}, ensure_ascii=False),
+                json.dumps([{'resource': {'resource_id': target}}]), state, maximum + n + 1, original['id'])
+                for n, sid in enumerate(ids)])
+            uow.connection.execute("UPDATE change_sequences SET value=? WHERE name='signoffs'", (maximum + count,))
+        return ids
+
+    def listed(self, project=None, **args):
+        result = (self.call('signoffs_list', args, project_id=project) if project else
+                  self.call('signoffs_list', {'scope': 'global', **args}))
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        return plain(result.data)
+
+    def test_filters_order_limit_and_sync(self):
+        ids = self.seed(12)
+        self.seed(1, operation='fastmail_send', preview={'title': 'Another topic'}, target='other')
+        operation = self.listed(operation_name='whatsapp_send', order='updated_desc')
+        self.assertEqual([row['id'] for row in operation['items']], list(reversed(ids))[:10])
+        self.assertEqual([row['id'] for row in self.listed(target='edwin@example.com', order='updated_desc')['items']], list(reversed(ids))[:10])
+        self.assertEqual([row['id'] for row in self.listed(query='HELLO edwin', order='updated_desc')['items']], list(reversed(ids))[:10])
+        self.assertEqual(self.listed(target='edwin')['items'], [])
+        sync = self.listed(operation_name='whatsapp_send', updated_after=0, limit=100)
+        self.assertEqual([row['id'] for row in sync['items']], ids)
+        page = self.listed(operation_name='whatsapp_send', order='updated_desc', limit=3)
+        following = self.listed(operation_name='whatsapp_send', order='updated_desc', limit=3, cursor=page['next_cursor'])
+        self.assertEqual([row['id'] for row in following['items']], list(reversed(ids))[3:6])
+        chat = self.seed(1, target='account', preview={'title': 'Sent', 'changes': [{'fields': [
+            {'path': 'chat_id', 'after': 'chat-123'}, {'path': 'text', 'after': 'not-a-recipient'}]}]})[0]
+        self.assertEqual([row['id'] for row in self.listed(target='chat-123')['items']], [chat])
+        self.assertEqual(self.listed(target='not-a-recipient')['items'], [])
+
+    def test_the_window_bounds_a_search_that_finds_something_and_never_one_that_finds_nothing(self):
+        old = self.seed(2, preview={'title': 'Needle and thread'})
+        new = self.seed(1, preview={'title': 'Needle'})[0]
+        self.seed(3, preview={'title': 'Other'})
+        with patch('qorqut_operations.signoffs.service.SEARCH_WINDOW', 5):
+            first = self.listed(query='needle')
+            self.assertEqual([row['id'] for row in first['items']], [new])
+            self.assertTrue(first['search_capped'])
+            older = self.listed(query='needle', search_cursor=first['search_cursor'])
+            self.assertEqual({row['id'] for row in older['items']}, set(old))
+            self.assertFalse(older['search_capped'])
+            only_old = self.listed(query='thread', limit=1)
+            self.assertFalse(only_old['search_capped'])
+            rest = self.listed(query='thread', limit=1, cursor=only_old['next_cursor'])
+            self.assertEqual({row['id'] for page in (only_old, rest) for row in page['items']}, set(old))
+
+    # -- a search that finds nothing ---------------------------------------------------------------------------------
+
+    @staticmethod
+    def message(name, text='See you on Friday'):
+        return {'title': 'Send WhatsApp message', 'changes': [{'fields': [
+            {'path': 'chat_name', 'after': name}, {'path': 'text', 'after': text}]}]}
+
+    def test_a_name_is_found_in_any_case_and_offered_in_another_spelling(self):
+        sent = self.seed(1, preview=self.message('Çağla'))[0]
+        found = self.listed(query='ÇAĞLA')
+        self.assertEqual([row['id'] for row in found['items']], [sent])
+        self.assertNotIn('near_spellings', found)
+        self.assertNotIn('left_out', found)
+        place = {'id': sent, 'title': 'Send WhatsApp message', 'project_id': None, 'project_name': 'Global'}
+        for scope in ({}, {'scope': 'project'}):
+            nothing = self.listed(query='Cagla friday', **scope, project=self.alpha if scope else None)
+            self.assertEqual(nothing['items'], [])
+            self.assertEqual([(word['asked'], word['written'], word['in']) for word in nothing['near_spellings']['words']],
+                             [('Cagla', 'Çağla', [place])])
+
+    def test_a_hit_inside_another_word_still_offers_the_near_word(self):
+        self.seed(1, preview={'title': 'Ask Lorena'})
+        near = self.seed(1, preview={'title': 'Publish Ören'})[0]
+        found = self.listed(query='oren')
+        self.assertEqual(len(found['items']), 1)
+        self.assertEqual([(word['written'], word['in'][0]['id']) for word in found['near_spellings']['words']], [('Ören', near)])
+        # Once a card the search's own state filter hides holds the word itself, that is what the answer says.
+        hidden = self.seed(1, preview={'title': 'Where is Oren'}, project=self.beta, state='applied')[0]
+        found = self.listed(query='oren', states=['pending'])
+        self.assertEqual([(entry['matches'], entry['with'], [place['id'] for place in entry['in']]) for entry in found['left_out']],
+                         [(1, {'states': ['applied']}, [hidden])])
+
+    def test_every_offered_call_lists_the_cards_it_counts(self):
+        self.seed(2, preview=self.message('Bryn'), state='applied')
+        self.seed(1, preview=self.message('Bryn'), state='rejected', project=self.alpha)
+        self.seed(3, preview=self.message('Bryn'), operation='fastmail_send', project=self.beta)
+        self.seed(1, preview=self.message('Bryn'), project=self.gamma)
+        for project, filters, counts in (
+                (None, {'states': ['pending'], 'operation_name': 'whatsapp_send'}, [3, 3]),
+                (self.alpha, {'states': ['pending'], 'operation_name': 'whatsapp_send'}, [3, 3]),
+                (self.alpha, {'states': ['pending']}, [6]), (None, {'category': 'platform_action'}, [6]),
+                (self.alpha, {'responded': True}, [6])):
+            with self.subTest(project=project, filters=filters):
+                search = {'query': 'bryn', **filters}
+                nothing = self.listed(project=project, **search)
+                self.assertEqual(nothing['items'], [])
+                self.assertNotIn('near_spellings', nothing)
+                self.assertEqual([entry['matches'] for entry in nothing['left_out']], counts)
+                for entry in nothing['left_out']:
+                    shown = [row['id'] for row in self.listed(project=project, **{**search, **entry['with']})['items']]
+                    self.assertEqual(len(shown), entry['matches'])
+                    self.assertLessEqual({place['id'] for place in entry['in']}, set(shown))
+
+    def test_a_card_out_of_reach_is_neither_offered_nor_counted(self):
+        self.seed(1, preview=self.message('Çağla'), project=self.gamma)
+        self.seed(1, preview=self.message('Bryn'), project=self.beta)
+        for query in ('Cagla', 'çağla'):
+            nothing = self.listed(query=query, states=['applied'])
+            self.assertFalse({'near_spellings', 'left_out'} & nothing.keys())
+        # A caller that may not list Global hears of its own project only.
+        self.policy.modes[(self.agent, None, 'signoffs_list')] = 'deny'
+        for query in ('Brynn', 'bryn'):
+            nothing = self.listed(project=self.alpha, query=query)
+            self.assertFalse({'near_spellings', 'left_out'} & nothing.keys())

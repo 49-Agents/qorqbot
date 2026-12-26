@@ -13,7 +13,7 @@ const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
 let sequence=0;
 const newRequestId = () => 'request-'+(++sequence);
 const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
-const taskProjectLabel=()=> 'Demo', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const taskProjectLabel=()=> 'Demo', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
 const choice = id => ({id,label:id === 'yes' ? 'Yes' : 'No',explanation:id === 'yes' ? 'Use this option.' : 'Choose another approach.'});
 const form = () => ({schema_version:2,kind:'question',title:'Plan the workshop',explanation:'Confirm the room and materials together.',response_policy:'owner_only',questions:[
   {id:'location',prompt:'Use the main room?',selection_mode:'single',required:true,notes_required:false,choices:[choice('yes'),choice('no')]},
@@ -22,22 +22,29 @@ const form = () => ({schema_version:2,kind:'question',title:'Plan the workshop',
 ]});
 const item = id => ({id,state:'pending',category:'input_request',operation_name:'signoffs_input_create',review_project_id:'b1',status_revision:1,proposal_revision:1,
   payload_hash:'hash-'+id,actionable:true,title:'Plan the workshop',created_at:'2026-11-10T12:00:00Z',input:form(),preview:{changes:[]}});
-const items=Object.fromEntries(['main','retry','lost','conflict','closed','server','stale','unknown','draft'].map(id=>[id,item(id)]));
+const items=Object.fromEntries(['main','retry','lost','conflict','closed','server','stale','unknown','draft','notnow','later','laterfail','legacy','request','decision','talked','ack'].map(id=>[id,item(id)]));
 items.unknown.input.schema_version=99;
 items.draft.input={title:'Review a draft',explanation:'Edit before returning.',kind:'draft_review',selection_mode:'none',notes_required:false,choices:[],response_policy:'owner_only',draft_fields:[{id:'body',label:'Body',value:'Initial draft',required:true}]};
 items.draft.draft_review={values:{body:'Initial draft'},revision:1}; items.draft.draft_history=[];
+for(const id of ['legacy','request','decision','talked','ack']) items[id].input={title:'One question',explanation:'Answer it.',kind:id==='ack'?'acknowledge':id==='request'?'request':'question',selection_mode:'none',notes_required:id!=='ack',choices:[],response_policy:'owner_only'};
+items.decision.input={...items.decision.input,selection_mode:'single',notes_required:false,choices:[{id:'approve',label:'Approve',explanation:'Yes'},{id:'reject',label:'Reject',explanation:'No'}]};
+Object.assign(items.talked,{state:'answered',actionable:false,decision:{kind:'respond',by:'owner',at:'2026-11-10T12:15:00Z',selected_choices:[],message_id:null,talk_first:true}});
+const TOMORROW=new Date(Date.now()+20*3600000), laterMenu=(button,choose)=>choose(TOMORROW), storeLocalChange=()=>{};
 const api = async url => url === '/session' ? {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}} : {data:{signoff:structuredClone(items[url.split('/').pop()])}};
 const posts=[], attempts={}, pending={};
 const finalized = (id,body) => {
   const s=items[id]; s.state='answered'; s.actionable=false; s.status_revision++;
-  s.decision={kind:'respond',by:'owner',at:'2026-11-10T12:15:00Z',schema_version:2,answers:body.answers.map(a=>({...structuredClone(a),status:a.notes.trim()||a.selected_choices.length?'answered':'skipped',message_id:'note-'+a.question_id}))};
+  const common={kind:'respond',by:'owner',at:'2026-11-10T12:15:00Z'};
+  s.decision={...common,schema_version:2,answers:body.answers.map(({not_now,...a})=>({...structuredClone(a),status:not_now?'not_now':a.notes.trim()||a.selected_choices.length?'answered':'skipped',message_id:'note-'+a.question_id}))};
   return {data:{signoff:structuredClone(s)}};
 };
 const post = async (url,body) => {
-  const id=url.split('/').at(-2); posts.push({id,body:structuredClone(body)}); attempts[id]=(attempts[id]||0)+1;
+  const id=url.split('/').at(-2); posts.push({id,url,body:structuredClone(body)}); attempts[id]=(attempts[id]||0)+1;
   if(id==='main') return new Promise(resolve=>pending.main=()=>resolve(finalized(id,body)));
   if(id==='retry' && attempts[id]===1) throw new TypeError('Network unavailable before commit');
   if(id==='lost' && attempts[id]===1) {finalized(id,body); throw new TypeError('Response lost after commit');}
+  if(id==='laterfail') throw Object.assign(new Error('Busy.'),{code:'busy'});
+  if(url.endsWith('/snooze')) {items[id].attention={snoozed_until:body.until};return {data:{signoff_id:id,snoozed_until:body.until}};}
   if(id==='server' && attempts[id]===1) throw Object.assign(new Error('Add details.'),{code:'validation_error',details:{field_errors:{materials:'Add the missing details.'}}});
   if(id==='stale' && attempts[id]===1) {items[id].status_revision++;throw Object.assign(new Error('This request changed.'),{code:'revision_conflict',details:{signoff:structuredClone(items[id])}});}
   if(id==='conflict') {const different=structuredClone(body);different.answers[0].notes='Saved elsewhere';return finalized(id,different);}
@@ -45,18 +52,24 @@ const post = async (url,body) => {
 };
 </script>
 <script src="../../js/relative-time.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/signoffs.js"></script>
 <script>
 const refs=document.getElementById('refs'), hosts={}, views={};
 // Each request in its own single-item Focus view, where questions are answered (a chat shows only a row that opens it).
-const mount=id=>{const view=sgCreateView({active:()=>hosts[id].isConnected,body:()=>hosts[id],focusLayout:true,execution:true,waitingOnly:false,
-  workspace:()=> 'demo',item:()=>({id,projectId:'b1'}),prefix:id+'-'});view.paint();return view;};
+const mount=id=>{const view=sgCreateView({active:()=>hosts[id].isConnected,body:()=>hosts[id],focusLayout:true,
+  workspace:()=> 'demo',item:()=>({id,projectId:'b1'})});view.paint();return view;};
 for(const id of Object.keys(items)) {
   hosts[id]=document.createElement('div');hosts[id].className='ref sg-focus';refs.append(hosts[id]);
   views[id]=mount(id);
 }
 hosts.peer=document.createElement('div');hosts.peer.className='ref';refs.prepend(hosts.peer);
-views.peer=sgCreateView({active:()=>true,body:()=>hosts.peer,global:true,workspace:()=> 'scope:global',item:()=>({id:'main',projectId:'b1'}),prefix:'peer-'});
+views.peer=sgCreateView({active:()=>true,body:()=>hosts.peer,global:true,workspace:()=> 'scope:global',item:()=>({id:'main',projectId:'b1'})});
 views.peer.paint();
 const wait = ms => new Promise(r=>setTimeout(r,ms));
 const q=(id,selector)=>hosts[id].querySelector(selector);
@@ -119,9 +132,36 @@ const fill=id=>{enter(id,'location','Use the garden.');enter(id,'materials','Bri
     done('stale').click();await wait(100);const stale=posts.filter(p=>p.id==='stale');
     out.staleDeliberateRetry=stale.length===2 && stale[0].body.idempotency_key!==stale[1].body.idempotency_key && stale[1].body.expected_status_revision===2;
     out.unknown=!done('unknown') && /could not be loaded/.test(q('unknown','.sg-detailnotice').textContent);
-    const legacyAction=done('draft').textContent;
+    const draftActions=[...hosts.draft.querySelectorAll('[data-sg="respond"]')].map(b=>b.dataset.answer+':'+b.textContent.trim()).join();
     const draft=q('draft','.sg-draft-editor');draft.value='Edited draft';draft.dispatchEvent(new Event('input',{bubbles:true}));await views.draft.refresh();
-    out.legacyDraft=draft===q('draft','.sg-draft-editor') && draft.value==='Edited draft' && legacyAction==='Return draft' && !!q('draft','[data-sg="save-draft"]');
+    out.legacyDraft=draft===q('draft','.sg-draft-editor') && draft.value==='Edited draft' && draftActions==='reject:Reject,approve:Approve' && !!q('draft','[data-sg="save-draft"]');
+    enter('notnow','location','Erase me');button('notnow','location','yes').click();
+    const notNow=(id,qid)=>q(id,`[data-question-id="${qid}"] [data-question-not-now]`);
+    notNow('notnow','location').click();
+    out.notNowDisables=notNow('notnow','location').getAttribute('aria-pressed')==='true' && field('notnow','location').disabled && field('notnow','location').value==='' && button('notnow','location','yes').disabled;
+    notNow('notnow','location').click();
+    out.notNowRestores=!field('notnow','location').disabled && !button('notnow','location','yes').disabled && !field('notnow','location').value && button('notnow','location','yes').getAttribute('aria-checked')==='false';
+    notNow('notnow','location').click();notNow('notnow','materials').click();
+    views.notnow.dispose();hosts.notnow.replaceChildren();views.notnow=mount('notnow');await wait(100);
+    out.notNowDraft=notNow('notnow','location').getAttribute('aria-pressed')==='true' && field('notnow','materials').disabled;
+    done('notnow').click();await wait(100);
+    const setAside=posts.find(p=>p.id==='notnow');out.notNowPayload=setAside?.body.answers && setAside.body.answers[0].not_now===true && setAside.body.answers[1].not_now===true && !setAside.body.answers[2].not_now && setAside.body.answers[0].notes==='' && setAside.body.answers[0].selected_choices.length===0;
+    out.notNowSaved=items.notnow.state==='answered' && q('notnow','[data-question-id="location"] .sg-question-saved').textContent==='Not now';
+    const later=id=>q(id,'[data-sg="later"]');
+    fill('later');later('later').click();await wait(100);
+    const put=posts.filter(p=>p.id==='later');out.laterRequest=put.length===1 && put[0].url==='/me/attention/signoffs/later/snooze' && JSON.stringify(put[0].body)===JSON.stringify({until:TOMORROW.toISOString()});
+    out.laterWaits=items.later.state==='pending' && !later('later') && !done('later').disabled && q('later','.sg-attention-meta').textContent==='Returns in 20 hours';
+    out.laterDraft=field('later','materials').value==='Bring paper.';
+    later('laterfail').click();await wait(100);
+    out.laterRefused=!later('laterfail').disabled && !q('laterfail','.sg-attention-meta').textContent;
+    for(const id of ['legacy','request','decision']) later(id).click();
+    await wait(100);
+    out.laterOneQuestion=['legacy','request','decision'].every(id=>items[id].state==='pending' && !!items[id].attention?.snoozed_until && !later(id));
+    // While a draft holds an unsaved edit its card offers only Save and Discard; the edit made above is discarded first.
+    out.laterAfterEdit=!later('draft') && !!q('draft','[data-sg="discard-draft"]');
+    q('draft','[data-sg="discard-draft"]').click();await wait(100);
+    out.laterOnEveryCard=!!later('draft') && !!later('ack');
+    out.talkHistory=q('talked','.sg-savedresponse').textContent==='Talk first';
   } catch(error) {out.error=error.stack;}
   document.getElementById('out').textContent=JSON.stringify(out);
 })();

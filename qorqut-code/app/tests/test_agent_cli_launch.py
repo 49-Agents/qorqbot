@@ -2,7 +2,6 @@
 
 ``agent_cli_install`` is replaced by a stand-in that says which copy is selected, so nothing is downloaded and no real
 Claude Code or Codex runs. """
-import isolated_cli_environment
 
 import json
 import os
@@ -16,7 +15,6 @@ import unittest
 from unittest import mock
 
 from qorqut import agent_cli_launch
-from qorqut.bootstrap import delegated_runtime
 from qorqut.bootstrap.preparation import installed_versions
 
 CLAUDE_ENV = {"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1"}
@@ -212,24 +210,6 @@ class StartSites(Fixture):
                         side_effect=lambda command, **kw: commands.append(command) or SimpleNamespace(stdout="v\n")):
             installed_versions()
         self.assertEqual(commands, [["claude", "--version"], ["codex", "--version"]])
-
-    def delegated(self, runtime, executable):
-        return delegated_runtime.DelegatedRuntime({}, "00000000-0000-4000-8000-000000000001", alive=lambda: True, runtime=runtime,
-                                                  client=object(), executable=executable)
-
-    def test_delegated_workers_on_our_copy_get_its_settings_and_others_do_not(self):
-        self.install()
-        codex = self.delegated("codex", self.codex)
-        assignment = {"selected_model": "m", "reasoning_effort": "low", "allowed_operations_json": []}
-        registration = {"service_url": "http://x", "workspace": str(self.base)}
-        command = codex.command(assignment, registration, Path("/r.json"), None)
-        self.assertEqual(command[:3], [self.codex, *CODEX_ARGS])
-        self.assertEqual(command[3], "exec")
-        self.assertEqual(self.delegated("claude-code", self.claude).environment("/tmp/w")["DISABLE_UPDATES"], "1")
-        own = program(self.base / "own/codex")
-        self.assertEqual(self.delegated("codex", own).command(assignment, registration, Path("/r.json"), None)[0], own)
-        self.assertNotIn("-c", self.delegated("codex", own).command(assignment, registration, Path("/r.json"), None)[:2])
-        self.assertNotIn("DISABLE_UPDATES", self.delegated("claude-code", own).environment("/tmp/w"))
 
     def test_the_context_runner_uses_the_selected_copy_unless_the_configuration_names_its_own(self):
         from qorqut_context.runner import AppServerRunner, RunnerConfig

@@ -1,7 +1,6 @@
 """The engine core and the real Gmail provider (lane B) together over a scripted Google (httpx.MockTransport): a PUT builds
 ``engine_email.gmail.Gmail`` with the contract's constructor, the starting position is taken at hand-over, a later pass notes
 new inbox mail, and a refused key sets the account's state. Skipped when the Gmail provider file is absent."""
-import logging
 import unittest
 from tempfile import TemporaryDirectory
 

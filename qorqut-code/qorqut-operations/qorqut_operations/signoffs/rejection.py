@@ -1,72 +1,113 @@
-"""Delegated rejection only; never grants owner approval or response authority."""
+"""What the coordinator decides about a proposal in the owner's place: it may reject one, and approve a platform action that the host
+allows. It never answers for the owner."""
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
-from dataclasses import replace
 
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import plain
 from qorqut_operations.conversations import SUMMARY
-from qorqut_operations.storage.repositories import decode_row
+from qorqut_operations.errors import require
+from qorqut_operations.storage.receipts import ApplyReceipts
 from .lookup import LOCATED
+from .ports import PLATFORM_UNAVAILABLE
+from .prefix import SIGNOFF_ID, complete_signoff_id
+from .sources import COMMON, SCOPE, in_scope
+
+REVISION = {"type": "integer", "minimum": 1}
+# A decision names exactly what was read.
+BINDING = {"signoff_id": SIGNOFF_ID, "proposal_revision": REVISION, "payload_hash": {"type": "string", "minLength": 1, "maxLength": 200},
+           "expected_status_revision": REVISION}
 
 
 class Rejection:
+    _operation, _title, _action = "signoffs_reject", "Reject signoff", "reject"
+
     def __init__(self, service):
         self.service = service
 
     def descriptors(self):
-        return (OperationDescriptor('signoffs_reject', schema({
-            'scope': {'enum': ['project', 'global']},
-            'signoff_id': {'type': 'string', 'format': 'uuid'},
-            'proposal_revision': {'type': 'integer', 'minimum': 1},
-            'payload_hash': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-            'expected_status_revision': {'type': 'integer', 'minimum': 1},
-            'feedback': {'type': 'string', 'maxLength': 8000}, 'summary': SUMMARY,
-        }, ('signoff_id', 'proposal_revision', 'payload_hash', 'expected_status_revision')),
-            supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
-            global_capability='read_global_context',
-            resolve_namespace=lambda c,a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''),
-            description=instruction_text('rejection-ordubashy-only-reject-a-pending-action-signoff-with') + ' ' + LOCATED,
-            locate_scope=self.service.lookup, prepare=self.prepare, apply=self.apply),)
+        return (OperationDescriptor(
+            self._operation, schema({**SCOPE, **BINDING, "feedback": {"type": "string", "maxLength": 8000}, "summary": SUMMARY}, BINDING), **COMMON,
+            description=f"{instruction_text('rejection-ordubashy-only-reject-a-pending-action-signoff-with')} An approved message with "
+            f"held_until has not gone out yet: this cancels it. {LOCATED}", locate_scope=self.service.lookup,
+            complete_references=complete_signoff_id(self._operation), prepare=self.prepare, apply=self.apply),)
 
     def context(self, ctx, args, uow):
-        if args.get('scope') == 'global':
-            ctx = replace(ctx, project_id=None, review_project_id=None)
-        ctx = self.service._context(ctx, uow)
-        row = decode_row(uow.connection.execute('SELECT * FROM agent_profiles WHERE agent_id=?', (ctx.principal_id,)).fetchone())
-        if (ctx.principal_kind != 'agent' or not row or row['status'] != 'active'
-                or row['profile_json']['role']['id'] != 'ordubashy'):
-            raise DomainError('forbidden', 'Delegated review requires active Ordubashy authority')
+        ctx = self.service._context(in_scope(ctx, args), uow)
+        require(self.service.inputs.is_ordubashy(ctx, uow), "Delegated review requires active Ordubashy authority", "forbidden")
         return ctx
 
     def target(self, ctx, args, uow):
-        row = self.service._row(ctx, args['signoff_id'], uow)
-        if row['legacy_evidence_json'] is not None:
-            raise DomainError('historical_record', 'Historical signoffs cannot receive new decisions')
-        if row['category'] == 'input_request':
-            raise DomainError('invalid_transition', 'Input requests require an owner answer')
-        if (row['state'] != 'pending' or row['decision_json'] or row['superseded_by_id']
-                or row['status_revision'] != args['expected_status_revision']
-                or not self.service._binding_matches(row, args['proposal_revision'], args['payload_hash'])):
-            raise DomainError('revision_conflict', 'Signoff changed; read it again before deciding')
+        """The row, which still waits as it was read. An approved message that is not sent yet also waits."""
+        service, row = self.service, self.service._row(ctx, args["signoff_id"], uow)
+        require(row["legacy_evidence_json"] is None, "Historical signoffs cannot receive new decisions", "historical_record")
+        require(row["category"] != "input_request", "Input requests require an owner answer", "invalid_transition")
+        undecided = row["state"] == "pending" and not row["decision_json"] or service.held_job(row, uow) is not None
+        require(undecided and not row["superseded_by_id"] and row["status_revision"] == args["expected_status_revision"]
+                and service._binding_matches(row, args["proposal_revision"], args["payload_hash"]),
+                "Signoff changed; read it again before deciding", "revision_conflict")
         return row
+
+    def _ready(self, row, uow):
+        """A further check of a decision that is only prepared."""
 
     def prepare(self, ctx, args, options, uow):
         ctx = self.context(ctx, args, uow)
         row = self.target(ctx, args, uow)
-        builder = PlanBuilder(ctx, 'signoffs_reject', args, 'Reject signoff',
-            namespace='project:' + ctx.project_id if ctx.project_id else 'global',
-            affected_scope={'kind': 'project', 'project_id': ctx.project_id} if ctx.project_id else {'kind': 'global'})
-        builder.record('signoffs', row['id'], row, {}, action='reject')
+        self._ready(row, uow)
+        builder = PlanBuilder(ctx, self._operation, args, self._title)
+        builder.record("signoffs", row["id"], row, {}, action=self._action)
         return builder.build()
 
     def apply(self, ctx, plan, uow):
         args = plain(plan.arguments)
         ctx = self.context(ctx, args, uow)
-        row = self.target(ctx, args, uow)
-        feedback = args.get('feedback', '').strip() or None
-        message_id = self.service.notes.decision_message(ctx, row, feedback, uow, rejecting=True, summary=args.get('summary'))
-        row = self.service._update(row, {'state': 'rejected', 'decision_json': {
-            'kind': 'reject', 'by': ctx.principal_id, 'at': self.service.clock(), 'message_id': message_id}}, uow)
-        return {'signoff': self.service._dto(row, uow)}
+        return {"signoff": self.service._dto(self._decide(ctx, self.target(ctx, args, uow), args, uow), uow, ctx=ctx)}
+
+    def _decide(self, ctx, row, args, uow):
+        service, feedback = self.service, args.get("feedback", "").strip() or None
+        if (held := service.held_job(row, uow)) is not None:
+            service.cancel_held(row, held, feedback, uow)
+            return service._row(ctx, row["id"], uow)
+        message_id = service.notes.decision_message(ctx, row, feedback, uow, rejecting=True, summary=args.get("summary"))
+        return service._update(row, {"state": "rejected", "decision_json": {
+            "kind": "reject", "by": ctx.principal_id, "at": service.clock(), "message_id": message_id}}, uow)
+
+
+class PlatformApproval(Rejection):
+    """The host registers a subclass for each approval that it delegates, with the operation, its texts and the ``allowed`` pairs of
+    plugin id and tool."""
+
+    operation: str
+    title: str
+    description: str
+    allowed: frozenset
+    _operation, _title = property(lambda self: self.operation), property(lambda self: self.title)
+    _action = "approve"
+
+    def descriptors(self):
+        return (OperationDescriptor(self.operation, schema(BINDING, BINDING), supports_signoff=False, description=self.description,
+                                    complete_references=complete_signoff_id(self.operation), prepare=self.prepare, apply=self.apply),)
+
+    def target(self, ctx, args, uow):
+        row = super().target(ctx, args, uow)
+        require(row["review_project_id"] is not None and row["category"] == "platform_action",
+                "Delegated approval requires an eligible project platform action", "forbidden")
+        submission = self.service.ports.require("platform", PLATFORM_UNAVAILABLE).view(row, uow)["submission"]
+        require((submission["plugin_id"], submission["tool"]) in self.allowed and row["proposer_agent_id"]
+                and row["proposer_agent_id"] != ctx.principal_id,
+                "Ordubashy may approve only another agent’s eligible platform action", "forbidden")
+        return row
+
+    def _ready(self, row, uow):
+        self.service._validate(row, uow)
+
+    def _decide(self, ctx, row, args, uow):
+        service = self.service
+        _, proposal = service._validate(row, uow)
+        ApplyReceipts(uow).create(proposal, receipt_id=row["id"], signoff_id=row["id"])
+        row = service._update(row, {"state": "approved", "error_json": None, "decision_json": {
+            "kind": "approve", "by": ctx.principal_id, "at": service.clock(), "feedback": None}}, uow)
+        service._wake.set()
+        return row

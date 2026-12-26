@@ -9,6 +9,7 @@ database with the native Chat tables; the real probe, registry and arbiter bind 
 import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.inbox_nudges.contracts import Binding as NudgeBinding, TRANSPORTS as NUDGE_TRANSPORTS
 
+from qorqut import account_state
 from qorqut.composition import compactions
 from qorqut.domains.compaction_handoff import CompactionHandoff
 from qorqut.managed_runtime.manager import CLOSED_VIEW, ManagedError, ManagedRuntime
@@ -32,8 +34,8 @@ from qorqut.native_archive import CaptureError
 from qorqut.native_chat import arbiter as arbiter_module, chat as chat_module, commands, nudges, schema, store
 from qorqut.native_chat.arbiter import AgentLocks, InputArbiter
 from qorqut.native_chat.chat import MANAGED_FIELDS, NativeChat
-from qorqut.native_chat.contracts import InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS
-from qorqut.native_chat.probe import SessionProbe
+from qorqut.native_chat.contracts import InputRequest, InputResult, MANAGED_MENU_COMMANDS, RESULT_DEFERRED, STATE_WAITING, TRANSPORTS, TYPE_CHAT, TYPE_TELEGRAM
+from qorqut.native_chat.probe import Observation, SessionProbe
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
 from qorqut.storage.host_writers import ManagedHostWriters
@@ -41,7 +43,7 @@ from qorqut_system import processes
 
 AGENT, OWNER = "agent-1", "owner-1"
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
-WORKER = {"runtime": "claude-code", "role": {"id": "global-worker"}}
+WORKER = {"runtime": "claude-code", "role": {"id": "session"}}
 OPEN_VIEW = {"open": True, "state": "ready", "phase": "idle", "activity": None, "turn_started_at": None, "can_stop": False,
              "pending": [], "last_turn_status": None, "session_id": CONVERSATION}
 
@@ -65,14 +67,28 @@ class Database:
         self.connection.execute("CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, "
                                 "binding_json TEXT NOT NULL, generation INTEGER NOT NULL, desired_state TEXT NOT NULL DEFAULT 'running')")
 
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
+
     @contextmanager
     def read(self):
-        yield SimpleNamespace(connection=self.connection)
+        yield self.uow()
 
     @contextmanager
     def transaction(self, operation=None):
         with self.connection:
-            yield SimpleNamespace(connection=self.connection)
+            yield self.uow()
+
+    def uow(self):
+        def repository(table, **_):
+            def get(identity, required=False):
+                row = self.connection.execute(f"SELECT * FROM {table} WHERE id=?", (identity,)).fetchone()
+                if row is None and required:
+                    raise AssertionError(f"missing {table} row {identity}")
+                return dict(row) if row is not None else None
+            return SimpleNamespace(get=get)
+        return SimpleNamespace(connection=self.connection, repository=repository, require_write=lambda: None)
 
     def count(self, table):
         return self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -93,7 +109,7 @@ class FakeManaged:
         self.view = dict(CLOSED_VIEW)
         self.running = False
         self.opened, self.on_open, self.open_error = [], None, None
-        self.open_options, self.role_pending = [], False
+        self.open_options = []
         self.first, self.on_first, self.first_error = [], None, None
         self.holds, self.hold_error, self.live = [], None, None
         self.host, self.host_error = None, None
@@ -129,9 +145,10 @@ class FakeManaged:
         self.open_options.append({"timeout": timeout, "new_conversation": new_conversation})
         if self.open_error is not None:
             raise self.open_error
+        started = not self.running  # as the manager says it: whether this call started the host
         if self.on_open is not None:
             self.on_open()
-        return {"agent_id": profile["agent_id"], "state": "ready", "role_pending": self.role_pending}
+        return {"agent_id": profile["agent_id"], "state": "ready", "started": started}
 
     first_message_uuid = staticmethod(ManagedRuntime.first_message_uuid)
 
@@ -228,7 +245,6 @@ class ChatCase(unittest.TestCase):
         self.chat._target = self.target
         for patcher in (mock.patch.object(chat_module, "require_protected_control", lambda uow, principal, kind, agents: None),
                         mock.patch.object(chat_module, "installation_owner", lambda uow: OWNER),
-                        mock.patch.object(arbiter_module, "forward_owner_message", mock.Mock()),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER),
@@ -289,6 +305,32 @@ class SendOpenTests(ChatCase):
         live = store.live_session(self.db.connection, AGENT)
         self.assertEqual((live["id"], live["transport"], live["conversation_id"]), (result["binding"]["binding_id"], "managed", CONVERSATION))
         self.assertEqual((result["input"]["session_id"], self.inputs()), (live["id"], 1))
+
+    def test_a_notice_and_the_owners_steering_message_wait_while_the_agent_hands_over(self):
+        self.open()
+        handing_over = {AGENT}
+        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in handing_over,
+                                                  under_way=lambda agent_id: agent_id in handing_over)
+        message = InputRequest(AGENT, TYPE_TELEGRAM, "telegram:one", "Stop all sends.", principal_id=OWNER, steer=True)
+        attempted = InputResult("attempted")
+        with mock.patch.object(self.arbiter, "_attempt", return_value=attempted) as attempt:
+            for held in (self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), self.arbiter.submit(message)):
+                self.assertEqual((held.state, held.reason), ("deferred", "session_starting"))
+            self.assertFalse(attempt.called)
+            handing_over.clear()                                   # the fresh conversation has its opening
+            self.assertEqual(self.arbiter.submit(message), attempted)
+            self.assertEqual(self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), attempted)
+
+    def test_a_message_to_a_closed_agent_at_its_usage_limit_is_not_what_opens_it(self):
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
+        account_state.observe_turn("claude", "usage_limit", None, None, datetime.now(timezone.utc), "error", agent_id=AGENT)
+        self.managed.on_first = self.bring_up
+        sent = self.chat.send(OWNER, AGENT, "please look", "key-limit-0001")
+        self.assertEqual(sent["input"]["state"], STATE_WAITING)
+        self.assertEqual([text.startswith("<qorqut-wake>") for _, text, _ in self.managed.first], [True])
+        self.assertEqual(self.chat._managed_summary(self.profile())["account_problem"]["kind"], "usage_limit")
+        self.assertTrue(account_state.due(), "the owner's message is tried without waiting for the next hour")
 
     def test_the_open_waits_for_the_transcript_the_message_is_admitted_against(self):
         self.host_starts()
@@ -363,7 +405,8 @@ class SendOpenTests(ChatCase):
 
     def test_what_cannot_be_admitted_is_refused_before_anything_starts(self):
         self.host_starts()
-        cases = [("/clear", "key-0000010", "managed_command"), ("/model", "key-0000011", "managed_command"),
+        cases = [("/clear", "key-0000010", "session_command"), ("/compact", "key-0000016", "session_command"),
+                 ("/model", "key-0000011", "managed_command"),
                  ("/resume", "key-0000012", "managed_command"), ("/exit", "key-0000013", "session_closed"),
                  ("", "key-0000014", "validation_error"), ("hello", "short", "validation_error"),
                  ("x" * 70000, "key-0000015", "validation_error")]
@@ -373,15 +416,13 @@ class SendOpenTests(ChatCase):
                     self.chat.send(OWNER, AGENT, text, key)
                 self.assertEqual(refused.exception.code, code)
         self.assertEqual((self.managed.opened, self.inputs()), ([], 0))
-        # a command that runs headless is not a menu command: it opens and is admitted
-        self.chat.send(OWNER, AGENT, "/compact", "key-0000016")
-        self.assertEqual(self.managed.opened, [AGENT])
+        self.assertEqual((self.managed.opened, self.inputs()), ([], 0))
 
-    def test_the_menu_command_message_names_the_managed_agent_plainly(self):
+    def test_session_command_message_names_the_composer_action(self):
         with self.assertRaises(DomainError) as refused:
             self.chat.send(OWNER, AGENT, "/clear", "key-0000017")
-        self.assertIn("isn't available when Qorqbot runs the agent", refused.exception.message)
-        self.assertNotIn("Terminal", refused.exception.message)
+        self.assertEqual(refused.exception.code, "session_command")
+        self.assertEqual(refused.exception.message, "Use /compact or /clear from the composer; it isn’t sent to the agent.")
 
     def test_a_menu_command_to_an_open_session_is_refused_by_the_arbiter_with_the_same_code(self):
         pin = self.open()
@@ -491,42 +532,32 @@ class OpenFlowTests(ChatCase):
     # ----- the first message of a session --------------------------------------------------------------------------------
 
     def test_a_resumed_session_binds_only_once_the_owners_message_is_delivered_to_the_host(self):
-        """No ``/role`` is sent on a resume and nothing announces the session until a message arrives: the owner's message is
-        handed to the host with a uuid derived from the request, and the session binds after it."""
+        """Nothing announces the session until a message arrives: the owner's message is handed to the host with a uuid derived
+        from the request, and the session binds after it."""
         self.managed.on_open = None
         self.managed.on_first = self.bring_up
         result = self.chat.send(OWNER, AGENT, "carry on", "key-0000041")
         self.assertEqual(self.managed.first, [(AGENT, "carry on", ManagedRuntime.first_message_uuid(AGENT, "key-0000041", "carry on"))])
         self.assertEqual((result["created"], result["input"]["state"], self.inputs()), (True, STATE_WAITING, 1))
 
-    def test_a_fresh_session_that_binds_from_its_role_prompt_is_not_sent_the_message_twice(self):
-        self.managed.role_pending = True
-        self.managed.on_open = None
-        reads = []
-        original = self.probe._marker_reader
-
-        def marker_reader(profile):
-            reads.append(1)
-            if len(reads) == 3:
-                self.bring_up()  # the role prompt was taken up: Claude announced its session
-            return original(profile)
-        self.probe._marker_reader = marker_reader
-        with mock.patch.object(chat_module, "ROLE_GRACE_SECONDS", 5.0):
-            self.chat.send(OWNER, AGENT, "hello", "key-0000042")
-        self.assertEqual(self.managed.first, [])
-
-    def test_a_fresh_session_whose_role_prompt_was_blocked_is_given_the_message_after_the_grace_instead_of_waiting_forever(self):
-        """A hook-blocked prompt writes no transcript record and announces nothing: the binding would never come. After
-        ``ROLE_GRACE_SECONDS`` the owner's message itself is delivered."""
-        self.managed.role_pending = True
+    def first_message_at_once(self, key, new_conversation):
+        """The host sends a fresh session nothing of its own, so there is nothing to wait for: the message is handed to the host
+        before the opener's first pause."""
         self.managed.on_open = None
         self.managed.on_first = self.bring_up
-        started = time.monotonic()
-        with mock.patch.object(chat_module, "ROLE_GRACE_SECONDS", 0.15):
-            result = self.chat.send(OWNER, AGENT, "hello", "key-0000043")
-        self.assertGreaterEqual(time.monotonic() - started, 0.15)
-        self.assertEqual(len(self.managed.first), 1)
-        self.assertEqual((result["created"], self.inputs()), (True, 1))
+        slept = []
+        self.chat.opener._sleep = lambda seconds: slept.append(len(self.managed.first))
+        result = self.chat.send(OWNER, AGENT, "hello", key, new_conversation=new_conversation)
+        self.assertEqual(self.managed.first, [(AGENT, "hello", ManagedRuntime.first_message_uuid(AGENT, key, "hello"))])
+        self.assertEqual(slept[:1] or [1], [1], "no pause came before the message was handed to the host")
+        self.assertTrue(result["created"])
+        self.assertFalse(hasattr(chat_module, "ROLE_GRACE_SECONDS"))
+
+    def test_a_session_is_given_the_owners_message_at_once_with_no_grace_wait(self):
+        self.first_message_at_once("key-0000043", False)
+
+    def test_a_new_conversation_is_given_the_owners_message_at_once_with_no_grace_wait(self):
+        self.first_message_at_once("key-0000047", True)
 
     def test_a_host_that_cannot_take_the_first_message_is_a_refusal_not_a_hang(self):
         self.managed.on_open = None
@@ -601,14 +632,79 @@ class SessionViewTests(ChatCase):
     def test_the_change_event_carries_the_managed_summary(self):
         with self.db.transaction() as uow:
             store.bump(uow.connection, AGENT)
-        self.managed.view = {**OPEN_VIEW, "phase": "working", "can_stop": True, "activity": "Reading a file"}
+        usage = {"tokens": 136643, "window": 1_000_000}
+        self.managed.view = {**OPEN_VIEW, "phase": "working", "can_stop": True, "activity": "Reading a file", "usage": usage}
+        self.assertEqual(self.view()["managed"]["usage"], usage)
         events, latest = self.chat.events(OWNER, AGENT, 0)
         self.assertEqual([event["kind"] for event in events], ["changed"])
         data = events[0]["data"]
         self.assertEqual(set(data), {"revision", "newest_sequence", "waiting", "managed"})
+        self.assertEqual(data["managed"]["usage"], usage)
         self.assertEqual((data["managed"]["phase"], data["managed"]["activity"], data["managed"]["can_stop"]),
                          ("working", "Reading a file", True))
         self.assertEqual(self.chat.events(OWNER, AGENT, latest), ([], latest))
+
+    def test_current_and_ahead_cursors_still_check_the_owner_but_never_read_the_queue(self):
+        self.open()
+        latest = store.revision(self.db.connection, AGENT)
+        statements = []
+        self.db.connection.set_trace_callback(statements.append)
+        self.addCleanup(self.db.connection.set_trace_callback, None)
+        with mock.patch.object(self.managed, "snapshot") as snapshot:
+            for cursor in (latest, latest + 1):
+                with self.assertRaises(DomainError) as refused:
+                    self.chat.events("not-owner", AGENT, cursor)
+                self.assertEqual(refused.exception.code, "forbidden")
+                self.assertEqual(self.chat.events(OWNER, AGENT, cursor), ([], latest))
+            snapshot.assert_not_called()
+        self.assertEqual([sql for sql in statements if "native_inputs" in sql], [])
+
+    def queue_for_another_agent(self):
+        other = Observation("agent-2", "claude-code", "claude", "other", None, 42, "99", "managed", "host:1:1")
+        request = InputRequest(other.agent_id, TYPE_CHAT, "other-key", "hello", wait=True, principal_id=OWNER)
+        with self.db.transaction() as uow:
+            session = store.create_session(uow.connection, other, "2026-11-20T10:00:00.000000Z")
+            store.insert_input(uow.connection, session, request, store.request_hash(request), state=STATE_WAITING)
+
+    def test_a_changed_event_counts_only_this_agents_waiting_inputs_in_the_revision_read(self):
+        pin = self.open()
+        conn = self.db.connection
+        self.assertTrue(store.claim_input(conn, store.waiting_inputs(conn, AGENT)[0]))
+        for key in ("key-next-1", "key-next-2"):
+            self.chat.send(OWNER, AGENT, "next", key, pin)
+        self.queue_for_another_agent()
+        latest = store.revision(conn, AGENT)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        self.addCleanup(conn.set_trace_callback, None)
+        with mock.patch.object(self.chat, "_terminals", return_value=True), mock.patch.object(self.db, "read", wraps=self.db.read) as read:
+            events, cursor = self.chat.events(OWNER, AGENT, latest - 1)
+            read.assert_called_once()
+        self.assertEqual(cursor, latest)
+        self.assertEqual(events, [{"cursor": latest, "kind": "changed", "data": {
+            "revision": latest, "newest_sequence": 0, "waiting": 2}}])
+        queue_reads = [sql for sql in statements if "native_inputs" in sql]
+        self.assertEqual(len(queue_reads), 1)
+        self.assertIn("COUNT(*)", queue_reads[0].upper())
+
+    def test_the_observer_only_needs_to_know_whether_this_agent_has_waiting_inputs(self):
+        self.open()
+        self.queue_for_another_agent()
+        conn = self.db.connection
+        first, = store.waiting_inputs(conn, AGENT)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        self.addCleanup(conn.set_trace_callback, None)
+        with mock.patch.object(self.arbiter, "dispatch") as dispatch:
+            self.backend.observe(self.profile())
+            dispatch.assert_called_once_with(AGENT)
+            self.assertTrue(store.claim_input(conn, first))
+            self.backend.observe(self.profile())
+            dispatch.assert_called_once_with(AGENT)
+        queue_reads = [sql for sql in statements if "FROM native_inputs" in sql and "state='waiting'" in sql]
+        self.assertEqual(len(queue_reads), 2)
+        for sql in queue_reads:
+            self.assertIn("EXISTS", sql.upper())
 
 # ===== the conversation before a compaction ======================================================================================
 
@@ -643,7 +739,7 @@ class ContinuesTests(ChatCase):
         self.capture("old", "2026-11-20T09:00:00Z")
         self.capture("new", "2026-11-20T11:00:00Z")
         self.compacted("old", "new")
-        earlier = {"conversation_id": "old", "provider": "claude", "at": self.OPENED_AT}
+        earlier = {"conversation_id": "old", "provider": "claude", "at": self.OPENED_AT, "reason": "context"}
         shown = self.shown()                               # nothing of the fresh conversation is archived yet
         self.assertEqual((shown["conversation_id"], shown["continues"]), ("new", earlier))
         # The one it points to is an ordinary conversation, and can be asked for by exactly that pair.
@@ -954,11 +1050,11 @@ class CatalogTests(unittest.TestCase):
     def test_the_menu_only_commands_are_unavailable_and_the_rest_run_in_chat(self):
         managed = self.by_name()
         menu = {name for name in managed if name in MANAGED_MENU_COMMANDS}
-        self.assertTrue({"/clear", "/resume", "/cost", "/status", "/model", "/help", "/context"} <= menu)
-        for name in menu:
+        self.assertTrue({"/resume", "/cost", "/status", "/model", "/help", "/context"} <= menu)
+        for name in menu - {"/clear"}:
             self.assertEqual(managed[name]["where"], "unavailable", name)
         self.assertEqual(managed["/exit"]["where"], "chat")
-        self.assertEqual(managed["/compact"]["where"], "chat")
+        self.assertEqual((managed["/compact"]["where"], managed["/clear"]["where"]), ("qorqbot", "qorqbot"))
 
     def test_the_owners_own_commands_stay_chat_commands_and_codex_has_no_managed_catalog(self):
         with tempfile.TemporaryDirectory() as home:
@@ -968,7 +1064,8 @@ class CatalogTests(unittest.TestCase):
             catalog = {item["name"]: item for item in commands.catalog("claude", home=home)["commands"]}
         self.assertEqual((catalog["/deploy"]["where"], catalog["/deploy"]["source"]), ("chat", "yours"))
         codex = {item["name"]: item for item in commands.catalog("codex")["commands"]}
-        self.assertEqual((codex["/compact"]["where"], codex["/model"]["where"], codex["/exit"]["where"]), ("chat", "chat", "chat"))
+        self.assertEqual((codex["/compact"]["where"], codex["/clear"]["where"], codex["/model"]["where"], codex["/exit"]["where"]),
+                         ("qorqbot", "qorqbot", "chat", "chat"))
         self.assertEqual(codex["/new"]["where"], "unavailable")
         self.assertEqual(commands.catalog("other"), {"client": None, "commands": []})
 

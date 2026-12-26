@@ -116,9 +116,10 @@ wakes for signoff transitions.
 
 ## Lifecycle and Recovery
 
-Constructors perform no background work. Service startup invokes bounded
-`app.file_executor.recover_pending(app, limit=50)` for unfinished allowed file
-applications and starts `signoffs.start()` for durable approved proposals.
+Constructors perform no background work. Service startup invokes
+`app.file_executor.recover_at_start(app)` for unfinished allowed file applications
+and `signoffs.recover_at_start()` for approved ones that ended half done, and starts
+`signoffs.start()` for durable approved proposals.
 `signoffs.stop(timeout=5)` joins its current application on shutdown.
 `signoffs.run_pending(limit=50)` and `run_one(id)` are also available to a trusted
 lifecycle caller. `run_pending` returns candidates visited, not a success count.

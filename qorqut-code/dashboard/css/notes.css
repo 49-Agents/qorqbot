@@ -11,7 +11,7 @@
 :is(.tasks, .agent-pane-embedded, .agent-journal-host) .tbody.nt.nt-detail { overflow: hidden; display: flex; flex-direction: row; min-height: 0; }
 
 /* First load follows the writing surface; returning visits render the cached notes immediately. */
-.nt-loading, .nt-load-error { width: min(100%, 680px); box-sizing: border-box; margin: 0 auto; padding: 48px 32px; }
+.nt-loading { width: min(100%, 680px); box-sizing: border-box; margin: 0 auto; padding: 48px 32px; }
 .nt-loading-label { display: flex; align-items: center; gap: 9px; font: 13px/1.5 var(--sans); color: var(--fg-2); }
 .nt-loading-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: nt-loading-breathe 1.6s ease-in-out infinite; }
 .nt-loading-paper { position: relative; overflow: hidden; margin-top: 28px; padding: 24px; border: 1px solid var(--line); border-radius: 16px; }
@@ -20,8 +20,6 @@
 .nt-loading-paper i:nth-child(3) { width: 88%; }
 .nt-loading-paper i:last-child { width: 64%; }
 .nt-loading-paper::after { content: ''; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, color-mix(in srgb, var(--fg) 4%, transparent) 50%, transparent 80%); transform: translateX(-100%); animation: nt-loading-sweep 2s ease-in-out infinite; }
-.nt-load-error { color: var(--fg-2); font-size: 13px; }
-.nt-load-error p { margin: 0 0 16px; }
 .nt-arriving { animation: nt-arrive .18s ease-out; }
 @keyframes nt-loading-breathe { 0%, 100% { opacity: .35; } 50% { opacity: .9; } }
 @keyframes nt-loading-sweep { to { transform: translateX(100%); } }
@@ -30,14 +28,8 @@
   .nt-loading-dot, .nt-loading-paper::after, .nt-arriving { animation: none; }
   .nt-loading-paper::after { display: none; }
 }
-@media (max-width: 760px) { .nt-loading, .nt-load-error { padding: 24px 16px; } }
+@media (max-width: 760px) { .nt-loading { padding: 24px 16px; } }
 
-/* sidebar's "Pinned" group label (jreyebrow's detail-view analog — the homepage uses .jreyebrow
-   itself now, not this) */
-.nteyebrow {
-  display: flex; align-items: center; gap: 5px; font: 600 11px/1 var(--sans); letter-spacing: .12em;
-  text-transform: uppercase; color: var(--fg-2); opacity: .6; margin-bottom: 12px;
-}
 .ntfaint { color: var(--fg-3); }
 .ntfaint-pad { padding: 16px 12px; font-size: 12.5px; }
 
@@ -53,9 +45,8 @@
   background: rgba(255,255,255,.015); color: var(--fg-2); display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; transition: background .15s ease, color .15s ease, border-color .15s ease, transform .15s ease;
 }
-.nticon:hover, .jricon:hover { background: var(--hover); color: var(--fg); border-color: var(--line-2); transform: none; }
+@media (hover: hover) { .nticon:hover, .jricon:hover { background: var(--hover); color: var(--fg); border-color: var(--line-2); } }
 .nticon svg, .jricon svg { width: 15px; height: 15px; }
-.nticon.danger:hover, .jricon.danger:hover { color: #FF6B5E; }
 .ntsearch-in {
   width: 100%; height: 32px; padding: 0 12px; box-sizing: border-box; border: 0; border-radius: var(--r-lg);
   background: rgba(255,255,255,.04); color: var(--fg); font: 13px var(--sans); outline: none;
@@ -68,24 +59,39 @@
 .ntdivider { flex: none; height: 1px; margin: 12px 20px 4px; background: var(--line); }
 .ntlist { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 16px; display: flex; flex-direction: column; gap: 1px; }
 /* small muted group headings: Pinned, This month, October, December 2025 */
-.ntgroup { flex: none; padding: 14px 10px 4px; font: 500 11px/1.3 var(--sans); color: var(--fg-3); }
+.ntgroup { flex: none; padding: 14px 10px 4px; font: 500 var(--text-xs)/1.3 var(--sans); color: var(--fg-3); }
 /* one line per page: title on the left, short date on the right */
 .ntrow { position: relative; flex: none; display: flex; align-items: center; gap: 8px; height: 32px; box-sizing: border-box; border-radius: 8px; padding: 0 10px; cursor: pointer; transition: background .15s ease; }
-.ntrow:hover { background: rgba(255,255,255,.03); }
+@media (hover: hover) { .ntrow:hover { background: var(--hover); } }
 .ntrow.on { background: rgba(255,255,255,.07); }
 .ntrttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 13px/1.3 var(--sans); color: var(--fg-2); }
-.ntrow.on .ntrttl { color: var(--fg); font-weight: 500; }
-.ntrtime { flex: none; font: 11px var(--sans); color: var(--fg-3); font-variant-numeric: tabular-nums; transition: opacity .15s ease; }
-.ntrow:hover .ntrtime { opacity: 0; }
-.ntrowdel {
-  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; border-radius: 12px; border: 0;
-  background: var(--hover); color: var(--fg-2); display: none; align-items: center; justify-content: center;
-  cursor: pointer; transition: color .15s ease, background .15s ease;
+/* the same title, being renamed in place: the row keeps its size, the text becomes a selected field */
+.ntrttl-in {
+  flex: 1; min-width: 0; width: 100%; height: 22px; box-sizing: border-box; margin: 0; padding: 0 4px;
+  border: 0; border-radius: 5px; background: rgba(255,255,255,.08); color: var(--fg);
+  font: 400 13px/1.3 var(--sans); outline: none;
 }
-.ntrowdel svg { width: 13.5px; height: 13.5px; }
-.ntrow:hover .ntrowdel { display: inline-flex; }
-.ntrowdel:hover { color: #FF6B5E; background: var(--hover); transform: translateY(-50%); }
-.ntfoot { flex: none; padding: 16px 24px; font-size: 11px; color: var(--fg-2); opacity: .6; }
+.ntrttl-in:focus { border: 0; background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 1px var(--line-2); }
+.ntrow.on .ntrttl { color: var(--fg); font-weight: 500; }
+.ntrtime { flex: none; font: var(--text-xs) var(--sans); color: var(--fg-3); font-variant-numeric: tabular-nums; transition: opacity .15s ease; }
+/* The page menu takes the date's place while the row is pointed at or holds the focus; on a touch screen it always stands after the date. */
+.ntrowmenu {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 26px; height: 26px; min-height: 0; padding: 0; border-radius: 8px;
+  color: var(--fg-2); display: inline-flex; align-items: center; justify-content: center; opacity: 0;
+}
+.ntrowmenu svg { width: 16px; height: 16px; }
+.ntrow:focus-within .ntrowmenu { opacity: 1; }
+.ntrow:focus-within .ntrtime { opacity: 0; }
+@media (hover: hover) {
+  .ntrow:hover .ntrowmenu { opacity: 1; }
+  .ntrow:hover .ntrtime { opacity: 0; }
+  .ntrowmenu:hover { color: var(--fg); }
+}
+@media (hover: none) {
+  .ntrowmenu { position: static; flex: none; width: 36px; height: 32px; margin-right: -8px; transform: none; opacity: 1; }
+  .ntrow:focus-within .ntrtime { opacity: 1; }
+}
+.ntfoot { flex: none; padding: 16px 24px; font-size: var(--text-xs); color: var(--fg-3); }
 
 /* -- editor: one rule set for Notes AND Journal (writing.css only points here), so a new page and a new
    memo put their headline, controls and meta line on exactly the same spot. Layout is the journal's
@@ -104,18 +110,14 @@
 /* chromeless: the global textarea:focus ring (app.css) would otherwise put a border/box-shadow on focus */
 .nttitlein:focus { border: 0; box-shadow: none; background: none; }
 .ntedctrls { flex: none; display: flex; align-items: center; gap: 8px; padding-top: 5px; }
-/* every button in this header (Upload to context, Discard, Save) is app.css's one pill — the same
-   `.btn`/`button.primary` used elsewhere. Nothing is restyled here. */
-.ntedctrls .btn { flex: none; }
-.ntsavewrap { display: inline-flex; align-items: center; }
-.ntsavepill.busy { cursor: default; }
-.ntring { flex: none; }
+.ntedctrls button { flex: none; }
+/* "Saving…" or "Not saved" beside the pages button; empty while the page is saved */
+.ntsavestate { align-self: center; font-size: var(--text-xs); color: var(--fg-3); }
+.ntsavestate.failed { color: var(--fg); }
 /* one quiet line under the title: date · words · Pinned (then filing status) */
 .ntmeta { margin-top: 16px; padding: 0 0 7px 4px; font: 400 12.5px/1.5 var(--sans); color: var(--fg-3); }
-.ntmeta .sep { color: var(--fg-3); opacity: .7; }
-.nthr, .jrhr { height: 1px; background: var(--line); margin: 0 0 48px; }
-
-
+.ntmeta .sep { color: var(--fg-3); }
+.nthr { height: 1px; background: var(--line); margin: 0 0 48px; }
 
 .ntlinewrap { position: relative; min-height: 280px; }
 .ntlines { position: relative; display: flex; flex-direction: column; }
@@ -124,7 +126,10 @@
 .ntline { position: relative; min-height: calc(14.5px * 1.75); }
 .ntline.nttask { padding-left: calc(1.5rem + 1.5rem + 10px); text-indent: -1.5rem; }
 .ntline.bold { font-weight: 600; }
-.ntline.done { text-decoration: line-through; color: color-mix(in srgb, var(--fg) 55%, transparent); }
+/* A done task: crossed out, dimmed (the strike line takes the same colour) and 20% smaller. It keeps the row's
+   line height, so the row does not move and its status ball stays level with the text. */
+.ntline.done { text-decoration: line-through; color: color-mix(in srgb, var(--fg) 35%, transparent);
+  font-size: 80%; line-height: calc(14.5px * 1.75); }
 
 
 
@@ -138,11 +143,11 @@
 .ntoverlay { position: absolute; inset: 0; top: 0; left: 1.5rem; pointer-events: none; }
 .ntoh { font: 500 16px var(--sans); line-height: 1.6; letter-spacing: -0.025em; color: var(--fg); }
 .nto2 { margin-top: 6px; font-size: 13.5px; line-height: 1.625; color: var(--fg-3); }
-#nterror { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; overflow-wrap: anywhere; }
+#nterror { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: var(--r-sm); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--text-xs); overflow-wrap: anywhere; }
 #nterror[hidden] { display: none; }
 #nterror span { flex: 1 1 180px; }
 
-.nteditorhint { margin: -32px 0 24px; color: var(--fg-3); font-size: 11px; visibility: hidden; }
+.nteditorhint { margin: -32px 0 24px; color: var(--fg-3); font-size: var(--text-xs); visibility: hidden; }
 /* the key hint only shows while the writing surface has focus (space is kept, so the text never jumps) */
 .ntedinner:has(#ntlinewrap:focus-within) .nteditorhint { visibility: visible; }
 #ntmeta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
@@ -189,24 +194,75 @@
    the agent-pane-embedded document and the Journal mounted natively in the agent pane. */
 .ntside[hidden] { display:none; }
 .ntnavtoggle { margin-top:4px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntside { width:220px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntedinner { max-width:680px; margin:0 auto; padding:32px 32px 96px; } /* a centred reading column */
+.agent-pane-embedded .ntside { width:220px; }
+.agent-pane-embedded .ntedinner { max-width:680px; margin:0 auto; padding:32px 32px 96px; } /* a centred reading column */
 /* page text: 16px with roomy lines, scoped to the Journal so Focus notes keep their own size */
 .tbody.nt .ntdoc { font-size:16px; line-height:1.7; }
 .tbody.nt .ntline { min-height:calc(16px * 1.7); }
+.tbody.nt .ntline.done { line-height:calc(16px * 1.7); }
 .tbody.nt .ntballwrap { top:calc(16px * 1.7 / 2); }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .ntedhead { gap:8px; align-items:center; }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .nttitlein { flex:1 1 0; min-width:0; font-size:20px; line-height:1.3; padding:1.5px; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntnavtoggle { margin:0; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntedctrls { width:100%; justify-content:flex-end; gap:6px; padding-top:0; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntedctrls .btn { min-height:28px; padding:4px 10px; font-size:11px; }
 :is(.agent-pane-embedded, .agent-journal-host) .nticon { width:28px; height:28px; border-radius:9px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntmeta { margin-top:8px; padding:0 0 6px; font-size:12px; }
+:is(.agent-pane-embedded, .agent-journal-host) .ntmeta { margin-top:8px; padding:0 0 6px; }
 :is(.agent-pane-embedded, .agent-journal-host) .nthr { margin-bottom:12px; }
-:is(.agent-pane-embedded, .agent-journal-host) .nteditorhint { margin:0 0 16px; font-size:10px; }
+:is(.agent-pane-embedded, .agent-journal-host) .nteditorhint { margin:0 0 16px; }
 @media(max-width:760px) {
   :is(.agent-pane-embedded, .agent-journal-host) .nt .ntside { top:52px; width:min(280px,100%); border-right:1px solid var(--line); box-shadow:var(--shadow-float); }
 }
 @media(min-width:600px) {
   :is(.agent-pane-embedded, .agent-journal-host) .ntedctrls { width:auto; }
+}
+
+/* -- the Journal mounted in the agent pane (Focus Notes, Ordubashy's Journal tab) ----------------------------
+   No headline and no page controls above the body: every page's title is already in the navigation. The top of
+   the editor column keeps only the navigation toggle, and the body is the plain lines surface the Focus notes
+   were, left aligned whether the navigation is shown or hidden. The elements the toggle leaves in the DOM stay
+   there (notes.js wires them and a hidden save-error banner still has to show when a save fails). */
+.agent-journal-host .nt .nttitlein,
+.agent-journal-host .nt .ntedctrls,
+.agent-journal-host .nt .nthr,
+.agent-journal-host .nt .nteditorhint,
+.agent-journal-host .nt #nt-work,
+.agent-journal-host #ntmeta { display:none; }
+.agent-journal-host .nt .ntedinner { max-width:none; margin:0; padding:10px 12px 72px; }
+/* The navigation button stays in view while a long page scrolls under it (it used to scroll away with the header). */
+.agent-journal-host .nt .ntedhead { position:sticky; top:0; z-index:4; margin:-10px -12px 0; padding:6px 12px; background:var(--bg); }
+/* the old Focus notes metrics (14.5px / 1.75), back after the 16px page text above */
+.agent-journal-host .tbody.nt .ntdoc { font-size:14.5px; line-height:1.75; }
+.agent-journal-host .tbody.nt .ntline { min-height:calc(14.5px * 1.75); }
+.agent-journal-host .tbody.nt .ntline.done { line-height:calc(14.5px * 1.75); }
+.agent-journal-host .tbody.nt .ntballwrap { top:calc(15.5px * 1.75 / 2); }
+
+/* navigation: 280px by default (resizable by its own divider), a wider "+" beside the search field, one line
+   per row at every allowed width */
+.agent-journal-host .ntside { width:var(--nt-side-w, 280px); }
+.agent-journal-host .ntside.off { width:0; }
+.agent-journal-host .ntsidectrl { flex-wrap:nowrap; }
+.agent-journal-host .ntsidectrl .ntsearch-in { min-width:0; }
+.agent-journal-host .ntsidectrl .ntnewpage { width:44px; height:32px; border-radius:var(--r-lg); }
+.agent-journal-host .ntgroup, .agent-journal-host .ntfoot { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.agent-journal-host .ntrow { white-space:nowrap; }
+/* a quiet line at the bottom of the list while the next page is read */
+.ntmore { flex:none; padding:10px 10px 4px; font:var(--text-xs) var(--sans); color:var(--fg-3); }
+/* the navigation's own divider, over its right border (agentSplitMount in js/agent-explorer.js's pattern) */
+.agent-journal-host .nted { position:relative; }
+/* With the navigation hidden there is nothing for the editor's left border to divide from. */
+.agent-journal-host .ntside[hidden] ~ .nteditor, .agent-journal-host .ntside.off ~ .nteditor { border-left:0; }
+.agent-journal-host .ntsplit {
+  position:absolute; top:0; bottom:0; left:calc(var(--nt-side-w, 280px) - 3px); width:7px; cursor:col-resize;
+  touch-action:none; z-index:2; background:linear-gradient(to right, transparent 3px, transparent 3px);
+}
+.agent-journal-host .ntsplit:hover, .agent-journal-host .ntsplit.dragging { background:linear-gradient(to right, transparent 2px, var(--line-2) 2px, var(--line-2) 5px, transparent 5px); }
+.agent-journal-host .ntsplit.dragging { background:linear-gradient(to right, transparent 2px, var(--fg-3) 2px, var(--fg-3) 5px, transparent 5px); }
+.agent-journal-host .ntsplit:focus-visible { outline:2px solid var(--fg-2); outline-offset:-2px; }
+.agent-journal-host .ntside.off ~ .ntsplit, .agent-journal-host .ntside[hidden] ~ .ntsplit { display:none; }
+/* dragging the divider is the only width change on screen: the drawer's own transition would lag behind it */
+.agent-journal-host .nt-resizing { user-select:none; -webkit-user-select:none; cursor:col-resize; }
+.agent-journal-host .nt-resizing .ntside { transition:none; }
+
+@media(max-width:760px) {
+  .agent-journal-host .ntsplit { display:none; }
 }

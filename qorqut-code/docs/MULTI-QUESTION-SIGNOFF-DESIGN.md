@@ -391,8 +391,8 @@ python -B -m unittest discover -s qorqut-code/extensions/telegram/tests -p test_
 node --test --test-concurrency=1 qorqut-code/dashboard/tests/signoff-questions.test.js qorqut-code/dashboard/tests/signoff-chat-reference.test.js qorqut-code/dashboard/tests/signoff-input-state.test.js qorqut-code/dashboard/tests/work-signoff-link.test.js qorqut-code/dashboard/tests/signoff-attention-pill.test.js
 ```
 
-Compact indexes remain unchanged; read `signoffs_get` for the complete form
-and decision. Durable recovery across browser reloads, conditional questions,
+Compact indexes remain unchanged; `signoffs_get` reads every frozen question and
+the decision. Durable recovery across browser reloads, conditional questions,
 attachments, per-question permissions and grouped action approvals are outside
 this change. Existing draft reviews retain saved versions. Release the engine,
 host, dashboard and connector together, reload older browser tabs, and adopt

@@ -1,8 +1,10 @@
 """Built-in browser setup converges the one browser and connects eligible agents without altering a healthy one."""
 
 from contextlib import ExitStack, nullcontext
+import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap.browser import BrowserError
-from qorqut.browser import setup
+from qorqut.browser import agent_browsers, agent_supervisor, setup
 from qorqut.browser.agent_browsers import AgentBrowserManager
 
 REAL_START = setup.managed_chrome.start              # before any test replaces it
@@ -52,7 +54,7 @@ class BrowserSetupTest(unittest.TestCase):
         # Setup starts the download of Qorqbot's own Chrome; here it is recorded, never run.
         patch = mock.patch.object(setup.managed_chrome, 'start')
         self.chrome_download = patch.start(); self.addCleanup(patch.stop)
-        role = {'lead': 'ordubashy', 'worker': 'global-worker', 'learning': 'learning-applier'}
+        role = {'lead': 'ordubashy', 'worker': 'session', 'learning': 'learning-applier'}
         patch = mock.patch.object(setup, 'active_global', side_effect=lambda _db, agent: {'role': {'id': role[agent]}} if agent in role else None)
         patch.start(); self.addCleanup(patch.stop)
 
@@ -144,6 +146,29 @@ class BrowserSetupTest(unittest.TestCase):
     def test_automatic_setup_leaves_a_deliberately_stopped_browser_alone(self):
         self.assertEqual(self.run_setup({'state': 'stopped', 'stop_requested': True}, {}), [])
         self.assertEqual(self.run_setup({'state': 'stopped'}, {}), ['ensure'])
+
+    def test_automatic_setup_restarts_a_browser_with_earlier_start_options_once(self):
+        due, backoff = {'state': 'healthy', 'restart_due': True}, {}
+        self.assertEqual(self.run_setup(due), [], "the owner's Retry setup leaves a working browser alone")
+        self.assertEqual(self.run_setup(due, backoff), ['restart'])
+        self.assertEqual(self.run_setup(due, backoff), [])
+
+    def test_a_restart_for_new_start_options_waits_until_nobody_uses_the_browser(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            def due(used=()):
+                with mock.patch.object(agent_browsers.idle_tabs, 'recent_uses', return_value=dict.fromkeys(used, 1)):
+                    return agent_browsers.restart_due(state)
+            ready = state / 'ready.json'
+            ready.touch(mode=0o600)
+            ready.write_text(json.dumps({'state': 'ready'}))      # written by an earlier version
+            self.assertTrue(due())
+            self.assertFalse(due(used=['tab']))
+            agent_browsers.idle_tabs.note_watch(state / agent_browsers.idle_tabs.WATCHED, 'A' * 32)
+            self.assertFalse(due())
+            shutil.rmtree(state / agent_browsers.idle_tabs.WATCHED)
+            ready.write_text(json.dumps({'state': 'ready', 'options': agent_supervisor.options_mark()}))
+            self.assertFalse(due())
 
     def test_owner_retry_starts_a_deliberately_stopped_browser(self):
         self.assertEqual(self.run_setup({'state': 'stopped', 'stop_requested': True}), ['ensure'])
@@ -464,7 +489,7 @@ class OwnerAuthorizationTest(unittest.TestCase):
         self.manager = AgentBrowserManager.__new__(AgentBrowserManager)
         self.manager.runtime = SimpleNamespace(application=self.application, database=SimpleNamespace(read=Read),
                                                registry=mock.Mock(), paths=SimpleNamespace())
-        role = {'lead': 'ordubashy', 'atlas': 'global-worker', 'scout': 'global-worker', 'learning': 'learning-applier'}
+        role = {'lead': 'ordubashy', 'atlas': 'session', 'scout': 'session', 'learning': 'learning-applier'}
         self.patch('qorqut.agents.global_scope.active_global', side_effect=lambda _db, agent: {'role': {'id': role[agent]}})
         self.patch('qorqut.browser.agent_browsers.agent_workspace_of', side_effect=lambda _paths, agent, *_: Path('/agents') / agent)
         self.owner = self.patch('qorqut.management.identity.is_active_installation_owner', return_value=True)

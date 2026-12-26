@@ -4,8 +4,8 @@ folder, then starts of ``build_runtime``.
 
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
+import errno
 import gc
-import importlib.util
 import json
 import logging
 import os
@@ -18,6 +18,7 @@ import time
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import InvocationOptions, Principal, new_id, plain
 from qorqut_system import private_files
 
@@ -36,6 +37,8 @@ def remove_tree(path):
     gc.collect()
 
     def clear(function, name, error):
+        if os.name != "nt":      # elsewhere this mark does not prevent a removal, and the new mode would lock a folder
+            raise error
         os.chmod(name, stat.S_IWRITE)
         function(name)
     shutil.rmtree(path, onexc=clear)
@@ -50,10 +53,10 @@ def stop_runtime(runtime):
         layers = (getattr(runtime, "agentic_layer", None),
                   getattr(getattr(runtime, "agentic_view", None), "layer", None))
         for layer in {id(layer): layer for layer in layers if layer is not None}.values():
-            store = getattr(getattr(layer, "_ctx", None), "store", None)
-            connection = getattr(store, "_version_conn", None)
-            if store is not None:
-                store._version_conn = None
+            watch = getattr(getattr(getattr(layer, "_ctx", None), "store", None), "_watch", None)
+            connection = getattr(watch, "conn", None)
+            if watch is not None:
+                watch.conn = None
             if connection is not None:
                 connection.close()
 
@@ -84,9 +87,33 @@ def _commit():
         return None
 
 
+class RemoveTreeTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows changes the mark and tries again")
+    def test_a_folder_that_gets_a_file_while_it_is_removed_can_be_removed_afterwards(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        busy = root / "instance" / "busy"
+        busy.mkdir(parents=True)
+        rmdir, late = os.rmdir, []
+
+        def arrives(name, *args, **kwargs):
+            if Path(name).name == "busy" and not late:
+                late.append(busy / "late")
+                late[0].touch()
+            return rmdir(name, *args, **kwargs)
+        with mock.patch.object(os, "rmdir", arrives), self.assertRaises(OSError) as caught:
+            remove_tree(root / "instance")
+        self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+        remove_tree(root / "instance")
+        self.assertFalse((root / "instance").exists())
+
+
 class RuntimeCase(unittest.TestCase):
     """A new seeded instance with ``FOLDER`` in its ``extensions/`` folder."""
     FOLDER = None
+    # The built-in folders a subclass keeps in its starts. The email engine (``mail``) runs whenever it is loaded, so the
+    # starts that are not about it leave it out, as they leave out the other built-in extensions that are not under test.
+    KEEP = ()
 
     @classmethod
     def setUpClass(cls):
@@ -96,28 +123,16 @@ class RuntimeCase(unittest.TestCase):
         tool = REPOSITORY / "qorqut-code" / "tools" / "export-unified.py"
         if commit is None or not tool.is_file():
             raise unittest.SkipTest("needs a Git checkout of the repository")
-        from qorqut.agentic.installation import initialize_installation, prepare_installation
-        from qorqut.bootstrap.initialize import COMPONENT_SOURCES, seed_instance
-        from qorqut.extensions import NO_EXTENSIONS
-        from qorqut.instance_paths import InstancePaths
-        from qorqut.source_snapshot import validate_export
-
         root = Path(tempfile.mkdtemp()).resolve()
         cls.addClassCleanup(remove_tree, root)
-        spec = importlib.util.spec_from_file_location("export_unified", tool)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         cls.export = root / "export"
-        exporter.export(REPOSITORY, commit, cls.export)
-        manifest, _ = validate_export(cls.export)
-        sources = {item["name"]: item["destination"] for item in manifest["components"]}
-        components = {name: (cls.export / sources[source] / sub).resolve()
-                      for name, (source, sub) in COMPONENT_SOURCES.items()}
         instance = root / "instance"
-        instance.mkdir(mode=0o700)
-        cls.paths = InstancePaths(instance, components)
-        initialize_installation(cls.paths, prepare_installation(cls.export, ()))
-        cls.created = seed_instance(cls.paths, cls.export, NO_EXTENSIONS, "Owner")
+        # Other built-ins are removed from this private export; the starts under test keep the built-in treg.
+        from instance_template import seeded_instance
+        cls.paths, cls.created = seeded_instance(
+            instance, cls.export, repository=REPOSITORY, commit=commit,
+            removed=tuple(name for name in ("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram")
+                          if name not in cls.KEEP))
         shutil.copytree(cls.FOLDER, cls.paths.installed_extensions / cls.FOLDER.name)
 
     def setUp(self):
@@ -255,8 +270,7 @@ class ExtensionRuntimeTest(RuntimeCase):
                  mock.patch.object(extension_restart.store, "active_profile",
                                    side_effect=lambda connection, agent_id, paths: {"agent_id": agent_id}),
                  mock.patch.object(extension_restart, "restart_session",
-                                   side_effect=lambda chat, profile, text, key, after: restarted.append(
-                                       (profile["agent_id"], text)) or True))
+                                   side_effect=lambda chat, profile, key, after: restarted.append(profile["agent_id"]) or True))
         for fake in fakes:
             fake.start()
             self.addCleanup(fake.stop)
@@ -264,8 +278,7 @@ class ExtensionRuntimeTest(RuntimeCase):
         later = self.start(before)
         self.assertIsNone(later.extension_restarts._held)
         self.assertEqual(held, [False])
-        self.assertEqual(restarted, [(ordubashy, extension_restart.NOTICE.format(
-            changes="The extension network was removed."))])
+        self.assertEqual(restarted, [ordubashy])
         self.assertEqual([item["id"] for item in plain(self.invoke(later, "extensions_list", {}).data)["extensions"]],
                          ["treg"])
         with later.database.read() as uow:

@@ -6,10 +6,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 
 from qorqut.attention_queue import queue
-from private_thread_runtime import build_runtime
+from private_thread_runtime import build_runtime, with_schedules
 
 
 class CalendarDiscardTests(unittest.TestCase):
@@ -17,7 +18,7 @@ class CalendarDiscardTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = build_runtime(Path(directory.name))
+        self.runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(self.runtime.database.close)
 
     @staticmethod

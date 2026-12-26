@@ -1,9 +1,6 @@
-"""``transport/managed_launch.py``: the broadcast port into a session, and the preparation a managed session is opened with.
-
-The broadcast reaches an agent only through the shared input arbiter and never opens a session or falls back to anything else.
-Stand-ins replace the database, the arbiter and the preparation; nothing here starts a host or a client.
-"""
+"""Managed session preparation without starting a host or client."""
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -46,39 +43,30 @@ class Case(unittest.TestCase):
         self.addCleanup(patch.stop)
 
 
-class BroadcastPortTests(Case):
-    def test_a_keyed_broadcast_is_one_input_through_the_arbiter(self):
-        result = self.launch.input_existing(None, AGENT, "hello", key="k1")
-        self.assertEqual(result, {"state": "delivered", "evidence": {"transport": "managed"}})
-        (request,) = self.arbiter.requests
-        self.assertEqual((request.agent_id, request.input_type, request.source_key, request.text), (AGENT, "broadcast", "k1", "hello"))
-
-    def test_a_keyless_call_has_no_fallback(self):
-        self.assertEqual(self.launch.input_existing(None, AGENT, "hello")["state"], "unavailable")
-        self.assertEqual(self.arbiter.requests, [])
-
-    def test_the_arbiters_answers_in_the_dispatchers_words(self):
-        for result, state in ((InputResult(state=STATE_UNCERTAIN), "uncertain"), (InputResult(state=STATE_FAILED, reason="x"), "failed"),
-                              (InputResult(state=RESULT_DEFERRED, reason="session_closed"), "unavailable"),
-                              (NativeChatError("validation_error", "too long"), "failed")):
-            with self.subTest(state=state):
-                self.arbiter.result = result
-                found = self.launch.input_existing(None, AGENT, "hi", key="k")
-                self.assertEqual(found["state"], state)
-                self.assertNotIn("terminal", str(found).lower())
-
-    def test_an_inactive_agent_is_never_dispatched_to(self):
-        self.row = None
-        self.assertEqual(self.launch.input_existing(None, AGENT, "hi", key="k")["state"], "unavailable")
-        self.assertEqual(self.arbiter.requests, [])
-
-    def test_the_text_is_bounded(self):
-        for text in (None, 7, "x" * 65537):
-            with self.assertRaises(DomainError):
-                self.launch.input_existing(None, AGENT, text, key="k")
-
-
 class PreparationTests(Case):
+    def test_versions_are_probed_once_per_service_even_for_concurrent_starts(self):
+        provider = mock.Mock(return_value={"claude-code": "2.1.0", "codex": "codex-cli 1.0.0"})
+        seen = []
+        launch = ManagedLaunch(self.runtime, service_url="u", version_provider=provider,
+                               preparation=lambda resolver, principal, **kw: seen.append(kw["versions"]))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(launch.prepare, [AGENT] * 8))
+        provider.assert_called_once_with()
+        self.assertEqual(seen, [{"claude-code": "2.1.0", "codex": "codex-cli 1.0.0"}] * 8)
+        seen[0]["claude-code"] = "changed"
+        launch.prepare(AGENT)
+        self.assertEqual(seen[-1]["claude-code"], "2.1.0")
+
+    def test_explicit_versions_do_not_replace_the_service_cache(self):
+        provider = mock.Mock(return_value={"claude-code": "installed"})
+        seen = []
+        launch = ManagedLaunch(self.runtime, service_url="u", version_provider=provider,
+                               preparation=lambda resolver, principal, **kw: seen.append(kw["versions"]))
+        launch.prepare(AGENT, {"claude-code": "explicit"})
+        launch.prepare(AGENT)
+        self.assertEqual(seen, [{"claude-code": "explicit"}, {"claude-code": "installed"}])
+        provider.assert_called_once_with()
+
     def test_prepare_managed_prepares_the_agent_and_returns_its_workspace_and_environment(self):
         calls = []
         self.launch.preparation = lambda resolver, principal, **kw: calls.append((principal.id, kw)) or {"ok": True}

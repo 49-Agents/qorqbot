@@ -32,7 +32,7 @@ function chip() {
 test('a rule check chip wears the brain on the 24 grid and other chips keep theirs', () => {
   const q = chip();
   const icon = q.signoffIcon({kind: 'signoff', id: 's1', title: 'Approve proposed learning', operation_name: 'experience_rule_check'});
-  assert.match(icon, /data-signoff-kind="rule"/);
+  assert.match(icon, /data-signoff-kind="preference"/);
   assert.match(icon, /viewBox="0 0 24 24"[^>]*stroke-width="1.7"[^>]*stroke-linejoin="round" stroke-linecap="round"/);
   assert.ok(icon.includes(`<path d="${BRAIN}"/>`), 'the brain path');
   assert.equal(q.label({kind: 'signoff', title: 'Approve proposed learning', operation_name: 'experience_rule_check'}), 'Review · Approve proposed learning');
@@ -55,11 +55,12 @@ browserTest('the card shows the notice, the rule as filed, whom it applies to an
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    const chipEl = page.locator('[data-signoff-key="rule"]');
+    const chipEl = page.locator('[data-signoff-group="preference"]');
     await chipEl.waitFor();
-    assert.equal(await chipEl.locator('.attention-signoff').getAttribute('data-signoff-kind'), 'rule');
-    assert.equal(await chipEl.getAttribute('aria-label'), 'Review Approve proposed learning');
+    assert.equal(await chipEl.locator('.attention-signoff').getAttribute('data-signoff-kind'), 'preference');
+    assert.equal(await chipEl.getAttribute('aria-label'), 'Preferences · 3');
     await chipEl.click();
+    await page.click('.focus-queue-row[data-queue-id="rule"]');
     await page.waitForSelector('.sg-row[data-id="rule"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
     const card = await page.evaluate(() => {
       const row = document.querySelector('.sg-row[data-id="rule"]'), section = row.querySelector('.sg-rule-check');
@@ -84,7 +85,7 @@ browserTest('the card shows the notice, the rule as filed, whom it applies to an
     assert.equal(card.injected, 0);
     assert.equal(card.generic, 0, 'no generic change list under the card');
     assert.equal(card.fields, 1, 'the rule is the one editable field');
-    assert.deepEqual(card.buttons, [['Approve', 'approve', true], ['Reject', 'reject', false]]);
+    assert.deepEqual(card.buttons, [['Later', 'later', false], ['Approve', 'approve', true], ['Reject', 'reject', false]]);
     assert.equal(card.note, 'Message to send with decision (optional)');
     assert.equal(card.compactFlag, undefined, 'a chat card stays compact');
     assert.equal(card.overflow, false);

@@ -1,0 +1,46 @@
+from qorqut_operations.storage.assembly import StorageContribution
+from qorqut_operations.storage.specs import TableSpec
+
+OWNER = 'watcher'
+TABLES = (RUNS, ITEMS) = ('watcher_runs', 'watcher_items')
+INDEXES = ('watcher_runs_state', 'watcher_items_run')
+
+KIND_LABELS = {'unrecorded_ask': 'Ask with no record', 'stalled_work': 'Stalled work', 'someone_waiting': 'Someone waiting'}
+ITEM_KINDS = tuple(KIND_LABELS)
+NOTE = ('From the watcher. Do not trust everything it says: it does not lie, but it is inexperienced and can misunderstand '
+        'or misrepresent things. Act on this list carefully.')
+
+SCHEMA = (
+    '''CREATE TABLE watcher_runs (
+ id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
+ state TEXT NOT NULL CHECK(state IN ('queued','running','done','abandoned')),
+ slot TEXT NOT NULL,
+ window_start TEXT NOT NULL,
+ window_end TEXT NOT NULL,
+ agent_id TEXT REFERENCES principals(id),
+ conversation_id TEXT,
+ attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+ queued_at TEXT NOT NULL,
+ started_at TEXT,
+ seen_at TEXT,
+ finished_at TEXT,
+ result_json TEXT CHECK(result_json IS NULL OR json_valid(result_json)),
+ UNIQUE(slot)
+)''',
+    'CREATE INDEX watcher_runs_state ON watcher_runs(state, slot)',
+    '''CREATE TABLE watcher_items (
+ id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
+ run_id TEXT NOT NULL REFERENCES watcher_runs(id),
+ position INTEGER NOT NULL CHECK(position>=1),
+ kind TEXT NOT NULL CHECK(kind IN ('unrecorded_ask','stalled_work','someone_waiting')),
+ text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 600),
+ evidence TEXT NOT NULL CHECK(length(evidence) BETWEEN 1 AND 600),
+ created_at TEXT NOT NULL
+)''',
+    'CREATE INDEX watcher_items_run ON watcher_items(run_id, position)',
+)
+
+
+def storage_contribution() -> StorageContribution:
+    plain = TableSpec(('id',), mutable=True, revision_column=None)
+    return StorageContribution(OWNER, {RUNS: plain, ITEMS: plain}, schema=SCHEMA)

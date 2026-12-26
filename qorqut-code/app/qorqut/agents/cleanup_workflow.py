@@ -1,4 +1,4 @@
-"""Core-owned instructions for user-invoked operational cleanup."""
+"""Prepared skill for operational cleanup and the coordinator's scheduled reviews."""
 
 from qorqut_agentic.behavior.sources import seed_bytes
 
@@ -24,11 +24,8 @@ def skill_metadata(*, agentic_view=None):
     metadata = yaml.safe_load(content["SKILL.md"].decode().split("---", 2)[1])
     digest = files_digest(content)
     return {"id": SKILL_NAME, "name": SKILL_NAME, "description": metadata["description"],
+            "read_for": metadata.get("read_for"),
             "source_path": "qorqut-core:cleanup", "materialization_hash": digest,
             "owner": {"kind": "core", "id": "cleanup-workflow"}, "version": "1",
             "digest": digest, "generated_path": SKILL_DIRECTORIES[0] + "/SKILL.md",
             "expected_discoverability": "project_skill_after_preparation"}
-
-
-def fingerprint(*, agentic_view=None):
-    return {"skill": files_digest(skill_files(agentic_view=agentic_view))}

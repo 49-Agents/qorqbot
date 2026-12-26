@@ -13,6 +13,7 @@ from unittest import mock
 
 import yaml
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_package, extension_registry as registry
 from qorqut.agentic.installation import IDENTITY
 from qorqut.agentic.view import HostAgenticView
@@ -26,6 +27,8 @@ from qorqut_agentic.errors import AgenticError, NotFoundError
 from qorqut_operations.contracts import DomainError, Principal
 from qorqut_operations.history_exports import TECHNICAL_EXCLUDED
 from qorqut_operations.storage.database import Database
+
+from db_template import initialize_target
 
 EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "network"
 VERSION = "1.7.0"
@@ -194,7 +197,7 @@ class StoreCase(Case):
         super().setUp()
         self.feed = ChangeFeed()
         self.database = Database(self.root / "operations.sqlite3", assembly=host_assembly(self.feed))
-        self.database.initialize_target()
+        initialize_target(self.database)
         self.addCleanup(self.database.close)
         self.layer = AgenticLayer.initialize(self.root / "agentic", self.root / "agentic-state", git_user=IDENTITY,
                                              attribution_source="host_authenticated")
@@ -209,6 +212,7 @@ class StoreCase(Case):
     def start(self, **arguments):
         """One start: find the folders, then record them."""
         found = registry.ExtensionRegistry(self.discover(**arguments), changes=self.feed)
+        self.layer.catalog._shared = None  # a start is a new process, which has read nothing yet
         found.sync(self.database, self.layer)
         return found
 
@@ -482,6 +486,65 @@ class PluginPartTest(StoreCase):
             with self.assertRaises(RuntimeError):
                 found.sync(self.database, self.layer)
 
+    def place_helper(self):
+        """A second fine extension, ``helper``."""
+        helper = self.place(name="helper")
+        self.manifest(helper, lambda data: data.update(id="helper"))
+        shutil.move(helper / "plugin" / "skills" / "network", helper / "plugin" / "skills" / "helper")
+        skill = helper / "plugin" / "skills" / "helper" / "SKILL.md"
+        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-helper"))
+        (helper / "plugin" / "records.yaml").unlink()
+        return helper
+
+    def sync_with_root(self):
+        """A start that names the downloaded folder, as the service does."""
+        found = registry.ExtensionRegistry(self.discover(), changes=self.feed)
+        found.sync(self.database, self.layer, root=self.downloaded)
+        return found
+
+    def test_a_missing_downloaded_folder_refuses_the_start_and_keeps_everything(self):
+        self.start()
+        folder = self.place()
+        self.start()
+        row = self.row()
+        shutil.rmtree(self.downloaded)
+        with self.assertRaises(DomainError) as refused:
+            self.sync_with_root()
+        self.assertEqual(refused.exception.code, "extension_folder_missing")
+        self.assertIn(f"The extensions folder {self.downloaded} is missing", refused.exception.message)
+        self.assertIn("network", refused.exception.message)
+        self.assertEqual(self.row(), row)
+
+    def test_an_empty_downloaded_folder_with_two_registered_refuses_but_one_is_forgotten(self):
+        self.place()
+        second = self.place_helper()
+        self.start()
+        row = self.row()
+        shutil.rmtree(self.downloaded / "network")
+        shutil.rmtree(second)
+        with self.assertRaises(DomainError) as refused:
+            self.sync_with_root()
+        self.assertEqual(refused.exception.code, "extension_folder_missing")
+        self.assertIn("is empty", refused.exception.message)
+        self.assertEqual(self.row(), row)
+
+    def test_one_folder_removed_by_hand_is_forgotten_as_before(self):
+        folder = self.place()
+        second = self.place_helper()
+        self.start()
+        shutil.rmtree(folder)
+        found = self.sync_with_root()
+        self.assertIsNone(self.row())
+        self.assertIsNotNone(self.row("helper"))
+        self.assertEqual(found.package_ids(), frozenset({"helper"}))
+
+    def test_a_single_registered_extension_whose_folder_is_gone_is_forgotten_even_with_an_empty_folder(self):
+        folder = self.place()
+        self.start()
+        shutil.rmtree(folder)
+        self.sync_with_root()
+        self.assertIsNone(self.row())
+
     def test_a_start_stopped_between_the_layer_copy_and_the_row_is_put_right_by_the_next(self):
         self.place()
         self.crash(registry.ExtensionRegistry(self.discover(), changes=self.feed))
@@ -684,6 +747,25 @@ class AgentTest(StoreCase):
         # The Learning Applier reads the package but gets no skill from it.
         self.assertEqual(self.skills(APPLIER, "learning-applier"), [])
 
+    def test_skill_examples_folder_allows_source_files_and_reaches_agent(self):
+        folder = self.downloaded / "network"
+        skill = folder / "plugin" / "skills" / "network"
+        page = skill / "examples" / "a" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"<html></html>\n")
+        self.assertEqual(registry.contract.check_folder(folder, shipped=frozenset()), [])
+        outside = skill / "lib" / "examples" / "a" / "page.html"
+        outside.parent.mkdir(parents=True)
+        outside.write_bytes(b"<html></html>\n")
+        self.assertTrue(any("skills/network/lib/examples/a/page.html" in f
+                            for f in registry.contract.check_folder(folder, shipped=frozenset())))
+        shutil.rmtree(skill / "lib")
+        self.found = self.start()
+        self.view.extensions = self.found
+        self.on()
+        [(item, files)] = self.skills(ORDUBASHY, "ordubashy")
+        self.assertEqual(files["examples/a/page.html"], b"<html></html>\n")
+
     def test_a_skill_edited_against_the_file_rules_is_refused(self):
         self.on()
         path = self.layer.root / "plugins" / "network" / "skills" / "network" / "SKILL.md"
@@ -807,8 +889,7 @@ class AgentTest(StoreCase):
             self.write(switch)
             self.assertEqual((len(queued), restarted), (1, []))
             self.assertEqual(queued.pop()(), {ORDUBASHY: "restarted"})
-            self.assertEqual(restarted, [(ORDUBASHY, extension_restart.NOTICE.format(
-                changes="The extension Network was switched on for you."))])
+            self.assertEqual(restarted, [(ORDUBASHY, None)])
             self.on(other)
             self.assertEqual(len(queued), 1)
             self.assertEqual(queued.pop()(), {other: "not_open"})
@@ -839,22 +920,17 @@ class AgentTest(StoreCase):
             self.addCleanup(patch.stop)
         return sent
 
-    def notice(self, *sentences):
-        from qorqut.native_chat.extension_restart import NOTICE
-        return NOTICE.format(changes=" ".join(sentences))
-
     def test_a_status_change_into_or_out_of_ready_restarts_the_agents_it_is_on_for(self):
         sent = self.restarts(self.found)
         self.on()
         sent.clear()
         self.write(lambda uow: self.found.set_status("network", "not_set_up", uow=uow))
-        self.assertEqual(sent, {ORDUBASHY: [self.notice("The extension Network is no longer in effect for you.")]})
+        self.assertEqual(sent, {ORDUBASHY: [None]})
         # A change that keeps it out of ready restarts nobody.
         self.write(lambda uow: self.found.set_status("network", "setting_up", uow=uow))
         self.assertEqual(len(sent[ORDUBASHY]), 1)
         self.write(lambda uow: self.found.set_status("network", "ready", uow=uow))
-        self.assertEqual(sent, {ORDUBASHY: [self.notice("The extension Network is no longer in effect for you."),
-                                            self.notice("The extension Network is now in effect for you.")]})
+        self.assertEqual(sent, {ORDUBASHY: [None, None]})
 
     def test_a_change_at_start_restarts_the_open_sessions_once_released(self):
         from qorqut.native_chat import extension_restart
@@ -870,7 +946,7 @@ class AgentTest(StoreCase):
             [restarts] = [callback.__self__ for callback in found._subscribers]
             self.assertIsInstance(restarts, extension_restart.ExtensionRestarts)
             restarts.release()
-            self.assertEqual(sent, {ORDUBASHY: [self.notice(sentence)]} if sentence else {}, sentence)
+            self.assertEqual(sent, {ORDUBASHY: [None]} if sentence else {}, sentence)
         start("The extension Network was taken out of use because it cannot run on this computer.", app_version="1.6.1")
         start("The extension Network is now in effect for you.")
         self.bump(folder)
@@ -1362,6 +1438,7 @@ class SetupToolTest(Case):
 
     def test_a_guide_the_layer_copy_breaks_refuses_the_extension(self):
         (self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md").write_text("   \n")
+        self.layer.changes.scan()  # as the running service does every few seconds
         status = self.ok({"action": "status"})
         self.assertEqual(status["extension"]["status"], "needs_attention")
         self.assertEqual(status["extension"]["note"], "Its plugin part in the agentic layer cannot be used: "

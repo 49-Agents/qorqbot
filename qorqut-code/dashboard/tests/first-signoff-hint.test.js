@@ -34,7 +34,7 @@ async function page(browser, saved) {
     window.coreData = value => value;
     window.api = async () => saved;
     window.post = async (url, body) => { window.posts.push({url, body}); return {...saved, ...body}; };
-    window.toast = () => {}; window._modal = null; window.state = {scope: 'global', globalTab: 'agents'};
+    window.say = () => {}; window._modal = null; window.state = {scope: 'global', globalTab: 'agents'};
     window.agentWorkspaceEmbedded = () => false; window.globalAgentProfiles = []; window.globalRosterAgent = () => true;
     document.querySelector('[data-signoff-key="s1"]').addEventListener('click', () => { window.opened += 1; });
   }, saved);
@@ -66,6 +66,20 @@ test('an armed pointer shows once, spotlights the Signoff, and a click on it ope
     assert.strictEqual(await p.evaluate(() => window.opened), 1, 'the click still opens the Signoff');
     await p.evaluate(() => onboarding.signoffHint());
     assert.strictEqual(await p.locator('.onboarding').count(), 0, 'shown once');
+  } finally { await browser.close(); }
+});
+
+test('the pointer finds an icon that stacks a kind of Signoff', browserOnly, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const p = await page(browser, {version: 1, status: 'completed', step: 'chat', signoff_hint: 'armed'});
+    await p.evaluate(() => { const chip = document.querySelector('[data-signoff-key="s1"]'); chip.removeAttribute('data-signoff-key'); chip.dataset.signoffGroup = 'approval'; });
+    await p.evaluate(() => onboarding.boot());
+    await p.locator('.onboarding-card h2', {hasText: 'your first signoff'}).waitFor();
+    assert.match(await p.locator('[data-signoff-group="approval"]').getAttribute('aria-describedby'), /onboarding-description/);
+    await p.click('[data-signoff-group="approval"]');
+    await p.locator('.onboarding').waitFor({state: 'detached'});
+    assert.strictEqual(await p.evaluate(() => window.opened), 1);
   } finally { await browser.close(); }
 });
 

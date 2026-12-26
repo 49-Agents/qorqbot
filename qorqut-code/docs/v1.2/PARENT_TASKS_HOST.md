@@ -27,8 +27,9 @@ kind, table, alias, redirect or compatibility route.
   `for_owner: true` (at most 600 characters, with no record identifiers, short IDs, commit hashes or revision numbers:
   `qorqut_operations/owner_text.py`; the marker is kept in the message's attribution). A closing note or reply that
   fails those checks is kept as a working note instead, and a status line is held to the same checks when it changes. Everything else, system entries included, is a working note. `tasks_get`, `tasks_thread_get` and
-  `tasks_notes_list` take `audience: "owner"` and report how many notes were left out; the dashboard thread asks
-  for the owner's part by default and offers "Show all". Agents read everything by default.
+  `tasks_notes_list` take `audience: "owner"` and report how many notes were left out when notes are read; the dashboard
+  thread asks for the owner's part by default and offers "Show all". Agent `tasks_get` omits notes unless `notes_limit`
+  is explicitly positive. When agents read notes or the thread, all audiences are included by default.
 * A list of targets is rows of a table, not a Task each. An agent cannot create or move a work Task under a parent that
   already has 10 open work Tasks unless it passes `owner_requested: true` (`tasks/lifecycle.py`), and cannot add a
   work Task as a CRM row or create one through `crm_entries_add` (`crm/entries.py`); a new row is a Customer record.
@@ -37,7 +38,8 @@ kind, table, alias, redirect or compatibility route.
   linked to the row's record (`signoffs/sources.py::decided`). `records_reconcile` stores the open CRM row records
   that are still typed as work as Customer records, 150 a call; `repairs` names the repairs to apply.
 * Group text is the Task's own fields and its thread. `tasks_get` returns `parent_id`, `parent {id,title,status}` and
-  `children`.
+  `children` (the compact default keeps the first five with `children_count` and `children_omitted`; full detail returns
+  up to fifty).
 
 ## Consumers
 

@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 
@@ -179,6 +180,34 @@ class AccountTests(unittest.TestCase):
                 os.environ.pop("QORQUT_FOLDER_ROOT")
             else:
                 os.environ["QORQUT_FOLDER_ROOT"] = old
+
+    def test_up_to_date_needs_a_check_that_got_an_answer(self):
+        with mock.patch.dict(account._release_cache, {}, clear=True):
+            self.assertEqual(account.release_check(), {"at": None, "failed": False})
+            self.service.replies["/v1/releases/latest"] = (503, {})
+            account._refresh_release(self.env)
+            self.assertEqual(account.release_check(), {"at": None, "failed": True})
+            self.service.replies["/v1/releases/latest"] = (200, {"version": "1.3.0"})
+            account._refresh_release(self.env)
+            checked = account.release_check()
+            self.assertAlmostEqual(checked["at"], time.time(), delta=5)
+            self.assertFalse(checked["failed"])
+            self.service.replies["/v1/releases/latest"] = (503, {})
+            account._refresh_release(self.env)
+            # The last answer and its time stay; only the failure is new.
+            self.assertEqual(account.release_check(), {"at": checked["at"], "failed": True})
+            self.assertEqual(account._release_cache["latest"]["version"], "1.3.0")
+
+    def test_check_now_has_its_own_limit(self):
+        with mock.patch.dict(account._release_cache, {"checked": time.monotonic()}, clear=True):
+            self.service.replies["/v1/releases/latest"] = (200, {"version": "1.3.0"})
+            asked = lambda: sum(item["path"] == "/v1/releases/latest" for item in self.service.requests)
+            account.check_release_now(self.env)     # the six-hourly check has just run and does not stop it
+            account.check_release_now(self.env)
+            self.assertEqual(asked(), 1)
+            account._release_cache["asked"] -= account.CHECK_NOW_EVERY
+            account.check_release_now(self.env)
+            self.assertEqual(asked(), 2)
 
     def test_unchecked_licence_is_not_known_and_keeps_the_free_date(self):
         view = self.sign_in()

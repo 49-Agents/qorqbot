@@ -26,8 +26,7 @@ import time
 from pathlib import Path
 
 PACKAGES = ("qorqut-code/app", "qorqut-code/qorqut-operations", "qorqut-code/qorqut-context", "qorqut-agentic/src",
-            "qorqut-system/src",
-            "dependencies/document-history/src")
+            "qorqut-system/src", "dependencies/document-history/src")
 OWNER_TOKEN = "bench-owner-token-0123456789abcdef0123456789"
 OPERATIONS = (("tasks_list", {}), ("agents_activity_list", {}), ("focus_get", {"scope": "global"}),
               ("inbox_list", {"consumer_id": "bench-consumer"}),
@@ -41,7 +40,6 @@ def components(source):
 
 
 def seed(source, instance):
-    """A minimal private instance: one owner and the default global agents, no extensions."""
     from qorqut.agentic.installation import initialize_installation, prepare_installation
     from qorqut.agentic.provisioning import apply as provision_private_roots
     from qorqut.bootstrap import initialize
@@ -70,19 +68,25 @@ def percentile(values, fraction):
     return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
 
 
+def _finish():
+    """The assembled service owns background threads, so the process is ended rather than returned from."""
+    sys.stdout.flush()
+    os._exit(0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--instance", required=True, type=Path)
+    for option in ("--source", "--instance"):
+        parser.add_argument(option, required=True, type=Path)
     parser.add_argument("--code", type=Path)
     parser.add_argument("--n", type=int, default=150)
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--discover", type=int, default=0)
     parser.add_argument("--json", type=Path)
-    options = parser.parse_args()
-    source, instance = options.source.resolve(), options.instance.resolve()
-    for root in (source, options.code.resolve() if options.code else None):
-        if root is not None:
+    args = parser.parse_args()
+    source, instance = args.source.resolve(), args.instance.resolve()
+    for root in (source, args.code.resolve() if args.code else None):
+        if root is not None:  # the --code checkout is put in front of the export
             sys.path[:0] = [str(root / package) for package in PACKAGES]
     logging.basicConfig(level=logging.ERROR)
     if not instance.exists():
@@ -102,70 +106,71 @@ def main():
     caller = RegisteredAgentCaller(runtime, None)
     actor = AuthenticatedPrincipal(Principal(created["agents"]["ordubashy"], "agent"))
 
-    if options.discover:
+    def clock():
+        return time.perf_counter(), time.thread_time()
+
+    def since(start, end):
+        return (end[0] - start[0]) * 1e3, (end[1] - start[1]) * 1e3
+
+    if args.discover:
         transport = MCPTransport(runtime, None, None, caller=caller)
         transport._discover_tools(actor)
         samples = []
-        for _ in range(options.discover):
-            wall, cpu = time.perf_counter(), time.thread_time()
+        for _ in range(args.discover):
+            start = clock()
             tools = transport._discover_tools(actor)
-            samples.append(((time.perf_counter() - wall) * 1e3, (time.thread_time() - cpu) * 1e3))
-        print(f"tools/list: {len(tools)} tools, wall p50 {statistics.median(s[0] for s in samples):.1f} ms, "
-              f"cpu p50 {statistics.median(s[1] for s in samples):.1f} ms")
-        sys.stdout.flush()
-        os._exit(0)
-
-    records = []
+            samples.append(since(start, clock()))
+        wall, cpu = (statistics.median(column) for column in zip(*samples))
+        print(f"tools/list: {len(tools)} tools, wall p50 {wall:.1f} ms, cpu p50 {cpu:.1f} ms")
+        _finish()
 
     def call(operation, arguments, into):
         invocation = InvocationOptions()
-        wall0, cpu0 = time.perf_counter(), time.thread_time()
+        start = clock()
         context = caller.invocation_context(actor, canonical_name=operation, options=invocation)
-        wall1, cpu1 = time.perf_counter(), time.thread_time()
+        configured = clock()
         result = runtime.application.invoke(context, operation, arguments, invocation)
-        wall2, cpu2 = time.perf_counter(), time.thread_time()
-        into.append((operation, (wall1 - wall0) * 1e3, (cpu1 - cpu0) * 1e3, (wall2 - wall1) * 1e3,
-                     (cpu2 - cpu1) * 1e3, result.status))
+        done = clock()
+        into.append((operation, *since(start, configured), *since(configured, done), result.status))
+
+    records = []
 
     def run(count):
         for index in range(count):
             call(*OPERATIONS[index % len(OPERATIONS)], records)
 
-    for operation, arguments in OPERATIONS:  # warm every cache a long-running service already has
-        call(operation, arguments, [])
-        call(operation, arguments, [])
+    for operation, arguments in OPERATIONS:  # warm the caches a long-running service already has
+        for _ in range(2):
+            call(operation, arguments, [])
     started = time.perf_counter()
-    if options.threads:
-        workers = [threading.Thread(target=run, args=(options.n // options.threads,)) for _ in range(options.threads)]
+    if args.threads:
+        workers = [threading.Thread(target=run, args=(args.n // args.threads,)) for _ in range(args.threads)]
         for worker in workers:
             worker.start()
         for worker in workers:
             worker.join()
     else:
-        run(options.n)
+        run(args.n)
     elapsed = time.perf_counter() - started
-    print(f"{len(records)} calls in {elapsed:.2f} s" + (f" on {options.threads} threads" if options.threads else ""))
+    print(f"{len(records)} calls in {elapsed:.2f} s" + (f" on {args.threads} threads" if args.threads else ""))
     print(f"{'operation':22s} {'n':>4s} | configuration wall p50/p90, cpu p50 | execution wall p50/p90, cpu p50 (ms)")
     report = {}
-    for name in [operation for operation, _ in OPERATIONS] + ["ALL"]:
+    for name in [*(operation for operation, _ in OPERATIONS), "ALL"]:
         rows = [row for row in records if name in ("ALL", row[0])]
         if not rows:
             continue
-        report[name] = {"n": len(rows), "non_ok": sum(row[5] != "ok" for row in rows),
-            "configuration_wall_p50": statistics.median(row[1] for row in rows),
-            "configuration_wall_p90": percentile([row[1] for row in rows], 0.9),
-            "configuration_cpu_p50": statistics.median(row[2] for row in rows),
-            "execution_wall_p50": statistics.median(row[3] for row in rows),
-            "execution_wall_p90": percentile([row[3] for row in rows], 0.9),
-            "execution_cpu_p50": statistics.median(row[4] for row in rows)}
-        item = report[name]
-        print(f"{name:22s} {item['n']:4d} | {item['configuration_wall_p50']:8.2f} {item['configuration_wall_p90']:8.2f} "
-              f"{item['configuration_cpu_p50']:8.2f} | {item['execution_wall_p50']:8.2f} {item['execution_wall_p90']:8.2f} "
-              f"{item['execution_cpu_p50']:8.2f}")
-    if options.json:
-        options.json.write_text(json.dumps(report, indent=1))
-    sys.stdout.flush()
-    os._exit(0)  # the assembled service owns background threads; the measurement is complete
+        item = report[name] = {"n": len(rows), "non_ok": sum(row[5] != "ok" for row in rows)}
+        line = f"{name:22s} {len(rows):4d}"
+        for phase, column in (("configuration", 1), ("execution", 3)):
+            wall = [row[column] for row in rows]
+            figures = {f"{phase}_wall_p50": statistics.median(wall), f"{phase}_wall_p90": percentile(wall, 0.9),
+                       f"{phase}_cpu_p50": statistics.median(row[column + 1] for row in rows)}
+            item.update(figures)
+            line += " | " + " ".join(f"{value:8.2f}" for value in figures.values())
+        print(line)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=1))
+    _finish()
 
 
 if __name__ == "__main__":

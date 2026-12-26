@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from qorqut.agents.attention import Attention
-from qorqut.agents.attention_delivery import AttentionRuntime
+from qorqut.agents.attention_delivery import AttentionRuntime, attach_attention_runtime
 from qorqut.composition.assembly import host_assembly
 from qorqut.native_chat.nudges import NudgeBackend
 from qorqut.service.changes import ChangeFeed
@@ -44,11 +44,13 @@ class AttentionWriterTests(unittest.TestCase):
         self.runtime.application.ordubashy_attention = self.attention
         self.delivery = AttentionRuntime(self.runtime)
         self.delivery._now = lambda: NOW
-        self.delivery._verified_consumer = Mock(return_value=True)
-        self.delivery._text = lambda *_: 'Current task reminder'
+        self.delivery._text = lambda *_: ('Current task reminder', 'board-key')
         self.attention.board_mode = Mock(return_value='normal')
+        def counted(uow, agent):
+            mode = self.attention.board_mode(uow, agent)
+            return [] if mode == 'empty' else [{'ref': {'id': 'task'}, 'task': {'status': 'open'}, 'mode': mode}]
+        self.attention.counted_tasks = Mock(side_effect=counted)
         self.attention.reminder_eligible = Mock(return_value=True)
-        self.claim_unit = self.delivery._claim_due = Mock(wraps=self.delivery._claim_due)
         self.chat_unit = self.delivery._claim_chat = Mock(wraps=self.delivery._claim_chat)
         self.nudges = NudgeBackend(self.runtime, None, None, None, None, None, reconcile=self.delivery.reconcile)
         self.boards = []
@@ -65,24 +67,30 @@ class AttentionWriterTests(unittest.TestCase):
         self.addCleanup(connection.close)
         return connection
 
-    def board(self, agent, *, focused_since=AN_HOUR_AGO):
+    def board(self, agent):
         connection = self.raw()
         connection.execute('INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,'
             "created_at,updated_at) VALUES(?,?,?,?,'{}',?,?)", (agent, agent, agent, '/' + agent, NOW, NOW))
-        focus = json.dumps({'type': 'task', 'id': 'task'}) if focused_since else None
-        connection.execute('INSERT INTO agent_attention(agent_id,focus_json,focus_generation,focus_started_at,updated_at) '
-            'VALUES(?,?,1,?,?)', (agent, focus, focused_since, NOW))
+        connection.execute('INSERT INTO agent_attention(agent_id,focus_generation,updated_at) VALUES(?,1,?)', (agent, NOW))
         connection.execute("INSERT INTO native_session_owners(agent_id,consumer_id,binding_json,generation) "
             "VALUES(?,?,'{\"id\":\"binding\"}',1)", (agent, 'session-' + agent))
         connection.execute("INSERT INTO agent_activity(agent_id,session_id,registration_id,runtime) "
             "VALUES(?,?,?,'claude-code')", (agent, 'session-' + agent, 'reg-' + agent))
         self.boards.append(agent)
 
+    def due_board(self, agent):
+        connection = self.raw()
+        connection.execute("UPDATE agent_attention SET board_mode='normal',board_due_at=? WHERE agent_id=?",
+                           (AN_HOUR_AGO, agent))
+        connection.execute("INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,"
+                           "state,created_at,updated_at) VALUES(?,?,'board_normal',1,0,?,?,'pending',?,?)",
+                           (f'{agent}-due', agent, AN_HOUR_AGO, AN_HOUR_AGO, AN_HOUR_AGO, AN_HOUR_AGO))
+
     def expired_claim(self, agent, sequence, *, begun):
         identifier = f'{agent}-{sequence}'
         self.raw().execute('INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,'
             'state,route,claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,emission_started_at,'
-            "created_at,updated_at) VALUES(?,?,'focus',1,?,?,?,'claimed','hook',?,?,1,?,?,?,?)",
+            "created_at,updated_at) VALUES(?,?,'board_normal',1,?,?,?,'claimed','hook',?,?,1,?,?,?,?)",
             (identifier, agent, sequence, AN_HOUR_AGO, AN_HOUR_AGO, 'token-' + identifier, 'session-' + agent,
              AN_HOUR_AGO, AN_HOUR_AGO if begun else None, AN_HOUR_AGO, AN_HOUR_AGO))
         return identifier
@@ -102,62 +110,19 @@ class AttentionWriterTests(unittest.TestCase):
             self.addCleanup(timer.join)
         return release
 
-    def claim(self, agent):
-        return self.delivery.hook_claim(agent, 'reg-' + agent, 'session-' + agent)
-
     def background_pass(self):
         """The pass reports its failures as warnings and carries on, so a pass that had to wait for the writer and
         gave up would otherwise look like one that had nothing to do."""
         with self.assertNoLogs('qorqut.native_chat.nudges', level='WARNING'):
             self.nudges._run_hook()
 
-    # ----- the after-tool-call hook -----------------------------------------------------------------------------------
-
-    def test_tool_call_with_no_reminder_due_does_not_wait_for_the_writer(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
-        self.assertIsNone(self.claim('worker'))        # the first call arms the clock and records the occurrence
-        self.assertEqual([row['state'] for row in self.reminders()], ['pending'])
-        self.attention.reminder_eligible.reset_mock()
-        self.hold_writer()
-        started = time.monotonic()
-        for _ in range(3):
-            self.assertIsNone(self.claim('worker'))
-        self.assertLess(time.monotonic() - started, BUSY_TIMEOUT)
-        self.assertEqual(self.claim_unit.call_count, 4)                # no call had to be run a second time
-        self.attention.reminder_eligible.assert_not_called()           # authority is not established for nothing
-        self.attention.board_mode.assert_not_called()                  # nor is a Focused board's mode derived
-
-    def test_due_reminder_is_claimed_exactly_once_when_another_writer_is_active(self):
-        self.board('worker')
-        self.hold_writer(release_after=HELD)
-        claim = self.claim('worker')
-        self.assertEqual(claim['kind'], 'focus')
-        self.assertEqual(claim['text'], 'Current task reminder')
-        self.assertEqual(self.claim_unit.call_count, 2)                # refused at its first write, then run again
-        claimed = self.reminders("state='claimed'")
-        self.assertEqual([(row['id'], row['claim_token'], row['route']) for row in claimed],
-                         [(claim['id'], claim['claim_token'], 'hook')])
-        self.assertEqual(len(self.reminders()), 1)
-        self.assertIsNone(self.claim('worker'))                        # and it is not handed out a second time
-
-    def test_tool_call_that_cannot_get_the_writer_reports_it_instead_of_dropping_the_reminder(self):
-        from qorqut_operations.contracts import DomainError
-        self.board('worker')
-        release = self.hold_writer()
-        with self.assertRaises(DomainError) as raised:
-            self.claim('worker')
-        self.assertEqual(raised.exception.code, 'busy')
-        release()
-        self.assertEqual(self.reminders(), [])                         # nothing half-recorded by the abandoned attempt
-        self.assertEqual(self.claim('worker')['kind'], 'focus')
-
     # ----- the background pass ----------------------------------------------------------------------------------------
 
     def test_background_pass_with_nothing_to_record_does_not_wait_for_the_writer(self):
-        self.board('focused', focused_since=A_MINUTE_AGO)
-        self.board('unfocused', focused_since=None)
+        self.board('first')
+        self.board('second')
         self.background_pass()                         # the first pass arms both clocks and records both occurrences
-        self.assertEqual(sorted(row['kind'] for row in self.reminders()), ['board_normal', 'focus'])
+        self.assertEqual(sorted(row['kind'] for row in self.reminders()), ['board_normal', 'board_normal'])
         before = self.reminders()
         self.hold_writer()
         started = time.monotonic()
@@ -176,8 +141,32 @@ class AttentionWriterTests(unittest.TestCase):
         self.assertEqual((states[lost], states[begun]), ('pending', 'uncertain'))
         self.assertEqual(len(states), 3)                               # plus the current occurrence, recorded once
 
+    def test_after_a_restart_the_regular_pass_alone_brings_every_reminder_up_to_date(self):
+        # No tool call asks any more. A service started on what another one left behind does it all in its own pass.
+        self.board('worker')
+        self.due_board('worker')
+        lost = self.expired_claim('worker', 10, begun=False)
+        begun = self.expired_claim('worker', 11, begun=True)
+        self.runtime.inbox_nudges = NudgeBackend(self.runtime, None, None, None, None, None)
+        restarted = attach_attention_runtime(self.runtime)
+        restarted._now = lambda: NOW
+        restarted._text = lambda *_: ('Current task reminder', 'board-key')
+        with self.assertNoLogs('qorqut.native_chat.nudges', level='WARNING'):
+            self.runtime.inbox_nudges._run_hook()
+        states = {row['id']: row['state'] for row in self.reminders()}
+        self.assertEqual((states['worker-due'], states[lost], states[begun]), ('pending', 'pending', 'uncertain'))
+        session = {'id': 'binding', 'conversation_id': 'session-worker'}
+        chat = self.runtime.native_chat
+        chat.probe = NS(observe=Mock(return_value=object()))
+        chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
+        chat.arbiter.admit_nudge = Mock(return_value={})
+        restarted._settle_chat = Mock()
+        restarted.hook_settle = Mock(return_value=False)      # receipts have their own cases
+        self.chat('worker', session, restarted)
+        self.assertEqual(chat.arbiter.admit_nudge.call_args.args[:2], ('worker', 'attention:worker-due'))
+
     def test_occurrence_whose_deadline_moved_is_still_updated(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
+        self.board('worker')
         self.background_pass()
         before = self.reminders()[0]
         with self.db.transaction() as uow:                             # the owner writes: chat must now wait longer
@@ -194,14 +183,14 @@ class AttentionWriterTests(unittest.TestCase):
 
     # ----- the chat route ---------------------------------------------------------------------------------------------
 
-    def chat(self, agent, session):
+    def chat(self, agent, session, delivery=None):
         with patch('qorqut.native_chat.store.live_session', return_value=session), \
                 patch('qorqut.native_chat.store.waiting_inputs', return_value=[]), \
                 patch('qorqut.native_chat.store.input_by_key', return_value=None):
-            self.delivery.send_due({'agent_id': agent})
+            (delivery or self.delivery).send_due({'agent_id': agent})
 
     def test_chat_pass_with_no_reminder_due_does_not_wait_for_the_writer(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
+        self.board('worker')
         session = {'id': 'binding', 'conversation_id': 'session-worker'}
         self.runtime.native_chat.arbiter.admit_nudge = Mock()
         self.chat('worker', session)
@@ -215,13 +204,17 @@ class AttentionWriterTests(unittest.TestCase):
 
     def test_due_chat_reminder_is_claimed_and_typed_once_when_another_writer_is_active(self):
         self.board('worker')
-        self.background_pass()                                         # records the occurrence, due long ago
+        self.due_board('worker')
+        self.background_pass()                                         # records the occurrence, already due
         session = {'id': 'binding', 'conversation_id': 'session-worker'}
         chat = self.runtime.native_chat
         chat.probe = NS(observe=Mock(return_value=object()))
         chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
         chat.arbiter.admit_nudge = Mock(return_value={})
         self.delivery._settle_chat = Mock()
+        # Whether it may be claimed is asked of a new count, not of the one the passes keep.
+        self.attention._counts['worker'] = object()
+        self.attention.reminder_eligible = Mock(side_effect=lambda *_, **__: 'worker' not in self.attention._counts)
         self.hold_writer(release_after=HELD)
         self.chat('worker', session)
         self.assertEqual(self.chat_unit.call_count, 2)                 # refused at the claim, then run again

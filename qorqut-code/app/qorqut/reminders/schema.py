@@ -1,25 +1,10 @@
-"""Durable shared reminders: one definition row per reminder and one history row per due occurrence.
-
-``reminders`` is the definition and its current presentation (recipient, schedule, snooze, the next durable due boundary and
-the current due occurrence). ``reminder_occurrences`` is the immutable history of each due moment with the one durable
-delivery receipt it earned. ``creator_id`` is the immutable origin; ``authority_principal_id`` is the principal that last
-authorized the schedule or recipient and is the one delivery rechecks. A partial index serves the idle reconcile pass, so finding nothing due costs one indexed probe."""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
-OWNER = 'host-reminders'
-TABLE_SPECS = {
-    'reminders': TableSpec(('id',), 'project_id'),
-    'reminder_occurrences': TableSpec(('id',), 'project_id', revision_column=None),
-}
-IMMUTABLE = {
-    'reminders': frozenset({'id', 'project_id', 'creator_id', 'created_at'}),
-    'reminder_occurrences': frozenset({'id', 'reminder_id', 'project_id', 'recipient_id', 'generation', 'due_at', 'created_at'}),
-}
+# ``reminders`` shares its id with its ``schedules`` row, which owns when it fires and whether it is active.
 SCHEMA = (
     """CREATE TABLE reminders (
         id TEXT PRIMARY KEY,
-        revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
         project_id TEXT REFERENCES projects(id),
         creator_id TEXT NOT NULL REFERENCES principals(id),
         authority_principal_id TEXT NOT NULL REFERENCES principals(id),
@@ -27,16 +12,11 @@ SCHEMA = (
         text TEXT NOT NULL CHECK(length(text) BETWEEN 1 AND 240),
         linked_item_json TEXT CHECK(linked_item_json IS NULL OR (json_valid(linked_item_json) AND json_type(linked_item_json)='object')),
         time_critical INTEGER NOT NULL DEFAULT 0 CHECK(time_critical IN (0,1)),
-        schedule TEXT, timezone TEXT,
-        state TEXT NOT NULL CHECK(state IN ('scheduled','due','dismissed','cancelled')),
         generation INTEGER NOT NULL DEFAULT 1 CHECK(generation >= 1),
-        next_at TEXT, snoozed_until TEXT, due_at TEXT, current_occurrence_id TEXT, defer_until TEXT,
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        CHECK((schedule IS NULL) = (timezone IS NULL)),
-        CHECK((state = 'due') = (current_occurrence_id IS NOT NULL))
+        due_at TEXT, current_occurrence_id TEXT, defer_until TEXT,
+        created_at TEXT NOT NULL
     )""",
-    "CREATE INDEX reminders_due ON reminders(next_at, id) WHERE next_at IS NOT NULL AND state IN ('scheduled','due')",
-    "CREATE INDEX reminders_recipient ON reminders(recipient_id, state, project_id)",
+    "CREATE INDEX reminders_recipient ON reminders(recipient_id, project_id)",
     """CREATE TABLE reminder_occurrences (
         id TEXT PRIMARY KEY,
         reminder_id TEXT NOT NULL REFERENCES reminders(id),
@@ -70,4 +50,10 @@ SCHEMA = (
 
 
 def storage_contribution():
-    return StorageContribution(OWNER, TABLE_SPECS, IMMUTABLE, SCHEMA)
+    return StorageContribution(
+        "host-reminders",
+        {table: TableSpec(("id",), "project_id", revision_column=None) for table in ("reminders", "reminder_occurrences")},
+        {"reminders": frozenset({"id", "project_id", "creator_id", "created_at"}),
+         "reminder_occurrences": frozenset({"id", "reminder_id", "project_id", "recipient_id", "generation", "due_at",
+                                            "created_at"})},
+        SCHEMA)

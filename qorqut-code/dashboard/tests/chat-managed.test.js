@@ -222,6 +222,17 @@ test('an open session reads starting, ready, working or disabled, in short plain
   assert.equal(runtime.placeholder(managed(), 'Ada', true), 'Message Ada…');
 });
 
+test('an open compaction reads above working and errors, while starting and offline keep precedence', () => {
+  const compaction = {id: 'compact-1', reason: 'owner', stage: 'asking', requested_at: '2026-12-11T00:00:00Z'};
+  assert.deepEqual(runtime.summary({...managed(), compaction}, 'Ada'), {key: 'compacting', line: 'Shortening Ada’s conversation…'});
+  assert.equal(runtime.summary({...managed({phase: 'working'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({last_turn_status: 'error', turn_error: 'failed'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({}, {reason: 'capture_disabled'}), compaction}, 'Ada').key, 'compacting');
+  assert.equal(runtime.summary({...managed({phase: 'starting'}), compaction}, 'Ada').key, 'starting');
+  assert.equal(runtime.summary({...managed({}, {state: 'offline', can_send: false}), compaction}, 'Ada').key, 'offline');
+  assert.equal(runtime.summary({...closedSession(), compaction}, 'Ada').key, 'closed');
+});
+
 test('Stop is shown only while the agent works, and only when the server says it can stop', () => {
   const ui = bar(), stop = () => ui.el.querySelector('.mchat-stop');
   for (const [phase, can, shown] of [['idle', true, false], ['starting', true, false], ['closing', true, false], ['working', true, true], ['blocked', true, true], ['working', false, false]]) {
@@ -401,11 +412,9 @@ test('without a binding an answer posts nothing and says so', async () => {
 test('an unavailable slash command is refused with plain words, and nothing else is', () => {
   const cost = {name: '/cost', where: 'unavailable'}, compact = {name: '/compact', where: 'chat'}, model = {name: '/model', where: 'chat'};
   assert.equal(slashCommands.unavailableRefusal(cost, 'Ada'), '/cost isn’t available when Qorqbot runs Ada.');
-  assert.equal(slashCommands.refusal(managed(), cost, 'Ada'), slashCommands.unavailableRefusal(cost, 'Ada'));
-  assert.equal(slashCommands.refusal({...managed(), execution: 'terminal'}, cost, 'Ada'), slashCommands.unavailableRefusal(cost, 'Ada'), '`execution` is not read');
-  assert.equal(slashCommands.refusal(managed(), compact, 'Ada'), null);
-  assert.equal(slashCommands.refusal(managed(), null, 'Ada'), null);
-  assert.equal(slashCommands.refusal(managed(), model, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(compact, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(null, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(model, 'Ada'), null);
   assert.equal(slashCommands.opensTerminal, undefined);
   assert.equal(slashCommands.managedRefusal, undefined);
 });
@@ -420,7 +429,7 @@ const between = (from, to) => {
 function statusParts({session, entries = 0, inputs = 0, viewing = true, local = false, sending = false}) {
   const body = between('  const hasHistory = ', '  // ---- slash commands') + between('  function emptyState() {', '  // ---- managed runtime') + between('  const sessionLineText = ', '  // One repaint');
   return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'earlier', 'shownInChat',
-    `${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
+    `const readOnly = false, held = []; ${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
     new Map(Array.from({length: entries}, (_, i) => [`e${i}`, {id: `e${i}`, speaker: 'user'}])), {length: inputs}, local,
     {has: () => sending}, 'scope', {has: () => false}, 'agent-1', [], () => true);
 }
@@ -469,7 +478,7 @@ test('a closed or off composer is enabled and its message goes without a binding
   const admitSource = between('  let freshChoice = null;', '  function takeInput');
   const make = session => (...args) => new Function('session', 'viewingLive', 'pairedHost', 'finished', 'agentRuntime', 'base', 'post', 'coreData',
     'managedBar', 'live', 'view', 'submit',
-    `${canSendSource}${admitSource}; return {canSend, admit};`)(...args, null, () => true, {getDraft: () => ''}, async () => {});
+    `const readOnly = false; ${canSendSource}${admitSource}; return {canSend, admit};`)(...args, null, () => true, {getDraft: () => ''}, async () => {});
   const posts = [];
   const post = async (url, body) => { posts.push([url, body]); return {data: {}}; };
   const closed = make()(closedSession(), () => false, null, false, runtime, '/root/agents/a/chat', post, r => r.data);
@@ -556,7 +565,7 @@ test('the refusal wording: the offer replaces the banner, and every cannot-start
   assert.match(text({code: 'open_busy'}), /Several sessions are starting/);
   assert.match(text({code: 'session_opening'}), /being opened/);
   assert.equal(text({code: 'capture_disabled'}), 'Chat unavailable.');
-  assert.equal(text({code: 'something_new'}), "Couldn't send. Try again");
+  assert.equal(text({code: 'something_new'}), 'That did not go through.');
   const refusals = between('const GLOBAL_CHAT_REFUSALS = new Set', 'const GLOBAL_CHAT_REFUSAL_TEXT');
   const known = new Function(`${refusals}; return GLOBAL_CHAT_REFUSALS;`)();
   for (const code of ['resume_unavailable', 'open_busy', 'session_opening']) assert.equal(known.has(code), true, code);
@@ -568,7 +577,7 @@ test('cannot start: the owner is pointed to Settings (where Claude Code and Code
     assert.match(runtime.refusalText(code), /Claude Code or Codex/, code);
   }
   assert.match(runtime.refusalText('driver_unavailable'), /^Couldn’t start\. Check in Settings that Claude Code or Codex is connected, then send again\.$/);
-  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Download it under Settings > Model\/Provider, then send again\.$/);
+  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Download it under Settings > Agents, then send again\.$/);
   assert.equal(runtime.refusalText('open_timeout'), 'Still starting. Try again in a moment.');
   assert.equal(runtime.refusalText('resume_failed'), 'Couldn’t continue the earlier conversation, so nothing was started.');
   assert.equal(runtime.refusalText('resume_unavailable'), 'The earlier conversation can’t be continued because its file is missing.');
@@ -649,17 +658,18 @@ test('the refusal words and which refusals are only "not yet"', () => {
 });
 
 test('the real submit sends a closed agent’s message with no pin, and a live agent’s with its pin; an unavailable command is refused first', async () => {
-  const submitSource = between('  async function submit(text) {', '  // A definitely undelivered input is resent');
+  const submitSource = between('  const COMPACTION_PIN_RACE = ', '  function takeInput(item) {')
+    + between('  async function submit(text) {', '  // A definitely undelivered input is resent');
   const run = async (session, binding) => {
     const admitted = [], banners = [];
     const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner', 'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT',
       'GLOBAL_CHAT_DRAFTS', 'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_MAX', 'GLOBAL_CHAT_REFUSALS', 'liveBinding', 'newRequestId', 'newestPosition', 'api', 'base', 'coreData', 'admit',
-      'globalChatAccept', 'options', 'toast', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening'];
+      'globalChatAccept', 'options', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening'];
     const view = {draft: 'hi', getDraft: () => view.draft, setDraft: v => { view.draft = v; }, scrollToBottom() {}};
     const values = ['scope', () => [], () => true, session, slashCommands, () => [{name: '/cost', where: 'unavailable'}], 'Ada', t => banners.push(t),
       new Map(), new Map(), new Map(), new Map(), 17000, new Set(), () => binding, () => 'req-1', () => 0, async () => ({}), '/x', r => r,
       async (t, k, pin) => { admitted.push([t, k, pin]); return {input: {id: 'i1', state: 'waiting', created_at: '2026-11-04T10:00:00Z'}}; },
-      () => {}, {}, () => {}, () => true, view, () => {}, () => {}, () => {}, p => p.code,
+      () => {}, {}, () => true, view, () => {}, () => {}, () => {}, p => p.code,
       {holds: () => false, busy: () => false, after: () => null, start: () => false, restore() {}, end() {}, pin: async () => null}];
     const submit = new Function(...names, `${submitSource}; return submit;`)(...values);
     await submit('hi'); await submit('/cost');
@@ -681,7 +691,7 @@ function shell({session}) {
   const cleanups = [], banners = [], loads = [], sent = [];
   const state = {session, finished: false};
   const sync = new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'state', 'contextStatus', 'view',
-    `let managedBar = null; let session = state.session; let finished = false;
+    `const readOnly = false; const viewingLive = () => true; let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
      ${between('  const runtimeSend =', '  // The session line says what the empty')}
      return {syncManaged, bar: () => managedBar, set: value => { session = value; }, finish: () => { finished = true; }};`)(
     runtime, 'Ada', sessionLine, () => state.session?.binding, () => {}, () => loads.push(1), t => banners.push(t), cleanups, r => r, async (url, body) => { sent.push([url, body]); return {}; }, '/chat', state, null, null);
@@ -792,11 +802,11 @@ test('mountAgentView mounts Chat only: no Terminal view, no switch, and the opti
 });
 
 test('the server\'s own sentence for a missing or signed-out client is shown as it is; the table is only the fallback', () => {
-  const sentence = 'Helper is set to use Codex, and Codex isn\'t signed in yet. Sign in under Settings > Model/Provider, or switch Helper to Claude Code there.';
+  const sentence = 'Helper is set to use Codex, and Codex isn\'t signed in yet. Sign in under Settings > Agents, or switch Helper to Claude Code there.';
   assert.equal(runtime.refusalText('cli_not_signed_in', sentence), sentence);
   assert.equal(runtime.refusalText('cli_unavailable', '  ' + sentence + ' '), sentence);
-  assert.match(runtime.refusalText('cli_not_signed_in'), /isn’t signed in yet\. Sign in under Settings > Model\/Provider/);
-  assert.match(runtime.refusalText('cli_unavailable', ''), /Download it under Settings > Model\/Provider/);
+  assert.match(runtime.refusalText('cli_not_signed_in'), /isn’t signed in yet\. Sign in under Settings > Agents/);
+  assert.match(runtime.refusalText('cli_unavailable', ''), /Download it under Settings > Agents/);
   // only these codes carry a sentence written for the owner; any other code keeps the dashboard's own wording
   assert.equal(runtime.refusalText('open_busy', 'Something internal'), 'Several sessions are starting right now. Try again in a moment.');
   assert.equal(runtime.refusalText('cli_unavailable', 'x'.repeat(500)).includes('xxxx'), false);
@@ -882,7 +892,7 @@ test('a limit shows the notice with its two buttons, and the sign-in state is re
   assert.equal(t.ui.el.hidden, false);
   assert.match(t.box().querySelector('.mchat-notice-text').textContent, /^Claude usage limit reached\. It resets Nov 28, 7pm \(America\/New_York\)\.Signed in as owner@example\.com \(Max\)\. Every agent on Claude Code is waiting\.$/);
   assert.deepEqual(t.labels(), ['Switch Claude account', 'Use Codex for Ada']);
-  assert.equal(t.buttons()[1].className, 'quiet');
+  assert.equal(t.buttons()[1].className, 'btn-line btn-sm');
   assert.equal(t.buttons()[0].getAttribute('aria-label'), 'Switch the Claude Code account');
   t.ui.update(limited());
   t.ui.update(limited());

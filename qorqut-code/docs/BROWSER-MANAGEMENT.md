@@ -33,7 +33,7 @@ endpoint, flag, port, service name or shell argument either: the host derives al
 | `restart` | Restarts the Shared browser, for every agent. Refused with `browser_in_use` while a browser command is running. |
 | `stop` | Stops the Shared browser, for every agent. Same refusal while a command runs. Automatic setup leaves a browser stopped this way off until `ensure`. |
 
-`agents` in every answer lists Ordubashy and each active permanent worker with `connected`. An agent that cannot be
+`agents` in every answer lists Ordubashy and each active session with `connected`. An agent that cannot be
 connected has a `problem` instead (its folder is not there until the agent has been started once; nothing is written
 through a symbolic link). One agent's problem never fails the action for the others. `ensure`, `repair` and `restart`
 connect an agent by replacing whatever `browser.json` its workspace had, so an agent that was given a browser by hand
@@ -80,6 +80,14 @@ The first `ensure` creates the Shared browser, a **headless managed browser**:
   does not say its version the browser starts as before and the supervisor's log says so. Chrome answers less to a page
   that asks for the details while this is set: the full version list, the full version and the architecture come back
   empty, and their `Sec-CH-UA-*` request headers are not sent. The brand list (`Sec-CH-UA`) is unchanged;
+* Chrome's own warnings about dangerous sites (Safe Browsing), as in a normal Chrome. Chrome fetches Google's lists of known
+  malware and phishing sites in the background, minutes after a new profile's first start, and shows "Dangerous site" in
+  place of a listed page. Older versions started the browser with `--disable-background-networking`, which kept the lists
+  empty, so such pages opened;
+* start options that reach a running browser once after an update. The supervisor writes a mark of its options in
+  `ready.json`. When the mark is missing or differs from the application's, automatic setup restarts the browser, at most
+  once per service start and only while it is healthy, no agent used a tab and the owner watched none for 30 minutes (the
+  idle-tab limit). The profile and its lasting sign-ins stay; open tabs close;
 * one profile at `operations/.runtime/agent-browsers/da69c2a4-cd9c-5aa7-9a94-176338b13618/profile`, kept private (`0700`).
   That fixed identifier is not an agent and cannot be managed by that identifier;
 * a CDP port from the reserved range **20400–21399** (project browsers use 19400–20399). The port is chosen *and* the
@@ -148,7 +156,8 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
   background tabs.
 * The list shows every tab of the Shared browser, under every agent's Browser tab. The view does not know which tab
   belongs to which agent.
-* A stream ends when its tab closes or the connection drops; the dashboard does not reconnect by itself.
+* A stream ends when its tab closes or the connection drops. After a drop the dashboard closes the old view and opens one new
+  one by itself, and again when the owner returns to the tab or the network returns; otherwise the owner presses Reconnect.
 * The port is handed out only while the browser's supervisor reports `ready` (the exact supervised Chrome owns it); otherwise the
   route answers `browser_not_ready`. All four routes refuse a request that is not from this dashboard (`Sec-Fetch-Site` other
   than `same-origin`), as the change feed does.
@@ -309,13 +318,13 @@ record may name a different port; the profile directory is always the same one.
 
 ## Ordubashy using a worker's tabs
 
-`agent_browser_manage` only maintains the browser. To work in a worker's tabs, for example to check there that the owner has signed in to
-a website (see [Website sign-in](#website-sign-in)), the configured Ordubashy selects it with `browser_turn`: `list` names each active permanent worker's
-tabs under the worker's agent ID, and `acquire` with `protocol: "handles"` and that `browser_id` returns a handle bound to
-it. Every call with that handle proves afresh that the caller is the configured Ordubashy and that the worker is still an
-active permanent worker. Commands hold the browser's use lock like the worker's own, so a restart or stop is refused while one
-runs, and artifacts stay in Ordubashy's own folder. No other agent can select another agent's tabs. This is the one place an agent ID still selects anything. The worker's own access
-is not paused, so the worker waits while Ordubashy works there.
+`agent_browser_manage` only maintains the browser. To work in a session's tabs, for example to check there that the owner has signed in to
+a website (see [Website sign-in](#website-sign-in)), the configured Ordubashy selects it with `browser_turn`: `list` names each active session's
+tabs under the session's agent ID, and `acquire` with `protocol: "handles"` and that `browser_id` returns a handle bound to
+it. Every call with that handle proves afresh that the caller is the configured Ordubashy and that the session is still
+active. Commands hold the browser's use lock like the session's own, so a restart or stop is refused while one
+runs, and artifacts stay in Ordubashy's own folder. No other agent can select another agent's tabs. This is the one place an agent ID still selects anything. The session's own access
+is not paused, so the session waits while Ordubashy works there.
 
 ## Browsers installed by hand
 

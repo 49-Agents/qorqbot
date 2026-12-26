@@ -1,23 +1,14 @@
-"""Storage for the canonical inbox records and the shared item discussions.
-
-The Operations engine owns the immutable inbox event identity, the per-agent deliveries and the manual subscriptions
-(their v1 definitions, plus one ``required`` flag on a delivery), and the new shared discussion of a Task, Action or Table:
-append-only messages and the follow state with its sticky unfollow. The private owner/peer conversations, broadcasts
-and the transport-facing inbox tables stay with the host; they reference ``inbox_events`` and keep writing their
-delivery rows directly, which is why ``required`` defaults to 1: a directly addressed delivery is a mandatory one.
-
-An item discussion has no table of its own. Its identity is the item (``item_type`` plus ``item_id`` inside the
-item's owning namespace), and ``thread_id`` is derived from it, so a thread can never exist without its item.
-"""
+"""A discussion has no row of its own: its identity is the namespace, type and id of its item. The host's own tables refer to
+``inbox_events`` and the host writes deliveries without ``required``, which makes them required."""
 
 from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
-# The item kinds a discussion can attach to. A DM is a different concept and never appears here. A Table discussion is
-# the shared thread of a CRM table (the ``crm`` package guards which tables may have one).
 ITEM_TYPES = ("task", "action", "table")
+# Over the Task comments with references, for the lookup of a Signoff's recipients.
+THREAD_REFS_INDEX = "thread_messages_task_refs"
 
 INBOX_SCHEMA = (
     """CREATE TABLE inbox_events (
@@ -75,6 +66,8 @@ THREAD_SCHEMA = (
 )""",
     """CREATE UNIQUE INDEX thread_messages_global_key ON thread_messages(id) WHERE project_id IS NULL""",
     """CREATE INDEX thread_messages_item ON thread_messages(project_id,item_type,item_id,created_at,id)""",
+    f"""CREATE INDEX {THREAD_REFS_INDEX} ON thread_messages(project_id,item_id)
+ WHERE item_type='task' AND kind='comment' AND refs_json<>'[]'""",
     """CREATE TRIGGER thread_messages_immutable_update BEFORE UPDATE ON thread_messages
 WHEN (OLD.event_id IS NOT NULL OR NEW.id IS NOT OLD.id OR NEW.project_id IS NOT OLD.project_id
  OR NEW.item_type IS NOT OLD.item_type OR NEW.item_id IS NOT OLD.item_id OR NEW.kind IS NOT OLD.kind
@@ -125,7 +118,7 @@ BEGIN SELECT RAISE(ABORT,'Message attribution is immutable'); END""",
 )
 
 TABLES = {
-    "message_attributions": TableSpec(("message_type", "message_id"), mutable=False, revision_column=None),
+    "message_attributions": TableSpec(("message_type", "message_id"), None, False, None),
     "inbox_events": TableSpec(("id",), "project_id", False, None),
     "inbox_deliveries": TableSpec(("agent_id", "event_id"), revision_column=None),
     "inbox_subscriptions": TableSpec(("id",), "project_id", revision_column=None),
@@ -133,11 +126,6 @@ TABLES = {
     "thread_follows": TableSpec(("project_id", "item_type", "item_id", "principal_id"), "project_id", revision_column=None),
 }
 
-# The host tables these records reference or are written beside.
-REQUIRED_TABLES = frozenset()
-
 
 def storage_contribution() -> StorageContribution:
-    """The inbox and discussion storage, for the host's assembly."""
-    return StorageContribution("discussion", TABLES, schema=(*INBOX_SCHEMA, *THREAD_SCHEMA, *RELAY_SCHEMA),
-                               required_tables=REQUIRED_TABLES)
+    return StorageContribution("discussion", TABLES, schema=INBOX_SCHEMA + THREAD_SCHEMA + RELAY_SCHEMA)

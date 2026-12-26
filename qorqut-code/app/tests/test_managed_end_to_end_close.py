@@ -1,6 +1,5 @@
 """The second half of ``test_managed_end_to_end``: the close route, the idle close, the refusals before anything starts, and a start
 that fails. Split off so each module runs well under a minute; the stack, the fake host and every helper are the first module's."""
-import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
 import unittest
 from unittest import mock
@@ -66,11 +65,11 @@ class ManagedEndToEnd(base.EndToEndCase):
         self.submitted(stack, second)
         sessions = stack.sessions()
         self.assertEqual([(row["generation"], row["transport"]) for row in sessions], [(1, "managed"), (2, "managed")])
-        # the conversation is the same one: its transcript exists, so the next message resumes it (and /role is not sent again)
+        # the conversation is the same one: its transcript exists, so the next message resumes it
         self.assertEqual(sessions[0]["conversation_id"], sessions[1]["conversation_id"])
         self.assertNotEqual(launcher.inspect_host(stack.state).host.host_pid, first_host.host_pid)
         self.assertEqual([entry["resume"] for entry in stack.logged("start")], [None, sessions[0]["conversation_id"]])
-        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["/role", "first session", "second session"])
+        self.assertEqual([entry["text"] for entry in stack.logged("send")], ["first session", "second session"])
         # a message pinned to the session that ended is refused: it is never typed into the new one
         with self.assertRaises(DomainError) as old:
             chat.send(OWNER, agent, "to the old one", "key-to-old-0001", old_pin)
@@ -106,7 +105,8 @@ class ManagedEndToEnd(base.EndToEndCase):
     def test_a_menu_command_a_bad_key_and_a_closing_exit_start_nothing(self):
         stack = self.stack()
         chat, agent = stack.chat, stack.agent
-        for text, key, code in (("/clear", "key-menu-00001", "managed_command"), ("/model", "key-menu-00002", "managed_command"),
+        for text, key, code in (("/clear", "key-menu-00001", "session_command"), ("/compact", "key-menu-00003", "session_command"),
+                                ("/model", "key-menu-00002", "managed_command"),
                                 ("/exit", "key-exit-00001", "session_closed"), ("hello", "short", "validation_error"),
                                 ("   ", "key-blank-0001", "validation_error")):
             with self.subTest(text=text):

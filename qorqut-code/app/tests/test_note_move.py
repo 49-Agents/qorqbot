@@ -93,6 +93,11 @@ class NoteMoveTests(NoteMoveFixture):
             self.assertEqual(self.engine.sweep(uow), 1)
         self.assertFalse((self.folder_of(self.source) / path).exists())
 
+    def test_the_preview_names_each_note(self):
+        identity, path = self.note()
+        self.assertEqual(self.preview(identity).documents,
+                         [{'id': identity, 'kind': 'project_owned_note', 'path': path, 'title': 'Brief'}])
+
     def test_a_failed_transaction_leaves_the_source_untouched_and_the_retry_reuses_the_copy(self):
         identity, path = self.note()
         inspection = self.preview(identity)

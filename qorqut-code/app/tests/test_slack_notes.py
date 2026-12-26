@@ -7,10 +7,11 @@ import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from qorqut_slack import notes, store  # noqa: E402
@@ -168,7 +169,7 @@ class NoteTest(Base):
         self.connect(self.runtime.worker.principal_id)           # bound to an agent that is not an Ordubashy
         self.assertIsNone(self.notes.message(event()))
         self.connect(self.agent)
-        os.chmod(store.directory(self.runtime.paths.instance_root) / store.FILE, 0o644)
+        os.chmod(store.folder(self.runtime.paths.instance_root).path / store.CONNECTION_FILE, 0o644)
         self.assertIsNone(self.notes.message(event()))
         store.delete(self.runtime.paths.instance_root)
         self.assertIsNone(self.notes.message(event()))
@@ -193,13 +194,8 @@ class VisibilityTest(Base):
         self.assertEqual(self.pending(self.runtime.worker), [])
         self.assertEqual(len(self.pending(self.runtime.coordinator)), 1)
 
-    def test_not_visible_to_a_delegated_coordinator_or_after_unbinding(self):
-        from dataclasses import replace
+    def test_not_visible_after_unbinding(self):
         self.notes.message(event())
-        delegated = replace(self.runtime.coordinator, delegation_assignment_id=OTHER_ID, delegation_binding_id=OTHER_ID, delegation_generation=1)
-        with self.runtime.database.read() as uow:
-            row = uow.connection.execute("SELECT * FROM inbox_events WHERE source_type='slack_messages'").fetchone()
-            self.assertFalse(self.inbox.event_visible(delegated, row, uow))
         store.delete(self.runtime.paths.instance_root)
         self.assertEqual(self.pending(self.runtime.coordinator), [])
 

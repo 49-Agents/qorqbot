@@ -39,10 +39,10 @@ test('only execution "terminal" is a terminal agent; anything else is a managed 
 // ---- the wording of a terminal agent, through the real Chat code
 function chatParts({session, entries = 0, inputs = 0, viewing = true, local = false, withModule = true, openTerminal = true}) {
   const body = between('  const hasHistory = ', '  // ---- slash commands') + between('  function emptyState() {', '  // ---- managed runtime') + between('  const sessionLineText = ', '  // One repaint');
-  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'agentTerminalView', 'options', 'earlier', 'shownInChat',
-    `${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
+  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'agentTerminalView', 'options', 'earlier', 'shownInChat', 'readOnly',
+    `const held = []; ${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
     new Map(Array.from({length: entries}, (_, i) => [`e${i}`, {id: `e${i}`, speaker: 'user'}])), {length: inputs}, local,
-    {has: () => false}, 'scope', {has: () => false}, 'agent-1', withModule ? terminalView : undefined, openTerminal ? {openTerminal() {}} : {}, [], () => true);
+    {has: () => false}, 'scope', {has: () => false}, 'agent-1', withModule ? terminalView : undefined, openTerminal ? {openTerminal() {}} : {}, [], () => true, false);
 }
 const words = options => { const chat = chatParts(options), summary = chat.sessionSummary(), empty = chat.emptyState(); return {key: summary.key, summaryLine: summary.line, empty, shown: terminalView.isTerminal(options.session) ? terminalView.sessionLineText(summary, empty) : chat.sessionLineText(summary, empty)}; };
 
@@ -106,7 +106,7 @@ test('a managed payload reads exactly as without the module', () => {
 test('canSend: a terminal agent takes a message only when live and the conversation shown is the live one; a closed managed one still opens', () => {
   const canSendSource = between('  const canSend = () =>', '  const selectedFiles');
   const make = (session, viewing, withModule = true) => new Function('session', 'viewingLive', 'pairedHost', 'finished', 'agentRuntime', 'agentTerminalView',
-    `${canSendSource}; return canSend;`)(session, () => viewing, null, false, runtime, withModule ? terminalView : undefined)();
+    `const readOnly = false; ${canSendSource}; return canSend;`)(session, () => viewing, null, false, runtime, withModule ? terminalView : undefined)();
   assert.equal(make(terminal(), true), true);
   assert.equal(make(terminal(), false), false, 'live, but another conversation is shown');
   assert.equal(make(offline(), false), false, 'offline: can_send is false');
@@ -124,7 +124,7 @@ test('no Stop block and no question cards for a terminal agent', () => {
     const fakeRuntime = {createBar: () => { calls.bars++; return {el: {}, update() {}, dispose() {}}; }};
     const sessionLine = {parentNode: {insertBefore() {}}};
     new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'contextStatus', 'agentTerminalView', 'session', 'view',
-      `let managedBar = null; let finished = false; ${sync}; syncManaged();`)(
+      `const readOnly = false, viewingLive = () => true; let managedBar = null; let conversationMenu = null; let finished = false; ${sync}; syncManaged();`)(
       fakeRuntime, 'Ada', sessionLine, () => null, () => {}, () => {}, () => {}, [], r => r, async () => ({}), '/chat', null, terminalView, session, null);
     return calls;
   };
@@ -160,8 +160,8 @@ test('refusal codes map to plain sentences for a terminal agent, and a managed p
   assert.equal(text(managed(), 'terminal_changed'), runtime.refusalText('terminal_changed'), 'a managed payload keeps the managed sentence');
   assert.equal(text(terminal(), 'binding_not_ready'), runtime.refusalText('binding_not_ready'));
   assert.equal(text(terminal(), 'capture_disabled'), 'Chat unavailable.');
-  assert.equal(text(terminal(), 'something_new'), "Couldn't send. Try again");
-  assert.equal(text(managed(), 'terminal_offline', false), "Couldn't send. Try again");
+  assert.equal(text(terminal(), 'something_new'), 'That did not go through.');
+  assert.equal(text(managed(), 'terminal_offline', false), 'That did not go through.');
   // each one is a refusal (it stores nothing)
   const refusals = between('const GLOBAL_CHAT_REFUSALS = new Set', 'const GLOBAL_CHAT_REFUSAL_TEXT');
   const known = new Function(`${refusals}; return GLOBAL_CHAT_REFUSALS;`)();
@@ -183,7 +183,7 @@ test('menu commands are offered as finish-in-the-Terminal entries, and the Termi
   const offered = terminalView.catalog(list);
   assert.deepEqual(offered.map(item => item.where), ['chat', 'terminal', 'terminal']);
   assert.deepEqual(list.map(item => item.where), ['chat', 'unavailable', 'unavailable'], 'the catalog itself is not changed');
-  assert.equal(slashCommands.refusal(terminal(), offered[1], 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(offered[1], 'Ada'), null);
   const open = (text, session = terminal()) => {
     const calls = {opened: 0, told: []};
     const done = terminalView.finishInTerminal(slashCommands.command(offered, text), text, session, 'Ada', () => { calls.opened++; }, note => calls.told.push(note));

@@ -1,17 +1,22 @@
 .overseer { padding: 16px; overflow: auto; height: 100%; }
-.overseer nav { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
-.overseer button { cursor: pointer; }
-.overseer nav button[aria-pressed="true"] { font-weight: 700; }
+/* The segments are many and the pane is narrow: they wrap inside their frame. */
+.overseer .seg { display: flex; flex-wrap: wrap; width: fit-content; max-width: 100%; height: auto; }
+.overseer-tabs { margin-bottom: 16px; }
+.overseer-run { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 12px; }
+.overseer-more { display: flex; align-items: center; gap: 8px; }
 .overseer h2, .overseer h3 { margin: 16px 0 8px; }
 .overseer p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .overseer-list { display: grid; gap: 8px; }
-.overseer-item { text-align: left; padding: 10px; border: 1px solid var(--border, #ddd); border-radius: 6px; background: transparent; color: inherit; }
-.overseer-item { white-space: pre-wrap; overflow-wrap: anywhere; justify-content: flex-start; }
+.overseer-item { height: auto; min-height: 36px; padding: 10px; border: 1px solid var(--line-2); border-radius: var(--r-sm); color: inherit;
+  font-weight: 400; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; justify-content: flex-start; }
+button.overseer-item { width: 100%; }
 .overseer-item small { display: block; margin-top: 4px; }
-.overseer .overseer-content nav { margin: 8px 0 12px; }
+.overseer .overseer-content .seg { margin: 8px 0 12px; }
 .overseer details { margin: 10px 0; }
 .overseer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.overseer-notice { color: var(--muted, #777); }
+.overseer-notice { color: var(--fg-2); }
+/* Where a delta proposal's change lands: core, plugin or extension. */
+.overseer-target { display: inline-block; padding: 0 6px; border: 1px solid var(--line-2); border-radius: var(--r-full); font-size: var(--text-xs); color: var(--fg-2); }
 
 /* Testing mode OFF: one centered availability state in place of Overseer's
    chat and right-hand workspace. */
@@ -33,7 +38,7 @@
 }
 .overseer-coming-soon-hint { margin: 18px 0 0; color: var(--fg-3); font-size: 12px; }
 .overseer-coming-soon-error { margin: 14px 0 0; color: var(--danger); font-size: 12px; }
-.overseer-coming-soon-retry { height: 30px; margin-top: 10px; padding: 0 12px; font-size: 11px; }
+.overseer-coming-soon-retry { height: 30px; margin-top: 10px; padding: 0 12px; font-size: var(--text-xs); }
 @media (max-width: 800px) {
   .overseer-coming-soon { padding: 24px 16px; }
   .overseer-coming-soon-box { width: min(340px, 100%); transform: none; }

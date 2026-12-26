@@ -156,7 +156,7 @@ def _open_shared(path, *, write, create, mode=0o600):
                                      wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
     kernel32.CreateFileW.restype = wintypes.HANDLE
     import msvcrt
-    from .private_files import set_private
+    from .private_files_windows import set_private
     access = 0x80000000 | 0x40000000 if write else 0x80000000
     made = bool(create)
     while True:

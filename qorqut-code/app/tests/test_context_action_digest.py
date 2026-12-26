@@ -24,6 +24,7 @@ from qorqut_operations.contracts import DomainError, InvocationContext, Principa
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks import TaskOperations, TaskPorts
+from qorqut.composition import public_ids as host_public_ids
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
 
@@ -130,6 +131,10 @@ class DigestTests(unittest.TestCase):
         with self.db.read() as uow:
             return [dict(row) for row in uow.connection.execute(sql, parameters)]
 
+    def public(self, action_id):
+        """The Action's public id: the name the digest text refers to it by."""
+        return host_public_ids.names(self.db, [("record", action_id)])[action_id]
+
     def digest_inputs(self):
         return [{**row, "payload": json.loads(row["payload_json"])} for row in self.rows(
             "SELECT i.*, d.day, d.part, d.through_sequence FROM context_inputs i JOIN context_action_digests d ON d.input_id = i.id "
@@ -181,7 +186,8 @@ class DigestTests(unittest.TestCase):
         self.assertIn("(America/Puerto_Rico time)", content)
         self.assertIn("## Project: Website relaunch", content)
         self.assertIn("### Task: Publish pricing page\nTask excerpt: Three plans; Acme asked for an annual price.", content)
-        self.assertIn("- 09:30, Synthetic owner: Published the pricing page with three plans. (ref " + first["action"]["action_id"][:8], content)
+        self.assertIn("- 09:30, Synthetic owner: Published the pricing page with three plans. (ref "
+                      + self.public(first["action"]["action_id"]) + ")", content)
         self.assertIn("Related Context objects: node abcde (the pricing page).", content)
         self.assertIn("- 16:00, Synthetic owner: Sent the annual price to Dana Reed at Acme.", content)
         self.assertIn("## Global (no project)\n\n### Without a Task\n\n- 23:50, Synthetic owner: Renewed the example.test domain",
@@ -205,7 +211,7 @@ class DigestTests(unittest.TestCase):
                       'domain for two years.", did not happen as recorded.', content)
         self.assertIn("Booked the launch call with Acme.", content)
         self.assertLess(content.index("Booked the launch call"), content.index("## Corrections to earlier Actions"))
-        self.assertNotIn(second["action"]["action_id"][:8], content)
+        self.assertNotIn(self.public(second["action"]["action_id"]), content)
 
     def test_a_day_with_no_actions_or_only_an_action_withdrawn_the_same_day_creates_nothing(self):
         self.assertEqual([], self.run_at(self.local("2026-11-12", 3)))
@@ -263,7 +269,8 @@ class DigestTests(unittest.TestCase):
         self.assertEqual([1, 2, 3], [row["part"] for row in inputs])
         self.assertEqual("Action digest 2026-11-10, part 2 of 3", inputs[1]["payload"]["metadata"]["title"])
         joined = "".join(row["payload"]["content"] for row in inputs)
-        self.assertEqual(sorted(identity[:8] for identity in refs), sorted(re.findall(r"\(ref ([0-9a-f]{8})\)", joined)))
+        self.assertEqual(sorted(self.public(identity) for identity in refs),
+                         sorted(re.findall(r"\(ref ([23456789abcdefghjkmnpqrstuvwxyz]{5,6})\)", joined)))
         for row in inputs:
             # Every part repeats the headings its lines sit under.
             self.assertIn("## Project: Website relaunch", row["payload"]["content"])
@@ -295,7 +302,7 @@ class DigestTests(unittest.TestCase):
         inputs = self.digest_inputs()
         self.assertEqual([("2026-11-10", 1), ("2026-11-10", 2), ("2026-11-11", 1)], [(row["day"], row["part"]) for row in inputs])
         self.assertEqual("foundation/action-digests/2026-11-10-part-2.md", inputs[1]["payload"]["path"])
-        self.assertIn(late["action"]["action_id"][:8], inputs[1]["payload"]["content"])
+        self.assertIn(self.public(late["action"]["action_id"]), inputs[1]["payload"]["content"])
         joined = "".join(row["payload"]["content"] for row in inputs)
         for number in (1, 2, 3):
             self.assertEqual(1, joined.count(f"Sent quote {number} to Acme."))

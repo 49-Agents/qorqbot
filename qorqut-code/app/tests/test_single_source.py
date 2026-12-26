@@ -55,7 +55,7 @@ class Fixture(unittest.TestCase):
             for identity, kind, name in ((self.owner, 'human', 'Owner'), (self.lead, 'agent', 'Lead'), (self.worker, 'agent', 'Worker')):
                 uow.repository('principals').insert(dict(id=identity, kind=kind, display_name=name, active=1,
                                                          created_at=STAMP, updated_at=STAMP))
-            for identity, role in ((self.lead, 'ordubashy'), (self.worker, 'global-worker')):
+            for identity, role in ((self.lead, 'ordubashy'), (self.worker, 'learning-applier')):
                 uow.connection.execute('INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,'
                                        "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                                        (identity, identity, role, '/' + identity, profile(role), STAMP, STAMP))
@@ -85,7 +85,7 @@ class Fixture(unittest.TestCase):
         self.tasks.on_change = TaskClosure(self.attention, self.cards, reminders)
         RecordsHealth(clock=lambda: NOW).register(self.registry).bind(self.attention, self.cards)
         # Tables and the CRM; a table write queues the job that publishes its version, which never runs here.
-        programs = ProgramRegistry()
+        programs = self.programs = ProgramRegistry()
         programs.register(Program('tables.global-version', 1, schema({'version_id': UUID}, ('version_id',)), noop,
                                   scope_kinds=('global',)))
         programs.bind_authority(NS(worker_id=lambda kind, uow: self.lead, require_worker=noop))
@@ -94,7 +94,7 @@ class Fixture(unittest.TestCase):
         tables.bind_crm(CRMOperations(self.app, tables, self.tasks, items, clock=lambda: NOW).register(self.registry))
         self.app.signoffs = NS(sources=SignoffSources(NS(
             _context=lambda ctx, uow: ctx, _visibility=lambda ctx, uow: ('1=1', []), ports=NS(sources=object()),
-            app=NS(authorize=noop, registry=NS(get=lambda name: name)))))
+            app=NS(authorize=noop, registry=NS(get=lambda name: name)))), void_outdated_by=lambda plan, uow: ())
 
     # -- calls ----------------------------------------------------------------------------------------------------
 
@@ -177,6 +177,17 @@ class TaskTests(Fixture):
         # The owner decides for themself.
         self.ok(self.invoke(self.owner, 'tasks_create', {'title': 'Late step', 'parent_id': parent['id']}))
 
+    def test_a_passed_snooze_is_no_time_to_come_back_to(self):
+        task = self.task(self.worker, 'Wait for the supplier')
+        self.ok(self.update(self.worker, task, {'status': 'waiting', 'snoozed_until': LATER}))
+        self.ok(self.update(self.worker, task, {'status': 'working'}))
+        # The snooze has expired, and with it its one wake; the Task keeps the stamp.
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE tasks SET snoozed_until=? WHERE id=?', (STAMP, task['id']))
+        self.refused(self.update(self.worker, task, {'status': 'waiting'}), 'snoozed_until or due')
+        self.assertEqual(self.stored(task)['status'], 'working')
+        self.ok(self.update(self.worker, task, {'status': 'waiting', 'snoozed_until': LATER}))
+
     def test_the_coordinator_hears_when_a_worker_stops_and_a_new_worker_is_told(self):
         with self.db.read() as uow:
             heard = lambda actor, before, after, new=(): held_work(uow, {'id': 'task', 'fields_json': '{}'},
@@ -189,40 +200,28 @@ class TaskTests(Fixture):
 
 
 class BoardTests(Fixture):
-    def test_delegating_records_the_worker_lists_the_task_and_posts_the_brief(self):
-        task = self.task(self.lead, 'Research suppliers')
-        delegated = self.ok(self.invoke(self.lead, 'tasks_delegate', {'task_id': task['id'], 'worker_id': self.worker,
-                                                                      'brief': 'Three quotes by Friday.'}))['task']
-        self.assertEqual(list(delegated['worker_ids']), [self.worker])
-        self.assertIn('Three quotes by Friday.', [note['body'] for note in delegated['notes']])
-        self.assertEqual(self.board(self.worker), [task['id']])
-
-    def test_the_board_follows_the_tasks_workers(self):
-        task = self.task(self.lead, 'Draft the offer', worker_ids=[self.worker])
-        self.assertEqual(self.board(self.worker), [task['id']])
-        self.ok(self.update(self.lead, task, {'worker_ids': [self.lead]}))
-        self.assertEqual((self.board(self.worker), self.board(self.lead)), ([], [task['id']]))
-        self.assertEqual([row[0] for row in self.rows('SELECT event_type FROM attention_membership_events WHERE agent_id=? '
-                                                     'ORDER BY created_at,rowid', self.worker)], ['added', 'removed'])
-        # todo_add is the same write: it records the worker on the Task.
-        other = self.task(self.lead, 'Collect the invoices')
-        self.ok(self.invoke(self.lead, 'todo_add', {'agent_id': self.worker, 'task': self.ref(other)}))
-        self.assertEqual(self.stored(other)['workers'], [self.worker])
-
     def test_closing_with_a_result_cleans_up_everything_that_pointed_at_the_task(self):
         task = self.task(self.lead, 'Send the deck', worker_ids=[self.worker])
         card = self.card(task)
         with self.db.transaction() as uow:
+            # A reminder an agent set for an agent about the Task: its payload row and its message schedule (same id).
             uow.connection.execute(
-                'INSERT INTO reminders(id,creator_id,authority_principal_id,recipient_id,text,linked_item_json,state,created_at,'
-                "updated_at) VALUES('own',?,?,?,'Check',?,'scheduled',?,?)",
-                (self.worker, self.worker, self.worker, json.dumps(self.ref(task)), STAMP, STAMP))
+                'INSERT INTO reminders(id,creator_id,authority_principal_id,recipient_id,text,linked_item_json,created_at) '
+                "VALUES('own',?,?,?,'Check',?,?)", (self.worker, self.worker, self.worker, json.dumps(self.ref(task)), STAMP))
+            uow.connection.execute(
+                "INSERT INTO schedules(id,revision,scope,project_id,name,created_by,created_at,updated_by,updated_at,when_json,"
+                "occurrence_count,next_at,action_kind,action_ref_json,status) VALUES('own',1,'global',NULL,'Check',?,?,?,?,?,0,?,"
+                "'message',?,'active')", (self.worker, STAMP, self.worker, STAMP,
+                                           json.dumps({'kind': 'once', 'at': '2099-01-01T10:00:00.000000Z', 'timezone': 'UTC'}),
+                                           '2099-01-01T10:00:00.000000Z', json.dumps({'reminder_id': 'own', 'target': 'agent'})))
         done = self.ok(self.complete(self.worker, task, result='Sent to the client on Tuesday'))['task']
         self.assertEqual(done['status_line'], 'Sent to the client on Tuesday')
         self.assertIn('Sent to the client on Tuesday', [note['body'] for note in done['notes']])
         self.assertEqual(self.board(self.worker), [])
         self.assertEqual(self.rows('SELECT archived FROM focus_cards WHERE id=?', card), [(1,)])
-        self.assertEqual(self.rows("SELECT state FROM reminders WHERE id='own'"), [('cancelled',)])
+        # The schedule ended (the reminder reads as cancelled: no occurrence closed as dismissed) and no occurrence is left open.
+        self.assertEqual(self.rows("SELECT status,next_at FROM schedules WHERE id='own'"), [('ended', None)])
+        self.assertEqual(self.rows("SELECT current_occurrence_id FROM reminders WHERE id='own'"), [(None,)])
 
     def test_a_task_cards_text_is_the_tasks_status_line(self):
         task = self.task(self.lead, 'Sign the lease')

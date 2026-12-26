@@ -52,8 +52,10 @@ the current record; only a change to the same field refuses it.
 The host permits only its currently configured Ordubashy to edit the profile or
 its incident relationships, through `personal_set` or `context_edit`, rechecking
 queued edits before publication. Other agents relay facts through the existing inbox. The ordinary
-propagator can read the node and link notes to it, but hands profile changes to
-Ordubashy. Its per-input operational-intake reminder includes automatic personal
+propagator can read the node and link notes to it, and maintains the owner's relationships with
+people: an edge in either direction between the record and another node whose `basic_entity_type`
+includes `person`, before and after the change. It hands every other profile change to Ordubashy.
+Its per-input operational-intake reminder includes automatic personal
 fact capture, sources and dates, explicit corrections and unresolved contradictions.
 Capture remains an agent responsibility; the hook does not verify factual accuracy
 or prove that a fact was saved. No profile UI is included; the first-conversation interview is the host's
@@ -287,7 +289,7 @@ agent sessions start it.
 
 The library's default model is `gpt-6-astra`, effort `max`, standard service tier, with
 existing Codex authentication. (The Qorqbot host files with the client and model the
-owner chooses in Settings > Model/Provider, Automatic by default; see the host's
+owner chooses in Settings > Agents, Automatic by default; see the host's
 `shared_context/filing_client.py`.) Submit/retry accepts explicit `--model`,
 `--effort`, `--service-tier` (`default`, `priority`, or `ultrafast`), and `--codex`;
 there is no automatic provider/model fallback. Host installations can select the same
@@ -440,8 +442,9 @@ delivering it. Every publication requires an explicit note disposition.
 
 Focused tests use temporary repositories, injected model outputs and a synthetic
 app-server process. They do not call a model or touch live project data. Run
-the relevant named modules/cases, such as
-`python -m unittest tests.test_shared_actions`, rather than broad suites. Bounded real-model acceptance is separate; its private sources,
+the relevant focused files, such as
+`python3 qorqut-code/tools/run_tests.py --suite context -k test_driver_automatic_retry.py`,
+rather than broad suites (see [Running tests](../README.md#running-tests)). Bounded real-model acceptance is separate; its private sources,
 graph, receipts and observations stay outside this repository. Passing structural
 checks does not establish the factual accuracy of model interpretations.
 

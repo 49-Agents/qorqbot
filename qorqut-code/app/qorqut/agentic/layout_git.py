@@ -1,894 +1,700 @@
-"""Private, offline preparation and reference publication of a layout commit.
-
-Preparation creates unreferenced objects and private evidence; ref publication
-uses a guarded native Git transaction and publishes the live index. Activation is deferred.
-"""
-from __future__ import annotations
-
-import base64
+from contextlib import contextmanager
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import stat
 import struct
 import time
+from types import SimpleNamespace
 
-from qorqut_agentic.changes import normalize_attribution
-from qorqut_agentic.history import GitRunner, _GIT_OPTIONS
-from qorqut_agentic.store import Store
-from qorqut_operations.contracts import DomainError
-from qorqut import file_identity
-from qorqut.private_files import read_private_file, require_private_directory
+from qorqut import file_identity, native_paths, posix_files
+from qorqut.private_files import read_private_file
+from qorqut_agentic.history import _GIT_OPTIONS, GitRunner
 from qorqut_system import private_files, processes
 from qorqut_system.errors import PipeExchange
-from . import layout_files as files
-from .layout_inspection import validate_catalog
-from .layout_intent import _conflict, incomplete_intents
-from .support import canonical, digest
-from .upgrade import _unique, history_directory
 
-_LIMIT = files._LIMIT
-_AREAS = files._AREAS
-_OID = re.compile(r'[0-9a-f]{40}\Z')
-_KEYS = {'schema_version', 'phase', 'plan_digest', 'intent_sha256', 'relocation_sha256',
-         'attribution', 'root', 'gitdir', 'head_identity', 'parent', 'original_index_sha256',
-         'identity', 'timestamp', 'message', 'tree', 'commit', 'final_index', 'receipt_sha256'}
-_IDENTITY = {'name': 'Agentic Layout Migration', 'email': 'agentic-layout@localhost'}
+from . import layout_files as files
+from .layout_inspection import GIT_OPERATIONS
+from .layout_intent import _conflict, body_of, incomplete_intents, item_of, object_id, parse_sealed, read_held
+from .support import HEX, decoded, digest, is_count, is_hex
+
+_KEYS = {"schema_version", "phase", "plan_digest", "intent_sha256", "relocation_sha256", "attribution", "root", "gitdir",
+         "head_identity", "parent", "original_index_sha256", "identity", "timestamp", "message", "tree", "commit", "final_index",
+         "receipt_sha256"}
+_LIMIT, _AREAS, _OID = files._LIMIT, files._AREAS, HEX[40]
+_IDENTITY = {"name": "Agentic Layout Migration", "email": "agentic-layout@localhost"}
+_PHASES = ("preparing", "prepared", "ref_publishing", "ref_published", "index_publishing", "git_published")
+_OWNED = ("device", "inode", "mode", "size", "mtime_ns")
+_FILTERS = ["config", "--local", "--includes", "--name-only", "--null", "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$"]
+_PLAIN = {"GIT_NO_REPLACE_OBJECTS": "1"}
+_INDEX_BYTES = 96 * 1024 * 1024
+_KIND, _FOREIGN = "git-layout", "Another or unknown layout journal exists"
 
 
 def _authored_path(path):
-    return path.split('/', 1)[0] in _AREAS
+    return path.split("/", 1)[0] in _AREAS
 
 
 def _index_entries(raw):
-    """Parse supported SHA-1 index forms, refusing features we cannot preserve.
-
-    Index v2/v3 regular stage-zero entries and the disposable TREE cache are
-    supported. Extended flags, sparse/split indexes and other extensions refuse.
-    Unrelated assume-unchanged bits are retained and checked explicitly.
-    """
+    """``{path: (mode, object id, assume-unchanged)}`` of a version 2 or 3 index with plain entries and no extension but TREE."""
     try:
-        if len(raw) < 32 or len(raw) > files._LIMIT or raw[:4] != b'DIRC':
-            raise ValueError('header')
-        if hashlib.sha1(raw[:-20]).digest() != raw[-20:]:
-            raise ValueError('checksum')
-        version, count = struct.unpack_from('>II', raw, 4)
-        if version not in (2, 3) or count > 300000:
-            raise ValueError('version or count')
+        end = len(raw) - 20
+        if not 12 <= end <= _LIMIT - 20 or hashlib.sha1(raw[:end]).digest() != raw[end:]:
+            raise ValueError("size or checksum")
+        magic, version, count = struct.unpack_from(">4sII", raw)
+        if magic != b"DIRC" or version not in (2, 3) or count > 300000:
+            raise ValueError("header")
         offset, result = 12, {}
         for _ in range(count):
-            start = offset
-            if start + 62 > len(raw) - 20:
-                raise ValueError('truncated entry')
-            mode = struct.unpack_from('>I', raw, start + 24)[0]
-            oid = raw[start + 40:start + 60].hex()
-            flags = struct.unpack_from('>H', raw, start + 60)[0]
-            if flags & 0x7000:
-                raise ValueError('unmerged or extended entry')
-            end = raw.index(b'\0', start + 62, len(raw) - 20)
-            name = raw[start + 62:end].decode('utf-8')
-            if not name or name in result or (flags & 0xfff) != min(len(raw[start + 62:end]), 0xfff):
-                raise ValueError('invalid entry path')
-            result[name] = (mode, oid, bool(flags & 0x8000))
-            offset = start + ((end + 1 - start + 7) & ~7)
-            if offset > len(raw) - 20 or any(raw[end + 1:offset]):
-                raise ValueError('invalid padding')
-        while offset < len(raw) - 20:
-            if offset + 8 > len(raw) - 20:
-                raise ValueError('truncated extension')
-            sig, length = struct.unpack_from('>4sI', raw, offset)
-            offset += 8
-            if sig != b'TREE' or offset + length > len(raw) - 20:
-                raise ValueError('unsupported index extension')
-            offset += length
-        if offset != len(raw) - 20:
-            raise ValueError('invalid index length')
+            if offset + 62 > end:
+                raise ValueError("truncated entry")
+            mode, oid, flags = struct.unpack_from(">24xI12x20sH", raw, offset)
+            stop = raw.index(b"\0", offset + 62, end)
+            name = raw[offset + 62:stop]
+            path = name.decode("utf-8")
+            # The flags hold assume-valid (8000), extended (4000), the stage (3000) and the length of the name.
+            if flags & 0x7000 or not path or path in result or flags & 0xFFF != min(len(name), 0xFFF):
+                raise ValueError("unmerged, extended or invalid entry")
+            result[path] = mode, oid.hex(), bool(flags & 0x8000)
+            offset += (62 + len(name) + 8) & ~7
+            if offset > end or any(raw[stop:offset]):
+                raise ValueError("invalid padding")
+        while offset < end:
+            signature, length = struct.unpack_from(">4sI", raw[:end], offset)
+            offset += 8 + length
+            if signature != b"TREE" or offset > end:
+                raise ValueError("unsupported index extension")
         return result
-    except (ValueError, UnicodeError, struct.error) as exc:
-        raise _conflict('Unsupported or invalid Git index feature') from exc
+    except (ValueError, struct.error) as exc:
+        raise _conflict("Unsupported or invalid Git index feature") from exc
 
 
 def _git_mode(mode):
-    """Match Git's regular-file mode conversion while retaining disk modes."""
     return 0o100755 if mode & 0o100 else 0o100644
 
 
 def _index_delta(before, final, authored):
-    unrelated = {p: v for p, v in before.items() if not _authored_path(p)}
-    if unrelated != {p: v for p, v in final.items() if not _authored_path(p)}:
-        raise _conflict('Unrelated staged entries or flags changed')
-    expected = {p: (_git_mode(mode),
-                    hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body).hexdigest(), False)
-                for p, (body, mode) in authored.items()}
-    if {p: v for p, v in final.items() if _authored_path(p)} != expected:
-        raise _conflict('Prepared authored index does not match final files')
+    unrelated, projected = ({path: entry for path, entry in entries.items() if not _authored_path(path)} for entries in (before, final))
+    if unrelated != projected:
+        raise _conflict("Unrelated staged entries or flags changed")
+    if {path: entry for path, entry in final.items() if path not in projected} != {
+            path: (_git_mode(mode), object_id(body), False) for path, (body, mode) in authored.items()}:
+        raise _conflict("Prepared authored index does not match final files")
+
+
+def is_publication(value):
+    """Whether this is the record of an index replacement, apart from the values of its numbers."""
+    return (isinstance(value, dict) and set(value) == {"original", "replacement"} and all(isinstance(row, dict) for row in value.values())
+            and set(value["original"]) == {*_OWNED, "ctime_ns"} and set(value["replacement"]) == {*_OWNED, "sha256"})
+
+
+def has_counts(publication):
+    return all(map(is_count, (*publication["original"].values(), *_owned(publication["replacement"]).values())))
+
+
+def _owned(identity):
+    return {key: identity[key] for key in _OWNED}
+
+
+def _message(plan):
+    return f"Agentic layout migration\n\nAgentic-layout-plan: {plan['plan_digest']}\n"
 
 
 def _read_journal(path):
     raw = read_private_file(path, max_bytes=_LIMIT)
     try:
-        j = json.loads(raw, object_pairs_hook=_unique)
-        if (not isinstance(j, dict) or j.get('phase') not in ('preparing', 'prepared', 'ref_publishing', 'ref_published', 'index_publishing', 'git_published')
-                or set(j) != (_KEYS | ({'index_publication'} if j.get('phase') in ('index_publishing', 'git_published') else set()))
-                or j['schema_version'] != 1 or raw != canonical(j) + b'\n'
-                or j['receipt_sha256'] != digest({k: v for k, v in j.items() if k != 'receipt_sha256'})
-                or j['identity'] != _IDENTITY or type(j['timestamp']) is not int or j['timestamp'] < 0
-                or not isinstance(j['plan_digest'], str) or not re.fullmatch(r'[0-9a-f]{64}', j['plan_digest'])
-                or j['message'] != 'Agentic layout migration\n\nAgentic-layout-plan: ' + j['plan_digest'] + '\n'
-                or not isinstance(j['parent'], str) or not _OID.fullmatch(j['parent'])):
-            raise ValueError('invalid journal')
-        if j['phase'] == 'preparing':
-            if any(j[k] is not None for k in ('tree', 'commit', 'final_index')):
-                raise ValueError('invalid preparing state')
-        else:
-            if not all(isinstance(j[k], str) and _OID.fullmatch(j[k]) for k in ('tree', 'commit')):
-                raise ValueError('invalid object identity')
-            item = j['final_index']
-            if not isinstance(item, dict) or set(item) != {'sha256', 'content_base64'}:
-                raise ValueError('invalid final index')
-            raw_index = base64.b64decode(item['content_base64'], validate=True)
-            if digest(raw_index) != item['sha256']:
-                raise ValueError('invalid index digest')
-            _index_entries(raw_index)
-        if j['phase'] in ('index_publishing', 'git_published'):
-            publication = j['index_publication']
-            if not isinstance(publication, dict) or set(publication) != {'original', 'replacement'}:
-                raise ValueError('invalid index publication')
-            original, replacement = publication['original'], publication['replacement']
-            if (not isinstance(original, dict) or set(original) != {'device', 'inode', 'mode', 'size', 'mtime_ns', 'ctime_ns'}
-                    or not isinstance(replacement, dict) or set(replacement) != {'device', 'inode', 'mode', 'size', 'mtime_ns', 'sha256'}
-                    or any(type(original[k]) is not int or original[k] < 0 for k in original)
-                    or any(type(replacement[k]) is not int or replacement[k] < 0 for k in ('device', 'inode', 'mode', 'size', 'mtime_ns'))
-                    or original['mode'] > 0o777 or replacement['mode'] != original['mode']
-                    or original['size'] > 96 * 1024 * 1024 or replacement['size'] > 96 * 1024 * 1024
-                    or replacement['size'] != len(raw_index) or replacement['sha256'] != digest(raw_index)):
-                raise ValueError('invalid index identity')
-        return j
+        value = parse_sealed(raw)
+        phase = _PHASES.index(value["phase"])
+        if (set(value) != _KEYS | ({"index_publication"} if phase >= 4 else set()) or value["schema_version"] != 1
+                or value["identity"] != _IDENTITY or not is_count(value["timestamp"]) or not is_hex(value["plan_digest"])
+                or value["message"] != _message(value) or not is_hex(value["parent"], 40)):
+            raise ValueError("invalid journal")
+        made = [value[key] for key in ("tree", "commit", "final_index")]
+        if phase == 0:
+            if made != [None] * 3:
+                raise ValueError("invalid preparing state")
+            return value
+        if not is_hex(made[0], 40) or not is_hex(made[1], 40) or set(made[2]) != {"sha256", "content_base64"}:
+            raise ValueError("invalid object identity")
+        index = body_of(made[2])
+        if digest(index) != made[2]["sha256"]:
+            raise ValueError("invalid index digest")
+        _index_entries(index)
+        if phase >= 4:
+            publication = value["index_publication"]
+            if not is_publication(publication) or not has_counts(publication):
+                raise ValueError("invalid index publication")
+            original, replacement = publication["original"], publication["replacement"]
+            if (original["mode"] > 0o777 or replacement["mode"] != original["mode"] or max(original["size"], len(index)) > _INDEX_BYTES
+                    or (replacement["size"], replacement["sha256"]) != (len(index), digest(index))):
+                raise ValueError("invalid index identity")
+        return value
     except (ValueError, TypeError, KeyError) as exc:
-        raise _conflict('Invalid Git layout preparation journal') from exc
+        raise _conflict("Invalid Git layout preparation journal") from exc
 
 
 def _runner(root, home):
-    from qorqut.native_paths import executable
-    return GitRunner(executable('git'), root, home)
+    return GitRunner(native_paths.executable("git"), root, home)
+
+
+def _probe(git, arguments):
+    return git.run(arguments, check=False, env=_PLAIN, timeout=30)
 
 
 def _reject_filters(git):
-    # T11's inspection invokes status. Refuse local filter drivers before that
-    # inspection so it cannot execute a configured clean/process command.
-    result = git.run(['config', '--local', '--includes', '--name-only', '--null',
-                      '--get-regexp', r'^filter\..*\.(clean|smudge|process|required)$'],
-                     check=False, env={'GIT_NO_REPLACE_OBJECTS': '1'}, timeout=30)
+    """Must come before any command that could run a configured filter, such as ``status``."""
+    result = _probe(git, _FILTERS)
     if result.returncode not in (0, 1) or result.stdout:
-        raise _conflict('Configured Git filter drivers are unsupported during preparation')
+        raise _conflict("Configured Git filter drivers are unsupported during preparation")
 
 
 def _run(git, args, *, index=None, data=None, env=None):
-    extra = {'GIT_NO_REPLACE_OBJECTS': '1'}
-    if index is not None:
-        extra['GIT_INDEX_FILE'] = str(index)
-    extra.update(env or {})
-    result = git.run(['-c', 'core.splitIndex=false', '-c', 'index.sparse=false', *args],
-                     input=data, env=extra, timeout=30).stdout
-    if len(result) > files._LIMIT:
-        raise _conflict('Git output exceeds preparation bound')
-    return result
+    settings = {**_PLAIN, **({} if index is None else {"GIT_INDEX_FILE": str(index)}), **(env or {})}
+    output = git.run(["-c", "core.splitIndex=false", "-c", "index.sparse=false", *args], input=data, env=settings, timeout=30).stdout
+    if len(output) > _LIMIT:
+        raise _conflict("Git output exceeds preparation bound")
+    return output
+
+
+def _text(git, *args, **options):
+    return _run(git, list(args), **options).strip().decode("ascii")
+
+
+def parse_records(raw):
+    """``(path, header fields)`` of each record of a NUL-separated listing."""
+    for record in filter(None, raw.split(b"\0")):
+        header, path = record.split(b"\t", 1)
+        yield path.decode("utf-8"), header.split(b" ")
+
+
+def tree_records(git, revision, *options):
+    """``(path, (mode, object id, kind))`` of each entry of the whole tree."""
+    for path, (mode, kind, oid) in parse_records(_run(git, ["ls-tree", "-r", *options, "-z", "--full-tree", revision])):
+        yield path, (int(mode, 8), oid.decode("ascii"), kind)
+
+
+def stage(git, index, removed, written, refusal="Git blob identity mismatch"):
+    """Take ``removed`` paths out of the index file, then add ``written``, ``{path: (bytes, mode)}``."""
+    lines = [b"0 " + b"0" * 40 + b"\t" + path.encode() + b"\0" for path in sorted(removed)]
+    for path, (body, mode) in sorted(written.items()):
+        oid = _text(git, "hash-object", "-w", "--stdin", data=body)
+        if oid != object_id(body):
+            raise _conflict(refusal)
+        lines.append(f"{_git_mode(mode):o} {oid}\t{path}\0".encode())
+    if lines:
+        _run(git, ["update-index", "-z", "--index-info"], index=index, data=b"".join(lines))
+
+
+def commit_body(tree, parent, fixed):
+    """The commit object; ``fixed`` holds identity, timestamp and message."""
+    who = f"{fixed['identity']['name']} <{fixed['identity']['email']}> {fixed['timestamp']} +0000"
+    return f"tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n{fixed['message']}".encode()
+
+
+def commit_tree(git, tree, parent, fixed):
+    env = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (
+        ("NAME", fixed["identity"]["name"]), ("EMAIL", fixed["identity"]["email"]), ("DATE", f"@{fixed['timestamp']} +0000"))}
+    return _text(git, "commit-tree", tree, "-p", parent, data=fixed["message"].encode(), env=env)
 
 
 def _replace_entries(git, index, original, authored):
-    records = []
-    for path in sorted(p for p in original if _authored_path(p)):
-        records.append(b'0 ' + b'0' * 40 + b'\t' + path.encode() + b'\0')
-    for path, (body, mode) in sorted(authored.items()):
-        oid = _run(git, ['hash-object', '-w', '--stdin'], data=body).strip().decode('ascii')
-        expected = hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body).hexdigest()
-        if oid != expected:
-            raise _conflict('Git blob identity mismatch')
-        gitmode = format(_git_mode(mode), 'o').encode('ascii')
-        records.append(gitmode + b' ' + oid.encode() + b'\t' + path.encode() + b'\0')
-    if records:
-        _run(git, ['update-index', '-z', '--index-info'], index=index, data=b''.join(records))
+    """Make ``authored`` the only authored entries of the index file, whose present paths are ``original``."""
+    stage(git, index, filter(_authored_path, original), authored)
 
 
 def _unrelated_index_view(git, index):
-    view = {}
-    raw = _run(git, ['ls-files', '--stage', '-v', '-z'], index=index)
-    for record in filter(None, raw.split(b'\0')):
-        header, path = record.split(b'\t', 1)
-        name = path.decode('utf-8')
-        if not _authored_path(name):
-            view[name] = header
-    return view
+    return {path: header for path, header in parse_records(_run(git, ["ls-files", "--stage", "-v", "-z"], index=index))
+            if not _authored_path(path)}
 
 
 def _make_candidates(git, directory, intent, journal, authored):
-    raw = base64.b64decode(intent['index']['content_base64'], validate=True)
+    """``(tree, commit, final index bytes)``, made beside the live repository state."""
+    raw = body_of(intent["index"])
     original = _index_entries(raw)
-    with private_files.temporary_folder(folder=directory, prefix='.git-layout-') as temporary:
-        temp = Path(temporary)
-        tree_index = temp / 'tree-index'
-        live_index = temp / 'live-index'
-        _run(git, ['read-tree', journal['parent']], index=tree_index)
-        head_entries = _index_entries(tree_index.read_bytes())
-        _replace_entries(git, tree_index, head_entries, authored)
-        tree = _run(git, ['write-tree'], index=tree_index).strip().decode('ascii')
+    with private_files.temporary_folder(folder=directory, prefix=".git-layout-") as temporary:
+        tree_index, live_index = Path(temporary) / "tree-index", Path(temporary) / "live-index"
+        _run(git, ["read-tree", journal["parent"]], index=tree_index)
+        _replace_entries(git, tree_index, _index_entries(tree_index.read_bytes()), authored)
+        tree = _text(git, "write-tree", index=tree_index)
         live_index.write_bytes(raw)
-        old_view = _unrelated_index_view(git, live_index)
+        view = _unrelated_index_view(git, live_index)
         _replace_entries(git, live_index, original, authored)
-        if _unrelated_index_view(git, live_index) != old_view:
-            raise _conflict('Unrelated Git index view changed')
-        final_raw = live_index.read_bytes()
-        _index_delta(original, _index_entries(final_raw), authored)
-        env = {'GIT_AUTHOR_NAME': _IDENTITY['name'], 'GIT_AUTHOR_EMAIL': _IDENTITY['email'],
-               'GIT_COMMITTER_NAME': _IDENTITY['name'], 'GIT_COMMITTER_EMAIL': _IDENTITY['email'],
-               'GIT_AUTHOR_DATE': f"@{journal['timestamp']} +0000",
-               'GIT_COMMITTER_DATE': f"@{journal['timestamp']} +0000"}
-        commit = _run(git, ['commit-tree', tree, '-p', journal['parent']],
-                      data=journal['message'].encode(), env=env).strip().decode('ascii')
-        if not _OID.fullmatch(tree) or not _OID.fullmatch(commit):
-            raise _conflict('Invalid candidate Git object identity')
-        return tree, commit, final_raw
+        if _unrelated_index_view(git, live_index) != view:
+            raise _conflict("Unrelated Git index view changed")
+        final = live_index.read_bytes()
+        _index_delta(original, _index_entries(final), authored)
+        commit = commit_tree(git, tree, journal["parent"], journal)
+        if not is_hex(tree, 40) or not is_hex(commit, 40):
+            raise _conflict("Invalid candidate Git object identity")
+        return tree, commit, final
 
 
 def _verify_candidate(git, journal, intent, authored):
-    expected = (f"tree {journal['tree']}\nparent {journal['parent']}\n"
-                f"author {_IDENTITY['name']} <{_IDENTITY['email']}> {journal['timestamp']} +0000\n"
-                f"committer {_IDENTITY['name']} <{_IDENTITY['email']}> {journal['timestamp']} +0000\n\n"
-                + journal['message']).encode()
-    if _run(git, ['cat-file', 'commit', journal['commit']]) != expected:
-        raise _conflict('Candidate commit changed')
-    raw = _run(git, ['ls-tree', '-r', '-z', '--full-tree', journal['tree']])
-    tree_entries = {}
-    for record in filter(None, raw.split(b'\0')):
-        header, path = record.split(b'\t', 1)
-        mode, kind, oid = header.split(b' ')
-        tree_entries[path.decode('utf-8')] = (int(mode, 8), oid.decode(), kind)
-    # Compare the complete candidate against HEAD with only authored entries replaced.
-    parent_raw = _run(git, ['ls-tree', '-r', '-z', '--full-tree', journal['parent']])
-    parent_entries = {}
-    for record in filter(None, parent_raw.split(b'\0')):
-        header, path = record.split(b'\t', 1)
-        mode, kind, oid = header.split(b' ')
-        parent_entries[path.decode('utf-8')] = (int(mode, 8), oid.decode(), kind)
-    expected_tree = {p: v for p, v in parent_entries.items() if not _authored_path(p)}
-    for p, (body, mode) in authored.items():
-        expected_tree[p] = (_git_mode(mode),
-                            hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body).hexdigest(), b'blob')
-    if tree_entries != expected_tree:
-        raise _conflict('Candidate tree differs from expected content')
-    # Indexes cannot represent empty trees. Refuse if read-tree would silently
-    # remove any unrelated tree, including an empty directory object.
-    def unrelated_trees(revision):
-        trees = {}
-        listing = _run(git, ['ls-tree', '-r', '-t', '-z', '--full-tree', revision])
-        for record in filter(None, listing.split(b'\0')):
-            header, path = record.split(b'\t', 1)
-            mode, kind, oid = header.split(b' ')
-            name = path.decode('utf-8')
-            if kind == b'tree' and not _authored_path(name):
-                trees[name] = (mode, oid)
-        return trees
-    if unrelated_trees(journal['tree']) != unrelated_trees(journal['parent']):
-        raise _conflict('Candidate would change unrelated tree objects')
-    original = _index_entries(base64.b64decode(intent['index']['content_base64'], validate=True))
-    final = _index_entries(base64.b64decode(journal['final_index']['content_base64'], validate=True))
-    _index_delta(original, final, authored)
+    """The commit replaces exactly the authored entries of its parent, and the final index those of the original index."""
+    tree, parent = journal["tree"], journal["parent"]
+    if _run(git, ["cat-file", "commit", journal["commit"]]) != commit_body(tree, parent, journal):
+        raise _conflict("Candidate commit changed")
+    expected = {path: entry for path, entry in tree_records(git, parent) if not _authored_path(path)}
+    expected.update({path: (_git_mode(mode), object_id(body), b"blob") for path, (body, mode) in authored.items()})
+    if dict(tree_records(git, tree)) != expected:
+        raise _conflict("Candidate tree differs from expected content")
+    # An index has no empty trees, so read-tree could have dropped one.
+    before, after = ({path: entry for path, entry in tree_records(git, revision, "-t") if entry[2] == b"tree" and not _authored_path(path)}
+                     for revision in (parent, tree))
+    if before != after:
+        raise _conflict("Candidate would change unrelated tree objects")
+    _index_delta(_index_entries(body_of(intent["index"])), _index_entries(body_of(journal["final_index"])), authored)
+
+
+def _fixed(plan, intent, relocation):
+    return {"schema_version": 1, "plan_digest": plan["plan_digest"], "intent_sha256": intent["receipt_sha256"],
+            "relocation_sha256": relocation["receipt_sha256"], "attribution": intent["attribution"], "root": relocation["root"],
+            "gitdir": relocation["gitdir"], "head_identity": relocation["head_identity"], "parent": intent["head"],
+            "original_index_sha256": intent["index"]["sha256"], "identity": _IDENTITY, "message": _message(plan)}
+
+
+def matches(journal, plan, intent, relocation):
+    return all(journal[key] == value for key, value in _fixed(plan, intent, relocation).items())
+
+
+@contextmanager
+def _relocated(paths, plan, attribution, message, *others):
+    """The stage's evidence after a completed relocation, with the open root, under the exclusive lock."""
+    with files.prepared(paths, plan, attribution) as (intent, directory):
+        path = files.journal_path(directory, plan, "relocation", message, *others)
+        relocation, originals, targets = files.completed(path, plan, intent)
+        rootfd = files._open_root(paths.agentic_root)
+        try:
+            yield SimpleNamespace(
+                paths=paths, plan=plan, intent=intent, directory=directory, relocation=relocation, relocation_path=path, rootfd=rootfd,
+                tree=(paths, rootfd, relocation, originals, targets), git=_runner(paths.agentic_root, directory))
+        finally:
+            rootfd.close()
+
+
+def _write_checked(path, journal, message):
+    files._journal_write(path, journal)
+    if _read_journal(path) != journal:
+        raise _conflict(message)
 
 
 def prepare(paths, plan, *, attribution):
-    """Prepare one immutable candidate without publishing Git or runtime state."""
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str)
-            or not re.fullmatch(r'[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']):
-        raise DomainError('invalid_plan', 'A complete prepared layout plan is required')
-    files._safe_ancestors(paths.agentic_runtime)
-    files._safe_ancestors(paths.agentic_root)
-    with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
-        intents = incomplete_intents(paths)
-        if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-            raise _conflict('Matching prepared intent and attribution required')
-        intent = intents[0]
-        directory = require_private_directory(history_directory(paths))
-        relocation_path = directory / ('relocation-' + plan['plan_digest'] + '.json')
-        if any(item.name.startswith('relocation-') and item != relocation_path for item in directory.iterdir()):
-            raise _conflict('Another or unknown relocation journal exists')
-        relocation = files._journal_read(relocation_path)
-        originals, targets, effects = files._derive(plan, intent, relocation['initial_dirs'])
-        if (relocation['phase'] != 'files_published' or relocation['plan_digest'] != plan['plan_digest']
-                or relocation['intent_sha256'] != intent['receipt_sha256'] or relocation['attribution'] != attribution
-                or relocation['effects'] != effects
-                or set(relocation['created_dirs']) != {e['path'] for e in effects if e['kind'] == 'mkdir'}):
-            raise _conflict('Matching completed relocation required')
-        rootfd = files._open_root(paths.agentic_root)
-        try:
-            git = _runner(paths.agentic_root, directory)
-            def facts():
-                _reject_filters(git)
-                if incomplete_intents(paths) != [intent] or files._journal_read(relocation_path) != relocation:
-                    raise _conflict('Prepared intent or relocation receipt changed')
-                files._facts(paths, plan, relocation, rootfd)
-                actual = files._verify_tree(paths, rootfd, relocation, originals, targets)
-                if validate_catalog({p: b for p, (b, _) in actual.items()}):
-                    raise _conflict('Published catalogue invalid')
-                return actual
-            authored = facts()
-            _index_entries(base64.b64decode(intent['index']['content_base64'], validate=True))
-            path = directory / ('git-layout-' + plan['plan_digest'] + '.json')
-            for item in directory.iterdir():
-                if item.name.startswith('git-layout-') and item != path:
-                    raise _conflict('Another or unknown Git layout journal exists')
-            fixed = {'schema_version': 1, 'plan_digest': plan['plan_digest'],
-                     'intent_sha256': intent['receipt_sha256'], 'relocation_sha256': relocation['receipt_sha256'],
-                     'attribution': attribution, 'root': relocation['root'], 'gitdir': relocation['gitdir'],
-                     'head_identity': relocation['head_identity'], 'parent': intent['head'],
-                     'original_index_sha256': intent['index']['sha256'], 'identity': _IDENTITY,
-                     'message': 'Agentic layout migration\n\nAgentic-layout-plan: ' + plan['plan_digest'] + '\n'}
-            if os.path.lexists(path):
-                journal = _read_journal(path)
-                if any(journal[k] != v for k, v in fixed.items()):
-                    raise _conflict('Git preparation journal does not match intent')
-            else:
-                journal = {**fixed, 'phase': 'preparing', 'timestamp': int(time.time()),
-                           'tree': None, 'commit': None, 'final_index': None}
-                files._journal_write(path, journal)
-            if journal['phase'] not in ('preparing', 'prepared'):
-                raise _conflict('Git reference publication already started')
-            worked = journal['phase'] != 'prepared'
-            if worked:
-                preparing = dict(journal)
-                tree, commit, raw_index = _make_candidates(git, directory, intent, journal, authored)
-                journal.update(phase='prepared', tree=tree, commit=commit,
-                               final_index={'sha256': digest(raw_index), 'content_base64': base64.b64encode(raw_index).decode('ascii')})
-                _verify_candidate(git, journal, intent, authored)
-                facts()
-                if _read_journal(path) != preparing:
-                    raise _conflict('Git preparation journal changed')
-                files._journal_write(path, journal)
-                if _read_journal(path) != journal:
-                    raise _conflict('Git preparation receipt changed')
-            else:
-                _verify_candidate(git, journal, intent, authored)
-                facts()
-            return {'phase': 'prepared', 'plan_digest': plan['plan_digest'], 'parent': journal['parent'],
-                    'commit': journal['commit'], 'tree': journal['tree'],
-                    'index_sha256': journal['final_index']['sha256'], 'worked': worked}
-        finally:
-            rootfd.close()
+    """Make the unreferenced candidate commit and final index and record them; nothing is published."""
+    with _relocated(paths, plan, attribution, "Another or unknown relocation journal exists") as held:
+        git, intent, relocation = held.git, held.intent, held.relocation
+
+        def facts():
+            _reject_filters(git)
+            if incomplete_intents(paths) != [intent] or files._journal_read(held.relocation_path) != relocation:
+                raise _conflict("Prepared intent or relocation receipt changed")
+            files._facts(paths, plan, relocation, held.rootfd)
+            return files.published_tree(*held.tree)
+
+        authored = facts()
+        _index_entries(body_of(intent["index"]))
+        path = files.journal_path(held.directory, plan, _KIND, "Another or unknown Git layout journal exists")
+        if os.path.lexists(path):
+            journal = _read_journal(path)
+            if not matches(journal, plan, intent, relocation):
+                raise _conflict("Git preparation journal does not match intent")
+        else:
+            journal = {**_fixed(plan, intent, relocation), "phase": "preparing", "timestamp": int(time.time()), "tree": None,
+                       "commit": None, "final_index": None}
+            files._journal_write(path, journal)
+        if journal["phase"] not in ("preparing", "prepared"):
+            raise _conflict("Git reference publication already started")
+        worked, before = journal["phase"] == "preparing", dict(journal)
+        if worked:
+            tree, commit, index = _make_candidates(git, held.directory, intent, journal, authored)
+            journal.update(phase="prepared", tree=tree, commit=commit, final_index=item_of(index))
+        _verify_candidate(git, journal, intent, authored)
+        facts()
+        if worked:
+            if _read_journal(path) != before:
+                raise _conflict("Git preparation journal changed")
+            _write_checked(path, journal, "Git preparation receipt changed")
+        return {"phase": "prepared", "plan_digest": plan["plan_digest"], "parent": journal["parent"], "commit": journal["commit"],
+                "tree": journal["tree"], "index_sha256": journal["final_index"]["sha256"], "worked": worked}
 
 
 def _destination(git, journal):
+    """The branch that the recorded HEAD names, or ``HEAD`` when it is detached."""
     try:
-        raw = base64.b64decode(journal['head_identity'], validate=True)
-        if raw == (journal['parent'] + '\n').encode('ascii'):
-            return 'HEAD'
-        if not raw.startswith(b'ref: refs/heads/') or not raw.endswith(b'\n') or raw.count(b'\n') != 1:
-            raise ValueError('unsupported HEAD')
+        raw = decoded(journal["head_identity"])
+        if raw == f"{journal['parent']}\n".encode("ascii"):
+            return "HEAD"
+        if not raw.startswith(b"ref: refs/heads/") or not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+            raise ValueError("unsupported HEAD")
         ref = os.fsdecode(raw[5:-1])
-        checked = git.run(['check-ref-format', ref], check=False, env={'GIT_NO_REPLACE_OBJECTS': '1'}, timeout=30)
-        if checked.returncode != 0 or not ref.startswith('refs/heads/'):
-            raise ValueError('invalid branch')
+        if _probe(git, ["check-ref-format", ref]).returncode:
+            raise ValueError("invalid branch")
         return ref
-    except (ValueError, UnicodeError) as exc:
-        raise _conflict('Unsupported recorded Git HEAD destination') from exc
+    except ValueError as exc:
+        raise _conflict("Unsupported recorded Git HEAD destination") from exc
 
 
 def _head_state(git, rootfd, journal, destination):
-    gitdir, encoded = files._head_identity(rootfd)
-    if not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev):
-        raise _conflict('Git directory identity changed')
-    raw = base64.b64decode(encoded, validate=True)
-    if destination == 'HEAD':
-        if raw not in ((journal['parent'] + '\n').encode(), (journal['commit'] + '\n').encode()):
-            raise _conflict('Detached HEAD changed')
+    """``original`` or ``candidate``: the commit that HEAD, still in its recorded form, now resolves to."""
+    gitdir, encoded_head = files._head_identity(rootfd)
+    if not file_identity.matches(journal["gitdir"], gitdir, private_files.stat_folder(rootfd).st_dev):
+        raise _conflict("Git directory identity changed")
+    states = {journal["parent"]: "original", journal["commit"]: "candidate"}
+    if destination == "HEAD":
+        head = decoded(encoded_head)
+        if head not in [f"{oid}\n".encode() for oid in states]:
+            raise _conflict("Detached HEAD changed")
     else:
-        if encoded != journal['head_identity']:
-            raise _conflict('Git HEAD destination changed')
-        resolved = git.run(['symbolic-ref', '--no-recurse', 'HEAD'], check=False,
-                           env={'GIT_NO_REPLACE_OBJECTS': '1'}, timeout=30)
-        nested = git.run(['symbolic-ref', '-q', '--no-recurse', destination], check=False,
-                         env={'GIT_NO_REPLACE_OBJECTS': '1'}, timeout=30)
-        if resolved.returncode or resolved.stdout != os.fsencode(destination) + b'\n' or nested.returncode != 1:
-            raise _conflict('Git branch destination is not direct')
-    oid = _run(git, ['rev-parse', '--verify', '--end-of-options', destination]).strip().decode('ascii')
-    head = _run(git, ['rev-parse', '--verify', 'HEAD']).strip().decode('ascii')
-    if oid != head or oid not in (journal['parent'], journal['commit']):
-        raise _conflict('Git reference changed')
-    if destination == 'HEAD' and raw != (oid + '\n').encode():
-        raise _conflict('Detached HEAD identity changed')
-    return 'original' if oid == journal['parent'] else 'candidate'
+        if encoded_head != journal["head_identity"]:
+            raise _conflict("Git HEAD destination changed")
+        resolved = _probe(git, ["symbolic-ref", "--no-recurse", "HEAD"])
+        nested = _probe(git, ["symbolic-ref", "-q", "--no-recurse", destination])
+        if resolved.returncode or resolved.stdout != os.fsencode(destination) + b"\n" or nested.returncode != 1:
+            raise _conflict("Git branch destination is not direct")
+    oid = _text(git, "rev-parse", "--verify", "--end-of-options", destination)
+    if oid != _text(git, "rev-parse", "--verify", "HEAD") or oid not in states:
+        raise _conflict("Git reference changed")
+    if destination == "HEAD" and head != f"{oid}\n".encode():
+        raise _conflict("Detached HEAD identity changed")
+    return "original" if oid == journal["parent"] else "candidate"
 
 
 def _check_operation_locks(root, destination, *, transaction=False, owned_index=None):
-    """Reject Git operations except this transaction's known native ref locks."""
-    gitdir = Path(root) / '.git'
-    allowed = {'HEAD.lock'}
-    if destination != 'HEAD':
-        allowed.add(destination + '.lock')
-    seen = set()
-    for name in ('index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock', 'shallow.lock',
-                 'ORIG_HEAD.lock', 'FETCH_HEAD.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
-                 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'):
-        if os.path.lexists(gitdir / name):
-            if name == 'index.lock' and owned_index is not None:
-                info = private_files.stat_folder(gitdir / name)
-                if (stat.S_ISREG(info.st_mode) and file_identity.matches(
-                        owned_index, _stable_index_identity(info), private_files.stat_folder(gitdir).st_dev)):
-                    continue
-            if not transaction or name not in allowed or not stat.S_ISREG(private_files.stat_folder(gitdir / name).st_mode):
-                raise _conflict('Unfinished Git operation: .git/' + name)
-            seen.add(name)
-    refs = gitdir / 'refs'
-    if refs.is_symlink():
-        raise _conflict('Unsafe Git refs directory')
+    """Refuse every unfinished Git operation.
+
+    ``transaction`` requires exactly the locks of this update's reference transaction, ``owned_index`` allows the
+    index.lock with that identity."""
+    gitdir, seen = Path(root) / ".git", set()
+    allowed = {"HEAD.lock", *(() if destination == "HEAD" else (destination + ".lock",))} if transaction else set()
+
+    def found(name, info):
+        if name not in allowed or not stat.S_ISREG(info.st_mode):
+            raise _conflict("Unfinished Git operation: .git/" + name)
+        seen.add(name)
+
     def inaccessible(_error):
-        raise _conflict('Cannot inspect Git refs')
-    for directory, subdirs, names in os.walk(refs, followlinks=False, onerror=inaccessible):
-        if any((Path(directory) / name).is_symlink() for name in subdirs):
-            raise _conflict('Unsafe Git refs directory')
-        for name in names:
-            path = Path(directory) / name
-            if not stat.S_ISREG(private_files.stat_folder(path).st_mode):
-                raise _conflict('Unsafe Git ref')
-            if name.endswith('.lock'):
-                relative = str(path.relative_to(gitdir))
-                if not transaction or relative not in allowed or not stat.S_ISREG(private_files.stat_folder(path).st_mode):
-                    raise _conflict('Unfinished Git operation: .git/' + relative)
-                seen.add(relative)
-    if transaction and seen != allowed:
-        raise _conflict('Expected native Git transaction locks are missing')
+        raise _conflict("Cannot inspect Git refs")
+
+    for name in GIT_OPERATIONS:
+        if os.path.lexists(gitdir / name):
+            info = private_files.stat_folder(gitdir / name)
+            if not (name == "index.lock" and owned_index is not None and stat.S_ISREG(info.st_mode)
+                    and file_identity.matches(owned_index, _stable_index_identity(info), private_files.stat_folder(gitdir).st_dev)):
+                found(name, info)
+    refs = gitdir / "refs"
+    if refs.is_symlink():
+        raise _conflict("Unsafe Git refs directory")
+    for parent, folders, names in os.walk(refs, onerror=inaccessible):
+        if any((Path(parent) / name).is_symlink() for name in folders):
+            raise _conflict("Unsafe Git refs directory")
+        for path in (Path(parent) / name for name in names):
+            info = private_files.stat_folder(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise _conflict("Unsafe Git ref")
+            if path.name.endswith(".lock"):
+                found(str(path.relative_to(gitdir)), info)
+    if seen != allowed:
+        raise _conflict("Expected native Git transaction locks are missing")
 
 
-_TRANSACTION_ERRORS = {'timeout': 'Git reference transaction timed out',
-                       'bound': 'Git reference transaction output exceeds bound',
-                       'ended': 'Git reference transaction ended before acknowledgement',
-                       'acknowledgement': 'Unexpected Git reference transaction acknowledgement',
-                       'dirty': 'Git reference transaction did not finish cleanly'}
+_TRANSACTION_ERRORS = {"timeout": "Git reference transaction timed out", "bound": "Git reference transaction output exceeds bound",
+             "ended": "Git reference transaction ended before acknowledgement",
+             "acknowledgement": "Unexpected Git reference transaction acknowledgement",
+             "dirty": "Git reference transaction did not finish cleanly"}
 
 
 def _transaction(git, parent, candidate, guard, *, timeout=30):
-    """Bounded native update-ref transaction. Never remove Git's lock files.
-
-    The conversation with the program belongs to the system layer: this says what is sent and which answer is
-    expected, the layer bounds the exchange and refuses it in one of the ways listed above."""
-    env = git.env({'GIT_NO_REPLACE_OBJECTS': '1'})
-    command = [git.executable, '-C', git.root, *_GIT_OPTIONS, '-c', 'core.splitIndex=false',
-               '-c', 'index.sparse=false', 'update-ref', '--stdin']
-    deadline = time.monotonic() + timeout
-    talk = processes.converse(command, env=env, timeout=timeout)
-    commit_sent = False
+    """Move HEAD's reference in one Git transaction; ``guard`` runs while Git holds its locks, which are never removed here."""
+    deadline, committing = time.monotonic() + timeout, False
+    exchange = processes.converse(
+        [git.executable, "-C", git.root, *_GIT_OPTIONS, "-c", "core.splitIndex=false", "-c", "index.sparse=false", "update-ref", "--stdin"],
+        env=git.env(_PLAIN), timeout=timeout)
     try:
-        talk.send(b'start\nupdate HEAD ' + candidate.encode() + b' ' + parent.encode() + b'\nprepare\n')
-        talk.expect(b'start: ok')
-        talk.expect(b'prepare: ok')
+        exchange.send(f"start\nupdate HEAD {candidate} {parent}\nprepare\n".encode())
+        for answer in (b"start: ok", b"prepare: ok"):
+            exchange.expect(answer)
         guard()
         if time.monotonic() >= deadline:
-            raise _conflict('Git reference transaction timed out before commit')
-        talk.send(b'commit\n')
-        commit_sent = True
-        talk.expect(b'commit: ok')
-        talk.finish()
-    except BaseException as error:
-        if not commit_sent:
-            talk.abort(b'abort\n')
-        if isinstance(error, PipeExchange):
-            raise _conflict(_TRANSACTION_ERRORS[error.reason]) from None
+            raise _conflict("Git reference transaction timed out before commit")
+        exchange.send(b"commit\n")
+        committing = True
+        exchange.expect(b"commit: ok")
+        exchange.finish()
+    except BaseException as exc:
+        if not committing:
+            exchange.abort(b"abort\n")
+        if isinstance(exc, PipeExchange):
+            raise _conflict(_TRANSACTION_ERRORS[exc.reason]) from None
         raise
     finally:
-        talk.close()
+        exchange.close()
+
+
+@contextmanager
+def _publishing(paths, plan, attribution, phases, message):
+    """``_relocated`` with the Git journal, which must be in one of ``phases``, and its destination."""
+    with _relocated(paths, plan, attribution, _FOREIGN, _KIND) as held:
+        held.path = held.directory / f"{_KIND}-{plan['plan_digest']}.json"
+        held.journal = _read_journal(held.path)
+        if held.journal["phase"] not in phases or not matches(held.journal, plan, held.intent, held.relocation):
+            raise _conflict(message)
+        held.destination = _destination(held.git, held.journal)
+        yield held
+
+
+def _check_receipts(held):
+    if (incomplete_intents(held.paths) != [held.intent] or files._journal_read(held.relocation_path) != held.relocation
+            or _read_journal(held.path) != held.journal):
+        raise _conflict("Private layout receipts changed")
+
+
+def _published(held, phase, **details):
+    journal = held.journal
+    return {"phase": phase, "plan_digest": held.plan["plan_digest"], "destination": held.destination, "parent": journal["parent"],
+            "commit": journal["commit"], "tree": journal["tree"], "original_index_sha256": journal["original_index_sha256"],
+            "final_index_sha256": journal["final_index"]["sha256"], "runtime_binding_activated": False, **details}
 
 
 def publish_ref(paths, plan, *, attribution):
-    """Publish a prepared candidate ref; leave the live index and runtime intact."""
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str)
-            or not re.fullmatch(r'[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']):
-        raise DomainError('invalid_plan', 'A complete prepared layout plan is required')
-    files._safe_ancestors(paths.agentic_runtime)
-    files._safe_ancestors(paths.agentic_root)
-    with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
-        intents = incomplete_intents(paths)
-        if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-            raise _conflict('Matching prepared intent and attribution required')
-        intent = intents[0]
-        directory = require_private_directory(history_directory(paths))
-        relocation_path = directory / ('relocation-' + plan['plan_digest'] + '.json')
-        path = directory / ('git-layout-' + plan['plan_digest'] + '.json')
-        for item in directory.iterdir():
-            if (item.name.startswith('relocation-') and item != relocation_path
-                    or item.name.startswith('git-layout-') and item != path):
-                raise _conflict('Another or unknown layout journal exists')
-        relocation = files._journal_read(relocation_path)
-        originals, targets, effects = files._derive(plan, intent, relocation['initial_dirs'])
-        if (relocation['phase'] != 'files_published' or relocation['plan_digest'] != plan['plan_digest']
-                or relocation['intent_sha256'] != intent['receipt_sha256'] or relocation['attribution'] != attribution
-                or relocation['effects'] != effects
-                or set(relocation['created_dirs']) != {e['path'] for e in effects if e['kind'] == 'mkdir'}):
-            raise _conflict('Matching completed relocation required')
-        journal = _read_journal(path)
-        fixed = {'schema_version': 1, 'plan_digest': plan['plan_digest'],
-                 'intent_sha256': intent['receipt_sha256'], 'relocation_sha256': relocation['receipt_sha256'],
-                 'attribution': attribution, 'root': relocation['root'], 'gitdir': relocation['gitdir'],
-                 'head_identity': relocation['head_identity'], 'parent': intent['head'],
-                 'original_index_sha256': intent['index']['sha256'], 'identity': _IDENTITY,
-                 'message': 'Agentic layout migration\n\nAgentic-layout-plan: ' + plan['plan_digest'] + '\n'}
-        if journal['phase'] not in ('prepared', 'ref_publishing', 'ref_published') or any(
-                journal[k] != v for k, v in fixed.items()):
-            raise _conflict('Matching prepared Git journal required')
-        git = _runner(paths.agentic_root, directory)
-        destination = _destination(git, journal)
-        rootfd = files._open_root(paths.agentic_root)
-        try:
-            def facts(*, transaction=False):
-                _reject_filters(git)
-                _check_operation_locks(paths.agentic_root, destination, transaction=transaction)
-                if (incomplete_intents(paths) != [intent] or files._journal_read(relocation_path) != relocation
-                        or _read_journal(path) != journal):
-                    raise _conflict('Private layout receipts changed')
-                files._environment_facts(paths, plan, relocation, rootfd)
-                if files._read_index(paths.agentic_root, intent['index']['sha256']) != base64.b64decode(
-                        intent['index']['content_base64'], validate=True):
-                    raise _conflict('Original Git index changed')
-                state = _head_state(git, rootfd, journal, destination)
-                actual = files._verify_tree(paths, rootfd, relocation, originals, targets)
-                if validate_catalog({p: b for p, (b, _) in actual.items()}):
-                    raise _conflict('Published catalogue invalid')
-                return state, actual
+    """Move the reference to the candidate; the live index stays the original."""
+    with _publishing(paths, plan, attribution, ("prepared", "ref_publishing", "ref_published"),
+                     "Matching prepared Git journal required") as held:
+        git, journal, intent = held.git, held.journal, held.intent
+
+        def facts(*, transaction=False):
+            _reject_filters(git)
+            _check_operation_locks(paths.agentic_root, held.destination, transaction=transaction)
+            _check_receipts(held)
+            files._environment_facts(paths, plan, held.relocation, held.rootfd)
+            if files._read_index(paths.agentic_root, intent["index"]["sha256"]) != body_of(intent["index"]):
+                raise _conflict("Original Git index changed")
+            state = _head_state(git, held.rootfd, journal, held.destination)
+            return state, files.published_tree(*held.tree)
+
+        def guard():
+            if facts(transaction=True)[0] != "original":
+                raise _conflict("Git reference changed before commit")
+
+        def record(phase):
+            journal["phase"] = phase
+            _write_checked(held.path, journal, "Git publication receipt changed")
+
+        state, authored = facts()
+        _verify_candidate(git, journal, intent, authored)
+        if (journal["phase"], state) in (("prepared", "candidate"), ("ref_published", "original")):
+            raise _conflict("Git reference does not match publication phase")
+        worked = journal["phase"] != "ref_published"
+        if journal["phase"] == "prepared":
+            record("ref_publishing")
+        if worked:
+            if state == "original":
+                _transaction(git, journal["parent"], journal["commit"], guard)
             state, authored = facts()
+            if state != "candidate":
+                raise _conflict("Candidate reference was not published")
             _verify_candidate(git, journal, intent, authored)
-            if (journal['phase'] == 'prepared' and state != 'original'
-                    or journal['phase'] == 'ref_published' and state != 'candidate'):
-                raise _conflict('Git reference does not match publication phase')
-            worked = journal['phase'] != 'ref_published'
-            if journal['phase'] == 'prepared':
-                journal['phase'] = 'ref_publishing'
-                files._journal_write(path, journal)
-                if _read_journal(path) != journal:
-                    raise _conflict('Git publication receipt changed')
-            if journal['phase'] == 'ref_publishing':
-                if state == 'original':
-                    def guard():
-                        guarded, _ = facts(transaction=True)
-                        if guarded != 'original':
-                            raise _conflict('Git reference changed before commit')
-                    _transaction(git, journal['parent'], journal['commit'], guard)
-                post, authored = facts()
-                if post != 'candidate':
-                    raise _conflict('Candidate reference was not published')
-                _verify_candidate(git, journal, intent, authored)
-                journal['phase'] = 'ref_published'
-                files._journal_write(path, journal)
-                if _read_journal(path) != journal:
-                    raise _conflict('Git publication receipt changed')
-                final_state, _ = facts()
-                if final_state != 'candidate':
-                    raise _conflict('Published Git reference changed')
-            else:
-                final_state, _ = facts()
-                if final_state != 'candidate':
-                    raise _conflict('Published Git reference changed')
-            return {'phase': 'ref_published', 'plan_digest': plan['plan_digest'], 'destination': destination,
-                    'parent': journal['parent'], 'commit': journal['commit'], 'tree': journal['tree'],
-                    'original_index_sha256': journal['original_index_sha256'],
-                    'final_index_sha256': journal['final_index']['sha256'], 'active_index': 'original',
-                    'runtime_binding_activated': False, 'worked': worked}
-        finally:
-            rootfd.close()
+            record("ref_published")
+        if facts()[0] != "candidate":
+            raise _conflict("Published Git reference changed")
+        return _published(held, "ref_published", active_index="original", worked=worked)
 
 
 def _stable_index_identity(info):
-    return {'device': info.st_dev, 'inode': info.st_ino, 'mode': private_files.mode_of(info, mask=0o7777),
-            'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+    """The identity that a rename keeps; it changes ``ctime_ns``."""
+    return {**files._identity(info), "size": info.st_size, "mtime_ns": info.st_mtime_ns}
 
 
 def _original_index_identity(info):
-    return {**_stable_index_identity(info), 'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns}
+    return {**_stable_index_identity(info), "ctime_ns": info.st_ctime_ns}
 
 
 def _read_index_at(gitfd, name):
-    """Read a bounded regular named index using a retained no-follow handle."""
-    fd = private_files.open_read(gitfd, name, nonblock=True)
-    try:
-        before = os.fstat(fd)
-        if (not stat.S_ISREG(before.st_mode) or private_files.mode_of(before, mask=0o7777) & ~0o777
-                or before.st_size > 96 * 1024 * 1024):
-            raise _conflict('Unsafe or oversized Git index file')
-        chunks, size = [], 0
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > 96 * 1024 * 1024:
-                raise _conflict('Git index exceeds capture bound')
-            chunks.append(chunk)
-        after = os.fstat(fd)
-        named = private_files.stat_entry(gitfd, name)
-        if (_original_index_identity(before) != _original_index_identity(after)
-                or _original_index_identity(after) != _original_index_identity(named)
-                or not stat.S_ISREG(named.st_mode) or size != before.st_size):
-            raise _conflict('Git index changed during inspection')
-        return fd, _original_index_identity(after), b''.join(chunks)
-    except BaseException:
-        os.close(fd)
-        raise
+    """``(open descriptor, identity, bytes)``."""
+    descriptor, info, raw = read_held(gitfd, name, "Unsafe or oversized Git index file", "Git index exceeds capture bound",
+                                      "Git index changed during inspection", limit=_INDEX_BYTES, mode=0o777)
+    return descriptor, _original_index_identity(info), raw
 
 
-def _verify_open_index(gitfd, name, heldfd, expected, identity, *, original=False):
-    fd, seen, data = _read_index_at(gitfd, name)
-    try:
-        held = os.fstat(heldfd)
-        current = _original_index_identity(held) if original else _stable_index_identity(held)
-        named = seen if original else {k: seen[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = private_files.stat_folder(gitfd).st_dev
-        if (not file_identity.matches(identity, current, volume) or not file_identity.matches(identity, named, volume)
-                or data != expected):
-            raise _conflict('Git index identity or contents changed: ' + name)
-    finally:
-        os.close(fd)
+def _verify_open_index(gitfd, name, held, expected, identity):
+    """The held file is still the one at ``name``, with the ``expected`` bytes and the recorded ``identity``."""
+    descriptor, named, raw = _read_index_at(gitfd, name)
+    os.close(descriptor)
+    volume, current = private_files.stat_folder(gitfd).st_dev, _original_index_identity(os.fstat(held))
+    if raw != expected or not all(file_identity.matches(identity, {key: found[key] for key in identity}, volume) for found in (current, named)):
+        raise _conflict("Git index identity or contents changed: " + name)
 
 
 def _index_state(gitfd, journal, original, final):
-    indexfd, identity, raw = _read_index_at(gitfd, 'index')
-    lockfd = None
+    """``(state, identity of the index, descriptor of the owned lock or None)``; the caller closes the descriptor.
+
+    ``original`` and ``final`` name the index that is live, ``locked`` the original with the recorded index.lock."""
+    descriptor, identity, raw = _read_index_at(gitfd, "index")
+    os.close(descriptor)
     try:
-        try:
-            lockfd, lock_identity, lock_raw = _read_index_at(gitfd, 'index.lock')
-        except FileNotFoundError:
-            lock_identity, lock_raw = None, None
-        if journal['phase'] == 'ref_published':
-            if raw != original or lockfd is not None:
-                raise _conflict('Original index or index lock changed')
-            return 'original', identity, None
-        evidence = journal['index_publication']
-        owned = {k: evidence['replacement'][k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        index_stable = {k: identity[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = private_files.stat_folder(gitfd).st_dev
-        if file_identity.matches(evidence['original'], identity, volume) and raw == original:
-            if lockfd is None:
-                return 'original', identity, None
-            if (not file_identity.matches(owned, {k: lock_identity[k] for k in owned}, volume) or lock_raw != final
-                    or digest(lock_raw) != evidence['replacement']['sha256']):
-                raise _conflict('Index lock is not the recorded owned candidate')
-            retained = lockfd
-            lockfd = None
-            return 'locked', identity, retained
-        if (file_identity.matches(owned, index_stable, volume) and raw == final and digest(raw) == evidence['replacement']['sha256']
-                and lockfd is None):
-            return 'final', identity, None
-        raise _conflict('Unexpected index or index-lock state')
+        lock, lock_identity, lock_raw = _read_index_at(gitfd, "index.lock")
+    except FileNotFoundError:
+        lock = None
+    try:
+        if journal["phase"] == "ref_published":
+            if raw != original or lock is not None:
+                raise _conflict("Original index or index lock changed")
+            return "original", identity, None
+        publication, volume = journal["index_publication"], private_files.stat_folder(gitfd).st_dev
+        owned, sha = _owned(publication["replacement"]), publication["replacement"]["sha256"]
+        if raw == original and file_identity.matches(publication["original"], identity, volume):
+            if lock is None:
+                return "original", identity, None
+            if lock_raw != final or digest(lock_raw) != sha or not file_identity.matches(owned, _owned(lock_identity), volume):
+                raise _conflict("Index lock is not the recorded owned candidate")
+            held, lock = lock, None
+            return "locked", identity, held
+        if lock is None and raw == final and digest(raw) == sha and file_identity.matches(owned, _owned(identity), volume):
+            return "final", identity, None
+        raise _conflict("Unexpected index or index-lock state")
     finally:
-        os.close(indexfd)
-        if lockfd is not None:
-            os.close(lockfd)
+        if lock is not None:
+            os.close(lock)
 
 
 def _link_index(gitfd, pending):
-    from qorqut import posix_files
-    posix_files.publish(pending, gitfd, 'index.lock')
+    posix_files.publish(pending, gitfd, "index.lock")
 
 
 def _replace_index(gitfd):
-    private_files.rename_entry(gitfd, 'index.lock', 'index')
+    private_files.rename_entry(gitfd, "index.lock", "index")
+
+
+def _lock_index(gitfd, path, journal, identity, final, check):
+    """Record the finished replacement, then publish it as index.lock; gives its descriptor."""
+    pending, held = posix_files.anonymous_file(gitfd, read=True), None
+    try:
+        files.write_all(pending.fd, final)
+        private_files.set_private(pending.fd, mode=identity["mode"])
+        private_files.sync_folder(pending.fd)
+        replacement = {**_stable_index_identity(os.fstat(pending.fd)), "sha256": digest(final)}
+        original = identity if journal["phase"] == "ref_published" else journal["index_publication"]["original"]
+        journal.update(phase="index_publishing", index_publication={"original": original, "replacement": replacement})
+        files._journal_write(path, journal)
+        check(None, expected="original")
+        _link_index(gitfd, pending)
+        private_files.sync_folder(gitfd)
+        held = pending.fd
+        return held
+    finally:
+        if held is None:
+            posix_files.discard(pending)
+
+
+def _swap_index(gitfd, journal, held, original, final):
+    recorded = journal["index_publication"]
+    owned, volume = _owned(recorded["replacement"]), private_files.stat_folder(gitfd).st_dev
+    live, identity, raw = _read_index_at(gitfd, "index")
+    try:
+        if raw != original or not file_identity.matches(recorded["original"], identity, volume):
+            raise _conflict("Original index changed before replacement")
+        _verify_open_index(gitfd, "index.lock", held, final, owned)
+        _verify_open_index(gitfd, "index", live, original, recorded["original"])
+        _verify_open_index(gitfd, "index.lock", held, final, owned)
+        _replace_index(gitfd)
+    finally:
+        os.close(live)
+
+
+def _check_phase(journal, state):
+    if journal["phase"] == "git_published" and state != "final":
+        raise _conflict("Completed Git index publication changed")
+    if journal["phase"] == "ref_published" and state != "original":
+        raise _conflict("Original Git index required")
 
 
 def _index_effect(gitfd, path, journal, original, final, check):
-    """Finish one recorded index publication; ``check`` verifies outer facts."""
-    state, original_identity, lockfd = _index_state(gitfd, journal, original, final)
+    """Replace the live index by ``final`` from any recorded state; False when that was already complete.
+
+    ``check(descriptor of the held lock or None, expected=state)`` verifies everything around the index."""
+    state, identity, held = _index_state(gitfd, journal, original, final)
     try:
-        if journal['phase'] == 'git_published':
-            if state != 'final':
-                raise _conflict('Completed Git index publication changed')
-            check(None, expected='final')
+        _check_phase(journal, state)
+        if journal["phase"] == "git_published":
+            check(None, expected="final")
             return False
-        if journal['phase'] == 'ref_published' and state != 'original':
-            raise _conflict('Original Git index required')
-        if state == 'final':
-            check(None, expected='final')
+        if state != "locked":
+            check(None, expected=state)
+        if state == "original":
+            held = _lock_index(gitfd, path, journal, identity, final, check)
+        private_files.sync_folder(gitfd)
+        if state != "final":
+            check(held, expected="locked")
+            _swap_index(gitfd, journal, held, original, final)
             private_files.sync_folder(gitfd)
-        else:
-            if state == 'original':
-                check(None, expected='original')
-                from qorqut import posix_files
-                pending = posix_files.anonymous_file(gitfd, read=True)
-                fd = pending.fd
-                try:
-                    view = memoryview(final)
-                    while view:
-                        count = os.write(fd, view)
-                        if count <= 0:
-                            raise OSError('short anonymous index write')
-                        view = view[count:]
-                    private_files.set_private(fd, mode=original_identity['mode'])
-                    private_files.sync_folder(fd)
-                    replacement = {**_stable_index_identity(os.fstat(fd)), 'sha256': digest(final)}
-                    if journal['phase'] == 'ref_published':
-                        journal['index_publication'] = {'original': original_identity, 'replacement': replacement}
-                    else:
-                        journal['index_publication']['replacement'] = replacement
-                    journal['phase'] = 'index_publishing'
-                    files._journal_write(path, journal)
-                    check(None, expected='original')
-                    _link_index(gitfd, pending)
-                    private_files.sync_folder(gitfd)
-                    lockfd = fd
-                    fd = None
-                finally:
-                    if fd is not None:
-                        posix_files.discard(pending)
-            private_files.sync_folder(gitfd)
-            check(lockfd, expected='locked')
-            oldfd, oldidentity, oldraw = _read_index_at(gitfd, 'index')
-            try:
-                expected_original = journal['index_publication']['original']
-                expected_owned = {k: journal['index_publication']['replacement'][k]
-                                  for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-                if not file_identity.matches(expected_original, oldidentity, private_files.stat_folder(gitfd).st_dev) or oldraw != original:
-                    raise _conflict('Original index changed before replacement')
-                _verify_open_index(gitfd, 'index.lock', lockfd, final, expected_owned)
-                _verify_open_index(gitfd, 'index', oldfd, original, expected_original, original=True)
-                _verify_open_index(gitfd, 'index.lock', lockfd, final, expected_owned)
-                _replace_index(gitfd)
-            finally:
-                os.close(oldfd)
-            private_files.sync_folder(gitfd)
-            check(None, expected='final')
-        journal['phase'] = 'git_published'
+            check(None, expected="final")
+        journal["phase"] = "git_published"
         files._journal_write(path, journal)
-        check(None, expected='final')
+        check(None, expected="final")
         return True
     finally:
-        if lockfd is not None:
-            os.close(lockfd)
+        if held is not None:
+            os.close(held)
 
 
 def publish_index(paths, plan, *, attribution):
-    """Atomically install the recorded final index after ref publication."""
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str)
-            or not re.fullmatch(r'[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']):
-        raise DomainError('invalid_plan', 'A complete prepared layout plan is required')
-    files._safe_ancestors(paths.agentic_runtime)
-    files._safe_ancestors(paths.agentic_root)
-    with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
-        intents = incomplete_intents(paths)
-        if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-            raise _conflict('Matching prepared intent and attribution required')
-        intent = intents[0]
-        directory = require_private_directory(history_directory(paths))
-        relocation_path = directory / ('relocation-' + plan['plan_digest'] + '.json')
-        path = directory / ('git-layout-' + plan['plan_digest'] + '.json')
-        for item in directory.iterdir():
-            if (item.name.startswith('relocation-') and item != relocation_path
-                    or item.name.startswith('git-layout-') and item != path):
-                raise _conflict('Another or unknown layout journal exists')
-        relocation = files._journal_read(relocation_path)
-        originals, targets, effects = files._derive(plan, intent, relocation['initial_dirs'])
-        if (relocation['phase'] != 'files_published' or relocation['plan_digest'] != plan['plan_digest']
-                or relocation['intent_sha256'] != intent['receipt_sha256'] or relocation['attribution'] != attribution
-                or relocation['effects'] != effects
-                or set(relocation['created_dirs']) != {e['path'] for e in effects if e['kind'] == 'mkdir'}):
-            raise _conflict('Matching completed relocation required')
-        journal = _read_journal(path)
-        fixed = {'schema_version': 1, 'plan_digest': plan['plan_digest'],
-                 'intent_sha256': intent['receipt_sha256'], 'relocation_sha256': relocation['receipt_sha256'],
-                 'attribution': attribution, 'root': relocation['root'], 'gitdir': relocation['gitdir'],
-                 'head_identity': relocation['head_identity'], 'parent': intent['head'],
-                 'original_index_sha256': intent['index']['sha256'], 'identity': _IDENTITY,
-                 'message': 'Agentic layout migration\n\nAgentic-layout-plan: ' + plan['plan_digest'] + '\n'}
-        if journal['phase'] not in ('ref_published', 'index_publishing', 'git_published') or any(
-                journal[k] != v for k, v in fixed.items()):
-            raise _conflict('Matching published Git reference required')
-        original = base64.b64decode(intent['index']['content_base64'], validate=True)
-        final = base64.b64decode(journal['final_index']['content_base64'], validate=True)
-        if journal['phase'] in ('index_publishing', 'git_published') and journal['index_publication']['original']['size'] != len(original):
-            raise _conflict('Recorded original index size changed')
-        git = _runner(paths.agentic_root, directory)
-        destination = _destination(git, journal)
-        rootfd = files._open_root(paths.agentic_root)
-        try:
-            gitfd = private_files.open_child_folder(rootfd, '.git')
+    """Replace the live index by the recorded one after the reference moved."""
+    with _publishing(paths, plan, attribution, _PHASES[3:], "Matching published Git reference required") as held:
+        git, journal, intent, rootfd = held.git, held.journal, held.intent, held.rootfd
+        original, final = body_of(intent["index"]), body_of(journal["final_index"])
+        if "index_publication" in journal and journal["index_publication"]["original"]["size"] != len(original):
+            raise _conflict("Recorded original index size changed")
+        gitfd = private_files.open_child_folder(rootfd, ".git")
+
+        def check(lock, *, expected):
+            _reject_filters(git)
+            state, _, inspected = _index_state(gitfd, journal, original, final)
             try:
-                def check(held_lock, *, expected):
-                    _reject_filters(git)
-                    state, _, inspected_lock = _index_state(gitfd, journal, original, final)
-                    try:
-                        if state != expected or (held_lock is None) != (inspected_lock is None):
-                            raise _conflict('Git index publication state changed')
-                        owned = None
-                        if held_lock is not None:
-                            owned = {k: journal['index_publication']['replacement'][k]
-                                     for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-                            _verify_open_index(gitfd, 'index.lock', held_lock, final, owned)
-                        _check_operation_locks(paths.agentic_root, destination, owned_index=owned)
-                        if (incomplete_intents(paths) != [intent] or files._journal_read(relocation_path) != relocation
-                                or _read_journal(path) != journal):
-                            raise _conflict('Private layout receipts changed')
-                        if not file_identity.matches(relocation['gitdir'], files._identity(private_files.stat_folder(gitfd)), private_files.stat_folder(rootfd).st_dev):
-                            raise _conflict('Git directory identity changed')
-                        files._environment_facts(paths, plan, relocation, rootfd)
-                        if _head_state(git, rootfd, journal, destination) != 'candidate':
-                            raise _conflict('Published Git reference changed')
-                        actual = files._verify_tree(paths, rootfd, relocation, originals, targets)
-                        if validate_catalog({p: b for p, (b, _) in actual.items()}):
-                            raise _conflict('Published catalogue invalid')
-                        return actual
-                    finally:
-                        if inspected_lock is not None:
-                            os.close(inspected_lock)
-                initial, _, initial_lock = _index_state(gitfd, journal, original, final)
-                try:
-                    if journal['phase'] == 'ref_published' and initial != 'original':
-                        raise _conflict('Original Git index required')
-                    if journal['phase'] == 'git_published' and initial != 'final':
-                        raise _conflict('Completed Git index publication changed')
-                    authored = check(initial_lock, expected=initial)
-                    _verify_candidate(git, journal, intent, authored)
-                finally:
-                    if initial_lock is not None:
-                        os.close(initial_lock)
-                worked = _index_effect(gitfd, path, journal, original, final, check)
-                return {'phase': 'git_published', 'plan_digest': plan['plan_digest'], 'destination': destination,
-                        'parent': journal['parent'], 'commit': journal['commit'], 'tree': journal['tree'],
-                        'original_index_sha256': journal['original_index_sha256'],
-                        'final_index_sha256': journal['final_index']['sha256'],
-                        'index_publication': journal['index_publication'], 'active_index': 'final',
-                        'runtime_binding_activated': False, 'worked': worked}
+                if state != expected or (lock is None) != (inspected is None):
+                    raise _conflict("Git index publication state changed")
+                owned = None
+                if lock is not None:
+                    owned = _owned(journal["index_publication"]["replacement"])
+                    _verify_open_index(gitfd, "index.lock", lock, final, owned)
+                _check_operation_locks(paths.agentic_root, held.destination, owned_index=owned)
+                _check_receipts(held)
+                identity = files._identity(private_files.stat_folder(gitfd))
+                if not file_identity.matches(held.relocation["gitdir"], identity, private_files.stat_folder(rootfd).st_dev):
+                    raise _conflict("Git directory identity changed")
+                files._environment_facts(paths, plan, held.relocation, rootfd)
+                if _head_state(git, rootfd, journal, held.destination) != "candidate":
+                    raise _conflict("Published Git reference changed")
+                return files.published_tree(*held.tree)
             finally:
-                gitfd.close()
+                if inspected is not None:
+                    os.close(inspected)
+
+        try:
+            state, _, lock = _index_state(gitfd, journal, original, final)
+            try:
+                _check_phase(journal, state)
+                _verify_candidate(git, journal, intent, check(lock, expected=state))
+            finally:
+                if lock is not None:
+                    os.close(lock)
+            worked = _index_effect(gitfd, held.path, journal, original, final, check)
         finally:
-            rootfd.close()
+            gitfd.close()
+        return _published(held, "git_published", index_publication=journal["index_publication"], active_index="final", worked=worked)
 
 
 def publish(paths, plan, *, attribution):
-    """Complete the internal Git stage following a completed relocation."""
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str)
-            or not re.fullmatch(r'[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']):
-        raise DomainError('invalid_plan', 'A complete prepared layout plan is required')
-    files._safe_ancestors(paths.agentic_runtime)
-    files._safe_ancestors(paths.agentic_root)
-    with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
-        intents = incomplete_intents(paths)
-        if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-            raise _conflict('Matching prepared intent and attribution required')
-        intent = intents[0]
-        directory = require_private_directory(history_directory(paths))
-        relocation_path = directory / ('relocation-' + plan['plan_digest'] + '.json')
-        path = directory / ('git-layout-' + plan['plan_digest'] + '.json')
-        for item in directory.iterdir():
-            if (item.name.startswith('relocation-') and item != relocation_path
-                    or item.name.startswith('git-layout-') and item != path):
-                raise _conflict('Another or unknown layout journal exists')
-        relocation = files._journal_read(relocation_path)
-        _, _, effects = files._derive(plan, intent, relocation['initial_dirs'])
-        if (relocation['phase'] != 'files_published' or relocation['plan_digest'] != plan['plan_digest']
-                or relocation['intent_sha256'] != intent['receipt_sha256'] or relocation['attribution'] != attribution
-                or relocation['effects'] != effects
-                or set(relocation['created_dirs']) != {e['path'] for e in effects if e['kind'] == 'mkdir'}):
-            raise _conflict('Matching completed relocation required')
-        phase = None
+    """Prepare and publish the layout commit, or continue where that stopped."""
+    with _relocated(paths, plan, attribution, _FOREIGN, _KIND) as held:
+        path, phase = held.directory / f"{_KIND}-{plan['plan_digest']}.json", "preparing"
         if os.path.lexists(path):
-            journal = _read_journal(path)
-            if (journal['plan_digest'] != plan['plan_digest'] or journal['intent_sha256'] != intent['receipt_sha256']
-                    or journal['relocation_sha256'] != relocation['receipt_sha256'] or journal['attribution'] != attribution):
-                raise _conflict('Matching Git preparation journal required')
-            phase = journal['phase']
-    worked = False
-    if phase in (None, 'preparing'):
-        prepared = prepare(paths, plan, attribution=attribution)
-        worked = prepared['worked'] or worked
-        phase = 'prepared'
-    if phase in ('prepared', 'ref_publishing'):
-        published = publish_ref(paths, plan, attribution=attribution)
-        worked = published['worked'] or worked
-        phase = 'ref_published'
-    if phase not in ('ref_published', 'index_publishing', 'git_published'):
-        raise _conflict('Unsupported Git publication phase')
-    result = publish_index(paths, plan, attribution=attribution)
-    return {**result, 'worked': worked or result['worked']}
+            journal, fixed = _read_journal(path), _fixed(plan, held.intent, held.relocation)
+            if any(journal[key] != fixed[key] for key in ("plan_digest", "intent_sha256", "relocation_sha256", "attribution")):
+                raise _conflict("Matching Git preparation journal required")
+            phase = journal["phase"]
+    results = []
+    if phase == "preparing":
+        results.append(prepare(paths, plan, attribution=attribution))
+    if phase in _PHASES[:3]:
+        results.append(publish_ref(paths, plan, attribution=attribution))
+    results.append(publish_index(paths, plan, attribution=attribution))
+    return {**results[-1], "worked": any(result["worked"] for result in results)}

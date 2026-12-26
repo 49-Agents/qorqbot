@@ -35,3 +35,55 @@ browserTest('a Signoff chip keeps its click when the row repaints between press 
     }
   } finally { await browser.close(); }
 });
+
+// The page of the Signoff speed tests with the real agent pane and Focus shell in place of its stand-in: only what the pane needs from
+// other files is a stub. `lateTypes.release()` lets the answer that adds a tab to the pane arrive.
+const {browserTest: paneTest, open} = require('./signoff-speed-harness');
+async function paneWithLateTab(page) {
+  await page.evaluate(() => {
+    queueDispose(); currentSession = null;
+    document.querySelector('.agpad').outerHTML = '<div class="agsplit"><aside id="agpad" class="agpad" style="height:600px"></aside></div>';
+    Object.assign(window, {matchMedia: () => ({matches: true}), testingModeEnabled: () => false, recordWorkspaceMount: () => ({isOpen: () => false, alive: () => true, dispose() {}}),
+      T_VIEW_LABEL: {focus: 'Focus', work: 'Work'}, moveTInd() {}, tEmptyHtml: () => '', refreshTasks: async () => {}, agbrowserSurfaces: async p => ({agentId: p.agentId, browsers: [], desktop: null}),
+      tHead: ({view, views, bodyId}) => `<div class="thead"><div class="ttabs">${views.map(v => `<button type="button" class="ttab${v === view ? ' on' : ''}" data-v="${v}">${v}</button>`).join('')}</div></div><div class="tbody" id="${bodyId}"></div>`,
+      tWireHead: (p, from, onTab) => p.querySelectorAll('.ttab').forEach(tab => { tab.onclick = () => onTab(tab.dataset.v); })});
+    state.scope = 'global'; state.globalTab = 'agents';
+    const send = window.fetch;
+    window.fetch = async (url, init) => {
+      if (String(url) !== '/api/root/operations/workspace_types') return send(url, init);
+      await new Promise(resolve => { window.lateTypes = {release: resolve}; });
+      return new Response(JSON.stringify({status: 'ok', data: {types: [...WORKSPACE_SEED, {key: 'ext_example', display_name: 'Example', supported_roles: ['ordubashy'], renderer: 'record_lists', lists: []}]}}),
+        {status: 200, headers: {'content-type': 'application/json'}});
+    };
+  });
+  for (const file of ['agentpane.js', 'agent-focus-surfaces.js', 'agent-focus.js']) await page.addScriptTag({path: path.join(__dirname, '..', 'js', file)});
+  await page.evaluate(() => agpadMount('Ordubashy', document.getElementById('agpad'), {agentId: 'a1', workspaceScope: 'global', workspaceRole: 'ordubashy', isCurrent: () => true}));
+  await page.waitForFunction(() => window.lateTypes);
+}
+
+paneTest('one click on an icon ends in the open card or list when the pane gets another tab while the page still loads', async () => {
+  const {page, errors, close} = await open(rig => {
+    rig.add(rig.make.approval('s1')); rig.add(rig.make.questionnaire('q1')); rig.add(rig.make.questionnaire('q2'));
+  });
+  try {
+    for (const [icon, title, shown] of [['[data-signoff-group="approval"]', 'Change s1', '.sg-detail-footer [data-sg="approve"]:not([disabled])'], ['[data-signoff-group="question"]', 'Questions · 2', '.focus-queue-row']]) {
+      await page.reload();
+      await paneWithLateTab(page);
+      await page.click(icon);
+      await page.waitForSelector(shown);
+      await page.evaluate(() => lateTypes.release());
+      await page.waitForFunction(() => _agpad.views.includes('ext_example'));
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator('.agfocus-surface').isVisible(), true, `${title} stays open`);
+      assert.equal(await page.locator('.agfocus-surface-title').textContent(), title);
+      assert.equal(await page.locator(shown).first().isVisible(), true);
+      assert.equal(await page.locator(icon).getAttribute('aria-current'), 'true');
+      assert.equal(await page.locator('.agfocus-expansion-content').count(), 1, 'opened once');
+      // The new tab is there and the tab row still works: Focus closes the card, as before.
+      assert.equal(await page.locator('.ttab[data-v="ext_example"]').count(), 1);
+      await page.click('.ttab[data-v="focus"]');
+      await page.waitForSelector('.agfocus-surface', {state: 'hidden'});
+    }
+    assert.deepEqual(errors, []);
+  } finally { await close(); }
+});

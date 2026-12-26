@@ -1,0 +1,1 @@
+For the concise owner-chat answer to a request in another thread, use telegram_send with purpose=reply in your own configured topic. Follow telegram-owner-communication for delivery states and retries; mention delivery to the owner only when a send failed, was cancelled or is uncertain.

@@ -106,3 +106,27 @@ test('a blocking Signoff has a bordeaux wash in the queue and a bordeaux frame i
   assert.match(read('js/signoffs.js'), /classList\.toggle\('sg-row-blocking', s\.state === 'pending' && !!s\.attention\?\.blocking\)/);
   assert.match(read('css/signoffs.css'), /\.sg-row\.sg-row-blocking[^}]*\{ border-color:#6B1520/);
 });
+
+test('OpenRouter is read from the Connections list as the contract extension it is: ready, not connected', () => {
+  const listed = status => [{id: 'whatsapp', status: 'connected'}, {id: 'openrouter', kind: 'contract', status}];
+  assert.strictEqual(model.statusOf(listed('ready')), 'ready');
+  assert.strictEqual(model.statusOf(listed('not_set_up')), 'not_set_up');
+  assert.strictEqual(model.statusOf([{id: 'whatsapp', status: 'connected'}]), 'not_installed');
+  assert.strictEqual(model.statusOf(undefined), 'not_installed');
+  assert.strictEqual(model.canRecord('ready'), true);
+  for (const status of ['connected', 'not_set_up', 'setting_up', 'needs_attention', 'not_installed', '', null]) {
+    assert.strictEqual(model.canRecord(status), false, String(status));
+  }
+  // The microphone is offered whenever the extension is part of this Qorqbot; recording needs it ready.
+  assert.strictEqual(model.showsMicrophone('not_set_up'), true);
+  assert.strictEqual(model.showsMicrophone('ready'), true);
+  assert.strictEqual(model.showsMicrophone('not_installed'), false);
+  assert.strictEqual(model.showsMicrophone(null), false);
+});
+
+test('voice input does no sign-in of its own: the card signs in, and the recording goes to the extension\'s one route', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'js', 'voice-input.js'), 'utf8');
+  assert.ok(!/openrouter-connect|openrouterConnect|extensions\/openrouter\/connect|extensions\/openrouter\/key/.test(source));
+  assert.ok(source.includes("'/root/extensions/openrouter/transcribe'"));
+  assert.ok(!/status === 'connected'|status !== 'connected'/.test(source));
+});

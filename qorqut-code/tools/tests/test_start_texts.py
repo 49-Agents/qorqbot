@@ -2,8 +2,15 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+if "no_real_clients" not in sys.modules:  # loaded by its path: the app tests folder is not on this suite's path
+    guard = importlib.util.spec_from_file_location(
+        "no_real_clients", Path(__file__).resolve().parents[2] / "app" / "tests" / "no_real_clients.py")
+    sys.modules[guard.name] = importlib.util.module_from_spec(guard)
+    guard.loader.exec_module(sys.modules[guard.name])
 
 spec = importlib.util.spec_from_file_location("start_texts", Path(__file__).resolve().parents[1] / "start_texts.py")
 start_texts = importlib.util.module_from_spec(spec)
@@ -51,7 +58,7 @@ class Recording(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             first = start_texts.record(REPOSITORY, commit(), Path(work) / "first.json", work)
             second = start_texts.record(REPOSITORY, commit(), Path(work) / "second.json", work)
-        self.assertEqual(sorted(first["agents"]), ["learning-applier", "ordubashy"])
+        self.assertEqual(sorted(first["agents"]), ["learning-applier", "ordubashy", "watcher"])
         self.assertEqual(start_texts.compare(first, second), [])
 
 

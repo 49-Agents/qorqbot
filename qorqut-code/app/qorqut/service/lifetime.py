@@ -1,32 +1,3 @@
-"""The one ordered owner of the retained host services' lifetime.
-
-``Runtime.start``/``Runtime.stop`` delegate here, over one ``LifetimeState`` the runtime caches, so a later call always
-sees what an earlier one left behind.
-
-Starting first takes the instance's exclusive ownership (``service.ownership``): nothing else, not target validation, not
-prepared-effect or native-input recovery, not a principal write and not a worker, happens in a backend that does not own the
-instance. Mutation admission is refused from assembly until ownership is held and the stored target and maintenance state are
-validated; only that owned path (``own``, which ``start`` and the CLI preparation share) admits it. Starting then reconciles
-every already prepared effect and starts the retained services in their fixed order; starting again while running verifies
-the held ownership and does nothing else. A failure while starting refuses new mutations first (admitted receipts finish),
-then unwinds exactly the services this attempt started, recovery orchestrators first and the rest newest first, including
-the service whose start raised (it may have begun work), and leaves everything else alone. An orchestrator whose stop is not
-proved keeps every other started service where it is. The original error is always the one raised, annotated with the cleanup
-evidence. A service whose unwind is not *proved* (its stop
-raised, timed out or returned without positive evidence) is recorded as incomplete in the persistent state; SQLite and
-ownership stay with it, and no new start is accepted until a later ``stop`` proves it drained.
-
-Stopping separates refusing new work from draining admitted work: it first begins the persistent shutdown refusal of new
-external mutations (waiting for nothing; a recovery window ending cannot lift it), then asks each service to stop in the
-retained drain order so that already admitted effects finish their receipts with the resources they own (the recovery
-orchestrators, whose in-flight capture and thaw own the other services, go first and both are asked), then seals write
-admission and waits for the admitted writers, and closes SQLite last. Every
-service stop must return positive evidence (``service.stopping``); a service that cannot prove its drain makes the shutdown
-*incomplete*: the database is left open beneath the possibly still running writer, ownership is kept, the other services are
-still stopped, and the caller receives ``ShutdownIncomplete`` with the full report. Only a complete drain closes SQLite,
-releases ownership and ends the lifetime; a stopped runtime is not started again.
-Native product sessions are not owned here and survive shutdown: stopping a service only drains the host's writer."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -43,16 +14,8 @@ ADMISSION_DRAIN_SECONDS = 5
 
 @dataclass(frozen=True)
 class ServiceStep:
-    """One retained service: how it starts and how it drains. ``absent`` names the existing reason an optional
-    service is not installed in this composition (``service`` is then ``None`` and the step is skipped).
-
-    ``stop`` is the explicit stop adapter ``stop(name, service, timeout)``: it returns a ``QuiescenceProof`` only on
-    positive evidence and raises otherwise. ``required`` marks a writer class every composition has (a missing service
-    is then an incomplete composition, not an absence). ``recovery`` says how the step takes part in the recovery
-    barrier: ``writer`` (drained and resumed by it), ``engine`` (the barrier's own named slot holds its controller) or
-    ``caller`` (a recovery orchestrator that asks for the barrier from its own thread, such as recovery administration
-    or the nightly capture: the barrier never drains it, and the lifetime stops it before the services it quiesces).
-    ``running`` tells whether it is running now."""
+    """``absent`` says why an optional service is None. ``recovery``: the recovery barrier drains a ``writer``, holds an ``engine``
+    step's controller itself, and is entered by a ``caller``, which therefore stops before all others."""
 
     name: str
     service: object | None
@@ -75,18 +38,15 @@ class ServiceStep:
         return "disabled" if getattr(self.service, "enabled", True) is False else "installed"
 
     def drain(self, timeout=None):
-        """Stop the service and return the positive evidence, or raise (``UnprovenStop`` for an absent or false proof)."""
         proof = self.stop(self.name, self.service, self.timeout if timeout is None else timeout)
-        if not (isinstance(proof, QuiescenceProof) and proof.controller == self.name and proof.state == "drained"):
-            raise UnprovenStop(f"{self.name}: the stop adapter returned no positive drain evidence")
-        return proof
+        if isinstance(proof, QuiescenceProof) and (proof.controller, proof.state) == (self.name, "drained"):
+            return proof
+        raise UnprovenStop(f"{self.name}: the stop adapter returned no positive drain evidence")
 
 
 @dataclass(frozen=True)
 class ShutdownReport:
-    """What a stop attempt did. ``clean`` is true only when every service drained, admission was sealed and drained,
-    the database was closed and instance ownership was released. ``held`` names the services left untouched because a
-    recovery orchestrator above them did not prove its drain."""
+    """``failed`` is (name, evidence); ``held`` was left running beneath an unproven recovery caller."""
 
     stopped: tuple[str, ...] = ()
     failed: tuple[tuple[str, str], ...] = ()
@@ -101,8 +61,6 @@ class ShutdownReport:
 
 
 class ShutdownIncomplete(RuntimeError):
-    """A writer drain failed or could not be proved. The database was deliberately left open."""
-
     def __init__(self, report: ShutdownReport):
         names = ", ".join(name for name, _ in report.failed) or "write admission"
         super().__init__(f"Shutdown is incomplete; the database remains open: {names}")
@@ -111,8 +69,7 @@ class ShutdownIncomplete(RuntimeError):
 
 @dataclass
 class LifetimeState:
-    """What survives any single ``start``/``stop`` call: ownership, the running services, the services whose drain is
-    unproven (name -> evidence) and the phase (``new``, ``running``, ``failed_start``, ``stopping``, ``stopped``)."""
+    """``phase``: new, running, failed_start, stopping or stopped. ``incomplete``: name -> evidence of a missing drain proof."""
 
     ownership: object | None = None
     running: set = field(default_factory=set)
@@ -124,8 +81,7 @@ class LifetimeState:
 
 @dataclass
 class ServiceLifetime:
-    """``prepare`` steps run after target validation and before any service starts; ``steps`` are in start order and
-    drain in ``stop_order`` (names)."""
+    """``before`` runs on the owned instance ahead of ``validate``, ``prepare`` after it."""
 
     database: object
     admission: object | None
@@ -134,44 +90,41 @@ class ServiceLifetime:
     steps: tuple[ServiceStep, ...]
     stop_order: tuple[str, ...]
     state: LifetimeState
+    before: Callable[[], object] = lambda: None
 
     @property
     def running(self):
         return self.state.running
 
     def inventory(self):
-        """Every retained service with its installed/disabled/absent state, in start order."""
         return tuple((step.name, step.state) for step in self.steps)
 
-    def _guard(self):
-        """The refusals every owned entry shares; call under the mutex."""
+    def _take(self):
         state = self.state
         if state.phase in ("stopping", "stopped"):
             raise DomainError("lifetime_closed", "This runtime's lifetime has ended or is being shut down; assemble a new one")
         if state.incomplete:
-            raise DomainError("lifetime_incomplete", "A service whose drain is unproven remains ("
-                              + ", ".join(sorted(state.incomplete)) + "); complete stop() before starting again")
+            raise DomainError("lifetime_incomplete", f"A service whose drain is unproven remains "
+                              f"({', '.join(sorted(state.incomplete))}); complete stop() before starting again")
         if state.ownership is None:
             raise DomainError("ownership_unavailable", "This runtime has no instance ownership to take")
+        state.ownership.acquire()
+
+    def _admission(self, change):
+        if self.admission is not None:
+            getattr(self.admission, change)()
 
     def _admit(self):
-        """Validation, then admission, once ownership is held. A failure leaves admission refused."""
         try:
             self.validate()
-            if self.admission is not None:
-                self.admission.admit()
+            self._admission("admit")
         except BaseException:
-            if self.admission is not None:
-                self.admission.withhold()
+            self._admission("withhold")
             raise
 
     def own(self):
-        """The owned entry without services: take the instance, validate the target and admit mutations. Used by the CLI
-        preparation, which starts no service; a serving backend goes through ``start``."""
         with self.state.mutex:
-            self._guard()
-            # Before anything can validate, recover, register, admit or run; a refusal here leaves nothing behind.
-            self.state.ownership.acquire()
+            self._take()
             self._admit()
             return self
 
@@ -179,27 +132,21 @@ class ServiceLifetime:
         state = self.state
         with state.mutex:
             if state.phase == "running":
-                # Already started: the held ownership is the only thing to check; recovery and preparation never repeat
-                # beneath running writers.
                 state.ownership.verify()
                 return self
-            self._guard()
-            # Before anything can validate, recover, register, admit or run; a refusal here leaves nothing behind.
-            state.ownership.acquire()
+            self._take()
             started = []
             try:
+                self.before()
                 self._admit()
                 for prepare in self.prepare:
                     prepare()
                 for step in self.steps:
-                    if not step.installed or step.start is None or step.name in state.running:
-                        continue
-                    started.append(step)
-                    step.start()
+                    if step.installed and step.start is not None and step.name not in state.running:
+                        started.append(step)  # first: a start that raises may have begun work
+                        step.start()
             except BaseException as error:
-                # New mutations are refused before any cleanup, while admitted receipts keep settling.
-                if self.admission is not None:
-                    self.admission.withhold()
+                self._admission("withhold")
                 self._unwind(started, error)
                 state.phase = "failed_start"
                 raise
@@ -208,46 +155,44 @@ class ServiceLifetime:
             return self
 
     def release(self):
-        """End the CLI preparation: refuse mutations again and give the instance back (no service was started)."""
         with self.state.mutex:
-            if self.admission is not None:
-                self.admission.withhold()
+            self._admission("withhold")
             if self.state.phase == "new" and self.state.ownership is not None:
                 self.state.ownership.release()
 
-    def _unwind(self, started, error):
-        """Stop only what this attempt started (the failing step included: it may have started a thread before it
-        raised): recovery orchestrators first, then the rest newest first, keeping proof of each. A step is unwound
-        only by positive evidence; one that is not is incomplete, and the database and ownership stay with it. An
-        orchestrator that is not proved keeps everything else this attempt started where it is: its capture or thaw
-        owns those services. The original failure is never replaced."""
-        stopped, unproven, held = [], [], []
-        order = [step for step in reversed(started) if step.recovery == "caller"] + [
-            step for step in reversed(started) if step.recovery != "caller"]
-        blocked = None
-        for step in order:
-            if blocked is not None and step.recovery != "caller":
+    def _drain(self, steps, warning):
+        """Recovery callers go first; one without proof may still own the other services, so those are held as they are."""
+        stopped, failed, held, blocker = [], [], [], None
+        for step in sorted(steps, key=lambda step: step.recovery != "caller"):
+            if blocker and step.recovery != "caller":
                 held.append(step.name)
-                self.state.incomplete[step.name] = f"held beneath the unproven {blocked}"
-                continue
-            if step.stop is None:
-                continue
-            try:
-                step.drain()
-                stopped.append(step.name)
-            except Exception as unwinding:
-                LOGGER.warning("Service %s did not unwind after a failed start: %s", step.name, unwinding)
-                self.state.incomplete[step.name] = repr(unwinding)
-                unproven.append(f"{step.name}: {unwinding!r}")
-                if step.recovery == "caller":
-                    blocked = blocked or step.name
+            elif step.stop is not None:
+                try:
+                    step.drain()
+                except Exception as error:
+                    LOGGER.warning(warning, step.name, error)
+                    self._unproven(failed, step.name, error)
+                    if step.recovery == "caller":
+                        blocker = blocker or step.name
+                else:
+                    stopped.append(step.name)
+                    self.state.incomplete.pop(step.name, None)
+        return stopped, failed, held, blocker
+
+    def _unproven(self, failed, name, error):
+        failed.append((name, repr(error)))
+        self.state.incomplete[name] = repr(error)
+
+    def _unwind(self, started, error):
+        stopped, failed, held, blocker = self._drain(reversed(started), "Service %s did not unwind after a failed start: %s")
+        self.state.incomplete.update(dict.fromkeys(held, f"held beneath the unproven {blocker}"))
+        self.state.running.update(held)
+        note = f"backend cleanup after the failed start: unwound {', '.join(stopped) or 'nothing'}; "
+        if failed:
+            note += f"unproven {'; '.join(map(': '.join, failed))}; "
         if held:
-            self.state.running.update(held)                  # still running, and stop() must drain them
-        error.add_note("backend cleanup after the failed start: " + (
-            f"unwound {', '.join(stopped) or 'nothing'}; "
-            + (f"unproven {'; '.join(unproven)}; " if unproven else "")
-            + (f"held beneath an unproven recovery orchestrator {', '.join(held)}; " if held else "")
-            + "SQLite stays open and instance ownership is held"))
+            note += f"held beneath an unproven recovery orchestrator {', '.join(held)}; "
+        error.add_note(note + "SQLite stays open and instance ownership is held")
 
     def stop(self):
         state = self.state
@@ -255,66 +200,30 @@ class ServiceLifetime:
             if state.phase == "stopped" and state.report is not None:
                 return state.report
             state.phase = "stopping"
-            by_name = {step.name: step for step in self.steps}
-            order = [by_name[name] for name in self.stop_order]
-            if {step.name for step in order} != set(by_name):
+            steps = {step.name: step for step in self.steps}
+            order = [steps[name] for name in self.stop_order]
+            if len(steps) != len(set(self.stop_order)):
                 raise ValueError("The stop order must name every retained service exactly once")
-            if self.admission is not None:
-                # Refuse new external mutations first, persistently: a recovery window thawing while this waits cannot
-                # reopen them. Admitted work and its nested receipt writes keep running.
-                self.admission.begin_shutdown()
-            stopped, failed, held, blocked = [], [], [], False
-            # The recovery orchestrators drain first, every one of them asked; the services their capture or thaw owns
-            # are touched only once all of them are proved.
-            order = [step for step in order if step.recovery == "caller"] + [step for step in order if step.recovery != "caller"]
-            for step in order:
-                if blocked and step.recovery != "caller":
-                    if step.installed and step.stop is not None:
-                        held.append(step.name)
-                    continue
-                if not step.installed or step.stop is None:
-                    continue
+            self._admission("begin_shutdown")
+            stopped, failed, held, blocker = self._drain(
+                [step for step in order if step.installed and step.stop is not None], "Service %s could not prove its drain: %r")
+            sealed = not blocker
+            if sealed and self.admission is not None:
                 try:
-                    step.drain()
-                    stopped.append(step.name)
-                    state.incomplete.pop(step.name, None)
-                except BaseException as error:
-                    if not isinstance(error, Exception):
-                        raise
-                    LOGGER.warning("Service %s could not prove its drain: %r", step.name, error)
-                    failed.append((step.name, repr(error)))
-                    state.incomplete[step.name] = repr(error)
-                    if step.recovery == "caller":
-                        # An orchestrator whose capture or thaw may still be running owns the services below it: none of
-                        # them is stopped, admission is not sealed and SQLite stays open beneath it.
-                        blocked = True
-            admission_closed = False
-            if blocked:
-                pass
-            elif self.admission is not None:
-                try:
-                    # Seal admission (no reopening) and wait for the writers it already admitted; a writer that does
-                    # not drain is an unproven drain like any service's.
                     self.admission.seal(timeout=ADMISSION_DRAIN_SECONDS)
-                    admission_closed = True
                     state.incomplete.pop("write admission", None)
                 except TimeoutError as error:
-                    failed.append(("write admission", repr(error)))
-                    state.incomplete["write admission"] = repr(error)
-            else:
-                admission_closed = True
-            database_closed = released = False
+                    sealed = False
+                    self._unproven(failed, "write admission", error)
             if not failed:
                 self.database.close()
-                database_closed = True
                 state.running.clear()
                 state.incomplete.clear()
                 if state.ownership is not None:
                     state.ownership.release()
-                released = True
                 state.phase = "stopped"
-            report = ShutdownReport(tuple(stopped), tuple(failed), admission_closed, database_closed, released, tuple(held))
-            if not report.clean:
+            report = ShutdownReport(tuple(stopped), tuple(failed), sealed, not failed, not failed, tuple(held))
+            if failed:
                 raise ShutdownIncomplete(report)
             state.report = report
             return report

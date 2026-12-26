@@ -6,15 +6,18 @@ instance is seeded once per process (``shared``), and every test of every class 
 from a copy of it, put back in place before the test. Nothing of the start is replaced except where a test says so."""
 import atexit
 from contextlib import closing
+import errno
 import importlib
 import logging
 from pathlib import Path
 import shutil
 import sqlite3
 import sys
+import time
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import plain
 from qorqut_system import private_files
 
@@ -71,7 +74,14 @@ class TablesRuntimeCase(RuntimeCase):
 
     def setUp(self):
         super().setUp()
-        remove_tree(self.paths.instance_root)
+        for left in range(50, -1, -1):
+            try:
+                remove_tree(self.paths.instance_root)
+                break
+            except OSError as error:            # a thread of the runtime stopped last can still finish a file in it
+                if error.errno not in (errno.ENOTEMPTY, errno.ENOENT) or not left:
+                    raise
+                time.sleep(0.1)
         # The copy is made inside a private folder: Windows gives a copied folder and file only what the folder above
         # hands down, so the root the seed made private would otherwise come back open.
         private_files.make_private_directory(self.paths.instance_root, parents=True)

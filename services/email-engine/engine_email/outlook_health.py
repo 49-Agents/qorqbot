@@ -1,32 +1,27 @@
-"""Read the watchdog's credential-free snapshot; never launch a browser from an API read."""
 import json
 import math
-from datetime import datetime, timezone
 import time
+from datetime import datetime, timezone
 
-MAX_AGE = 120
-REASONS = {'healthy', 'connection_failed', 'mailbox_not_ready', 'login_required',
-           'configuration_error', 'restart_failed', 'maintenance'}
+MAX_AGE = 120  # Seconds.
+STATUSES = {"healthy", "unavailable", "login_required", "unknown"}
+REASONS = {"healthy", "connection_failed", "mailbox_not_ready", "login_required", "configuration_error",
+    "restart_failed", "maintenance"}
 
 
 def read_health(path, account_ref, *, now=None):
-    result = {'status': 'unknown', 'checked_at': None, 'reason': 'health_unavailable'}
+    unknown = {"status": "unknown", "checked_at": None, "reason": "health_unavailable"}
     try:
-        with path.open('rb') as source:
+        with path.open("rb") as source:
             raw = source.read(4097)
-        if len(raw) > 4096:
-            return result
-        data = json.loads(raw)
-        checked = data['checked_at']
-        if (data.get('account_ref') != account_ref or type(checked) not in (int, float)
-                or not math.isfinite(checked) or data.get('status') not in
-                {'healthy', 'unavailable', 'login_required', 'unknown'}
-                or data.get('reason') not in REASONS):
-            return result
+        data = json.loads(raw) if len(raw) <= 4096 else {}
+        status, reason, checked = data.get("status"), data.get("reason"), data["checked_at"]
+        if (data.get("account_ref") != account_ref or status not in STATUSES or reason not in REASONS
+                or type(checked) not in (int, float) or not math.isfinite(checked)):
+            return unknown
         stamp = datetime.fromtimestamp(checked, timezone.utc).isoformat()
-        age = (time.time() if now is None else now) - checked
-        if not 0 <= age <= MAX_AGE:
-            return {**result, 'checked_at': stamp, 'reason': 'health_stale'}
-        return {'status': data['status'], 'checked_at': stamp, 'reason': data['reason']}
+        if not 0 <= (time.time() if now is None else now) - checked <= MAX_AGE:
+            return {**unknown, "checked_at": stamp, "reason": "health_stale"}
+        return {"status": status, "checked_at": stamp, "reason": reason}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        return result
+        return unknown

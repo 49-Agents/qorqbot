@@ -1,21 +1,17 @@
-"""Durable change feed, consumer cursors and external-edit scanning."""
-
 from __future__ import annotations
 
-import re
+import math
 import sqlite3
+from collections import Counter
 from typing import Any
 
 from .catalog import Catalog
 from .core import LayerContext
-from .errors import InvalidRequestError, NotFoundError, StateConflictError
-from .files import FileEntry
-from .util import dumps, loads, new_id
+from .errors import NotFoundError, StateConflictError
+from .layout import package_of
+from .util import check_operation_id, dumps, ensure, is_int, is_text, matches, new_id, unpack
 
-CONSUMER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
-_CONSUMER_RE = re.compile(CONSUMER_PATTERN)
 ACTOR_KIND_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
-_ACTOR_KIND_RE = re.compile(ACTOR_KIND_PATTERN)
 EXTERNAL_ATTRIBUTION = {
     "actor_id": "external/unknown",
     "actor_kind": "external",
@@ -23,364 +19,192 @@ EXTERNAL_ATTRIBUTION = {
     "source_refs": [],
     "trust": "external_unknown",
 }
-MAX_LIST_LIMIT = 500
 
 
-def normalize_attribution(value: Any, *, trust: str) -> dict[str, Any]:
-    """Validate a caller-supplied attribution record and stamp its trust label."""
-    if not isinstance(value, dict):
-        raise InvalidRequestError("attribution must be an object", details={"field": "attribution"})
-    unknown = set(value) - {"actor_id", "actor_kind", "reason", "source_refs"}
-    if unknown:
-        raise InvalidRequestError(f"unknown attribution field(s): {sorted(unknown)}", details={"field": "attribution"})
-    actor_id, actor_kind, reason = value.get("actor_id"), value.get("actor_kind"), value.get("reason")
-    if not isinstance(actor_id, str) or not 1 <= len(actor_id) <= 200:
-        raise InvalidRequestError("attribution.actor_id must be a string of 1-200 characters")
-    if not isinstance(actor_kind, str) or not _ACTOR_KIND_RE.match(actor_kind):
-        raise InvalidRequestError(f"attribution.actor_kind must match {ACTOR_KIND_PATTERN}")
-    if not isinstance(reason, str) or not 1 <= len(reason) <= 2000:
-        raise InvalidRequestError("attribution.reason must be a string of 1-2000 characters")
-    refs = value.get("source_refs", [])
-    if not isinstance(refs, list) or len(refs) > 50 or not all(isinstance(r, str) and 1 <= len(r) <= 500 for r in refs):
-        raise InvalidRequestError("attribution.source_refs must be a list of up to 50 strings")
-    return {"actor_id": actor_id, "actor_kind": actor_kind, "reason": reason, "source_refs": list(refs), "trust": trust}
-
-
-def normalize_actor(value: Any) -> dict[str, str]:
-    """Validate the ``{actor_id, actor_kind}`` record used by tools and workflows."""
-    if not isinstance(value, dict):
-        raise InvalidRequestError("actor must be an object", details={"field": "actor"})
-    unknown = set(value) - {"actor_id", "actor_kind"}
-    if unknown:
-        raise InvalidRequestError(f"unknown actor field(s): {sorted(unknown)}", details={"field": "actor"})
+def normalize_actor(value: Any, what: str = "actor", also: tuple[str, ...] = ()) -> dict[str, str]:
+    """The checked ``{actor_id, actor_kind}`` of a record that may hold the fields ``also``."""
+    ensure(isinstance(value, dict), f"{what} must be an object", field=what)
+    unknown = set(value) - {"actor_id", "actor_kind", *also}
+    ensure(not unknown, f"unknown {what} field(s): {sorted(unknown)}", field=what)
     actor_id, actor_kind = value.get("actor_id"), value.get("actor_kind")
-    if not isinstance(actor_id, str) or not 1 <= len(actor_id) <= 200:
-        raise InvalidRequestError("actor.actor_id must be a string of 1-200 characters")
-    if not isinstance(actor_kind, str) or not _ACTOR_KIND_RE.match(actor_kind):
-        raise InvalidRequestError(f"actor.actor_kind must match {ACTOR_KIND_PATTERN}")
+    ensure(is_text(actor_id, 200), f"{what}.actor_id must be a string of 1-200 characters")
+    ensure(matches(ACTOR_KIND_PATTERN, actor_kind), f"{what}.actor_kind must match {ACTOR_KIND_PATTERN}")
     return {"actor_id": actor_id, "actor_kind": actor_kind}
 
 
+def normalize_attribution(value: Any, *, trust: str) -> dict[str, Any]:
+    actor = normalize_actor(value, "attribution", ("reason", "source_refs"))
+    reason, refs = value.get("reason"), value.get("source_refs", [])
+    ensure(is_text(reason, 2000), "attribution.reason must be a string of 1-2000 characters")
+    ensure(isinstance(refs, list) and len(refs) <= 50 and all(is_text(ref, 500) for ref in refs),
+           "attribution.source_refs must be a list of up to 50 strings")
+    return {**actor, "reason": reason, "source_refs": [*refs], "trust": trust}
+
+
 def package_ids_of(paths: list[str]) -> list[str]:
-    found = set()
-    for path in paths:
-        parts = path.split("/")
-        if len(parts) >= 3 and parts[0] in ("roles", "operations", "overseer", "plugins"):
-            found.add(parts[1])
-        elif len(parts) >= 2 and parts[0] == "user-preferences":
-            found.add("user-preferences")
-    return sorted(found)
+    return sorted({package_of(path) for path in paths} - {None})
 
 
-def insert_event(
-    conn: sqlite3.Connection,
-    *,
-    change_id: str,
-    created_at: str,
-    kind: str,
-    attribution: dict[str, Any],
-    files: list[dict[str, Any]],
-    entry_refs: list[str],
-    details: dict[str, Any],
-) -> int:
-    """Insert a finalized event and bring the observed inventory up to date.
-
-    ``files`` items: ``path, action, before_sha256, after_sha256, size``.
-    """
-    paths = [f["path"] for f in files]
-    cursor = conn.execute(
-        "INSERT INTO changes(change_id, created_at, kind, actor_id, actor_kind, reason, source_refs, trust,"
-        " package_ids, entry_refs, details) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            change_id, created_at, kind, attribution["actor_id"], attribution["actor_kind"], attribution["reason"],
-            dumps(attribution["source_refs"]), attribution["trust"], dumps(package_ids_of(paths)),
-            dumps(sorted(entry_refs)), dumps(details),
-        ),
-    )
-    sequence = cursor.lastrowid
+def insert_event(conn: sqlite3.Connection, *, change_id: str, created_at: str, kind: str, attribution: dict[str, Any],
+                 files: list[dict[str, Any]], entry_refs: list[str], details: dict[str, Any]) -> int:
+    """``files`` hold ``path, action, before_sha256, after_sha256, size``."""
+    sequence = conn.execute(
+        "INSERT INTO changes(change_id, created_at, kind, actor_id, actor_kind, reason, source_refs, trust, package_ids, "
+        "entry_refs, details) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (change_id, created_at, kind, attribution["actor_id"], attribution["actor_kind"], attribution["reason"],
+         dumps(attribution["source_refs"]), attribution["trust"], dumps(package_ids_of([item["path"] for item in files])),
+         dumps(sorted(entry_refs)), dumps(details))).lastrowid
     for ordinal, item in enumerate(files):
-        conn.execute(
-            "INSERT INTO change_files(change_id, ordinal, path, action, before_sha256, after_sha256) VALUES (?,?,?,?,?,?)",
-            (change_id, ordinal, item["path"], item["action"], item["before_sha256"], item["after_sha256"]),
-        )
-        if item["after_sha256"] is None:
-            conn.execute("DELETE FROM inventory WHERE path = ?", (item["path"],))
+        path, after = item["path"], item["after_sha256"]
+        conn.execute("INSERT INTO change_files(change_id, ordinal, path, action, before_sha256, after_sha256) "
+                     "VALUES (?,?,?,?,?,?)", (change_id, ordinal, path, item["action"], item["before_sha256"], after))
+        if after is None:
+            conn.execute("DELETE FROM inventory WHERE path = ?", (path,))
         else:
-            conn.execute(
-                "INSERT INTO inventory(path, sha256, size) VALUES (?,?,?)"
-                " ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, size = excluded.size",
-                (item["path"], item["after_sha256"], item["size"]),
-            )
+            conn.execute("INSERT OR REPLACE INTO inventory(path, sha256, size) VALUES (?,?,?)", (path, after, item["size"]))
     return int(sequence)
 
 
 def event_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    files = conn.execute(
+    files = [dict(zip(("path", "action", "before_sha256", "after_sha256", "commit"), item)) for item in conn.execute(
         "SELECT path, action, before_sha256, after_sha256, commit_id FROM change_files WHERE change_id = ? ORDER BY ordinal",
-        (row["change_id"],),
-    ).fetchall()
-    commits = sorted({f["commit_id"] for f in files if f["commit_id"]})
-    return {
-        "sequence": row["sequence"],
-        "change_id": row["change_id"],
-        "timestamp": row["created_at"],
-        "kind": row["kind"],
-        "attribution": {
-            "actor_id": row["actor_id"],
-            "actor_kind": row["actor_kind"],
-            "reason": row["reason"],
-            "source_refs": loads(row["source_refs"]),
-            "trust": row["trust"],
-        },
-        "files": [
-            {
-                "path": f["path"],
-                "action": f["action"],
-                "before_sha256": f["before_sha256"],
-                "after_sha256": f["after_sha256"],
-                "commit": f["commit_id"],
-            }
-            for f in files
-        ],
-        "paths": [f["path"] for f in files],
-        "package_ids": loads(row["package_ids"]),
-        "entry_refs": loads(row["entry_refs"]),
-        "commits": commits,
-        "details": loads(row["details"]),
-    }
+        (row["change_id"],))]
+    event = unpack(row, "source_refs", "package_ids", "entry_refs", "details")
+    return {"sequence": event["sequence"], "change_id": event["change_id"], "timestamp": event["created_at"],
+            "kind": event["kind"], "attribution": {key: event[key] for key in EXTERNAL_ATTRIBUTION}, "files": files,
+            "paths": [item["path"] for item in files], "package_ids": event["package_ids"],
+            "entry_refs": event["entry_refs"], "commits": sorted({item["commit"] for item in files if item["commit"]}),
+            "details": event["details"]}
+
+
+def find_event(conn, change_id: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM changes WHERE change_id = ?", (change_id,)).fetchone()
+    return row and event_dict(conn, row)
 
 
 def entries_touching(catalog: Catalog, paths: set[str]) -> list[str]:
-    """Entry references whose entry file, resources or package manifest is among ``paths``."""
-    refs = set()
-    for ref, entry in catalog.entries.items():
-        package = catalog.packages[entry.package_id]
-        if package.manifest_path in paths or entry.root_path in paths or any(r.root_path in paths for r in entry.resources):
-            refs.add(ref)
-    return sorted(refs)
+    return sorted(ref for ref, entry in catalog.entries.items()
+                  if (entry.file_paths | {catalog.packages[entry.package_id].manifest_path}) & set(paths))
+
+
+def _head(conn) -> int:
+    return conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM changes").fetchone()[0]
+
+
+def _consumer(conn, name):
+    """``(cursor, updated_at)``; the time is ``None`` for a consumer that never moved."""
+    row = conn.execute("SELECT cursor, updated_at FROM consumers WHERE name = ?", (name,)).fetchone()
+    return tuple(row) if row else (0, None)
 
 
 class Changes:
-    """Public change-feed operations (``layer.changes``)."""
-
     def __init__(self, ctx: LayerContext) -> None:
         self.ctx = ctx
 
-    # -- feed --------------------------------------------------------------------
     def list(self, after: int | None = None, limit: int = 100, consumer: str | None = None) -> dict[str, Any]:
-        """Finalized events with ``sequence > after`` (or after ``consumer``'s cursor)."""
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIST_LIMIT:
-            raise InvalidRequestError(f"limit must be an integer between 1 and {MAX_LIST_LIMIT}")
+        ensure(is_int(limit, 1, 500), "limit must be an integer between 1 and 500")
         with self.ctx.store.reader() as conn:
             if after is None:
-                after = 0
-                if consumer is not None:
-                    self._check_consumer(consumer)
-                    row = conn.execute("SELECT cursor FROM consumers WHERE name = ?", (consumer,)).fetchone()
-                    after = row["cursor"] if row else 0
-            elif not isinstance(after, int) or isinstance(after, bool) or after < 0:
-                raise InvalidRequestError("after must be a non-negative integer")
-            rows = conn.execute(
-                "SELECT * FROM changes WHERE sequence > ? ORDER BY sequence LIMIT ?", (after, limit + 1)
-            ).fetchall()
-            has_more = len(rows) > limit
-            rows = rows[:limit]
-            events = [event_dict(conn, row) for row in rows]
-            head = self._head(conn)
-        return {
-            "changes": events,
-            "after": after,
-            "next_after": events[-1]["sequence"] if events else after,
-            "head": head,
-            "has_more": has_more,
-        }
+                after = 0 if consumer is None else _consumer(conn, check_operation_id(consumer, "consumer"))[0]
+            ensure(is_int(after, 0), "after must be a non-negative integer")
+            rows = conn.execute("SELECT * FROM changes WHERE sequence > ? ORDER BY sequence LIMIT ?",
+                                (after, limit + 1)).fetchall()
+            events = [event_dict(conn, row) for row in rows[:limit]]
+            return {"changes": events, "after": after, "next_after": events[-1]["sequence"] if events else after,
+                    "head": _head(conn), "has_more": len(rows) > limit}
 
     def get(self, change_id: str) -> dict[str, Any]:
         with self.ctx.store.reader() as conn:
-            row = conn.execute("SELECT * FROM changes WHERE change_id = ?", (change_id,)).fetchone()
-            if row is None:
-                raise NotFoundError(f"no finalized change {change_id!r}", details={"change_id": change_id})
-            return {"change": event_dict(conn, row)}
+            event = find_event(conn, change_id)
+        ensure(event, f"no finalized change {change_id!r}", NotFoundError, change_id=change_id)
+        return {"change": event}
 
-    @staticmethod
-    def _head(conn: sqlite3.Connection) -> int:
-        row = conn.execute("SELECT COALESCE(MAX(sequence), 0) AS head FROM changes").fetchone()
-        return int(row["head"])
-
-    # -- cursors -----------------------------------------------------------------
-    @staticmethod
-    def _check_consumer(name: Any) -> str:
-        if not isinstance(name, str) or not _CONSUMER_RE.match(name):
-            raise InvalidRequestError(f"consumer must match {CONSUMER_PATTERN}", details={"field": "consumer"})
-        return name
+    def cursor_head(self) -> int:
+        with self.ctx.store.reader() as conn:
+            return _head(conn)
 
     def cursor(self, consumer: str) -> dict[str, Any]:
-        self._check_consumer(consumer)
+        check_operation_id(consumer, "consumer")
         with self.ctx.store.reader() as conn:
-            row = conn.execute("SELECT cursor, updated_at FROM consumers WHERE name = ?", (consumer,)).fetchone()
-            head = self._head(conn)
-        return {
-            "consumer": consumer,
-            "cursor": row["cursor"] if row else 0,
-            "exists": row is not None,
-            "updated_at": row["updated_at"] if row else None,
-            "head": head,
-        }
+            position, updated_at = _consumer(conn, consumer)
+            return {"consumer": consumer, "cursor": position, "exists": updated_at is not None, "updated_at": updated_at,
+                    "head": _head(conn)}
 
     def advance_cursor(self, consumer: str, sequence: int, expected_cursor: int | None = None) -> dict[str, Any]:
-        """Move a consumer cursor forward after the receiver acknowledged delivery.
-
-        Advancing to the current value is a no-op; moving backwards or past the
-        head is refused. ``expected_cursor`` makes the move compare-and-set.
-        """
-        self._check_consumer(consumer)
-        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0:
-            raise InvalidRequestError("sequence must be a non-negative integer")
+        check_operation_id(consumer, "consumer")
+        ensure(is_int(sequence, 0), "sequence must be a non-negative integer")
         with self.ctx.store.transaction() as conn:
-            head = self._head(conn)
-            row = conn.execute("SELECT cursor FROM consumers WHERE name = ?", (consumer,)).fetchone()
-            current = row["cursor"] if row else 0
-            if expected_cursor is not None and expected_cursor != current:
-                raise StateConflictError(
-                    "the consumer cursor is not at the expected position",
-                    details={"reason": "cursor_changed", "expected": expected_cursor, "current": current},
-                )
-            if sequence > head:
-                raise StateConflictError(
-                    "cannot advance a cursor past the newest finalized change",
-                    details={"reason": "beyond_head", "sequence": sequence, "head": head},
-                )
-            if sequence < current:
-                raise StateConflictError(
-                    "cursors only move forward",
-                    details={"reason": "cursor_regress", "sequence": sequence, "current": current},
-                )
+            head, current = _head(conn), _consumer(conn, consumer)[0]
+            ensure(expected_cursor in (None, current), "the consumer cursor is not at the expected position",
+                   StateConflictError, reason="cursor_changed", expected=expected_cursor, current=current)
+            ensure(sequence <= head, "cannot advance a cursor past the newest finalized change", StateConflictError,
+                   reason="beyond_head", sequence=sequence, head=head)
+            ensure(sequence >= current, "cursors only move forward", StateConflictError, reason="cursor_regress",
+                   sequence=sequence, current=current)
             now = self.ctx.now()
-            conn.execute(
-                "INSERT INTO consumers(name, cursor, updated_at) VALUES (?,?,?)"
-                " ON CONFLICT(name) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
-                (consumer, sequence, now),
-            )
+            conn.execute("INSERT OR REPLACE INTO consumers(name, cursor, updated_at) VALUES (?,?,?)",
+                         (consumer, sequence, now))
         return {"consumer": consumer, "cursor": sequence, "previous": current, "head": head, "updated_at": now}
 
-    # -- external edits ------------------------------------------------------------
     def scan(self, attribution: dict[str, Any] | None = None, *, lock_timeout: float = 30.0) -> dict[str, Any]:
-        """Reconcile edits made outside the toolkit into one event (net change only).
-
-        ``attribution`` may be supplied by a trusted adapter; otherwise the event
-        is attributed ``external/unknown``. A host holding another store's write
-        transaction can use zero to defer immediately when authoring is busy.
-        """
-        import math
-        if isinstance(lock_timeout, bool) or not isinstance(lock_timeout, (int, float)) or not math.isfinite(lock_timeout) or lock_timeout < 0:
-            raise InvalidRequestError("lock_timeout must be a finite non-negative number")
-        attr = (
-            normalize_attribution(attribution, trust=self.ctx.attribution_source)
-            if attribution is not None
-            else dict(EXTERNAL_ATTRIBUTION)
-        )
-        with self.ctx.store.lock(exclusive=True, timeout=lock_timeout):
-            self.ctx.require_no_recovery()
-            self.ctx.require_no_check_mutation()
-            return self.scan_locked(attr)
+        ensure(isinstance(lock_timeout, (int, float)) and not isinstance(lock_timeout, bool)
+               and 0 <= lock_timeout < math.inf, "lock_timeout must be a finite non-negative number")
+        author = EXTERNAL_ATTRIBUTION if attribution is None else normalize_attribution(
+            attribution, trust=self.ctx.attribution_source)
+        with self.ctx.writing(lock_timeout) as held:
+            result = self.scan_locked(author)
+            held.unchanged = self.ctx.note_scan(result)  # last, so that whatever fails before it counts as a change
+            return result
 
     def scan_locked(self, attribution: dict[str, Any], paths: set[str] | None = None) -> dict[str, Any]:
-        """Scan while the caller holds the exclusive lock. ``paths`` restricts the scan."""
+        """The caller holds the exclusive lock."""
         with self.ctx.store.transaction() as conn:
             return self._scan_connection(conn, attribution, paths=paths)
 
     def _scan_connection(self, conn, attribution, *, paths=None, change_id=None, created_at=None, details=None):
-        """Reconcile inventory in the caller-owned transaction and lock."""
-        ctx = self.ctx
-        observed: dict[str, FileEntry | None] = {}
-        skipped: list[dict[str, str]] = []
+        """``scan_locked`` in the caller's transaction."""
+        tree = self.ctx.tree
+        known = dict(map(tuple, conn.execute("SELECT path, sha256 FROM inventory")))
         if paths is None:
-            files, special = ctx.tree.inventory()
-            observed.update(files)
-            skipped = [{"path": rel, "kind": kind} for rel, kind in sorted(special.items())]
+            files, special = tree.inventory()
         else:
-            for rel in sorted(paths):
-                kind = ctx.tree.kind(rel)
-                if kind == "file":
-                    observed[rel] = ctx.tree.digest(rel)
-                elif kind in ("symlink", "other"):
-                    skipped.append({"path": rel, "kind": kind})
-        known = {row["path"]: row["sha256"] for row in conn.execute("SELECT path, sha256 FROM inventory")}
-        recorded: list[dict[str, Any]] = []
-        universe = set(observed) | (set(known) if paths is None else {p for p in paths if p in known})
-        for rel in sorted(universe):
-            now_entry = observed.get(rel)
-            before = known.get(rel)
-            after = now_entry.sha256 if now_entry else None
-            if before == after:
-                continue
-            action = "create" if before is None else ("delete" if after is None else "edit")
-            recorded.append(
-                {
-                    "path": rel,
-                    "action": action,
-                    "before_sha256": before,
-                    "after_sha256": after,
-                    "size": now_entry.size if now_entry else 0,
-                }
-            )
-        counts = {
-            "created": sum(1 for r in recorded if r["action"] == "create"),
-            "modified": sum(1 for r in recorded if r["action"] == "edit"),
-            "deleted": sum(1 for r in recorded if r["action"] == "delete"),
-        }
-        if not recorded:
-            return {"change": None, **counts, "skipped": skipped, "head": self._head(conn)}
+            kinds = {path: tree.kind(path) for path in sorted(paths)}
+            files = {path: tree.digest(path) for path, kind in kinds.items() if kind == "file"}
+            special = {path: kind for path, kind in kinds.items() if kind in ("symlink", "other")}
+            known = {path: sha for path, sha in known.items() if path in paths}
+        found = []
+        for path in sorted({*files, *known}):
+            entry, before = files.get(path), known.get(path)
+            after = entry and entry.sha256
+            if before != after:
+                found.append({"path": path, "action": "create" if before is None else "edit" if after else "delete",
+                              "before_sha256": before, "after_sha256": after, "size": entry.size if entry else 0})
+        counts = Counter(item["action"] for item in found)
+        result = {"change": None, "created": counts["create"], "modified": counts["edit"], "deleted": counts["delete"],
+                  "skipped": [{"path": path, "kind": kind} for path, kind in sorted(special.items())]}
+        if not found:
+            return {**result, "head": _head(conn)}
         change_id = change_id or new_id("chg")
-        created_at = created_at or ctx.now()
-        catalog = ctx.load_catalog_locked()
-        entry_refs = entries_touching(catalog, {r["path"] for r in recorded})
-        insert_event(
-            conn,
-            change_id=change_id,
-            created_at=created_at,
-            kind="external_scan",
-            attribution=attribution,
-            files=recorded,
-            entry_refs=entry_refs,
-            details={"observed": "net change between the recorded inventory and the files on disk", **(details or {})},
-        )
-        row = conn.execute("SELECT * FROM changes WHERE change_id = ?", (change_id,)).fetchone()
-        event = event_dict(conn, row)
-        return {"change": event, **counts, "skipped": skipped, "head": event["sequence"]}
+        head = insert_event(
+            conn, change_id=change_id, created_at=created_at or self.ctx.now(), kind="external_scan",
+            attribution=attribution, files=found,
+            entry_refs=entries_touching(self.ctx.load_catalog_locked(), {item["path"] for item in found}),
+            details={"observed": "net change between the recorded inventory and the files on disk", **(details or {})})
+        return {**result, "change": find_event(conn, change_id), "head": head}
 
-    def cursor_head(self) -> int:
-        with self.ctx.store.reader() as conn:
-            return self._head(conn)
-
-    # -- used by authoring/history ----------------------------------------------------
     def link_commit(self, commit_id: str, committed: dict[str, str | None]) -> int:
-        """Attach ``commit_id`` to change files whose recorded result is what was committed.
-
-        ``committed`` maps path -> SHA-256 of the committed blob (``None`` for a
-        deletion). A change file is linked when its ``after_sha256`` equals the
-        committed value; earlier unlinked changes to the same path are subsumed
-        by the commit's net result and linked too. No new content event is made.
-        """
+        """``committed`` maps a path to the SHA-256 it has in the commit, ``None`` for a deletion."""
         with self.ctx.store.transaction() as conn:
             return self._link_commit_connection(conn, commit_id, committed)
 
     def _link_commit_connection(self, conn, commit_id, committed, *, change_id=None):
-        """Link matching files on a caller-owned transaction."""
+        # Up to the last change of a path that left what was committed; the earlier ones went into it.
         linked = 0
         for path, sha in committed.items():
-            rows = conn.execute(
-                "SELECT rowid AS rid, after_sha256 FROM change_files WHERE path = ? AND commit_id IS NULL"
-                + (" AND change_id = ?" if change_id is not None else "") + " ORDER BY rowid",
-                (path, change_id) if change_id is not None else (path,),
-            ).fetchall()
-            last_match = None
-            for index, row in enumerate(rows):
-                if row["after_sha256"] == sha:
-                    last_match = index
-            if last_match is None:
-                continue
-            for row in rows[: last_match + 1]:
-                conn.execute("UPDATE change_files SET commit_id = ? WHERE rowid = ?", (commit_id, row["rid"]))
-                linked += 1
+            linked += conn.execute(
+                "UPDATE change_files SET commit_id = :commit WHERE path = :path AND commit_id IS NULL "
+                "AND (:change IS NULL OR change_id = :change) AND rowid <= (SELECT MAX(rowid) FROM change_files "
+                "WHERE path = :path AND commit_id IS NULL AND (:change IS NULL OR change_id = :change) "
+                "AND after_sha256 IS :sha)",
+                {"commit": commit_id, "path": path, "change": change_id, "sha": sha}).rowcount
         return linked

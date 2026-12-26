@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.quiescence import QuiescenceProof
 from qorqut.managed_runtime import manager as hosts
@@ -52,7 +53,7 @@ class Fixture(unittest.TestCase):
 class CompositionTest(Fixture):
     def compose(self, broker=None):
         local = SimpleNamespace(environment=lambda project=None: {}, agent_environment=lambda project, profile: {})
-        runtime = SimpleNamespace(paths=self.paths, workspace=self.base, terminal_control=SimpleNamespace(backend=None))
+        runtime = SimpleNamespace(paths=self.paths, workspace=self.base, terminal_backend=None)
         terminals = service_main.compose_terminals(runtime, paths=self.paths, endpoint="http://127.0.0.1:1/mcp", local=local,
             shell="/bin/bash", broker=broker, capture_transcripts=True, terminal_workspace=None, execution_provider=None)
         return runtime, terminals
@@ -64,8 +65,8 @@ class CompositionTest(Fixture):
             runtime, terminals = self.compose()
         self.assertIsInstance(runtime.terminals, TerminalService)
         self.assertIs(runtime.terminals, terminals)
-        self.assertIsInstance(runtime.terminal_control.backend, AgentTerminalBackend)
-        self.assertIs(runtime.terminal_control.backend.terminals, terminals)
+        self.assertIsInstance(runtime.terminal_backend, AgentTerminalBackend)
+        self.assertIs(runtime.terminal_backend.terminals, terminals)
         self.assertEqual(self.files(), before)
         self.assertEqual("qorqut_dashboard_pty_broker" in sys.modules, loaded)
 
@@ -73,7 +74,7 @@ class CompositionTest(Fixture):
         self.terminals()
         self.forbid_processes()
         runtime, _ = self.compose()
-        self.assertIsNotNone(runtime.terminal_control.backend)
+        self.assertIsNotNone(runtime.terminal_backend)
         self.assertEqual(self.files(), [str(self.paths.runtime)])
 
     def test_the_broker_loads_on_first_use_not_before(self):

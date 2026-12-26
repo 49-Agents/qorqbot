@@ -124,7 +124,8 @@ refuses. Each refusal is a wasted round trip, and the refusal does not say what 
 
 - A refused command names the closest supported command when there is one, and says plainly when a command of the
   underlying tool is closed on purpose (browser launch and shutdown, `connect`, `close`, `cookies`, `storage`, `network`,
-  `set` other than the viewport, `mouse`, `clipboard`, `download`).
+  `set` other than the viewport, `mouse`, `clipboard`). `download` was in that list; it is open since, through the
+  `download` command.
 - Options are checked per command against a table; an option not in the table is refused as today. `--session`, `--cdp`,
   `--config` and the other lifecycle options stay refused everywhere, in every position.
 - How `read` gets the address and title, whether `find` refuses an ambiguous match, and whether `eval` runs several
@@ -248,7 +249,7 @@ request against `dev` and merges it when the checks pass. Only the tests for cha
   inventory and in the agent configuration fingerprint. The last change to this schema (the `browser_id` pattern) did not
   bump it either.
 
-**Verified** (stand-in runner, this checkout's source, interpreter of `/home/alp/qorqbot-releases/browser-1f6119c/venv`
+**Verified** (stand-in runner, this checkout's source, interpreter of an installed release
 with `PYTHONPATH` pointing at this checkout; run from `qorqut-code/app/tests`):
 
 - `python -B -m unittest test_browser_command_batch test_browser_result_artifacts test_browser_worker_selection`: 56 tests, OK
@@ -277,7 +278,7 @@ with `PYTHONPATH` pointing at this checkout; run from `qorqut-code/app/tests`):
   that call wrote (and how to read an earlier one with action `artifact`), and the leased path in one sentence (one command per
   call, `commands` refused, `renew`, `release`, `reconcile`). Cut: the native-subagent exception, `consumer_id` detail, the
   duplicated `observe` paragraph, lease renewal and reconcile detail, the legacy-assignment narrative.
-- Which skill is for whom: `managed-browser-control` is the skill of Ordubashy and the permanent workers, so the website
+- Which skill is for whom: `managed-browser-control` is the skill of Ordubashy and sessions, so the website
   sign-in procedure and the `agent_browser_manage` duties are only there. `ordubashy-browser-control`, despite its name, is
   the skill of the Learning Applier (`roles/imported-roles/native/roles/*/role.yaml`); it only tells the agent to ask Ordubashy
   to sign in. The `dialog-dismiss` / `dialog-accept` line, which only the managed skill had, is now in both.
@@ -297,7 +298,7 @@ with `PYTHONPATH` pointing at this checkout; run from `qorqut-code/app/tests`):
   receive the new texts only through a reviewed instruction catalog update and agent preparation (see
   `qorqut-agentic/docs/RUNTIME-INSTRUCTIONS.md`), which is a release step, not a repository change.
 
-**Verified** (interpreter of `/home/alp/qorqbot-releases/dev-1d1d389/venv`, `PYTHONPATH` set to this checkout's
+**Verified** (interpreter of an installed release, `PYTHONPATH` set to this checkout's
 `qorqut-agentic/src`, `qorqut-code/app`, `qorqut-operations`, `qorqut-context` and `dependencies/document-history`; the module
 paths were printed and resolve to this checkout; run with `python -B -m unittest discover -s qorqut-code/app/tests -p <file>`):
 
@@ -366,7 +367,7 @@ agent-browser 0.38.1, driven through `qorqut.bootstrap.browser.run(..., capture=
   tried to connect there), so the refusal has to hold in every position.
 - (e) `snapshot -s h1` and `snapshot --selector h2 -i` scope to the element; `--selector=h2` alone gave the whole page.
 - `python -B -m unittest tests.test_browser_command_vocabulary tests.test_browser_frame_command` from `qorqut-code/app` with
-  `PYTHONPATH` set to that directory and the interpreter of `/home/alp/qorqbot-releases/browser-f0aaeb8/venv`: 83 tests, OK
+  `PYTHONPATH` set to that directory and the interpreter of an installed release: 83 tests, OK
   (77 + 6). The same files through `unittest discover -s tests -p <file>`: 77 and 6, OK. `tests.test_browser_setup` and
   `tests.test_browser_worker_selection`: 28 tests, OK. Worker A's `test_browser_result_artifacts` and
   `test_browser_command_batch` import the same module and passed (47 tests) against this checkout.

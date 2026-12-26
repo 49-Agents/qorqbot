@@ -1,12 +1,14 @@
-"""Build one registry, policy resolver, and durable application for every adapter."""
-
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
+from importlib import import_module
+import logging
 from pathlib import Path
-from types import MappingProxyType
 import threading
+import time
+from types import MappingProxyType, SimpleNamespace
 
-from qorqut import spend_approval
+from qorqut import retired_operations, spend_approval
 from qorqut.agents.operations import AgentOperations
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.catalog.operations import CatalogOperations
@@ -14,46 +16,121 @@ from qorqut.catalog.packages import Catalog
 from qorqut.catalog.sources import load_sources
 from qorqut.composition.assembly import host_assembly, open_database, require_additive_registrations, require_selected_storage
 from qorqut.composition.catalog import builtin_registry, install_contribution
-from qorqut.composition.delegation import (HOST_DELEGATED_CREATION_GROUPS, HOST_REVIEW_EXCEPTIONS,
-                                             HostDelegationProvider)
 from qorqut.composition.files import FileTargetResolver, lock_paths
 from qorqut.composition.policy import HOST_POLICY_RULES
+from qorqut.composition.review_exceptions import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.transactions import require_change_feed
 from qorqut.extension_exports import ExportFolder
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import NO_EXTENSIONS, ExtensionSet, arrange, installed_selection
 from qorqut.instance_paths import InstancePaths
-from qorqut_operations.background.authority import BackgroundAuthority
-from qorqut_operations.storage.quiescence import BoundedWriter, KnownZeroWriters, RecoveryQuiescer, worker_alive
 from qorqut.signoffs.ports import SignoffDomains, signoff_ports
-from qorqut_operations.signoffs import SignoffService
-from . import stopping
-from .lifetime import LifetimeState, ServiceLifetime, ServiceStep
-from .ownership import InstanceOwnership
 from qorqut.transport.auth import human_global_capabilities
 from qorqut_operations.application.engine import Application
+from qorqut_operations.background.authority import BackgroundAuthority
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.policy import PolicyResolver
+from qorqut_operations.signoffs import SignoffService
 from qorqut_operations.storage.admission import InstallationRecoveryLock, RecoveryAdmission
 from qorqut_operations.storage.executor import PreparedFileExecutor
 from qorqut_operations.storage.files import FileApplier
+from qorqut_operations.storage.quiescence import BoundedWriter, KnownZeroWriters, RecoveryQuiescer, worker_alive
+from . import stopping
+from .lifetime import LifetimeState, ServiceLifetime, ServiceStep
+from .ownership import InstanceOwnership
+from .recovery_settler import RecoverySettler
 
+logger = logging.getLogger(__name__)
 
-# The writer classes the host's recovery barrier must account for beyond the engine's own (background, Signoffs and
-# browser): each has a real controller, or a zero-writer inventory verified against the composition,
-# or the barrier refuses. ``context`` and ``history`` are required
-# by contract: a composition that lacks them is incomplete, never an empty class. A selected extension's services are
-# further named writers (``Runtime.extension_writers``) and required while the extension is selected; an absent
-# extension adds no required writer.
-RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "terminal_control", "broadcast_dispatcher", "changes",
-                    "context", "history", "mail_arrivals")
-RECOVERY_REQUIRED = RECOVERY_WRITERS
-# How often the backend pass looks for workers whose sessions cannot take input.
-UNREACHABLE_PASS_SECONDS = 60.0
-# The runtime attribute behind a lifecycle step whose name differs from it.
+# Required by the recovery barrier, with the services of the selected extensions.
+RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "schedule_engine",
+                    "broadcast_dispatcher", "changes", "context", "history")
 STEP_ATTRIBUTES = {"context": "context_services", "history": "history_observer"}
+BACKUP_WAIT_SECONDS = 20
+SERVICES_DO_NOT_FIT = ("Its background services could not be added: a name is already taken, or it names a step to run "
+                      "before that this Qorqbot does not have.")
 
 
+def once(call):
+    done = False
+
+    def run(uow):
+        nonlocal done
+        if not done:
+            result = call(uow)
+            done = True
+            return result
+    return run
+
+
+def _not_quiescent(message, **options):
+    return DomainError("recovery_not_quiescent", message, **options)
+
+
+def _misconfigured(message):
+    return DomainError("invalid_configuration", message)
+
+
+def _bounded(kwargs):
+    """The barrier refuses any other timeout before it stops anything."""
+    timeout = kwargs.get("timeout", 30)
+    return type(timeout) is int and 1 <= timeout <= 600
+
+
+def _time_left(kwargs, began):
+    return {**kwargs, "timeout": max(1, int(kwargs.get("timeout", 30) - (time.monotonic() - began)))}
+
+
+def _instance_paths(runtime):
+    if runtime.paths is None:
+        raise _misconfigured("This runtime has no instance folder")
+    return runtime.paths
+
+
+def _prepare(runtime, recover_signoffs):
+    """Runs at every start. What a composition lacks is neither read nor imported."""
+    from qorqut.migration.retire_permanent_workers import finish_moves_at_start
+    database = runtime.database
+    finish_moves_at_start(database, runtime.paths)
+    if runtime.browser_turns:
+        with database.transaction(operation="browser.turn.recover") as uow:
+            runtime.browser_turns.recover(uow)
+    runtime.application.file_executor.recover_at_start(runtime.application)
+    recover_signoffs()
+    if runtime.agentic_layer is not None:
+        try:
+            from qorqut.agentic.editor_recovery import recover
+            recover(runtime.agentic_layer)
+        except Exception:
+            logger.exception("Editor recovery failed at startup")
+    if runtime.extension_registry is not None:
+        _prepare_extensions(runtime)
+    if runtime.maintenance_capture is not None:
+        with database.transaction(operation="maintenance.register-worker") as uow:
+            runtime.authority.register_worker("maintenance.nightly", uow)
+    from qorqut.storage.public_ids import backfill
+    backfill(database)
+    from qorqut.storage.project_folders import ensure_work_folders
+    ensure_work_folders(database, runtime.paths)
+
+
+def _prepare_extensions(runtime):
+    runtime.extension_registry.sync(runtime.database, runtime.agentic_layer, root=runtime.paths.installed_extensions)
+    if runtime.extension_setups is not None:
+        runtime.extension_setups.kept_new()
+        for name in ("google", "fastmail"):
+            try:
+                import_module(f"qorqut.bootstrap.{name}_carry_over").apply_switches(
+                    runtime.paths.instance_root, runtime.database, runtime.extension_registry)
+            except Exception:  # the next start tries again
+                logger.warning(f"{name}_switches_failed")
+    with runtime.database.transaction() as uow:
+        runtime.extension_tools.register_worker(uow)
+    from qorqut.bootstrap.extension_change import finish
+    finish(runtime.paths, report=runtime.extension_tools.report)
+
+
+# Tests call these methods on stand-ins that hold only the parts a method needs, so none may rely on a private member.
 @dataclass
 class Runtime:
     database: object
@@ -69,19 +146,20 @@ class Runtime:
     domains: object
     file_applier: object
     signoffs: object
-    locks: object = None  # the instance's explicit LockPaths
+    locks: object = None
     background: object = None
-    programs: object = None  # the one ProgramRegistry; frozen with the operation registry before traffic
-    authority: object = None  # the one BackgroundAuthority bound to it
-    signoff_domains: object = None  # the retained domains the Signoff ports resolve
+    programs: object = None
+    authority: object = None
+    signoff_domains: object = None
     agentic_layer: object = None
     agentic_view: object = None
-    extension_registry: object = None  # the installed extensions (``qorqut.extension_registry``); recorded at start
-    extension_restarts: object = None  # restarts the sessions whose extensions in effect changed
-    extension_setups: object = None  # runs the set-up of the installed extensions (``qorqut.extension_setup``)
-    paid_lookups: object = None  # the door a contract extension's code buys paid outside lookups through
-    # By extension id, the ``GatedService`` of each service of a loaded contract extension, in place of its own.
-    extension_gates: object = None
+    extension_registry: object = None
+    extension_restarts: object = None
+    extension_setups: object = None
+    paid_lookups: object = None
+    contact_times: object = None
+    record_fields: object = None
+    extension_gates: object = None  # contract extension id -> its GatedServices
     agentic_inbox_bridge: object = None
     overseer_retention: object = None
     overseer: object = None
@@ -91,19 +169,18 @@ class Runtime:
     browser_manager: object = None
     browser_turns: object = None
     recovery_admin: object = None
-    maintenance_capture: object = None  # the nightly capture orchestrator, bound once by service composition
+    recovery_settler: object = None
+    maintenance_capture: object = None
     focus: object = None
     activity: object = None
     broadcasts: object = None
     broadcast_dispatcher: object = None
-    # The built-in email engine (a child process) and the writer of its new-mail notes; attached by service composition
-    # (``qorqut.mail_engine.compose``), absent from a narrow test composition.
-    mail_engine: object = None
-    mail_arrivals: object = None
-    terminal_control: object = None
-    managed_launch: object = None  # Prepares and launches managed sessions; installed once by service composition.
-    terminals: object = None  # The assembled TerminalService (every entry point refuses in managed mode); installed once likewise.
-    runtime_switch: object = None  # The owner's switch between managed sessions and terminals (native_chat/runtime_switch.py).
+    schedule_engine: object = None
+    agent_worker: object = None
+    terminal_backend: object = None
+    managed_launch: object = None
+    terminals: object = None
+    runtime_switch: object = None
     background_operations: object = None
     checkpoints: object = None
     management: object = None
@@ -112,127 +189,153 @@ class Runtime:
     owner_bootstrap: object = None
     workspaces: object = None
     changes: object = None
-    delegation: object = None
-    delegation_operations: object = None
     native_chat: object = None
-    # The managed runtime: agents switched to a headless Claude session under a detached host. Started with ``native_chat`` (which
-    # holds it too); it spawns nothing on start and never stops a host on stop, so hosts outlive this service.
+    expert_agents: object = None
+    oncall: object = None
     managed_runtime: object = None
     inbox_nudges: object = None
-    reminders: object = None  # the shared host reminder service (also application.reminders)
-    selection: ExtensionSet = NO_EXTENSIONS  # the owner's startup selection; fixed for the process
-    extensions: object = MappingProxyType({})  # extension id -> installed Extension instance (one generic mapping)
-    context_services: object = None  # the one Context lifecycle owner: inert until the host lifetime starts it
+    reminders: object = None
+    calendar_alerts: object = None
+    selection: ExtensionSet = NO_EXTENSIONS
+    extensions: object = MappingProxyType({})
+    context_services: object = None
     history: object = None
     history_observer: object = None
-    paths: InstancePaths | None = None  # the explicit component locations this runtime was assembled from
-    running: set = field(default_factory=set, repr=False)  # services a completed start left running
-    ownership: object = None  # the instance's one exclusive lifetime owner (service.ownership); taken by start()
-    lifetime_state: object = field(default=None, repr=False)  # cached: ownership, incomplete services and phase
-    recovery_controllers: dict = field(default_factory=dict, repr=False)  # name -> (service, BoundedWriter), kept across windows
-    recovery_guard: object = field(default_factory=threading.Lock, init=False, repr=False)  # one recovery window at a time
+    paths: InstancePaths | None = None
+    service_origins: tuple = ()  # the dashboard's own first
+    running: set = field(default_factory=set, repr=False)
+    ownership: object = None
+    lifetime_state: object = field(default=None, repr=False)
+    recovery_controllers: dict = field(default_factory=dict, repr=False)  # step name -> (service, BoundedWriter)
+    recovery_guard: object = field(default_factory=threading.Lock, init=False, repr=False)
 
     def agent_context(self, principal, *, diagnostic=False, **options):
-        """Resolve the agent's invocation context (or, with ``diagnostic``, its runtime context) from the authenticated identity."""
-        method = self.resolver.runtime_context if diagnostic else self.resolver.invocation_context
-        return method(principal, **options)
+        resolve = self.resolver.runtime_context if diagnostic else self.resolver.invocation_context
+        return resolve(principal, **options)
 
     def extension_private(self, extension_id):
-        """The private folder of one extension; nothing is created until its first write."""
-        if self.paths is None:
-            raise DomainError("invalid_configuration", "This runtime has no instance folder")
-        return PrivateFolder(self.paths.instance_root, extension_id)
+        return PrivateFolder(_instance_paths(self).instance_root, extension_id)
 
     def extension_exports(self, extension_id):
-        """The save step of one extension for a file meant for the owner; nothing is created until its first save."""
-        if self.paths is None:
-            raise DomainError("invalid_configuration", "This runtime has no instance folder")
-        return ExportFolder(self.paths, extension_id)
+        return ExportFolder(_instance_paths(self), extension_id)
 
     @contextmanager
-    def recovery_quiescence(self, **kwargs):
-        """Trusted recovery caller entrypoint; no boolean quiescence assertion. It yields the barrier's active proof
-        (``RecoveryBarrierProof``).
-
-        Only the backend that owns the instance may enter: a window drains and freezes this process's writers and takes
-        the installation lock, which a process that does not own the instance must not do. Everything happens on entry,
-        not when the context manager is obtained, so one obtained before a later stop is judged by the ownership of the
-        moment it is entered. One window at a time: a concurrent or recursive attempt is refused, before the inventory is
-        touched or anything is refused, drained or frozen, and the guard is held until the proof is revoked and the thaw
-        and restart have finished. The writer inventory is re-derived from the composition as it is now, so a service
-        installed after assembly joins it."""
+    def recovery_quiescence(self, *, look_first=False, closed_by="recovery_admin", backup_id=None, **kwargs):
+        """Sessions that are being opened are waited for; with ``look_first`` they refuse the window at once."""
         if self.recovery_quiescer is None:
-            raise DomainError("recovery_not_quiescent", "Recovery writer barrier is not installed")
+            raise _not_quiescent("Recovery writer barrier is not installed")
         if not self.recovery_guard.acquire(blocking=False):
-            raise DomainError("recovery_not_quiescent", "Another recovery window is in progress", retryable=True)
+            raise _not_quiescent("Another recovery window is in progress", retryable=True)
         try:
             if self.ownership is None or not self.ownership.held:
-                raise DomainError("recovery_not_quiescent", "Recovery requires this backend to own the instance")
+                raise _not_quiescent("Recovery requires this backend to own the instance")
             self.ownership.verify()
             self.sync_recovery_writers()
-            with self.recovery_quiescer.quiesce(**kwargs) as proof:
-                yield proof
+            self.recovery_quiescer.refuse_replaced()  # before the look for sessions, which can last all night
+            kwargs = self.refuse_open_sessions(**kwargs)
+            if self.recovery_quiescer.maintenance_gate is not None:
+                self.recovery_quiescer.maintenance_gate.window = closed_by, backup_id
+            with self.session_starts_held(look_first, kwargs) as kwargs:
+                quiescer = self.recovery_quiescer
+                generation = quiescer._generation  # the barrier's first step moves it
+                try:
+                    with quiescer.quiesce(**kwargs) as proof:
+                        yield proof
+                except DomainError as error:
+                    if (quiescer._generation == generation and quiescer.admission.shutting_down
+                            and error.code != "database_replaced"):
+                        raise DomainError("service_stopping", "Qorqbot is stopping, so the backup did not start.") from error
+                    raise
         finally:
             self.recovery_guard.release()
 
+    @contextmanager
+    def session_starts_held(self, look_first, kwargs):
+        """A session start that outlives the barrier's stop of Chat would leave writes paused, so it is refused here."""
+        work = getattr(self.native_chat, "session_work", None)
+        if work is None or not _bounded(kwargs):
+            yield kwargs
+            return
+        opening = DomainError("sessions_opening", "An agent session is still being opened, so the backup did not start.",
+                              retryable=True)
+        began = time.monotonic()
+        limit = min(BACKUP_WAIT_SECONDS, kwargs.get("timeout", 30))
+        if not look_first:
+            work.hold("backup")
+        elif not work.hold_if_idle("backup", limit):
+            raise opening
+        try:
+            try:
+                work.wait(max(0.0, limit - (time.monotonic() - began)))
+            except TimeoutError as error:
+                raise opening from error
+            yield self.refuse_open_sessions(**_time_left(kwargs, began))
+        finally:
+            work.release("backup")
+
+    def refuse_open_sessions(self, **kwargs):
+        """Returns ``kwargs`` with the time that is left."""
+        writers = self.recovery_quiescer.host_writers
+        if writers is None or not _bounded(kwargs):
+            return kwargs
+        began = time.monotonic()
+        try:
+            writers.inventory_and_freeze(timeout=kwargs.get("timeout", 30))
+        except Exception as error:
+            kind = (error.details or {}).get("open_session") if isinstance(error, DomainError) else None
+            if not kind:
+                raise DomainError("session_inventory_unavailable",
+                                  "Open agent sessions could not be checked, so the backup did not start.", retryable=True) from error
+            session = {"agent": "An agent", "terminal": "A terminal"}[kind]
+            raise DomainError("agent_sessions_open", f"{session} session is open, so the backup did not start.", retryable=True) from error
+        return _time_left(kwargs, began)
+
     def sync_recovery_writers(self):
-        """Complete the barrier's inventory from the lifetime steps: every writer class has a controller over the very
-        stop adapter and start the lifetime uses, or (for a class whose service is optional and absent) a zero-writer
-        inventory re-verified when the barrier runs. A required class that is not composed gets nothing, so the
-        barrier refuses; a missing attribute is never read as an empty class. Controllers are kept across windows so
-        what was running before a failed one is still resumed by a later one."""
+        """A required step without its service gets no writer, so the barrier refuses. Controllers are kept: a later window resumes what a
+        failed one stopped."""
         lifetime = self.lifetime()
+        writers, mine = self.recovery_quiescer.writers, {*RECOVERY_WRITERS, *self.extension_writers()}
         steps = {step.name: step for step in lifetime.steps}
-        writers = self.recovery_quiescer.writers
-        # The barrier drains in the lifetime's own stop order (producers of external effects first) and resumes in reverse.
-        mine = (*RECOVERY_WRITERS, *self.extension_writers())
-        for name in [*writers]:
-            if name in mine:
-                del writers[name]
-        for name in (name for name in lifetime.stop_order if name in mine):
-            step = steps[name]
+
+        def controller(step):
+            return BoundedWriter(step.service, step.name, stop=lambda writer, timeout: step.drain(timeout),
+                                 running=step.running or worker_alive, start=lambda writer: step.start())
+
+        def absent(name):
+            return KnownZeroWriters(name, verify=lambda: getattr(self, STEP_ATTRIBUTES.get(name, name), None) is None)
+
+        for name in mine:
+            writers.pop(name, None)
+        for step in (steps[name] for name in lifetime.stop_order if name in mine):
             if step.installed:
-                cached = self.recovery_controllers.get(name)
-                if cached is None or cached[0] is not step.service:
-                    controller = BoundedWriter(step.service, name, stop=lambda writer, timeout, step=step: step.drain(timeout),
-                                               running=step.running or worker_alive, start=lambda writer, step=step: step.start())
-                    cached = self.recovery_controllers[name] = (step.service, controller)
-                writers[name] = cached[1]
+                service, _ = self.recovery_controllers.get(step.name, (None, None))
+                if service is not step.service:
+                    self.recovery_controllers[step.name] = step.service, controller(step)
+                writers[step.name] = self.recovery_controllers[step.name][1]
             elif step.required:
-                self.recovery_controllers.pop(name, None)
+                self.recovery_controllers.pop(step.name, None)
             else:
-                attribute = STEP_ATTRIBUTES.get(name, name)
-                writers[name] = KnownZeroWriters(name, verify=lambda attribute=attribute: getattr(self, attribute, None) is None)
+                writers[step.name] = absent(step.name)
         return self.recovery_quiescer
 
     def extension_services(self):
-        """The service declarations of the selected extensions, in id order. A loaded contract extension's services are
-        its gated ones (``extension_gates``), which run only while the extension is ready and in effect for an agent."""
         gates = self.extension_gates or {}
-        return tuple(declaration for extension in self.selection.extensions
-                     for declaration in ((gate.declaration() for gate in gates[extension.id]) if extension.id in gates
-                                         else extension.services()))
+        return tuple(declaration for extension in self.selection.extensions for declaration in (
+            [gate.declaration() for gate in gates[extension.id]] if extension.id in gates else extension.services()))
 
     def extension_writers(self):
-        """The lifecycle names of the selected extensions' services: required recovery writers of the barrier."""
         return tuple(declaration.name for declaration in self.extension_services())
 
     def register_recovery_writers(self, *, host_writers, browser_writers=None):
-        """Install trusted controller ports; caller-provided booleans are rejected."""
         if self.recovery_quiescer is None:
-            raise DomainError("recovery_not_quiescent", "Recovery writer barrier is not installed")
-        if host_writers is None or not callable(getattr(host_writers, "inventory_and_freeze", None)):
+            raise _not_quiescent("Recovery writer barrier is not installed")
+        if not callable(getattr(host_writers, "inventory_and_freeze", None)):
             raise TypeError("Recovery requires a concrete legacy-host inventory controller")
-        if browser_writers is None or not callable(getattr(browser_writers, "drain", None)):
+        if not callable(getattr(browser_writers, "drain", None)):
             raise TypeError("Recovery writers must implement bounded drain, including known-zero inventories")
-        self.recovery_quiescer.host_writers = host_writers
-        self.recovery_quiescer.browser_writers = browser_writers
+        self.recovery_quiescer.host_writers, self.recovery_quiescer.browser_writers = host_writers, browser_writers
 
     def require_authority(self):
-        """Per-use gate for operational access: this is the instance's one database, and writes are not paused.
-
-        The engine validated the stored target identity and the actual schema when the store was opened
-        (``validate_target`` repeats that at start); there is no migration marker to consult."""
         if self.paths is None or self.database.path != self.paths.database:
             raise DomainError("authority_invalid", "The operational database is not the selected instance database")
         with self.database.read() as uow:
@@ -241,160 +344,109 @@ class Runtime:
                 raise DomainError("maintenance", "Operational access is paused for maintenance", retryable=True)
 
     def validate_target(self):
-        """Re-validate the stored target (identity and exact schema inventory) before serving, then the gate above."""
         self.database.open_existing()
-        self.require_authority()
+        try:
+            self.require_authority()
+        except DomainError as error:
+            from qorqut.storage.maintenance_gate import advice
+            if error.code != "maintenance" or not (text := advice(self.paths)):
+                raise
+            raise DomainError(error.code, "Qorqbot does not start. " + text, retryable=error.retryable) from error
 
     def freeze_registry(self):
-        """End trusted registration: no operation can be declared or installed and no program registered once the
-        runtime serves traffic."""
         self.registry.freeze()
         if self.programs is not None:
             self.programs.freeze()
         return self
 
     def lifetime(self):
-        """The one ordered owner of this runtime's services, built from what the assembly installed and sharing the
-        runtime's cached ``LifetimeState`` (ownership, incomplete services, phase).
+        def undo_cut_off_backup():
+            from qorqut.storage.maintenance_gate import reopen_after_cut_off
+            reopen_after_cut_off(self.paths, self.database, self.ownership)
 
-        ``Runtime.start`` and ``Runtime.stop`` are its only entrypoints. The start order is the retained required one
-        (chat, activity, Signoffs, background, ...); the stop order is the retained drain order, which
-        stops the owner-visible writers first and the Signoff writer last. An optional service
-        that this composition does not install is recorded with its existing reason rather than silently omitted.
-        The Context services (``context_services``) and the history observer (``history_observer``) are read with
-        ``getattr`` and absent until composed; each stops only by its own typed evidence (``service.stopping``)."""
-        def step(name, service, start=None, stop=None, absent=None, **options):
-            return ServiceStep(name, service, (lambda: start(service)) if start else None, stop, absent, **options)
-
-        def prepare_target():
+        def validate():
             self.ownership.verify()
             self.validate_target()
-            # Offline copies may use DELETE journals. Restore concurrent reads
-            # before admission or any background writer, never during assembly.
-            self.database.enable_wal()
-
-        def prepare_browser_turns():
-            # Expire browser turns before workers can reacquire a persisted queue. This is recovery bookkeeping
-            # only; it never starts a model or watcher.
-            if self.browser_turns:
-                with self.database.transaction(operation="browser.turn.recover") as uow:
-                    self.browser_turns.recover(uow)
-
-        def sync_extensions():
-            # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
-            if self.extension_registry is not None:
-                self.extension_registry.sync(self.database, self.agentic_layer)
-                # A newly recorded extension whose private folder already holds a set-up reports what its set-up knows, as
-                # an install that finds a kept private folder does. Only the private folder is read; no service is asked.
-                if self.extension_setups is not None:
-                    self.extension_setups.kept_new()
-                # The worker of the extension change program, then the result of a change applied at this start to the
-                # one who asked.
-                with self.database.transaction() as uow:
-                    self.extension_tools.register_worker(uow)
-                from qorqut.bootstrap.extension_change import finish
-                finish(self.paths, report=self.extension_tools.report)
+            self.database.enable_wal()  # an offline copy may have left a DELETE journal
 
         def start_chat(chat):
             chat.start()
-            # The sessions whose extensions changed at this start can be restarted now that the opener can open them.
             if self.extension_restarts is not None:
                 self.extension_restarts.release()
 
-        def thread_running(attribute):
+        def start_history(observer):
+            from qorqut.operations_history.composition import start
+            start(self)
+
+        def begin(service):
+            return service.start()
+
+        def timed(service, timeout):
+            return service.stop(timeout=timeout)
+
+        def alive(attribute="thread"):
             return lambda service: bool(getattr(service, attribute, None) and getattr(service, attribute).is_alive())
 
-        stop_with_timeout = stopping.void(lambda x, timeout: x.stop(timeout=timeout))
-        stop_without_timeout = stopping.void(lambda x, timeout: x.stop())
+        stop_timed, stop_plain = stopping.void(timed), stopping.void(lambda service, timeout: service.stop())
+
+        def step(name, absent=None, start=begin, stop=stop_timed, **options):
+            service = getattr(self, STEP_ATTRIBUTES[name], None) if name in STEP_ATTRIBUTES else getattr(self, name)
+            return ServiceStep(name, service, lambda: start(service), stop, absent, **options)
 
         def extension_step(declaration):
-            return ServiceStep(declaration.name, declaration.service, lambda: (declaration.start or (lambda x: x.start()))(declaration.service),
-                               declaration.stop or stop_with_timeout, None, declaration.timeout, True, "writer", declaration.running)
+            return ServiceStep(declaration.name, declaration.service, lambda: (declaration.start or begin)(declaration.service),
+                               declaration.stop or stop_timed, timeout=declaration.timeout, required=True, running=declaration.running)
+
         steps = (
-            step("native_chat", self.native_chat, start_chat, stopping.void(lambda x, timeout: x.stop_observer(timeout=timeout)),
-                 "no native chat", required=True, running=lambda x: worker_alive(x.backend)),
-            # Advisory inbox notices to running native sessions; independent of any Chat view. It only sends through the
-            # native input arbiter and never starts, resumes or stops an agent.
-            step("inbox_nudges", self.inbox_nudges, lambda x: x.start(), stop_with_timeout, "no inbox nudges", required=True),
-            step("activity", self.activity, lambda x: x.start(), stop_without_timeout, "no agent activity", required=True),
-            step("signoffs", self.signoffs, lambda x: x.start(), stop_with_timeout, required=True, recovery="engine"),
-            step("background", self.background, lambda x: x.start(), stop_with_timeout, "background service is not attached",
-                 recovery="engine", running=lambda x: x.is_running()),
-            # The shared Context driver loop (lane B's ``runtime.context_services``): recovers mechanically on start and
-            # reports ``{"stopped", "in_flight"}`` on stop; only a stop with nothing in flight is a stop.
-            step("context", getattr(self, "context_services", None), lambda x: x.start(),
-                 stopping.context_loop(lambda x, timeout: x.stop(timeout=timeout)), "the shared Context services are not composed",
-                 required=True, running=lambda x: bool(x.running)),
-            step("terminal_control", self.terminal_control, lambda x: x.start(), stop_with_timeout, "no terminal control",
-                 timeout=35, required=True, running=thread_running("thread")),
-            step("broadcast_dispatcher", self.broadcast_dispatcher, lambda x: x.start(), stop_with_timeout,
-                 "no broadcast dispatcher", running=thread_running("thread")),
-            # The email engine child and the note writer that reads its arrivals. Both start without waiting for anything: the
-            # supervisor's thread starts the child, the writer's thread asks the engine a minute later.
-            step("mail_engine", self.mail_engine, lambda x: x.start(), stop_with_timeout, "the mail engine is not composed",
-                 timeout=15, running=lambda x: x.running()),
-            step("mail_arrivals", self.mail_arrivals, lambda x: x.start(), stop_with_timeout, "the mail arrivals writer is not composed",
-                 running=lambda x: x.running()),
-            # Retain the old ordering boundaries for installed extensions. These
-            # absent steps neither install nor start a sandbox or preview host.
-            step("sandbox", None, absent="project sandbox is not installed"),
-            step("previews", None, absent="private previews are not installed"),
-            # Do not stop/restart other writer services beneath a capture that is still completing its verified
-            # thaw and maintenance restore: recovery administration drains before the services it quiesces (``stop_order``).
-            # It is the barrier's own caller, so the barrier never drains it.
-            step("recovery_admin", self.recovery_admin, lambda x: x.start(), stop_with_timeout,
-                 "no private recovery configuration", recovery="caller"),
-            step("changes", self.changes, lambda x: x.start_external_writer_ticker(self.database.dedicated_connection),
-                 stop_without_timeout, "no change feed", required=True, running=thread_running("_ticker_thread")),
-            # The operational history observer (a later composition step): single worker, ``ObserverStop`` evidence.
-            step("history", getattr(self, "history_observer", None), lambda x: self._start_history(),
-                 stopping.history_observer(lambda x, timeout: x.stop(timeout)), "operational history is not composed",
-                 required=True, running=lambda x: x.state().started and not x.state().stopping),
-            # The nightly maintenance capture runs outside the background worker the barrier drains: it enters the barrier
-            # from its own thread, so like recovery administration it is a caller the barrier never joins, and it reports
-            # ``{"stopped", "in_flight"}`` on stop. Started last, it is unwound first.
-            step("maintenance_capture", self.maintenance_capture, lambda x: x.start(),
-                 stopping.capture_service(lambda x, timeout: x.stop(timeout=timeout)), "nightly capture is not bound",
-                 recovery="caller", running=lambda x: bool(x.running)))
-        # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
-        stop_order = ("recovery_admin", "maintenance_capture", "context", "history", "inbox_nudges",
-                      "native_chat", "terminal_control", "broadcast_dispatcher", "mail_arrivals", "mail_engine", "activity", "changes",
+            step("native_chat", "no native chat", start_chat,
+                 stopping.void(lambda chat, timeout: chat.stop_observer(timeout=timeout)),
+                 required=True, running=lambda chat: worker_alive(chat.backend), timeout=20),
+            step("expert_agents", "expert agents are not composed", running=alive()),
+            step("oncall", "On-call is not composed", running=alive()),
+            step("inbox_nudges", "no inbox nudges", required=True),
+            step("activity", "no agent activity", stop=stop_plain, required=True),
+            step("signoffs", required=True, recovery="engine"),
+            step("background", "background service is not attached", recovery="engine", running=lambda service: service.is_running()),
+            step("context", "the shared Context services are not composed", stop=stopping.context_loop(timed),
+                 required=True, running=lambda service: bool(service.running)),
+            step("agent_worker", "no host worker: this is not a server installation", timeout=15, recovery="caller", running=alive()),
+            step("schedule_engine", "no schedule engine", required=True, running=alive()),
+            step("broadcast_dispatcher", "no broadcast dispatcher", running=alive()),
+            # Anchors for extension services.
+            ServiceStep("sandbox", None, absent="project sandbox is not installed"),
+            ServiceStep("previews", None, absent="private previews are not installed"),
+            step("recovery_admin", "no private recovery configuration", recovery="caller"),
+            step("changes", "no change feed", lambda feed: feed.start_external_writer_ticker(self.database.dedicated_connection),
+                 stop_plain, required=True, running=alive("_ticker_thread")),
+            step("history", "operational history is not composed", start_history,
+                 stopping.history_observer(lambda observer, timeout: observer.stop(timeout)),
+                 required=True, running=lambda observer: observer.state().started and not observer.state().stopping),
+            step("recovery_settler", "no recovery settler", timeout=15, recovery="caller"),
+            step("maintenance_capture", "nightly capture is not bound", stop=stopping.capture_service(timed),
+                 recovery="caller", running=lambda service: bool(service.running)))
+        stop_order = ("recovery_admin", "maintenance_capture", "recovery_settler", "agent_worker", "context", "history", "inbox_nudges",
+                      "expert_agents", "oncall", "native_chat", "schedule_engine", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
-        # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
-        # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.
         steps, stop_order = arrange(steps, stop_order, self.extension_services(), extension_step)
         if self.lifetime_state is None:
             self.lifetime_state = LifetimeState(ownership=self.ownership, running=self.running)
-        return ServiceLifetime(
-            self.database, self.application.writer_admission, prepare_target,
-            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions),
-            steps, stop_order, self.lifetime_state)
+        return ServiceLifetime(self.database, self.application.writer_admission, validate,
+                               (partial(_prepare, self, self.signoffs.recover_at_start),), steps, stop_order,
+                               self.lifetime_state, before=undo_cut_off_backup)
 
     def start(self):
-        """Take instance ownership, validate the target and maintenance state, admit mutations, reconcile prepared effects,
-        then start the services in order. Mutation admission is refused from assembly until then, and again from the
-        moment a start fails. A failed start unwinds only the services this attempt started, with proof, and keeps SQLite
-        and ownership for any it cannot prove. Starting a running runtime verifies its ownership and does nothing else."""
         self.lifetime().start()
         return self
 
-    def _start_history(self):
-        from qorqut.operations_history.composition import start
-        start(self)
-
     def own_instance(self):
-        """The owned entry without services: ownership, then target validation, then mutation admission. For the CLI
-        preparation and checks that need a writable instance; ``release_instance`` ends it."""
         self.lifetime().own()
         return self
 
     def release_instance(self):
-        """End ``own_instance`` (no service was started): refuse mutations again and release ownership."""
         self.lifetime().release()
 
     @contextmanager
     def owned_preparation(self):
-        """The explicitly owned CLI preparation path: no service is started, and the instance is given back."""
         self.own_instance()
         try:
             yield self
@@ -402,463 +454,351 @@ class Runtime:
             self.release_instance()
 
     def stop(self):
-        """Refuse new work, drain the services, then seal admission and close SQLite and release ownership. Raises
-        ``ShutdownIncomplete`` (database open, ownership kept) if any writer drain failed or could not be proved."""
         return self.lifetime().stop()
-
-
-SERVICES_DO_NOT_FIT = ("Its background services could not be added: a name is already taken, or it names a step to run "
-                      "before that this Qorqbot does not have.")
-
-
-class _Declared:
-    """A service declaration standing in for its gate while the lifetime is arranged as a check."""
-
-    def __init__(self, declaration):
-        self._declaration = declaration
-
-    def declaration(self):
-        return self._declaration
 
 
 def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
                   job_consequence_verifier=None, global_capabilities_provider=human_global_capabilities,
                   job_programs=None, register_domains=None, context=None, extensions=None, extension_code=True,
                   make_tables=False):
-    """Compose the retained host over the Operations engine for the instance named by ``paths``.
-
-    The operational root is ``paths.operations`` and the database only ``paths.database``: an already initialised
-    target store, validated (never created or converted) by the engine. ``workspace`` is the absolute owner-controlled
-    protected configuration and package-source base, not a source, database, project folder or agent-workspace locator.
-    The returned registry is still open for the service assembler's last trusted registrations; whoever serves
-    traffic calls ``Runtime.freeze_registry`` first.
-
-    The Context is composed here, once and inertly (``qorqut_context.integration.service`` through the host adapter
-    ``qorqut.shared_context.service``): one queue, the filing and graph-edit ports over it, and one ``Context``/``Pipeline`` over the instance's Context locations. ``context`` is the optional
-    ``ContextSettings`` (an injected runner and/or the library's ``RunnerConfig``); without it the library defaults apply.
-    ``runtime.context_services`` is its lifecycle owner, which the host lifetime starts only once it owns the instance.
-
-    ``extensions`` is the owner's startup ``ExtensionSet`` (``qorqut.extensions.select``); omitted, it is read from the
-    trusted installation configuration. The selected storage is part of the target fingerprint, so a supplied ``database``
-    must have been opened for exactly this selection. Every selected extension is installed once, here, on the still
-    open registry: ``freeze_registry`` is the caller's.
-
-    ``make_tables=True`` (the service's start, and the runtime tests) makes the tables of the loaded contract extensions
-    whose declared tables add to the store's record, before the store is opened (``bootstrap.extension_tables.make``),
-    so it needs ``database=None``; an extension whose tables cannot be made is refused and Qorqbot starts without it.
-    Every other caller keeps ``False`` and writes nothing: a loaded extension whose tables are missing is then refused
-    for that run, as the open finds the store without them."""
+    """``workspace`` is the absolute base of the protected configuration. A ``database`` must have been opened for exactly this
+    selection. ``make_tables`` is for the service's own start; without it an extension with tables of its own sits this run out."""
     from qorqut_operations.background.programs import ProgramRegistry
+    from qorqut import extension_index, extension_registry
+    from qorqut.bootstrap.extension_install import require_complete
+    from qorqut.composition.extension_tables import recorded
 
     if not isinstance(paths, InstancePaths):
-        raise DomainError("invalid_configuration", "Assembly requires the explicit instance paths")
-    from qorqut.bootstrap.extension_install import require_complete
+        raise _misconfigured("Assembly requires the explicit instance paths")
     require_complete(paths)
     if not Path(workspace).is_absolute():
-        raise DomainError("invalid_configuration", "The protected configuration workspace must be an absolute path")
-    job_programs = job_programs if job_programs is not None else ProgramRegistry()
-    root, workspace = paths.operations, Path(workspace).resolve()
-    selection = installed_selection() if extensions is None else extensions
+        raise _misconfigured("The protected configuration workspace must be an absolute path")
+    workspace = Path(workspace).resolve()
+    configured = selection = installed_selection() if extensions is None else extensions
     if not isinstance(selection, ExtensionSet):
-        raise DomainError("invalid_configuration", "Extensions are the owner's startup selection")
-    from qorqut import extension_registry
-    # Extensions that follow the contract are found next to today's selection; an id selected both ways is refused.
-    version, platform = extension_registry.app_version(), extension_registry.current_platform()
-    found = extension_registry.discover(
-        paths, selected=selection.ids, app_version=version, platform=platform,
-        # The names come from this installation's own package map, wherever the app's files are.
-        shipped=lambda: extension_registry.contract.skill_names_of(load_sources(workspace, paths=paths)))
-    configured = selection
-    # The code part of each fine folder joins the selection; only its factory and its catalog run here. With no such
-    # folder the selection and the import path are as they were. A command that needs no extension code (``seed_instance``,
-    # the package adoption) passes ``extension_code=False`` and loads none.
+        raise _misconfigured("Extensions are the owner's startup selection")
+    release = {"app_version": extension_registry.app_version(), "platform": extension_registry.current_platform()}
+    found = extension_registry.discover(paths, selected=selection.ids, **release, shipped=lambda: (
+        extension_registry.contract.skill_names_of(load_sources(workspace, paths=paths))))
     loaded = {}
-    from qorqut.composition.extension_tables import recorded
     if make_tables and database is not None:
-        raise DomainError("invalid_configuration", "Tables are made only before the store is opened here")
+        raise _misconfigured("Tables are made only before the store is opened here")
     if extension_code:
         found, selection, loaded = extension_registry.load_code(found, selection, recorded=recorded(paths.database))
     if make_tables:
         from qorqut.bootstrap.extension_tables import make
-        for ext_id, finding in make(paths, selection, loaded).items():
-            found, selection, loaded = extension_registry.unload(found, selection, loaded, ext_id, finding)
-    elif any(item.tables is not None for item in loaded.values()):
-        # Without the step, tables that are not in the store cannot be opened; those extensions sit this run out.
-        for ext_id in [ext_id for ext_id, item in loaded.items() if item.tables is not None]:
-            found, selection, loaded = extension_registry.unload(
-                found, selection, loaded, ext_id, extension_registry.TABLES_AT_NEXT_START)
-    from qorqut.agentic.installation import open_installation
-    agentic_layer, agentic_view = open_installation(paths, configured.ids)
-    if database is None:
-        from qorqut.service.changes import ChangeFeed
-        database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
+        refused = dict(make(paths, selection, loaded))
     else:
-        if database.path != paths.database:
-            raise DomainError("invalid_configuration", "The database is not the selected instance database")
+        refused = {ext_id: extension_registry.TABLES_AT_NEXT_START for ext_id, item in loaded.items() if item.tables is not None}
+
+    def unload(findings):
+        nonlocal found, selection, loaded
+        for ext_id, finding in findings.items():
+            found, selection, loaded = extension_registry.unload(found, selection, loaded, ext_id, finding)
+    unload(refused)
+    unload({ext_id: extension_registry.NEEDS_FAILED.format(provider)
+            for ext_id, provider in extension_registry.failed_dependents(found, set(refused)).items()})
+    from qorqut.agentic.installation import RecoveryPendingError, open_installation
+    try:
+        agentic_layer, agentic_view = open_installation(paths, configured.ids)
+    except DomainError as error:
+        pending = isinstance(error, RecoveryPendingError)
+        if make_tables and (pending or getattr(error.__cause__, "code", None) == "lock_timeout"):
+            # The recovery command that a pending error names needs the lock file; after a timeout, a held instance is the better answer.
+            try:
+                InstanceOwnership(paths).acquire().release()
+            except DomainError as refusal:
+                if refusal.code == "instance_in_use" and not pending:
+                    raise
+        raise
+    if database is None:
+        from .changes import ChangeFeed
+        database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
+    elif database.path != paths.database:
+        raise _misconfigured("The database is not the selected instance database")
+    else:
         database = database.open_existing()
         require_selected_storage(database.assembly, selection, tables=recorded(paths.database))
-    from qorqut import extension_index
-    offered = extension_index.offered(extension_index.app_index(paths), found, app_version=version, platform=platform)
-    installed = extension_registry.ExtensionRegistry(found, changes=require_change_feed(database.assembly.change_publisher),
-                                                     code=loaded, offered=offered)
-    return compose_runtime(workspace, paths=paths, database=database, selection=selection, agentic_layer=agentic_layer,
-                           agentic_view=agentic_view, registry=builtin_registry(configured), worker_profiles=worker_profiles,
-                           job_consequence_verifier=job_consequence_verifier,
-                           global_capabilities_provider=global_capabilities_provider, job_programs=job_programs,
-                           register_domains=register_domains, context=context, extension_registry=installed)
+    installed = extension_registry.ExtensionRegistry(
+        found, changes=require_change_feed(database.assembly.change_publisher), code=loaded,
+        offered=extension_index.offered(extension_index.app_index(paths), found, **release))
+    if selection:
+        selection.bind_readiness(installed.contributes)
+    return compose_runtime(
+        workspace, paths=paths, database=database, selection=selection, agentic_layer=agentic_layer, agentic_view=agentic_view,
+        registry=builtin_registry(configured), worker_profiles=worker_profiles, job_consequence_verifier=job_consequence_verifier,
+        global_capabilities_provider=global_capabilities_provider, register_domains=register_domains, context=context,
+        job_programs=ProgramRegistry() if job_programs is None else job_programs, extension_registry=installed)
 
 
 def compose_runtime(workspace, *, paths, database, selection, agentic_layer, agentic_view, registry, worker_profiles=None,
                     job_consequence_verifier=None, global_capabilities_provider=human_global_capabilities,
                     job_programs, register_domains=None, context=None, extension_registry=None):
-    """The inert common composition body of ``build_runtime``: everything after the explicit inputs are validated and the
-    store is opened. ``registry`` is the still open operation registry the host then registers every handler on; the
-    ordinary runtime passes the strict target registry. ``database`` is whatever store the caller opened for its own
-    exact composition (``build_runtime`` validates it against the selected target). Nothing here starts a service,
-    takes ownership or admits a mutation. ``extension_registry`` is the installed extensions found at this start; their
-    records are written by ``Runtime.start``."""
-    root, workspace = paths.operations, Path(workspace).resolve()
+    """Inert. The order is the order of registration; lambdas read what is installed later."""
     from qorqut.dashboard_preferences import apply_operational_timezone
-    apply_operational_timezone(paths.runtime)      # the owner's saved timezone, before anything reads the clock
-    from qorqut.agents.terminal_control import validate_package as validate_terminal_package
-    from qorqut.bootstrap.email_guidance import validate_package as validate_email_guidance_package
-    core_validators = {"agent-terminal-control": validate_terminal_package, "email-management": validate_email_guidance_package}
-    require_additive_registrations(database.assembly, selection, core_validators)
+    apply_operational_timezone(paths.runtime)  # before an import reads the clock
+    from qorqut import attention_queue, extension_workspaces, management, owner_bootstrap, owner_work, workspaces
+    from qorqut.agentic.access import AgenticAccess
+    from qorqut.agentic.inbox import attach_agentic_inbox
+    from qorqut.agents import activity, attention, attention_delivery, checkpoints, diagnostics
+    from qorqut.background.integration import register_operations
+    from qorqut.bootstrap.email_guidance import validate_package
+    from qorqut.browser import access, agent_browsers, operations as browser_operations, turns
+    from qorqut.calendar import alerts, operations as calendar_operations
+    from qorqut.composition.locations import document_root
+    from qorqut.domains import (compaction_handoff, crm, owner_inputs, projects, settings_tools, timeline, timeline_delivery,
+                                timeline_owner, work_review)
+    from qorqut.domains.documents.moves import NoteMoves
+    from qorqut.domains.projects.move import ProjectMove
+    from qorqut.domains.tables.moves import TableMoves
+    from qorqut.domains.tasks import closure, moves as task_moves
+    from qorqut.experience.operations import Experience
+    from qorqut.expert_agents.messages import ExpertMessages
+    from qorqut.inbox import broadcasts, focus, owed_notice, pending_replies, private_conversations, resolve, service
+    from qorqut.managed_runtime.manager import ManagedRuntime
+    from qorqut.native_chat import chat, compaction, nudges, runtime_switch, user_input
+    from qorqut.operations_history.composition import bind as bind_history
+    from qorqut.overseer import due, operations as overseer_operations, retention
+    from qorqut.reminders.service import ReminderService
+    from qorqut.schedules.engine import ScheduleEngine
+    from qorqut.sessions.service import register as register_sessions
+    from qorqut.shared_context.service import ContextServices, compose_context
+    from qorqut.storage.maintenance_gate import RecordedGate
+    from qorqut.trace import indexer, tools
+    from qorqut.watcher.operations import Watcher
+    from qorqut.workflow_runs.operations import register as register_workflow_runs
+    from qorqut_operations.documents.relocation import DocumentRelocation
+    from .environment import register_environment
+    from .environment_write import RESOURCE, file_target, register_environment_write
+    from .local import LocalFiles, desktop_url
+
+    workspace = Path(workspace).resolve()
+    validators = {"email-management": validate_package}
+    require_additive_registrations(database.assembly, selection, validators)
     changes = require_change_feed(database.assembly.change_publisher)
+    attention_queue.watch(changes, selection)
+    owner_work.watch(changes)
+    attention.watch(changes, selection)
     locks = lock_paths(paths)
     catalog = Catalog(database, paths.runtime, registry)
     resolver = AgentConfigResolver(database, paths, registry, catalog=catalog, native_connections=selection.native_connections,
-        plugin_handlers={**core_validators, **selection.package_validators})
-    resolver.agentic_view = agentic_view
-    resolver.extensions = extension_registry
+                                   plugin_handlers={**validators, **selection.package_validators})
+    resolver.agentic_view, resolver.extensions = agentic_view, extension_registry
     if agentic_view is not None:
         agentic_view.extensions = extension_registry
         if extension_registry is not None:
             extension_registry.view = agentic_view
-    from qorqut.agentic.access import AgenticAccess
     AgenticAccess(resolver, agentic_view).register(registry)
     if global_capabilities_provider is human_global_capabilities:
-        from functools import partial
         global_capabilities_provider = partial(human_global_capabilities, additional=selection.global_capabilities)
     policy = PolicyResolver(registry, resolver, rules=HOST_POLICY_RULES, worker_profiles=worker_profiles,
-        job_consequence_verifier=job_consequence_verifier, human_global_capabilities=global_capabilities_provider)
-    installation_recovery_lock = InstallationRecoveryLock(locks.recovery)
-    # Mutations are refused from assembly: only the owned startup path (ownership, then target validation) admits them.
-    recovery_admission = RecoveryAdmission(installation_lock=installation_recovery_lock, serving=False)
-    def environment_file(resource):
-        from .environment_write import file_target
-        return file_target(runtime, resource)
-
-    # One ProgramRegistry and the one BackgroundAuthority that derives its worker identities and bounds their output.
+                            job_consequence_verifier=job_consequence_verifier, human_global_capabilities=global_capabilities_provider)
+    recovery_lock = InstallationRecoveryLock(locks.recovery)
+    admission = RecoveryAdmission(installation_lock=recovery_lock, serving=False)
     authority = BackgroundAuthority(database, job_programs)
-    # File targets are resolved lazily: the document, environment, artifact and agent-bootstrap resolvers exist only
-    # once the Application and its domains do, but the Signoff service applies through the sealed applier.
     file_targets = FileTargetResolver(lambda resource: domains.resolve_file_target(resource))
-    file_targets.register("project_environment_files", lambda resource: environment_file(resource))
+    file_targets.register(RESOURCE, lambda resource: file_target(runtime, resource))
     file_targets.register("artifact_files", lambda resource: publisher.resolve_file_target(resource))
     file_targets.register("agent_bootstrap_files", lambda resource: agents.resolve_file_target(resource))
     file_applier = FileApplier(database, file_targets.seal(), locks=locks)
-    # The Signoff service names itself the Application's stager and binds to it once. Its ports resolve the retained
-    # management and Focus domains at call time; they are bound as soon as those exist (below).
     signoff_domains = SignoffDomains()
-    signoffs = SignoffService(database, signoff_ports(signoff_domains, private_signoffs=selection.private_signoffs, outcomes=selection.signoff_outcomes), locks=locks, file_applier=file_applier)
-    application = Application(database, registry, policy=policy, signoffs=signoffs,
-                              context_resolver=policy.refresh_context, writer_admission=recovery_admission,
-                              delegation=HostDelegationProvider(), review_exceptions=HOST_REVIEW_EXCEPTIONS,
-                              delegated_creation_groups=HOST_DELEGATED_CREATION_GROUPS)
+    signoffs = SignoffService(database, signoff_ports(
+        signoff_domains, private_signoffs=retired_operations.with_retired_names(selection.private_signoffs),
+        outcomes=retired_operations.with_retired_names(selection.signoff_outcomes)), locks=locks, file_applier=file_applier)
+    application = Application(database, registry, policy=policy, signoffs=signoffs, context_resolver=policy.refresh_context,
+                              writer_admission=admission, review_exceptions=HOST_REVIEW_EXCEPTIONS)
     signoffs.bind(application)
-    application.file_executor = PreparedFileExecutor(database, file_applier, writer_admission=recovery_admission)
+    application.file_executor = PreparedFileExecutor(database, file_applier, writer_admission=admission)
     install_contribution(registry, signoffs.contribution())
-    # The owner's spending rule: one operation that only exists to be named by a paid tool's ``prepare``. It is
-    # registered once here, before any extension is installed, so a paid tool may name it from its first call.
     spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
-    agents.register(registry, application)
-    from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations
-    delegation = OperationalDelegation()
-    application.operational_delegation = delegation
-    delegation_operations = OperationalDelegationOperations(delegation).register(registry, application)
+    agents.register(registry, application, extension_capabilities=selection.global_capabilities)
     publisher = CatalogOperations(catalog, sources=load_sources(workspace, paths=paths))
     publisher.register(registry, application)
-    from qorqut.shared_context.service import ContextServices, compose_context
     composed = compose_context(application, paths, context)
     if register_domains is None:
-        from qorqut.domains import register_project_domains
-        register_domains = register_project_domains
+        from qorqut.domains import register_project_domains as register_domains
     domains = register_domains(registry, application, paths, catalog=catalog, agent_resolver=resolver, job_programs=job_programs,
                                filing=composed.filing, graph_edits=composed.graph_edits, queue=composed.queue,
                                on_revision=composed.on_revision, extensions=selection)
-    if extension_registry is not None and getattr(domains, "tasks", None) is not None:
+    tasks = getattr(domains, "tasks", None)
+    if extension_registry is not None and tasks is not None:
         from qorqut.extension_records import HostRecordTypes
-        domains.tasks.record_types = HostRecordTypes(extension_registry)
-
-    from qorqut.inbox.service import InboxService
-    # The new-mail notes come from the host's own email engine, so their source is the host's, joined to the selection's.
-    from qorqut.mail_engine.arrivals import source_handler as mail_arrivals_handler
-    inbox = InboxService(application, domains, resolver=resolver,
-                         sources=selection.sources.joined(mail_arrivals_handler())).register()
-    delegation_operations.inbox = inbox
-    from qorqut.management import ManagementService
-    management = ManagementService(application, inbox=inbox).register()
-    resolver.management = management
-    from qorqut.browser.turns import BrowserTurnQueue
-    runtime = Runtime(database, root, workspace, registry, resolver, policy, application,
-                   agents, catalog, publisher, domains, file_applier, signoffs, inbox=inbox, management=management,
-                   agentic_layer=agentic_layer, agentic_view=agentic_view, extension_registry=extension_registry,
-                   programs=job_programs, authority=authority, signoff_domains=signoff_domains,
-                   delegation=delegation, delegation_operations=delegation_operations, paths=paths, locks=locks,
-                   browser_turns=BrowserTurnQueue(delegation=delegation),
-                   ownership=InstanceOwnership(paths),
-                   # The background slot is a zero-writer inventory only while no background service is attached (the
-                   # check is made each time the barrier runs); attaching one replaces it with a real controller.
-                   recovery_quiescer=RecoveryQuiescer(database, admission=recovery_admission,
-                                                     background=KnownZeroWriters("background", verify=lambda: runtime.background is None),
-                                                     signoffs=BoundedWriter(signoffs, "signoffs"),
-                                                     installation_lock=installation_recovery_lock,
-                                                     required=RECOVERY_REQUIRED),
-                   selection=selection, extensions=selection.instances())
-    from qorqut.browser.access import BrowserAccess
-    runtime.browser_access = BrowserAccess(runtime)
-    from qorqut.browser.operations import register_agent_browser_management, register_browser_operation
-    register_browser_operation(runtime)
-    register_agent_browser_management(runtime)
-    from qorqut.browser.agent_browsers import AgentBrowserManager
-    runtime.browser_manager = AgentBrowserManager(runtime)
+        tasks.record_types = HostRecordTypes(extension_registry)
+    inbox = service.InboxService(application, domains, resolver=resolver, sources=selection.sources).register()
+    resolver.management = management.ManagementService(application, inbox=inbox).register()
+    runtime = Runtime(
+        database, paths.operations, workspace, registry, resolver, policy, application, agents, catalog, publisher, domains,
+        file_applier, signoffs, inbox=inbox, management=resolver.management, agentic_layer=agentic_layer, agentic_view=agentic_view,
+        extension_registry=extension_registry, programs=job_programs, authority=authority, signoff_domains=signoff_domains,
+        paths=paths, locks=locks, browser_turns=turns.BrowserTurnQueue(), ownership=InstanceOwnership(paths),
+        recovery_quiescer=RecoveryQuiescer(
+            database, admission=admission, signoffs=BoundedWriter(signoffs, "signoffs"), installation_lock=recovery_lock,
+            background=KnownZeroWriters("background", verify=lambda: runtime.background is None),
+            maintenance_gate=RecordedGate(database, paths), required=RECOVERY_WRITERS),
+        selection=selection, extensions=selection.instances())
+    ExpertMessages(runtime).register()
+    runtime.recovery_settler = RecoverySettler(runtime.recovery_quiescer)
+    runtime.browser_access = access.BrowserAccess(runtime)
+    browser_operations.register_browser_operation(runtime)
+    browser_operations.register_agent_browser_management(runtime)
+    runtime.browser_manager = agent_browsers.AgentBrowserManager(runtime)
     runtime.changes = changes
-    from qorqut.operations_history.composition import bind as bind_history
     bind_history(runtime)
     runtime.context_services = ContextServices(composed, database, paths, programs=job_programs, reader=domains.shared_context,
                                                changes=changes)
-    from qorqut.inbox.broadcasts import Broadcasts
-    runtime.broadcasts = Broadcasts(inbox).register()
-    from qorqut.agents.terminal_control import TerminalControl
-    runtime.terminal_control = TerminalControl(runtime).register()
-    from qorqut.native_chat.chat import NativeChat
-    from qorqut.overseer.retention import Retention
-    runtime.overseer_retention = Retention(runtime)
-    # The managed runtime reads ``runtime.paths`` and, when it opens a session, ``runtime.managed_launch`` (installed later by service
-    # composition, read at that moment); the session probe, input arbiter and backend share it through ``NativeChat``.
-    from qorqut.managed_runtime.manager import ManagedRuntime
+    runtime.broadcasts = broadcasts.Broadcasts(inbox).register()
+    runtime.overseer_retention = retention.Retention(runtime)
     runtime.managed_runtime = ManagedRuntime(runtime)
-    runtime.native_chat = NativeChat.build(runtime, managed=runtime.managed_runtime)
+    runtime.native_chat = chat.NativeChat.build(runtime, managed=runtime.managed_runtime)
+    session_work = runtime.native_chat.session_work
     if extension_registry is not None:
-        # A switch, or a status change into or out of ``ready``, restarts the open sessions whose extensions in effect changed.
-        # Changes recorded while the service starts are held until Chat has started (``Runtime.lifetime``).
-        from qorqut.native_chat.extension_restart import ExtensionRestarts
-        runtime.extension_restarts = ExtensionRestarts(runtime.native_chat, extension_registry, held=True)
-        from qorqut.extension_operations import register as register_extension_operations
-        register_extension_operations(registry, extension_registry, runtime.extension_restarts, runtime=runtime)
-        # Ordubashy's asks to install, update or remove a downloaded extension, held for the owner's approval.
         from qorqut.domains.extension_tools import ExtensionTools
+        from qorqut.extension_operations import register as register_extension_operations
+        from qorqut.native_chat.extension_restart import ExtensionRestarts
+        runtime.extension_restarts = ExtensionRestarts(  # held until Chat has started
+            runtime.native_chat, extension_registry, held=True,
+            start=lambda work: runtime.native_chat.session_work.later("extension-restart", work))
+        register_extension_operations(registry, extension_registry, runtime.extension_restarts, runtime=runtime)
         runtime.extension_tools = ExtensionTools(runtime, extension_registry).register()
-    # The terminal backend is installed later by service composition and read late (``runtime.terminal_control.backend``), so it
-    # is not needed here. The switch reads everything late too; the service recovers an interrupted one once all of it exists.
-    from qorqut.native_chat.runtime_switch import RuntimeSwitch
-    runtime.runtime_switch = RuntimeSwitch(runtime)
-    from qorqut.overseer.operations import OverseerOperations
-    runtime.overseer = OverseerOperations(runtime).register()
-    from qorqut.native_chat.nudges import NudgeBackend, delivery_view, isolated, paced
-    # The shared reminder service is registered (its operations, legacy wrappers, delivery adapter and runtime.reminders /
-    # application.reminders) before the nudge pass can call its reconcile; it needs only the application and inbox; owner delivery uses a selected extension.
-    from qorqut.reminders.service import ReminderService
+    runtime.runtime_switch = runtime_switch.RuntimeSwitch(runtime, spawn=session_work.spawner("runtime-switch"))
+    runtime.overseer = overseer_operations.OverseerOperations(runtime).register()
     ReminderService(runtime).register()
-    # Snooze expiry runs in the nudge pass's own write unit over the Task service's routing ports and this database: it
-    # emits one durable event per due generation and responsibility, changes no Task, acknowledges nothing and starts no
-    # agent. Without a Task service there are no snoozes to reconcile.
-    tasks = getattr(domains, "tasks", None)
-    from qorqut.overseer.due import reconcile as reconcile_due
-    # A worker whose session cannot take input leaves its assigned work unseen. Once a minute the pass reads the nudge
-    # attempts and sends Ordubashy one inbox event per worker that has been unreachable for a while; it touches no
-    # session and changes no worker.
-    from qorqut.agents import unreachable
-    from qorqut.managed_runtime import mode as runtime_mode
-    # The mode is asked on every pass (the owner can switch while the service runs): in Terminals mode nothing wakes a worker.
-    unreachable_workers = paced(UNREACHABLE_PASS_SECONDS,
-                                lambda uow: unreachable.reconcile(uow, terminal=runtime_mode.is_terminal(runtime.paths)))
+    paced, isolated, delivery_view, reconcile_due = nudges.paced, nudges.isolated, nudges.delivery_view, due.reconcile
+    calendar_alerts = paced(20.0, lambda uow: runtime.calendar_alerts.apply(uow))
+    duties = (
+        ("Usage limit notices", paced(5.0, lambda uow: runtime.native_chat.usage_limits.apply(uow))),
+        ("Reminder reconcile", lambda uow: runtime.reminders.reconcile(uow)),
+        ("Due extraction reconcile", lambda uow: reconcile_due(runtime, uow)),
+        ("Private Signoff delivery reconcile", paced(30.0, lambda uow: (
+            runtime.private_conversations.reconcile_signoff_deliveries(uow, runtime.resolver.runtime_context)))),
+        ("Experience runs due", lambda uow: runtime.experience.runs.due(uow)),
+        ("Watcher runs due", lambda uow: runtime.watcher.runs.due(uow)),
+        ("Workflow runs given", lambda uow: runtime.workflow_runs.due(uow)),
+        ("Delta proposal decisions", paced(60.0, lambda uow: runtime.experience.settle(uow))),
+        ("Retire rule check cards", once(lambda uow: runtime.experience.retire_checks(uow))),
+        ("Context action digest", paced(60.0, composed.action_digests.run)))
 
     def reconcile_inbox(uow):
-        # The one bounded inbox reconcile hook: the retained Task snoozes, the shared reminders' due boundaries and pending
-        # deliveries, then the durable due-extraction membership and its ordinary inbox event in this same host transaction.
-        # The reminder pass isolates its own failures with savepoints, so a bad reminder never blocks the rest. Each
-        # duty is isolated the same way: one that fails is rolled back and reported alone instead of discarding the
-        # others on every pass.
+        """A duty that fails is rolled back alone."""
         if tasks:
             isolated(uow, "Task snooze reconcile", lambda: tasks.reconcile_snoozes(uow))
-        isolated(uow, "Reminder reconcile", lambda: runtime.reminders.reconcile(uow))
-        isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
-        isolated(uow, "Unreachable worker reconcile", lambda: unreachable_workers(uow))
-        # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
-        # approval the Signoff observer missed (and a rule its card's edit or rejection). Starting a run is the native Chat backend's pass (``experience/runs.py``).
-        isolated(uow, "Experience runs due", lambda: runtime.experience.runs.due(uow))
-        isolated(uow, "Delta proposal decisions", lambda: settle_proposals(uow))
-        isolated(uow, "Rule check decisions", lambda: settle_checks(uow))
-        # The daily Action digest: once a local day is over (00:15 in the installation's time zone), its recorded Actions
-        # become one Context input that the Context queue files with one model run; a missed day is caught up here.
-        isolated(uow, "Context action digest", lambda: action_digests(uow))
+        if runtime.calendar_alerts is not None:
+            isolated(uow, "Calendar alerts", partial(calendar_alerts, uow))
+        for name, duty in duties:
+            isolated(uow, name, partial(duty, uow))
 
-    action_digests = paced(60.0, composed.action_digests.run)
-    settle_proposals = paced(60.0, lambda uow: runtime.experience.settle(uow))
-    settle_checks = paced(60.0, lambda uow: runtime.experience.settle_checks(uow))
-    runtime.inbox_nudges = NudgeBackend.build(runtime, inbox, reconcile=reconcile_inbox)
-    from qorqut.agentic.inbox import attach_agentic_inbox
+    runtime.inbox_nudges = nudges.NudgeBackend.build(runtime, inbox, reconcile=reconcile_inbox)
     attach_agentic_inbox(runtime, agentic_layer, inbox)
     inbox.delivery = lambda agent_id: delivery_view(runtime.inbox_nudges, agent_id)
-    from qorqut.calendar.operations import CalendarOperations
-    runtime.calendar = CalendarOperations(
-        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections).register()
-
-    from .local import LocalFiles
-    from qorqut.inbox.focus import FocusService
-    runtime.focus = FocusService(inbox, signoffs).register()
-    from qorqut.native_chat.user_input import UserInput
-    UserInput(runtime).register()
-    # Retained Signoff domains are management routing, the Focus attention board and Chat's tab reads (the open tabs a
-    # browser-action request names). Selected connectors supply their own private visibility and outcome callbacks through
-    # the explicit extension declarations.
-    signoff_domains.bind(management=management, focus_board=runtime.focus.board, user_input=runtime.user_input).require()
-    from qorqut.inbox.private_conversations import PrivateConversations
-    runtime.private_conversations = PrivateConversations(inbox, references=signoffs.notes).register()
-    # The owner's own messages across every agent's chat and the private threads, for the owner and the coordinator.
-    from qorqut.domains.owner_inputs import OwnerInputs
-    OwnerInputs(runtime).register()
-    # The owner's Settings page as two tools for the coordinator: the same reads and changes as the owner's own routes.
-    from qorqut.domains.settings_tools import SettingsTools
-    SettingsTools(runtime).register()
-    # The timelines of Tasks, Projects and Global: any agent reads one it may read; only the coordinator files.
-    from qorqut.domains.timeline import Timeline
-    Timeline(runtime).register()
-    # The owner's dashboard reads of them: one item's timeline and every open question.
-    from qorqut.domains.timeline_owner import TimelineOwner
-    TimelineOwner(runtime).register()
-    from qorqut.domains.timeline_delivery import TimelineDelivery
-    runtime.timeline_delivery = resolver.timeline_delivery = TimelineDelivery(runtime)
-    # Its companion: what the records say was done over the same period.
-    from qorqut.domains.work_review import WorkReview
-    WorkReview(runtime).register()
-    # Every agent's own compaction: the handoff it files before its conversation is closed, and what the next one starts with.
-    from qorqut.domains.compaction_handoff import CompactionHandoff
-    CompactionHandoff(runtime).register()
-    # What asks for that handoff when the context fills, then closes the conversation and opens the next one. It runs on the
-    # native Chat backend's pass and does nothing unless QORQUT_OWN_COMPACTION is set.
-    from qorqut.native_chat.compaction import CompactionController
-    runtime.compaction = CompactionController(runtime)
-    # The Learning Applier's two scheduled workflows (the daily experience extraction and the weekly review and application):
-    # their tools, the queue of runs, and the delta proposals that follow the owner's choice on their approval requests.
-    from qorqut.experience.operations import Experience
+    runtime.calendar = calendar_operations.CalendarOperations(
+        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections,
+        sends_invitations=selection.calendar_sends_invitations).register()
+    runtime.calendar_alerts = alerts.CalendarAlerts(runtime)
+    runtime.focus = focus.FocusService(inbox, signoffs).register()
+    user_input.UserInput(runtime).register()
+    signoff_domains.bind(management=runtime.management, focus_board=runtime.focus.board, user_input=runtime.user_input).require()
+    runtime.private_conversations = private_conversations.PrivateConversations(inbox, references=signoffs.notes).register()
+    resolve.InboxResolve(inbox, signoffs, owner_inputs.OwnerInputs(runtime).register()).register()
+    runtime.pending_replies = pending_replies.PendingReplies()
+    runtime.owed_notice = owed_notice.OwedNotice(runtime)
+    for part in (settings_tools.SettingsTools, timeline.Timeline, timeline_owner.TimelineOwner):
+        part(runtime).register()
+    runtime.timeline_delivery = resolver.timeline_delivery = timeline_delivery.TimelineDelivery(runtime)
+    work_review.WorkReview(runtime).register()
+    compaction_handoff.CompactionHandoff(runtime).register()
+    runtime.compaction = compaction.CompactionController(runtime, spawn=session_work.spawner("compaction-replace"))
+    runtime.trace = indexer.TraceIndexer(runtime)
     signoff_domains.observe(Experience(runtime).register().signoff_updated)
-    # The six Project record operations: one existing Project's inventory, item reads and explicit cross-scope links.
-    from qorqut.domains.projects import ProjectRecords
-    runtime.projects = ProjectRecords(application, domains.items).register(registry)
-    # Subprojects: place a Project under another Project, or back at the top level, with its folder.
-    from qorqut.domains.projects.move import ProjectMove
+    Watcher(runtime).register()
+    tools.Trace(runtime).register()
+    register_workflow_runs(runtime)
+    register_sessions(runtime)
+    runtime.schedule_engine = ScheduleEngine(runtime, changes=changes)
+    documents = DocumentRelocation(lambda project, path: document_root(paths, project, path))
+    runtime.projects = projects.ProjectRecords(application, domains.items).register(registry)
     runtime.project_move = ProjectMove(application, paths).register(registry)
-    # Move to project: three operations over the engine's task relocation, plus the host adapter for private conversations,
-    # Focus cards and unsupported bindings. The adapter is attached here, before the registry freezes.
-    from qorqut.domains.tasks.moves import TaskMoves
-    runtime.task_moves = TaskMoves(application, domains.tasks).register(registry)
-    # Move tables to project: the preview and the atomic relocation of whole Tables (rows, history, CRM memberships, discussion).
-    # Move notes to project, and the uploaded file a moved table was imported from: files go to the destination's folder.
-    from qorqut.composition.locations import document_root
-    from qorqut.domains.documents.moves import NoteMoves
-    from qorqut.domains.tables.moves import TableMoves
-    from qorqut_operations.documents.relocation import DocumentRelocation
-    document_moves = DocumentRelocation(lambda project, path: document_root(paths, project, path))
-    runtime.table_moves = TableMoves(application, documents=document_moves).register(registry)
-    runtime.note_moves = NoteMoves(application, document_moves).register(registry)
-    # The aggregate CRM activity read: the Domain's local activity merged with the directly linked sources, which are read
-    # through the composed Task, Signoff, Action and document readers. It owns no storage and writes nothing.
-    from qorqut.domains.crm import CRMActivityOperations
-    runtime.crm_activity = CRMActivityOperations(application, domains.crm, domains.tasks, domains.items, signoffs).register(registry)
-    from qorqut.workspaces import WorkspaceService
-    runtime.workspaces = WorkspaceService(application, types=selection.workspace_types()).register(registry)
-    from qorqut.owner_bootstrap import OwnerSessionBootstrap
-    runtime.owner_bootstrap = OwnerSessionBootstrap(domains.documents, paths).register(registry)
-    from qorqut.agents.activity import AgentActivity
-    runtime.activity = AgentActivity(runtime).register()
-    resolver.activity = runtime.activity
-    from qorqut.agents.checkpoints import AgentCheckpoints
-    runtime.checkpoints = AgentCheckpoints(runtime)
-    from qorqut.agents.attention import register_attention
-    attention = register_attention(runtime)
-    archive = getattr(runtime.domains, 'archive', None)
-    if archive is not None:
-        # Archiving a project takes its Tasks off every Todo board in the same write.
-        archive.release_todos = attention.release_project
-    # Closing a Task takes it off every Todo board and Focus and cancels agents' follow-up reminders, in the same write.
-    # A worker's done closure is also recorded as an Action there, admitted through the Actions' one ``on_revision``.
-    from qorqut.domains.tasks.closure import TaskClosure
-    from qorqut.domains.tasks.closure_actions import ClosureActions
-    actions = runtime.domains.actions
-    runtime.domains.tasks.on_change = TaskClosure(attention, runtime.focus.board, runtime.reminders,
-                                                  ClosureActions(actions.on_revision, clock=actions.clock))
-    # The one-time alignment of older records with their Tasks needs both boards.
-    runtime.domains.records_health.bind(attention, runtime.focus.board)
-    from qorqut.agentic.attention import register_workflow_attention
-    register_workflow_attention(runtime)
-    # A delegated Task's plan: the step tools, and the reading of where a plan stands for tasks_get.
-    from qorqut.agents.task_plans import register_task_plans
-    register_task_plans(runtime)
-    from qorqut.agents.attention_delivery import attach_attention_runtime
-    attach_attention_runtime(runtime)
-    runtime.focus.desktop_url = lambda: next((pair['value'] for pair in LocalFiles(runtime).environment_pairs(None)
-        if pair['key'] == 'DESKTOP_CONTROL_URL'), None)
-    from .environment import register_environment
+    runtime.task_moves = task_moves.TaskMoves(application, domains.tasks).register(registry)
+    runtime.table_moves = TableMoves(application, documents=documents).register(registry)
+    runtime.note_moves = NoteMoves(application, documents).register(registry)
+    runtime.crm_activity = crm.CRMActivityOperations(application, domains.crm, domains.tasks, domains.items, signoffs).register(registry)
+    runtime.workspaces = workspaces.WorkspaceService(
+        application, types=selection.workspace_types(),
+        hosted=None if extension_registry is None else extension_workspaces.HostWorkspaceTypes(extension_registry)).register(registry)
+    runtime.owner_bootstrap = owner_bootstrap.OwnerSessionBootstrap(domains.documents, paths).register(registry)
+    runtime.activity = resolver.activity = activity.AgentActivity(runtime).register()
+    runtime.checkpoints = checkpoints.AgentCheckpoints(runtime)
+    todos = attention.register_attention(runtime)
+    if getattr(domains, "archive", None) is not None:
+        domains.archive.release_todos = todos.release_project
+    domains.tasks.on_change = closure.TaskClosure(todos, runtime.focus.board, runtime.reminders)
+    domains.records_health.bind(todos, runtime.focus.board)
+    attention_delivery.attach_attention_runtime(runtime)
+    runtime.focus.desktop_url = lambda: desktop_url(LocalFiles(runtime))
     register_environment(runtime)
-    from .environment_write import register_environment_write
     register_environment_write(runtime)
-    from qorqut.background.integration import register_operations
     register_operations(runtime, job_programs, authority)
-    from qorqut.agents.diagnostics import AgentDiagnostics
-    AgentDiagnostics(runtime).register()
-    # The selected extensions are installed once, on the open registry, before any caller freezes it or serves traffic.
-    # Today's extensions fail the start as they always did; a contract extension's code part is installed apart
-    # (``install_code``): a fault in it leaves Qorqbot running and the extension needing attention, with nothing of it
-    # registered. Its tools are declared only then, so ``builtin_registry`` above has today's selection only.
-    contract = extension_registry.loaded if extension_registry is not None else frozenset()
+    diagnostics.AgentDiagnostics(runtime).register()
+    contract = frozenset() if extension_registry is None else extension_registry.loaded
     for extension in selection.extensions:
         if extension.id not in contract:
             extension.install(runtime)
     if extension_registry is not None:
-        # The paid-lookup door exists before any code part is installed, so a provider's install can offer it.
-        from qorqut.extension_lookups import PaidLookups
-        runtime.paid_lookups = PaidLookups(extension_registry)
-        from qorqut.extension_registry import NOT_LOADED, install_code
-        install_code(runtime, extension_registry, registry)
-        # Set-ups run through one place, for the owner's card and Ordubashy's tool alike. A loaded contract extension's
-        # services are gated by its status and the agents it is in effect for; nothing of it starts before that.
-        from qorqut.extension_setup import ExtensionSetups, GatedService
-        runtime.extension_setups = ExtensionSetups(extension_registry, extension_registry.setup_handler)
-        # Every loaded code part has an entry, empty for one refused, so its own services never run. Its services join
-        # only when the lifetime can still be arranged with them (their names and anchors fit the steps that will really
-        # run); otherwise the extension needs attention and Qorqbot starts without it.
-        from qorqut.extensions import ServiceDeclaration
-        runtime.extension_gates = dict.fromkeys(contract, ())
-        state = runtime.lifetime_state      # the check builds the lifetime early; its shared state is made at start
-        arranged = False
-        if extension_registry.code:         # with no code part loaded the lifetime is not built here at all
-            try:
-                runtime.lifetime()
-                arranged = True
-            except Exception:  # noqa: BLE001 - today's extensions fail the start as they always did
-                pass
-        for ext_id, item in list(extension_registry.code.items()):
-            try:
-                declared = tuple(item.extension.services())
-                if not all(isinstance(declaration, ServiceDeclaration) for declaration in declared):
-                    raise TypeError("not a service declaration")
-            except Exception as fault:  # noqa: BLE001 - only the kind of fault is said
-                extension_registry.refuse_code(ext_id, NOT_LOADED.format(type(fault).__name__))
-                continue
-            if arranged and declared:
-                runtime.extension_gates[ext_id] = tuple(_Declared(declaration) for declaration in declared)
-                try:
-                    runtime.lifetime()
-                except Exception:  # noqa: BLE001 - a name or an anchor that does not fit
-                    runtime.extension_gates[ext_id] = ()
-                    extension_registry.refuse_code(ext_id, SERVICES_DO_NOT_FIT)
-                    continue
-            runtime.extension_gates[ext_id] = tuple(
-                GatedService(ext_id, declaration, extension_registry, changes=changes) for declaration in declared)
-        runtime.lifetime_state = state
-    runtime.recovery_quiescer.required = (*RECOVERY_REQUIRED, *runtime.extension_writers())
+        _install_contract_extensions(runtime, contract)
+    runtime.recovery_quiescer.required = (*RECOVERY_WRITERS, *runtime.extension_writers())
     return runtime
+
+
+def _install_contract_extensions(runtime, contract):
+    """A fault becomes the extension's finding; Qorqbot runs without it."""
+    from qorqut.calendar import contacts
+    from qorqut.extension_contacts import CALENDAR, ContactTimes
+    from qorqut.extension_lookups import PaidLookups
+    from qorqut.extension_record_fields import RecordFields
+    from qorqut.extension_registry import NEEDS_FAILED, NOT_LOADED, failed_dependents, install_code
+    from qorqut.extension_setup import ExtensionSetups, GatedService
+    from qorqut.extensions import ServiceDeclaration
+    installed = runtime.extension_registry
+    # Before the code parts, whose install may use these.
+    runtime.paid_lookups = PaidLookups(installed)
+    runtime.contact_times = ContactTimes(installed).provide(CALENDAR, partial(contacts.read, runtime.calendar))
+    runtime.record_fields = RecordFields(runtime)
+    install_code(runtime, installed, runtime.registry)
+    retired_operations.apply_to(runtime.registry)
+    runtime.extension_setups = ExtensionSetups(installed, installed.setup_handler)
+    gates = runtime.extension_gates = dict.fromkeys(contract, ())
+
+    def refuse(ext_id, finding):
+        gates[ext_id] = ()
+        installed.refuse_code(ext_id, finding)
+        for dependent, provider in failed_dependents(installed.found, {ext_id}).items():
+            if dependent not in installed._unloaded:
+                installed.refuse_code(dependent, NEEDS_FAILED.format(provider))
+                gates[dependent] = ()
+
+    def arranges():
+        try:
+            runtime.lifetime()
+            return True
+        except Exception:
+            return False
+
+    state = runtime.lifetime_state  # ``arranges`` makes one
+    arranged = bool(installed.code) and arranges()
+    for ext_id, item in list(installed.code.items()):
+        if ext_id not in installed.code:
+            continue
+        try:
+            declared = tuple(item.extension.services())
+            if not all(isinstance(declaration, ServiceDeclaration) for declaration in declared):
+                raise TypeError("not a service declaration")
+        except Exception as fault:
+            refuse(ext_id, NOT_LOADED.format(type(fault).__name__))
+            continue
+        if arranged and declared:
+            gates[ext_id] = tuple(SimpleNamespace(declaration=lambda declaration=declaration: declaration) for declaration in declared)
+            if not arranges():
+                refuse(ext_id, SERVICES_DO_NOT_FIT)
+                continue
+        gates[ext_id] = tuple(GatedService(ext_id, declaration, installed, changes=runtime.changes) for declaration in declared)
+    runtime.lifetime_state = state

@@ -2,16 +2,21 @@
 of a cursor that is ahead, the heartbeat, the ``done`` event of a refused read and that a disconnect ends the stream's reads. The
 intervals are shortened so nothing here waits long; reads are counted, never timed. Needs the service extras (Starlette, anyio);
 without them the module is skipped."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import asyncio
+import json
+from pathlib import Path
+import sys
 import threading
 import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).parent))
+
 from qorqut_operations.contracts import DomainError
+from test_differences import applied
 
 try:
     import anyio
@@ -229,6 +234,105 @@ class FedStreamBehaviourTest(StreamBehaviourTest):
         from qorqut.native_chat.stream_wake import wakes_for
         if hasattr(self, "feed"):
             self.assertEqual(len(wakes_for(self.feed)), 0)
+
+
+class PagedChat(CountingChat):
+    """With a page of three entries, of which each revision adds one."""
+
+    def __init__(self, revision=0):
+        super().__init__(revision)
+        self.pages = 0
+
+    def state(self, principal_id, agent_id, *, limit=50):
+        self.pages += 1
+        if self.error is not None:
+            raise self.error
+        entries = [{"id": str(number), "text": "an entry of some length " * 4}
+                   for number in range(self.revision - limit, self.revision)]
+        return {"revision": self.revision, "cursor": self.revision, "session": {"state": "live"}, "entries": entries}
+
+
+@unittest.skipUnless(SERVICE, "Starlette is not installed")
+class PageTest(unittest.TestCase):
+    """``?page=``: the event brings what changed in the page."""
+
+    def setUp(self):
+        from qorqut.native_chat import http
+        from qorqut.service.changes import ChangeFeed
+        self.http, self.feed = http, ChangeFeed()
+        for name, value in (("POLL_SECONDS", 0.01), ("FALLBACK_SECONDS", 0.03), ("HEARTBEAT_SECONDS", 3600)):
+            patcher = mock.patch.object(http, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        from qorqut.native_chat.stream_wake import wakes_for
+        self.assertEqual((len(wakes_for(self.feed)), len(wakes_for(self.feed).pages)), (0, 0))
+
+    def events(self, chat, revisions, *, clients=1, **query):
+        """The pages of the events that each client gets while the revision moves on."""
+        async def run():
+            query.setdefault("cursor", str(chat.revision))
+            opened = [await Client(chat, query={"page": "3", **query}, changes=self.feed).open() for _ in range(clients)]
+            try:
+                pages = [[] for _ in opened]
+                for revision in revisions:
+                    if revision != chat.revision:
+                        for client in opened:  # each has begun to wait
+                            with self.assertRaises(asyncio.TimeoutError):
+                                await client.next(timeout=0.1)
+                    chat.revision = revision
+                    for client, seen in zip(opened, pages):
+                        seen.append(json.loads(frames(await client.next())["data"]).get("page"))
+                return pages
+            finally:
+                for client in opened:
+                    await client.close()
+        return asyncio.run(run())
+
+    def test_the_differences_lead_from_the_page_of_the_read_to_that_of_each_change(self):
+        chat = PagedChat(7)
+        held = self.http._tagged_page(chat, OWNER, AGENT, 3)
+        tag = held.pop("tag")
+        for page in self.events(chat, (8, 9, 12), tag=tag)[0]:
+            self.assertEqual(page["base"], tag)
+            held, tag = applied(held, page, self.http.PAGE_KEYS), page["tag"]
+        expected = self.http._tagged_page(chat, OWNER, AGENT, 3)
+        self.assertEqual({**held, "tag": tag}, expected)
+
+    def test_a_missing_or_old_tag_gives_the_full_page_and_an_activity_change_no_entry(self):
+        for query in ({}, {"tag": "old"}):
+            with self.subTest(query):
+                first, second = self.events(PagedChat(7), (8, 9), **query)[0]
+                self.assertEqual((first["base"], first["keys"]["entries"]), (None, "id"))
+                self.assertEqual([entry["id"] for entry in first["full"]["entries"]], ["5", "6", "7"])
+                self.assertEqual([entry["id"] for entry in second["lists"]["entries"]["items"]], ["8"])
+        chat = PagedChat(7)
+        entries = chat.state(OWNER, AGENT, limit=3)["entries"]
+        with mock.patch.object(chat, "state", lambda *owned, limit: {
+                "revision": chat.revision, "session": {"working": chat.revision}, "entries": entries}):
+            _, moved = self.events(chat, (8, 9))[0]
+        self.assertEqual((moved["set"], moved["lists"]), ({"revision": 9, "session": {"working": 9}}, {}))
+
+    def test_the_streams_of_one_agent_share_a_read_of_its_page(self):
+        chat = PagedChat(7)
+        pages = self.events(chat, (8,), clients=3)
+        self.assertEqual((pages[0], len(pages)), (pages[1], 3))
+        self.assertEqual(chat.pages, 1)
+
+    def test_a_page_that_cannot_be_read_is_left_out_and_lost_access_ends_the_stream(self):
+        chat = PagedChat(7)
+        with mock.patch.object(chat, "state", side_effect=OSError("broken")), self.assertLogs(self.http.LOG, "WARNING"):
+            self.assertEqual(self.events(chat, (8,)), [[None]])
+
+        async def run():
+            client = await Client(chat, query={"page": "3", "cursor": "8"}, changes=self.feed).open()
+            chat.error = DomainError("not_found", "Select an active registered agent")
+            try:
+                return await client.next()
+            finally:
+                await client.close()
+        self.assertEqual(asyncio.run(run()), "event: done\ndata: {}\n\n")
 
 
 class CommittingChat(CountingChat):

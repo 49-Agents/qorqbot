@@ -63,7 +63,7 @@ load executable modules, shell commands, or arbitrary program definitions.
 ## Independent queues
 
 Each queue executes one job at a time. Context completion checks use `context`;
-installed Fastmail, WhatsApp and Slack connectors declare `email`, `whatsapp` and `slack` queues.
+built-in Fastmail, WhatsApp, Slack and iMessage connectors declare `email`, `whatsapp`, `slack` and `imessage` queues.
 Other programs use `general`. Absent connectors add no queues. The routine
 scheduler runs separately so a slow job does not block admission of due work.
 
@@ -170,14 +170,16 @@ structured outputs, errors, and recorded models; failure notifications use stabl
 run IDs. Stop targets the registered namespace and exact job/project, including
 older jobs whose immutable saved definitions omit presentation scope.
 
-- `routines_list` and `routines_runs`: `{items, next_cursor}`.
-- `routines_get`: `{routine}`; `routines_preview`: `{slots, timezone}`.
-- `routines_costs`: `{usd, runs, routines, projects}` with retained per-run calls.
-- Routine mutations: `{records, job_ids}`; CAS uses `options.expected_revision`.
+- `schedules_list` (kind script): `{schedules, next_cursor}`, each with its `routine` program view; `schedules_history` with
+  `runs: true`: `{runs, next_cursor}`.
+- `schedules_get`: `{schedule, recent_firings}`; `schedules_preview`: `{slots, timezone}`.
+- `schedules_script_costs`: `{usd, runs, routines, projects}` with retained per-run calls.
+- Script schedule mutations (`schedules_script_set`, `schedules_script_stop`, pause, remove, run now): `{schedule, ...}`; CAS uses
+  `expected_revision` (the schedule's revision).
 - `learnings_list`: `{items, counts, next_cursor}`; `learnings_get`: `{item, cores}`.
 - Owner learning review/edit: `{item}`; extraction: `{job_id, state}`.
 - `jobs_get`: `{job}`, selected project by default. Global jobs require explicit
-  `scope: "global"` and global routine rights. The optional Fastmail provider's mutation jobs are observed through its
+  `scope: "global"` and global routine rights. The built-in Fastmail extension's mutation jobs are observed through its
   own `fastmail_receipt_get`, which needs only the `manage_fastmail` account grant.
 - `background.status(project_id)` returns scoped current/recent jobs and invalid
   definitions. It is an internal already-authorized adapter port.

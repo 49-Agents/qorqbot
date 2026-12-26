@@ -1,23 +1,14 @@
-"""Set-up and background work of contract extensions (EXTENSION-CONTRACT.md sections 3, 6 and 10).
-
-``ExtensionSetups`` is the one place a set-up is run: the owner's card and Ordubashy's tool both go through it. It calls
-the extension's ``SetupHandler`` only when somebody acts on that extension, and writes the outcome as the extension's
-status through the registry (``ExtensionRegistry.set_status``). Nothing calls a handler at start or to show a list: the
-list shows the status the registry holds. ``GatedService`` keeps an extension's background service running only while
-the extension is ``ready`` and in effect for at least one agent.
-
-``KeySetup`` is the ready-made ``SetupHandler`` for set-up kind ``key``: the owner types the values the manifest lists in
-``setup.fields`` on the Connections card, or Ordubashy hands them in with ``extensions_setup`` and the action ``give``,
-and they go straight to the extension's private folder as ``setup.json``. A typed value is never logged, never returned
-and never put into a note or an error.
-"""
+"""Set-up and background work of contract extensions; a typed value is never logged, returned or noted."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
+from dataclasses import replace
 import json
 import logging
 import threading
+import time
+from urllib.parse import urlsplit
 
 from qorqut_operations.contracts import DomainError
 
@@ -29,46 +20,78 @@ LOGGER = logging.getLogger(__name__)
 
 SETUP_FILE = "setup.json"
 CHECK_FAILED = "The values were not accepted. Check them and type them again."
-# True both for a damaged file and for one saved before an update added or dropped a set-up field.
+# Fits a damaged file and one saved before an update changed the set-up fields.
 SET_UP_AGAIN = "The saved set-up does not fit this extension any more. Set it up again."
+SIGN_IN_SECONDS = 15 * 60
+SIGN_IN_EXPIRED = "This sign-in has expired. Start it again."
+SIGN_IN_CODE = "That is not a sign-in code."
+NO_SIGN_IN = "This extension has no sign-in."
+SIGN_IN_FAILED = "The sign-in could not be started. Try again."
+KEY_REFUSED = "extension_key_refused"  # new values refused while ready: the old key and status stay
+HANDLER_FAILED = "Set-up stopped with an error. Try again."
+NOT_LOADED = "The extension's code is not loaded, so it cannot be set up."
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def _web_address(url):
+    parts = urlsplit(url or "")
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+def _ask_adapter(action, call, *args):
+    try:
+        return call(*args)
+    except DomainError:
+        raise
+    except Exception as problem:
+        LOGGER.warning("extension_sign_in_failed action=%s error=%s", action, type(problem).__name__)
+        raise DomainError("operation_unavailable", SIGN_IN_FAILED) from None
 
 
 class KeySetup:
-    """Set-up kind ``key``. ``fields`` are the manifest's ``setup.fields`` (each with an ``id``). ``check(values)`` is the
-    extension's own test of the typed values before they are kept; it may ask its service. It accepts by returning None
-    and refuses by raising ``DomainError``; anything else it returns is a refusal too. The message of that
-    ``DomainError`` is shown to the owner and to Ordubashy as the note, so it must be a fixed sentence that never contains
-    any part of a value. (``ExtensionSetups.accept`` replaces a note that contains a whole typed value with a fixed one; a
-    partial quote cannot be caught.)
+    """`check(values)` returns None or raises DomainError with the note; `sign_in` has start(url) -> (open_url, pending), finish(code, pending, url) -> values."""
 
-    The status is ``not_set_up`` while nothing is saved, ``ready`` while ``setup.json`` reads as exactly the current
-    fields, and ``needs_attention`` otherwise (a file that is damaged or not private, or one saved before an update of the
-    extension changed its fields)."""
+    def __init__(self, folder, fields, check, *, sign_in=None,
+                 clock=time.monotonic):
+        def require(condition, message):
+            if not condition:
+                raise DomainError("invalid_installation", message)
 
-    def __init__(self, folder: PrivateFolder, fields, check: Callable[[Mapping[str, str]], None]):
-        if not isinstance(folder, PrivateFolder):
-            raise DomainError("invalid_installation", "A key set-up keeps its values in the extension's private folder")
+        require(isinstance(folder, PrivateFolder), "A key set-up keeps its values in the extension's private folder")
         ids = tuple(getattr(field, "id", None) for field in fields)
-        if not ids or not all(isinstance(name, str) and name for name in ids) or len(set(ids)) != len(ids):
-            raise DomainError("invalid_installation", "A key set-up needs the manifest's setup fields, each with its own id")
-        if not callable(check):
-            raise DomainError("invalid_installation", "A key set-up needs a check of the typed values")
-        self.folder, self.fields, self.check = folder, ids, check
+        require(ids and all(isinstance(name, str) and name for name in ids) and len(set(ids)) == len(ids),
+                "A key set-up needs the manifest's setup fields, each with its own id")
+        require(callable(check), "A key set-up needs a check of the typed values")
+        require(sign_in is None or all(callable(getattr(sign_in, name, None)) for name in ("start", "finish")),
+                "A sign-in adapter needs a start and a finish")
+        self.folder, self.fields, self.check, self.sign_in, self.clock = folder, ids, check, sign_in, clock
+        self._open = None
+        self._open_lock = threading.Lock()
 
-    def status(self) -> SetupStatus:
+    def values(self):
+        data = self.folder.read(SETUP_FILE)
+        if data is None:
+            return None
+        try:
+            saved = json.loads(data)
+        except ValueError:
+            saved = None
+        if (not isinstance(saved, dict) or set(saved) != set(self.fields)
+                or not all(isinstance(value, str) for value in saved.values())):
+            raise DomainError("operation_unavailable", SET_UP_AGAIN)
+        return saved
+
+    def status(self):
         try:
             saved = self.values()
         except DomainError:
             return SetupStatus("needs_attention", SET_UP_AGAIN)
         return SetupStatus("not_set_up" if saved is None else "ready")
 
-    def start(self, request) -> SetupStatus:
-        # The values are typed on the card or given by Ordubashy; Qorqbot holds "setting up" meanwhile.
+    def start(self, request):
         return self.status()
 
-    def accept(self, values: Mapping[str, str]) -> SetupStatus:
-        """Keep the typed values when ``check`` accepts them. A refused check keeps what was saved before and gives
-        ``needs_attention`` with the check's fixed message."""
+    def accept(self, values):
         if not isinstance(values, Mapping) or any(name not in self.fields for name in values):
             raise DomainError("validation_error", "Only these values are accepted: " + ", ".join(self.fields))
         missing = [name for name in self.fields if not (isinstance(values.get(name), str) and values[name])]
@@ -76,68 +99,72 @@ class KeySetup:
             raise DomainError("validation_error", "These values are missing: " + ", ".join(missing))
         typed = {name: values[name] for name in self.fields}
         try:
-            answer = self.check(dict(typed))
+            note = None if self.check(dict(typed)) is None else CHECK_FAILED
         except DomainError as problem:
-            return SetupStatus("needs_attention", str(problem.message or "") or CHECK_FAILED)
+            note = str(problem.message or "")
+            # A check may quote a key the caller never saw (a sign-in's), so screen it here too.
+            if not note or any(value in note for value in typed.values()):
+                note = CHECK_FAILED
         except Exception:
-            return SetupStatus("needs_attention", CHECK_FAILED)
-        if answer is not None:
-            return SetupStatus("needs_attention", CHECK_FAILED)
+            note = CHECK_FAILED
+        if note is not None:
+            return SetupStatus("needs_attention", note)
         self.folder.write(SETUP_FILE, json.dumps(typed, sort_keys=True).encode())
-        return self.status()
+        return self._close_sign_in()
 
-    def image(self) -> bytes | None:
+    def sign_in_start(self, return_url):
+        if self.sign_in is None:
+            raise DomainError("operation_unavailable", NO_SIGN_IN)
+        answer = _ask_adapter("start", self.sign_in.start, return_url)
+        if not (isinstance(answer, tuple) and len(answer) == 2 and isinstance(answer[0], str) and answer[0]):
+            raise DomainError("operation_unavailable", SIGN_IN_FAILED)
+        open_url, pending = answer
+        with self._open_lock:
+            self._open = {"pending": pending, "return_url": return_url, "started_at": self.clock()}
+        return replace(self.status(), open_url=open_url)
+
+    def sign_in_finish(self, code, return_url):
+        if self.sign_in is None:
+            raise DomainError("operation_unavailable", NO_SIGN_IN)
+        with self._open_lock:
+            taken, self._open = self._open, None
+        if not (isinstance(code, str) and 8 <= len(code) <= 2048 and not any(char.isspace() for char in code)):
+            raise DomainError("validation_error", SIGN_IN_CODE)
+        if taken is None or taken["return_url"] != return_url or self.clock() - taken["started_at"] > SIGN_IN_SECONDS:
+            raise DomainError(KEY_REFUSED, SIGN_IN_EXPIRED)
+        return self.accept(_ask_adapter("finish", self.sign_in.finish, code, taken["pending"], return_url))
+
+    def image(self):
         return None
 
-    def cancel(self) -> SetupStatus:
+    def _close_sign_in(self):
+        with self._open_lock:
+            self._open = None
         return self.status()
 
-    def disconnect(self) -> SetupStatus:
+    def cancel(self):
+        return self._close_sign_in()
+
+    def disconnect(self):
         self.folder.remove(SETUP_FILE)
-        return self.status()
-
-    def values(self) -> dict | None:
-        """The saved values, for the extension's own work only; None when nothing is saved. Saved values that cannot be
-        read as exactly the current fields are refused with a fixed message."""
-        data = self.folder.read(SETUP_FILE)
-        if data is None:
-            return None
-        try:
-            saved = json.loads(data)
-        except ValueError:
-            raise DomainError("operation_unavailable", SET_UP_AGAIN) from None
-        if not isinstance(saved, dict) or set(saved) != set(self.fields) or not all(isinstance(v, str) for v in saved.values()):
-            raise DomainError("operation_unavailable", SET_UP_AGAIN)
-        return saved
+        return self._close_sign_in()
 
 
-# -- running a set-up -------------------------------------------------------------------------------------------------
-HANDLER_FAILED = "Set-up stopped with an error. Try again."
-NOT_LOADED = "The extension's code is not loaded, so it cannot be set up."
-PNG = b"\x89PNG\r\n\x1a\n"     # the pairing image is a PNG: its first eight bytes
-
-
-def can_set_up(entry) -> bool:
-    """Whether set-up can work for an ``InstalledExtension``: its manifest was read, neither its folder nor its code was
-    refused, and it can run here. Set-up cannot cure any of these, so the card offers no set-up step without it."""
+def can_set_up(entry):
     return (entry.manifest is not None and not entry.refused_findings
             and entry.status not in ("unsupported", "not_installed"))
 
 
+def _unless_refused(ready, outcome):
+    if ready and isinstance(outcome, SetupStatus) and outcome.state == "needs_attention":
+        raise DomainError(KEY_REFUSED, outcome.note or CHECK_FAILED)  # raising leaves the status as it was
+    return outcome
+
+
 class ExtensionSetups:
-    """Runs the set-up of the installed extensions. ``registry`` is the ``ExtensionRegistry``; ``handler(ext_id)`` gives
-    the loaded extension's ``setup_handler()``, or None when its code is not loaded.
+    """`handler(ext_id)` gives its setup_handler(), or None."""
 
-    Each action takes the extension's own lock, calls its handler and writes what the handler reports as the status, in
-    one transaction of the registry's store. A start that the handler answers with ``not_set_up`` (a key still has to be
-    given, or the owner has to sign in) is written as ``setting_up``. A ``DomainError`` from a handler is a refusal: it is
-    raised again and the status is left as it was. ``accept`` holds the typed values, so it is the one place that screens
-    them: a note or a refusal message that contains a whole typed value is replaced by a fixed sentence. Any other error
-    writes ``needs_attention`` with a fixed note; only the kind of error is logged. For set-up kind ``none`` there is
-    nothing to do and every action answers the status as it is. Every action answers the extension as the registry now
-    lists it (``InstalledExtension``)."""
-
-    def __init__(self, registry, handler: Callable[[str], object]):
+    def __init__(self, registry, handler):
         self.registry, self._handler = registry, handler
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -152,33 +179,17 @@ class ExtensionSetups:
             raise DomainError("invalid_transition", f"The extension {ext_id!r} cannot be set up: {entry.note}")
         return entry
 
-    def status(self, ext_id, *, connection=None):
-        """The extension as the registry lists it. No handler is asked."""
-        return self.registry.get(ext_id, connection=connection)
-
-    def kept(self, ext_id):
-        """After an install that found the extension's private folder kept from an earlier removal: write the status its
-        set-up reports now, so a kept key that still fits the fields is ``ready`` again. A newly recorded extension whose
-        private folder already holds a set-up is the same case (``kept_new``)."""
-        return self._run(ext_id, "kept", lambda handler: handler.status())
-
-    def kept_new(self):
-        """After a start recorded extensions for the first time: the status each new set-up reports now, as ``kept`` does
-        after an install that found its private folder kept. Only the private folder is read; nothing contacts the
-        extension's service. One whose set-up cannot work here keeps the status the start wrote."""
-        for ext_id in self.registry.recorded_now():
-            try:
-                self.kept(ext_id)
-            except DomainError:
-                pass  # no code loaded, refused or unsupported here: the status stays as the start found it
+    def _loaded(self, ext_id):
+        handler = self._handler(ext_id)
+        if handler is None:
+            raise DomainError("operation_unavailable", NOT_LOADED)
+        return handler
 
     def _run(self, ext_id, action, call, *, starting=False, screen=lambda text: text):
         entry = self._usable(ext_id)
         if entry.manifest.setup_kind == "none":
             return entry
-        handler = self._handler(ext_id)
-        if handler is None:
-            raise DomainError("operation_unavailable", NOT_LOADED)
+        handler = self._loaded(ext_id)
         with self._lock(ext_id):
             try:
                 outcome = call(handler)
@@ -187,7 +198,7 @@ class ExtensionSetups:
                 if screen(message) == message:
                     raise
                 raise DomainError(problem.code, screen(message)) from None
-            except Exception as problem:  # noqa: BLE001 - a broken handler is the extension's note, never its text
+            except Exception as problem:
                 LOGGER.warning("extension_setup_failed extension=%s action=%s error=%s", ext_id, action,
                                type(problem).__name__)
                 outcome = None
@@ -198,79 +209,128 @@ class ExtensionSetups:
                 self.registry.set_status(ext_id, state, screen(outcome.note) or None, uow=uow)
         return self.registry.get(ext_id)
 
-    def start(self, ext_id, request: SetupStart):
+    def status(self, ext_id, *, connection=None):
+        return self.registry.get(ext_id, connection=connection)
+
+    def kept(self, ext_id):
+        return self._run(ext_id, "kept", lambda handler: handler.status())
+
+    def kept_new(self):
+        for ext_id in self.registry.recorded_now():
+            try:
+                self.kept(ext_id)
+            except DomainError:
+                pass
+
+    def start(self, ext_id, request):
         if not isinstance(request, SetupStart):
             raise DomainError("validation_error", "A set-up start says who asked for it.")
         return self._run(ext_id, "start", lambda handler: handler.start(request), starting=True)
 
-    def accept(self, ext_id, values: Mapping[str, str]):
-        """The typed values, from the owner's card or Ordubashy's ``give``; they reach the handler only and are never
-        logged or answered."""
+    def accept(self, ext_id, values, *, keep_ready=False):
+        """`keep_ready`: a ready extension refuses bad values and stays as it was."""
         typed = [value for value in (values.values() if isinstance(values, Mapping) else ())
                  if isinstance(value, str) and value]
 
         def screen(text):
             return CHECK_FAILED if text and any(value in text for value in typed) else text
-        return self._run(ext_id, "accept", lambda handler: handler.accept(values), screen=screen)
+
+        ready = keep_ready and self._usable(ext_id).status == "ready"
+        return self._run(ext_id, "accept", lambda handler: _unless_refused(ready, handler.accept(values)),
+                         screen=screen)
+
+    def _signing_in(self, ext_id, method):
+        entry = self._usable(ext_id)
+        if not entry.manifest.setup_sign_in:
+            raise DomainError("invalid_transition", f"The extension {ext_id!r} has no sign-in.")
+        if not callable(getattr(self._loaded(ext_id), method, None)):
+            raise DomainError("operation_unavailable", NO_SIGN_IN)
+        return entry
+
+    def sign_in_start(self, ext_id, return_url):
+        """(entry, open_url)."""
+        self._signing_in(ext_id, "sign_in_start")
+        opened = []
+
+        def call(handler):
+            outcome = handler.sign_in_start(return_url)
+            if isinstance(outcome, SetupStatus):
+                if not _web_address(outcome.open_url):
+                    raise DomainError("operation_unavailable", SIGN_IN_FAILED)
+                opened.append(outcome.open_url)
+            return outcome
+
+        entry = self._run(ext_id, "sign_in_start", call, starting=True)
+        return entry, opened[0] if opened else None
+
+    def sign_in_finish(self, ext_id, code, return_url):
+        ready = self._signing_in(ext_id, "sign_in_finish").status == "ready"
+
+        def screen(text):
+            return SIGN_IN_FAILED if isinstance(code, str) and code and code in text else text
+
+        return self._run(ext_id, "sign_in_finish",
+                         lambda handler: _unless_refused(ready, handler.sign_in_finish(code, return_url)), screen=screen)
 
     def cancel(self, ext_id):
         return self._run(ext_id, "cancel", lambda handler: handler.cancel())
 
+    def refresh(self, ext_id):
+        if self._usable(ext_id).manifest.setup_kind != "pairing":
+            raise DomainError("invalid_transition", f"The extension {ext_id!r} has no pairing to refresh.")
+        return self._run(ext_id, "refresh", lambda handler: handler.status())
+
     def disconnect(self, ext_id):
         return self._run(ext_id, "disconnect", lambda handler: handler.disconnect())
 
-    def image(self, ext_id) -> bytes | None:
-        """The pairing code image for the owner's route: a PNG, or None for anything else. The status is not changed."""
-        entry = self._usable(ext_id)
-        handler = None if entry.manifest.setup_kind == "none" else self._handler(ext_id)
-        if handler is None:
-            return None
+    def _peek(self, ext_id, handler, action, method):
         with self._lock(ext_id):
             try:
-                image = handler.image()
-            except Exception as problem:  # noqa: BLE001 - no image is shown, the card keeps its status
-                LOGGER.warning("extension_setup_failed extension=%s action=image error=%s", ext_id, type(problem).__name__)
+                return getattr(handler, method)()
+            except Exception as problem:
+                LOGGER.warning("extension_setup_failed extension=%s action=%s error=%s", ext_id, action,
+                               type(problem).__name__)
                 return None
-        if not (isinstance(image, bytes) and image.startswith(PNG)):
-            if image is not None:
-                LOGGER.warning("extension_setup_failed extension=%s action=image error=not_png", ext_id)
+
+    def link(self, ext_id):
+        handler = self._handler(ext_id) if self._usable(ext_id).manifest.setup_kind == "pairing" else None
+        if handler is None:
             return None
-        return image
+        link = getattr(self._peek(ext_id, handler, "link", "status"), "link", None)
+        if not isinstance(link, str) or not link or any(char.isspace() for char in link):
+            return None
+        return link if _web_address(link) else None
+
+    def image(self, ext_id):
+        handler = self._handler(ext_id) if self._usable(ext_id).manifest.setup_kind != "none" else None
+        if handler is None:
+            return None
+        image = self._peek(ext_id, handler, "image", "image")
+        if isinstance(image, bytes) and image.startswith(PNG):
+            return image
+        if image is not None:
+            LOGGER.warning("extension_setup_failed extension=%s action=image error=not_png", ext_id)
+        return None
 
 
-# -- background work --------------------------------------------------------------------------------------------------
 def _in_background(work):
     threading.Thread(target=work, name="extension-gate", daemon=True).start()
 
 
 class GatedService:
-    """One ``ServiceDeclaration`` of a contract extension, run only while the extension is ``ready`` and in effect for
-    at least one agent (``ExtensionRegistry.active``, rule 9).
+    """running() is the lifetime's view, not the inner service's, so recovery resumes a gated-off one."""
 
-    ``declaration()`` is what joins the service lifetime in place of the extension's own: the lifetime starts and stops
-    this object, and the recovery barrier drains and resumes it, as it would the extension's service. While the lifetime
-    has it started, every registry change of the extension (``ExtensionRegistry.subscribe``) checks again whether the
-    inner service should run, and starts or stops it. Stopping for the barrier or the lifetime stops the inner service
-    through the extension's own stop adapter, so its proof is the extension's. ``changes`` is the process's change feed:
-    a commit that writes agent profiles (an agent retired, or its role changed) checks again too, since it writes nothing
-    to the registry. ``schedule`` runs a check off the committing thread (a thread of its own unless a test gives
-    another).
-
-    ``running()`` says whether the lifetime has this step started, not whether the inner service runs: the barrier
-    resumes only what it found running, and a gated off service must come back after it. An inner start that fails is
-    logged and not running; the next change tries again."""
-
-    def __init__(self, ext_id, declaration: ServiceDeclaration, registry, *, changes=None, schedule=_in_background):
+    def __init__(self, ext_id, declaration, registry, *, changes=None, schedule=_in_background):
         self.ext_id, self.inner, self.registry, self._schedule = ext_id, declaration, registry, schedule
         self._inner_stop = declaration.stop or stopping.void(lambda service, timeout: service.stop(timeout=timeout))
         self._lock = threading.RLock()
-        self._started = False       # the lifetime has this step started
-        self._running = False       # the inner service was started and not proven stopped since
+        self._started = False
+        self._running = False  # inner service started and not proven stopped since
         registry.subscribe(self.changed)
         if changes is not None:
             changes.add_listener(self.feed)
 
-    def declaration(self) -> ServiceDeclaration:
+    def declaration(self):
         inner = self.inner
         return ServiceDeclaration(inner.name, self, inner.start_before, inner.stop_before,
                                   start=lambda service: service.start(), stop=self._stop,
@@ -281,26 +341,26 @@ class GatedService:
             self._started = True
         self.reconcile()
 
+    def _halt(self, name, timeout):
+        proof = self._inner_stop(name, self.inner.service, timeout)
+        self._running = getattr(proof, "state", None) != "drained"  # anything else still runs
+        return proof
+
     def _stop(self, name, service, timeout):
         with self._lock:
             self._started = False
-            if not self._running:
-                return stopping.drained(name)
-            proof = self._inner_stop(name, self.inner.service, timeout)
-            self._running = getattr(proof, "state", None) != "drained"
-            return proof
+            return self._halt(name, timeout) if self._running else stopping.drained(name)
 
-    def running(self) -> bool:
+    def running(self):
         with self._lock:
             return self._started
 
     def changed(self, changes):
-        """The registry's subscriber, on the committing thread: only schedules a check."""
         if any(change.extension == self.ext_id for change in changes):
             self._schedule(self.reconcile)
 
     def feed(self, event):
-        """The change feed's listener, on the committing thread: only schedules a check."""
+        # A retired or re-roled agent writes nothing to the registry.
         if "agent_profiles" in (event.get("tables") or ()):
             self._schedule(self.reconcile)
 
@@ -308,21 +368,16 @@ class GatedService:
         with self._lock:
             if not self._started:
                 return
+            inner = self.inner
             try:
-                self._reconcile()
-            except Exception as problem:  # noqa: BLE001 - the next change or the next start checks again
-                LOGGER.warning("extension_service_failed extension=%s service=%s error=%s", self.ext_id, self.inner.name,
+                wanted = self.registry.active(self.ext_id)
+                if wanted and self._running and inner.running and not inner.running(inner.service):
+                    self._running = False
+                if wanted and not self._running:
+                    (inner.start or (lambda service: service.start()))(inner.service)
+                    self._running = True
+                elif not wanted and self._running:
+                    self._halt(inner.name, inner.timeout)
+            except Exception as problem:
+                LOGGER.warning("extension_service_failed extension=%s service=%s error=%s", self.ext_id, inner.name,
                                type(problem).__name__)
-
-    def _reconcile(self):
-        wanted = self.registry.active(self.ext_id)
-        if wanted and self._running and self.inner.running and not self.inner.running(self.inner.service):
-            # The inner service ended by itself: this check starts it again.
-            self._running = False
-        if wanted and not self._running:
-            (self.inner.start or (lambda service: service.start()))(self.inner.service)
-            self._running = True
-        elif not wanted and self._running:
-            proof = self._inner_stop(self.inner.name, self.inner.service, self.inner.timeout)
-            # Only a drained proof is a stop; anything else still runs and the next check stops it again.
-            self._running = getattr(proof, "state", None) != "drained"

@@ -1,55 +1,19 @@
-"""History-export coverage of the relationship edges and their reviews: the exact scalar columns the operational snapshot
-carries.
-
-The host adds them to its fixed catalog, in its ``host.relationships`` contribution: ``EDGE_EXPORTS``, then the Context
-entity export of ``records.exports``, then ``REVIEW_EXPORTS`` (the committed order); nothing here discovers a table at
-runtime.
-"""
-
 from qorqut_operations.history_exports import Integer, TableExport, Text
 
-EDGE_EXPORTS = (
-    TableExport('relationships', {
-        'project_id': Text(nullable=True),
-        'id': Text(),
-        'from_type': Text(),
-        'from_id': Text(),
-        'to_type': Text(),
-        'to_id': Text(),
-        'role': Text(),
-        'context': Text(),
-        'revision': Integer(),
-        'created_at': Text(),
-        'updated_at': Text(),
-        'created_by': Text(nullable=True),
-    }, ('project_id', 'id')),
-)
 
+def _export(table, key, **columns):
+    """``columns`` gives the type of each column that is not required text."""
+    return TableExport(table, {name: columns.get(name, Text()) for name in _COLUMNS[table].split()}, key)
+
+
+_COLUMNS = {
+    "relationships": "project_id id from_type from_id to_type to_id role context revision created_at updated_at created_by",
+    "context_reviews": "project_id id relationship_id item_type item_id source_type source_id source_token relationship_revision "
+                       "result explanation actor_id prepared_at created_at",
+    "context_review_states": "project_id relationship_id item_type item_id review_id revision created_at updated_at",
+}
+EDGE_EXPORTS = (_export("relationships", ("project_id", "id"), revision=Integer(), project_id=Text(nullable=True),
+                        created_by=Text(nullable=True)),)
 REVIEW_EXPORTS = (
-    TableExport('context_reviews', {
-        'project_id': Text(),
-        'id': Text(),
-        'relationship_id': Text(),
-        'item_type': Text(),
-        'item_id': Text(),
-        'source_type': Text(),
-        'source_id': Text(),
-        'source_token': Text(),
-        'relationship_revision': Integer(),
-        'result': Text(),
-        'explanation': Text(),
-        'actor_id': Text(),
-        'prepared_at': Text(),
-        'created_at': Text(),
-    }, ('project_id', 'id')),
-    TableExport('context_review_states', {
-        'project_id': Text(),
-        'relationship_id': Text(),
-        'item_type': Text(),
-        'item_id': Text(),
-        'review_id': Text(),
-        'revision': Integer(),
-        'created_at': Text(),
-        'updated_at': Text(),
-    }, ('project_id', 'relationship_id', 'item_type', 'item_id')),
-)
+    _export("context_reviews", ("project_id", "id"), relationship_revision=Integer()),
+    _export("context_review_states", ("project_id", "relationship_id", "item_type", "item_id"), revision=Integer()))

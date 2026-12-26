@@ -15,13 +15,16 @@ For a local build:
 1. Run the relevant current application and tooling tests. The `Checks` workflow
    lists their installation requirements and executable commands; obsolete test
    inventories are not release gates.
-2. Export the exact commit with `python3 qorqut-code/tools/export-unified.py --repository /absolute/repo --commit COMMIT --with-fastmail --output EXPORT`.
+2. Export the exact commit with `python3 qorqut-code/tools/export-unified.py --repository /absolute/repo --commit COMMIT --output EXPORT`.
    Git metadata and private working files are never exported.
 3. Run `python3 qorqut-code/tools/distribution/runtime_source.py project --source EXPORT --output RUNTIME_SOURCE --report PROJECTION.json`.
-4. Build the WhatsApp helper wheel and its corresponding-source archive with
+4. Build the WhatsApp helper and its corresponding-source archive with
    `python3 qorqut-code/extensions/whatsapp/tools/build.py --work WHATSAPP` (Mac:
    `--target macos-arm64 --sign-identity IDENTITY`), then run
-   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-google --with-openrouter --with-slack --with-whatsapp WHATSAPP/WHEEL.whl`.
+   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-whatsapp WHATSAPP/WHEEL.whl`.
+   The helper build's wheel is checked against the export, and its helper, build record
+   and notices are put into the WhatsApp extension folder of `PREPARED/src`; no
+   WhatsApp wheel is installed, and the copy's source manifest is sealed again for those files.
    Unchanged pure-Python first-party wheels reuse the content-checked cache. The
    receipt records source, wheel hashes, reuse and resolved dependencies. No
    native toolchain is built or copied.
@@ -37,10 +40,25 @@ For a local build:
    The exact archive runs as a nonroot user with networking disabled. Check fresh
    setup, missing-tool messages, restart, supported repeated updates and retained
    task/document/owner/DB identity. Keep the report and failure logs.
-7. Build only the optional bundles being released and qualify them against this
-   exact core archive with `check_optional_extensions.py`. Publish the WhatsApp
+   For a release that advertises in-app update, also pass `--previous-archive PREVIOUS.tar.gz`, an
+   earlier release built with data carry and of another version. The run then ends with the carry
+   cases in a second installation folder, and they are required for such a release:
+   `carry-install-previous` (the previous release installs), `carry-previous-records` (it writes
+   synthetic records), `carry-update` (updating to the candidate keeps those records, the candidate
+   runs and verifies), `carry-interrupted-before-data` (an update killed as soon as its journal says
+   `carrying`, before the carry has changed saved data, is refused at start and put back by
+   `./qorqbot update --recover`; the previous release reads its records again),
+   `carry-interrupted-after-data` (the same, killed after the saved instance data differs from the
+   update's own backup record; after recovery every saved path equals that record again) and
+   `carry-refused-checksum` (a wrong checksum changes nothing). A previous archive
+   without `runtime/update_carry.py` (1.7.0 and older) fails with a message saying so, and a pair
+   of the same version fails before the carry cases run. Without the argument the report says
+   `"carry_cases": "not run (no previous archive)"`. `check_posix.py` takes the same argument for the Mac archive.
+7. Publish the WhatsApp
    `*-source.tar.gz` from step 4 beside the download of the same platform, with the
-   Linux offline rebuild evidence. Actual provider sign-in, native clients/browser and stock-host checks
+   Linux offline rebuild evidence. No extension of today is built as a separate
+   bundle, so nothing is qualified beside the archive. Actual provider sign-in, native
+   clients/browser and stock-host checks
    are separate from synthetic offline qualification.
 8. Preserve the verified archives and checksums, source commit, dependency/license
    notices, source artifacts, test evidence and platform limitations. Complete the
@@ -54,6 +72,8 @@ release from that `main` commit and tag it there.
 Only the owner changes repository visibility. Existing installations require
 explicit database/instruction compatibility checks and migration evidence; a
 fresh-install or same-archive update test does not establish those properties.
+The carry cases of step 6 (`--previous-archive`) are that evidence for an update from
+that previous release only; another earlier release needs its own run.
 
 ## Additional platforms
 
@@ -102,8 +122,7 @@ then refuse rather than infer that the installation's tools are stopped. Native
 CLI startup/status/stop inspect their saved PID identities, not all processes.
 See MACOS.md for the remaining advanced Linux-only facilities.
 
-Build optional Telegram with a Mac Pillow wheel. Fastmail uses platform-neutral
-wheels. The built-in WhatsApp helper is built on an Apple silicon Mac with
+The built-in WhatsApp helper is built on an Apple silicon Mac with
 `extensions/whatsapp/tools/build.py --target macos-arm64 --work NEW_DIRECTORY --sign-identity IDENTITY`
 (Go and Xcode's C compiler first); it runs the race tests and signs the helper.
 Publish the resulting matching GPL corresponding-source archive. Do not relabel a

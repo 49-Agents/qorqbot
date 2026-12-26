@@ -3,6 +3,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {openChatInput} = require('./chat-input');
 // Terminals mode: the page says so (`agentMode`) and the payload is a terminal agent's (`execution: 'terminal'`). Needs a local
 // Playwright: found on the module path, or in the folder named by PLAYWRIGHT_FROM; PLAYWRIGHT_CHANNEL=chrome uses the installed Chrome.
 let chromium;
@@ -47,7 +48,7 @@ async function fixture(browser, initial = 'chat') {
     window.post = async (url, body) => { calls.posts.push({url, body}); return {last_read_sequence: body.sequence}; };
     window.current = true;
   });
-  for (const file of ['safe-links', 'chat-view', 'slash-commands', 'xterm', 'terminal', 'agent-runtime', 'agent-terminal-view', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'safe-links', 'chat-view', 'slash-commands', 'xterm', 'terminal', 'agent-runtime', 'agent-terminal-view', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   await page.evaluate(initial => {
     window.mount = () => mountAgentView(document.querySelector('#pane'), {agent_id: 'agent-1', name: 'Demo'}, {
       terminal: {key: 'agent-1', base: '/terminal/agent-1'}, isCurrent: () => current, view: initial,
@@ -62,6 +63,7 @@ test('warm Chat/Terminal toggles preserve views, drafts, scroll and streams; hid
   try {
     const {page, errors} = await fixture(browser);
     await page.locator('.gchat-msg').first().waitFor();
+    await openChatInput(page);
     await page.locator('.gchat-composer textarea').fill('Unsent draft');
     await page.evaluate(() => {
       window.savedChat = document.querySelector('.gchat');
@@ -128,6 +130,23 @@ test('warm Chat/Terminal toggles preserve views, drafts, scroll and streams; hid
   } finally { await browser.close(); }
 });
 
+test('a read-only view and the main chat open on the Chat side from the Terminal', {skip: !available}, async () => {
+  const browser = await launch();
+  try {
+    const {page, errors} = await fixture(browser, 'terminal');
+    const shown = () => page.evaluate(() => {
+      const visible = selector => [...document.querySelectorAll(selector)].some(node => node.getClientRects().length > 0);
+      return {terminal: visible('.gchat-terminal'), session: visible('.gchat-takeover[data-takeover="session"]'), main: visible('[data-global-chat="agent-1"]')};
+    });
+    assert.equal(await page.evaluate(() => controller.openSession({id: 'session-9', title: 'Draft review'})), true);
+    assert.deepEqual(await shown(), {terminal: false, session: true, main: false});
+    await page.evaluate(() => controller.showTerminal());
+    assert.equal(await page.evaluate(() => controller.showMainChat()), true);
+    assert.deepEqual(await shown(), {terminal: false, session: false, main: true});
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('Terminal-first navigation is lazy and replacing or detaching the agent cleans up both viewers', {skip: !available}, async () => {
   const browser = await launch();
   try {
@@ -145,3 +164,162 @@ test('Terminal-first navigation is lazy and replacing or detaching the agent cle
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+// The text line opens while the pointer is over the chat and folds when it leaves, so the feed changes its height. With reduced
+// motion that happens in one step. The pointer rests outside the chat at (950, 780).
+const folded = page => page.waitForFunction(() => {
+  const form = document.querySelector('.gchat-composer');
+  return form.classList.contains('gchat-composer-tucked') && form.querySelector('textarea').getBoundingClientRect().height === 0
+    && !form.getAnimations({subtree: true}).some(animation => animation instanceof CSSTransition && animation.playState !== 'finished');
+});
+const arrives = (page, text) => page.evaluate(text => {
+  calls.posts.length = 0;
+  entries.push({id: 'new', position: 35, speaker: 'agent', text, completion_sequence: 36});
+  calls.streams.find(s => s.url.includes('/chat/events')).emit('chat', {cursor: 2, kind: 'changed'});
+}, text);
+const readNew = () => calls.posts.some(p => p.url.endsWith('/read') && p.body.sequence === 36);
+// Where the reader is: the scroll position, one message's place on the screen, and whether the button for new messages shows.
+const place = page => page.evaluate(() => ({
+  top: document.querySelector('.gchat-scroll').scrollTop, message: Math.round(document.querySelector('[data-id="entry-20"]').getBoundingClientRect().top),
+  button: !document.querySelector('.gchat-jump').hidden,
+}));
+
+// Puts the reader this far above the end and waits until the chat has noticed. The chat itself moves once right after it is built.
+const scrollUp = async (page, above) => {
+  await page.waitForTimeout(100);
+  await page.evaluate(above => { const scroll = document.querySelector('.gchat-scroll'); scroll.scrollTop = scroll.scrollHeight - scroll.clientHeight - above; }, above);
+  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(() => { const scroll = document.querySelector('.gchat-scroll'); return Math.round(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight); }), above);
+};
+
+for (const motion of ['reduce', 'no-preference']) {
+  for (const [size, text] of [['short', 'New hidden reply'], ['long', Array.from({length: 12}, (_, i) => 'Paragraph ' + i).join('\n\n')]]) {
+    test(`a ${size} reply that arrived during Terminal is in view and read on the return to Chat (motion: ${motion})`, {skip: !available}, async () => {
+      const browser = await launch();
+      try {
+        const {page, errors} = await fixture(browser);
+        await page.emulateMedia({reducedMotion: motion});
+        await page.locator('.gchat-msg').first().waitFor();
+        await openChatInput(page);
+        await page.evaluate(() => { const scroll = document.querySelector('.gchat-scroll'); scroll.scrollTop = scroll.scrollHeight; });
+        await page.waitForFunction(() => calls.posts.some(p => p.url.endsWith('/read') && p.body.sequence === 35), null, {timeout: 5000});
+        await page.click('[data-terminal]:visible');
+        await arrives(page, text);
+        await page.waitForFunction(() => document.querySelector('[data-id="new"]'));
+        await page.waitForTimeout(500);
+        assert.equal(await page.evaluate(readNew), false, 'a hidden chat reads nothing');
+        await page.click('[data-chat-return]:visible');
+        await page.waitForFunction(readNew, null, {timeout: 5000});
+        assert.ok(await page.evaluate(() => document.querySelector('[data-id="new"]').getBoundingClientRect().bottom
+          <= document.querySelector('.gchat-scroll').getBoundingClientRect().bottom + 1), 'the end of the reply is in view');
+        assert.equal((await place(page)).button, false);
+        assert.deepEqual(errors, []);
+      } finally { await browser.close(); }
+    });
+  }
+
+  // With the line open 80 px are left below; folded it is 24 px, less than what counts as the end.
+  test(`a reader who scrolled up with the input open stays in place when it folds and opens again (motion: ${motion})`, {skip: !available}, async () => {
+    const browser = await launch();
+    try {
+      const {page, errors} = await fixture(browser);
+      await page.emulateMedia({reducedMotion: motion});
+      await page.locator('.gchat-msg').first().waitFor();
+      await openChatInput(page);
+      await scrollUp(page, 80);
+      const before = await place(page);
+      for (const round of [1, 2]) {
+        await page.mouse.move(950, 780);
+        await folded(page);
+        await page.waitForTimeout(100);
+        assert.deepEqual(await place(page), before, `the input folded, round ${round}`);
+        await openChatInput(page);
+        await page.waitForTimeout(100);
+        assert.deepEqual(await place(page), before, `the input opened, round ${round}`);
+      }
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+
+  // The scroll event of a move comes with the next frame. The line may open before it.
+  test(`a reader who reaches the end as the input opens is kept there (motion: ${motion})`, {skip: !available}, async () => {
+    const browser = await launch();
+    try {
+      const {page, errors} = await fixture(browser);
+      await page.emulateMedia({reducedMotion: motion});
+      await page.locator('.gchat-msg').first().waitFor();
+      await page.mouse.move(950, 780);
+      await folded(page);
+      await page.evaluate(() => { document.querySelector('.gchat-scroll').scrollTop = 150; });
+      await page.waitForTimeout(100);
+      await page.evaluate(() => {
+        const scroll = document.querySelector('.gchat-scroll'); scroll.scrollTop = scroll.scrollHeight;
+        document.querySelector('.gchat-composer').dispatchEvent(new PointerEvent('pointerenter'));
+      });
+      await page.waitForFunction(() => {
+        const scroll = document.querySelector('.gchat-scroll');
+        return document.querySelector('.gchat-composer textarea').offsetHeight >= 36 && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 1;
+      }, null, {timeout: 5000});
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+
+  test(`a chat without an input stays in place when the pointer comes and goes (motion: ${motion})`, {skip: !available}, async () => {
+    const browser = await launch();
+    try {
+      const {page, errors} = await fixture(browser);
+      await page.emulateMedia({reducedMotion: motion});
+      await page.locator('.gchat-msg').first().waitFor();
+      await page.mouse.move(950, 780);
+      await page.evaluate(() => {
+        controller.dispose();
+        const pane = document.querySelector('#pane'); pane.replaceChildren();
+        window.view = mountChatView(pane, {});
+        view.render({composer: {hidden: true}, entries: entries.map(entry => ({key: entry.id, speaker: 'agent', text: entry.text}))});
+      });
+      await scrollUp(page, 30);
+      const before = await place(page);
+      await page.locator('.gchat-scroll').hover();
+      await page.waitForTimeout(100);
+      assert.deepEqual(await place(page), before, 'the pointer is over the chat');
+      await page.mouse.move(950, 780);
+      await page.waitForTimeout(100);
+      assert.deepEqual(await place(page), before, 'the pointer has left');
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+
+  test(`a reader who scrolled up stays in place when the input opens and folds (motion: ${motion})`, {skip: !available}, async () => {
+    const browser = await launch();
+    try {
+      const {page, errors} = await fixture(browser);
+      await page.emulateMedia({reducedMotion: motion});
+      await page.locator('.gchat-msg').first().waitFor();
+      await page.mouse.move(950, 780);
+      await folded(page);
+      // Far up, and just above the end: 60 px, a little more than what still counts as the end.
+      for (const above of [800, 60]) {
+        await scrollUp(page, above);
+        const before = await place(page);
+        await openChatInput(page);
+        await page.waitForTimeout(100);
+        assert.deepEqual(await place(page), before, `the input opened ${above} px above the end`);
+        await page.mouse.move(950, 780);
+        await folded(page);
+        await page.waitForTimeout(100);
+        assert.deepEqual(await place(page), before, `the input folded ${above} px above the end`);
+      }
+      const before = await place(page);
+      await arrives(page, 'New reply below');
+      await page.waitForFunction(() => document.querySelector('[data-id="new"]'));
+      assert.deepEqual(await place(page), {...before, button: true}, 'a new reply moves nothing and shows the button');
+      await openChatInput(page);
+      await page.mouse.move(950, 780);
+      await folded(page);
+      await page.waitForTimeout(600);
+      assert.deepEqual(await place(page), {...before, button: true}, 'the input opened and folded with a new reply below');
+      assert.equal(await page.evaluate(readNew), false, 'a reply out of view stays unread');
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+}

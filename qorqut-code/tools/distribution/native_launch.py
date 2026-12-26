@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Consumer launcher, copied to runtime/launch.py by native_build.py.
+"""The ./qorqbot command, shipped alone as runtime/launch.py: standard library only, run by the system Python.
 
-A Linux package uses system Python and standard venv/pip with the release wheelhouse.
-A self-contained (Mac) package ships its Python environment and git ready to use.
-No installer, daemon, permission broker or host configuration is installed.
+Installed updaters of other versions load it and call its functions, so names and signatures stay.
 """
-from __future__ import annotations
-
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import signal
 import shutil
@@ -23,11 +21,12 @@ import sys
 import tarfile
 import time
 import urllib.request
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import fcntl
-except ImportError:             # Windows has no fcntl; the launcher's locking stays a Unix operation in this step
+except ImportError:  # Windows
     fcntl = None
 
 
@@ -51,48 +50,21 @@ def save_json(path, value):
 
 
 def link_user_keychains(home, user_home):
-    """macOS finds the login keychain through $HOME/Library/Keychains. Agent CLIs keep their sign-in there, so the
-    private home links that one folder to the user's own; without it macOS reports "A keychain cannot be found" and
-    offers to reset the keychain. Nothing else of the user's Library is shared, and an existing entry is never replaced."""
-    target = Path(user_home) / 'Library' / 'Keychains'
-    link = Path(home) / 'Library' / 'Keychains'
-    if Path(home).resolve() == Path(user_home).resolve() or not target.is_dir():
-        return
-    if link.is_symlink() or link.exists():
+    """Link only Library/Keychains into the private home: agent CLIs sign in through the macOS login keychain."""
+    target = Path(user_home) / 'Library/Keychains'
+    link = Path(home) / 'Library/Keychains'
+    if Path(home).resolve() == Path(user_home).resolve() or not target.is_dir() or link.is_symlink() or link.exists():
         return
     link.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     link.symlink_to(target, target_is_directory=True)
 
 
-# The variable that names each agent client's own folder (its sign-in, settings, own instructions, skills, plugins, memory
-# and conversations), with the folder Qorqbot keeps for it and the one the client uses by default in the user's home.
-CLIENT_HOMES = {'CLAUDE_CONFIG_DIR': ('instance/home/claude', '.claude'), 'CODEX_HOME': ('instance/home/codex', '.codex')}
 OWN_CLIENT_HOMES = 'instance/config/own-client-homes'
 
 
 def own_client_homes(root):
-    """Whether this installation gives Claude Code and Codex folders of its own. Every installation initialized by this
-    build or a later one does (``initialize`` records it). One initialized earlier keeps using the user's own folders, where
-    its sign-in and its agents' conversations are, until it is switched."""
+    """Installations initialized before this record existed keep using the user's own agent client folders."""
     return (root / OWN_CLIENT_HOMES).is_file()
-
-
-def client_homes(root, user_home, env):
-    """``{variable: (folder, own)}`` for both agent clients. A folder named in the environment Qorqbot was started from is
-    kept as given. Otherwise the folder is Qorqbot's own, inside the installation: the clients then sign in separately from
-    the user's own Claude Code and Codex and read none of the user's instructions, settings, skills, plugins or memory, and
-    nothing Qorqbot's agents do is written into the user's. Without the record (``own_client_homes``) it is the user's."""
-    own, homes = own_client_homes(root), {}
-    for variable, (folder, default) in CLIENT_HOMES.items():
-        if env.get(variable):
-            homes[variable] = (env[variable], False)
-        elif own:
-            path = root / folder
-            path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            homes[variable] = (str(path), True)
-        else:
-            homes[variable] = (str(user_home / default), False)
-    return homes
 
 
 def environment(root, home):
@@ -100,59 +72,50 @@ def environment(root, home):
     env = dict(os.environ)
     user_home = Path(env.get('HOME', str(Path.home())))
     user_path = env.get('PATH', os.defpath)
-    # Preserve the invoking user's CLI configuration separately from app storage.
-    # None means unset, which is different from an empty or synthesized path.
-    native_keys = ('HOME', 'PATH', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME',
-                   'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
-                   'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR',
-                   'npm_config_cache', 'PIP_CACHE_DIR', 'GIT_CONFIG_NOSYSTEM',
-                   'GIT_CONFIG_GLOBAL', 'PIP_CONFIG_FILE', 'PIP_NO_INDEX')
-    native_env = {key: env.get(key) for key in native_keys}
-    native_env['HOME'] = str(user_home)
-    native_env['PATH'] = user_path
-    # The clients keep the user's HOME (their login keychain, git and SSH setup) and get their own folders by name. With
-    # the user's folders the recorded value stays as the user had it, unset included: on macOS Claude Code names its
-    # Keychain item after an explicitly named folder, so naming the default one would read a different sign-in.
-    homes = client_homes(root, user_home, env)
-    for variable, (folder, own) in homes.items():
-        if own:
-            native_env[variable] = folder
+    # The invoking user's own settings; None records "unset".
+    native_env = {key: env.get(key) for key in (
+        'HOME', 'PATH', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+        'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR', 'npm_config_cache', 'PIP_CACHE_DIR', 'GIT_CONFIG_NOSYSTEM',
+        'GIT_CONFIG_GLOBAL', 'PIP_CONFIG_FILE', 'PIP_NO_INDEX')}
+    native_env.update(HOME=str(user_home), PATH=user_path)
+    own, client_homes = own_client_homes(root), {}
+    for variable, folder, default in (('CLAUDE_CONFIG_DIR', 'instance/home/claude', '.claude'),
+                                      ('CODEX_HOME', 'instance/home/codex', '.codex')):
+        if env.get(variable):
+            client_homes[variable] = env[variable]
+        elif own:
+            (root / folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+            client_homes[variable] = native_env[variable] = str(root / folder)
+        else:
+            # Not recorded in native_env: naming the default folder would make Claude Code read another sign-in.
+            client_homes[variable] = str(user_home / default)
     env['QORQUT_NATIVE_USER_ENV'] = json.dumps(native_env)
-    for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'QORQUT_INSTALLATION_CONFIG',
-                'QORQUT_APP_MANIFEST', 'QORQUT_TELEGRAM_CONFIG_FILE', 'QORQUT_DASH_TOKEN',
-                'QORQUT_MCP_URL', 'BAZARLYK_MCP_URL', 'QORQUT_TERMINAL_WORKSPACE', 'PIP_TARGET',
-                'PIP_PREFIX', 'PIP_ROOT', 'PIP_USER', 'PYTHONUSERBASE',
-                'QORQUT_NATIVE_ROOT'):
+    # QORQUT_TELEGRAM_CONFIG_FILE is deliberately kept: migrate_telegram's carry-over reads it.
+    for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'QORQUT_INSTALLATION_CONFIG', 'QORQUT_APP_MANIFEST',
+                'QORQUT_DASH_TOKEN', 'QORQUT_MCP_URL', 'BAZARLYK_MCP_URL', 'QORQUT_TERMINAL_WORKSPACE', 'PIP_TARGET',
+                'PIP_PREFIX', 'PIP_ROOT', 'PIP_USER', 'PYTHONUSERBASE', 'QORQUT_NATIVE_ROOT', 'QORQBOT_IN_APP_UPDATE'):
         env.pop(key, None)
-    paths = {
-        'HOME': home, 'XDG_CONFIG_HOME': home / 'config', 'XDG_CACHE_HOME': home / 'cache',
-        'XDG_DATA_HOME': home / 'data', 'XDG_STATE_HOME': home / 'state',
-        'XDG_RUNTIME_DIR': home / 'run', 'TMPDIR': home / 'tmp',
-        'npm_config_cache': home / 'cache/npm', 'PIP_CACHE_DIR': home / 'cache/pip',
-    }
-    for key, path in paths.items():
+    for key, path in {'HOME': home, 'XDG_CONFIG_HOME': home / 'config', 'XDG_CACHE_HOME': home / 'cache',
+                      'XDG_DATA_HOME': home / 'data', 'XDG_STATE_HOME': home / 'state',
+                      'XDG_RUNTIME_DIR': home / 'run', 'TMPDIR': home / 'tmp',
+                      'npm_config_cache': home / 'cache/npm', 'PIP_CACHE_DIR': home / 'cache/pip'}.items():
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         env[key] = str(path)
     if sys.platform == 'darwin':
         link_user_keychains(home, user_home)
-    # A self-contained package ships git; it comes before the computer's own so every Mac runs the same one.
     shipped = [str(runtime / 'native/bin')] if (runtime / 'native/bin').is_dir() else []
     env.update({
         'PATH': os.pathsep.join([str(runtime / 'venv/bin'), *shipped, user_path]),
         'QORQUT_FOLDER_ROOT': str(root),
         'QORQUT_CALENDAR_CONFIG': str(root / 'instance/config/calendar.json'),
         'QORQUT_DASH_HOST': '127.0.0.1',
-        # One installation's agent terminals (legacy Terminals mode) stay apart from another's on the same computer.
         'TMUX_TMPDIR': str(root / '.run'),
         'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
         'PYTHONDONTWRITEBYTECODE': '1', 'PIP_DISABLE_PIP_VERSION_CHECK': '1',
         'PIP_CONFIG_FILE': os.devnull, 'PIP_NO_INDEX': '1',
         'LANG': 'C.UTF-8',
+        **client_homes,
     })
-    # The service names both client folders explicitly (``client_homes``): Qorqbot's own, or the user's on an installation
-    # initialized before it kept its own.
-    for variable, (folder, _own) in homes.items():
-        env[variable] = folder
     browser_tool = shipped_agent_browser(root) or agent_browser_path(root)
     if 'QORQUT_AGENT_BROWSER_EXECUTABLE' not in env and browser_tool.is_file():
         env['QORQUT_AGENT_BROWSER_EXECUTABLE'] = str(browser_tool)
@@ -160,10 +123,8 @@ def environment(root, home):
     if timezone_file.exists():
         zone = timezone_file.read_text().strip()
     else:
-        zone = env.get('QORQUT_TIMEZONE', '')
-        if not zone:
-            localtime = str(Path('/etc/localtime').resolve())
-            zone = localtime.partition('/zoneinfo/')[2] or 'UTC'
+        zone = (env.get('QORQUT_TIMEZONE', '')
+                or str(Path('/etc/localtime').resolve()).partition('/zoneinfo/')[2] or 'UTC')
     try:
         ZoneInfo(zone)
     except (ValueError, ZoneInfoNotFoundError):
@@ -175,8 +136,16 @@ def environment(root, home):
 BUNDLED_TREES = ('native', 'venv')
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def tree_digest(folder):
-    """One SHA-256 for a folder: every file's path, owner-executable bit and content, and every link's path and target."""
+    """One SHA-256 over every file (path, owner-executable bit, content) and link (path, target); part of the manifest."""
     entries = []
     for base, directories, files in os.walk(folder):
         for name in directories + files:
@@ -185,22 +154,15 @@ def tree_digest(folder):
             if path.is_symlink():
                 entries.append((relative, 'link', os.readlink(path)))
             elif path.is_file():
-                hasher = hashlib.sha256()
-                with path.open('rb') as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                        hasher.update(chunk)
-                entries.append((relative, 'program' if path.stat().st_mode & 0o100 else 'file', hasher.hexdigest()))
+                digest = _sha256(path)
+                entries.append((relative, 'program' if path.stat().st_mode & 0o100 else 'file', digest))
             elif not path.is_dir():
                 raise RuntimeError('Unexpected special file in the package: ' + relative)
-    digest = hashlib.sha256()
-    for entry in sorted(entries):
-        digest.update('\0'.join(entry).encode() + b'\n')
-    return digest.hexdigest()
+    return hashlib.sha256(b''.join('\0'.join(entry).encode() + b'\n' for entry in sorted(entries))).hexdigest()
 
 
 def bundled(runtime):
-    """What a self-contained package ships ready to use, as {folder: digest}: its Python environment (``venv``) and its
-    git (``native``). Empty for a package that uses the computer's own Python and git."""
+    """{folder: digest} of what a self-contained package ships ready to use; empty for other packages."""
     trees = read_json(runtime / 'PAYLOAD.json').get('bundled') or {}
     if not isinstance(trees, dict) or set(trees) - set(BUNDLED_TREES):
         raise RuntimeError('Unsupported package manifest')
@@ -212,41 +174,37 @@ def verify(runtime):
     if manifest.get('format') != 1:
         raise RuntimeError('Unsupported package manifest')
     for name, expected in bundled(runtime).items():
-        # Once the environment is in use, optional extensions are installed into it; it is checked as shipped only.
+        # Extensions get installed into a venv in use, so it is checked only as shipped.
         if name == 'venv' and (runtime / 'ENVIRONMENT.json').exists():
             continue
         if not (runtime / name).is_dir() or tree_digest(runtime / name) != expected:
             raise RuntimeError('Package checksum failed: ' + name)
     for name, expected in manifest['files'].items():
-        parts = Path(name).parts
-        if Path(name).is_absolute() or '..' in parts:
+        if Path(name).is_absolute() or '..' in Path(name).parts:
             raise RuntimeError('Invalid package path')
         path = runtime / name
         if not path.is_file() or not path.resolve().is_relative_to(runtime):
             raise RuntimeError('Missing package file: ' + name)
-        hasher = hashlib.sha256()
-        with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                hasher.update(chunk)
-        if hasher.hexdigest() != expected:
+        if _sha256(path) != expected:
             raise RuntimeError('Package checksum failed: ' + name)
     return manifest
 
 
 def run(argv, *, env, cwd, log=None):
-    """Run one set-up step. With ``log`` its output goes to that file instead of the terminal, and a failure is raised
-    with the step's last lines and the file's path, so the owner sees the real error and where the rest is."""
+    """With `log`, output is appended there and a failure raises with its last lines."""
+    argv = list(map(str, argv))
     if log is None:
-        subprocess.run(list(map(str, argv)), env=env, cwd=cwd, check=True)
+        subprocess.run(argv, env=env, cwd=cwd, check=True)
         return
-    with Path(log).open('ab') as stream:
-        stream.write(('\n$ ' + shlex.join(map(str, argv)) + '\n').encode())
+    path = Path(log)
+    with path.open('ab') as stream:
+        stream.write(('\n$ ' + shlex.join(argv) + '\n').encode())
         stream.flush()
         start = stream.tell()
-        code = subprocess.run(list(map(str, argv)), env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(argv, env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT).returncode
     if code:
-        with Path(log).open('rb') as stream:
-            stream.seek(max(start, Path(log).stat().st_size - 8192))
+        with path.open('rb') as stream:
+            stream.seek(max(start, path.stat().st_size - 8192))
             lines = [line for line in stream.read().decode(errors='replace').splitlines() if line.strip()][-5:]
         raise RuntimeError('Setting up Qorqbot did not finish:\n  ' + '\n  '.join(lines or ['no details'])
                            + '\nThe full details are in ' + str(log))
@@ -256,8 +214,7 @@ INITIALIZATION_RECEIPT = 'instance/config/initialization-receipt.json'
 
 
 def setup_log(root):
-    """The file set-up output goes to: ``instance/logs/setup.log``, beside the application's log. The instance folder
-    must stay empty until it is initialized, so until then the log waits in ``.run`` (``keep_setup_log`` moves it)."""
+    """The instance folder must stay empty until initialized, so until then the log waits in .run."""
     root = Path(root)
     if not (root / INITIALIZATION_RECEIPT).exists():
         (root / '.run').mkdir(mode=0o700, exist_ok=True)
@@ -276,16 +233,18 @@ def keep_setup_log(root):
 
 
 def install_hint(*packages, system=None):
-    """The command that installs ``packages`` here: Homebrew on macOS, apt on Ubuntu (including Ubuntu in WSL)."""
     if (system or platform.system()) == 'Darwin':
-        # Homebrew's Python comes with venv support, so a Python that lacks it is answered with Homebrew's Python.
+        # Homebrew's python@3.12 includes venv support.
         names = {'python3.12': 'python@3.12', 'python3.12-venv': 'python@3.12'}
         return 'brew install ' + ' '.join(dict.fromkeys(names.get(p, p) for p in packages))
     return 'sudo apt install ' + ' '.join(dict.fromkeys(packages))
 
 
-def missing_prerequisites(env):
-    """``(names, packages)`` of what this computer lacks to build Qorqbot's environment, all of it at once."""
+def require_prerequisites(env, self_contained=False, system=None):
+    if self_contained:
+        if sys.version_info[:2] != (3, 12):
+            raise RuntimeError('Start Qorqbot with its own ./qorqbot command, which uses the Python shipped in this folder.')
+        return
     names, packages = [], []
     if sys.version_info[:2] != (3, 12):
         names.append('Python 3.12 with venv support')
@@ -299,42 +258,28 @@ def missing_prerequisites(env):
     if not shutil.which('git', path=env.get('PATH')):
         names.append('Git')
         packages.append('git')
-    return names, packages
-
-
-def require_prerequisites(env, self_contained=False, system=None):
-    if self_contained:
-        # The package runs on the Python and git it ships; nothing has to be installed first.
-        if sys.version_info[:2] != (3, 12):
-            raise RuntimeError('Start Qorqbot with its own ./qorqbot command, which uses the Python shipped in this folder.')
-        return
-    names, packages = missing_prerequisites(env)
     if names:
-        listed = names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' and ' + names[-1]
-        raise RuntimeError(f"{listed} {'is' if len(names) == 1 else 'are'} required. Install "
-                           f"{'it' if len(names) == 1 else 'them'} with this command, then run ./qorqbot again:\n  "
+        one = len(names) == 1
+        listed = names[0] if one else ', '.join(names[:-1]) + ' and ' + names[-1]
+        raise RuntimeError(f"{listed} {'is' if one else 'are'} required. Install "
+                           f"{'it' if one else 'them'} with this command, then run ./qorqbot again:\n  "
                            + install_hint(*packages, system=system))
 
 
-# The browser tool the agents' own browser control drives (qorqut.browser), pinned to the version and npm integrity
-# in qorqut-code/app/tools/browser/package-lock.json. A package ships it; a folder without it (an older download) installs it
-# on first launch. Only the native binary for this machine is kept, so no Node is needed to run it.
+# Keep equal to app/tools/browser/package-lock.json.
 AGENT_BROWSER_VERSION = '0.38.1'
 AGENT_BROWSER_URL = 'https://registry.npmjs.org/agent-browser/-/agent-browser-0.38.1.tgz'
 AGENT_BROWSER_SHA512 = 'k58FCz0yUOCANoNkMiqJe+H2y6r6sUZazqXsWF+MYq1iRC42PjtLcBoag6SSTOD/FRQppvPDvE5HDYEhclvnhw=='
 AGENT_BROWSER_LIMIT = 200 * 1024 * 1024
-MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 CHROME_URL = 'https://www.google.com/chrome/'
 
 
 def agent_browser_binary_name(system=None, machine=None):
-    """The binary in the agent-browser package for this machine, or None where Qorqbot has no package."""
     system, machine = (system or platform.system()), (machine or platform.machine()).lower()
-    if system == 'Darwin' and machine in ('arm64', 'aarch64'):
-        return 'agent-browser-darwin-arm64'
-    if system == 'Darwin' and machine in ('x86_64', 'amd64'):
-        return 'agent-browser-darwin-x64'
-    if system == 'Linux' and machine in ('x86_64', 'amd64'):
+    chip = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x64', 'amd64': 'x64'}.get(machine)
+    if system == 'Darwin' and chip:
+        return 'agent-browser-darwin-' + chip
+    if system == 'Linux' and chip == 'x64':
         return 'agent-browser-linux-x64'
     return None
 
@@ -343,24 +288,24 @@ def agent_browser_path(root):
     return Path(root) / 'tools' / ('agent-browser-' + AGENT_BROWSER_VERSION) / 'agent-browser'
 
 
+def _is_program(path):
+    return path.is_file() and os.access(path, os.X_OK)
+
+
 def shipped_agent_browser(root):
-    """The browser tool the package ships, or None. A self-contained package has it beside its git; a package that
-    uses the computer's own tools has it in ``runtime/tools``, so that the folder of bundled tools stays absent there."""
     for place in ('runtime/native/bin/agent-browser', 'runtime/tools/agent-browser'):
         path = Path(root) / place
-        if path.is_file() and os.access(path, os.X_OK):
+        if _is_program(path):
             return path
     return None
 
 
 def _download(url, destination, limit, timeout=120, opener=urllib.request.urlopen):
+    """Returns the base64 SHA-512 of what was written."""
     digest = hashlib.sha512()
     size = 0
     with opener(url, timeout=timeout) as response, destination.open('wb') as output:
-        while True:
-            chunk = response.read(1024 * 1024)
-            if not chunk:
-                break
+        while chunk := response.read(1024 * 1024):
             size += len(chunk)
             if size > limit:
                 raise RuntimeError('The agent-browser download is larger than expected')
@@ -370,7 +315,6 @@ def _download(url, destination, limit, timeout=120, opener=urllib.request.urlope
 
 
 def extract_agent_browser(archive, name, target):
-    """Write the one native binary ``name`` from the downloaded agent-browser package to ``target``."""
     with tarfile.open(archive, 'r:gz') as package:
         member = package.getmember('package/bin/' + name)
         if not member.isfile():
@@ -381,13 +325,12 @@ def extract_agent_browser(archive, name, target):
 
 
 def ensure_agent_browser(root, *, system=None, machine=None, download=_download):
-    """Install the pinned agent-browser into ``root/tools`` if it is not there yet. Returns its path, or None with the
-    reason as a second value when it could not be installed (offline, unsupported machine). Never raises for those."""
+    """(path, None), or (None, reason) when offline or unsupported; a bad download raises."""
     shipped = shipped_agent_browser(root)
     if shipped is not None:
         return shipped, None
     target = agent_browser_path(root)
-    if target.is_file() and os.access(target, os.X_OK):
+    if _is_program(target):
         return target, None
     name = agent_browser_binary_name(system, machine)
     if name is None:
@@ -416,11 +359,7 @@ def ensure_agent_browser(root, *, system=None, machine=None, download=_download)
         shutil.rmtree(work, ignore_errors=True)
 
 
-# Claude Code and Codex that Qorqbot downloaded (from Settings, by app/qorqut/agent_cli_install.py, which owns the pinned URLs,
-# checksums and the install itself) live in <folder>/tools/<provider>-<version>/. The launcher does not put them on PATH or name
-# them in the service environment (that environment reaches every process Qorqbot starts, including the owner's own CLIs, and would pin a
-# version a later release removes): the service finds its copy at each launch (app/qorqut/agent_cli_launch.py). The launcher
-# only knows where an installed copy is, for tools and tests; a test keeps these equal to that module's.
+# Keep equal to app/qorqut/agent_cli_install.py, which downloads these.
 AGENT_CLI_VERSIONS = {'claude': '2.1.327', 'codex': '0.170.0'}
 AGENT_CLI_EXECUTABLE = {'claude': 'QORQUT_CLAUDE_EXECUTABLE', 'codex': 'QORQUT_CODEX_EXECUTABLE'}
 AGENT_CLI_ENTRY = {'claude': 'claude', 'codex': 'bin/codex'}
@@ -431,25 +370,21 @@ def agent_cli_path(root, provider):
 
 
 def chrome_installed(path=None, system=None):
-    """Google Chrome, which the agents' browsers run on (Chromium does not count, as in ``qorqut.native_paths``). Qorqbot
-    cannot install it; the owner is told when it is missing."""
-    if (system or platform.system()) == 'Darwin' and os.access(MAC_CHROME, os.X_OK):
+    """Google Chrome only; Chromium does not count."""
+    if ((system or platform.system()) == 'Darwin'
+            and os.access('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', os.X_OK)):
         return True
     return any(shutil.which(name, path=path) for name in ('google-chrome-stable', 'google-chrome'))
 
 
 def readiness_notes(path, system=None):
-    """Optional tools the dashboard works without but agents need. Claude Code and Codex are not listed: Settings in the
-    dashboard downloads them and signs them in. Returned as lines to print, never raised."""
-    notes = []
-    if not chrome_installed(path, system):
-        notes.append('Your agents need Google Chrome to work on websites. Get it from ' + CHROME_URL)
-    return notes
+    if chrome_installed(path, system):
+        return []
+    return ['Your agents need Google Chrome to work on websites. Get it from ' + CHROME_URL]
 
 
 def browser_command(url, system=None, release=None):
-    """How to show ``url`` in the user's browser, or None when no browser opener is known.
-    Under WSL the Windows browser is used, because the dashboard is forwarded to Windows localhost."""
+    """The opener's argv or None; under WSL (by kernel `release`) it is the Windows browser."""
     system = system or platform.system()
     if system == 'Darwin':
         return ['open', url]
@@ -471,8 +406,9 @@ def open_browser(url):
     if command is None:
         return False
     try:
-        # explorer.exe reports a non-zero status even when it opened the page, so the status is not checked.
-        subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        # No status check: explorer.exe exits non-zero even when it opened the page.
+        subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15)
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -481,31 +417,30 @@ def open_browser(url):
 COMMAND_MARKER = '# Qorqbot terminal command'
 
 
-def command_shim(root):
-    return f"#!/bin/sh\n{COMMAND_MARKER}. Runs the installation in the folder below.\nexec {shlex.quote(str(root / 'qorqbot'))} \"$@\"\n"
+def _path_entries(path_value):
+    return [Path(entry) for entry in path_value.split(os.pathsep) if entry]
 
 
 def command_directory(path_value, home, system=None):
-    """A directory on PATH the user can write without a password: Homebrew's bin on macOS (Homebrew is already a
-    prerequisite), otherwise ~/.local/bin. Returns (directory, on_path)."""
-    entries = [Path(entry) for entry in path_value.split(os.pathsep) if entry]
-    candidates = [Path('/opt/homebrew/bin'), Path('/usr/local/bin')] if (system or platform.system()) == 'Darwin' else []
-    for candidate in candidates:
-        if candidate in entries and candidate.is_dir() and os.access(candidate, os.W_OK):
-            return candidate, True
+    """(directory, on_path) for the qorqbot command, writable without a password."""
+    entries = _path_entries(path_value)
+    if (system or platform.system()) == 'Darwin':
+        for candidate in (Path('/opt/homebrew/bin'), Path('/usr/local/bin')):
+            if candidate in entries and candidate.is_dir() and os.access(candidate, os.W_OK):
+                return candidate, True
     local = Path(home) / '.local/bin'
     return local, local in entries
 
 
 def install_command(root, directory=None, remove=False, path_value=None, home=None):
-    """Write or remove the ``qorqbot`` command. A file that Qorqbot did not write is never replaced or removed."""
+    """Never replaces or removes a file without COMMAND_MARKER."""
     path_value = os.environ.get('PATH', os.defpath) if path_value is None else path_value
     home = Path(home or os.environ.get('HOME') or Path.home())
     if directory is None:
         directory, on_path = command_directory(path_value, home)
     else:
         directory = Path(directory)
-        on_path = directory in [Path(entry) for entry in path_value.split(os.pathsep) if entry]
+        on_path = directory in _path_entries(path_value)
     target = directory / 'qorqbot'
     owned = target.is_file() and not target.is_symlink() and COMMAND_MARKER in target.read_text(errors='replace')
     if (target.exists() or target.is_symlink()) and not owned:
@@ -517,18 +452,19 @@ def install_command(root, directory=None, remove=False, path_value=None, home=No
         return f'There is no qorqbot command in {directory}'
     directory.mkdir(parents=True, exist_ok=True)
     temporary = directory / '.qorqbot.new'
-    temporary.write_text(command_shim(root))
+    temporary.write_text(f"#!/bin/sh\n{COMMAND_MARKER}. Runs the installation in the folder below.\n"
+                         f"exec {shlex.quote(str(root / 'qorqbot'))} \"$@\"\n")
     temporary.chmod(0o755)
     temporary.replace(target)
     message = f'Installed {target}. Run qorqbot from any folder to start Qorqbot and open it in your browser.'
     if not on_path:
-        message += f'\n{directory} is not on your PATH yet. Add this line to your shell profile, then open a new terminal:\n  export PATH="{directory}:$PATH"'
+        message += (f'\n{directory} is not on your PATH yet. Add this line to your shell profile, then open a new '
+                    f'terminal:\n  export PATH="{directory}:$PATH"')
     return message
 
 
 def default_port(run_dir):
-    """The port this folder last served on. Agents keep the dashboard address they were started with, so a later
-    start without --port reuses it; 1049 is the first default."""
+    """The last used port: agents keep the dashboard address they were started with."""
     try:
         value = (run_dir / 'port').read_text().strip()
     except OSError:
@@ -536,12 +472,8 @@ def default_port(run_dir):
     return int(value) if value.isdigit() and 1024 <= int(value) <= 65535 else 1049
 
 
-def package_platform(runtime):
-    return read_json(runtime / 'PAYLOAD.json').get('platform', 'ubuntu24-x86_64')
-
-
 def require_platform(runtime):
-    target = package_platform(runtime)
+    target = read_json(runtime / 'PAYLOAD.json').get('platform', 'ubuntu24-x86_64')
     if target == 'ubuntu24-x86_64' and platform.system() == 'Linux' and platform.machine() == 'x86_64':
         return
     chip = {'macos14-arm64': 'arm64', 'macos14-x86_64': 'x86_64'}.get(target)
@@ -552,15 +484,14 @@ def require_platform(runtime):
     raise RuntimeError('This archive targets ' + target + '; use the download for this operating system and CPU.')
 
 
-def inspect_darwin(root, *arguments):
-    # psutil is an application library, not a prerequisite in system Python.
-    # Existing installation inspection uses its installed environment, including
-    # the prior environment during interrupted-update recovery.
+def _inspect_darwin(root, *arguments):
+    # psutil is only in the installation's environment (the previous one while an update is being recovered).
     python = next((root / name / 'venv/bin/python' for name in ('runtime', '.previous-runtime')
                    if (root / name / 'ENVIRONMENT.json').is_file()
                    and (root / name / 'venv/bin/python').is_file()), None)
     if python is None:
-        raise RuntimeError('A completed Python environment is needed to inspect macOS processes safely. For a fresh download, run ./qorqbot setup first.')
+        raise RuntimeError('A completed Python environment is needed to inspect macOS processes safely. '
+                           'For a fresh download, run ./qorqbot setup first.')
     try:
         result = subprocess.run([str(python), '-I', '-B', '-m', 'qorqut.process_info', *map(str, arguments)],
                                 capture_output=True, text=True, timeout=20)
@@ -573,9 +504,8 @@ def inspect_darwin(root, *arguments):
     return result.stdout.strip()
 
 
-def listening_terminal_sockets(root):
-    """Sockets under ``.run/tmux-*/`` (left by an older version that ran agents in tmux) that something still answers on.
-    A socket nobody listens on is a leftover file and is ignored; nothing is signalled or removed here."""
+def _terminal_sockets(root):
+    """tmux sockets under .run that something still answers on; leftovers are ignored."""
     live = []
     for path in sorted((root / '.run').glob('tmux-*/*')):
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -591,16 +521,13 @@ def listening_terminal_sockets(root):
 
 
 MODE_FILE = 'instance/operations/.runtime/managed-agents/runtime.json'
-MODE_LIMIT = 4096  # as managed_runtime/mode.py: the file is a few hundred bytes, a larger one is not ours
 
 
 def read_mode(root):
-    """``managed`` or ``terminal``, as the installation's setting says. The launcher runs before the product's own packages can
-    be imported, so this reads the file itself with the rule of ``qorqut.managed_runtime.mode`` (schema version 1, a known mode,
-    a small file) and answers ``managed`` for anything else."""
+    """'terminal' or 'managed', by the rule of qorqut.managed_runtime.mode, which is not importable here."""
     try:
         path = Path(root) / MODE_FILE
-        if path.stat().st_size > MODE_LIMIT:
+        if path.stat().st_size > 4096:
             return 'managed'
         value = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -611,61 +538,55 @@ def read_mode(root):
 
 
 def require_terminal_socket_room(root, run_dir):
-    """A Unix socket path must stay under 104 bytes. Only the Terminals mode makes tmux sockets, so only it is checked."""
+    """A Unix socket path must stay under 104 bytes."""
     if read_mode(root) == 'terminal' and len(os.fsencode(run_dir / f'tmux-{os.getuid()}/qorqut')) >= 104:
-        raise RuntimeError('Choose a shorter installation path so local terminal sockets fit (roughly 50 characters or fewer)')
+        raise RuntimeError('Choose a shorter installation path so local terminal sockets fit '
+                           '(roughly 50 characters or fewer)')
 
 
-def running_terminal_sessions(root, env=None):
-    """Names of this installation's agent terminals that are running, found only by listing sessions on this installation's own
-    socket folder (``.run``). Nothing is ended or signalled. Raises when that cannot be told."""
+def _terminal_sessions(root, env=None):
     env = dict(os.environ if env is None else env)
     env['TMUX_TMPDIR'] = str(Path(root) / '.run')
     env.pop('TMUX', None)
     executable = shutil.which('tmux', path=env.get('PATH'))
     if not executable:
-        if listening_terminal_sockets(Path(root)):
-            raise ValueError('tmux is unavailable and terminal sockets remain; restore tmux and close this installation’s terminals.')
+        if _terminal_sockets(Path(root)):
+            raise ValueError('tmux is unavailable and terminal sockets remain; restore tmux and close this '
+                             'installation’s terminals.')
         return []
     found = []
-    # A pre-rename installation can still have live native clients on the old socket name.
-    for name in ('qorqut', 'bazarlyk'):
+    unproven = 'Could not prove that this installation’s agent terminals are stopped'
+    for name in ('qorqut', 'bazarlyk'):  # bazarlyk: the pre-rename socket name
         try:
             result = subprocess.run([executable, '-L', name, 'list-sessions', '-F', '#{session_name}'],
                                     env=env, capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.SubprocessError) as error:
-            raise ValueError('Could not prove that this installation’s agent terminals are stopped') from error
+            raise ValueError(unproven) from error
         if result.returncode == 0:
             found.extend(line for line in result.stdout.splitlines() if line.strip())
         elif not any(text in result.stderr.lower() for text in ('no server running', 'no such file or directory')):
-            raise ValueError('Could not prove that this installation’s agent terminals are stopped')
+            raise ValueError(unproven)
     return found
 
 
 def require_no_terminal_agents(root, env=None):
-    """Refuse an update or extension install while agents may still be running in terminals.
-
-    Managed (also no setting file): an older version's tmux server that still answers means agents may live in it, and this
-    package cannot move them; the cutover ends them cleanly and writes down what each agent was doing.
-    Terminals: the owner chose terminals, so the cutover is the wrong advice; the update waits until this installation's agent
-    terminals are closed or the owner switches back to managed sessions. Terminals are only listed, never ended here."""
+    """Raise ValueError while agents may still run in terminals; nothing is ended."""
     if read_mode(root) == 'terminal':
-        if running_terminal_sessions(root, env):
-            raise ValueError('Agents of this installation run in terminals, and some are running now. Under Settings > Model/Provider, '
-                             'switch to Managed sessions, or close the agents’ terminals yourself. Then update again.')
+        if _terminal_sessions(root, env):
+            raise ValueError('Agents of this installation run in terminals, and some are running now. Under Settings > '
+                             'Agents, switch to Managed sessions, or close the agents’ terminals yourself. Then update '
+                             'again.')
         return
-    live = listening_terminal_sockets(root)
+    live = _terminal_sockets(root)
     if live:
-        raise ValueError('Some agents of this installation still run in the old terminal mode (' + ', '.join(map(str, live)) + '). '
-                         'Run the managed cutover first (python -m qorqut.migration.managed_cutover), then update. '
-                         'If only your own Terminal view is left there, close it, or end that server with: tmux -S <socket> kill-server')
+        raise ValueError('Some agents of this installation still run in the old terminal mode ('
+                         + ', '.join(map(str, live)) + '). Run the managed cutover first (python -m '
+                         'qorqut.migration.managed_cutover), then update. If only your own Terminal view is left there, '
+                         'close it, or end that server with: tmux -S <socket> kill-server')
 
 
 def stop_managed_hosts(root, env, timeout=30):
-    """Close every managed agent session of this installation before its runtime changes. Closed sessions open again by
-    themselves at the next input. The work is done by ``qorqut.managed_runtime.shutdown`` of the installed runtime; this
-    raises when a host is still there afterwards. Returns that module's report (``{}`` when no runtime environment exists
-    yet, and so no agent ever ran)."""
+    """Close all managed agent sessions through the installed runtime and return its report."""
     python = root / 'runtime/venv/bin/python'
     if not python.is_file():
         return {}
@@ -674,7 +595,8 @@ def stop_managed_hosts(root, env, timeout=30):
                                '--instance-root', str(root / 'instance'), '--timeout', str(timeout)],
                               env=env, cwd=root, capture_output=True, text=True, timeout=timeout + 60)
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError('Could not close this installation’s running agents; close them from the dashboard first') from error
+        raise ValueError('Could not close this installation’s running agents; close them from the dashboard '
+                         'first') from error
     try:
         report = json.loads(done.stdout.strip().splitlines()[-1])
     except (IndexError, ValueError):
@@ -687,21 +609,19 @@ def stop_managed_hosts(root, env, timeout=30):
 
 
 def installation_processes(root):
-    """Find detached tools owned by this installation, including system executables."""
+    """PIDs of this installation's processes, detached tools and system executables included."""
     if platform.system() == 'Darwin':
-        return [item['pid'] for item in json.loads(inspect_darwin(root, 'owned', root,
-                                                                 '--exclude-pid', os.getpid()))]
+        listed = _inspect_darwin(root, 'owned', root, '--exclude-pid', os.getpid())
+        return [item['pid'] for item in json.loads(listed)]
     found = []
     marker = ('QORQUT_FOLDER_ROOT=' + str(root)).encode()
     for process in Path('/proc').iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
         try:
-            if process.stat().st_uid != os.getuid():
-                continue
-            owned = (process / 'exe').resolve().is_relative_to(root)
-            owned = owned or marker in (process / 'environ').read_bytes().split(b'\0')
-            if owned:
+            if process.stat().st_uid == os.getuid() and (
+                    (process / 'exe').resolve().is_relative_to(root)
+                    or marker in (process / 'environ').read_bytes().split(b'\0')):
                 found.append(int(process.name))
         except (OSError, ValueError):
             continue
@@ -709,11 +629,7 @@ def installation_processes(root):
 
 
 def stop_agent_browsers(root, timeout=30, grace=5):
-    """Close this installation's detached agent browsers before its runtime changes; the application starts them again.
-
-    Only a browser supervisor is signalled, and only while it is one of this installation's processes with the exact
-    identity it recorded for itself. It then closes the one Chrome it launched. No stop request is recorded, and
-    anything that remains is left for the caller to refuse."""
+    """SIGTERM only this installation's browser supervisors whose identity still matches their own record."""
     records = sorted((root / 'instance/operations/.runtime/agent-browsers').glob('*/ready.json'))
     if not records:
         return
@@ -735,7 +651,6 @@ def stop_agent_browsers(root, timeout=30, grace=5):
             continue
     if not signalled:
         return
-    # Each supervisor exits only after its Chrome has closed; Chrome's own helpers follow within moments.
     deadline = time.monotonic() + timeout
     while signalled and time.monotonic() < deadline:
         try:
@@ -757,125 +672,111 @@ def prepare(root, env):
             raise RuntimeError('This installation has moved. Restore its original folder before starting it.')
         return
     if (root / INITIALIZATION_RECEIPT).exists():
-        print('Preparing Qorqbot from the bundled files…', flush=True)  # a first start has said so already (main)
+        print('Preparing Qorqbot from the bundled files…', flush=True)
     verify(runtime)
     venv = runtime / 'venv'
-    if 'venv' in bundled(runtime):
-        # The environment came ready-made and was checked against the manifest above; nothing is built on this computer.
-        if not (venv / 'bin/python').is_file():
-            raise RuntimeError('This package is incomplete: its Python environment is missing. Download Qorqbot again.')
-        save_json(marker, {'format': 1, 'root': str(root)})
-        return
-    if venv.exists():
-        raise RuntimeError('An incomplete Python environment remains in runtime/venv. Keep it for diagnosis; setup was not retried.')
-    require_prerequisites(env)
-    log = setup_log(root)
-    run([sys.executable, '-I', '-B', '-m', 'venv', '--copies', venv], env=env, cwd=root, log=log)
     python = venv / 'bin/python'
-    # Standard pip resolves the declared library dependencies from the verified
-    # local wheelhouse. External programs are never installed by this command.
-    run([python, '-I', '-B', '-m', 'pip', 'install', '--no-index', '--no-compile',
-         '--find-links', runtime / 'wheelhouse', '--find-links', runtime / 'wheels',
-         '--require-hashes', '-r', runtime / 'requirements.lock'], env=env, cwd=root, log=log)
-    run([python, '-I', '-B', '-m', 'pip', 'check'], env=env, cwd=root, log=log)
+    if 'venv' in bundled(runtime):
+        if not python.is_file():
+            raise RuntimeError('This package is incomplete: its Python environment is missing. Download Qorqbot again.')
+    else:
+        if venv.exists():
+            raise RuntimeError('An incomplete Python environment remains in runtime/venv. Keep it for diagnosis; '
+                               'setup was not retried.')
+        require_prerequisites(env)
+        log = setup_log(root)
+        run([sys.executable, '-I', '-B', '-m', 'venv', '--copies', venv], env=env, cwd=root, log=log)
+        run([python, '-I', '-B', '-m', 'pip', 'install', '--no-index', '--no-compile',
+             '--find-links', runtime / 'wheelhouse', '--find-links', runtime / 'wheels',
+             '--require-hashes', '-r', runtime / 'requirements.lock'], env=env, cwd=root, log=log)
+        run([python, '-I', '-B', '-m', 'pip', 'check'], env=env, cwd=root, log=log)
     save_json(marker, {'format': 1, 'root': str(root)})
+
+
+def initialize_check(root, env):
+    """The receipt of an existing instance, unchanged."""
+    receipt = root / INITIALIZATION_RECEIPT
+    if not receipt.exists():
+        raise RuntimeError('The instance has no successful initialization receipt')
+    record = read_json(receipt)
+    if record.get('state') != 'initialized' or record.get('instance_root') != str(root / 'instance'):
+        raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
+    return record
+
+
+def _migrate_extensions(root, env):
+    for migrate in (migrate_treg, migrate_openrouter, migrate_slack, migrate_whatsapp, migrate_telegram,
+                    migrate_google, migrate_mail, migrate_fastmail):
+        migrate(root, env)
+
+
+def migrate_instance(root, env):
+    """Writes instance data: an update calls it only after saving the instance, before its final check."""
+    record = initialize_check(root, env)
+    ensure_context_repository(root, env, record)
+    _migrate_extensions(root, env)
+    return record
 
 
 def initialize(root, env):
     runtime, instance = root / 'runtime', root / 'instance'
     receipt = root / INITIALIZATION_RECEIPT
     if receipt.exists():
-        record = read_json(receipt)
-        if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
-            raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
-        ensure_context_repository(root, env, record)
-        # An installation made before treg came under the extension contract is carried over before anything starts, and
-        # before an update's admission check reads the extension selection (an update runs this ``initialize`` too).
-        migrate_treg(root, env)
+        record = initialize_check(root, env)
+        migrate_instance(root, env)
         return record
     if instance.exists() and any(instance.iterdir()):
-        raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing was replaced')
-    selection = []
-    if shipped_whatsapp(runtime):
-        # A new installation selects the bundled WhatsApp connector from the start, so its guidance is imported with
-        # everything else (``select_whatsapp`` adopts it for an installation initialized without it).
-        initial = root / '.run/initial-extensions.json'
-        save_json(initial, {'extensions': [{'factory': WHATSAPP_FACTORY, 'config': {}}]})
-        selection = ['--extensions-config', initial]
+        raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing '
+                           'was replaced')
     run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.initialize',
-         '--prepared-root', runtime, '--instance-root', instance, *selection], env=env, cwd=root, log=setup_log(root))
+         '--prepared-root', runtime, '--instance-root', instance], env=env, cwd=root, log=setup_log(root))
     keep_setup_log(root)
     (instance / 'config/operational-timezone').write_text(env['QORQUT_TIMEZONE'] + '\n')
-    # A new installation keeps Claude Code and Codex in folders of its own from its first start (``client_homes``).
     (root / OWN_CLIENT_HOMES).write_text('1\n')
-    migrate_treg(root, env)
+    _migrate_extensions(root, env)
     return read_json(receipt)
 
 
 def ensure_context_repository(root, env, record):
-    """An installation initialized before the Context store was provisioned gets it created once; an existing store is never touched."""
+    """Creates the Context store once for installations that predate it."""
     instance = root / 'instance'
     if (instance / 'operations/context-graph').exists():
         return
-    command = [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.context_repository', '--instance-root', instance]
+    command = [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.context_repository',
+               '--instance-root', instance]
     for name, location in record['components'].items():
         command.extend(['--component', f'{name}={location}'])
     run(command, env=env, cwd=root, log=setup_log(root))
 
 
-# treg came under the extension contract after it first shipped, so an installation made before that names its factory
-# in config/extensions.json, keeps its key in config/treg-key and perhaps its own ceiling in the entry's config. Nothing
-# selects treg any more: the built-in folder is found at start. ``migrate_treg`` has the installation's own Python move
-# the old key and ceiling into treg's private folder once and remove the old entry and file
-# (``qorqut.bootstrap.treg_carry_over``). The update step accepts the old factory for the same reason: an installation
-# that has it must update, not be refused.
+# Factories an installation made before the extension contract may still name in config/extensions.json.
 TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
+TELEGRAM_FACTORY = 'qorqut_telegram.extension:create'
 GOOGLE_FACTORY = 'qorqut_google.extension:create'
 SLACK_FACTORY = 'qorqut_slack.extension:create'
-# Retired: Google Calendar is part of the ``google`` extension. ``select_google`` rewrites a selection that still names it.
-GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
-# The extensions this app's own bundle carries, which an update keeps and the release's name rules check against.
-BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY, SLACK_FACTORY})
+FASTMAIL_FACTORY = 'qorqut_fastmail.extension:create'
+GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'  # retired, part of Google now
+BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, TELEGRAM_FACTORY, GOOGLE_FACTORY,
+                               SLACK_FACTORY, FASTMAIL_FACTORY})
 
 
-def select_bundled(root, name, factory):
-    """Select an extension that ships in the runtime, once, when the runtime carries its wheel. An entry the owner already
-    has for it, with its own configuration, is left alone."""
-    receipt = root / 'runtime/PREPARATION-RECEIPT.json'
-    if not receipt.exists() or not (read_json(receipt).get('selection') or {}).get(name):
-        return False
-    config = root / 'instance/config/extensions.json'
-    selected = read_json(config)
-    if any(item.get('factory') == factory for item in selected['extensions']):
-        return False
-    selected['extensions'].append({'factory': factory, 'config': {}})
-    save_json(config, selected)
+def _run_carry_over(root, instance, env, module, failure):
+    """True means attempted, not succeeded."""
+    try:
+        finished = subprocess.run(
+            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', module, '--instance-root', instance],
+            env=env, cwd=root)
+    except OSError:
+        finished = None
+    if finished is None or finished.returncode != 0:
+        print(failure, file=sys.stderr)
     return True
 
 
-def select_openrouter(root):
-    """The OpenRouter extension ships in the runtime and belongs to every installation, new or updated. Selecting it adds
-    the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
-    OpenRouter account in the dashboard."""
-    return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
-
-
-# -- carrying over an installation made before treg came under the extension contract ---------------------------------
-TREG_CARRY_FAILED = ("treg's old settings could not be fully carried over; what was left in place is tried again at "
-                     "the next start.")
-
-
-def migrate_treg(root, env):
-    """Have an installation made before treg came under the extension contract carried over to it; True when there was
-    something to carry.
-
-    This launcher runs under the system Python, which cannot import the app's system layer, so it keeps only the cheap
-    part: a selection that names no old treg entry and a missing ``config/treg-key`` start nothing. Otherwise the
-    installation's own Python runs ``qorqut.bootstrap.treg_carry_over``, which does the work and says so in one fixed
-    line when something could not be carried. Nothing here raises: a selection that cannot be read, a program that
-    cannot be started and a non-zero exit each print that line and the start goes on."""
+def _carry_selected(root, env, module, failure, factories, old_files=()):
+    """This system Python only looks for something old; `module` in the installation's Python carries it. Never raises."""
     instance = root / 'instance'
     config = instance / 'config/extensions.json'
     try:
@@ -886,103 +787,105 @@ def migrate_treg(root, env):
         if not isinstance(entries, list):
             raise ValueError('the selection is not readable')
     except (OSError, ValueError):
-        print(TREG_CARRY_FAILED, file=sys.stderr)
+        print(failure, file=sys.stderr)
         return False
-    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY]
-    if not old and not os.path.lexists(instance / 'config/treg-key'):
-        return False
-    try:
-        finished = subprocess.run(
-            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
-             '--instance-root', instance], env=env, cwd=root)
-    except OSError:
-        print(TREG_CARRY_FAILED, file=sys.stderr)
-        return True
-    if finished.returncode != 0:
-        print(TREG_CARRY_FAILED, file=sys.stderr)
-    return True
-
-
-def select_slack(root):
-    """The Slack connector ships in the runtime and belongs to every installation, new or updated, once. It has no helper
-    program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Slack
-    or starts a listener until the owner asks Ordubashy to connect Slack."""
-    return select_bundled(root, 'slack', SLACK_FACTORY)
-
-
-def select_google(root):
-    """The Google connection ships in the runtime and belongs to every installation, new or updated, once. It has no helper
-    program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Google
-    and nothing is saved until the owner asks Ordubashy to connect Google. An entry for the retired Google Calendar
-    extension is replaced in place by this one, so a selection never names both."""
-    receipt = root / 'runtime/PREPARATION-RECEIPT.json'
-    if not receipt.exists() or not (read_json(receipt).get('selection') or {}).get('google'):
-        return False
-    config = root / 'instance/config/extensions.json'
-    selected = read_json(config)
-    entries, seen = [], False
-    for item in selected['extensions']:
-        if item.get('factory') in (GOOGLE_CALENDAR_FACTORY, GOOGLE_FACTORY):
-            if not seen:
-                entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
-                seen = True
-            continue
-        entries.append(item)
-    if not seen:
-        entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
-    if entries == selected['extensions']:
-        return False
-    selected['extensions'] = entries
-    save_json(config, selected)
-    return True
-
-
-def shipped_whatsapp(runtime):
-    """The receipt row of the WhatsApp wheel this runtime carries, or None: a runtime with no helper for its platform has
-    none, and its installations start without WhatsApp."""
-    receipt = runtime / 'PREPARATION-RECEIPT.json'
-    if not receipt.exists():
-        return None
-    data = read_json(receipt)
-    if not (data.get('selection') or {}).get('whatsapp'):
-        return None
-    return next((row for row in data.get('wheels') or () if row.get('name') == 'qorqut-whatsapp'), None)
-
-
-def select_whatsapp(root, env):
-    """The WhatsApp connector ships in the runtime and belongs to every installation, new or updated, once. It stays
-    dormant: nothing starts its helper or contacts WhatsApp until the owner asks Ordubashy to set it up.
-
-    A new installation selected it when it was initialized. One initialized without it has no WhatsApp guidance in its
-    instructions, so selecting the factory alone would stop it from starting: the offline extension installer adopts
-    the guidance, then selects it, as an optional connector bundle would. An existing entry is left alone. A refusal
-    changes nothing and Qorqbot starts without WhatsApp; an interrupted adoption is resumed at the next start."""
-    runtime, config = root / 'runtime', root / 'instance/config'
-    row = shipped_whatsapp(runtime)
-    if row is None or any(item.get('factory') == WHATSAPP_FACTORY for item in read_json(config / 'extensions.json')['extensions']):
-        return False
-    journal = config / 'extension-install.json'
-    state = read_json(journal) if journal.exists() else {'phase': 'complete'}
-    if state.get('phase') != 'complete' and ((state.get('request') or {}).get('entry') or {}).get('factory') != WHATSAPP_FACTORY:
-        return False  # another connector's installation is unfinished; the service start reports it
-    command = [runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.extension_install', '--prepared-root', runtime,
-               '--instance-root', root / 'instance', '--factory', WHATSAPP_FACTORY, '--bundle-sha256', row['sha256']]
-    if state.get('phase') != 'complete':
-        command.append('--resume')
-    print('Adding WhatsApp to this installation…', flush=True)
-    done = subprocess.run(list(map(str, command)), env=env, cwd=root, capture_output=True, text=True)
-    if done.returncode == 0:
-        return True
-    reason = (done.stderr or done.stdout).strip().splitlines()[-1:] or ['no details']
-    if journal.exists() and read_json(journal).get('phase') != 'complete':
-        raise RuntimeError('Adding WhatsApp was interrupted; start Qorqbot again to finish it. ' + reason[0])
-    print('WhatsApp was not added to this installation; Qorqbot starts without it. ' + reason[0], flush=True)
+    if (any(isinstance(item, dict) and item.get('factory') in factories for item in entries)
+            or any(os.path.lexists(instance / name) for name in old_files)):
+        return _run_carry_over(root, instance, env, module, failure)
     return False
 
 
+TREG_CARRY_FAILED = ("treg's old settings could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
+
+
+def migrate_treg(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.treg_carry_over', TREG_CARRY_FAILED, (TREG_FACTORY,),
+                           ('config/treg-key',))
+
+
+OPENROUTER_CARRY_FAILED = ("OpenRouter's old settings could not be fully carried over; what was left in place is tried "
+                           "again at the next start.")
+
+
+def migrate_openrouter(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.openrouter_carry_over', OPENROUTER_CARRY_FAILED,
+                           (OPENROUTER_FACTORY,), ('config/openrouter-key',))
+
+
+SLACK_CARRY_FAILED = ("Slack's old connection could not be fully carried over; what was left in place is tried again at "
+                      "the next start.")
+
+
+def migrate_slack(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.slack_carry_over', SLACK_CARRY_FAILED, (SLACK_FACTORY,),
+                           ('private/slack/connection.json',))
+
+
+WHATSAPP_CARRY_FAILED = ("WhatsApp's old files could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+
+
+def migrate_whatsapp(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.whatsapp_carry_over', WHATSAPP_CARRY_FAILED,
+                           (WHATSAPP_FACTORY,),
+                           ('config/whatsapp-personal.json', 'private/whatsapp-personal-send.key',
+                            'private/whatsapp-setup.json', 'private/whatsapp'))
+
+
+TELEGRAM_CARRY_FAILED = ("Telegram's old set-up could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+TELEGRAM_CONFIG_ENV = 'QORQUT_TELEGRAM_CONFIG_FILE'
+
+
+def migrate_telegram(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.telegram_carry_over', TELEGRAM_CARRY_FAILED,
+                           (TELEGRAM_FACTORY,))
+
+
+GOOGLE_CARRY_FAILED = ("Google's old settings could not be fully carried over; what was left in place is tried again at the "
+                       "next start.")
+
+
+def migrate_google(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.google_carry_over', GOOGLE_CARRY_FAILED,
+                           (GOOGLE_FACTORY, GOOGLE_CALENDAR_FACTORY))
+
+
+MAIL_CARRY_FAILED = ("The email engine's old files could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
+
+
+def migrate_mail(root, env):
+    """The engine never had a selection entry; only its old private folder shows it."""
+    instance = root / 'instance'
+    if not os.path.lexists(instance / 'private/mail-engine'):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.mail_carry_over', MAIL_CARRY_FAILED)
+
+
+FASTMAIL_CARRY_FAILED = ("Fastmail's old settings could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+
+
+def migrate_fastmail(root, env):
+    return _carry_selected(root, env, 'qorqut.bootstrap.fastmail_carry_over', FASTMAIL_CARRY_FAILED,
+                           (FASTMAIL_FACTORY,))
+
+
+def calendar_connect_command(root, remaining):
+    """There is no Google wheel, so the helper runs from the extension's source folder."""
+    runner = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+              "runpy.run_module('qorqut_google.calendar_connect', run_name='__main__')")
+    return [root / 'runtime/venv/bin/python', '-I', '-B', '-c', runner,
+            str(root / 'runtime/src/qorqut-code/extensions/google/code'), *remaining,
+            '--config', root / 'instance/config/calendar.json', '--instance-root', root / 'instance']
+
+
 def identity(pid):
+    """{'boot', 'start'} of a live process, or None."""
     if platform.system() == 'Darwin':
-        value = inspect_darwin(Path(__file__).resolve().parent.parent, 'identity', pid)
+        value = _inspect_darwin(Path(__file__).resolve().parent.parent, 'identity', pid)
         if value is None:
             return None
         boot, separator, start = value.rpartition(':')
@@ -999,6 +902,7 @@ def identity(pid):
 
 
 def active(path):
+    """The saved record at `path` while its process is still the same one, else None."""
     try:
         saved = read_json(path)
         return saved if identity(saved['pid']) == saved['identity'] else None
@@ -1009,7 +913,8 @@ def active(path):
 def require_completed_extension_installs(runtime):
     for journal in sorted((runtime / 'optional-install').glob('*/install.json')):
         if read_json(journal).get('phase') not in {'complete', 'refused'}:
-            raise RuntimeError('An optional extension installation is incomplete. Resume the same extension-install command with --resume before starting Qorqbot.')
+            raise RuntimeError('An optional extension installation is incomplete. Resume the same extension-install '
+                               'command with --resume before starting Qorqbot.')
 
 
 def require_completed_update(root):
@@ -1018,38 +923,124 @@ def require_completed_update(root):
         raise RuntimeError('An update was interrupted. Run ./qorqbot update --recover before starting Qorqbot.')
 
 
-# The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
-RESTART = getattr(os, "EX_TEMPFAIL", 75)   # sysexits.h; Windows has no os.EX_TEMPFAIL
+def read_update_request(root):
+    """The valid request or None; an invalid one is renamed aside."""
+    path = root / '.run/update-request.json'
+    try:
+        request = read_json(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        request = None
+    if isinstance(request, dict) and set(request) == {'format', 'version', 'archive', 'sha256', 'port'}:
+        version, archive, digest, port = (request[key] for key in ('version', 'archive', 'sha256', 'port'))
+        if (type(request['format']) is int and request['format'] == 1
+                and isinstance(version, str) and re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version)
+                and isinstance(archive, str) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+                and type(port) is int and 1024 <= port <= 65535):
+            try:
+                candidate = Path(archive)
+                if (candidate.is_absolute() and not candidate.is_symlink() and candidate.is_file()
+                        and candidate.resolve(strict=True).parent == (root / '.updates/downloads').resolve(strict=True)):
+                    return request
+            except (OSError, ValueError, RuntimeError):
+                pass
+    path.rename(path.with_name('update-request.refused-' + uuid.uuid4().hex + '.json'))
+    return None
+
+
+# Exit codes of the service (qorqut/service/restart.py and no_room.py); NO_ROOM_TEXT equals the latter's.
+RESTART = getattr(os, "EX_TEMPFAIL", 75)  # Windows lacks os.EX_TEMPFAIL
+NO_ROOM = 74
+NO_ROOM_TEXT = ('Qorqbot does not start. It could not write to the disk. The disk may be full. Free some space. '
+                'Then start Qorqbot again.')
+
+
+def _ask_installed(root, env, module, options, failure, **run_options):
+    """The JSON answer of one of the installed version's own commands."""
+    done = subprocess.run([str(root / 'runtime/venv/bin/python'), '-I', '-B', '-m', module,
+                           '--instance-root', str(root / 'instance'), *options],
+                          env={**env, 'QORQBOT_COMMAND': shlex.quote(str(root / 'qorqbot'))},
+                          capture_output=True, text=True, **run_options)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise RuntimeError(failure + done.stderr.strip()[-2000:]) from None
+
+
+def _gate(root, env, command, *options):
+    return _ask_installed(root, env, 'qorqut.storage.maintenance_gate',
+                          ['--extensions-config', str(root / 'instance/config/extensions.json'), *options, command],
+                          'This installation could not be checked: ', cwd=root, timeout=120)
+
+
+def _stopped_state(root, env):
+    if not (root / INITIALIZATION_RECEIPT).exists():
+        return {}
+    try:
+        return _gate(root, env, 'status').get('result') or {}
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return {}
+
+
+def _backup_or_restore(root, env, command, options):
+    answer = _ask_installed(root, env, 'qorqut.storage.' + command,
+                            ['--prepared-root', str(root / 'runtime'), *options], f'The {command} did not run: ')
+    if not answer['ok']:
+        raise RuntimeError(answer['error']['message'])
+    return answer['result']['text']
+
+
+def running_notices(url):
+    """The running Qorqbot's backup notices; [] when it does not answer."""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                url.rstrip('/') + '/api/root/backup-notices', timeout=5) as answer:
+            return [notice['text'] for notice in json.load(answer)['data']['notices']]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def run_service(argv, *, env, cwd, log, state, url, show):
-    """Run the service child until it stops, starting it again whenever it exits with ``RESTART``.
+    """Run the service until it stops, restarting it on RESTART; returns the exit status.
 
-    The caller holds the app lock for the whole run; the record file names this launcher and stays while the child
-    restarts. Every restart uses the same arguments and the same readiness wait. Any other exit ends the run as before.
+    `state` holds this launcher's pid record for the whole run. A pending update request execs the updater instead.
     """
     def start():
-        return subprocess.Popen(list(map(str, argv)), env=env, cwd=cwd, stdout=log, stderr=log)
+        return subprocess.Popen(list(map(str, argv)), env={**env, 'QORQBOT_IN_APP_UPDATE': '1'},
+                                cwd=cwd, stdout=log, stderr=log)
+
+    def end():
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=30)
+
     child = start()
     stop_requested = False
+
     def stop(signum, frame):
         nonlocal stop_requested
         stop_requested = True
         if child.poll() is None:
             child.send_signal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, stop)
     save_json(state, {'pid': os.getpid(), 'identity': identity(os.getpid()), 'url': url,
                       'terminal': sys.stdin.isatty()})
+    # A stop may end the child by re-raising the signal; that is still a successful exit.
+    stopped = (0, -signal.SIGTERM, -signal.SIGINT)
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         restarted = False
         while True:
             for _ in range(300):
                 if child.poll() is not None:
-                    if stop_requested and child.returncode in (0, -signal.SIGTERM, -signal.SIGINT):
+                    if stop_requested and child.returncode in stopped:
                         return 0
-                    raise RuntimeError('Qorqbot exited during startup. Details are in instance/logs/application.log')
+                    raise RuntimeError(
+                        (NO_ROOM_TEXT if child.returncode == NO_ROOM else _stopped_state(cwd, env).get('advice'))
+                        or 'Qorqbot exited during startup. Details are in instance/logs/application.log')
                 try:
                     with opener.open(url, timeout=1) as response:
                         if response.status == 200:
@@ -1057,8 +1048,7 @@ def run_service(argv, *, env, cwd, log, state, url, show):
                 except OSError:
                     time.sleep(.2)
             else:
-                child.terminate()
-                child.wait(timeout=30)
+                end()
                 raise RuntimeError('Qorqbot did not become ready. Details are in instance/logs/application.log')
             if restarted:
                 print(f'Qorqbot restarted and is running at {url}', flush=True)
@@ -1072,77 +1062,107 @@ def run_service(argv, *, env, cwd, log, state, url, show):
                     print('Open the address above in your browser.', flush=True)
             code = child.wait()
             if code == RESTART and not stop_requested:
-                child, restarted = start(), True
-                # A stop that arrived while the old child was being replaced still reaches the new one.
+                request = read_update_request(cwd)
                 if stop_requested:
+                    (cwd / '.run/update-request.json').unlink(missing_ok=True)
+                    return 0
+                if request:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    log.flush()
+                    command = str(cwd / 'qorqbot')
+                    os.execv(command, [command, 'update', '--apply-request'])
+                child, restarted = start(), True
+                if stop_requested:  # arrived while the child was being replaced
                     child.send_signal(signal.SIGTERM)
                 continue
-            # Uvicorn can finish graceful shutdown by re-raising the received
-            # signal. An owner-requested stop is a successful launcher exit,
-            # also when the service had just asked to be started again.
-            if stop_requested and code in (0, -signal.SIGTERM, -signal.SIGINT, RESTART):
+            if stop_requested and code in (*stopped, RESTART):
+                (cwd / '.run/update-request.json').unlink(missing_ok=True)
                 return 0
             return code if code >= 0 else 128 - code
     finally:
-        if child.poll() is None:
-            child.terminate()
-            child.wait(timeout=30)
+        end()
         state.unlink(missing_ok=True)
+
+
+def failure_text(error):
+    number = error.errno if isinstance(error, OSError) else None
+    if number in (errno.ENOSPC, errno.EDQUOT):
+        return 'The disk is full. Free some space. Then try again.'
+    return NO_ROOM_TEXT if number == errno.EIO else str(error)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Run Qorqbot in this folder.')
     parser.add_argument('command', nargs='?', default='start',
-                        choices=('start', 'stop', 'status', 'verify', 'setup', 'calendar-connect', 'install-command'))
+                        choices=('start', 'stop', 'status', 'reopen', 'backup', 'restore', 'verify', 'setup',
+                                 'calendar-connect', 'install-command'))
     parser.add_argument('--port', type=int, help='Local port. Defaults to the port this folder last used, first 1049.')
     parser.add_argument('--no-open', action='store_true', help='Do not open the dashboard in your browser.')
     parser.add_argument('--dir', type=Path, help='install-command: directory for the qorqbot command.')
     parser.add_argument('--remove', action='store_true', help='install-command: remove the qorqbot command.')
+    parser.add_argument('--database-not-from-a-backup', action='store_true',
+                        help='reopen: say that the database file was not copied here out of a backup.')
     args, remaining = parser.parse_known_args(argv)
-    if remaining and args.command != 'calendar-connect':
+    command = args.command
+    if remaining and command not in ('calendar-connect', 'backup', 'restore'):
         parser.error('Unrecognized arguments: ' + ' '.join(remaining))
+    if args.database_not_from_a_backup and command != 'reopen':
+        parser.error('--database-not-from-a-backup belongs to reopen only')
     root = Path(__file__).resolve().parent.parent
     runtime = root / 'runtime'
-    if args.command == 'install-command':
+    if command == 'install-command':
         print(install_command(root, args.dir, args.remove))
         return 0
-    # The browser opens only for a person at a terminal, never for the desktop app or a service manager.
-    show = args.command == 'start' and not args.no_open and sys.stdout.isatty()
+    show = command == 'start' and not args.no_open and sys.stdout.isatty()
     require_platform(runtime)
     os.umask(0o077)
     run_dir = root / '.run'
     run_dir.mkdir(mode=0o700, exist_ok=True)
     if len(os.fsencode(run_dir / 'c/org.chromium.Chromium.XXXXXX/SingletonSocket')) >= 104:
-        raise RuntimeError('Choose a shorter installation path so the browser sockets fit (roughly 50 characters or fewer)')
+        raise RuntimeError('Choose a shorter installation path so the browser sockets fit (roughly 50 characters or '
+                           'fewer)')
     require_terminal_socket_room(root, run_dir)
     state = run_dir / 'app.json'
     existing = active(state)
     if args.port is None:
         args.port = default_port(run_dir)
-    if args.command == 'status':
-        # The desktop app reads "from Terminal" to leave a Terminal-started server running when it quits.
-        print(('Running at ' + existing['url'] + (' from Terminal' if existing.get('terminal') else '')) if existing else 'Stopped')
+    if command == 'status':
+        # The desktop app reads "from Terminal" to leave such a server running when it quits.
+        print(('Running at ' + existing['url'] + (' from Terminal' if existing.get('terminal') else ''))
+              if existing else 'Stopped')
+        told = _stopped_state(root, os.environ)
+        if existing:
+            told = {**told, 'notices': running_notices(existing['url']), 'advice': None}
+        for text in (*told.get('notices', ()), told.get('advice'), told.get('backup_place')):
+            if text:
+                print(text)
         return 0 if existing else 1
-    if args.command == 'stop':
+    if command == 'stop':
         if existing:
             os.kill(existing['pid'], signal.SIGTERM)
             for _ in range(300):
                 if not active(state):
-                    print('Stopped')
-                    return 0
+                    break
                 time.sleep(.1)
-            raise RuntimeError('Qorqbot is still shutting down; no process was forcibly terminated')
+            else:
+                raise RuntimeError('Qorqbot is still shutting down; no process was forcibly terminated')
         print('Stopped')
         return 0
-    if args.command == 'verify':
+    if command == 'verify':
         verify(runtime)
         print('Package checksums verified')
         return 0
-    if args.command == 'start' and existing:
+    if command == 'start' and existing:
         print('Qorqbot is already running at ' + existing['url'], flush=True)
         if show:
             open_browser(existing['url'])
         return 0
+    if command in ('reopen', 'backup', 'restore') and existing:
+        raise RuntimeError('Qorqbot is running. Stop it first with ./qorqbot stop')
+    if command in ('reopen', 'backup') and not (root / INITIALIZATION_RECEIPT).exists():
+        raise RuntimeError('Qorqbot is not set up in this folder yet, so there is nothing to '
+                           + ('open' if command == 'reopen' else 'back up'))
     with (run_dir / 'app.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1152,35 +1172,45 @@ def main(argv=None):
         require_completed_update(root)
         env = environment(root, runtime / 'setup-state')
         require_prerequisites(env, self_contained=bool(bundled(runtime)))
+        if command == 'restore':  # before the set-up: a lost installation must not be replaced by a new one
+            prepare(root, env)
+            print('This can take some minutes.', flush=True)
+            print(_backup_or_restore(root, env, 'restore', remaining))
+            return 0
         if not (root / INITIALIZATION_RECEIPT).exists():
-            # Set-up output goes to its log (``setup_log``); the owner sees this line, then the address.
             print('Setting up Qorqbot for the first time. This takes about half a minute.', flush=True)
         prepare(root, env)
         record = initialize(root, env)
-        select_openrouter(root)
-        select_whatsapp(root, env)
-        select_google(root)
-        select_slack(root)
-        # First launch installs the agents' browser tool; later launches find it in place.
+        home = root / 'instance/home'
+        if command == 'reopen':
+            options = ['--database-not-from-a-backup'] if args.database_not_from_a_backup else []
+            answer = _gate(root, environment(root, home), 'open', *options)
+            if not answer.get('ok'):
+                raise RuntimeError(answer['error']['message'])
+            if answer['result']['state'] == 'already_open':
+                print('Qorqbot was not closed. Nothing was changed. Run ./qorqbot to start.')
+            else:
+                left = answer['result'].get('unfinished_changes')
+                print('Qorqbot is open again. '
+                      + ('The next start finishes the changes that were cut off. ' if left else '')
+                      + 'Run ./qorqbot to start.')
+            return 0
+        if command == 'backup':
+            print('This can take some minutes.', flush=True)
+            print(_backup_or_restore(root, environment(root, home), 'backup', remaining))
+            return 0
         try:
             _, browser_problem = ensure_agent_browser(root)
         except (RuntimeError, OSError, KeyError, tarfile.TarError, subprocess.SubprocessError) as error:
             browser_problem = 'The browser tool for agents could not be installed: ' + str(error)
         if browser_problem:
             print(browser_problem, flush=True)
-        if args.command == 'calendar-connect':
-            env = environment(root, root / 'instance/home')
-            run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut_google.calendar_connect',
-                 *remaining, '--config', root / 'instance/config/calendar.json'], env=env, cwd=root)
-            config = root / 'instance/config/extensions.json'
-            selected = read_json(config)
-            factory = GOOGLE_FACTORY
-            if not any(item.get('factory') == factory for item in selected['extensions']):
-                selected['extensions'].append({'factory': factory, 'config': {}})
-                save_json(config, selected)
+        if command == 'calendar-connect':
+            env = environment(root, home)
+            run(calendar_connect_command(root, remaining), env=env, cwd=root)
             print('Google Calendar is connected. Start Qorqbot normally.')
             return 0
-        if args.command == 'setup':
+        if command == 'setup':
             print('Qorqbot is ready. Run ./qorqbot to start.')
             return 0
         if not 1024 <= args.port <= 65535:
@@ -1190,9 +1220,10 @@ def main(argv=None):
             try:
                 probe.bind(('127.0.0.1', args.port))
             except OSError:
-                raise RuntimeError(f'Port {args.port} is in use by another program. Close it, or start with --port and a free port.') from None
+                raise RuntimeError(f'Port {args.port} is in use by another program. Close it, or start with --port '
+                                   'and a free port.') from None
         (run_dir / 'port').write_text(f'{args.port}\n')
-        env = environment(root, root / 'instance/home')
+        env = environment(root, home)
         argv = [runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.service',
                 '--workspace', runtime / 'src', '--instance-root', root / 'instance',
                 '--extensions-config', root / 'instance/config/extensions.json',
@@ -1202,12 +1233,13 @@ def main(argv=None):
         logdir = root / 'instance/logs'
         logdir.mkdir(mode=0o700, exist_ok=True)
         with (logdir / 'application.log').open('ab') as log:
-            return run_service(argv, env=env, cwd=root, log=log, state=state, url=f'http://127.0.0.1:{args.port}', show=show)
+            return run_service(argv, env=env, cwd=root, log=log, state=state, url=f'http://127.0.0.1:{args.port}',
+                               show=show)
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print('Qorqbot: ' + str(error), file=sys.stderr)
+        print('Qorqbot: ' + failure_text(error), file=sys.stderr)  # last line: the Mac app shows the end of this log
         raise SystemExit(1)

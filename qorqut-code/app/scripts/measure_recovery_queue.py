@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Offline comparison on disposable receipts; never opens an instance database."""
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path
@@ -21,6 +19,7 @@ PREVIOUS_QUERY = """SELECT id FROM apply_receipts WHERE signoff_id IS NULL AND
 def evaluate(connection, query, rounds):
     def read():
         return connection.execute(query, (50,)).fetchall()
+
     result = measure(read, rounds)
     steps = []
     connection.set_progress_handler(lambda: steps.append(1) or 0, 1)
@@ -43,13 +42,18 @@ def main():
         parser.error('Use 3–100 rounds and 100–10000 receipts')
     with tempfile.TemporaryDirectory(prefix='queue-latency-') as directory:
         connection = sqlite3.connect(Path(directory) / 'synthetic.sqlite3')
+
+        def apply(statements):
+            for statement in statements:
+                connection.execute(statement)
+            connection.commit()
+
         try:
-            for statement in CORE_SCHEMA:
-                if statement.startswith(('CREATE TABLE apply_receipts', 'CREATE TABLE resource_claims')):
-                    connection.execute(statement)
-            connection.execute('CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE)')
-            # 16 KiB plans are synthetic; the current production history is much larger.
-            connection.executemany('INSERT INTO apply_receipts(id,principal_id,target_namespace,operation_name,'
+            apply(statement for statement in CORE_SCHEMA
+                  if statement.startswith(('CREATE TABLE apply_receipts', 'CREATE TABLE resource_claims')))
+            apply(['CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE)'])
+            connection.executemany(
+                'INSERT INTO apply_receipts(id,principal_id,target_namespace,operation_name,'
                 'payload_hash,change_set,state,created_at,updated_at) '
                 "VALUES(?,'agent','global','synthetic','hash',?,'applied','same','same')",
                 ((str(index), b'x' * 16384) for index in range(args.receipts)))
@@ -57,9 +61,7 @@ def main():
             result = {'fixture': 'synthetic settled receipts, empty pending queue; warm OS cache',
                       'receipts': args.receipts, 'plan_bytes': 16384,
                       'before': evaluate(connection, PREVIOUS_QUERY, args.rounds)}
-            for statement in SCHEMA:
-                connection.execute(statement)
-            connection.commit()
+            apply(SCHEMA)
             result['after'] = evaluate(connection, RECOVER_PENDING, args.rounds)
             assert result['before']['result_sha256'] == result['after']['result_sha256']
         finally:

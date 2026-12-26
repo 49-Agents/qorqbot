@@ -1,99 +1,76 @@
-"""Current global agents and the project access they derive from the active project directory.
-
-This module is the one current-global eligibility authority of the engine and the host; it imports nothing from the
-host. A current global is an active ``agent`` principal whose registered profile row is active and stores a decoded
-profile that is itself active, has an ecosystem scope and holds one of the supported global roles. Missing or
-malformed profile JSON and wrong field types fail closed. Its project access is every project active in the reading
-transaction: a project registered later is included immediately and an archived project is excluded. A missing,
-inactive or retired principal or profile and an unknown or retired role is never global, so a retained historical row
-cannot regain eligibility here; history readers that present retained records do not use this predicate.
-
-The installation owner and registered system workers have their own rules, and this module says nothing about them.
-All-project access is project scope only: role and plugin operation grants and global capabilities are still decided
-separately."""
-
 from __future__ import annotations
 
 import json
 
-from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.contracts import plain
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut_operations.project_lifecycle import active_project_ids
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, SESSION_ROLE, WATCHER_ROLE
 
-# The only roles a current global may hold. Retired and unknown role ids stay readable in history, never current.
-SUPPORTED_GLOBAL_ROLES = frozenset({ORDUBASHY_ROLE, LEARNING_APPLIER_ROLE, GLOBAL_WORKER_ROLE})
-# The one role several current globals may hold at once; every other supported role has at most one active holder.
-REPEATABLE_GLOBAL_ROLES = frozenset({GLOBAL_WORKER_ROLE})
+SUPPORTED_GLOBAL_ROLES = frozenset({LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, SESSION_ROLE, WATCHER_ROLE})
+# Every other global role has one holder.
+REPEATABLE_GLOBAL_ROLES = frozenset({SESSION_ROLE})
 
-_GLOBAL_PROFILES = ("SELECT a.agent_id, a.revision, a.status, a.profile_json, p.kind, p.active "
-                    "FROM agent_profiles a JOIN principals p ON p.id=a.agent_id")
-
-
-def _strings(value) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+_REGISTERED = ("SELECT a.agent_id, a.revision, a.status, a.profile_json, p.kind, p.active "
+               "FROM agent_profiles a JOIN principals p ON p.id=a.agent_id WHERE ")
 
 
 def current_global_data(profile) -> dict | None:
-    """The decoded stored profile when it describes a current supported global, or None.
-
-    ``profile`` is stored profile JSON text or an already decoded mapping; the result is a fresh plain dict. Only the
-    fields this predicate reads are checked, and a present field of the wrong type rejects the profile. Input too
-    deeply nested to decode or copy is refused like any other malformed profile."""
+    """The decoded profile (JSON text or a mapping), or None unless it is a valid one of a current global agent."""
     try:
         data = json.loads(profile) if isinstance(profile, (str, bytes, bytearray)) else plain(profile)
     except (TypeError, ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or data.get("status") != "active":
+    if not isinstance(data, dict):
         return None
     role, scope = data.get("role"), data.get("scope")
-    if not isinstance(role, dict) or not isinstance(role.get("id"), str) or role["id"] not in SUPPORTED_GLOBAL_ROLES:
+    if data.get("status") != "active" or not isinstance(role, dict) or not isinstance(scope, dict):
         return None
-    if not isinstance(scope, dict) or scope.get("kind") != "ecosystem":
-        return None
-    if "global_capabilities" in scope and not _strings(scope["global_capabilities"]):
-        return None
-    return data
+    role_id, granted = role.get("id"), scope.get("global_capabilities", [])
+    valid = (isinstance(role_id, str) and role_id in SUPPORTED_GLOBAL_ROLES and scope.get("kind") == "ecosystem"
+             and isinstance(granted, list) and all(isinstance(name, str) for name in granted))
+    return data if valid else None
 
 
 def current_global_row(row) -> dict | None:
-    """The decoded profile of a current supported global registration row, or None for anything else.
-
-    ``row`` is an ``agent_profiles`` row joined with its principal's ``kind`` and ``active`` columns."""
-    if row is None or row["status"] != "active":
-        return None
-    if row["kind"] != "agent" or row["active"] not in (1, True):
-        return None
-    return current_global_data(row["profile_json"])
+    """``row`` is an ``agent_profiles`` row joined with its principal's ``kind`` and ``active``."""
+    current = row is not None and row["status"] == "active" and row["kind"] == "agent" and row["active"] == 1
+    return current_global_data(row["profile_json"]) if current else None
 
 
 def global_profile(connection, agent_id) -> dict | None:
-    if not agent_id:
-        return None
-    row = connection.execute(_GLOBAL_PROFILES + " WHERE a.agent_id=?", (agent_id,)).fetchone()
+    row = connection.execute(_REGISTERED + "a.agent_id=?", (agent_id,)).fetchone() if agent_id else None
     profile = current_global_row(row)
-    return {"agent_id": row["agent_id"], "revision": row["revision"], "profile": profile} if profile is not None else None
+    return profile and {"agent_id": row["agent_id"], "revision": row["revision"], "profile": profile}
+
+
+def _role(connection, agent_id):
+    found = global_profile(connection, agent_id)
+    return found and found["profile"]["role"]["id"]
+
+
+def _configured_coordinator(connection):
+    found = connection.execute("SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()
+    return found and found[0]
 
 
 def is_global_agent(connection, agent_id) -> bool:
-    return global_profile(connection, agent_id) is not None
+    return _role(connection, agent_id) is not None
 
 
 def is_coordinator(connection, principal_id) -> bool:
-    profile = global_profile(connection, principal_id)
-    installation = connection.execute("SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()
-    return bool(profile and installation and installation[0] == principal_id
-                and profile['profile']['role']['id'] == ORDUBASHY_ROLE)
+    return _role(connection, principal_id) == ORDUBASHY_ROLE and _configured_coordinator(connection) == principal_id
+
+
+def watched_coordinator(connection, principal_id) -> str | None:
+    """The coordinator whose private reads the Watcher shares; None for every other caller."""
+    coordinator = _configured_coordinator(connection) if _role(connection, principal_id) == WATCHER_ROLE else None
+    return coordinator if is_coordinator(connection, coordinator) else None
 
 
 def global_agent_ids(connection) -> list[str]:
-    return [row["agent_id"] for row in connection.execute(
-        _GLOBAL_PROFILES + " WHERE a.status='active' ORDER BY a.agent_id")
-        if current_global_row(row) is not None]
+    rows = connection.execute(_REGISTERED + "a.status='active' ORDER BY a.agent_id")
+    return [row["agent_id"] for row in rows if current_global_row(row)]
 
 
 def effective_project_ids(connection, agent_id) -> frozenset:
     return active_project_ids(connection) if is_global_agent(connection, agent_id) else frozenset()
-
-
-__all__ = ["REPEATABLE_GLOBAL_ROLES", "SUPPORTED_GLOBAL_ROLES", "current_global_data", "current_global_row", "effective_project_ids",
-           "global_agent_ids", "global_profile", "is_global_agent", "is_coordinator"]

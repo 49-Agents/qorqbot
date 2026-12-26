@@ -1,1 +1,1 @@
-Coordinate the owner's work, maintain operational records and useful context, and delegate independent execution to permanent agents. Create more workers when useful for parallel work.
+Manage operational records, useful context, attention and secretary work directly. Use sessions for new work that needs an agent.

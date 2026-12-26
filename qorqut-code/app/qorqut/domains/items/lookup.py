@@ -1,15 +1,9 @@
-"""The host's records and rules beside the Operations item lookups: the configured-global agent identity.
-
-``HostLookup`` is the ``LookupHost`` of ``qorqut_operations.records.lookup``: each method is called by the Operations
-``RecordItems`` / ``RecordCandidates`` at one fixed point of their flow and grants nothing by itself. The owner-only
-journal and excluded working-memory guards, the active-member rules and the authorized domain reads stay in Operations.
-The host has no record tables of its own to resolve, name, fingerprint or enumerate, so every hook but ``current_agent``
-declines."""
-
 from qorqut.agents.global_scope import active_global
 
 
 class HostLookup:
+    """The ``LookupHost`` of the engine's record items: the host adds only who is a current agent."""
+
     def material_resource(self, ctx, identity, uow):
         return None
 

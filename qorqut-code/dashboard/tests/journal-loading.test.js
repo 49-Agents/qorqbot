@@ -32,21 +32,21 @@ async function fixture(t) {
   await page.addScriptTag({content: `
     const state = {scope:'global', session:{is_owner:true}, projects:[{slug:'project',id:'project-id'}]};
     let tView = 'globalNotes';
-    const stored = new Map(), requests = [], notices = [];
+    const stored = new Map(), requests = [];
     const ls = (k,v) => v === undefined ? stored.get(k) : stored.set(k,v);
     const api = url => new Promise((resolve,reject) => requests.push({url,resolve,reject}));
     const post = async () => { throw new Error('No writes expected'); };
-    const toast = message => notices.push(message), onChange = () => {};
+    const onChange = () => {};
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-10');
     const sjToday=()=> '2026-11-10', sjDate=s=>s.slice(0,10);
     const esc = s => String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
     const ICO_PLUS='+', ICO_UPLOAD='', SVG_TINBOX='', aicon=()=>'', agentGlyph=()=>'';
     const srcActive=()=>false, srcFilingLine=()=>'', workRelatedChips=()=>{};
     window.openJournal = (scope='/root') => { window.mount=journalMount(document.querySelector('#host'),{scope}); };
-    window.finish = (index, rows) => requests[index].resolve(rows);
+    window.finish = (index, rows) => requests[index].resolve(Array.isArray(rows) ? {items: rows, next_cursor: null, total: rows.length} : rows);
     window.fail = index => requests[index].reject(new TypeError('Network interrupted'));
   `});
-  for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  for (const file of ['js/feedback.js', 'js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
   return page;
 }
 
@@ -111,8 +111,7 @@ test('failed cold requests offer a retry; failed refreshes retain existing notes
   await page.waitForSelector('.jrcard');
   await page.evaluate(() => { mount.dispose(); openJournal(); fail(2); });
   assert.ok(await page.locator('.jrcard').count() > 0);
-  assert.equal(await page.locator('.nt-load-error').count(), 0);
-  assert.equal(await page.evaluate(() => notices.at(-1)), "Couldn't refresh notes. Try again.");
+  assert.equal(await page.locator('.state-block').count(), 0);
 });
 
 test('loading respects reduced motion and fits a narrow pane', browserOnly, async t => {

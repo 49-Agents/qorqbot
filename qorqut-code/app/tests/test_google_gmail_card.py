@@ -1,7 +1,8 @@
 """The Gmail Signoff card script (``assets/gmail.js``), run in node with the dashboard's helpers stubbed.
 
-It must register exactly the three sending tools (never the Fastmail aliases, which would collide when both are selected),
-show the frozen mail to the owner, and let the owner edit only the subject and the body."""
+It must register exactly the three sending tools under their names and under the names they had before the extension came
+under the contract (a Signoff stored under an old name is drawn the same way), never the Fastmail aliases, which would collide
+when both are selected. It shows the frozen mail to the owner and lets the owner edit only the subject and the body."""
 from pathlib import Path
 import json
 import os
@@ -9,7 +10,7 @@ import shutil
 import subprocess
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "extensions" / "google" / "qorqut_google" / "assets" / "gmail.js"
+SCRIPT = Path(__file__).resolve().parents[2] / "extensions" / "google" / "code" / "qorqut_google" / "assets" / "gmail.js"
 HARNESS = r"""
 const vm = require('vm'), fs = require('fs');
 const registered = new Map();
@@ -25,6 +26,7 @@ const box = {
   sgEqual: eq,
 };
 box.sgEmailTextHtml = (subject, body) => `<i data-s>${box.esc(subject)}</i><b data-b>${box.esc(body)}</b>`;
+box.sgMailFiles = (extension, files) => files && files.length ? `<ul data-x="${extension}">${files.map(f => `<li>${box.esc(f.filename)}</li>`).join('')}</ul>` : '';
 box.sgFrozenFields = (preview, type) => {
   const changes = (preview && Array.isArray(preview.changes) ? preview.changes : []).filter(c => c && c.kind === 'structured' && c.resource && c.resource.resource_type === type);
   if (changes.length !== 1 || !Array.isArray(changes[0].fields)) return null;
@@ -37,17 +39,19 @@ vm.runInContext(fs.readFileSync(process.env.SCRIPT, 'utf8'), box);
 const fields = (extra = {}) => ({ changes: [{ kind: 'structured', resource: { resource_type: 'gmail_account' }, fields: Object.entries({
   account_id: 'g0123456789abcdef', from_address: 'owner@example.com', to: ['friend@example.org'], subject: 'Hello <b>', body: 'Hi & bye', ...extra,
 }).map(([path, after]) => ({ path, after })) }] });
-const send = registered.get('gmail_send');
+const send = registered.get('google_gmail_send');
 const forwardEffects = ['Source body:\nFrom: a@example.net\nSubject: S\n\nOriginal text', 'Source attachments: None'];
 const out = {
   names: [...registered.keys()].sort(),
   flags: [...registered.values()].map(r => [r.email, r.message]),
-  send: send.preview(fields(), ['Approving queues this email for sending. Saving edits does not send it.'], 'gmail_send'),
-  noTo: send.preview(fields({ to: [] }), [], 'gmail_send'),
-  noBody: send.preview(fields({ body: 5 }), [], 'gmail_send'),
-  forwardBare: registered.get('gmail_forward').preview(fields({ forward_message_id: 'm1' }), [], 'gmail_forward'),
-  forward: registered.get('gmail_forward').preview(fields({ forward_message_id: 'm1' }), forwardEffects, 'gmail_forward'),
-  attachments: send.preview(fields({ attachments: [{ filename: 'a.pdf', content_type: 'application/pdf', sha256: 'x' }] }), [], 'gmail_send'),
+  send: send.preview(fields(), ['Approving queues this email for sending. Saving edits does not send it.'], 'google_gmail_send'),
+  noTo: send.preview(fields({ to: [] }), [], 'google_gmail_send'),
+  noBody: send.preview(fields({ body: 5 }), [], 'google_gmail_send'),
+  forwardBare: registered.get('google_gmail_forward').preview(fields({ forward_message_id: 'm1' }), [], 'google_gmail_forward'),
+  forward: registered.get('google_gmail_forward').preview(fields({ forward_message_id: 'm1' }), forwardEffects, 'google_gmail_forward'),
+  forwardOld: registered.get('gmail_forward').preview(fields({ forward_message_id: 'm1' }), forwardEffects, 'gmail_forward'),
+  sendOld: registered.get('gmail_send').preview(fields(), ['Approving queues this email for sending. Saving edits does not send it.'], 'gmail_send'),
+  attachments: send.preview(fields({ attachments: [{ filename: 'a.pdf', content_type: 'application/pdf', sha256: 'x' }] }), [], 'google_gmail_send'),
   values: send.values({ preview: fields() }),
   noValues: send.values({ preview: { changes: [] } }),
   errors: [send.fieldError('subject', 'ok'), send.fieldError('subject', 'a\nb'), send.fieldError('body', ''), send.fieldError('body', 'a\0b'),
@@ -66,9 +70,14 @@ class CardTests(unittest.TestCase):
             raise AssertionError(run.stderr[-2000:])
         cls.out = json.loads(run.stdout)
 
-    def test_it_registers_exactly_the_three_sending_tools_as_email_message_cards(self):
-        self.assertEqual(self.out["names"], ["gmail_forward", "gmail_reply", "gmail_send"])
-        self.assertEqual(self.out["flags"], [[True, True]] * 3)
+    def test_it_registers_exactly_the_three_sending_tools_and_their_old_names_as_email_message_cards(self):
+        self.assertEqual(self.out["names"], ["gmail_forward", "gmail_reply", "gmail_send",
+                                             "google_gmail_forward", "google_gmail_reply", "google_gmail_send"])
+        self.assertEqual(self.out["flags"], [[True, True]] * 6)
+
+    def test_a_mail_held_under_an_old_name_is_drawn_as_it_is_under_the_new_one(self):
+        self.assertEqual(self.out["sendOld"], self.out["send"])
+        self.assertEqual(self.out["forwardOld"], self.out["forward"])
 
     def test_the_owner_sees_the_frozen_mail_escaped_and_not_the_queue_machinery(self):
         card = self.out["send"]

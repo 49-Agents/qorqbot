@@ -19,13 +19,13 @@ class QueueWorkerWrites(unittest.TestCase):
         self.background = self.fixture.background
         self.identity = routine(self.fixture)
         self.other = routine(self.fixture, program=OTHER_PROGRAM)
-        self.fixture.scheduler.tick(START)
+        self.fixture.tick(START)
         self.units = WriteUnits(self.fixture.database)
 
     def queue_jobs(self):
         """One due job on each queue: the general one first."""
         self.now += timedelta(minutes=1)
-        queued = self.fixture.scheduler.tick(self.now)
+        queued = self.fixture.tick(self.now)
         self.units.take()
         kinds = {row['id']: row['kind'] for row in rows(self.fixture.database, 'SELECT id,kind FROM jobs')}
         return sorted(queued, key=lambda job: kinds[job] == OTHER_PROGRAM)
@@ -45,7 +45,7 @@ class QueueWorkerWrites(unittest.TestCase):
 
     def after_look(self, change):
         """Run ``change`` once, right after the pass's look and before its write unit would select."""
-        select, done = self.background._next_job, []
+        select, done = self.background._due, []
 
         def next_job(uow, queue=None):
             found = select(uow, queue)
@@ -53,7 +53,7 @@ class QueueWorkerWrites(unittest.TestCase):
                 done.append(True)
                 change()
             return found
-        self.background._next_job = next_job
+        self.background._due = next_job
 
     def test_a_job_that_becomes_due_after_the_look_is_run_by_the_next_pass(self):
         jobs = []

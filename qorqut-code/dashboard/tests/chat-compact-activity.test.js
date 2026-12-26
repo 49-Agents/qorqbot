@@ -31,6 +31,7 @@ browserTest('compact activity groups ordered transcript entries and renders safe
       window.testingModeEnabled = () => window.testing;
     });
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(code => {
       window.entries = new Map();

@@ -47,10 +47,10 @@ function chat(stores, state) {
   const make = new Function('api', 'view', 'agentGlyph', 'GLOBAL_CHAT_ACCEPTED', 'GLOBAL_CHAT_OPENING', 'GLOBAL_CHAT_HIDDEN', 'GLOBAL_CHAT_DRAFTS',
     'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_COMPOSER', 'GLOBAL_CHAT_INFLIGHT', 'GLOBAL_CHAT_SENDS', `
     ${moduleSource}
-    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null;
+    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null, watcherView = false, turnOnBar = null, readOnly = false;
     const agentRuntime = {canOpen: session => !!session?.managed};
-    let session = null, conversation = null, inputs = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
-    let stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;
+    let session = null, conversation = null, inputs = [], held = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
+    let bannerText = '', stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;
     const live = () => alive, connect = () => {}, retry = () => {}, paintSession = () => {}, showBanner = () => {}, paint = () => {};
     ${mountStart}
     ${mountSource}
@@ -58,6 +58,50 @@ function chat(stores, state) {
   const mount = make(network, view, () => '', new Map(), new Map(), new Set(), stores.drafts, stores.files, stores.composer, stores.inflight, stores.sends);
   return {...mount, view};
 }
+
+// The stores of one page load. What they keep in `localStorage` is there for the next one.
+const {draftStore} = require('../js/feedback.js');
+const keptSource = between('function globalChatKept(', 'const GLOBAL_CHAT_INFLIGHT');
+const pageLoad = () => ({...new Function('draftStore', `${keptSource}; return {drafts: GLOBAL_CHAT_DRAFTS, files: GLOBAL_CHAT_FILES, composer: GLOBAL_CHAT_COMPOSER, sends: GLOBAL_CHAT_SENDS};`)(draftStore),
+  inflight: new Map()});
+function emptyStorage() {
+  const kept = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {getItem: key => kept.get(key) ?? null, setItem: (key, value) => { kept.set(key, String(value)); }, removeItem: key => { kept.delete(key); }}});
+}
+
+test('a reload keeps the draft, and an unconfirmed send keeps its key until the server lists its message', async () => {
+  emptyStorage();
+  let state = {conversation: A, entries: [], older: null};
+  const before = pageLoad(), first = chat(before, () => state);
+  await first.load();
+  first.type('hello');
+  const send = {text: 'hello', fileKey: '', files: [], key: 'request-1', pin: 'binding-1', compactionUnpinned: false, position: 3};
+  before.sends.set(first.scope(), send);
+
+  const after = pageLoad(), second = chat(after, () => state);
+  assert.equal(second.view.draft, 'hello', 'the text is back at once');
+  await second.load();
+  assert.deepEqual(after.sends.get(second.scope()), send, 'a retry is the same request');
+
+  state = {...state, inputs: [{id: 'input-1', idempotency_key: 'request-1'}]};
+  await second.load();
+  assert.equal(second.view.draft, '', 'the message arrived, so its text is not offered again');
+  const last = pageLoad();
+  assert.equal(last.drafts.has(second.scope()), false);
+  assert.equal(last.sends.has(second.scope()), false);
+});
+
+test('a reload while a message was opening its session brings its text back, with its key, into the conversation that came up', async () => {
+  emptyStorage();
+  const before = pageLoad(), scope = 'agent-1\nmanaged';
+  before.composer.set('agent-1', scope);
+  before.sends.set(scope, {text: 'wake up', fileKey: '', files: [], key: 'request-1', pin: null, compactionUnpinned: false, position: 0});
+  const after = pageLoad(), c = chat(after, () => ({conversation: A, entries: [], older: null}));
+  assert.equal(c.view.draft, 'wake up');
+  await c.load();
+  assert.equal(c.view.draft, 'wake up');
+  assert.equal(after.sends.get(c.scope()).key, 'request-1');
+});
 
 test('a compaction keeps the draft and the attached files in the composer', async () => {
   const stores = page();

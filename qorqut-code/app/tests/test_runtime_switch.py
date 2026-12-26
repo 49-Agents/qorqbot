@@ -4,7 +4,6 @@ Everything outside the object is a stand-in: the managed runtime, the terminal b
 clock. No process starts and no tmux runs. The mode file is the real one, in a temporary folder, so "the mode is written last" is
 checked against what the stand-ins see when they are called.
 """
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import json
@@ -243,7 +242,7 @@ class Refusals(unittest.TestCase):
         error = world.refusal(self, OWNER, "terminal")
         self.assertEqual(error.code, "codex_agents")
         self.assertEqual(error.message, "Mira and Dev use Codex. Only Claude Code agents can run in terminals. "
-                                        "Set them to Claude Code under Client, model and effort first.")
+                                        "Set them to Claude Code under Each agent first.")
         self.assertEqual([item["name"] for item in error.details["agents"]], ["Mira", "Dev"])
         one = World(self, agents=[agent("m", "Mira", client="codex")])
         self.assertTrue(one.refusal(self, OWNER, "terminal").message.startswith("Mira uses Codex. Only Claude Code agents"))
@@ -353,6 +352,13 @@ class ToTerminals(unittest.TestCase):
         world.switch.start(OWNER, "terminal")
         self.assertNotIn("start", world.kinds())
         self.assertEqual(world.mode(), "terminal")
+
+    def test_the_watcher_is_closed_with_the_others_and_never_started_in_a_terminal(self):
+        world = World(self, agents=[agent("a", "Atlas"), {**agent("w", "Watcher"), "watcher": True}])
+        world.set_hosts("a", "w")
+        world.switch.start(OWNER, "terminal")
+        self.assertEqual([event[:2] for event in world.events if event[0] in ("close", "start")],
+                         [("close", "a"), ("close", "w"), ("start", "a")])
 
     def test_without_the_owners_trust_consent_no_terminal_is_started_and_the_owner_is_told(self):
         world = World(self)
@@ -782,8 +788,8 @@ class DefaultAgents(unittest.TestCase):
             CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT, binding_json TEXT, generation INTEGER, desired_state TEXT);
             INSERT INTO native_session_owners VALUES('a','conv-a','{"runtime":"claude-code"}',1,'running');
             INSERT INTO native_session_owners VALUES('m','conv-m','{"runtime":"codex"}',1,'stopped');""")
-        profiles = [{"agent_id": item, "name": item, "profile_json": json.dumps({"display_name": label})}
-                    for item, label in (("a", "Atlas"), ("m", "Mira"), ("n", "New"))]
+        profiles = [{"agent_id": item, "name": item, "profile_json": json.dumps({"display_name": label, "role": {"id": role}})}
+                    for item, label, role in (("a", "Atlas", "ordubashy"), ("m", "Mira", "session"), ("n", "New", "watcher"))]
         for item, client in (("a", "claude"), ("m", "codex"), ("n", "claude")):
             options.write(world.paths, item, client=client)
 
@@ -794,8 +800,9 @@ class DefaultAgents(unittest.TestCase):
         switch = RuntimeSwitch(world.runtime)
         with mock.patch("qorqut.native_chat.store.observed_agents", return_value=profiles):
             found = switch._agents()
-        self.assertEqual([(item["name"], item["client"], item["on"], item["resumable"]) for item in found],
-                         [("Atlas", "claude", True, True), ("Mira", "codex", False, False), ("New", "claude", True, False)])
+        self.assertEqual([(item["name"], item["client"], item["on"], item["resumable"], item["watcher"]) for item in found],
+                         [("Atlas", "claude", True, True, False), ("Mira", "codex", False, False, False),
+                          ("New", "claude", True, False, True)])
 
 
 class Recovery(unittest.TestCase):

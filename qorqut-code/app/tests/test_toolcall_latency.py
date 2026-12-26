@@ -27,7 +27,7 @@ from qorqut.agents.models import EffectiveAgentConfig
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.catalog.packages import Catalog
 from qorqut.composition.attention import SCHEMA
-from qorqut.transport import mcp
+from qorqut.transport import call_timing, mcp
 
 DIGEST = 'sha256:' + 'a' * 64
 REAL_TIME_NS = time.time_ns
@@ -494,7 +494,7 @@ class SingleCallAuthorityTests(unittest.IsolatedAsyncioTestCase):
         context = NS(request=NS(scope={'qorqut.auth': support.ACTOR}))
         for patcher in (mock.patch.object(type(self.transport.server), 'request_context',
                                           new_callable=mock.PropertyMock, return_value=context),
-                        mock.patch.object(mcp, 'time', NS(perf_counter=clock))):
+                        mock.patch.object(call_timing, 'time', NS(perf_counter=clock))):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -537,6 +537,13 @@ class ImportCostTests(unittest.TestCase):
             '         "qorqut_operations.contracts", "dataclasses")\n'
             'print(*[name for name in heavy if name in sys.modules])\n')
         self.assertEqual(loaded, [])
+
+    def test_the_prompt_hook_leaves_the_resolver_and_the_database_unloaded(self):
+        self.assertEqual(self.run_python(
+            'import sys\n'
+            'import qorqut.bootstrap.claude_session\n'
+            'heavy = ("qorqut.agents", "qorqut.catalog", "qorqut_operations.storage.database")\n'
+            'print(*[name for name in heavy if name in sys.modules])\n'), [])
 
     def test_the_error_class_alone_does_not_load_the_contracts_until_it_carries_values(self):
         loaded = self.run_python(

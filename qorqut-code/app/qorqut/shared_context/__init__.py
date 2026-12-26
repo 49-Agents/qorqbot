@@ -1,1 +1,1 @@
-"""The host adapter to the Context integration (``qorqut.shared_context.service``); the Context itself is ``qorqut_context.integration``."""
+"""The host adapter to the Context integration; the Context itself is ``qorqut_context.integration``."""

@@ -1,9 +1,3 @@
-"""The prepared CLI session's hook: publish which native conversation, transcript and process this agent now runs.
-
-The host's native backend captures the transcript into the append-only native archive from the exact source the hook names;
-this hook copies nothing. Capture needs the registration's consent (``capture_transcripts``) and a session whose
-identity the hook verified."""
-
 from __future__ import annotations
 
 import argparse
@@ -16,12 +10,23 @@ SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}\Z")
 EVENTS = frozenset({"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"})
 
 
+def read_hook(limit):
+    """The JSON object on standard input, at most ``limit`` characters."""
+    raw = sys.stdin.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Hook input exceeds its limit")
+    hook = json.loads(raw)
+    if not isinstance(hook, dict):
+        raise ValueError("Hook input must be an object")
+    return hook
+
+
 def run(hook: dict, registration_path: Path, *, diagnostics=sys.stderr, runtime="claude-code") -> int:
     try:
         from .terminal_chat import publish
         publish(hook, registration_path, runtime=runtime)
     except Exception:
-        # Publishing the session can never block a turn; diagnostics never include private paths or content.
+        # Never blocks a turn, and says nothing about private paths or content.
         try:
             diagnostics.write("Qorqut session publication skipped.\n")
         except (OSError, ValueError):
@@ -34,12 +39,7 @@ def main() -> int:
     parser.add_argument("--registration", type=Path, required=True)
     args = parser.parse_args()
     try:
-        raw = sys.stdin.read(262_145)
-        if len(raw) > 262_144:
-            raise ValueError("Hook input exceeds its limit")
-        hook = json.loads(raw)
-        if not isinstance(hook, dict):
-            raise ValueError("Hook input must be an object")
+        hook = read_hook(262_144)
     except (ValueError, RecursionError):
         sys.stderr.write("Qorqut session publication skipped: invalid hook input.\n")
         return 0

@@ -1,77 +1,66 @@
-"""The coordinator that captures a nightly job's generation under the installation's actual recovery barrier.
-
-``NightlyMaintenance.run`` is a background job: while it runs, the background writer is not quiescent, so it
-cannot hold the recovery barrier. It records a bounded capture request in its private maintenance receipt and
-yields. This service is a separate writer-free thread of the host runtime: it finds such requests, validates
-each against the persisted job, registered program, worker authority and the exact saved configuration, holds
-the job's application claim, enters ``runtime.recovery_quiescence()`` from its own thread and calls
-``BackupStore.create`` with the yielded proof for the same job and generation. The verified result, or the
-exact failure, is saved in the same receipt; the job's next background invocation verifies the sealed generation
-and continues. The capture never reuses a ``JobControl`` of the background service (its stop flag is exactly
-what the quiescence drain sets), keeps the request's single deadline, and is never repeated for a generation
-that is already sealed. Constructing the service starts nothing.
-"""
-
-from __future__ import annotations
-
+"""The nightly job is itself a writer, so it only leaves a request in its receipt; the thread here stops them and captures."""
+import logging
 import re
 import threading
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.executor import application_claim
 
+from . import backup_notices
+
+LOGGER = logging.getLogger(__name__)
 PROGRAM = "maintenance.nightly"
-ACTIVE = ("requested", "capturing")
-ELIGIBLE_JOB_STATES = ("queued", "running")
-RECEIPT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json")
-MAX_RECEIPTS = 10000
-REQUEST_KEYS = frozenset({"schema_version", "job_id", "kind", "installation", "definition_digest", "principal_id",
-                          "arguments", "requested_at", "deadline_at"})
+_ACTIVE = ("requested", "capturing")
+_TEXTS = {"job_id", "kind", "installation", "definition_digest", "principal_id"}
+_TIMES = {"requested_at", "deadline_at"}  # epoch seconds
+# Refusals from before anything was stopped: the request waits for another try. Every other failure is final.
+_RETRIED = ("agent_sessions_open", "session_inventory_unavailable", "sessions_opening")
+_RETRY_SECONDS = 60  # between two tries, and what the last one leaves at least before the deadline
 
 
 class _Run:
-    """One start of the service: its own stop and wake signals, never reused by a later start."""
-
     def __init__(self):
         self.stop, self.wake, self.thread = threading.Event(), threading.Event(), None
 
 
+def _capture_of(state):
+    """``{}`` when the receipt has none that can be read."""
+    capture = (state or {}).get("capture")
+    return capture if isinstance(capture, dict) and isinstance(capture.get("request"), dict) else {}
+
+
 class MaintenanceCaptureService:
     def __init__(self, maintenance, runtime, *, interval=2.0, quiesce_timeout=30):
-        if type(interval) not in (int, float) or interval <= 0 or type(quiesce_timeout) is not int or not 1 <= quiesce_timeout <= 600:
+        if (type(interval) not in (int, float) or interval <= 0 or type(quiesce_timeout) is not int
+                or not 1 <= quiesce_timeout <= 600):
             raise ValueError("The capture service needs a positive poll interval and a bounded quiescence timeout")
-        self.maintenance, self.runtime = maintenance, runtime
-        self.interval, self.quiesce_timeout = interval, quiesce_timeout
+        self.maintenance, self.runtime, self.interval, self.quiesce_timeout = maintenance, runtime, interval, quiesce_timeout
         self.last_error = None
-        self._run, self._lock = None, threading.Lock()
-        self._busy = threading.Event()
+        self._run, self._lock, self._busy = None, threading.Lock(), threading.Event()
+        # Generations whose end may have no row yet, and captures that neither a receipt nor a row could take.
+        self._untold, self._unwritten, self._earlier_read = set(), {}, False
+        # The cards and the pause that are in the log already, and whether there may be new ones.
+        self._logged, self._logged_pause, self._look = (), None, True
 
-    # -- lifecycle -----------------------------------------------------------------------------------------
     @property
-    def running(self) -> bool:
+    def running(self):
         run = self._run
         return bool(run and run.thread and run.thread.is_alive() and not run.stop.is_set())
 
     def start(self):
-        """Start the coordinator thread; a stopped service starts afresh with new signals."""
         with self._lock:
             run = self._run
             if run and run.thread and run.thread.is_alive():
-                if not run.stop.is_set():
-                    return self
-                raise DomainError("busy", "The previous maintenance capture is still stopping", retryable=True)
-            run = _Run()
+                if run.stop.is_set():
+                    raise DomainError("busy", "The previous maintenance capture is still stopping", retryable=True)
+                return self
+            self._run = run = _Run()
             run.thread = threading.Thread(target=self._work, args=(run,), name="maintenance-capture", daemon=True)
-            self._run = run
             run.thread.start()
         return self
 
     def stop(self, timeout=10):
-        """Ask the coordinator to stop and wait up to ``timeout``; reports whether it did and whether it is mid-capture.
-
-        Called from the coordinator's own thread (a quiescence drain runs there while a capture is in flight)
-        it cannot join itself and must not abort the capture it is performing: it reports the capture in flight.
-        """
+        """Quiescence calls this from the service's own thread during a capture, which must then go on."""
         with self._lock:
             run = self._run
         if run is None or run.thread is None or not run.thread.is_alive():
@@ -85,164 +74,250 @@ class MaintenanceCaptureService:
         return {"stopped": not alive, "in_flight": alive and self._busy.is_set()}
 
     def wake(self):
-        run = self._run
-        if run is not None:
-            run.wake.set()
+        if self._run is not None:
+            self._run.wake.set()
 
     def _work(self, run):
         while not run.stop.is_set():
+            progressed = False
             try:
                 progressed = self.poll_once(run)
                 self.last_error = None
-            except Exception as exc:
-                self.last_error, progressed = type(exc).__name__, False
+            except Exception as error:
+                self.last_error = type(error).__name__
+            self.log_notices(progressed)
             if not progressed:
                 run.wake.wait(self.interval)
                 run.wake.clear()
 
-    # -- requests ------------------------------------------------------------------------------------------
+    def log_notices(self, progressed=False):
+        pause = getattr(self.runtime.recovery_quiescer, "paused", None)
+        if not (self._look or progressed or pause != self._logged_pause):
+            return
+        try:
+            self._look = False
+            texts = tuple(notice["text"] for notice in backup_notices.view(self.runtime)["notices"])
+        except Exception as error:
+            self._look, self.last_error = True, type(error).__name__
+            return
+        if pause is None and self._logged_pause is not None:
+            LOGGER.warning("Changes are open again.")
+        for text in texts:
+            if text not in self._logged:
+                LOGGER.warning("Backup: %s", text)
+        self._logged, self._logged_pause = texts, pause
+
+    def _receipts(self):
+        for path in sorted(self.maintenance.receipt_directory().iterdir())[:10000]:
+            if (re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json", path.name) and not path.is_symlink()
+                    and path.is_file()):
+                yield path.stem
+
     def _pending(self):
-        directory = self.maintenance.receipt_directory()
         found = []
-        for index, path in enumerate(sorted(directory.iterdir())):
-            if index >= MAX_RECEIPTS:
-                break
-            if not RECEIPT.fullmatch(path.name) or path.is_symlink() or not path.is_file():
-                continue
+        for generation in self._receipts():
             try:
-                state = self.maintenance.read_receipt(path.stem)
+                capture = _capture_of(self.maintenance.read_receipt(generation))
             except (OSError, ValueError, DomainError):
                 continue
-            capture = (state or {}).get("capture")
-            if isinstance(capture, dict) and capture.get("state") in ACTIVE and isinstance(capture.get("request"), dict):
-                found.append((capture["request"].get("requested_at", 0), path.stem))
+            if capture.get("state") in _ACTIVE:
+                found.append((capture["request"].get("requested_at", 0), generation))
         return [generation for _, generation in sorted(found)]
 
-    def poll_once(self, run=None) -> bool:
-        """Capture at most one requested generation; ``True`` when a request was resolved (sealed or failed)."""
+    def poll_once(self, run=None):
+        """Whether a request was settled; at most one is."""
         run = run or self._run or _Run()
+        self._tell()
         for generation in self._pending():
             if run.stop.is_set():
                 return False
             try:
-                if self._capture(generation, run):
-                    return True
-            except Exception as exc:
-                self.last_error = type(exc).__name__  # one unreadable request never blocks the others
+                with application_claim(self.maintenance.locks, generation):
+                    if self._settle(generation, run):
+                        return True
+            except Exception as error:
+                # The job itself holds the claim for a moment: that is no error. No request holds up the others.
+                if not isinstance(error, DomainError) or error.code != "busy":
+                    self.last_error = type(error).__name__
         return False
 
-    # -- one capture ---------------------------------------------------------------------------------------
+    def tell(self, generation, request, error=None):
+        """From the job, which ended ``request`` itself or could not write its receipt (``error``)."""
+        if error is not None:
+            self._unwritten[generation] = self._without_receipt({"request": request}, error)
+        self._untold.add(generation)
+        self.wake()
+
+    def held(self):
+        """``{generation: capture}`` of ended backups for which the disk takes no receipt or row."""
+        return dict(self._unwritten)
+
+    def _without_receipt(self, capture, error):
+        return {**capture, "state": "failed", "ended_at": self.maintenance.wall_clock(), "error": DomainError(
+            backup_notices.NO_RECEIPT, "The receipt of the backup could not be written",
+            details={"exception": type(error).__name__}).to_dict()}
+
+    def _tell(self):
+        """Write the rows of backups that ended before their copy; what fails is tried again at every poll."""
+        if not self._earlier_read:
+            self._untold.update(self._receipts())
+            self._earlier_read = True
+        for generation in sorted(self._untold):
+            capture = {}
+            try:
+                capture = self._unwritten.get(generation) or _capture_of(self.maintenance.read_receipt(generation))
+                if capture.get("state") == "failed":
+                    with self.runtime.application.writer_admission.writer():
+                        backup_notices.remember_refused(
+                            self.maintenance.database, self.maintenance.backups.destination / generation, generation, capture)
+            except DomainError as error:
+                full = error.code == "storage_error" or backup_notices.refusal(self.runtime)["reason"] == "unwritable"
+                if full and capture and type(capture["request"].get("requested_at")) in (int, float):
+                    self._look = self._look or generation not in self._unwritten
+                    self._unwritten[generation] = capture
+                    continue
+                if error.code in ("maintenance", "busy", "storage_error"):
+                    return
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.last_error = type(error).__name__
+            self._untold.discard(generation)
+            self._unwritten.pop(generation, None)
+            self._look = True
+
     def _check_request(self, state, request, generation):
-        """Raise unless the persisted request still names an eligible job under the exact saved configuration."""
-        if (not isinstance(request, dict) or set(request) != REQUEST_KEYS or request["schema_version"] != 1
-                or any(not isinstance(request[key], str) for key in ("job_id", "kind", "installation", "definition_digest", "principal_id"))
-                or any(type(request[key]) not in (int, float) for key in ("requested_at", "deadline_at"))):
+        if (not isinstance(request, dict) or set(request) != {"schema_version", "arguments", *_TEXTS, *_TIMES}
+                or request["schema_version"] != 1 or not all(isinstance(request[key], str) for key in _TEXTS)
+                or not all(type(request[key]) in (int, float) for key in _TIMES)):
             raise DomainError("invalid_plan", "The capture request is not a current bounded request")
         background = self.runtime.background
         if background is None:
             raise DomainError("operation_unavailable", "The background service is not attached")
         if state["configuration"] != self.maintenance.configuration():
-            raise DomainError("configuration_changed", "Resume this nightly job with its original configuration; new settings cannot expand its effects")
-        if request.get("job_id") != generation or request.get("kind") != PROGRAM or request.get("arguments") != {}:
+            raise configuration_changed()
+        if (request["job_id"], request["kind"], request["arguments"]) != (generation, PROGRAM, {}):
             raise DomainError("invalid_plan", "The capture request does not name this nightly job")
+        self.maintenance.check_place()
         if self.maintenance.wall_clock() >= request["deadline_at"]:
-            raise DomainError("timeout", "The nightly backup capture did not complete within its time limit")
+            raise capture_timeout()
         with background.database.read() as uow:
-            row = uow.repository("jobs", project_id=None).get(generation)
-            if row is None:
+            job = uow.repository("jobs", project_id=None).get(generation)
+            if job is None:
                 raise DomainError("not_found", "The nightly job is gone")
-            if row["state"] == "cancel_requested":
+            if job["state"] == "cancel_requested":
                 raise DomainError("cancelled", "Owner stopped this routine")
-            program = background.programs.require(PROGRAM)
-            if (row["kind"] != PROGRAM or row["project_id"] is not None or row["arguments_json"] != {}
-                    or row["state"] not in ELIGIBLE_JOB_STATES):
+            digest = background.programs.require(PROGRAM).definition["digest"]
+            if (job["kind"] != PROGRAM or job["project_id"] is not None or job["arguments_json"] != {}
+                    or job["state"] not in ("queued", "running")):
                 raise DomainError("policy_denied", "The nightly job is not eligible for capture")
-            if not (row["definition_ref_json"].get("digest") == program.definition["digest"] == request["definition_digest"]
-                    and row["principal_id"] == request["principal_id"]
-                    and background.authority.installation(uow) == request["installation"]):
+            if (not job["definition_ref_json"].get("digest") == digest == request["definition_digest"]
+                    or job["principal_id"] != request["principal_id"]
+                    or background.authority.installation(uow) != request["installation"]):
                 raise DomainError("policy_denied", "Registered program definition or worker changed since the request")
-            background.authority.require_worker(row["principal_id"], row["project_id"], uow)
+            background.authority.require_worker(job["principal_id"], job["project_id"], uow)
 
-    def _check(self, run, state, request, generation):
-        """The per-capture ``check`` for ``BackupStore.create``: stop, deadline, cancellation and eligibility."""
+    def _settle(self, generation, run):
+        maintenance, state = self.maintenance, self.maintenance.read_receipt(generation)
+        capture = _capture_of(state)
+        if capture.get("state") not in _ACTIVE:
+            return False
+        request, now = capture["request"], maintenance.wall_clock
+
+        def save(progress, **values):
+            """A receipt that cannot be written stops no writer: the owner is told at once and it is tried again."""
+            before = dict(capture)
+            capture.update(values, state=progress)
+            if progress == "failed":
+                capture["ended_at"] = now()
+            try:
+                maintenance.write_receipt(generation, state)
+            except OSError as error:
+                if progress == "failed":
+                    self._unwritten[generation] = capture
+                elif progress == "capturing":
+                    self._unwritten[generation] = self._without_receipt(before, error)
+                self._untold.add(generation)
+                raise
+            if progress == "failed":
+                self._untold.add(generation)
+
+        def fail(error):
+            save("failed", error=error if isinstance(error, dict) else error.to_dict())
+            return True
+
+        def last_refusal(refusal):
+            return {**refusal, "message": "The backup was tried until its time limit. Last reason: " + refusal["message"]}
+
+        if (maintenance.backups.destination / generation).exists():  # sealed before the receipt could say so
+            try:
+                metadata = maintenance.backups.verify(generation)
+            except DomainError as error:
+                return fail(error)
+            with self.runtime.application.writer_admission.writer():
+                maintenance.backups.remember_sealed(generation, metadata)
+            save("complete", result=capture_result(metadata))
+            return True
+        refusal = capture.get("refusal")  # of the last try
+        if refusal and now() > request["deadline_at"] - _RETRY_SECONDS:
+            return fail(last_refusal(refusal))
+        try:
+            self._check_request(state, request, generation)
+        except DomainError as error:
+            return fail(error)
+        if refusal and now() < capture["retry_at"]:
+            return False
+        tried = capture.get("attempts", 0)
+        save("capturing", attempts=tried + 1)
+
         def check():
             if run.stop.is_set():
                 raise DomainError("service_stopping", "The maintenance capture service is stopping")
             self._check_request(state, request, generation)
-        return check
 
-    def _capture(self, generation, run) -> bool:
+        metadata = left = None
         try:
-            with application_claim(self.maintenance.locks, generation):
-                return self._claimed(generation, run)
-        except DomainError as error:
-            if error.code == "busy":
-                return False  # the job's own invocation holds the claim; look again shortly
-            raise
-
-    def _claimed(self, generation, run) -> bool:
-        state = self.maintenance.read_receipt(generation)
-        capture = (state or {}).get("capture")
-        if not isinstance(capture, dict) or capture.get("state") not in ACTIVE:
-            return False
-        request = capture["request"]
-
-        def save(**values):
-            capture.update(values)
-            self.maintenance.write_receipt(generation, state)
-
-        sealed = self.maintenance.backups.destination / generation
-        if sealed.exists():
-            # Sealed before the result was recorded (a restart between the two): verify, never capture again.
-            try:
-                metadata = self.maintenance.backups.verify(generation)
-            except DomainError as error:
-                save(state="failed", error=error.to_dict())
-                return True
-            save(state="complete", result=self._result(metadata))
-            return True
-        try:
-            self._check_request(state, request, generation)
-        except DomainError as error:
-            save(state="failed", error=error.to_dict())
-            return True
-        save(state="capturing", attempts=capture.get("attempts", 0) + 1)
-        metadata, leave = None, None
-        try:
-            remaining = max(1, int(request["deadline_at"] - self.maintenance.wall_clock()))
-            with self.runtime.recovery_quiescence(timeout=min(self.quiesce_timeout, remaining)) as barrier:
+            remaining = max(1, int(request["deadline_at"] - now()))
+            # Only the first try waits for sessions that are being opened, so that a later one holds up none.
+            with self.runtime.recovery_quiescence(timeout=min(self.quiesce_timeout, remaining), look_first=tried > 0,
+                                                  closed_by="nightly", backup_id=generation) as barrier:
                 self._busy.set()
                 try:
-                    check = self._check(run, state, request, generation)
                     check()
-                    metadata = self.maintenance.backups.create(generation, barrier=barrier, check=check,
-                                                               timeout=min(60, remaining))
+                    metadata = maintenance.backups.create(generation, barrier=barrier, check=check, timeout=min(60, remaining))
                 finally:
                     self._busy.clear()
-        except DomainError as error:
-            if metadata is None:
-                if error.code == "service_stopping":
-                    save(state="requested")  # not a failure: the next start captures the same generation
-                    return False
-                save(state="failed", error=error.to_dict())
-                return True
-            leave = error
         except Exception as error:
-            if metadata is None:
-                failure = DomainError("backup_incomplete", "The nightly capture failed unexpectedly",
-                                      details={"exception": type(error).__name__})
-                save(state="failed", error=failure.to_dict())
-                return True
-            leave = error
-        result = self._result(metadata)
-        if leave is not None:
-            # The generation is sealed and verified; only leaving the quiescence failed. Keep both facts visible.
-            result["quiescence_exit_error"] = leave.to_dict() if isinstance(leave, DomainError) else {"code": "background_failed"}
-        save(state="complete", result=result)
-        if leave is not None:
-            raise leave
+            left = error
+        if metadata is None:
+            if not isinstance(left, DomainError):
+                return fail(DomainError("backup_incomplete", "The nightly capture failed unexpectedly",
+                                        details={"exception": type(left).__name__}))
+            if left.code == "service_stopping":
+                save("requested")  # the next start takes it up again
+                return False
+            if left.code in _RETRIED:
+                retry_at = now() + _RETRY_SECONDS
+                if retry_at > request["deadline_at"] - _RETRY_SECONDS:
+                    return fail(last_refusal(left.to_dict()))
+                save("requested", refusal=left.to_dict(), retry_at=retry_at)
+                return False
+            return fail(left)
+        result = capture_result(metadata)
+        if left is not None:  # the generation is sealed and good; only the writers did not start again
+            result["quiescence_exit_error"] = left.to_dict() if isinstance(left, DomainError) else {"code": "background_failed"}
+        save("complete", result=result)
+        if left is not None:
+            raise left
         return True
 
-    @staticmethod
-    def _result(metadata):
-        return {"checksum": metadata["database"]["checksum"], "context": metadata["context"]["manifest_sha256"]}
+
+def capture_result(metadata):
+    return {"checksum": metadata["database"]["checksum"], "context": metadata["context"]["manifest_sha256"]}
+
+
+def capture_timeout():
+    return DomainError("timeout", "The nightly backup capture did not complete within its time limit")
+
+
+def configuration_changed():
+    return DomainError("configuration_changed",
+                       "Resume this nightly job with its original configuration; new settings cannot expand its effects")

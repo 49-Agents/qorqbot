@@ -13,18 +13,11 @@ credentials or plugin authority. Only plugins and user preferences are editable
 through these APIs; protected roles, operations and Overseer are not. This API
 boundary is not an OS sandbox.
 
-## File a rule, a correction or a lesson for review
+## Raise a flare for review
 
-Any agent files a point about how agents work with `experience_observation_file`:
-a rule or correction the owner gave, a lesson from a mistake, a tool that failed
-or misled. It is filed at once, and the filing agent does not work out which
-asset should change. A rule the owner gave (kind `owner_complaint`) also puts a
-card before the owner, by itself, to check its wording: the owner approves it,
-edits it (the owner's wording then replaces yours) or rejects it (it leaves the
-queue and the owner's note comes to you). Do not also ask the owner about it in
-chat, and follow the rule from then on. The Learning Applier's weekly review and
-application reads what was filed together with its own observations and files
-agentic layer delta proposals; the owner approves or rejects those.
+A preference about one Project or Task is a decision on its timeline; one about a skill or for all agents is proposed by Ordubashy: read preferences_list, send the complete new text with preference_set, and the owner approves the diff on a Signoff.
+Other agents relay the owner's words to Ordubashy. Keep personal values in Context. Apply current directions to the work they address.
+Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 
 ## Decide what a change needs
 
@@ -41,8 +34,8 @@ universal preference. If the request contradicts another rule or its intended
 scope is genuinely unclear, resolve that conflict with the owner.
 
 Never fabricate a Chat input. Do not edit active files through shell, generated
-instructions or a raw authoring call as a workaround. Application is the
-separately owner-invoked Overseer workflow with its approved plan Signoff.
+instructions or a raw authoring call as a workaround. Apart from preference_set, application
+is the separately owner-invoked Overseer workflow with its approved plan Signoff.
 
 ## Find and update the canonical asset during approved application
 
@@ -50,8 +43,13 @@ separately owner-invoked Overseer workflow with its approved plan Signoff.
    Search is simple text matching; always list when a search misses. Expose
    overlapping instructions rather than inventing a priority rule.
 2. Identify the canonical file already used by the relevant skill. Put universal
-   preferences in `user-preferences/SKILL.md`; use a scoped plugin or skill for
-   narrower guidance. Do not duplicate universal preferences.
+   preferences in `user-preferences/SKILL.md`. For a rule for one skill, use one
+   plain UTF-8 file at `user-preferences/scoped/skills/<key>.md`. Keys are
+   `role/<canonical-package-id>/<native-skill-id>`,
+   `plugin/<canonical-package-id>/<native-skill-id>`,
+   `extension/<extension-id>/<entry-id>`, or `core/cleanup-workflow/qorqut-cleanup`.
+   Each file is at most 2048 bytes; valid rule files total at most 320 KB globally,
+   in sorted key order. Do not duplicate universal preferences.
    If no suitable entry exists, create an entry with an explicit description,
    trigger and applicability. Preserve supporting files and existing frontmatter.
 3. Inspect current hashes and history. Prepare creates expecting absence and

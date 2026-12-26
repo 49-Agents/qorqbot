@@ -1,16 +1,66 @@
-"""Owner's compact new-attention projection. Viewing never decides a Signoff."""
 import hashlib
 import json
 import re
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 
-from qorqut_operations.contracts import DomainError, InvocationOptions
+from qorqut_operations.contracts import DomainError
 from qorqut_system import locks, private_files
-from qorqut.agents.global_scope import active_global
+from qorqut.extensions import Extension
 from qorqut.management.identity import installation_owner
-from qorqut.reply_notifications import replies
-from qorqut.domains.viewbox import BOARD_LIMIT, attention_key
+from qorqut.reply_notifications import (ATTENTION_TABLES, COMMUNICATION_TABLES, ITEM_TABLES,
+                                        _hook_tables, hook_tables, replies, source_version)
+from qorqut.service.changes import ATTENTION_KIND
+
+# tables `queue` reads beside ITEM_TABLES; a test checks the reads with SQLite's authorizer
+TABLES = frozenset({'installation', 'principals', 'agent_profiles', 'projects', 'signoffs', 'management_routing',
+                    'reminders', 'schedules', 'reminder_occurrences'})
+# everything `GET /signoffs/{id}` reads, checked the same way
+DETAIL_TABLES = frozenset({'signoffs', 'signoff_notes', 'signoff_attention', 'signoff_report_tasks', 'tasks',
+                           'signoff_draft_revisions', 'jobs', 'installation', 'principals', 'agent_profiles',
+                           'projects', 'public_ids'})
+_SUFFIXES = ('.attention.json', '.calendar-discarded.json')
+_FILES_LOCK = threading.Lock()
+_FILES = {}  # path -> (stamp, ISO day, ids) as last read or written, so that polls neither parse nor lock
+
+
+def _outcome_hook_tables(extensions):
+    found = set()
+    for extension in extensions:
+        if type(extension).signoff_outcomes is Extension.signoff_outcomes:
+            continue
+        declared = getattr(extension, 'signoff_outcome_tables', None)
+        if declared is None:
+            return None
+        found.update(declared)
+    return frozenset(found)
+
+
+def outcome_hook_tables(runtime):
+    """None when an extension's outcome callback does not declare its tables."""
+    return _outcome_hook_tables(runtime.selection.extensions)
+
+
+def detail_version(runtime, changes):
+    """Read it before the detail is built."""
+    hooks = outcome_hook_tables(runtime)
+    return source_version(changes, None if hooks is None else DETAIL_TABLES | hooks)
+
+
+def watch(changes, selection):
+    """Count writes of every table read here and raise `attention` for reply sources; run before serving."""
+    hooks = _hook_tables(selection.extensions) or frozenset()
+    shared = TABLES | ITEM_TABLES | COMMUNICATION_TABLES
+    changes.watch_tables(shared | DETAIL_TABLES | hooks
+                         | (_outcome_hook_tables(selection.extensions) or frozenset()))
+    # a host table a reply hook also reads is not one of its replies
+    changes.watch_tables(ATTENTION_TABLES | (hooks - shared), kind=ATTENTION_KIND)
+
+
+def queue_version(runtime, changes):
+    hooks = hook_tables(runtime)
+    return source_version(changes, None if hooks is None else TABLES | ITEM_TABLES | hooks)
 
 
 def signoff_key(row):
@@ -21,8 +71,7 @@ def reminder_key(row):
     return f"reminder:{row['reminder_id']}:{row['occurrence_id']}:{row['revision']}"
 
 
-# A calendar event the owner discarded from the strip. The key leads with the event's local start date so old entries can be
-# dropped without reading any provider; the rest names the connection, calendar, event and occurrence start.
+# calendar:<local start date>:<the rest>, so old discards are dropped without asking a provider
 CALENDAR_KEY = re.compile(r'^calendar:(\d{4}-\d{2}-\d{2}):')
 CALENDAR_KEEP_DAYS = 30
 CALENDAR_KEEP_MAX = 2000
@@ -30,125 +79,155 @@ CALENDAR_KEEP_MAX = 2000
 
 def recent_calendar_key(key):
     found = CALENDAR_KEY.match(key)
-    return bool(found) and found.group(1) >= (date.today() - timedelta(days=CALENDAR_KEEP_DAYS)).isoformat()
+    return bool(found) and found[1] >= (date.today() - timedelta(days=CALENDAR_KEEP_DAYS)).isoformat()
+
+
+def _file(runtime_directory, owner, suffix):
+    return Path(runtime_directory) / 'dashboard-preferences' / (hashlib.sha256(owner.encode()).hexdigest() + suffix)
+
+
+def _stamp(path):
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return [found.st_ino, found.st_mtime_ns, found.st_size]
+
+
+def _merged(stored, ids, remove, keep, limit):
+    saved = set(filter(keep, stored)) if keep else set(stored)
+    saved.update(ids)
+    saved.difference_update(remove)
+    if limit and len(saved) > limit:
+        saved = set(sorted(saved)[-limit:])
+    return saved
+
+
+def _remember(path, stamp, ids):
+    with _FILES_LOCK:
+        _FILES[path] = (stamp, date.today().isoformat(), frozenset(ids))
+
+
+def _unchanged(path, keep, limit):
+    """The ids if a read would leave the file as it is, found without its lock; else None."""
+    day, before = date.today().isoformat(), _stamp(path)  # stat first: a file replaced meanwhile is read again
+    if before is None:
+        return set()
+    with _FILES_LOCK:
+        cached = _FILES.get(path)
+    if cached and cached[:2] == (before, day):
+        return set(cached[2])
+    try:
+        stored = set(json.loads(path.read_text()))
+    except FileNotFoundError:
+        return None
+    if _merged(stored, (), (), keep, limit) != stored:
+        return None
+    if _stamp(path) == before:
+        _remember(path, before, stored)
+    return stored
 
 
 def _saved(runtime_directory, owner, suffix, ids=(), keep=None, limit=None, remove=()):
-    directory = Path(runtime_directory) / 'dashboard-preferences'
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (hashlib.sha256(owner.encode()).hexdigest() + suffix)
-    with path.with_suffix('.lock').open('a') as lock:
-        with locks.held(lock):
-            stored = set(json.loads(path.read_text())) if path.exists() else set()
-            saved = {item for item in stored if keep(item)} if keep else set(stored)
-            saved.update(ids)
-            saved.difference_update(remove)
-            if limit and len(saved) > limit:
-                saved = set(sorted(saved)[-limit:])
-            if saved != stored:
-                private_files.replace_entry(directory, path.name, json.dumps(sorted(saved)).encode(), mode=0o600,
-                                            prefix='.attention-', chmod=False)
-                private_files.fsync_directory(directory)
-            return saved
+    path = _file(runtime_directory, owner, suffix)
+    if not ids and not remove and (found := _unchanged(path, keep, limit)) is not None:
+        return found
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a') as lock, locks.held(lock):
+        stored = set(json.loads(path.read_text())) if path.exists() else set()
+        saved = _merged(stored, ids, remove, keep, limit)
+        if saved != stored:
+            private_files.replace_entry(path.parent, path.name, json.dumps(sorted(saved)).encode(), mode=0o600,
+                                        prefix='.attention-', chmod=False)
+            private_files.fsync_directory(path.parent)
+        _remember(path, _stamp(path), saved)
+    return saved
 
 
 def viewed(runtime_directory, owner, ids=(), unviewed=()):
-    """The owner's viewed attention IDs; ``unviewed`` ones are forgotten, so they show as new again."""
-    return _saved(runtime_directory, owner, '.attention.json', ids, remove=unviewed)
+    return _saved(runtime_directory, owner, _SUFFIXES[0], ids, remove=unviewed)
 
 
 def discarded(runtime_directory, owner, ids=()):
-    """The owner's discarded calendar events, older than the retention window dropped as they are read."""
-    return _saved(runtime_directory, owner, '.calendar-discarded.json', ids, keep=recent_calendar_key, limit=CALENDAR_KEEP_MAX)
+    return _saved(runtime_directory, owner, _SUFFIXES[1], ids, recent_calendar_key, CALENDAR_KEEP_MAX)
 
 
 def preferences_state(runtime_directory, owner):
-    """What the owner's viewed and discarded files are now (inode, modification time and size), without reading them.
-
-    A saved change replaces the file (``_saved``), so every change shows here; the queue's revalidation tag includes it."""
-    directory = Path(runtime_directory) / 'dashboard-preferences'
-    name = hashlib.sha256(owner.encode()).hexdigest()
-    found = []
-    for suffix in ('.attention.json', '.calendar-discarded.json'):
-        try:
-            stat = (directory / (name + suffix)).stat()
-            found.append([stat.st_ino, stat.st_mtime_ns, stat.st_size])
-        except FileNotFoundError:
-            found.append(None)
-    return found
+    """[inode, mtime_ns, size] or None of both files, for the queue's revalidation tag."""
+    return [_stamp(_file(runtime_directory, owner, suffix)) for suffix in _SUFFIXES]
 
 
-def queue(runtime, ctx, change=None):
+def _valid(change):
+    return (isinstance(change, dict) and bool(change) and set(change) <= {'viewed', 'unviewed', 'discarded'}
+            and all(isinstance(ids, list) and len(ids) <= 200
+                    and all(isinstance(item, str) and 1 <= len(item) <= 500 for item in ids)
+                    for ids in change.values())
+            and all(map(recent_calendar_key, change.get('discarded', []))))
+
+
+def _signoff_item(row):
+    wanted = row.get('input_kind')
+    item = {'id': signoff_key(row), 'kind': 'signoff',
+            'signoff_id': row['id'], 'title': row['title'], 'text': row['title'], 'category': row['category'],
+            'project_id': row['review_project_id'], 'project': row['project_slug'], 'created_at': row['created_at']}
+    if wanted == 'acknowledge':
+        item['to_read'] = True
+    if wanted in ('question', 'request', 'browser_action'):
+        item['asks'] = wanted
+    return item
+
+
+def _group(item):
+    if item['kind'] in ('reminder', 'signoff'):
+        return item['kind'], item[item['kind'] + '_id']
+    source = item.get('source', {})
+    return (item['kind'], item.get('agent_id'), bool(item.get('chat')),
+            source.get('type'), source.get('project_id'), source.get('id'))
+
+
+def queue(runtime, ctx, change=None, *, owner=None):
+    """`owner` is the installation owner when the request already resolved it."""
+    if owner is None:
+        with runtime.database.read() as uow:
+            owner = installation_owner(uow)
+    if ctx.principal_kind != 'human' or ctx.principal_id != owner:
+        raise DomainError('forbidden', 'Attention queue is owner-only')
+    if change is not None and not _valid(change):
+        raise DomainError('validation_error',
+                          'Supply viewed or unviewed attention IDs or recent discarded calendar keys')
+    change = change or {}
+    items = list(replies(runtime, ctx, owner=owner)['items'])
     with runtime.database.read() as uow:
-        if ctx.principal_kind != 'human' or ctx.principal_id != installation_owner(uow):
-            raise DomainError('forbidden', 'Attention queue is owner-only')
-    if change is not None:
-        if (not isinstance(change, dict) or not change or not set(change) <= {'viewed', 'unviewed', 'discarded'}
-                or any(not isinstance(ids, list) or len(ids) > 200 or any(not isinstance(x, str) or not 1 <= len(x) <= 500 for x in ids)
-                       for ids in change.values())
-                or not all(recent_calendar_key(x) for x in change.get('discarded', []))):
-            raise DomainError('validation_error', 'Supply viewed or unviewed attention IDs or recent discarded calendar keys')
-    candidates = list(replies(runtime, ctx)['items'])
-    with runtime.database.read() as uow:
-        # Match the visible history of each current supported global; listing a board does not mark it read. Boards of
-        # other registrations stay readable to the owner but raise no attention.
-        placements = uow.connection.execute("""SELECT * FROM (
-            SELECT v.*, a.profile_json, ROW_NUMBER() OVER (
-                PARTITION BY v.agent_id ORDER BY v.placement_sequence DESC) AS board_rank
-            FROM agent_viewbox_items v JOIN agent_profiles a ON a.agent_id=v.agent_id
-            WHERE a.status='active'
-        ) WHERE board_rank<=?""", (BOARD_LIMIT,)).fetchall()
-        current = {agent: active_global(uow.connection, agent) is not None for agent in {row['agent_id'] for row in placements}}
-        for row in (row for row in placements if current[row['agent_id']]):
-            profile = json.loads(row['profile_json'])
-            candidates.append({'id': attention_key(row), 'kind': 'viewbox', 'agent_id': row['agent_id'],
-                'agent_name': profile.get('display_name') or profile.get('name') or 'Agent',
-                'viewbox_item_id': row['id'], 'title': row['title'], 'text': row['title'],
-                'created_at': row['placed_at'], 'placement_sequence': row['placement_sequence'], 'unread': True})
-        for item in candidates:
-            profile = uow.connection.execute('SELECT profile_json FROM agent_profiles WHERE agent_id=?', (item.get('agent_id'),)).fetchone()
-            if profile:
-                data = json.loads(profile[0])
-                item['presentation'] = {k: data[k] for k in ('role', 'icon', 'name', 'scope') if k in data}
-        _, _, signoffs = runtime.signoffs.notifications._rows(ctx, uow)
-        # Reuse the reminder reader's scope and recipient checks. Each recurrence
-        # and edit gets its own read marker; viewing never dismisses the reminder.
-        runtime.application.authorize(ctx, runtime.application.registry.get('reminders_list'), (), uow, namespace='global')
-        args = {'states': ['due'], 'all_scopes': True, 'limit': 100}
-        while True:
-            page = runtime.reminders.list(ctx, args, InvocationOptions(), uow)
-            for row in page['reminders']:
-                candidates.append({'id': reminder_key(row), 'kind': 'reminder', 'reminder_id': row['reminder_id'],
-                    'title': row['text'], 'text': row['text'], 'created_at': row['updated_at']})
-            if not page['next_cursor']:
-                break
-            args['cursor'] = page['next_cursor']
-    for row in signoffs:
-        candidates.append({'id': signoff_key(row), 'kind': 'signoff', 'signoff_id': row['id'],
-            'title': row['title'], 'text': row['title'], 'category': row['category'],
-            'project_id': row['review_project_id'], 'project': row['project_slug'],
-            'created_at': row['created_at'],
-            # Something to read and acknowledge, not a decision; a question for the owner, or something to do in a browser tab,
-            # shows as one.
-            **({'to_read': True} if row.get('input_kind') == 'acknowledge' else {}),
-            **({'asks': row['input_kind']} if row.get('input_kind') in ('question', 'request', 'browser_action') else {})})
-    # Only acknowledge exact versions the owner could see; a newer reply remains new.
-    allowed = {item['id'] for item in candidates}
-    seen = viewed(runtime.paths.runtime, ctx.principal_id, [x for x in (change or {}).get('viewed', []) if x in allowed],
-                  [x for x in (change or {}).get('unviewed', []) if x in allowed])
-    gone = discarded(runtime.paths.runtime, ctx.principal_id, (change or {}).get('discarded', []))
+        agents = sorted({item['agent_id'] for item in items if item.get('agent_id')})
+        profiles = {row[0]: json.loads(row[1]) for row in uow.connection.execute(
+            'SELECT agent_id, profile_json FROM agent_profiles WHERE agent_id IN (SELECT value FROM json_each(?))',
+            (json.dumps(agents),))} if agents else {}
+        for item in items:
+            profile = profiles.get(item.get('agent_id'))
+            if profile is not None:
+                item['presentation'] = {key: profile[key] for key in ('role', 'icon', 'name', 'scope') if key in profile}
+        signoffs = runtime.signoffs.notifications.queue_rows(ctx, uow)
+        # the reminder reader's own scope and recipient checks; each recurrence and edit has its own marker
+        runtime.application.authorize(ctx, runtime.application.registry.get('schedules_list'), (), uow,
+                                      namespace='global')
+        items += [{'id': reminder_key(row),
+                   'kind': 'reminder', 'reminder_id': row['reminder_id'], 'title': row['text'], 'text': row['text'],
+                   'created_at': row['updated_at']} for row in runtime.reminders.due_for_queue(ctx, uow)]
+    items += map(_signoff_item, signoffs)
+    # only versions the owner could see are marked, so a newer reply stays new
+    visible = {item['id'] for item in items}
+    seen = viewed(runtime.paths.runtime, ctx.principal_id,
+                  *([item for item in change.get(key, []) if item in visible] for key in ('viewed', 'unviewed')))
+    gone = discarded(runtime.paths.runtime, ctx.principal_id, change.get('discarded', []))
+
+    def age(item):
+        return item['created_at'] or '', item['id']
+
     groups = {}
-    order = lambda item: (item['created_at'] or '', item.get('placement_sequence', 0), item['id'])
-    for item in sorted(candidates, key=order):
+    for item in sorted(items, key=age):
         if item['id'] in seen or item.get('unread') is False:
             continue
-        source = item.get('source', {})
-        if item['kind'] == 'viewbox':
-            group = ('viewbox', item['viewbox_item_id'])
-        elif item['kind'] == 'reminder':
-            group = ('reminder', item['reminder_id'])
-        else:
-            group = (item['kind'], item.get('agent_id'), bool(item.get('chat')), source.get('type'), source.get('project_id'), source.get('id')) if item['kind'] != 'signoff' else ('signoff', item['signoff_id'])
-        previous = groups.get(group)
-        groups[group] = {**item, 'viewed_ids': (previous['viewed_ids'] if previous else []) + [item['id']]}
-    return {'items': sorted(groups.values(), key=order, reverse=True), 'discarded': sorted(gone)}
+        key = _group(item)
+        earlier = groups[key]['viewed_ids'] if key in groups else []
+        groups[key] = {**item, 'viewed_ids': [*earlier, item['id']]}
+    return {'items': sorted(groups.values(), key=age, reverse=True), 'discarded': sorted(gone)}

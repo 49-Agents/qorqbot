@@ -30,21 +30,25 @@ extension folder under the host's `extensions/treg`; the registry finds it at
 every start, and it contacts nothing until the owner types the key on its
 Connections card, or Ordubashy hands it in with `extensions_setup` (action
 `give`). The OpenRouter extension is under the host's
-`extensions/openrouter` directory in the same way; the launcher selects it for
-every installation, and it contacts nothing until the owner connects their own
-OpenRouter account in the dashboard. The WhatsApp connector is under
-`extensions/whatsapp` without its Go source and build tools; its wheel carries the
-compiled helper, the launcher selects it for every installation, and it contacts
-nothing until the owner sets it up. The Google connection is under the host's
-`extensions/google` directory in the same way (Gmail under the built-in email engine, and Google Calendar); the
-launcher selects it for every installation, and it contacts nothing until the owner sets up
-their own Google key. The Slack connector is under `extensions/slack` in the same way, with no helper
-program; the launcher selects it for every installation, and it contacts nothing until Ordubashy connects the owner's
-workspace. The email engine (`services/email-engine`, run by
-the service as a child process) is core content. Fastmail, Telegram, Paper, content
-and Cloudflare components are excluded. Host-owned `extensions/fastmail` and
-`extensions/telegram` directories are also excluded, so an ordinary-directory
-source repository can contain optional installation packages.
+`extensions/openrouter` directory in the same way: a built-in extension folder the
+registry finds at every start, with no wheel and no entry in the selection. It contacts
+nothing until the owner signs in with their own OpenRouter account on its card or pastes
+a key there. The WhatsApp extension is a built-in extension folder
+under `extensions/whatsapp`, like treg's, without its Go source and build tools: the
+registry finds it at every start, nothing selects it, and the compiled helper is a file of
+the folder's own package (put there by `prepare-local.py`, with no wheel installed). It
+contacts nothing until the owner sets it up. The iMessage extension is a built-in extension folder
+under `extensions/imessage`, like treg's: it runs only on a Mac and reads nothing until the owner turns it on. The Google connection is under the host's
+`extensions/google` directory as a built-in extension folder under the extension contract, like treg (Gmail under the built-in email
+engine, and Google Calendar): its whole folder travels with the source, nothing selects it, no wheel is built for it, and it contacts
+nothing until the owner sets up their own Google key. Slack is a built-in extension folder under `extensions/slack`, like treg: the
+registry finds it at every start, with no wheel and no entry in the selection, and it contacts nothing until the two
+Slack keys are typed on its card or Ordubashy hands them in. Fastmail is a built-in extension folder under `extensions/fastmail`
+in the same way: its whole folder travels with the source, nothing selects it, no wheel is built for it, and it contacts nothing
+until the owner's Fastmail API token is given. Telegram is a built-in extension folder under `extensions/telegram` in the
+same way: its whole folder travels with the source, nothing selects it, no wheel is built for it, and it contacts nothing
+until the owner pairs their own bot. The email engine (`services/email-engine`, run by
+the service as a child process) is core content. Paper, content and Cloudflare components are excluded.
 
 `native_build.py` calls `audit_prepared` once, including wheel resources and
 console entry points, and embeds its findings in the build report. A separate
@@ -87,6 +91,7 @@ the tool does not invent a license to make a build pass.
 Run the offline regression checks with:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover \
-  -s tools/distribution -p test_runtime_source.py -v
+python3 qorqut-code/tools/run_tests.py --suite distribution -k test_runtime_source_terminals.py
 ```
+
+The runner and its options are described in [Running tests](../../README.md#running-tests).

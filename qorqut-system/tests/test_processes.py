@@ -275,6 +275,9 @@ class Observations(Started):
         self.process = self.start(list(SLEEP), cwd=str(self.root),
                                   env=dict(os.environ, QORQUT_TEST_MARKER=str(self.root)))
         self.wait_for(lambda: processes.exe(self.process.pid), "the process did not start")
+        if not WINDOWS:
+            # Linux names the program of a process a moment before its arguments can be read.
+            self.wait_for(lambda: processes.cmdline(self.process.pid), "the process has no command line")
 
     def test_the_process_list_holds_the_process(self):
         self.assertIn(self.process.pid, processes.pids())
@@ -458,6 +461,34 @@ class OpenFileTable(Started):
         self.assertEqual(len(found), 1)
         self.assertEqual((found[0].device, found[0].inode), (os.stat(root / "held").st_dev, os.stat(root / "held").st_ino))
 
+    def test_the_flags_tell_a_file_opened_for_writing_from_one_opened_for_reading(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root)
+        with (root / "held").open("w") as written, (root / "held").open("rb") as read:
+            if sys.platform == "darwin":
+                with self.assertRaises(OSError):        # macOS shows no such table
+                    processes.open_flags(os.getpid(), str(written.fileno()))
+                return
+            self.assertEqual(processes.open_flags(os.getpid(), str(written.fileno())) & os.O_ACCMODE, os.O_WRONLY)
+            self.assertEqual(processes.open_flags(os.getpid(), str(read.fileno())) & os.O_ACCMODE, os.O_RDONLY)
+            closed = str(read.fileno())
+        with self.assertRaises(OSError):
+            processes.open_flags(os.getpid(), closed)
+
+    def test_the_flags_are_the_octal_number_of_the_kernels_own_table(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        table = root / "proc/42/fdinfo"
+        table.mkdir(parents=True)
+        (table / "3").write_text("pos:\t0\nflags:\t0102002\nmnt_id:\t29\n")
+        (table / "4").write_text("pos:\t0\n")
+        with mock.patch.object(processes_unix, "darwin", return_value=False), \
+                mock.patch.object(processes_unix, "Path", lambda value: root / str(value).lstrip("/")):
+            self.assertEqual(processes_unix.open_flags(42, "3"), 0o102002)
+            for missing in ("4", "5"):
+                with self.subTest(missing), self.assertRaises(OSError):
+                    processes_unix.open_flags(42, missing)
+
 
 
 @unittest.skipIf(WINDOWS, "the first Windows version does not scan for the processes of a folder")
@@ -558,6 +589,44 @@ class BoundedConversation(unittest.TestCase):
             with self.assertRaises(PipeExchange) as caught:
                 talk.expect(b"never")
         self.assertEqual(caught.exception.reason, "ended")
+
+    @unittest.skipIf(os.name == "nt", "the Windows conversation still waits for its whole limit here")
+    def test_a_program_that_closes_its_output_before_it_ends_is_refused_as_ended(self):
+        closing = [PYTHON, "-c", "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(0.3)\nos._exit(0)\n"]
+        with processes.converse(closing, timeout=10) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "ended")
+
+    def test_a_program_that_closes_its_output_and_goes_on_runs_out_of_time(self):
+        lingering = [PYTHON, "-c", "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(30)\n"]
+        with processes.converse(lingering, timeout=1) as talk:
+            began = time.monotonic()
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+            took = time.monotonic() - began
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(took, 4, "the wait went on past its limit of one second")
+
+    def test_a_line_written_before_the_output_closed_is_still_read(self):
+        last = [PYTHON, "-c", "import os\nos.write(1, b'done\\n')\nos.close(1)\nos.close(2)\n"]
+        with processes.converse(last, timeout=20) as talk:
+            talk.expect(b"done")
+            talk.finish()
+
+    def test_a_line_is_read_although_the_error_output_closed_before_it(self):
+        half = [PYTHON, "-c", "import os, time\nos.close(2)\ntime.sleep(0.3)\nos.write(1, b'done\\n')\n"]
+        with processes.converse(half, timeout=20) as talk:
+            talk.expect(b"done")
+            talk.finish()
+
+    def test_a_line_that_arrived_during_a_send_counts_although_the_output_is_closed(self):
+        early = [PYTHON, "-c", "import os, sys, time\nos.write(1, b'done\\n')\nos.close(1)\nos.close(2)\n"
+                               "time.sleep(0.3)\nsys.stdin.buffer.read(1048576)\n"]
+        with processes.converse(early, timeout=20) as talk:
+            talk.send(b"x" * 1048576)
+            talk.expect(b"done")
+            talk.finish()
 
     def test_a_program_that_ends_dirty_is_refused(self):
         failing = [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'junk\\n'); "

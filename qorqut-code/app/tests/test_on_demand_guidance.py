@@ -1,25 +1,21 @@
 """Settings variables, Fastmail, WhatsApp and first-conversation guidance load as role skills, not at every start."""
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace as NS
 import tempfile
 import unittest
-from unittest import mock
 
 import yaml
 
 from qorqut_agentic.behavior import composition
 from qorqut_agentic.behavior import instructions as policy
 
-from qorqut.bootstrap import always_skills
-
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULTS = ROOT / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
 SKILLS = DEFAULTS / "operations/imported-role-skills/native/skills"
 ROLES = DEFAULTS / "roles/imported-roles/native/roles"
 GET_SET_UP = "qorqut-role-get-set-up"
-WHERE = {"environment": {"ordubashy", "global-worker", "learning-applier"},
+WHERE = {"environment": {"ordubashy", "session", "learning-applier", "session"},
          "get-set-up": {"ordubashy"}}
 
 
@@ -52,24 +48,6 @@ class OnDemandGuidanceTests(unittest.TestCase):
             extra = policy.render_skills(instructions, directory, "claude-code", extra=(GET_SET_UP,))
         self.assertNotIn("Body of " + GET_SET_UP, plain)
         self.assertIn("Body of " + GET_SET_UP, extra)
-
-    def test_extra_skill_is_not_sent_again_when_the_digest_is_unchanged(self):
-        with tempfile.TemporaryDirectory() as directory:
-            directory = os.path.realpath(directory)  # the hook refuses links; /var is one on a Mac
-            workspace = Path(directory)
-            path = workspace / ".qorqut/registration.json"
-            path.parent.mkdir()
-            path.write_text(json.dumps({"workspace": directory, "registration_id": "r"}))
-            def render_skills(_instructions, _workspace, _runtime, limit=None, extra=()):
-                return "base" + "".join(" +" + name for name in extra)
-            fake = NS(SKILL_BUDGET=1, render_skills=render_skills,
-                      from_prepared=lambda _path: NS(render=lambda _key: "intake"))
-            prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s"}
-            text = lambda **values: always_skills.handle(prompt, path, "claude-code", **values)[
-                "hookSpecificOutput"]["additionalContext"]
-            with mock.patch.object(always_skills, "agentic_policy", return_value=fake):
-                self.assertEqual(text(extra=("x",)), "intake\n\nbase +x")
-                self.assertEqual(text(extra=("x",)), "intake")
 
 
 if __name__ == "__main__":

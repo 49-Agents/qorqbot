@@ -1,5 +1,5 @@
-"""Trusted native hook observations plus bounded local process verification of a managed agent's headless client."""
 from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -7,39 +7,28 @@ import re
 import subprocess
 import sys
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.errors import DomainError
 from .client import load_registration, path_has_symlink, write_json_private
 from qorqut.release_worker.lifetime import local_instance
 from qorqut_system import processes as _processes
 
-# A managed agent's client runs headless as a child of a runtime host the service launched: Claude Code as ``claude -p``, Codex as
-# ``codex app-server --listen stdio://``. The comments below speak of claude; the Codex case is the same rule with the process name
-# and argument vector of ``HEADLESS``. That client is the only headless one that may own inbox delivery. Who is that client is decided by the SERVICE (``NativeBindingAdapter.verify_managed``:
-# the pid and start ticks the token-verified host reports). Everything below that runs in the agent's own processes
-# (``managed_host``, ``attest``, the bridge) is a filter over facts the agent's shell can also produce; it only decides whether a
-# claim is worth making, never whether it is true.
-MANAGED_HOST_RECORD = '.qorqut/managed-host.json'
-HOST_MODULE = b'qorqut.managed_runtime.host'
-CLIENT_NAMES = frozenset({'claude', 'claude.exe'})
-# The process names a managed host's client can have, by the runtime of the hook or session that claims it.
-HEADLESS = {'claude-code': CLIENT_NAMES, 'codex': frozenset({'codex'})}
+MANAGED_HOST_RECORD = ".qorqut/managed-host.json"
+HOST_MODULE = b"qorqut.managed_runtime.host"
+CLIENT_NAMES = frozenset({"claude", "claude.exe"})
+HEADLESS = {"claude-code": CLIENT_NAMES, "codex": frozenset({"codex"})}  # client process names by runtime
 MAX_RECORD_BYTES = 4096
 MAX_HOPS = 24
 MAX_ARGUMENT = 4096
-EXE_NAME = re.compile(r'python[0-9.]*(\.exe)?')
-IDENTIFIER = re.compile(r'[A-Za-z0-9._:-]{1,64}')
-TICKS = re.compile(r'[0-9]{1,20}')
-LIVE_HOST_STATES = frozenset({'starting', 'ready', 'closing'})
-# What a managed observation may carry from the hook's marker: only these, only short text. Process facts and the host come
-# from the service-held identity, never from the workspace.
-MARKER_KEYS = ('agent_id', 'registration_id', 'session_id', 'runtime', 'workspace', 'event', 'host', 'target', 'target_instance',
-               'boot_id', 'pid_namespace')
+EXE_NAME = re.compile(r"python[0-9.]*(\.exe)?")
+IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+TICKS = re.compile(r"[0-9]{1,20}")
+LIVE_HOST_STATES = frozenset({"starting", "ready", "closing"})
+# All a managed observation takes from the hook's marker; process facts come from the service-held identity.
+MARKER_KEYS = ("agent_id", "registration_id", "session_id", "runtime", "workspace", "event", "host", "target",
+               "target_instance", "boot_id", "pid_namespace")
 
 
 class ProcessTable:
-    """Process facts of this machine, the same ones the hooks read elsewhere: the start ticks, the parent and whether the
-    process has ended, the short name and the argument vector."""
-
     @staticmethod
     def start_token(pid):
         return _processes.start_token(pid)
@@ -54,65 +43,49 @@ class ProcessTable:
 
     @staticmethod
     def comm(pid):
-        if sys.platform == 'darwin':
+        if sys.platform == "darwin":
             from qorqut import process_info
             return process_info.name(pid)
-        return Path(f'/proc/{pid}/comm').read_text().strip()
+        return Path(f"/proc/{pid}/comm").read_text().strip()
 
     @staticmethod
     def argv(pid):
-        if sys.platform == 'darwin':
+        if sys.platform == "darwin":
             from qorqut import process_info
             return [arg.encode() for arg in process_info.cmdline(pid)]
-        return Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
 
     @staticmethod
     def exe(pid):
-        """The file name of the executable running ``pid`` where the platform shows it, else ``None`` (never a guess)."""
-        if sys.platform == 'darwin':
+        """The executable's file name where the platform shows it."""
+        if sys.platform == "darwin":
             return None
         try:
-            return Path(os.readlink(f'/proc/{pid}/exe').removesuffix(' (deleted)')).name
+            return Path(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")).name
         except OSError:
             return None
 
 
 def runs_host_module(argv):
-    """Whether ``argv`` is exactly what the launcher starts: ``<interpreter> [-flags] -m qorqut.managed_runtime.host --state
-    <dir>``. A loose "contains these words" match is what a ``bash -c ... -m qorqut.managed_runtime.host`` imitation satisfies."""
+    """Exactly ``<interpreter> [-flags] -m qorqut.managed_runtime.host --state <dir>``, which a shell imitation is not."""
     argv = list(argv)
-    if argv and argv[-1] == b'':
+    if argv and argv[-1] == b"":
         argv.pop()
-    try:
-        index = argv.index(b'-m')
-    except ValueError:
+    if b"-m" not in argv:
         return False
-    return (1 <= index <= 4 and argv[0] != b'' and all(flag.startswith(b'-') for flag in argv[1:index]) and len(argv) == index + 4
-            and argv[index + 1] == HOST_MODULE and argv[index + 2] == b'--state' and 0 < len(argv[index + 3]) <= MAX_ARGUMENT)
+    index = argv.index(b"-m")
+    return (1 <= index <= 4 and argv[0] != b"" and all(flag.startswith(b"-") for flag in argv[1:index])
+            and len(argv) == index + 4 and argv[index + 1:index + 3] == [HOST_MODULE, b"--state"]
+            and 0 < len(argv[index + 3]) <= MAX_ARGUMENT)
 
 
 def host_id_of(value, pid, ticks):
-    """A host label that can only be short plain text; anything else is replaced by the one derived from the identity."""
-    return value if isinstance(value, str) and IDENTIFIER.fullmatch(value) else f'host:{pid}:{ticks}'
+    return value if isinstance(value, str) and IDENTIFIER.fullmatch(value) else f"host:{pid}:{ticks}"
 
 
-def managed_host(workspace, pid, agent_id=None, *, processes=None, runtime='claude-code'):
-    """A managed runtime host that plausibly drives the headless client ``pid``, or ``None``. A FILTER, not an authority.
-
-    It runs inside the agent's own processes and reads only what the agent's shell can also write or fake: the workspace record
-    ``<workspace>/.qorqut/managed-host.json``, ``/proc``, a process named ``claude``, a process with the launcher's argument
-    vector. So a ``pid`` it accepts is merely a claim; ``NativeBindingAdapter.verify_managed`` binds it only if the service's own
-    token-verified view of the agent's host names this very process. What the filter does buy: nothing is claimed for a plain
-    ``claude -p`` (a delegated worker, a diagnostic run), including one an agent starts from inside its managed session.
-
-    The claim holds while: the record is well formed; the host process has those start ticks, runs exactly
-    ``python [-flags] -m qorqut.managed_runtime.host --state <dir>`` and, where the platform shows it, an executable named
-    ``python*``; ``pid`` is a live ``claude``; and walking up from ``pid`` reaches the host without passing another ``claude``.
-    Anything unreadable is a refusal.
-
-    ``runtime='codex'`` is the same rule for the other client: ``pid`` is a live process named ``codex`` whose command line ends in
-    exactly ``app-server --listen stdio://`` (what the Codex driver starts; never ``exec``, ``queue`` or a terminal client), and the walk
-    up to the host passes no other ``codex``, so a ``codex`` an agent starts from its own shell is refused."""
+def managed_host(workspace, pid, agent_id=None, *, processes=None, runtime="claude-code"):
+    """``{host_id, host_pid, host_ticks}`` of a managed host that plausibly drives the headless client ``pid``, else
+    None; the walk up to it may pass no other client. A filter, not an authority."""
     processes = processes or ProcessTable()
     names = HEADLESS.get(runtime)
     if names is None:
@@ -122,191 +95,175 @@ def managed_host(workspace, pid, agent_id=None, *, processes=None, runtime='clau
         if path_has_symlink(path) or not path.is_file() or path.stat().st_size > MAX_RECORD_BYTES:
             return None
         record = json.loads(path.read_text())
-        host_pid, ticks = record['host_pid'], record['host_ticks']
-        if (type(host_pid) is not int or host_pid <= 1 or type(pid) is not int or pid <= 1 or not isinstance(ticks, str)
-                or not TICKS.fullmatch(ticks) or (agent_id is not None and record.get('agent_id', agent_id) != agent_id)):
+        host_pid, ticks = record["host_pid"], record["host_ticks"]
+        if not (type(host_pid) is int and host_pid > 1 and type(pid) is int and pid > 1 and isinstance(ticks, str)
+                and TICKS.fullmatch(ticks) and (agent_id is None or record.get("agent_id", agent_id) == agent_id)):
             return None
-        if processes.is_zombie(host_pid) or processes.start_token(host_pid) != ticks or not runs_host_module(processes.argv(host_pid)):
+        if (processes.is_zombie(host_pid) or processes.start_token(host_pid) != ticks
+                or not runs_host_module(processes.argv(host_pid))):
             return None
-        exe = getattr(processes, 'exe', lambda _: None)(host_pid)
+        exe = getattr(processes, "exe", lambda _: None)(host_pid)
         if exe is not None and not EXE_NAME.fullmatch(exe.lower()):
             return None
         if processes.is_zombie(pid) or processes.comm(pid) not in names:
             return None
-        if runtime == 'codex':
+        if runtime == "codex":
             from .codex_session import runs_app_server
             if not runs_app_server(processes.argv(pid)):
                 return None
         parent = processes.parent_pid(pid)
         for _ in range(MAX_HOPS):
             if parent == host_pid:
-                return {'host_id': host_id_of(record.get('host_id'), host_pid, ticks), 'host_pid': host_pid, 'host_ticks': ticks}
+                return {"host_id": host_id_of(record.get("host_id"), host_pid, ticks), "host_pid": host_pid,
+                        "host_ticks": ticks}
             if parent <= 1 or processes.comm(parent) in names:
                 return None
             parent = processes.parent_pid(parent)
     except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
-        return None
+        pass
     return None
 
 
 def attest(hook, registration_path, runtime):
-    """Only a hook descending from the headless client of a managed host creates this observation. In a folder prepared for
-    Terminals mode (``registration["runtime_mode"] == "terminal"``, written there only) an interactive Claude Code client counts
-    as well: a claim the service then verifies against the agent's tmux pane."""
+    """Write the observation of a hook under a managed host's headless client or, in a folder prepared for Terminals
+    mode, under an interactive Claude Code client (which the service checks against the agent's tmux pane)."""
     registration = load_registration(registration_path)
-    changed_cwd = Path(hook.get('cwd', '')).resolve() != Path(registration['workspace']).resolve()
-    if hook.get('agent_id') or hook.get('parent_session_id'):
-        raise DomainError('inbox_binding_required','A diagnostic or subagent hook cannot select the parent inbox')
-    session = hook['session_id']
-    if runtime == 'codex':
+    workspace = Path(registration["workspace"])
+    changed_cwd = Path(hook.get("cwd", "")).resolve() != workspace.resolve()
+    if hook.get("agent_id") or hook.get("parent_session_id"):
+        raise DomainError("inbox_binding_required", "A diagnostic or subagent hook cannot select the parent inbox")
+    session = hook["session_id"]
+    if runtime == "codex":
         from .codex_session import hosted_session_process
-        # The app-server a managed host of this agent started, serving this very thread (writer lock held), is bound by its process
-        # alone; the service then checks it against its own host identity. Any other app-server is refused.
-        hosted = hosted_session_process(session, registration['workspace'], registration['agent_id'])
+        hosted = hosted_session_process(session, registration["workspace"], registration["agent_id"])
         if hosted is None:
-            raise DomainError('inbox_delivery_unavailable', 'Cannot identify a running managed Codex session for inbox delivery')
+            raise DomainError("inbox_delivery_unavailable",
+                              "Cannot identify a running managed Codex session for inbox delivery")
         owner, host = hosted
-        pid, started = owner.split(':')[:2]
+        pid, started = owner.split(":")[:2]
     else:
         from .terminal_chat import native_process
         process = native_process(runtime)
         if process is None:
-            raise DomainError('inbox_binding_required', 'No managed client ancestor is verified')
-        pid, started = process['pid'], process['started']
-        if sys.platform == 'darwin':
-            from qorqut import process_info
-            argv = [arg.encode() for arg in process_info.cmdline(pid)]
-        else:
-            argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-        # Only a headless client under a plausible managed host is let through (a claim: the service verifies it against its own
-        # host identity before anything binds); a subagent, a diagnostic run or a client started from the agent's shell never is.
+            raise DomainError("inbox_binding_required", "No managed client ancestor is verified")
+        pid, started = process["pid"], process["started"]
+        argv = ProcessTable.argv(pid)
+        headless = b"-p" in argv or b"--print" in argv
+        subagent = b"--agent-id" in argv
         host = None
-        if any(arg in argv for arg in (b'-p', b'--print')) and b'--agent-id' not in argv:
-            host = managed_host(registration['workspace'], int(pid), registration['agent_id'])
-        interactive = (registration.get('runtime_mode') == 'terminal'
-                       and not any(arg in argv for arg in (b'-p', b'--print', b'--agent-id')))
-        if host is None and not interactive:
-            raise DomainError('inbox_binding_required', 'Diagnostic and subagent clients cannot own inbox delivery')
-        if sys.platform == 'darwin' and process_info.start_token(pid) != started:
-            raise DomainError('inbox_binding_required', 'Native process changed during attestation')
-        owner = f'{pid}:{started}'
+        if headless and not subagent:
+            host = managed_host(registration["workspace"], int(pid), registration["agent_id"])
+        if host is None and (registration.get("runtime_mode") != "terminal" or headless or subagent):
+            raise DomainError("inbox_binding_required", "Diagnostic and subagent clients cannot own inbox delivery")
+        if sys.platform == "darwin":
+            from qorqut import process_info
+            if process_info.start_token(pid) != started:
+                raise DomainError("inbox_binding_required", "Native process changed during attestation")
+        owner = f"{pid}:{started}"
     if changed_cwd:
         try:
-            prior=json.loads(Path(registration['workspace']).joinpath('.qorqut/native-binding.json').read_text())
-            if prior['session_id']!=session or prior['owner']!=owner or prior['registration_id']!=registration['registration_id']:
-                raise ValueError('different native session')
-        except (OSError,ValueError,KeyError):
-            raise DomainError('registration_conflict','Changed working directory has no matching verified native session association')
-    value = {'agent_id': registration['agent_id'], 'registration_id': registration['registration_id'],
-        'session_id': session, 'runtime': runtime, 'workspace': registration['workspace'],
-        'pid': int(pid), 'started': str(started), 'owner': owner,
-        'event': hook.get('source', 'startup') if hook['hook_event_name'] == 'SessionStart' else 'prompt',
-        **local_instance()}
+            prior = json.loads((workspace / ".qorqut/native-binding.json").read_text())
+            if (prior["session_id"] != session or prior["owner"] != owner
+                    or prior["registration_id"] != registration["registration_id"]):
+                raise ValueError("different native session")
+        except (OSError, ValueError, KeyError):
+            raise DomainError("registration_conflict",
+                              "Changed working directory has no matching verified native session association")
+    value = {"agent_id": registration["agent_id"], "registration_id": registration["registration_id"],
+             "session_id": session, "runtime": runtime, "workspace": registration["workspace"],
+             "pid": int(pid), "started": str(started), "owner": owner,
+             "event": hook.get("source", "startup") if hook["hook_event_name"] == "SessionStart" else "prompt",
+             **local_instance()}
     if host is not None:
-        value['managed_host'] = host
-    write_json_private(Path(registration['workspace'])/'.qorqut/native-binding.json', value)
+        value["managed_host"] = host
+    write_json_private(workspace / ".qorqut/native-binding.json", value)
     return value
 
 
-# The consistency probe for a terminal agent's interactive Claude Code client (Terminals mode). It runs on this machine and
-# decides nothing alone: the service passes the pane's pid from the agent's one tmux pane, and this script only refuses when the
-# marker, the process, its foreground group or its ancestry disagree with that pane.
-PROBE = '''import json,sys
+# The probes are stdlib programs run with ``python -I``; they only refuse what disagrees with their arguments.
+_PRELUDE = '''import json,sys
 from pathlib import Path
-workspace,session,pane,agent,registration=sys.argv[1:]
-def fields(pid):
- if sys.platform=='darwin':
-  from qorqut import process_info
-  return process_info.fields(pid,terminal=True)
- return Path('/proc/'+str(pid)+'/stat').read_text().rsplit(')',1)[1].split()
-marker=Path(workspace)/'.qorqut/native-binding.json'
-if marker.is_symlink() or any(p.is_symlink() for p in marker.parents): raise ValueError('unsafe observation')
-v=json.loads(marker.read_text())
-assert v['session_id']==session and v['agent_id']==agent and v['registration_id']==registration and v['workspace']==workspace
-assert v['runtime']=='claude-code'
-pid=int(v['pid']);native=fields(pid)
-assert native[0]!='Z' and native[19]==v['started']
-if sys.platform=='darwin':
+mac=sys.platform=='darwin'
+if mac:
  from qorqut import process_info
- name=process_info.name(pid)
-else: name=Path('/proc/'+str(pid)+'/comm').read_text().strip()
-assert name in {'claude','claude.exe'}
-argv=([arg.encode() for arg in process_info.cmdline(pid)] if sys.platform=='darwin'
- else Path('/proc/'+str(pid)+'/cmdline').read_bytes().split(b'\\0'))
-assert not any(a in argv for a in (b'exec',b'queue',b'--print',b'-p',b'--agent-id'))
-assert pane and native[2]==fields(pane)[5]
-ancestor=pid
-for _ in range(24):
- if str(ancestor)==pane: break
- ancestor=int(fields(ancestor)[1])
-else: raise ValueError('not registered pane ancestry')
-if sys.platform=='darwin': assert process_info.start_token(pid)==v['started']
-print(json.dumps(v))
-'''
-
-# The consistency probe for a managed agent's headless client (a managed host is always local). It
-# does not decide who the client is: the SERVICE passes in the pid and start ticks of the claude and of the host that the
-# token-verified host identity reports, and this script only refuses when the machine disagrees (a different process, the
-# workspace record or the hook's marker naming another one, a host that does not look like the launcher's, a ``claude`` between
-# them). ``-p`` is waived here and nowhere else. The optional ninth argument names the client the service's identity says the host
-# runs (``claude-code``, the default, or ``codex``): a Codex client must be an ``app-server --listen stdio://`` that holds this
-# conversation's thread-writer lock (where the platform shows it).
-MANAGED_PROBE = '''import json,re,sys,uuid
-from pathlib import Path
-workspace,session,agent,registration,cpid,cstarted,hpid,hticks=sys.argv[1:9]
-runtime=sys.argv[9] if len(sys.argv)>9 else 'claude-code'
-assert runtime in ('claude-code','codex')
-names=('codex',) if runtime=='codex' else ('claude','claude.exe')
-if sys.platform=='darwin':
- from qorqut import process_info
-def fields(pid):
- if sys.platform=='darwin': return process_info.fields(pid)
+def fields(pid,**options):
+ if mac: return process_info.fields(pid,**options)
  return Path('/proc/'+str(pid)+'/stat').read_text().rsplit(')',1)[1].split()
 def comm(pid):
- if sys.platform=='darwin': return process_info.name(pid)
+ if mac: return process_info.name(pid)
  return Path('/proc/'+str(pid)+'/comm').read_text().strip()
 def argv(pid):
- if sys.platform=='darwin': return [arg.encode() for arg in process_info.cmdline(pid)]
+ if mac: return [arg.encode() for arg in process_info.cmdline(pid)]
  return Path('/proc/'+str(pid)+'/cmdline').read_bytes().split(b'\\0')
 def shape(a):
  a=list(a)
  if a and a[-1]==b'': a.pop()
  if b'-m' not in a: return False
  i=a.index(b'-m')
- return 1<=i<=4 and a[0]!=b'' and all(f.startswith(b'-') for f in a[1:i]) and len(a)==i+4 and a[i+1]==b'qorqut.managed_runtime.host' and a[i+2]==b'--state' and 0<len(a[i+3])<=4096
+ return (1<=i<=4 and a[0]!=b'' and all(f.startswith(b'-') for f in a[1:i]) and len(a)==i+4
+  and a[i+1:i+3]==[b'qorqut.managed_runtime.host',b'--state'] and 0<len(a[i+3])<=4096)
 def safe(path):
- if path.is_symlink() or any(p.is_symlink() for p in path.parents): raise ValueError('unsafe file')
+ if path.is_symlink() or any(p.is_symlink() for p in path.parents): raise ValueError('unsafe observation')
  return json.loads(path.read_text())
+def locks(pid,fd):
+ lines=Path('/proc/'+str(pid)+'/fdinfo/'+fd).read_text().splitlines()
+ return any(l.split()[2:6]==['FLOCK','ADVISORY','WRITE',str(pid)] for l in lines if l.startswith('lock:'))
+'''
+
+# Terminals mode: the interactive Claude Code client in the foreground of the agent's one tmux pane.
+PROBE = _PRELUDE + '''workspace,session,pane,agent,registration=sys.argv[1:]
 v=safe(Path(workspace)/'.qorqut/native-binding.json')
-assert v['session_id']==session and v['agent_id']==agent and v['registration_id']==registration and v['workspace']==workspace
-assert v['runtime']==runtime
-assert v['pid']==int(cpid) and v['started']==cstarted
+assert (v['session_id'],v['agent_id'],v['registration_id'],v['workspace'])==(session,agent,registration,workspace)
+assert v['runtime']=='claude-code'
+pid=int(v['pid']);native=fields(pid,terminal=True);name=comm(pid)
+assert native[0]!='Z' and native[19]==v['started']
+assert name in {'claude','claude.exe'}
+assert not any(a in argv(pid) for a in (b'exec',b'queue',b'--print',b'-p',b'--agent-id'))
+assert pane and native[2]==fields(pane,terminal=True)[5]
+ancestor=pid
+for _ in range(24):
+ if str(ancestor)==pane: break
+ ancestor=int(fields(ancestor,terminal=True)[1])
+else: raise ValueError('not registered pane ancestry')
+if mac: assert process_info.start_token(pid)==v['started']
+print(json.dumps(v))
+'''
+
+# The service passes pid and start ticks of client and host from its verified host identity; an optional ninth
+# argument names the client's runtime.
+MANAGED_PROBE = _PRELUDE + '''import re,uuid
+workspace,session,agent,registration,cpid,cstarted,hpid,hticks=sys.argv[1:9]
+runtime=sys.argv[9] if len(sys.argv)>9 else 'claude-code'
+assert runtime in ('claude-code','codex')
+names=('codex',) if runtime=='codex' else ('claude','claude.exe')
+host,pid=int(hpid),int(cpid)
+def trimmed(a): return a[:-1] if a and a[-1]==b'' else a
+v=safe(Path(workspace)/'.qorqut/native-binding.json')
+assert (v['session_id'],v['agent_id'],v['registration_id'],v['workspace'])==(session,agent,registration,workspace)
+assert (v['runtime'],v['pid'],v['started'])==(runtime,pid,cstarted)
 record=Path(workspace)/'.qorqut/managed-host.json'
 assert record.stat().st_size<=4096
 h=safe(record)
-assert h.get('agent_id',agent)==agent and h['host_pid']==int(hpid) and h['host_ticks']==hticks
-host=int(hpid);pid=int(cpid)
+assert h.get('agent_id',agent)==agent and h['host_pid']==host and h['host_ticks']==hticks
 assert host>1 and pid>1 and host!=pid
-hf=fields(host)
-assert hf[0]!='Z' and hf[19]==hticks and shape(argv(host))
-if sys.platform!='darwin':
+state=fields(host)
+assert state[0]!='Z' and state[19]==hticks and shape(argv(host))
+if not mac:
  try: exe=Path('/proc/'+str(host)+'/exe').readlink().name
  except OSError: exe=None
  assert exe is None or re.fullmatch(r'python[0-9.]*(\\.exe)?',exe.lower().replace(' (deleted)',''))
 native=fields(pid)
 assert native[0]!='Z' and native[19]==cstarted and comm(pid) in names
-assert not any(a in argv(pid) for a in (b'exec',b'queue',b'--agent-id'))
+command=argv(pid)
+assert not any(x in command for x in (b'exec',b'queue',b'--agent-id'))
 if runtime=='codex':
- a=list(argv(pid))
- if a and a[-1]==b'': a.pop()
- assert a[-3:]==[b'app-server',b'--listen',b'stdio://']
- if sys.platform!='darwin':
+ assert trimmed(command)[-3:]==[b'app-server',b'--listen',b'stdio://']
+ if not mac:
   lock=str(uuid.UUID(session))+'.lock';held=False
   for d in Path('/proc/'+str(pid)+'/fd').iterdir():
-   try: t=d.readlink()
+   try: target=d.readlink()
    except OSError: continue
-   if t.name==lock and t.parent.name=='thread-writer-locks':
-    held=held or any(l.split()[2:6]==['FLOCK','ADVISORY','WRITE',str(pid)] for l in Path('/proc/'+str(pid)+'/fdinfo/'+d.name).read_text().splitlines() if l.startswith('lock:'))
+   if target.name==lock and target.parent.name=='thread-writer-locks': held=held or locks(pid,d.name)
   assert held
 parent=int(native[1])
 for _ in range(24):
@@ -314,27 +271,20 @@ for _ in range(24):
  assert parent>1 and comm(parent) not in names
  parent=int(fields(parent)[1])
 else: raise ValueError('not a managed host child')
-if sys.platform=='darwin': assert process_info.start_token(pid)==cstarted
+if mac: assert process_info.start_token(pid)==cstarted
 print(json.dumps(v))
 '''
 
-DEAD_PROBE = '''import sys
-from pathlib import Path
-pid,started,owner=sys.argv[1:]
+DEAD_PROBE = _PRELUDE + '''pid,started,owner=sys.argv[1:]
 try:
- if sys.platform=='darwin':
-  from qorqut import process_info
-  f=process_info.fields(pid)
- else: f=Path('/proc/'+pid+'/stat').read_text().rsplit(')',1)[1].split()
- dead=f[0]=='Z' or f[19]!=started
+ state=fields(pid)
+ dead=state[0]=='Z' or state[19]!=started
  parts=owner.split(':')
  if not dead and len(parts)==5:
-  if sys.platform=='darwin':
+  if mac:
    print('unknown');sys.exit(0)
-  descriptor=Path('/proc/'+pid+'/fd/'+parts[2]);info=descriptor.stat()
-  dead=(info.st_dev,info.st_ino)!=(int(parts[3]),int(parts[4]))
-  if not dead:
-   dead=not any(line.split()[2:6]==['FLOCK','ADVISORY','WRITE',pid] for line in Path('/proc/'+pid+'/fdinfo/'+parts[2]).read_text().splitlines() if line.startswith('lock:'))
+  info=Path('/proc/'+pid+'/fd/'+parts[2]).stat()
+  dead=(info.st_dev,info.st_ino)!=(int(parts[3]),int(parts[4])) or not locks(pid,parts[2])
  print('dead' if dead else 'alive')
 except (FileNotFoundError,ProcessLookupError): print('dead')
 except (OSError,IndexError,ValueError): print('unknown')
@@ -342,123 +292,105 @@ except (OSError,IndexError,ValueError): print('unknown')
 
 
 class NativeBindingAdapter:
-    def __init__(self, runtime): self.runtime = runtime
+    def __init__(self, runtime):
+        self.runtime = runtime
 
     def publish_local(self, profile, selected):
-        """Publish the committed owner generation to its still-current local hook.
-
-        This never invents a session or generation, or writes through a replaced process.
-        """
-        from . import handoff, supervisor
+        """Publish the committed owner generation to its still-current local hook; never invent one."""
+        from . import binding as local_binding, handoff
         from .codex_session import owner_alive
         binding = selected.binding
-        if binding.get('execution_target') != 'local' or not owner_alive(binding['owner']):
+        if binding.get("execution_target") != "local" or not owner_alive(binding["owner"]):
             return False
-        path = Path(profile['workspace']) / '.qorqut/registration.json'
+        path = Path(profile["workspace"]) / ".qorqut/registration.json"
         registration = load_registration(path)
-        if (registration['agent_id'] != profile['agent_id']
-                or registration['registration_id'] != binding['registration_id']):
+        if (registration["agent_id"] != profile["agent_id"]
+                or registration["registration_id"] != binding["registration_id"]):
             return False
         native = handoff.observation(registration)
         if not handoff.same(native, binding):
             return False
-        return supervisor.register(path, native, {'inbox_generation': selected.generation,
-            'inbox_desired_state': selected.desired_state})
-
-    def terminal_session(self, agent_id, profile):
-        """The agent's tmux session name, through the terminal service and the broker of its execution (Terminals mode)."""
-        terminals = self.runtime.terminals
-        execution = terminals.execution(None)
-        _, session, _ = terminals.binding(profile, execution.broker)
-        return execution, session
+        return local_binding.register(path, native, {"inbox_generation": selected.generation,
+                                                     "inbox_desired_state": selected.desired_state})
 
     def verify_terminal(self, profile, agent_id, registration_id, session_id):
-        """The observation of the interactive Claude Code client in the agent's one tmux pane, or an error when it is not
-        provably that client. Codex has no terminal binding."""
-        execution, terminal = self.terminal_session(agent_id, profile)
-        code, pane = execution.broker.tmux('list-panes', '-t', '=' + terminal, '-F', '#{pane_pid}')
+        terminals = self.runtime.terminals
+        execution = terminals.execution(None)
+        _, terminal, _ = terminals.binding(profile, execution.broker)
+        code, pane = execution.broker.tmux("list-panes", "-t", "=" + terminal, "-F", "#{pane_pid}")
         if code or len(pane.strip().splitlines()) != 1:
-            pane = ''
-        return json.loads(self.run(PROBE, [profile['workspace'], session_id, pane.strip(), agent_id, registration_id]))
+            pane = ""
+        return json.loads(self.run(PROBE, [profile["workspace"], session_id, pane.strip(), agent_id, registration_id]))
 
     def selected(self, agent_id):
         with self.runtime.database.read() as uow:
-            return dict(uow.connection.execute('SELECT * FROM agent_profiles WHERE agent_id=?',(agent_id,)).fetchone())
+            return dict(uow.connection.execute("SELECT * FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone())
 
     @staticmethod
     def run(script, arguments):
-        return subprocess.check_output([sys.executable,'-I','-c',script,*map(str,arguments)], text=True, timeout=1)
+        return subprocess.check_output([sys.executable, "-I", "-c", script, *map(str, arguments)], text=True, timeout=1)
 
     def managed_identity(self, agent_id, session_id):
-        """The service-held, token-verified identity of this agent's running managed host, or ``None``.
-
-        This is the anchor of the managed path. It needs: the managed runtime is reachable from this service runtime, and it reports a live host
-        with the claude process it spawned (pid and start ticks) and the host's own pid and start ticks. A conversation the host
-        already knows must be the one being bound. Anything else, including a runtime that cannot be reached, is ``None``: the
-        binding then refuses."""
+        """The token-verified identity of the agent's running managed host, or None; a conversation the host already
+        knows must be this one."""
         try:
             from qorqut.managed_runtime.manager import managed_of
             managed = managed_of(self.runtime)
             if managed is None:
                 return None
             identity = managed.identity(agent_id)
-        except Exception:  # noqa: BLE001 - a runtime that cannot answer is not an authority
+        except Exception:  # a runtime that cannot answer is no authority
             return None
-        if not isinstance(identity, dict) or identity.get('agent_id', agent_id) != agent_id or identity.get('state') not in LIVE_HOST_STATES:
+        if (not isinstance(identity, dict) or identity.get("agent_id", agent_id) != agent_id
+                or identity.get("state") not in LIVE_HOST_STATES):
             return None
-        pid, started, host_pid, host_started = (identity.get(key) for key in ('pid', 'started', 'host_pid', 'host_started'))
-        if (type(pid) is not int or pid <= 1 or type(host_pid) is not int or host_pid <= 1 or pid == host_pid
-                or not (isinstance(started, str) and TICKS.fullmatch(started))
-                or not (isinstance(host_started, str) and TICKS.fullmatch(host_started))):
+        pid, started, host_pid, host_started = map(identity.get, ("pid", "started", "host_pid", "host_started"))
+        if (not all(type(number) is int and number > 1 for number in (pid, host_pid)) or pid == host_pid
+                or not all(isinstance(ticks, str) and TICKS.fullmatch(ticks) for ticks in (started, host_started))
+                or identity.get("conversation_id") not in (None, session_id)):
             return None
-        if identity.get('conversation_id') not in (None, session_id):
-            return None
-        return {'pid': pid, 'started': started, 'host_pid': host_pid, 'host_started': host_started,
-                'runtime': 'codex' if identity.get('provider') == 'codex' else 'claude-code',
-                'host_id': host_id_of(identity.get('instance'), host_pid, host_started)}
+        return {"pid": pid, "started": started, "host_pid": host_pid, "host_started": host_started,
+                "runtime": "codex" if identity.get("provider") == "codex" else "claude-code",
+                "host_id": host_id_of(identity.get("instance"), host_pid, host_started)}
 
     def verify_managed(self, profile, agent_id, registration_id, session_id):
-        """The observation of a managed agent's headless client, or ``None`` when nothing can be proven.
-
-        The service-held host identity (``managed_identity``) must name exactly the claimed client process and host. The machine
-        is then asked once more (``MANAGED_PROBE``) whether the hook's marker, the workspace record and the process tree agree
-        with that identity; they are consistency checks, not the anchor. The returned observation takes its process and host
-        facts from the identity, not from the workspace: no value an agent can write reaches the binding except the short
-        marker fields in ``MARKER_KEYS``. A missing runtime or any disagreement is ``None``."""
+        """The observation of a managed agent's headless client, or None. Process and host facts come from the service's
+        identity; from the workspace only the short ``MARKER_KEYS`` texts are taken."""
         try:
             known = self.managed_identity(agent_id, session_id)
             if known is None:
                 return None
-            record = Path(profile['workspace']) / MANAGED_HOST_RECORD
+            record = Path(profile["workspace"]) / MANAGED_HOST_RECORD
             if path_has_symlink(record) or not record.is_file():
                 return None
             marker = json.loads(self.run(MANAGED_PROBE, [
-                profile['workspace'], session_id, agent_id, registration_id,
-                known['pid'], known['started'], known['host_pid'], known['host_started'], known['runtime']]))
+                profile["workspace"], session_id, agent_id, registration_id,
+                known["pid"], known["started"], known["host_pid"], known["host_started"], known["runtime"]]))
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             return None
         value = {key: marker[key] for key in MARKER_KEYS if isinstance(marker.get(key), str) and len(marker[key]) <= 256}
-        value.update(pid=known['pid'], started=known['started'], owner=f"{known['pid']}:{known['started']}",
-                     managed_host={'host_id': known['host_id'], 'host_pid': known['host_pid'], 'host_ticks': known['host_started']})
+        value.update(pid=known["pid"], started=known["started"], owner=f"{known['pid']}:{known['started']}",
+                     managed_host={"host_id": known["host_id"], "host_pid": known["host_pid"],
+                                   "host_ticks": known["host_started"]})
         return value
 
     def verify(self, agent_id, registration_id, session_id, *, previous=None):
+        """``(observation, state of the previous owner)``."""
         try:
             profile = self.selected(agent_id)
             from qorqut.managed_runtime import mode
-            if mode.is_terminal(getattr(self.runtime, 'paths', None)):
-                # Which client the agent runs is the owner's choice in Settings, not the profile's: the probe itself refuses
-                # anything in the pane that is not the interactive Claude Code client this marker names.
-                value = self.verify_terminal(profile, agent_id, registration_id, session_id)
-            else:
-                value = self.verify_managed(profile, agent_id, registration_id, session_id)
+            # How agents run is the owner's Settings choice, not the profile's.
+            terminal = mode.is_terminal(getattr(self.runtime, "paths", None))
+            check = self.verify_terminal if terminal else self.verify_managed
+            value = check(profile, agent_id, registration_id, session_id)
             if value is None:
-                raise DomainError('inbox_binding_ambiguous', 'The agent has no verified managed session to bind', retryable=True)
-            value['execution_target'] = 'local'
-            value['target'] = 'local'
-            old_state = 'unknown'
-            if previous and previous.get('execution_target') == 'local':
-                old_state = self.run(DEAD_PROBE, [previous['pid'],previous['started'],previous['owner']]).strip()
+                raise DomainError("inbox_binding_ambiguous", "The agent has no verified managed session to bind",
+                                  retryable=True)
+            value["execution_target"] = value["target"] = "local"
+            old_state = "unknown"
+            if previous and previous.get("execution_target") == "local":
+                old_state = self.run(DEAD_PROBE, [previous["pid"], previous["started"], previous["owner"]]).strip()
             return value, old_state
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, DomainError) as exc:
-            raise DomainError('inbox_binding_ambiguous', 'Native process binding cannot be verified', retryable=True) from exc
+            raise DomainError("inbox_binding_ambiguous", "Native process binding cannot be verified",
+                              retryable=True) from exc

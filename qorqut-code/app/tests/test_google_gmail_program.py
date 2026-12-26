@@ -6,6 +6,13 @@ from unittest import mock
 import contextlib
 import unittest
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_operations.background.programs import ProgramPending, ProgramRegistry, ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
 
@@ -61,7 +68,7 @@ class Control:
         pass
 
     def request(self):
-        return {**ops.native_payload(self.args["operation"], self.args["arguments"]), "account_id": ACCOUNT}
+        return {**ops.native_payload(self.args["arguments"]), "account_id": ACCOUNT}
 
     def receipt(self, state="completed", **fields):
         action = ops.ACTIONS[self.args["operation"]]
@@ -180,11 +187,11 @@ class DispatchTests(Base):
 
     def test_the_engine_error_before_a_receipt_is_a_definite_failure_not_a_retry(self):
         control = self.control()
-        self.route("POST", "actions", DomainError("gmail_sender_identity_denied", "no"))
+        self.route("POST", "actions", DomainError("google_sender_identity_denied", "no"))
 
         with self.assertRaises(DomainError) as raised:
             self.run_program(control)
-        self.assertEqual(raised.exception.code, "gmail_sender_identity_denied")
+        self.assertEqual(raised.exception.code, "google_sender_identity_denied")
         self.assertEqual(len(self.posts()), 1)
 
 
@@ -219,7 +226,7 @@ class ConnectionTests(Base):
 
         with self.assertRaises(DomainError) as raised:
             self.run_program(self.control())
-        self.assertIn("not the one this was approved for", raised.exception.message)
+        self.assertIn("this was approved for is not connected", raised.exception.message)
         self.assertEqual(self.events, [])
 
     def test_after_the_intent_a_missing_connection_stays_pending_then_unconfirmed(self):
@@ -252,14 +259,14 @@ class ShapeTests(Base):
         body = self.engine.calls[0][3]
         self.assertEqual((body["action"], body["message_id"], body["account_id"], "expected_state" in body), ("message_update", "m1", ACCOUNT, True))
 
-    def test_attachments_go_to_the_engine_as_data_base64(self):
-        item = {"filename": "a.txt", "content_base64": "eA==", "content_type": "text/plain", "sha256": "0" * 64}
+    def test_a_job_without_the_fixed_copies_of_the_files_it_names_posts_nothing(self):
+        item = {"source": {"type": "workspace", "path": "exports/a.txt"}, "expected_sha256": "0" * 64}
         control = self.control(arguments={**COMPOSE, "account_id": ACCOUNT, "attachments": [item]})
-        self.route("POST", "actions", control.receipt())
 
-        self.run_program(control)
-        self.assertEqual(self.engine.calls[0][3]["attachments"], [{"filename": "a.txt", "data_base64": "eA==", "content_type": "text/plain",
-                                                                   "sha256": "0" * 64}])
+        with self.assertRaises(DomainError) as raised:
+            self.run_program(control)
+        self.assertEqual(raised.exception.code, "invalid_plan")
+        self.assertEqual((control.store, self.posts()), ({}, []))
 
     def test_a_forward_is_checked_against_the_source_the_owner_approved_before_anything_is_recorded(self):
         source = {key: message("m1").get(key) for key in ("id", "from", "subject", "body", "attachments")}
@@ -290,7 +297,10 @@ class ShapeTests(Base):
         self.assertEqual(definition.global_capabilities, ("manage_gmail",))
         self.assertEqual(definition.recover, registered.recover)
         self.assertEqual(definition.timeout_seconds, 120)
-        self.assertEqual(sorted(definition.input_schema["properties"]["operation"]["enum"]), sorted(ops.MUTATIONS))
+        # The job names the program's own operation, as the program froze it before the tools were renamed: a job queued
+        # before the rename is refused at dispatch if this definition changes.
+        self.assertEqual(sorted(definition.input_schema["properties"]["operation"]["enum"]),
+                         sorted(name.removeprefix("google_") for name in ops.MUTATIONS))
 
 
 class AuthorityTests(unittest.TestCase):

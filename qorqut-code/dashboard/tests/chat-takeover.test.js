@@ -4,6 +4,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const {openChatInput} = require('./chat-input');
 let chromium;
 try { ({chromium} = require('playwright')); } catch (_) { /* Optional local browser. */ }
 const executable = process.env.CHROME_PATH || chromium?.executablePath();
@@ -23,14 +24,14 @@ async function fixture(browser) {
     window.state = {project: 'demo'};
     window.coreData = value => value;
     window.evUrl = value => value;
-    window.toast = () => {};
+    window.toast = window.say = () => {};
     window.EventSource = class extends EventTarget { static CLOSED = 2; close() {} };
     const binding = {provider: 'codex', conversation_id: 'conversation-1', binding_id: 'binding-1'};
     const entries = [{id: 'entry-1', position: 1, speaker: 'agent', text: 'Main chat message', completion_sequence: 1}];
     window.api = async () => ({session: {state: 'live', can_send: true, binding}, conversation: binding, entries: [...entries], cursor: 1, inputs: []});
     window.post = async (url, body) => ({last_read_sequence: body.sequence});
   });
-  for (const file of ['safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   await page.evaluate(() => {
     window.controller = mountAgentView(document.querySelector('#pane'), {agent_id: 'agent-1', name: 'Demo'}, {isCurrent: () => true});
     // A Task thread stand-in: it may refuse to leave, like one with a message still sending.
@@ -52,6 +53,7 @@ test('a Task thread takes over the Chat area and "Chat" brings the main chat bac
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
     const {page, errors} = await fixture(browser);
+    await openChatInput(page);
     await page.locator('.gchat-composer textarea').fill('Unsent main draft');
     assert.equal(await page.evaluate(() => openThread('pricing')), true);
     assert.deepEqual(await takeover(page), {kind: 'paired', title: 'pricing', body: 'pricing body', chat: false});
@@ -194,8 +196,8 @@ test('Chat leaves a thread whose Focus view has gone, but not while it is busy',
   try {
     const {page, errors} = await fixture(browser);
     await page.evaluate(() => {
-      window.threadState={allow:true,toasts:[]};window.toast=message=>threadState.toasts.push(message);
-      window.conversationMount=(host,source)=>{host.textContent='Thread '+source.id;return {canLeave:()=>threadState.allow,expand(){},dispose(){host.replaceChildren();}};};
+      window.threadState={allow:true,said:[]};
+      window.conversationMount=(host,source)=>{host.textContent='Thread '+source.id;return {canLeave:()=>threadState.allow,say:message=>threadState.said.push(message),expand(){},dispose(){host.replaceChildren();}};};
       // The Focus callback refuses once Focus has gone, as it does after the pane left Focus.
       void controller.selectPairedSource({type:'project',id:'demo',label:'Demo'},1,()=>{},null,()=>false);
     });
@@ -203,7 +205,7 @@ test('Chat leaves a thread whose Focus view has gone, but not while it is busy',
     await page.evaluate(()=>{threadState.allow=false});
     await page.click('.gchat-takeover-back');
     assert.equal(await page.locator('.gchat-paired-record').count(),1);
-    assert.match((await page.evaluate(()=>threadState.toasts)).join('\n'),/before leaving this thread/);
+    assert.match((await page.evaluate(()=>threadState.said)).join('\n'),/before leaving this thread/);
     assert.equal(await page.evaluate(()=>controller.pairedCanLeave()),false);
     await page.evaluate(()=>{threadState.allow=true});
     await page.click('.gchat-takeover-back');
@@ -247,4 +249,72 @@ test('a report opens the thread of the Task it belongs to', {skip: !available}, 
     assert.equal(await page.locator('.rw-open-thread').isVisible(),false);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
+});
+
+test('a read-only view and the main chat replace a thread, unless it cannot be left, and the composer works again', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    const composer = page.locator('[data-global-chat="agent-1"] .gchat-composer textarea');
+    const open = () => page.evaluate(() => controller.openSession({id: 'session-9', title: 'Draft review'}));
+    await page.evaluate(() => openThread('pricing'));
+    await page.evaluate(() => { thread.allowLeave = false; });
+    assert.equal(await open(), false);
+    assert.equal(await page.evaluate(() => controller.showMainChat()), false);
+    assert.equal((await takeover(page)).body, 'pricing body');
+    await page.evaluate(() => { thread.allowLeave = true; });
+    assert.equal(await open(), true);
+    assert.deepEqual(await takeover(page), {kind: 'session', title: 'Draft review', body: '', chat: true});
+    assert.equal(await page.evaluate(() => thread.disposed), 1);
+    await page.click('.gchat-takeover-back');
+    assert.equal(await page.locator('.gchat-takeover').count(), 0);
+    await page.waitForFunction(() => !document.querySelector('[data-global-chat="agent-1"] textarea').disabled);
+    // The same from a thread straight back to the main chat, as the page does for Ordubashy's Chat.
+    await page.evaluate(() => openThread('second'));
+    assert.equal(await page.evaluate(() => controller.showMainChat()), true);
+    assert.deepEqual(await takeover(page), {kind: null, title: '', body: '', chat: true});
+    assert.equal(await composer.isDisabled(), false);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('the Watcher’s view shows one run at a time and offers "Turn on" only while it is off', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => {
+      window.watcher = {id: 'w1', can_turn_on: false};
+      window.run = {conversation: 'run-1', text: 'First run'};
+      window.sources = []; window.posts = [];
+      window.EventSource = class extends EventTarget { static CLOSED = 2; constructor() { super(); sources.push(this); } close() {} };
+      const read = window.api, write = window.post;
+      window.api = async url => {
+        if (url === '/root/sessions?state=active') return {sessions: [], watcher: {...watcher}};
+        if (!url.startsWith('/root/agents/w1/chat?')) return read(url);
+        const conversation = {provider: 'claude', conversation_id: run.conversation, binding_id: run.conversation};
+        return {session: {state: 'closed', can_send: false}, conversation, cursor: 1, inputs: [],
+          entries: [{id: run.conversation, position: 1, speaker: 'agent', text: run.text, completion_sequence: 1}]};
+      };
+      window.post = async (url, body) => {
+        if (!url.endsWith('/turn-on')) return write(url, body);
+        posts.push(url); watcher.can_turn_on = false; return {};
+      };
+      controller.openSession({id: 'w1', title: 'Watcher', watcher: true});
+    });
+    const view = page.locator('.gchat-takeover');
+    const changed = cursor => page.evaluate(cursor => sources.at(-1).dispatchEvent(
+      new MessageEvent('chat', {data: JSON.stringify({cursor, kind: 'changed', data: {}})})), cursor);
+    await view.locator('.gchat-msg', {hasText: 'First run'}).waitFor();
+    assert.equal(await view.locator('.gchat-composer').isVisible(), false);
+    assert.equal(await view.locator('.gchat-turn-on').isVisible(), false);
+    // The next run is a new conversation: it takes the view over instead of following the last one.
+    await page.evaluate(() => { run = {conversation: 'run-2', text: 'Second run'}; watcher.can_turn_on = true; });
+    await changed(2);
+    await view.locator('.gchat-msg', {hasText: 'Second run'}).waitFor();
+    assert.equal(await view.locator('.gchat-msg', {hasText: 'First run'}).count(), 0);
+    await view.locator('.gchat-turn-on button').click();
+    await view.locator('.gchat-turn-on').waitFor({state: 'hidden'});
+    assert.deepEqual(await page.evaluate(() => posts), ['/root/agents/w1/chat/turn-on']);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
 });

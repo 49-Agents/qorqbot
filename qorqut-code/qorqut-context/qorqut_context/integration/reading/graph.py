@@ -1,18 +1,11 @@
-"""Bounded, JSON-plain views of one immutable published ``Snapshot``.
-
-Everything here is a pure function of the pinned snapshot: nothing reads a draft, the engine runtime, the working
-tree or another revision, and no view depends on who is asking. Lists in compact views are cut at fixed bounds and
-the cut is reported (``truncated`` / ``*_truncated`` / ``has_more``), never silent. Native node, edge, note and source
-IDs are the engine's five-character IDs; ``ref`` is ``<kind>:<id>``. Notes are separate records that may link nodes and
-edges: they are never vertices, adjacency, totals or expansion, and a note without subjects is an ordinary note."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import cached_property, partial
+from itertools import islice
 import json
-import threading
 
-from qorqut_context.schema import ContextError, record_path
+from qorqut_context.schema import links_to, pick, record_path
 
 SUMMARY_CHARS = 600
 ENDPOINT_SUMMARY_CHARS = 200
@@ -22,412 +15,274 @@ ATTRIBUTE_CHARS = 200
 EXCERPT_CHARS = 300
 HOME_RELATIONSHIPS = 5
 OBJECT_RELATIONSHIPS = 25
-OBJECT_SUBJECTS = 50
-SUPPORT_ITEMS = 50
-SUPPORTS_ITEMS = 50
+LINKED_ITEMS = 50  # subjects of a note, support of a record, records a source supports
 CHANGE_ITEMS = 25
-OVERVIEW_NODE_NAME_CHARS = 120
-OVERVIEW_EDGE_NAME_CHARS = 80
+NAME_CHARS = 120
+EDGE_NAME_CHARS = 80
+TITLE_CHARS = 100
 KINDS = ("node", "edge", "note", "source")
+_ENDS = ("from", "to")
 
 
-def ref(kind, object_id) -> str:
-    return f"{kind}:{object_id}"
+def head(kind, object_id):
+    return {"kind": kind, "id": object_id, "ref": f"{kind}:{object_id}"}
 
 
-def clip(text, limit):
-    """``(text, truncated)`` with the text cut to at most ``limit`` characters."""
-    return (text, False) if len(text) <= limit else (text[:limit], True)
-
-
-def compact_attributes(attributes):
-    """``(attributes, truncated)`` bounded by name count, members per name and characters per text member."""
-    result, truncated = {}, False
-    for index, (name, members) in enumerate(attributes.items()):
-        if index >= ATTRIBUTE_NAMES:
-            return result, True
-        kept = []
-        for member in members[:ATTRIBUTE_MEMBERS]:
-            if isinstance(member, str):
-                member, cut = clip(member, ATTRIBUTE_CHARS)
-                truncated = truncated or cut
-            kept.append(member)
-        truncated = truncated or len(members) > ATTRIBUTE_MEMBERS
-        result[name] = kept
-    return result, truncated
-
-
-def first_label(attributes, names, limit) -> str:
-    """The first non-empty first member of the named attributes, as text cut to ``limit`` characters, else ``''``."""
+def label(attributes, names, limit):
+    """The first member of the first named attribute that has a non-empty one."""
     for name in names:
-        members = attributes.get(name) or ()
-        if members:
-            value = members[0] if isinstance(members[0], str) else json.dumps(members[0])
-            if value:
-                return clip(value, limit)[0]
+        member = next(iter(attributes.get(name) or ()), "")
+        text = member if isinstance(member, str) else json.dumps(member)
+        if text:
+            return text[:limit]
     return ""
 
 
-def source_summary(event) -> dict:
+def _brief(kind, object_id, record, **state):
+    summary = record["summary"] if record else None
+    return {**head(kind, object_id), **state, "summary": summary and summary[:ENDPOINT_SUMMARY_CHARS],
+            "truncated": len(summary or "") > ENDPOINT_SUMMARY_CHARS}
+
+
+def _compact(kind, record):
+    summary = record["summary"][:SUMMARY_CHARS]
+    attributes = {
+        name: [member[:ATTRIBUTE_CHARS] if isinstance(member, str) else member for member in members[:ATTRIBUTE_MEMBERS]]
+        for name, members in islice(record["attributes"].items(), ATTRIBUTE_NAMES)}
+    return {**head(kind, record["id"]), "summary": summary, "attributes": attributes,
+            "truncated": (summary, attributes) != (record["summary"], record["attributes"])}
+
+
+def _whole(kind, record):
+    return {**head(kind, record["id"]), **(
+        {"text": record["text"]} if kind == "note" else
+        {"summary": record["summary"], "attributes": {name: list(values) for name, values in record["attributes"].items()}})}
+
+
+def _stored(kind, content):
+    """A record as one commit held it, or None where it did not."""
+    if content is None:
+        return None
+    record = json.loads(content)
+    links = {"objects": [head(link["kind"], link["id"]) for link in record["objects"]]} if kind == "note" else {}
+    return {**_whole(kind, record), **links, **pick(record, "from_id", "to_id")}
+
+
+def _listed(items, render):
+    shown = [render(item) for item in items[:LINKED_ITEMS]]
+    return {"count": len(items), "items": [item for item in shown if item], "truncated": len(items) > LINKED_ITEMS}
+
+
+def _source(event):
     source = event["source"]
-    return {"id": source["id"], "ref": ref("source", source["id"]), "title": source["title"],
-            "source_kind": source["kind"], "origin": source["origin"], "origin_ref": source.get("origin_ref"),
-            "created_at": source.get("created_at")}
-
-
-def read_blobs(git, specs):
-    """``{spec: bytes | None}`` for ``<revision>:<path>`` specs in one ``git cat-file --batch`` call."""
-    if not specs:
-        return {}
-    output = git.run("cat-file", "--batch", data=("\n".join(specs) + "\n").encode("utf-8"))
-    result, offset = {}, 0
-    for spec in specs:
-        end = output.index(b"\n", offset)
-        header = output[offset:end].split()
-        if header[-1:] == [b"missing"]:
-            result[spec], offset = None, end + 1
-            continue
-        if len(header) != 3 or header[1] != b"blob":
-            raise ContextError("Expected a Git blob")
-        start, size = end + 1, int(header[2])
-        result[spec], offset = output[start:start + size], start + size + 1
-    return result
+    return {"id": source["id"], "ref": f"source:{source['id']}", "title": source["title"], "source_kind": source["kind"],
+            "origin": source["origin"], "origin_ref": source.get("origin_ref"), "created_at": source.get("created_at")}
 
 
 class PublishedGraph:
-    """The views of one snapshot, with its derived indexes built once on first use."""
+    """The JSON views of one snapshot; whatever a compact view cuts off, it reports."""
 
     def __init__(self, snapshot):
-        self.snapshot = snapshot
-        self.revision = snapshot.revision
-        self._lock = threading.Lock()
-        self._adjacency = None
-        self._home_order = None
-        self._times = None
-        self._supports = None
+        self.snapshot, self.revision = snapshot, snapshot.revision
 
-    # ---- derived indexes
-
-    def _derived(self):
-        with self._lock:
-            if self._adjacency is None:
-                adjacency = {node_id: [] for node_id in self.snapshot.nodes}
-                for edge_id, edge in sorted(self.snapshot.edges.items()):
-                    for end in {edge["from_id"], edge["to_id"]}:
-                        adjacency.setdefault(end, []).append(edge_id)
-                self._adjacency = adjacency
-                self._home_order = sorted(self.snapshot.nodes, key=lambda node_id: (-len(adjacency[node_id]), node_id))
-        return self._adjacency
+    @cached_property
+    def _adjacency(self):
+        adjacency = {}
+        for edge_id, edge in sorted(self.snapshot.edges.items()):
+            for node_id in {edge["from_id"], edge["to_id"]}:
+                adjacency.setdefault(node_id, []).append(edge_id)
+        return adjacency
 
     def adjacency(self, node_id):
-        return self._derived().get(node_id, [])
+        """The IDs of the edges at a node, sorted."""
+        return self._adjacency.get(node_id, [])
 
-    def home_order(self):
-        self._derived()
-        return self._home_order
+    @cached_property
+    def order(self):
+        """Every node ID, the most connected first."""
+        return sorted(self.snapshot.nodes, key=lambda node_id: (-len(self.adjacency(node_id)), node_id))
 
-    def recorded_at(self, commit):
-        """The publication time of a published commit, from one ``git log`` over the pinned history."""
-        with self._lock:
-            if self._times is None:
-                output = self.snapshot.git.run("log", "--format=%H %ct", "--end-of-options", self.revision).decode()
-                self._times = {line.split()[0]: int(line.split()[1]) for line in output.splitlines() if line.strip()}
-        try:
-            seconds = self._times[commit]
-        except KeyError:
-            raise ContextError("Commit is not in the published history") from None
-        return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+    @cached_property
+    def _times(self):
+        rows = self.snapshot.git.run("log", "--format=%H %ct", "--end-of-options", self.revision).decode().split()
+        return {commit: datetime.fromtimestamp(int(seconds), timezone.utc).isoformat().replace("+00:00", "Z")
+                for commit, seconds in zip(rows[::2], rows[1::2])}
 
-    def supports_of(self, source_id):
-        """Current nodes, edges and notes whose present support cites an event of this source, sorted by kind and ID."""
-        with self._lock:
-            if self._supports is None:
-                index = {}
-                snapshot = self.snapshot
-                for (kind, object_id), commits in snapshot.support.items():
-                    if object_id not in snapshot.records(kind):
-                        continue
-                    for commit in commits:
-                        event = snapshot.by_commit.get(commit)
-                        if event is not None:
-                            index.setdefault(event["source"]["id"], set()).add((kind, object_id))
-                self._supports = {key: sorted(value) for key, value in index.items()}
-        return self._supports.get(source_id, [])
+    @cached_property
+    def _supported(self):
+        """The ``(kind, id)`` of the current records that an event of each source supports."""
+        supported, snapshot = {}, self.snapshot
+        for (kind, object_id), commits in sorted(snapshot.support.items()):
+            if object_id in snapshot.records(kind):
+                for source_id in {snapshot.by_commit[commit]["source"]["id"] for commit in commits
+                                  if commit in snapshot.by_commit}:
+                    supported.setdefault(source_id, []).append((kind, object_id))
+        return supported
 
-    # ---- totals and lookup
+    def totals(self):
+        return {"nodes": len(self.snapshot.nodes), "edges": len(self.snapshot.edges),
+                "sources": sum(event["operation"] != "remove" for event in self.snapshot.sources.values()),
+                "events": len(self.snapshot.events)}
 
-    def current_sources(self):
-        return {source_id: event for source_id, event in self.snapshot.sources.items() if event["operation"] != "remove"}
-
-    def totals(self) -> dict:
-        snapshot = self.snapshot
-        return {"nodes": len(snapshot.nodes), "edges": len(snapshot.edges),
-                "sources": len(self.current_sources()), "events": len(snapshot.events)}
-
-    def locate(self, value):
-        """``(kind, id)`` for ``node:ID``, ``edge:ID``, ``note:ID``, ``source:ID`` or a bare ID, or ``None`` when absent here.
-
-        Engine IDs are unique across nodes, edges, notes, sources and events, so a bare ID is unambiguous."""
-        snapshot = self.snapshot
-        if not isinstance(value, str):
-            return None
-        kind, separator, object_id = value.partition(":")
-        if not separator:
-            kind, object_id = None, value
-        elif kind not in KINDS:
-            return None
-        for candidate, present in (("node", snapshot.nodes), ("edge", snapshot.edges), ("note", snapshot.notes),
-                                   ("source", snapshot.sources)):
-            if kind in (None, candidate) and object_id in present:
+    def locate(self, kind, object_id):
+        """``(kind, id)`` of a published object, which its ID alone names too, or None."""
+        for candidate in KINDS:
+            if kind in (None, candidate) and object_id in getattr(self.snapshot, candidate + "s"):
                 return candidate, object_id
         return None
 
-    # ---- compact views
+    def owner(self):
+        """The reference, summary and attributes of the owner's personal record, or None."""
+        owner = self.snapshot.personal_context_node
+        return pick(self.record("node", owner), "ref", "summary", "attributes") if owner else None
 
-    def endpoint(self, node_id) -> dict:
-        node = self.snapshot.nodes.get(node_id)
-        summary, truncated = clip(node["summary"], ENDPOINT_SUMMARY_CHARS) if node else (None, False)
-        return {"kind": "node", "id": node_id, "ref": ref("node", node_id), "summary": summary, "truncated": truncated}
+    # Compact views
 
-    def entity(self, kind, object_id) -> dict:
-        """The compact view of a node, edge, note or source."""
-        snapshot = self.snapshot
-        if kind == "note":
-            return self.note_entity(object_id)
-        if kind == "source":
-            event = snapshot.sources[object_id]
-            summary = source_summary(event)
-            body = snapshot.files.get(event["source"]["path"]) if event["operation"] != "remove" else None
-            text, truncated = clip(body.decode("utf-8", errors="replace"), EXCERPT_CHARS) if body is not None else (None, False)
-            return {"kind": "source", **summary, "input_mode": event["input_mode"],
-                    "withdrawn": event["operation"] == "remove", "excerpt": text, "truncated": truncated}
+    def entity(self, kind, object_id):
         if kind == "edge":
             return self.relationship(object_id)
-        record = snapshot.nodes[object_id]
-        summary, cut_summary = clip(record["summary"], SUMMARY_CHARS)
-        attributes, cut_attributes = compact_attributes(record["attributes"])
-        return {"kind": "node", "id": object_id, "ref": ref("node", object_id), "summary": summary,
-                "attributes": attributes, "truncated": cut_summary or cut_attributes}
+        if kind == "node":
+            return _compact(kind, self.snapshot.nodes[object_id])
+        if kind == "note":
+            note = self.snapshot.notes[object_id]
+            return {**head(kind, object_id), "text": note["text"][:SUMMARY_CHARS],
+                    "truncated": len(note["text"]) > SUMMARY_CHARS, "subject_count": len(note["objects"])}
+        view, text = self.source(object_id), self.source_text(object_id)
+        del view["operation"]
+        return {**view, "excerpt": text and text[:EXCERPT_CHARS], "truncated": len(text or "") > EXCERPT_CHARS}
 
-    def note_entity(self, note_id) -> dict:
-        note = self.snapshot.notes[note_id]
-        text, truncated = clip(note["text"], SUMMARY_CHARS)
-        return {"kind": "note", "id": note_id, "ref": ref("note", note_id), "text": text, "truncated": truncated,
-                "subject_count": len(note["objects"])}
+    def _with_ends(self, view, edge):
+        nodes = self.snapshot.nodes
+        return {**view, **{end: _brief("node", edge[end + "_id"], nodes.get(edge[end + "_id"])) for end in _ENDS}}
 
-    def relationship(self, edge_id, focus=None, depth=None) -> dict:
+    def relationship(self, edge_id, focus=None, **extra):
+        """``focus`` is the node that the direction of the edge is told from."""
         edge = self.snapshot.edges[edge_id]
-        summary, cut_summary = clip(edge["summary"], SUMMARY_CHARS)
-        attributes, cut_attributes = compact_attributes(edge["attributes"])
-        view = {"kind": "edge", "id": edge_id, "ref": ref("edge", edge_id), "summary": summary,
-                "attributes": attributes, "truncated": cut_summary or cut_attributes,
-                "from": self.endpoint(edge["from_id"]), "to": self.endpoint(edge["to_id"])}
         if focus is not None:
-            view["direction"] = ("self" if edge["from_id"] == edge["to_id"]
-                                 else "out" if edge["from_id"] == focus else "in")
-        if depth is not None:
-            view["depth"] = depth
-        return view
+            extra = {"direction": "self" if edge["from_id"] == edge["to_id"] else "out" if edge["from_id"] == focus else "in",
+                     **extra}
+        return {**self._with_ends(_compact("edge", edge), edge), **extra}
 
-    def home_node(self, node_id) -> dict:
+    def relationships(self, node_id, limit):
         incident = self.adjacency(node_id)
-        view = self.entity("node", node_id)
-        view["relationship_count"] = len(incident)
-        view["relationships"] = [self.relationship(edge_id, focus=node_id) for edge_id in incident[:HOME_RELATIONSHIPS]]
-        view["relationships_truncated"] = len(incident) > HOME_RELATIONSHIPS
-        return view
+        return {"relationship_count": len(incident),
+                "relationships": [self.relationship(edge_id, node_id) for edge_id in incident[:limit]],
+                "relationships_truncated": len(incident) > limit}
 
-    # ---- whole-graph overview (owner graph view)
+    def home_node(self, node_id):
+        return {**self.entity("node", node_id), **self.relationships(node_id, HOME_RELATIONSHIPS)}
 
-    def overview_node(self, node_id) -> dict:
+    def overview_node(self, node_id):
         attributes = self.snapshot.nodes[node_id]["attributes"]
-        return {"id": node_id, "name": first_label(attributes, ("name",), OVERVIEW_NODE_NAME_CHARS),
-                "type": first_label(attributes, ("basic_entity_type",), OVERVIEW_NODE_NAME_CHARS),
-                "degree": len(self.adjacency(node_id))}
+        return {"id": node_id, "name": label(attributes, ("name",), NAME_CHARS),
+                "type": label(attributes, ("basic_entity_type",), NAME_CHARS), "degree": len(self.adjacency(node_id))}
 
-    def overview_edge(self, edge_id) -> dict:
-        edge = self.snapshot.edges[edge_id]
-        return {"id": edge_id, "from": edge["from_id"], "to": edge["to_id"],
-                "name": first_label(edge["attributes"], ("name", "tags"), OVERVIEW_EDGE_NAME_CHARS),
-                "tag": first_label(edge["attributes"], ("tags",), OVERVIEW_EDGE_NAME_CHARS)}
+    def overview_edge(self, edge):
+        return {"id": edge["id"], "from": edge["from_id"], "to": edge["to_id"],
+                "name": label(edge["attributes"], ("name", "tags"), EDGE_NAME_CHARS),
+                "tag": label(edge["attributes"], ("tags",), EDGE_NAME_CHARS)}
 
-    # ---- full records and evidence
+    def titled(self, first):
+        """``(place, text)`` of every record with a title, for ``near_spellings``; those of the ``first`` kind lead."""
+        rows = [("node", key, label(node["attributes"], ("name",), TITLE_CHARS) or node["summary"], " ".join(
+            [node["summary"], *(str(value) for values in node["attributes"].values() for value in values)]))
+            for key, node in self.snapshot.nodes.items()]
+        rows += [("note", key, note["text"], note["text"]) for key, note in self.snapshot.notes.items()]
+        rows += [("source", key, event["source"]["title"], event["source"]["title"])
+                 for key, event in self.snapshot.sources.items() if event["operation"] != "remove"]
+        for kind, key, title, text in sorted(rows, key=lambda row: row[0] != first):
+            yield {"ref": f"{kind}:{key}", "title": title[:TITLE_CHARS]}, text
 
-    def record(self, kind, object_id) -> dict:
-        """The full current node, edge or note record (no bounds, no truncation flag)."""
-        stored = self.snapshot.records(kind)[object_id]
-        if kind == "note":
-            return {"kind": "note", "id": object_id, "ref": ref("note", object_id), "text": stored["text"]}
-        view = {"kind": kind, "id": object_id, "ref": ref(kind, object_id), "summary": stored["summary"],
-                "attributes": {name: list(members) for name, members in stored["attributes"].items()}}
-        if kind == "edge":
-            view["from"], view["to"] = self.endpoint(stored["from_id"]), self.endpoint(stored["to_id"])
-        return view
+    # Full records and their evidence
 
-    def evidence(self, commit) -> dict | None:
-        event = self.snapshot.by_commit.get(commit)
-        if event is None:
-            return None
-        return {"commit": commit, "event_id": event["id"], "recorded_at": self.recorded_at(commit),
-                "input_mode": event["input_mode"], "source": source_summary(event)}
+    def record(self, kind, object_id):
+        record = self.snapshot.records(kind)[object_id]
+        view = _whole(kind, record)
+        return self._with_ends(view, record) if kind == "edge" else view
 
-    def support(self, kind, object_id) -> dict:
-        commits = self.snapshot.support.get((kind, object_id), [])
-        items = [item for item in (self.evidence(commit) for commit in commits[:SUPPORT_ITEMS]) if item is not None]
-        return {"count": len(commits), "items": items, "truncated": len(commits) > SUPPORT_ITEMS}
-
-    def subjects(self, note_id) -> dict:
-        """The records a note links, in the note's own order, each labeled ``current`` or ``removed`` (still linked
-        after the record left the graph; such a link names history and no longer opens as an object)."""
-        links = self.snapshot.notes[note_id]["objects"]
-        items = []
-        for link in links[:OBJECT_SUBJECTS]:
-            current = self.snapshot.records(link["kind"]).get(link["id"])
-            summary, truncated = clip(current["summary"], ENDPOINT_SUMMARY_CHARS) if current else (None, False)
-            items.append({"kind": link["kind"], "id": link["id"], "ref": ref(link["kind"], link["id"]),
-                          "status": "current" if current else "removed", "summary": summary, "truncated": truncated})
-        return {"count": len(links), "items": items, "truncated": len(links) > OBJECT_SUBJECTS}
-
-    def supports(self, source_id) -> dict:
-        objects = self.supports_of(source_id)
-        return {"count": len(objects),
-                "items": [self.entity(kind, object_id) for kind, object_id in objects[:SUPPORTS_ITEMS]],
-                "truncated": len(objects) > SUPPORTS_ITEMS}
-
-    def source_object(self, source_id) -> dict:
+    def source(self, source_id):
         event = self.snapshot.sources[source_id]
-        return {"kind": "source", **source_summary(event), "input_mode": event["input_mode"],
-                "operation": event["operation"], "withdrawn": event["operation"] == "remove"}
+        return {"kind": "source", **_source(event), **pick(event, "input_mode", "operation"), "withdrawn": event["operation"] == "remove"}
 
-    def source_content(self, source_id, offset, limit) -> dict | None:
-        """One page of the committed source text, or ``None`` after the source was withdrawn."""
+    def source_text(self, source_id):
+        """The committed text, or None once the source is withdrawn."""
         event = self.snapshot.sources[source_id]
-        body = self.snapshot.files.get(event["source"]["path"]) if event["operation"] != "remove" else None
-        if body is None:
-            return None
-        text = body.decode("utf-8", errors="replace")
-        selected = text[offset:offset + limit]
-        more = offset + len(selected) < len(text)
-        return {"text": selected, "offset": offset, "limit": limit, "total_characters": len(text),
-                "has_more": more, "next_offset": offset + len(selected) if more else None}
+        content = None if event["operation"] == "remove" else self.snapshot.files.get(event["source"]["path"])
+        return None if content is None else content.decode(errors="replace")
 
-    # ---- history
+    def support(self, kind, object_id):
+        def evidence(commit):
+            event = self.snapshot.by_commit.get(commit)
+            return event and {"commit": commit, **self._heading(event), "source": _source(event)}
+        return _listed(self.snapshot.support.get((kind, object_id), []), evidence)
 
-    def object_events(self, kind, object_id):
-        """Events that changed this node, edge or note, newest first, as ``(event, change)`` pairs."""
-        found = [(event, change) for event in self.snapshot.events.values() for change in event["changes"]
-                 if change["kind"] == kind and change["id"] == object_id]
-        found.reverse()
-        return found
+    def subjects(self, note_id):
+        def subject(link):
+            record = self.snapshot.records(link["kind"]).get(link["id"])
+            return _brief(link["kind"], link["id"], record, status="current" if record else "removed")
+        return _listed(self.snapshot.notes[note_id]["objects"], subject)
 
-    def source_events(self, source_id):
-        found = [event for event in self.snapshot.events.values() if event["source"]["id"] == source_id]
-        found.reverse()
-        return found
+    def supports(self, source_id):
+        return _listed(self._supported.get(source_id, []), lambda located: self.entity(*located))
 
-    def history_entries(self, kind, object_id, pairs) -> list[dict]:
-        """Entries for one page of a node's, edge's or note's changes, with the record before and after each."""
-        snapshot = self.snapshot
-        path = record_path(kind, object_id)
-        commits = [snapshot.event_commits[event["id"]] for event, _ in pairs]
-        blobs = read_blobs(snapshot.git, [f"{event['base_revision']}:{path}" for event, _ in pairs]
-                           + [f"{commit}:{path}" for commit in commits])
-        entries = []
-        for (event, change), commit in zip(pairs, commits):
-            before, after = blobs[f"{event['base_revision']}:{path}"], blobs[f"{commit}:{path}"]
-            entries.append({
-                "event_id": event["id"], "commit": commit, "recorded_at": self.recorded_at(commit),
-                "input_mode": event["input_mode"], "operation": change["operation"],
-                "explanation": change["explanation"],
-                "citations": snapshot.resolve_refs(change["citations"], commit),
-                "support_after": snapshot.resolve_refs(change["support_after"], commit),
-                "developments": [{**item, "citations": snapshot.resolve_refs(item["citations"], commit)}
-                                 for item in change["developments"]],
-                "source": source_summary(event),
-                "before": self._stored(before, kind, object_id), "after": self._stored(after, kind, object_id)})
-        return entries
+    # Events
 
-    @staticmethod
-    def _stored(content, kind, object_id):
-        if content is None:
-            return None
-        stored = json.loads(content)
-        if kind == "note":
-            return {"kind": "note", "id": object_id, "ref": ref("note", object_id), "text": stored["text"],
-                    "objects": [{"kind": link["kind"], "id": link["id"], "ref": ref(link["kind"], link["id"])}
-                                for link in stored["objects"]]}
-        view = {"kind": kind, "id": object_id, "ref": ref(kind, object_id), "summary": stored["summary"],
-                "attributes": stored["attributes"]}
-        if kind == "edge":
-            view["from_id"], view["to_id"] = stored["from_id"], stored["to_id"]
-        return view
+    def events(self, kind=None, object_id=None):
+        """The published events, newest first: all of them, or those of a source or that changed a record."""
+        return [event for event in reversed(self.snapshot.events.values())
+                if kind is None or (event["source"]["id"] == object_id if kind == "source"
+                                    else links_to(event["changes"], kind, object_id))]
 
-    def source_history_entries(self, events) -> list[dict]:
+    def _heading(self, event):
+        commit = self.snapshot.event_commits[event["id"]]
+        return {"event_id": event["id"], "commit": commit, "recorded_at": self._times[commit],
+                "input_mode": event["input_mode"]}
+
+    def history(self, kind, object_id, events):
+        """What each of the events did to the object, with the record before and after it."""
+        if kind == "source":
+            return [{**self._heading(event), "operation": event["operation"], "change_count": len(event["changes"])}
+                    for event in events]
+        path, commits = record_path(kind, object_id), self.snapshot.event_commits
+        stored = self.snapshot.git.at((revision, path) for event in events
+                                      for revision in (event["base_revision"], commits[event["id"]]))
         entries = []
         for event in events:
-            commit = self.snapshot.event_commits[event["id"]]
-            entries.append({"event_id": event["id"], "commit": commit, "recorded_at": self.recorded_at(commit),
-                            "input_mode": event["input_mode"], "operation": event["operation"],
-                            "change_count": len(event["changes"])})
+            commit = commits[event["id"]]
+            resolved = partial(self.snapshot.resolve_refs, commit=commit)
+            change = next(change for change in event["changes"] if (change["kind"], change["id"]) == (kind, object_id))
+            entries.append({
+                **self._heading(event), **pick(change, "operation", "explanation"),
+                "citations": resolved(change["citations"]), "support_after": resolved(change["support_after"]),
+                "developments": [{**item, "citations": resolved(item["citations"])} for item in change["developments"]],
+                "source": _source(event), "before": _stored(kind, stored[event["base_revision"], path]),
+                "after": _stored(kind, stored[commit, path])})
         return entries
 
-    # ---- the owner change feed
+    def change_event(self, event):
+        heading, changes, action = self._heading(event), event["changes"], event.get("action")
+        return {
+            **heading, **pick(event, "operation", "submitted_by"),
+            "source": {**_source(event), "path": event["source"]["path"]},
+            "changes": [{**head(change["kind"], change["id"]), **pick(change, "operation", "explanation"),
+                         "citations": self.snapshot.resolve_refs(change["citations"], heading["commit"])}
+                        for change in changes[:CHANGE_ITEMS]],
+            "change_count": len(changes), "changes_truncated": len(changes) > CHANGE_ITEMS,
+            "handoff_disposition": event.get("handoff_note", {}).get("disposition"),
+            "action": action and {"action_ref": action["action_ref"], "revision_ref": action.get("revision_ref"),
+                                  "tags": [dict(tag) for tag in action["tags"]]}}
 
-    def events_newest_first(self, ref_filter=None):
-        events = list(self.snapshot.events.values())
-        events.reverse()
-        if ref_filter is None:
-            return events
-        kind, object_id = ref_filter
-        if kind == "source":
-            return [event for event in events if event["source"]["id"] == object_id]
-        return [event for event in events
-                if any(change["kind"] == kind and change["id"] == object_id for change in event["changes"])]
-
-    def change_entry(self, event) -> dict:
-        snapshot = self.snapshot
-        commit = snapshot.event_commits[event["id"]]
-        shown = event["changes"][:CHANGE_ITEMS]
-        entry = {
-            "event_id": event["id"], "commit": commit, "recorded_at": self.recorded_at(commit),
-            "input_mode": event["input_mode"], "operation": event["operation"],
-            "submitted_by": event["submitted_by"], "source": {**source_summary(event), "path": event["source"]["path"]},
-            "changes": [{"kind": change["kind"], "id": change["id"], "ref": ref(change["kind"], change["id"]),
-                         "operation": change["operation"], "explanation": change["explanation"],
-                         "citations": snapshot.resolve_refs(change["citations"], commit)} for change in shown],
-            "change_count": len(event["changes"]), "changes_truncated": len(event["changes"]) > CHANGE_ITEMS,
-            "handoff_disposition": event.get("handoff_note", {}).get("disposition"), "action": None}
-        if "action" in event:
-            action = event["action"]
-            entry["action"] = {"action_ref": action["action_ref"], "revision_ref": action.get("revision_ref"),
-                               "tags": [dict(tag) for tag in action["tags"]]}
-        return entry
-
-    # ---- expansion
-
-    def expansion(self, origin, depth, direction) -> list[tuple[str, int, str]]:
-        """``(edge_id, depth, via)`` around a node: nearest first, then by edge ID; each edge appears once.
-
-        ``via`` is the nearer endpoint the edge was reached from, which the relationship's direction is relative to."""
-        edges = self.snapshot.edges
-        visited, frontier, seen, result = {origin}, [origin], set(), []
+    def expansion(self, origin, depth, direction):
+        """``(edge id, depth, via)`` of the edges around a node, the nearest first; ``via`` is the nearer end."""
+        edges, reached, visited, frontier = self.snapshot.edges, {}, {origin}, {origin}
+        ends = [end for way, end in (("out", "from_id"), ("in", "to_id")) if direction in (way, "both")]
         for level in range(1, depth + 1):
-            found, following = {}, set()
+            found = {}
             for node_id in sorted(frontier):
                 for edge_id in self.adjacency(node_id):
-                    if edge_id in seen or edge_id in found:
-                        continue
-                    edge = edges[edge_id]
-                    outgoing, incoming = edge["from_id"] == node_id, edge["to_id"] == node_id
-                    if not ((direction in ("out", "both") and outgoing) or (direction in ("in", "both") and incoming)):
-                        continue
-                    found[edge_id] = node_id
-                    other = edge["to_id"] if outgoing else edge["from_id"]
-                    if other not in visited:
-                        following.add(other)
-            for edge_id in sorted(found):
-                seen.add(edge_id)
-                result.append((edge_id, level, found[edge_id]))
-            visited |= following
-            frontier = sorted(following)
-        return result
+                    if edge_id not in reached and node_id in [edges[edge_id][end] for end in ends]:
+                        found.setdefault(edge_id, node_id)
+            reached.update((edge_id, (edge_id, level, found[edge_id])) for edge_id in sorted(found))
+            frontier = {edges[edge_id][end] for edge_id in found for end in ("from_id", "to_id")} - visited
+            visited |= frontier
+        return list(reached.values())

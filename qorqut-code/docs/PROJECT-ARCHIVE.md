@@ -23,7 +23,7 @@ Global agents are untouched.
 Archived projects disappear from the active workspace menu, normal project
 discovery, personal project task aggregate and attention overview. Agents
 cannot bootstrap into or invoke project operations on them, and their
-project routines are skipped. They do not surface as active work. Existing conversations may retain references to them;
+project script schedules (routines) are paused with the reason "Its project is archived" and can be resumed if the project comes back. They do not surface as active work. Existing conversations may retain references to them;
 the current agent context explicitly identifies the active directory as authority.
 
 SQLite retains project records and profiles. Folders
@@ -33,12 +33,12 @@ external-service shutdown or an OS process sandbox.
 
 ## Restore
 
-The dashboard lists restorable projects with the owner-only read
+Settings > Projects lists restorable projects with the owner-only read
 `GET /api/root/projects/archived` (`project_archived_list`): `{items:
 [{project_id, slug, name, revision, archived_at}]}`, newest archival first,
 limited to projects the installation owner still owns.
 
-The installation owner restores from Global with `POST /api/root/project-restore`
+The installation owner restores there with `POST /api/root/project-restore`
 (`project_id`, `expected_revision`, `idempotency_key`), which runs the owner-only
 `project_restore` operation without a Signoff. Restore returns the
 project's resources to the active project menu. No agent is created or prepared,

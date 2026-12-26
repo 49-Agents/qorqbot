@@ -1,6 +1,6 @@
 schema_version: 1
 id: learning-applier
-version: 1.31.0
+version: 1.51.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/learning-applier/BRIEF.md
@@ -16,10 +16,6 @@ skills:
   path: overseer/overseer-role-skills/native/skills/learning-application/SKILL.md
 - id: action-recording
   path: operations/imported-role-skills/native/skills/action-recording/SKILL.md
-- id: browser-control
-  path: operations/imported-role-skills/native/skills/ordubashy-browser-control/SKILL.md
-- id: reminders
-  path: operations/imported-role-skills/native/skills/reminders/SKILL.md
 - id: personal-record
   path: operations/imported-role-skills/native/skills/personal-record/SKILL.md
 - id: environment
@@ -43,16 +39,11 @@ default_tool_policy:
   context_list: allow
   context_search: allow
   context_get: allow
-  browser_turn: allow
-  notes_list: allow
-  notes_get: allow
-  notes_create: allow
-  notes_update: allow
-  notes_delete: allow
   plans_get: allow
   plans_set: allow
   roles_list: allow
   roles_get: allow
+  preferences_list: allow
   plugins_list: allow
   signoffs_list: allow
   signoffs_get: allow
@@ -87,10 +78,28 @@ default_tool_policy:
   shared_instructions_update: signoff
   roles_publish: signoff
   plugins_publish: signoff
-  reminders_create: allow
-  reminders_get: allow
-  reminders_list: allow
-  reminders_update: allow
-  reminders_snooze: allow
-  reminders_dismiss: allow
-  reminders_cancel: allow
+  browser_turn: deny
+  notes_list: allow
+  notes_get: allow
+  notes_create: allow
+  notes_update: allow
+  notes_register: allow
+  notes_delete: deny
+  notes_move_to_project: deny
+  notes_move_to_project_preview: deny
+  schedules_message_snooze: deny
+  schedules_message_dismiss: deny
+  schedules_pause: deny
+  schedules_remove: deny
+  workflow_run_finish: deny
+  workflow_run_get: deny
+  workflow_run_supply: deny
+  workflow_step_done: deny
+  paper_project_connect: deny
+  paper_project_retry: deny
+  paper_project_status: deny
+  tables_move_to_project: deny
+  tables_move_to_project_preview: deny
+  crm_activity_list: deny
+  schedules_message_set: deny
+  schedules_run_now: deny

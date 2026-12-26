@@ -40,26 +40,8 @@
       "previous_source": "agents/attention_prompt.py"
     },
     {
-      "id": "attention-continue",
-      "path": "messages/attention-continue.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
       "id": "attention-data",
       "path": "messages/attention-data.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-detach",
-      "path": "messages/attention-detach.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "attention prompt",
@@ -74,24 +56,6 @@
       "trigger": "attention prompt",
       "audience": "registered agents; role/runtime conditions retained by the caller",
       "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-focus",
-      "path": "messages/attention-focus.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-focus-transition",
-      "path": "messages/attention-focus-transition.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "agents/attention.py",
-      "audience": "registered agent",
-      "previous_source": "qorqut-code/app/qorqut/agents/attention.py:446"
     },
     {
       "id": "attention-more",
@@ -141,49 +105,9 @@
       "previous_source": "agents/attention_prompt.py"
     },
     {
-      "id": "attention-focus-held",
-      "path": "messages/attention-focus-held.md",
-      "parameters": [
-        "AGE"
-      ],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "the configured coordinator; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-step-returned",
-      "path": "messages/attention-step-returned.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-step-waiting",
-      "path": "messages/attention-step-waiting.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
       "id": "attention-team-available",
       "path": "messages/attention-team-available.md",
       "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "the configured coordinator; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-team-awaiting",
-      "path": "messages/attention-team-awaiting.md",
-      "parameters": [
-        "COUNT"
-      ],
       "status": "conditional",
       "trigger": "attention prompt",
       "audience": "the configured coordinator; role/runtime conditions retained by the caller",
@@ -493,33 +417,6 @@
       "previous_source": "qorqut-code/app/qorqut/bootstrap/mcp_reconnect.py:214"
     },
     {
-      "id": "delegated-worker-continue",
-      "path": "messages/delegated-worker-continue.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "bootstrap/delegated_runtime.py",
-      "audience": "registered agent",
-      "previous_source": "qorqut-code/app/qorqut/bootstrap/delegated_runtime.py:251"
-    },
-    {
-      "id": "delegated-worker-rules",
-      "path": "messages/delegated-worker-rules.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "bootstrap/delegated_runtime.py",
-      "audience": "registered agent",
-      "previous_source": "qorqut-code/app/qorqut/bootstrap/delegated_runtime.py:254"
-    },
-    {
-      "id": "delegated-worker-start",
-      "path": "messages/delegated-worker-start.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "bootstrap/delegated_runtime.py",
-      "audience": "registered agent",
-      "previous_source": "qorqut-code/app/qorqut/bootstrap/delegated_runtime.py:252"
-    },
-    {
       "id": "environment-guidance",
       "path": "messages/environment-guidance.md",
       "parameters": [],
@@ -601,9 +498,31 @@
       "path": "messages/inbox-nudge.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "inbox_nudges/contracts.py",
+      "trigger": "native_chat/nudges.py",
       "audience": "registered agent",
       "previous_source": "qorqut-code/qorqut-operations/qorqut_operations/inbox_nudges/contracts.py:20"
+    },
+    {
+      "id": "inbox-nudge-more",
+      "path": "messages/inbox-nudge-more.md",
+      "parameters": [
+        "COUNT"
+      ],
+      "status": "conditional",
+      "trigger": "native_chat/nudges.py",
+      "audience": "registered agent",
+      "previous_source": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-rows",
+      "path": "messages/inbox-nudge-rows.md",
+      "parameters": [
+        "NOW"
+      ],
+      "status": "conditional",
+      "trigger": "native_chat/nudges.py",
+      "audience": "registered agent",
+      "previous_source": "native_chat/nudges.py"
     },
     {
       "id": "initial-learning-assignment",
@@ -622,6 +541,15 @@
       "trigger": "bootstrap/initialize.py",
       "audience": "registered agent",
       "previous_source": "qorqut-code/app/qorqut/bootstrap/initialize.py:60"
+    },
+    {
+      "id": "initial-watcher-assignment",
+      "path": "messages/initial-watcher-assignment.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "bootstrap/initialize.py",
+      "audience": "registered agent",
+      "previous_source": "new: watcher role (docs/WATCHER.md)"
     },
     {
       "id": "learning-applier-assignment",
@@ -669,46 +597,24 @@
       "previous_source": "qorqut-code/app/qorqut/agents/diagnostics.py:128"
     },
     {
-      "id": "skill-discovery-header-claude-code",
-      "path": "messages/skill-discovery-header-claude-code.md",
+      "id": "skill-discovery-header",
+      "path": "messages/skill-discovery-header.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
+      "audience": "registered agents; every preparation",
       "previous_source": "bootstrap/claude_session.py"
     },
     {
-      "id": "skill-discovery-header-codex",
-      "path": "messages/skill-discovery-header-codex.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
-      "previous_source": "bootstrap/claude_session.py"
-    },
-    {
-      "id": "skill-discovery-line-claude-code",
-      "path": "messages/skill-discovery-line-claude-code.md",
+      "id": "skill-discovery-line",
+      "path": "messages/skill-discovery-line.md",
       "parameters": [
         "NAME",
         "WORK"
       ],
       "status": "conditional",
       "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
-      "previous_source": "bootstrap/claude_session.py"
-    },
-    {
-      "id": "skill-discovery-line-codex",
-      "path": "messages/skill-discovery-line-codex.md",
-      "parameters": [
-        "NAME",
-        "PATH",
-        "WORK"
-      ],
-      "status": "conditional",
-      "trigger": "skill discovery",
-      "audience": "registered agents; every fresh start",
+      "audience": "registered agents; every preparation",
       "previous_source": "bootstrap/claude_session.py"
     },
     {
@@ -761,9 +667,18 @@
       "path": "messages/response-style-reminder.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "successful UserPromptSubmit, including cached configuration",
+      "trigger": "successful UserPromptSubmit, including cached configuration; identified automatic coordinator inputs are skipped",
       "audience": "all registered agents on Claude Code and Codex",
       "previous_source": "bootstrap/claude_session.py"
+    },
+    {
+      "id": "startup-briefing-pointer",
+      "path": "messages/startup-briefing-pointer.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "bootstrap/preparation.py",
+      "audience": "registered agent",
+      "previous_source": "qorqut-code/app/qorqut/bootstrap/preparation.py"
     },
     {
       "id": "startup-denied",
@@ -839,28 +754,6 @@
       "previous_source": "bootstrap/claude_session.py"
     },
     {
-      "id": "task-action-missing",
-      "path": "messages/task-action-missing.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "transport/mcp.py",
-      "audience": "configured Ordubashy",
-      "previous_source": "owner-approved Action recording change"
-    },
-    {
-      "id": "task-action-recorded",
-      "path": "messages/task-action-recorded.md",
-      "parameters": [
-        "ACTION_ID",
-        "PERFORMER",
-        "TEXT"
-      ],
-      "status": "conditional",
-      "trigger": "transport/mcp.py",
-      "audience": "configured Ordubashy",
-      "previous_source": "owner-approved Action recording change"
-    },
-    {
       "id": "tool-validation-recovery",
       "path": "messages/tool-validation-recovery.md",
       "parameters": [
@@ -881,6 +774,15 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
+      "id": "workspace-claude-session",
+      "path": "messages/workspace-claude-session.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared session",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
       "id": "workspace-code-roots",
       "path": "messages/workspace-code-roots.md",
       "parameters": [],
@@ -890,8 +792,8 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
-      "id": "workspace-codex",
-      "path": "messages/workspace-codex.md",
+      "id": "workspace-code-roots-listed",
+      "path": "messages/workspace-code-roots-listed.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "trusted workspace preparation",
@@ -899,12 +801,30 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
-      "id": "workspace-completion",
-      "path": "messages/workspace-completion.md",
+      "id": "workspace-project-index",
+      "path": "messages/workspace-project-index.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "trusted workspace preparation",
       "audience": "prepared native agent",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
+      "id": "workspace-agents",
+      "path": "messages/workspace-agents.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared native agent",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
+      "id": "workspace-agents-session",
+      "path": "messages/workspace-agents-session.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared session",
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
@@ -983,15 +903,6 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
-      "id": "workspace-team-queue",
-      "path": "messages/workspace-team-queue.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "trusted workspace preparation",
-      "audience": "prepared native agent",
-      "previous_source": "bootstrap/preparation.py:build_projection"
-    },
-    {
       "id": "workspace-team-unavailable",
       "path": "messages/workspace-team-unavailable.md",
       "parameters": [],
@@ -1003,15 +914,6 @@
     {
       "id": "workspace-worker-browser",
       "path": "messages/workspace-worker-browser.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "trusted workspace preparation",
-      "audience": "prepared native agent",
-      "previous_source": "bootstrap/preparation.py:build_projection"
-    },
-    {
-      "id": "workspace-worker-delegation",
-      "path": "messages/workspace-worker-delegation.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "trusted workspace preparation",
@@ -1050,7 +952,7 @@
       "path": "messages/operational-intake.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "Ordubashy input hook",
+      "trigger": "owner input to Ordubashy, or a client prompt whose text was omitted",
       "audience": "configured Ordubashy",
       "previous_source": "owner-approved operational workflow"
     },
@@ -1059,7 +961,7 @@
       "path": "messages/context-lookup-reminder.md",
       "parameters": [],
       "status": "conditional",
-      "trigger": "successful UserPromptSubmit when the four Context read tools are available",
+      "trigger": "eligible prompt reminder when the four Context read tools are available",
       "audience": "all registered agents on Claude Code and Codex",
       "previous_source": "owner-approved context retrieval change"
     }

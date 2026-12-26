@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="../../css/chat-view.css">
 <link rel="stylesheet" href="../../css/theme-light.css">
 <style>body{margin:0;padding:16px;width:560px;background:var(--bg)}.ref{margin-bottom:14px}</style>
+<body class="agent-workspace-app">
 <div class="agpad"><div class="tbody"><div class="agfocus agfocus-surface-open" style="height:500px;width:560px;display:flex;flex-direction:column"><section class="agfocus-surface"><div class="agfocus-surface-bar"><button class="agfocus-close" aria-label="Close">× Close</button><span class="agfocus-surface-title">Signoffs</span></div><div class="agfocus-surface-body"><div class="agfocus-expansion-content"></div></div></section></div></div></div>
 <pre id="out" hidden></pre>
 <script src="../../js/safe-links.js"></script>
@@ -53,9 +54,15 @@ const globalAgentProfile = () => null, globalAgentProfiles = [1], identityAvatar
 const taskProjectLabel = () => 'Demo', projectPortraitHtml = () => '';
 </script>
 <script src="../../js/relative-time.js"></script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/chat-view.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
 <script src="../../js/signoffs.js"></script>
-<script src="../../../../extensions/qorqut-fastmail/qorqut_fastmail/assets/fastmail.js"></script>
+<script src="../../../extensions/fastmail/code/qorqut_fastmail/assets/fastmail.js"></script>
 <script>
 const embeddedAgentPane=true;
 let leave, dispose;
@@ -70,7 +77,7 @@ window.focusExpansion={async open({title,mount}){
   currentSession=session;dispose=mount(host,session);return session;
 }};
 document.querySelector('.agfocus-close').onclick=()=>currentSession?.close();
-const workRelatedChips=()=>{}, toast=()=>{}, accessLost=()=>false, remAttempts=new Map(), remVerifiedOwner=async()=> 'o1';
+const workRelatedChips=()=>{}, accessLost=()=>false, remAttempts=new Map(), remVerifiedOwner=async()=> 'o1';
 </script><script src="../../js/signoff-attention.js"></script><script>
 items.long.preview.changes[0].fields.find(f=>f.path==='body').after=Array.from({length:80},(_,i)=>'Long synthetic email '+i).join('\n');
 items.action.preview.rationale='Long synthetic text '.repeat(500);

@@ -96,6 +96,9 @@ def take(timeout):
                                                           "response": {"still_queued": [m["uuid"] for m in pending]}}})
             if state["running"]:
                 state["interrupted"] = True
+        elif sub in ("set_model", "apply_flag_settings") and record["request"].get("model") != "unknown":
+            if record["request"].get("model") != "silent":
+                out({"type": "control_response", "response": {"subtype": "success", "request_id": record["request_id"]}})
         else:
             out({"type": "control_response", "response": {"subtype": "error", "request_id": record["request_id"], "error": "unsupported"}})
     elif kind == "control_response":
@@ -620,6 +623,28 @@ class SendTests(DriverCase):
         self.assertTrue(all(len(text) <= 100 for text in texts))
         session.close()
 
+    def test_background_work_and_the_turn_it_wakes_are_told(self):
+        """The records Claude Code 2.1.354 wrote after a turn that left a helper running, with no message of ours in flight."""
+        session, recorder = self.make()
+        session.start()
+
+        def said(parent, *content):
+            return {"type": "assistant", "parent_tool_use_id": parent, "message": {"role": "assistant", "content": list(content)}}
+        tasks = [{"task_id": "a1", "task_type": "local_agent", "description": "wait"}, {"task_id": "w1", "task_type": "monitor", "ambient": True}]
+        for record in ({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks},
+                       said("toolu_1", {"type": "tool_use", "name": "Bash", "input": {"command": "sleep 10"}}),
+                       {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks[1:]},
+                       {"type": "system", "subtype": "init", "session_id": session.session_id},
+                       said(None, {"type": "text", "text": "The helper finished."}),
+                       {"type": "result", "subtype": "success", "result": "The helper finished.", "user_message_uuids": []}):
+            session._on_message(record)
+        recorder.wait("turn_finished")
+        self.assertEqual([(event["type"], event.get("count", event.get("text")), event.get("helper")) for event in recorder.events
+                          if event["type"] in ("background_tasks", "activity")],
+                         [("background_tasks", 1, None), ("activity", "Running a command", True), ("background_tasks", 0, None),
+                          ("activity", "Thinking", None), ("activity", "The helper finished.", None)])
+        session.close()
+
     def test_send_arguments_and_state_are_checked(self):
         session, recorder = self.make()
         with self.assertRaises(ClaudeSessionError):
@@ -719,6 +744,9 @@ class SettingsTests(DriverCase):
             time.sleep(0.02)
         self.assertEqual([item["request"] for item in self.inputs("control_request")],
                          [{"subtype": "set_model", "model": "sonnet"}, {"subtype": "apply_flag_settings", "settings": {"effortLevel": "low"}}])
+        self.assertFalse(session.update_settings(model="unknown"), "the CLI refused it")
+        with mock.patch.object(session, "SETTINGS_SECONDS", 0.2):
+            self.assertFalse(session.update_settings(model="silent"), "the CLI did not answer")
         for bad in ({"model": "--evil"}, {"effort": "ultra"}, {}):
             with self.assertRaises(ValueError):
                 session.update_settings(**bad)
@@ -794,7 +822,7 @@ class InterruptTests(DriverCase):
 
 
 class AccountLabelTests(DriverCase):
-    """A failed run is labelled ``usage_limit`` or ``sign_in`` from what the CLI reports. The first record is what Claude Code
+    """A failed run is labelled ``usage_limit``, ``sign_in`` or ``context_full`` from what the CLI reports. The first record is what Claude Code
     2.1.329 really wrote with no sign-in (run in an empty configuration folder); the usage-limit ones have the fields the CLI's own
     schema names and that past agent transcripts hold (``error: rate_limit``, ``apiErrorParams.rate_limit_info``)."""
 
@@ -818,6 +846,14 @@ class AccountLabelTests(DriverCase):
         finished = self.failed_run(session, recorder, {"error": "authentication_failed"})
         self.assertEqual((finished["status"], finished["error_kind"]), ("error", "sign_in"))
         self.assertNotIn("resets_at", finished)
+        session.close()
+
+    def test_a_prompt_that_is_too_long_is_a_full_context(self):
+        session, recorder = self.make()
+        session.start()
+        finished = self.failed_run(session, recorder, {"error": "invalid_request"}, result="API Error: 400",
+                                   terminal_reason="prompt_too_long")
+        self.assertEqual((finished["status"], finished["error_kind"]), ("error", "context_full"))
         session.close()
 
     def test_a_usage_limit_carries_the_reset_time_from_the_clients_own_record(self):
@@ -1112,6 +1148,20 @@ class CompletedLifecycleTests(DriverCase):
         finished = recorder.wait("turn_finished")
         self.assertEqual((finished["status"], finished["message_uuids"], finished["blocked_message_uuids"]), ("completed", [only], [only]))
         self.assertNotIn("result_text", finished)
+        self.assertFalse(session.busy)
+        session.close()
+        recorder.wait("exited")
+        self.assertEqual(len(recorder.of("turn_finished")), 1)
+
+    def test_a_dropped_message_no_result_follows_is_reported_by_the_timer(self):
+        session, recorder = self.make(COMPLETED_GRACE_SECONDS=0.1)
+        session.start()
+        message = "11111111-1111-4111-8111-111111111111"
+        with session._lock:
+            session._inflight[message] = "queued"
+            session._on_lifecycle({"command_uuid": message, "state": "cancelled"})
+        finished = recorder.wait("turn_finished")
+        self.assertEqual((finished["message_uuids"], finished["dropped_message_uuids"]), ([], [message]))
         self.assertFalse(session.busy)
         session.close()
         recorder.wait("exited")

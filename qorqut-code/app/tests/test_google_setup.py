@@ -1,8 +1,7 @@
 """The Google set-up without a terminal: the private store, Google's OAuth calls, the lifecycle (approval, connect, coming back,
-finish, disconnect), the loopback listener, the grant, the owner routes. Google, the email engine and the installation are
+finish, disconnect), the loopback listener, the grant and what disconnecting takes back. Google, the email engine and the installation are
 fakes (``httpx.MockTransport`` and small objects); nothing contacts Google or any network (the listener test talks to its own
 loopback port only). Every key, code and secret here is an obvious fake."""
-import asyncio
 import hashlib
 import http.client
 import json
@@ -20,13 +19,15 @@ import unittest
 
 import httpx
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.extension_private import PrivateFolder
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/google); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
+# The extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not installed
+# in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 
-from qorqut_google import oauth, routes, setup, store, text  # noqa: E402
+from qorqut_google import oauth, setup, store, text  # noqa: E402
 from qorqut_google.listener import Listener  # noqa: E402
 
 AGENT = "6f0d8a52-3f4e-4f43-9a0e-2a1f6c1c9b01"
@@ -102,21 +103,40 @@ class FakeEngine:
 
 class FakeHost:
     def __init__(self):
-        self.workers, self.grants, self.restarts, self.grant_failure = 0, [], [], None
+        self.events = []
+        self.workers, self.reactivated, self.grants, self.revokes, self.retired, self.restarts = 0, [], [], [], 0, []
+        self.worker_failure = self.grant_failure = self.release_failure = None
 
     def coordinator(self):
         return AGENT
 
-    def register_worker(self):
+    def register_worker(self, reactivate=False):
+        if self.worker_failure:
+            raise self.worker_failure
+        self.events.append("worker")
         self.workers += 1
+        self.reactivated.append(reactivate)
 
     def grant(self, agent_id, capabilities):
         if self.grant_failure:
             raise self.grant_failure
+        self.events.append("grant")
         self.grants.append((agent_id, tuple(capabilities)))
         return True
 
+    def revoke(self, agent_id, capabilities):
+        if self.release_failure:
+            raise self.release_failure
+        self.revokes.append((agent_id, tuple(capabilities)))
+        return True
+
+    def retire_worker(self):
+        if self.release_failure:
+            raise self.release_failure
+        self.retired += 1
+
     def restart(self, agent_id, notice, key):
+        self.events.append("restart")
         self.restarts.append((agent_id, notice, key))
         return True
 
@@ -152,6 +172,7 @@ class Base(unittest.TestCase):
         self.root = Path(folder.name).resolve()
         self.folder = PrivateFolder(self.root, "google")
         self.google, self.engine, self.host = FakeGoogle(), FakeEngine(), FakeHost()
+        self.refreshed = []
         self.now = [1_000_000.0]
         FakeListener.made = []
         self.log = Collector()
@@ -163,7 +184,8 @@ class Base(unittest.TestCase):
 
     def make(self, listen=FakeListener):
         return setup.Setup(self.folder, self.host, engine=lambda: self.engine, transport=self.google.transport(),
-                           clock=lambda: self.now[0], listen=listen)
+                           clock=lambda: self.now[0], listen=listen,
+                           refresh=lambda: (self.refreshed.append(self.setup.status()["state"]), self.host.events.append("refresh")))
 
     # one step each of the usual path
     def approve(self, agent=AGENT):
@@ -254,6 +276,23 @@ class StoreTest(Base):
 
 
 # -- Google's OAuth -----------------------------------------------------------------------------------------------------------------
+
+class MarkerTest(Base):
+    def test_the_calendar_only_marker_is_exactly_format_one_and_nothing_else_is_valid(self):
+        self.assertFalse(store.load_calendar_only(self.folder))
+        store.save_calendar_only(self.folder)
+        self.assertEqual((self.folder.path / store.CALENDAR_ONLY).read_bytes(), json.dumps({"format": 1}, sort_keys=True).encode())
+        self.assertEqual(stat.S_IMODE((self.folder.path / store.CALENDAR_ONLY).stat().st_mode), 0o600)
+        self.assertTrue(store.load_calendar_only(self.folder))
+        for content in (b"{}", b'{"format": 2}', b'{"format": 1, "x": 1}', b"not json", b"[]", b'{"format": true}'):
+            self.folder.write(store.CALENDAR_ONLY, content)
+            with self.assertRaises(DomainError) as caught:
+                store.load_calendar_only(self.folder)
+            self.assertEqual(caught.exception.code, "invalid_configuration", content)
+        store.clear_calendar_only(self.folder)
+        store.clear_calendar_only(self.folder)           # none saved is not an error
+        self.assertFalse(store.load_calendar_only(self.folder))
+
 
 class OauthTest(Base):
     def client(self):
@@ -516,13 +555,46 @@ class SetupTest(Base):
         self.assertEqual(self.setup.handle_return({"state": first, "code": CODE}), "refused")
         self.assertEqual(self.setup.handle_return({"state": second, "code": CODE}), "ok")
 
-    def test_connect_while_connected_is_refused_and_so_is_a_new_approval(self):
+    def test_another_account_is_added_with_its_own_approval_while_the_first_goes_on(self):
         self.finished()
-        for call in (lambda: self.setup.connect(AGENT, CLIENT_ID, SECRET), lambda: self.setup.approve(AGENT, "h2")):
-            with self.assertRaises(DomainError) as caught:
-                call()
-            self.assertEqual(caught.exception.message, text.ALREADY_CONNECTED)
-        self.assertEqual(self.record()["refresh_token"], REFRESH)
+        with self.assertRaises(DomainError) as caught:
+            self.setup.connect(AGENT, CLIENT_ID, SECRET)
+        self.assertEqual(caught.exception.message, text.NOT_APPROVED)
+        self.approve()
+        view = self.setup.status()
+        self.assertEqual((view["state"], [item["email"] for item in view["accounts"]]), ("approved", [ADDRESS.lower()]))
+        self.assertEqual(self.setup.file_status().state, "ready")          # the first account's tools stay
+        second = "second@example.com"
+        self.google.profile_body = {"emailAddress": second}
+        _, state = self.connect()
+        self.assertEqual(self.setup.handle_return({"state": state, "code": CODE}), "ok")
+        self.assertEqual([item["email"] for item in self.setup.connections()], [ADDRESS.lower(), second])
+        self.assertEqual([item["address"] for item in self.setup.accounts()], [ADDRESS.lower(), second])
+        self.assertEqual([item["email"] for item in self.setup.status()["accounts"]], [ADDRESS.lower(), second])
+        self.assertIn(second, self.setup.file_status().note)
+        # One leaves and the other keeps its access; the last one takes it along.
+        with self.assertRaises(DomainError):
+            self.setup.disconnect("nobody@example.com")
+        self.assertEqual(self.setup.disconnect(ADDRESS)["email"], second)
+        self.assertEqual((self.engine.deleted, self.host.revokes, self.host.retired), ([store.account_id(ADDRESS)], [], 0))
+        self.assertEqual(self.setup.disconnect(second)["state"], "not_set_up")
+        self.assertEqual((self.host.revokes, self.host.retired), ([(AGENT, ("manage_gmail",))], 1))
+        self.assertEqual(sorted(os.listdir(self.folder.path)), [])
+
+    def test_the_card_names_an_account_google_refuses_and_stays_ready(self):
+        self.finished()
+        self.engine.state = "reconnect_required"
+        view = self.setup.file_status()
+        self.assertEqual((view.state, view.note), ("ready", text.refused_note([ADDRESS.lower()])))
+        self.engine.state = "ready"
+        self.assertEqual(self.setup.file_status().note, text.connected_note([ADDRESS.lower()]))
+
+    def test_connecting_the_same_account_again_replaces_its_key(self):
+        self.finished()
+        self.google.token_body = {"access_token": ACCESS, "refresh_token": "fake-refresh-key-0002", "scope": " ".join(oauth.SCOPES),
+                                  "token_type": "Bearer", "expires_in": 3599}
+        self.finished()
+        self.assertEqual([item["refresh_token"] for item in store.load_all(self.folder)], ["fake-refresh-key-0002"])
 
     def test_a_second_approval_before_the_first_is_used_is_refused(self):
         self.approve()
@@ -556,6 +628,77 @@ class SetupTest(Base):
         self.assertEqual(self.host.grants, [])
         self.setup.repair(AGENT)
         self.assertEqual(self.host.grants, [(AGENT, ("manage_gmail", "manage_calendar"))])
+        # the status check registers the program worker again as well, and never reactivates one the owner set inactive
+        self.assertEqual((self.host.workers, self.host.reactivated), (2, [True, False]))
+
+    def test_a_failed_worker_registration_does_not_skip_the_grant_and_the_next_status_registers_it_again(self):
+        self.host.worker_failure = DomainError("operation_unavailable", "x")
+        self.finished()
+        self.assertEqual((self.host.workers, self.host.grants), (0, [(AGENT, ("manage_gmail", "manage_calendar"))]))
+        self.assertEqual(len(self.host.restarts), 1)
+        self.host.worker_failure = None
+        self.setup.repair(AGENT)
+        self.assertEqual((self.host.workers, self.host.reactivated), (1, [False]))
+
+    def test_a_failure_of_one_step_after_the_save_never_hides_the_connection(self):
+        self.host.worker_failure = self.host.grant_failure = DomainError("operation_unavailable", "x " + REFRESH)
+        self.finished()
+        self.assertEqual(self.setup.status()["state"], "connected")
+        self.nothing_hidden(self.setup.status(), self.setup.connection())
+
+    def test_the_status_the_card_keeps_is_refreshed_after_the_grant_and_before_the_notice(self):
+        self.finished()
+        self.assertEqual(self.host.events[-4:], ["worker", "grant", "refresh", "restart"])
+        self.assertEqual(self.refreshed, ["approved", "waiting_for_google", "connected"])
+
+    def test_the_status_the_card_shows_comes_from_the_files_alone(self):
+        self.engine.accounts_failure = AssertionError("the engine must not be asked")
+        self.assertEqual(self.setup.file_status().state, "not_set_up")
+        self.approve()
+        self.assertEqual(self.setup.file_status().state, "setting_up")
+        _, state = self.connect()
+        self.assertEqual(self.setup.file_status().state, "setting_up")
+        self.setup.handle_return({"state": state, "code": CODE})
+        view = self.setup.file_status()
+        self.assertEqual(view.state, "ready")
+        self.assertEqual(seen_in(view.note), [])
+        self.engine.state = "reconnect_required"          # the engine's word is the tool's, not the card's
+        self.assertEqual(self.setup.file_status().state, "ready")
+        self.folder.write(store.CONNECTION, b"{}")
+        self.assertEqual(self.setup.file_status().state, "needs_attention")
+
+    def test_the_status_of_the_files_does_not_remove_an_expired_connect_and_an_unused_approval_still_counts(self):
+        self.approve()
+        self.connect()
+        self.now[0] += 16 * 60
+        self.assertEqual(self.setup.file_status().state, "setting_up")     # the approval is not used up
+        self.assertIsNotNone(self.folder.read(store.PENDING))               # reading removes nothing
+        store.clear_approval(self.folder)
+        self.assertEqual(self.setup.file_status().state, "not_set_up")
+        self.assertIsNotNone(self.folder.read(store.PENDING))
+
+    def test_the_calendar_only_marker_makes_the_files_ready_and_is_cleared_by_disconnect_and_by_a_real_connection(self):
+        store.save_calendar_only(self.folder)
+        self.assertEqual(self.setup.file_status().state, "ready")
+        self.assertIsNone(self.setup.connection())
+        self.assertEqual(self.setup.accounts(), ())
+        self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+        self.assertFalse(store.load_calendar_only(self.folder))
+        self.assertEqual((self.host.revokes, self.host.retired, self.engine.deleted, self.google.seen), ([], 0, [], []))
+        store.save_calendar_only(self.folder)
+        self.finished()
+        self.assertFalse(store.load_calendar_only(self.folder))
+
+    def test_cancel_ends_what_is_open_and_leaves_a_saved_key(self):
+        self.approve()
+        self.connect()
+        self.assertEqual(self.setup.cancel()["state"], "not_set_up")
+        self.assertTrue(FakeListener.made[0].closed)
+        self.assertEqual(sorted(os.listdir(self.folder.path)), [])
+        self.finished()
+        self.assertEqual(self.setup.cancel()["state"], "connected")
+        self.assertIsNotNone(self.record())
+        self.assertEqual((self.engine.deleted, self.host.revokes, self.host.retired), ([], [], 0))
 
     def test_the_engines_word_reconnect_required_is_needs_attention(self):
         self.finished()
@@ -585,10 +728,40 @@ class SetupTest(Base):
         self.setup.approve(AGENT, "h3")
         self.assertEqual(self.setup.status()["state"], "approved")
 
+    def test_only_ordubashy_is_granted_gmail_and_calendar_and_loses_gmail_on_disconnect(self):
+        self.finished()
+        both = ("manage_gmail", "manage_calendar")
+        self.assertEqual(self.host.grants, [(AGENT, both)])
+        self.host.grants.clear()
+        self.setup.repair(AGENT)
+        self.assertEqual(self.host.grants, [(AGENT, both)])
+        self.setup.disconnect()
+        self.assertEqual(self.host.revokes, [(AGENT, ("manage_gmail",))])
+
+    def test_disconnect_takes_back_gmail_access_and_retires_the_program_worker_but_not_the_calendar_grant(self):
+        self.finished()
+        self.setup.disconnect()
+        self.assertEqual((self.host.revokes, self.host.retired), ([(AGENT, ("manage_gmail",))], 1))
+        self.assertEqual(self.refreshed[-1], "not_set_up")
+
+    def test_what_cannot_be_taken_back_does_not_stop_the_disconnect_or_name_a_value(self):
+        self.finished()
+        self.host.release_failure = DomainError("operation_unavailable", "x " + REFRESH)
+        self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+        self.assertIsNone(self.record())
+        self.nothing_hidden(self.setup.status())
+
+    def test_the_disconnect_the_card_runs_does_not_refresh_the_status_it_returns_itself(self):
+        self.finished()
+        before = len(self.refreshed)
+        self.assertEqual(self.setup.disconnect(refresh=False)["state"], "not_set_up")
+        self.assertEqual(len(self.refreshed), before)
+
     def test_disconnect_while_waiting_closes_the_listener_and_drops_the_approval(self):
         self.approve()
         self.connect()
         self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+        self.assertEqual((self.host.revokes, self.host.retired), ([], 0))
         self.assertTrue(FakeListener.made[0].closed)
         self.assertEqual(sorted(os.listdir(self.folder.path)), [])
         self.assertEqual(self.google.seen, [])
@@ -605,6 +778,13 @@ class SetupTest(Base):
         self.google.unreachable = True       # Google not answering the revoke does not matter either
         self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
         self.assertIsNone(self.record())
+
+    def test_disconnect_removes_a_saved_file_that_cannot_be_used_which_is_what_the_card_offers_it_for(self):
+        self.folder.write(store.CONNECTION, b"{}")
+        self.assertEqual(self.setup.status()["state"], "needs_attention")
+        self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+        self.assertFalse((self.folder.path / store.CONNECTION).exists())
+        self.assertEqual((self.engine.deleted, self.google.seen, self.host.revokes, self.host.retired), ([], [], [], 0))
 
     def test_disconnect_with_nothing_connected_changes_nothing(self):
         self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
@@ -719,12 +899,10 @@ class AccessTest(unittest.TestCase):
             return setup.SetupTool(app, NS()).caller(ctx, NS())
 
     def test_only_the_configured_global_ordubashy_in_person(self):
-        from dataclasses import replace
         from qorqut_operations.contracts import InvocationContext, Principal
         agent = InvocationContext(Principal(AGENT, "agent"), source="mcp")
         self.assertEqual(self.caller(agent), AGENT)
         for refused in (InvocationContext(Principal(OTHER, "agent"), source="mcp"),
-                        replace(agent, delegation_assignment_id=OTHER, delegation_binding_id=OTHER, delegation_generation=1),
                         InvocationContext(Principal(AGENT, "human"), source="dashboard")):
             with self.assertRaises(DomainError) as caught:
                 self.caller(refused)
@@ -750,7 +928,7 @@ class AccessTest(unittest.TestCase):
         from qorqut.composition.catalog import builtin_registry
         from qorqut_google.extension import create
         registry = builtin_registry(ExtensionSet((create(),)))
-        for role, start, tool in (("ordubashy", "signoff", "allow"), ("global-worker", "deny", "deny"), ("learning-applier", "deny", "deny")):
+        for role, start, tool in (("ordubashy", "signoff", "allow"), ("session", "deny", "deny"), ("learning-applier", "deny", "deny")):
             self.assertEqual(resolve_operation_policy(text.START_TOOL, {}, {}, registry, role_id=role, scope="global").mode, start, role)
             self.assertEqual(resolve_operation_policy(text.SETUP_TOOL, {}, {}, registry, role_id=role, scope="global").mode, tool, role)
         self.assertEqual(resolve_operation_policy(text.START_TOOL, {}, {text.START_TOOL: "allow"}, registry, role_id="ordubashy",
@@ -826,72 +1004,6 @@ class GrantTest(unittest.TestCase):
 
     def test_the_restart_is_skipped_when_there_is_no_managed_chat(self):
         self.assertFalse(self.host.restart(self.agent, "n", "k"))
-
-
-# -- the owner routes -----------------------------------------------------------------------------------------------------------------------
-
-class Request:
-    def __init__(self, body=None, headers=None):
-        self.body = json.dumps(body).encode() if body is not None else b""
-        self.headers = {"content-type": "application/json", "content-length": str(len(self.body)), **(headers or {})}
-
-    async def stream(self):
-        yield self.body
-
-
-class RoutesTest(Base):
-    def setUp(self):
-        super().setUp()
-        from qorqut_google.extension import Google
-        self.extension = Google()
-        self.extension.setup = self.setup
-        self.handlers = {(route.method, route.path[-1]): route.handler for route in routes.owner_routes(self.extension)}
-
-    def api(self, kind="human", identity="owner-1"):
-        unit = NS(repository=lambda name: NS(get=lambda key: {"owner_principal_id": "owner-1"}))
-
-        class Read:
-            def __enter__(self):
-                return unit
-
-            def __exit__(self, *_):
-                return False
-        return NS(context=lambda actor: (NS(principal_kind=kind, principal_id=identity), None),
-                  runtime=NS(database=NS(read=Read)), statuses={})
-
-    def call(self, method, request=None, api=None):
-        try:
-            return asyncio.run(self.handlers[(method, "setup")](api or self.api(), request or Request(), object(), "request-1"))
-        except DomainError as problem:
-            return problem
-
-    def test_two_owner_routes_under_the_extension_are_declared_and_there_is_no_connect(self):
-        self.assertEqual(set(self.handlers), {("GET", "setup"), ("POST", "setup")})
-        for route in routes.owner_routes(self.extension):
-            self.assertEqual(route.path[:3], ("root", "extensions", "google"))
-
-    def test_the_owner_reads_the_state_and_disconnects(self):
-        answer = self.call("GET")
-        self.assertEqual(answer.headers["cache-control"], "private, no-store")
-        self.assertEqual(json.loads(answer.body)["data"], {"state": "not_set_up", "note": text.NOTES["not_set_up"]})
-        self.finished()
-        data = json.loads(self.call("GET").body)["data"]
-        self.assertEqual((data["state"], data["email"]), ("connected", ADDRESS.lower()))
-        self.assertEqual(seen_in(data), [])
-        answer = self.call("POST", Request({"action": "disconnect"}))
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "not_set_up")
-        self.assertIsNone(self.record())
-
-    def test_nothing_else_is_accepted_and_only_the_owner_may_ask(self):
-        for body in ({"action": "connect"}, {"action": "disconnect", "x": 1}, {}):
-            self.assertEqual(self.call("POST", Request(body)).code, "validation_error")
-        self.assertEqual(self.call("GET", api=self.api(kind="agent")).code, "forbidden")
-        self.assertEqual(self.call("GET", api=self.api(identity="someone")).code, "forbidden")
-        self.assertEqual(self.call("GET", Request(headers={"authorization": "Bearer x"})).code, "forbidden")
-
-    def test_without_an_installed_setup_the_routes_say_so(self):
-        self.extension.setup = None
-        self.assertEqual(self.call("GET").code, "operation_unavailable")
 
 
 if __name__ == "__main__":

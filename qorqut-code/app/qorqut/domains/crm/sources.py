@@ -1,350 +1,231 @@
-"""The authorized direct-link source readers behind ``crm_activity_list``.
-
-A source is one explicitly linked record: a Task, Signoff, Action or supporting document. Each reader does two things only:
-
-* ``open``: the *current* authorized read of the source through the composed readers the host already uses for Focus and
-  relationships (``ItemResolver`` and the Signoff service), admitted exactly as a direct call of the source's read
-  operation is (``qorqut.read_admission``: exposure, Global capability and a delegated assignment's record boundary,
-  not only the policy decision). A source the caller cannot read now, or that no longer exists, returns ``None`` and
-  discloses nothing (no label, snippet or count). The source's *discussion* (a Task's or Action's thread, a Signoff's
-  notes) is a separate read: it is admitted through ``tasks_thread_get``, ``actions_thread_get`` or ``signoffs_notes_list``
-  with the same exactness, and a caller refused there receives none of its text, label, count or paging position while
-  the source's own non-discussion developments remain.
-* ``rows``: one bounded page of that source's own event metadata, newest first, strictly older than a stored position and
-  recorded no later than the first page's cutoff. Nothing is copied into the entry; events are read from their
-  authoritative tables on every page and carry the source's canonical identity, actor and time.
-
-Every stream, and the merge across streams, is ordered by the pair ``(instant, event id)`` descending. ``instant`` is the
-canonical UTC form of the event's own time and the event id is a deterministic text built from the source identity, so a
-position in a cursor is exactly such a pair and a page that consumed part of a fetched window resumes without skipping
-or repeating an event. Stored timestamps are written canonically by the Domain clocks; lifecycle times that live in JSON
-are normalized here. Nothing in this module writes, acknowledges an inbox event, marks a conversation read or calls a
-provider."""
-
-from __future__ import annotations
-
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-import json
 from typing import NamedTuple
 
+from qorqut.read_admission import admit_read, may_read
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.items import UNAVAILABLE as ITEM_UNAVAILABLE
 from qorqut_operations.records.resources import DOCUMENT_READS
 from qorqut_operations.tasks import links as task_links
 from qorqut_operations.tasks.scope import task_context
 
-from qorqut.read_admission import admit_read, may_read
-
-# Refusals that mean "this reader cannot read that source now"; the source is then skipped without a trace.
+# Refusals that mean the caller cannot read the source now: it is skipped without a trace.
 UNAVAILABLE = frozenset({*ITEM_UNAVAILABLE, "policy_denied", "validation_error", "project_archived", "context_refresh_required",
                          "scope_required", "invalid_principal"})
-SUMMARY = 500
 BODY = 20000
-# Signoff operations whose notes quote an exact recipient or message text keep that text in the Signoff itself.
-SENSITIVE_SIGNOFF_OPERATIONS = frozenset({"whatsapp_send", "slack_send"})
-# A stored document-version time is the document store's own ISO form (``+00:00``); the stream position uses ``Z``.
-VERSION_INSTANT = "replace(created_at,'+00:00','Z')"
 
 
-def instant(value) -> str:
-    """The canonical UTC form (microseconds, ``Z``) of a stored or supplied timestamp, so sources compare."""
-    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def scope_name(project_id) -> str:
-    return project_id or "global"
-
-
-def snippet(text, limit=SUMMARY):
-    text = " ".join(str(text or "").split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def actor(uow, principal_id):
-    """The public identity of an event's actor: id, display name and kind. ``None`` for a system event."""
-    if not principal_id:
-        return None
-    row = uow.connection.execute("SELECT display_name,kind FROM principals WHERE id=?", (principal_id,)).fetchone()
-    return {"id": principal_id, "display_name": (row["display_name"] or None) if row else None, "kind": row["kind"] if row else None}
+class Row(NamedTuple):
+    key: tuple[str, str]  # (instant, event id): the order of every stream and of their merge
+    event: dict
 
 
 @dataclass(frozen=True)
 class Target:
-    """One explicitly linked record: its kind, owning scope and identity. Equal scoped targets are the same source.
-
-    An Action's scope is the project that stores it (``None`` for a Global Action); every kind's identity is its
-    own id in that scope."""
-
-    kind: str
+    kind: str  # task, signoff, action or material
     project_id: str | None
     id: str
 
     @property
     def key(self) -> str:
-        return f"{self.kind}:{scope_name(self.project_id)}:{self.id}"
+        return f"{self.kind}:{self.project_id or 'global'}:{self.id}"
 
 
-class Row(NamedTuple):
-    """One event with its stream position ``(instant, event id)``."""
-
-    key: tuple[str, str]
-    event: dict
-
-
-def older(position, time_column, id_column, prefix):
-    """SQL restricting a sub-query to rows strictly older than ``position``, an ``(instant, event id)`` pair, where the
-    event id of a row is ``prefix`` followed by its ``id_column``. Returns the clause and its bound parameters."""
-    if position is None:
-        return "", ()
-    when, event_id = position
-    return (f" AND ({time_column}<? OR ({time_column}=? AND (? || {id_column})<?))", (when, when, prefix, event_id))
-
-
-def keep(key, position):
-    return position is None or tuple(key) < tuple(position)
+def instant(value) -> str:
+    """Canonical UTC text with microseconds and ``Z``; a naive time is taken as UTC."""
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    moment = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+    return moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def newest(rows, position, limit):
-    """The stream's own newest-first order restricted to events strictly older than ``position``."""
-    selected = sorted((row for row in rows if keep(row.key, position)), key=lambda row: row.key, reverse=True)
-    return selected[:limit]
+    rows = (row for row in rows if position is None or row.key < tuple(position))
+    return sorted(rows, key=lambda row: row.key, reverse=True)[:limit]
+
+
+def _snippet(text, limit=500):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _actor(uow, identity):
+    if not identity:
+        return None
+    row = uow.connection.execute("SELECT display_name,kind FROM principals WHERE id=?", (identity,)).fetchone()
+    return {"id": identity, "display_name": row and row["display_name"] or None, "kind": row["kind"] if row else None}
+
+
+def _page(uow, select, parameters, prefix, position, as_of, limit, *, time="created_at", identity="id"):
+    """The newest ``limit`` rows of ``select`` recorded by ``as_of`` whose ``(time, prefix + identity)`` precedes ``position``."""
+    clause, older = "", ()
+    if position is not None:
+        clause, older = f" AND ({time},? || {identity})<(?,?)", (prefix, *position)
+    return uow.connection.execute(f"{select} AND {time}<=?{clause} ORDER BY {time} DESC,{identity} DESC LIMIT ?",
+                                  (*parameters, as_of, *older, limit)).fetchall()
 
 
 class Sources:
-    """Opens and reads the four kinds of direct source with the caller's own authority."""
+    """Opens the directly linked records with the caller's current authority and pages through their events."""
 
     def __init__(self, application, items, tasks, signoffs):
         self.app, self.items, self.tasks, self.signoffs = application, items, tasks, signoffs
 
-    # ----- authorization --------------------------------------------------------------------------------------------
-
-    def selected(self, ctx, project_id, uow):
-        """The caller's context for a source's own scope, refreshed from current access."""
-        if project_id is None:
-            return replace(task_context(ctx, {"scope": "global"}, uow), review_project_id=None)
-        return self.app.current_context(replace(ctx, project_id=project_id, review_project_id=project_id), uow)
-
-    def scoped(self, operation, project_id, arguments):
-        """``arguments`` of the read ``operation`` with its ``scope`` where the operation takes one."""
-        properties = self.app.registry.get(operation).input_schema.get("properties", {})
-        return {**arguments, **({"scope": "project" if project_id else "global"} if "scope" in properties else {})}
-
-    def selector(self, operation):
-        """The one record selector argument of a read (the name a delegated assignment's boundary is checked against)."""
-        required = tuple(self.app.registry.get(operation).input_schema.get("required") or ())
-        if len(required) != 1:
-            raise DomainError("operation_unavailable", "This read has no single record selector")
-        return required[0]
-
-    def admit(self, selected, operation, project_id, arguments, uow):
-        """Admit the caller's direct call of ``operation`` on exactly this record (raises when refused)."""
-        return admit_read(self.app, selected, operation, self.scoped(operation, project_id, arguments), uow)
-
-    def discussion(self, selected, operation, project_id, arguments, uow):
-        """Whether the caller may read the source's discussion now; a refusal discloses nothing."""
-        try:
-            return may_read(self.app, selected, operation, self.scoped(operation, project_id, arguments), uow)
-        except DomainError as error:
-            if error.code in UNAVAILABLE:
-                return False
-            raise
-
     def open(self, ctx, target, uow):
-        """The authorized descriptor of one source, or ``None`` when it is unavailable to this caller now.
+        """The source's label, row and whether its ``discussion`` may be read, or None when it is unavailable now."""
+        return self._available(lambda: getattr(self, "open_" + target.kind)(ctx, target, uow))
 
-        ``discussion`` tells whether the source's thread or notes may be read as well."""
+    def rows(self, target, opened, uow, as_of, position, limit):
+        """At most ``limit`` Rows, newest first, strictly older than ``position`` and recorded by ``as_of``."""
+        return getattr(self, "rows_" + target.kind)(target, opened, uow, as_of, position, limit)
+
+    @staticmethod
+    def _available(read):
         try:
-            return getattr(self, "open_" + target.kind)(ctx, target, uow)
+            return read()
         except DomainError as error:
             if error.code in UNAVAILABLE:
                 return None
             raise
 
+    def _context(self, ctx, target, uow):
+        if target.project_id is None:
+            return replace(task_context(ctx, {"scope": "global"}, uow), review_project_id=None)
+        return self.app.current_context(replace(ctx, project_id=target.project_id, review_project_id=target.project_id), uow)
+
+    def _ask(self, check, selected, operation, target, argument, uow):
+        """``admit_read`` raises when refused, ``may_read`` answers; both judge the direct call on exactly this record."""
+        arguments = {argument: target.id}
+        if "scope" in self.app.registry.get(operation).input_schema.get("properties", {}):
+            arguments["scope"] = "project" if target.project_id else "global"
+        return check(self.app, selected, operation, arguments, uow)
+
+    def _discussion(self, selected, operation, target, argument, uow):
+        return bool(self._available(lambda: self._ask(may_read, selected, operation, target, argument, uow)))
+
     def open_task(self, ctx, target, uow):
-        # The Task reference reader refreshes the caller's access in the Task's own scope and admits ``tasks_get`` with
-        # the exact record (including a delegated assignment's boundary).
         row = task_links.resolve(self.tasks, ctx, {"project_id": target.project_id, "task_id": target.id}, uow)
-        selected = self.selected(ctx, target.project_id, uow)
-        return {"label": row["title"],
-                "discussion": self.discussion(selected, "tasks_thread_get", target.project_id, {"task_id": target.id}, uow)}
+        selected = self._context(ctx, target, uow)
+        return {"label": row["title"], "discussion": self._discussion(selected, "tasks_thread_get", target, "task_id", uow)}
 
     def open_signoff(self, ctx, target, uow):
-        selected = self.selected(ctx, target.project_id, uow)
-        self.admit(selected, "signoffs_get", target.project_id, {"signoff_id": target.id}, uow)
+        selected = self._context(ctx, target, uow)
+        self._ask(admit_read, selected, "signoffs_get", target, "signoff_id", uow)
         row = self.signoffs._row(self.signoffs._context(selected, uow), target.id, uow)
         if row["review_project_id"] != target.project_id:
             raise DomainError("not_found", "Select this signoff's owning review scope")
         return {"label": (row["preview_json"] or {}).get("title") or target.id, "row": row,
-                "discussion": self.discussion(selected, "signoffs_notes_list", target.project_id, {"signoff_id": target.id}, uow)}
+                "discussion": self._discussion(selected, "signoffs_notes_list", target, "signoff_id", uow)}
 
     def open_action(self, ctx, target, uow):
-        selected = self.selected(ctx, target.project_id, uow)
+        selected = self._context(ctx, target, uow)
         view = self.items.resolve(selected, {"type": "action", "id": target.id}, uow)
-        self.admit(selected, "actions_get", target.project_id, {"action_id": target.id}, uow)
+        self._ask(admit_read, selected, "actions_get", target, "action_id", uow)
         row = uow.connection.execute("SELECT * FROM action_logs WHERE id=?", (target.id,)).fetchone()
         if row is None or row["project_id"] != target.project_id:
             raise DomainError("not_found", "Select this Action's owning scope")
-        return {"label": view.get("label") or snippet(row["action_text"], 80), "row": row,
-                "discussion": self.discussion(selected, "actions_thread_get", target.project_id, {"action_id": target.id}, uow)}
+        return {"label": view.get("label") or _snippet(row["action_text"], 80), "row": row,
+                "discussion": self._discussion(selected, "actions_thread_get", target, "action_id", uow)}
 
     def open_material(self, ctx, target, uow):
-        selected = self.selected(ctx, target.project_id, uow)
+        selected, document = self._context(ctx, target, uow), None
         view = self.items.resolve(selected, {"type": "material", "id": target.id}, uow)
-        document = None
         if view.get("resource_type") == "documents":
             document = uow.connection.execute("SELECT * FROM documents WHERE id=?", (target.id,)).fetchone()
-            if document is not None and document["project_id"] != target.project_id:
+        if document is not None:
+            if document["project_id"] != target.project_id:
                 raise DomainError("not_found", "Select this document's owning scope")
-            if document is not None:
-                # The read operation of this kind of document, admitted for exactly this document.
-                operation = DOCUMENT_READS.get(document["kind"], "context_get")
-                self.admit(selected, operation, target.project_id, {self.selector(operation): target.id}, uow)
-        return {"label": view.get("label") or view.get("title") or target.id, "document": document, "discussion": False}
-
-    # ----- event pages ----------------------------------------------------------------------------------------------
-
-    def rows(self, target, opened, uow, as_of, position, limit):
-        """At most ``limit`` events of ``target``, newest first, strictly older than ``position`` and recorded by ``as_of``."""
-        return getattr(self, "rows_" + target.kind)(target, opened, uow, as_of, position, limit)
+            operation = DOCUMENT_READS.get(document["kind"], "context_get")
+            required = self.app.registry.get(operation).input_schema.get("required") or ()
+            if len(required) != 1:
+                raise DomainError("operation_unavailable", "This read has no single record selector")
+            self._ask(admit_read, selected, operation, target, required[0], uow)
+        return {"label": view.get("label") or view.get("title") or target.id, "row": document, "discussion": False}
 
     @staticmethod
-    def source(target, label):
-        return {"type": "document" if target.kind == "material" else target.kind, "id": target.id,
-                "project_id": target.project_id, "label": label}
-
-    def thread_rows(self, target, opened, uow, item_type, project_id, item_id, as_of, position, limit):
-        """The source's discussion events. Everything in the thread - comments and the system entries written beside them -
-        is the thread's own content, so none of it is read unless the caller may read that thread now."""
-        if not opened["discussion"]:
-            return []
-        prefix = f"{target.key}:thread:"
-        clause, params = older(position, "created_at", "id", prefix)
-        found = uow.connection.execute(
-            "SELECT * FROM thread_messages WHERE project_id IS ? AND item_type=? AND item_id=? AND created_at<=?" + clause +
-            " ORDER BY created_at DESC,id DESC LIMIT ?", (project_id, item_type, item_id, as_of, *params, limit)).fetchall()
-        events = []
-        for row in found:
-            comment = row["kind"] == "comment"
-            # The stored identity, as the thread itself shows it: the attributed speaker of a comment, and for a system
-            # entry the authenticated principal whose change produced it (its recorder).
-            event = {"id": prefix + row["id"], "kind": "comment" if comment else "development",
-                     "occurred_at": instant(row["created_at"]),
-                     "actor": actor(uow, row["author_id"] or row["recorder_id"]), "summary": snippet(row["summary"] or row["body"]),
-                     "source": self.source(target, opened["label"]), "origin": "linked"}
-            relay = json.loads(row["attribution_json"] or "{}")
-            if comment and relay.get("kind") not in (None, "self"):
-                # A relayed statement or report keeps who relayed it; only identities are copied, never the relayed text.
-                event["attribution"] = {key: relay[key] for key in ("kind", "owner_id", "agent_id") if key in relay}
-                event["recorded_by"] = actor(uow, row["recorder_id"])
-            if comment:
-                event["body"] = row["body"][:BODY]
-            elif row["change_json"]:
-                event["change"] = json.loads(row["change_json"])
-            events.append(Row((event["occurred_at"], event["id"]), event))
-        return events
+    def _row(uow, target, opened, name, when, actor, summary, *, kind="development", recorded=None, **more):
+        when = instant(when)
+        event = {"id": f"{target.key}:{name}", "kind": kind, "occurred_at": when,
+                 **({"recorded_at": instant(recorded)} if recorded else {}), "actor": _actor(uow, actor), "summary": summary,
+                 "source": {"type": "document" if target.kind == "material" else target.kind, "id": target.id,
+                            "project_id": target.project_id, "label": opened["label"]}, "origin": "linked", **more}
+        return Row((when, event["id"]), event)
 
     def rows_task(self, target, opened, uow, as_of, position, limit):
-        return self.thread_rows(target, opened, uow, "task", target.project_id, target.id, as_of, position, limit)
+        """The thread of a Task or Action, system entries included; nothing unless the caller may read the discussion."""
+        if not opened["discussion"]:
+            return []
+        rows = []
+        for entry in _page(uow, "SELECT * FROM thread_messages WHERE project_id IS ? AND item_type=? AND item_id=?",
+                           (target.project_id, target.kind, target.id), f"{target.key}:thread:", position, as_of, limit):
+            more, comment = {}, entry["kind"] == "comment"
+            relay = json.loads(entry["attribution_json"] or "{}")
+            if comment:
+                if relay.get("kind") not in (None, "self"):
+                    # Who relayed it, never the relayed text.
+                    more = {"attribution": {key: relay[key] for key in ("kind", "owner_id", "agent_id") if key in relay},
+                            "recorded_by": _actor(uow, entry["recorder_id"])}
+                more["body"] = entry["body"][:BODY]
+            elif entry["change_json"]:
+                more["change"] = json.loads(entry["change_json"])
+            rows.append(self._row(uow, target, opened, f"thread:{entry['id']}", entry["created_at"],
+                                  entry["author_id"] or entry["recorder_id"], _snippet(entry["summary"] or entry["body"]),
+                                  kind="comment" if comment else "development", **more))
+        return rows
 
     def rows_action(self, target, opened, uow, as_of, position, limit):
-        action = opened["row"]
-        events = self.thread_rows(target, opened, uow, "action", action["project_id"], action["id"], as_of, position, limit)
-        prefix = f"{target.key}:revision:"
-        clause, params = older(position, "created_at", "revision", prefix)
-        revisions = uow.connection.execute(
-            "SELECT * FROM action_revisions WHERE action_id=? AND operation<>'add' AND created_at<=?" + clause +
-            " ORDER BY created_at DESC,(? || revision) DESC LIMIT ?", (target.id, as_of, *params, prefix, limit)).fetchall()
-        wording = {"edit": "Action edited: ", "remove": "Action withdrawn: "}
-        for row in revisions:
-            snapshot = json.loads(row["snapshot_json"])
-            event = {"id": prefix + str(row["revision"]), "kind": "development", "occurred_at": instant(row["created_at"]),
-                     "actor": actor(uow, row["recorded_by"]),
-                     "summary": snippet(wording[row["operation"]] + str(snapshot.get("text", ""))),
-                     "source": self.source(target, opened["label"]), "origin": "linked",
-                     "change": {"kind": "action", "operation": row["operation"], "revision": row["revision"]}}
-            events.append(Row((event["occurred_at"], event["id"]), event))
-        # The Action itself happened when it says it did; it may have been recorded later (backdated), and a recording
-        # made after the cutoff is not part of this listing.
+        action, rows = opened["row"], self.rows_task(target, opened, uow, as_of, position, limit)
+        for entry in _page(uow, "SELECT * FROM action_revisions WHERE action_id=? AND operation<>'add'", (target.id,),
+                           f"{target.key}:revision:", position, as_of, limit, identity="CAST(revision AS TEXT)"):
+            operation, revision = entry["operation"], entry["revision"]
+            wording = {"edit": "Action edited: ", "remove": "Action withdrawn: "}[operation]
+            rows.append(self._row(
+                uow, target, opened, f"revision:{revision}", entry["created_at"], entry["recorded_by"],
+                _snippet(wording + str(json.loads(entry["snapshot_json"]).get("text", ""))),
+                change={"kind": "action", "operation": operation, "revision": revision}))
+        # An Action may be recorded long after it happened; one recorded after the cutoff is not in this listing.
         if instant(action["created_at"]) <= as_of:
-            event = {"id": f"{target.key}:added", "kind": "development", "occurred_at": instant(action["occurred_at"]),
-                     "recorded_at": instant(action["created_at"]),
-                     "actor": actor(uow, action["performed_by"] or action["recorded_by"]),
-                     "summary": "Action recorded", "source": self.source(target, opened["label"]),
-                     "origin": "linked", "change": {"kind": "action", "operation": "add", "revision": 1}}
-            events.append(Row((event["occurred_at"], event["id"]), event))
-        return newest(events, position, limit)
+            rows.append(self._row(uow, target, opened, "added", action["occurred_at"],
+                                  action["performed_by"] or action["recorded_by"], "Action recorded",
+                                  recorded=action["created_at"], change={"kind": "action", "operation": "add", "revision": 1}))
+        return newest(rows, position, limit)
 
     def rows_signoff(self, target, opened, uow, as_of, position, limit):
-        signoff, label = opened["row"], opened["label"]
-        sensitive = signoff["operation_name"] in SENSITIVE_SIGNOFF_OPERATIONS
-        prefix = f"{target.key}:note:"
-        clause, params = older(position, "created_at", "id", prefix)
-        # The notes are the Signoff's discussion; its proposal, decision and application below are its own record.
-        notes = uow.connection.execute(
-            "SELECT * FROM signoff_notes WHERE signoff_id=? AND created_at<=?" + clause + " ORDER BY created_at DESC,id DESC LIMIT ?",
-            (target.id, as_of, *params, limit)).fetchall() if opened["discussion"] else []
-        events = []
-        for note in notes:
-            event = {"id": prefix + note["id"], "kind": "comment", "occurred_at": instant(note["created_at"]),
-                     "actor": actor(uow, note["created_by"]),
-                     "summary": "Note added" if sensitive else snippet(note["summary"] or note["body"]),
-                     "source": self.source(target, label), "origin": "linked"}
-            if not sensitive:
-                event["body"] = note["body"][:BODY]
-            events.append(Row((event["occurred_at"], event["id"]), event))
+        signoff, rows = opened["row"], []
+        # The notes of these quote a recipient or a message, which stays in the Signoff itself.
+        sensitive = signoff["operation_name"] in ("whatsapp_send", "whatsapp_send_file", "slack_send", "imessage_send")
+        for note in _page(uow, "SELECT * FROM signoff_notes WHERE signoff_id=?", (target.id,), f"{target.key}:note:",
+                          position, as_of, limit) if opened["discussion"] else ():
+            rows.append(self._row(uow, target, opened, f"note:{note['id']}", note["created_at"], note["created_by"],
+                                  "Note added" if sensitive else _snippet(note["summary"] or note["body"]), kind="comment",
+                                  **({} if sensitive else {"body": note["body"][:BODY]})))
         decision = signoff["decision_json"] or {}
-        answered = {"approve": "Signoff approved", "reject": "Signoff rejected", "respond": "Signoff answered"}
-        lifecycle = [("proposed", signoff["created_at"], "Signoff proposed", signoff["proposer_principal_id"])]
-        if decision.get("at"):
-            lifecycle.append(("decided", decision["at"], answered.get(decision.get("kind"), "Signoff decided"), decision.get("by")))
-        if signoff["applied_at"]:
-            lifecycle.append(("applied", signoff["applied_at"], "Signoff applied", None))
-        for name, when, summary, who in lifecycle:
-            when = instant(when)
-            if when <= as_of:
-                event = {"id": f"{target.key}:{name}", "kind": "development", "occurred_at": when, "actor": actor(uow, who),
-                         "summary": summary, "source": self.source(target, label), "origin": "linked",
-                         "change": {"kind": "signoff", "state": name}}
-                events.append(Row((when, event["id"]), event))
-        return newest(events, position, limit)
+        answer = {"approve": "approved", "reject": "rejected", "respond": "answered"}.get(decision.get("kind"), "decided")
+        for state, when, summary, who in (
+                ("proposed", signoff["created_at"], "proposed", signoff["proposer_principal_id"]),
+                ("decided", decision.get("at"), answer, decision.get("by")),
+                ("applied", signoff["applied_at"], "applied", None)):
+            if when and instant(when) <= as_of:
+                rows.append(self._row(uow, target, opened, state, when, who, f"Signoff {summary}",
+                                      change={"kind": "signoff", "state": state}))
+        return newest(rows, position, limit)
 
     def rows_material(self, target, opened, uow, as_of, position, limit):
-        document = opened["document"]
+        document = opened["row"]
         if document is None:
             return []
-        prefix = f"{target.key}:version:"
-        # Metadata only: the stored text of a version is never read here. Version rows are immutable and numbered; the page is
-        # the next ``limit`` versions in the canonical event order (instant, then event id) strictly older than the stream
-        # position, selected by the database, so any number of versions is reachable and none is held in memory.
-        clause, params = "", ()
-        if position is not None:
-            when, event_id = position
-            clause = f" AND ({VERSION_INSTANT}<? OR ({VERSION_INSTANT}=? AND (? || version)<?))"
-            params = (when, when, prefix, event_id)
-        versions = uow.connection.execute(
-            f"SELECT version,author_id,created_at FROM qdv_document_versions WHERE namespace=? AND document_id=? AND {VERSION_INSTANT}<=?"
-            + clause + f" ORDER BY {VERSION_INSTANT} DESC,(? || version) DESC LIMIT ?",
-            (document["namespace"], target.id, as_of, *params, prefix, limit)).fetchall()
-        events = []
-        for row in versions:
-            when = instant(row["created_at"])
-            event = {"id": prefix + str(row["version"]), "kind": "development", "occurred_at": when,
-                     "actor": actor(uow, row["author_id"]),
-                     "summary": "Document added" if row["version"] == 1 else f"Document updated (version {row['version']})",
-                     "source": self.source(target, opened["label"]), "origin": "linked",
-                     "change": {"kind": "document", "version": row["version"]}}
-            events.append(Row((when, event["id"]), event))
-        unversioned = uow.connection.execute("SELECT 1 FROM qdv_document_versions WHERE namespace=? AND document_id=? LIMIT 1",
-                                             (document["namespace"], target.id)).fetchone() is None
-        if unversioned and instant(document["created_at"]) <= as_of:
-            # A document without stored text versions (a file-backed one) is known by its record alone.
-            when = instant(document["created_at"])
-            event = {"id": f"{target.key}:added", "kind": "development", "occurred_at": when, "actor": None,
-                     "summary": "Document added", "source": self.source(target, opened["label"]), "origin": "linked",
-                     "change": {"kind": "document", "version": None}}
-            events.append(Row((when, event["id"]), event))
-        return newest(events, position, limit)
+        stored = (document["namespace"], target.id)
+        # The document store writes +00:00 where positions use Z.
+        rows = [self._row(uow, target, opened, f"version:{number}", when, author,
+                          "Document added" if number == 1 else f"Document updated (version {number})",
+                          change={"kind": "document", "version": number})
+                for number, author, when in _page(
+                    uow, "SELECT version,author_id,created_at FROM qdv_document_versions WHERE namespace=? AND document_id=?",
+                    stored, f"{target.key}:version:", position, as_of, limit,
+                    time="replace(created_at,'+00:00','Z')", identity="CAST(version AS TEXT)")]
+        # A file-backed document has no stored versions and is known by its record alone.
+        if instant(document["created_at"]) <= as_of and not uow.connection.execute(
+                "SELECT 1 FROM qdv_document_versions WHERE namespace=? AND document_id=? LIMIT 1", stored).fetchone():
+            rows.append(self._row(uow, target, opened, "added", document["created_at"], None, "Document added",
+                                  change={"kind": "document", "version": None}))
+        return newest(rows, position, limit)

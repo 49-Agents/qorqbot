@@ -1,6 +1,6 @@
 """Hooks of extensions delivered at their four points (start, owner_message, after_tool, stop) for both CLIs, each
 delivery recorded with its extension and entry, and every point unchanged when no extension is in effect."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -144,7 +144,7 @@ class StartHook(unittest.TestCase):
         nudge = InputArbiter._typed(InputRequest("worker", TYPE_NUDGE, "k", "x").origin, "f" * 32, TYPE_NUDGE,
                                     "You have new inbox events.")
         for runtime in RUNTIMES:
-            for prompt in (continuation, nudge, "<task-notification>done</task-notification>", "/role"):
+            for prompt in (continuation, nudge, "<task-notification>done</task-notification>"):
                 with self.subTest(runtime=runtime, prompt=prompt[:20]):
                     plain = self.deliver(runtime, prompt=prompt)
                     output = self.deliver(runtime, response=self.hooked("owner_message", "Note the people."), prompt=prompt)
@@ -502,7 +502,7 @@ class OrdubashysMessage(unittest.TestCase):
         def read():
             yield NS(connection=database)
         backend = object.__new__(NudgeBackend)
-        backend.runtime = NS(database=NS(read=read))
+        backend.runtime = NS(database=NS(read=read, observe=lambda _name: nullcontext()))
         with mock.patch("qorqut.management.identity.configured_ordubashy", return_value="ordubashy"):
             for agent, events, expected in (("worker", (1,), True), ("worker", (2, 1), True), ("worker", (2,), False),
                                              ("worker", (3,), False), ("worker", (), False), ("ordubashy", (1,), False)):
@@ -536,7 +536,8 @@ class Timed(unittest.TestCase):
             {"network": "Network"})
         self.registry.subscribed = []
         self.registry.subscribe = self.registry.subscribed.append
-        self.runtime = NS(extension_registry=self.registry, database=NS(read=unit, transaction=unit), paths=None,
+        self.runtime = NS(extension_registry=self.registry,
+                          database=NS(read=unit, transaction=unit, observe=lambda _name: nullcontext()), paths=None,
                           application=NS(ensure_writes_open=lambda uow: None),
                           resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
         self.sent, self.woken, self.live = [], [], True
@@ -725,12 +726,13 @@ class InboxNoticeMark(unittest.TestCase):
         from qorqut_operations.inbox_nudges import Reservation
         backend = object.__new__(nudges.NudgeBackend)
         backend.extensions_found = found
-        backend.runtime = NS(resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
+        backend.runtime = NS(database=None, resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
         backend.engine = NS(validate=lambda *a: True, cancel=lambda *a: None)
         sent = []
         backend.arbiter = NS(admit_nudge=lambda *args, **fields: sent.append(fields) or NS())
         reservation = Reservation("attempt-1", "worker", 1, 1, "initial", None, (1,))
         with mock.patch.object(nudges.NudgeBackend, "_carries_message", return_value=carries) as carried, \
+                mock.patch.object(nudges.NudgeBackend, "_notice", return_value=("notice", None, None)), \
                 mock.patch.object(nudges, "outcome_of", return_value="stale"):
             backend._send({"id": "binding-1"}, reservation)
         return sent[0]["metadata"], carried.call_count

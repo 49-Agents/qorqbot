@@ -1,60 +1,51 @@
-"""Trusted bounded programs and typed durable job preparation."""
-
-from dataclasses import dataclass, field
 from collections.abc import Mapping
-from jsonschema import Draft202012Validator, FormatChecker
+from dataclasses import dataclass, field
 
-from qorqut_operations.contracts import DomainError, canonical_hash, freeze, new_id, plain
+from qorqut_operations.application.registry import check_schema_cached, schema_errors
+from qorqut_operations.contracts import DomainError, _check, _convert, canonical_hash, freeze, new_id, plain
 
 
 @dataclass(frozen=True)
 class Program:
+    """``run`` and ``recover`` are called with the ``JobControl`` and the job's arguments, and return a ``ProgramResult`` or
+    ``ProgramPending``. ``recover`` takes the place of ``run`` when an ``external`` program is attempted again."""
+
     id: str
     version: int
     input_schema: Mapping
     run: object
-    permissions: Mapping = field(default_factory=dict)
-    outputs: tuple[str, ...] = ()
-    resource_types: tuple[str, ...] = ()
-    discretionary: tuple[str, ...] = ()
-    global_capabilities: tuple[str, ...] = ()
+    permissions: Mapping = field(default_factory=dict)  # operation -> policy mode of its worker
+    outputs: tuple = ()  # operations that its results may name
+    resource_types: tuple = ()  # what these outputs may touch
+    discretionary: tuple = ()  # operations it may invoke itself while it runs
+    global_capabilities: tuple = ()
     unavailable_reason: str | None = None
     timeout_seconds: int = 900
-    scope_kinds: tuple[str, ...] = ("project",)
+    scope_kinds: tuple = ("project",)
     external: bool = False
     recover: object = None
-    # Host-owned programs that only an approved domain operation may queue (for example an owner-approved send) are
-    # not schedulable as routines. Not part of the frozen definition, so every existing digest is unchanged.
+    # These two are left out of ``definition``, whose digest stored jobs hold. False: only a domain operation may queue it.
     routine_allowed: bool = True
-    # Trusted startup routing, not job arguments or part of the durable definition digest.
     background_queue: str = "general"
 
     def __post_init__(self):
-        if (not isinstance(self.background_queue, str) or not self.background_queue.isascii()
-                or not self.background_queue.isidentifier()):
-            raise ValueError("Background queue must be an ASCII identifier")
-        if not self.id or type(self.version) is not int or self.version < 1:
-            raise ValueError("Programs require a stable ID and positive definition version")
-        if self.run is None and not self.unavailable_reason:
-            raise ValueError("Unavailable programs require an explicit reason")
-        if self.external and not callable(self.recover):
-            raise ValueError("External programs require an explicit recovery implementation")
-        Draft202012Validator.check_schema(plain(self.input_schema))
-        object.__setattr__(self, "input_schema", freeze(self.input_schema))
-        object.__setattr__(self, "permissions", freeze(self.permissions))
+        queue = self.background_queue
+        _check(isinstance(queue, str) and queue.isascii() and queue.isidentifier(), "Background queue must be an ASCII identifier")
+        _check(self.id and type(self.version) is int and self.version > 0, "Programs require a stable ID and positive definition version")
+        _check(self.run is not None or self.unavailable_reason, "Unavailable programs require an explicit reason")
+        _check(not self.external or callable(self.recover), "External programs require an explicit recovery implementation")
+        check_schema_cached(self.input_schema)
+        _convert(self, freeze, "input_schema", "permissions")
 
     @property
     def definition(self):
-        value = {"id": self.id, "version": self.version, "input_schema": plain(self.input_schema),
-            "permissions": plain(self.permissions), "outputs": list(self.outputs),
-            "resource_types": list(self.resource_types), "discretionary": list(self.discretionary),
-            "global_capabilities": list(self.global_capabilities), "timeout_seconds": self.timeout_seconds,
-            "scope_kinds": list(self.scope_kinds), "external": self.external,
-            "unavailable_reason": self.unavailable_reason}
+        value = {name: plain(getattr(self, name)) for name in (
+            "id", "version", "input_schema", "permissions", "outputs", "resource_types", "discretionary", "global_capabilities",
+            "timeout_seconds", "scope_kinds", "external", "unavailable_reason")}
         return {**value, "digest": canonical_hash(value)}
 
     def validate(self, arguments):
-        errors = sorted(Draft202012Validator(plain(self.input_schema), format_checker=FormatChecker()).iter_errors(plain(arguments)), key=lambda e: str(e.path))
+        errors = sorted(schema_errors(self.input_schema, plain(arguments)), key=lambda error: str(error.path))
         if errors:
             raise DomainError("validation_error", errors[0].message)
         if self.unavailable_reason:
@@ -62,13 +53,8 @@ class Program:
 
 
 class ProgramRegistry:
-    """Trusted program definitions. Registration belongs to assembly code: ``freeze`` ends it (the host freezes
-    the registry before serving), and a program ID can be registered only once."""
-
     def __init__(self):
-        self._programs = {}
-        self._authority = None
-        self._frozen = False
+        self._programs, self._authority, self._frozen = {}, None, False
 
     @property
     def frozen(self) -> bool:
@@ -83,17 +69,13 @@ class ProgramRegistry:
         return self._authority
 
     def bind_authority(self, authority):
-        """The one ``BackgroundAuthority`` that derives worker identities for these programs. Binding is not
-        registration, so it stays possible after ``freeze``, but only once."""
-        if self._authority is not None and self._authority is not authority:
-            raise ValueError("Programs are already bound to a background authority")
+        """Once, also after ``freeze``: the ``BackgroundAuthority`` that knows the workers of these programs."""
+        _check(self._authority in (None, authority), "Programs are already bound to a background authority")
         self._authority = authority
 
     def register(self, program):
-        if self._frozen:
-            raise ValueError("Program registry is frozen; registration belongs to trusted assembly")
-        if not isinstance(program, Program) or program.id in self._programs:
-            raise ValueError("Program registration must be unique")
+        _check(not self._frozen, "Program registry is frozen; registration belongs to trusted assembly")
+        _check(isinstance(program, Program) and program.id not in self._programs, "Program registration must be unique")
         self._programs[program.id] = program
         return program
 
@@ -102,35 +84,33 @@ class ProgramRegistry:
 
     def get(self, kind):
         program = self._programs.get(kind)
-        return ({**program.definition, "validate": program.validate} if program else None)
+        return program and {**program.definition, "validate": program.validate}
 
     def require(self, kind, *, available=True):
         program = self._programs.get(kind)
-        if program is None:
-            raise DomainError("operation_unavailable", "Named background program is not installed")
-        if available and program.unavailable_reason:
-            raise DomainError("operation_unavailable", program.unavailable_reason)
+        reason = program.unavailable_reason if program else "Named background program is not installed"
+        if not program or available and reason:
+            raise DomainError("operation_unavailable", reason)
         return program
 
-    def job_values(self, context, kind, arguments, uow, *, job_id=None, dedupe_key=None, definition_extra=None):
-        program = self.require(kind)
+    def job_values(self, context, kind, arguments, uow, *, job_id=None, definition_extra=None):
+        program, project = self.require(kind), context.project_id
         program.validate(arguments)
-        if ("project" if context.project_id else "global") not in program.scope_kinds:
+        if ("project" if project else "global") not in program.scope_kinds:
             raise DomainError("forbidden", "Registered program does not support this target scope")
         if self.authority is None:
             raise DomainError("operation_unavailable", "Background authority is not installed")
         worker = self.authority.worker_id(kind, uow)
-        self.authority.require_worker(worker, context.project_id, uow)
-        identity = job_id or new_id()
-        if set(definition_extra or {}) & set(program.definition):
+        self.authority.require_worker(worker, project, uow)
+        definition, extra, job_id = program.definition, definition_extra or {}, job_id or new_id()
+        if definition.keys() & extra.keys():
             raise DomainError("invalid_plan", "Job attribution cannot replace a registered definition")
-        definition = {**program.definition, **(definition_extra or {})}
-        return {"id": identity, "project_id": context.project_id,
-            "target_namespace": "project:" + context.project_id if context.project_id else "global",
-            "kind": kind, "principal_id": worker, "initiated_by_principal_id": (context.initiated_by_principal_id
-                if context.principal_kind == "system" else context.principal_id),
-            "arguments_json": plain(arguments), "definition_ref_json": definition,
-            "dedupe_key": dedupe_key or identity, "state": "queued"}
+        return {"id": job_id, "project_id": project, "target_namespace": f"project:{project}" if project else "global",
+                "kind": kind, "principal_id": worker,
+                "initiated_by_principal_id": (context.initiated_by_principal_id if context.principal_kind == "system"
+                                              else context.principal_id),
+                "arguments_json": plain(arguments), "definition_ref_json": definition | extra,
+                "dedupe_key": job_id, "state": "queued"}
 
     def prepare_job(self, builder, uow, kind, arguments, *, definition_extra=None):
         values = self.job_values(builder.ctx, kind, arguments, uow, definition_extra=definition_extra)
@@ -141,6 +121,8 @@ class ProgramRegistry:
 
 @dataclass(frozen=True)
 class ProgramResult:
+    """``outputs`` are ``{"operation", "arguments", "options"?}``, invoked in order; a ``completion_error`` fails the job after them."""
+
     outputs: tuple = ()
     data: Mapping = field(default_factory=dict)
     usage: Mapping = field(default_factory=dict)
@@ -148,9 +130,9 @@ class ProgramResult:
     completion_error: Mapping | None = None
 
     def to_dict(self):
-        result = {"outputs": plain(self.outputs), "data": plain(self.data), "usage": plain(self.usage), "cost_usd": self.cost_usd}
-        if self.completion_error is not None:
-            result["completion_error"] = plain(self.completion_error)
+        result = plain(self)
+        if self.completion_error is None:
+            del result["completion_error"]
         return result
 
 

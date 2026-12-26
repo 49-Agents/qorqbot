@@ -1,19 +1,5 @@
-"""The input adapter: the only code that writes into a session.
-
-An adapter receives a verified binding, the exact text, and a ``checkpoint`` it calls once, after its last pre-input check and
-before the first input. The arbiter's checkpoint re-verifies the exact session and makes the durable claim; if it raises, nothing
-is sent. After the checkpoint every outcome other than an explicit ``deferred`` may follow a write, so it is reported as
-``submitted`` or ``uncertain`` and is never replayed. The text never appears in a result: ``receipt`` names only what was observed
-(client, host, message uuid).
-
-* ``TerminalAdapter`` (Terminals mode, Claude Code only) types into the agent's one registered tmux pane through the verified
-  composer path (one bracketed paste, Enter with one verified pending-paste retry, no input into a modal). Owner Chat can
-  replace an existing draft. It never starts or resumes a client.
-* ``ManagedAdapter`` sends to the one verified host of an agent (``managed_runtime``) over its control socket. The host dedupes by
-message uuid, so an unanswered send is resolved by asking the host (``lookup`` with a fence) instead of guessing. It never opens a
-session. A Codex session takes ``/compact`` and ``/model <name>`` through the host's ``command`` operation, because its app-server
-reads them as plain text (``commands.codex_command``); ``$role`` and every other text is a message.
-"""
+"""The only code that writes into a session. ``checkpoint`` is called once, before the first input; whatever happens after it is
+``submitted`` or ``uncertain`` unless the host itself said that it took nothing. No outcome carries the text."""
 
 from __future__ import annotations
 
@@ -21,261 +7,225 @@ import json
 from pathlib import Path
 import uuid
 
-from .contracts import PROVIDER_RUNTIMES, OwnerInputOutcome
+from qorqut import account_state
 
-SUBMITTED = "submitted"
-DEFERRED = "deferred"
-UNCERTAIN = "uncertain"
-FAILED = "failed"
+from . import commands
+from .contracts import OwnerInputOutcome, PROVIDER_RUNTIMES
+
+EXIT = "/exit"
+# A host that rejects with one of these took nothing; it may be asked again.
+BUSY_REASONS = frozenset({"session_starting", "session_closing", "session_closed", "turn_running", "host_busy"})
+_SESSION_COLUMNS = {"conversation_id": "conversation_id", "pid": "process_pid", "started": "process_started", "owner": "owner"}
+
+
+def _deferred(reason, receipt=None):
+    return OwnerInputOutcome("deferred", reason, receipt)
+
+
+def _failed(reason, receipt=None):
+    return OwnerInputOutcome("failed", reason, receipt)
+
+
+def _uncertain(reason, receipt):
+    return OwnerInputOutcome("uncertain", reason, receipt)
+
+
+def _submitted(reason, receipt):
+    return OwnerInputOutcome("submitted", reason, receipt)
+
+
+def _ask(hosts, call, *args, **options):
+    """``(reply, None)``, or ``(None, error)`` when the host could not be reached; any other error is raised."""
+    try:
+        return call(*args, **options), None
+    except Exception as error:
+        if not hosts.is_host_error(error):
+            raise
+        return None, error
+
+
+def _unwritten(error) -> bool:
+    return getattr(error, "sent", True) is False
+
+
+def _unreachable(error) -> str:
+    return "session_closed" if getattr(error, "reason", None) in ("no_host", "not_running") else "host_unverified"
+
+
+def _lost(hosts, error) -> str:
+    return "host_timeout" if hosts.is_timeout(error) else "host_connection_lost"
+
+
+def _serves(identity, session) -> bool:
+    return all(identity[name] == session.get(column) for name, column in _SESSION_COLUMNS.items())
 
 
 class TerminalAdapter:
-    """Claude Code in the registered tmux terminal. ``backend`` is a callable returning the host terminal backend (or None)."""
+    """``backend`` returns the host's terminal backend, or None."""
 
     name = "terminal"
 
     def __init__(self, backend):
         self._backend = backend
 
-    def submit(self, profile: dict, session: dict, text: str, *, steer: bool, echo: bool, checkpoint, replace_composer=False) -> OwnerInputOutcome:
+    def submit(self, profile: dict, session: dict, text: str, *, steer: bool, echo: bool, checkpoint,
+               replace_composer=False) -> OwnerInputOutcome:
         backend = self._backend()
         if backend is None:
-            return OwnerInputOutcome(DEFERRED, "terminal_unavailable")
-        workdir = Path(profile["workspace"]) / ".qorqut/chat-input"
+            return _deferred("terminal_unavailable")
+        workdir = Path(profile["workspace"], ".qorqut/chat-input")
         try:
             workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError:
-            return OwnerInputOutcome(DEFERRED, "terminal_unavailable")
-        # The exact native client of the bound session decides the composer rules, including an owner who chose another CLI
-        # in the terminal than the profile names.
-        delivery = {**profile, "profile_json": json.dumps({**json.loads(profile["profile_json"]),
-                                                           "runtime": PROVIDER_RUNTIMES[session["provider"]]})}
-        # ``steer`` lets the text coexist with a running turn (the client queues or steers it as if the owner typed it); the
-        # composer must be verified editable. Only owner Chat replaces drafts with editing keys; ``echo`` demands the whole pasted
-        # text visible in the composer before it is submitted; Chat, Telegram and nudge text may be collapsed by the client
-        # and may do without the whole-text echo unless replacing a draft. Replacement always verifies
-        # the paste. A producer without ``steer`` also keeps the idle-only default.
-        # A bare slash command is typed with one trailing space, which closes the CLI's completion menu (commands.py).
-        from .commands import delivery_text
-        return backend.owner_input(delivery, delivery_text(text), workdir=workdir, checkpoint=checkpoint,
-                                   require_paste_echo=echo or replace_composer, allow_busy=steer,
-                                   replace_composer=replace_composer)
-
-
-# Host rejections that mean nothing reached Claude: the producer may try again later.
-MANAGED_DEFERRALS = frozenset({"session_starting", "session_closing", "session_closed", "turn_running", "host_busy"})
-# What a failed call to the host says about whether anything was written: ``no_host``/``not_running`` is a closed session,
-# everything else that happened before the request was written is a host that could not be verified.
-MANAGED_NOT_RUNNING = frozenset({"no_host", "not_running"})
-MANAGED_EXIT = "/exit"
+            return _deferred("terminal_unavailable")
+        # The client that runs in the terminal decides the composer rules, not the one the profile names.
+        registered = {**json.loads(profile["profile_json"]), "runtime": PROVIDER_RUNTIMES[session["provider"]]}
+        return backend.owner_input({**profile, "profile_json": json.dumps(registered)}, commands.delivery_text(text),
+                                   workdir=workdir, checkpoint=checkpoint, require_paste_echo=echo or replace_composer,
+                                   allow_busy=steer, replace_composer=replace_composer)
 
 
 class ManagedAdapter:
-    """An agent's session (Claude Code or Codex), reached through its host. The client is the bound session's
-    (``session["provider"]``), looked up in ``managed_runtime.clients``. ``managed`` is the ``ManagedRuntime`` (or a callable
-    returning it, or None while it is not composed: every input is then deferred as ``session_closed``)."""
+    """``managed`` is the managed runtime, a callable that returns it, or None while there is none."""
 
     name = "managed"
 
     def __init__(self, managed, *, new_uuid=None):
-        self._managed = managed
-        self._new_uuid = new_uuid
-
-    def _runtime(self):
-        found = self._managed
-        if found is not None and not hasattr(found, "handle") and callable(found):
-            found = found()
-        return found
+        self._managed, self._new_uuid = managed, new_uuid
 
     def submit(self, profile: dict, session: dict, text: str, *, steer: bool, echo: bool, checkpoint,
                replace_composer=False) -> OwnerInputOutcome:
-        # ``echo`` and ``replace_composer`` are kept for the arbiter's call; a headless session has no composer.
         from qorqut.managed_runtime import clients, manager as hosts
+        if commands.session_command(text) is not None:
+            return _failed("session_command")
         client = clients.by_provider(session.get("provider"))
         if client is None:
-            return OwnerInputOutcome(FAILED, "unsupported_runtime")
+            return _failed("unsupported_runtime")
         if not clients.available(client):
-            return OwnerInputOutcome(FAILED, "driver_unavailable")
-        named = clients.receipt_client(client)
-        managed = self._runtime()
+            return _failed("driver_unavailable")
+        managed = self._managed
+        if callable(managed) and not hasattr(managed, "handle"):
+            managed = managed()
         if managed is None:
-            return OwnerInputOutcome(DEFERRED, "session_closed")
+            return _deferred("session_closed")
         agent_id = profile["agent_id"]
         try:
             host = managed.handle(agent_id)
         except hosts.HostUnverified:
-            return OwnerInputOutcome(DEFERRED, "host_unverified")
+            return _deferred("host_unverified")
         if host is None:
-            return OwnerInputOutcome(DEFERRED, "session_closed")
-        if host.client is None:
-            return OwnerInputOutcome(DEFERRED, "session_starting")
-        try:
-            status = host.client.status()
-        except Exception as error:  # noqa: BLE001
-            if not hosts.is_host_error(error):
-                raise
-            return OwnerInputOutcome(DEFERRED, self._unreachable(error))
-        if not isinstance(status, dict) or status.get("status") not in (None, "ok"):
-            return OwnerInputOutcome(DEFERRED, "host_unverified")
-        refusal = self._refusal(hosts, agent_id, session, status, steer, closing=text.strip() == MANAGED_EXIT)
-        if refusal is not None:
-            return refusal
+            return _deferred("session_closed")
+        closing = text.strip() == EXIT
+        refused = self._refusal(hosts, host, agent_id, session, steer, closing)
+        if refused is not None:
+            return refused
         try:
             checkpoint()
-        except Exception:  # noqa: BLE001 - nothing was sent
-            return OwnerInputOutcome(DEFERRED, "checkpoint_failed")
-        if text.strip() == MANAGED_EXIT:
-            return self._close(hosts, host, named)
-        if client == "codex":
-            from .commands import codex_command
-            command = codex_command(text)
-            if command is not None:
-                return self._command(hosts, host, named, *command)
-        # An owner message that opened the session was already handed to the host (``ManagedRuntime.send_first``) with its own
-        # uuid, because the session could not be bound before Claude had taken a first message. The host keeps one copy of each
-        # uuid, so sending that uuid again is recognised (``accepted_by_host``) and the message is not typed twice.
+        except Exception:
+            return _deferred("checkpoint_failed")
+        receipt = {"client": clients.receipt_client(client), "transport": "managed"}
+        if closing:
+            return self._close(hosts, host, {**receipt, "closed": True})
+        command = commands.codex_command(text) if client == "codex" else None
+        if command is not None:
+            return self._command(hosts, host, {**receipt, "command": command[0]}, *command)
+        # The message that opened the session has reached the host already; under its own uuid it is not typed twice.
         staged = getattr(managed, "staged_uuid", None)
-        message_uuid = (staged(agent_id, text) if staged is not None else None) or str(
-            self._new_uuid() if self._new_uuid is not None else uuid.uuid4())
-        receipt = {"client": named, "transport": "managed", "message_uuid": message_uuid, "queued": False}
-        try:
-            reply = host.client.send(text, message_uuid, steer)
-        except Exception as error:  # noqa: BLE001
-            if not hosts.is_host_error(error):
-                raise
-            outcome = self._resolve(hosts, managed, agent_id, session, message_uuid, error, receipt)
-        else:
-            outcome = self._reply(reply, receipt)
-        if outcome.status == SUBMITTED and staged is not None and hasattr(managed, "unstage"):
+        message_uuid = staged and staged(agent_id, text) or str((self._new_uuid or uuid.uuid4)())
+        receipt.update(message_uuid=message_uuid, queued=False)
+        reply, error = _ask(hosts, host.client.send, text, message_uuid, steer)
+        outcome = (self._replied(reply, receipt) if error is None else
+                   self._unanswered(hosts, managed, agent_id, session, error, receipt))
+        if outcome.status == "submitted" and staged is not None and hasattr(managed, "unstage"):
             managed.unstage(agent_id, text)
         return outcome
 
-    # ----- before the first write -----------------------------------------------------------------------------------
-
     @staticmethod
-    def _unreachable(error) -> str:
-        return "session_closed" if getattr(error, "reason", None) in MANAGED_NOT_RUNNING else "host_unverified"
-
-    @staticmethod
-    def _refusal(hosts, agent_id, session, status, steer, *, closing):
-        """The deferral (or failure) for a host that cannot take this input now, or None."""
-        identity = hosts.identity_of(agent_id, status)
-        state = status.get("state")
+    def _refusal(hosts, host, agent_id, session, steer, closing) -> OwnerInputOutcome | None:
+        if host.client is None:
+            return _deferred("session_starting")
+        status, error = _ask(hosts, host.client.status)
+        if error is not None:
+            return _deferred(_unreachable(error))
+        if not isinstance(status, dict) or status.get("status") not in (None, "ok"):
+            return _deferred("host_unverified")
+        identity, state = hosts.identity_of(agent_id, status), status.get("state")
         if state == "failed":
-            return OwnerInputOutcome(FAILED, "driver_unavailable")
-        if state == "closed":
-            return OwnerInputOutcome(DEFERRED, "session_closed")
-        if state == "closing" and not closing:
-            return OwnerInputOutcome(DEFERRED, "session_closing")
-        if state == "starting":
-            return OwnerInputOutcome(DEFERRED, "session_starting")
-        mine = (identity["conversation_id"], identity["pid"], identity["started"], identity["owner"])
-        wanted = (session.get("conversation_id"), session.get("process_pid"), session.get("process_started"), session.get("owner"))
-        if mine != wanted:
-            return OwnerInputOutcome(DEFERRED, "stale_session")
-        # A running turn means "not ready" for a producer that does not steer (Telegram, broadcast, direct messages), exactly as
-        # a busy composer does in the terminal; Chat, nudges and recovery steer and are accepted by the host mid-turn.
-        if status.get("phase") in hosts.WORKING and not steer and not closing:
-            return OwnerInputOutcome(DEFERRED, "turn_running")
-        return None
-
-    # ----- the write and what it can leave behind -------------------------------------------------------------------
+            return _failed("driver_unavailable")
+        if state in ("closed", "starting") or state == "closing" and not closing:
+            return _deferred(f"session_{state}")
+        if not _serves(identity, session):
+            return _deferred("stale_session")
+        if closing:
+            return None
+        # A producer that does not steer (broadcast, direct messages) waits for a running turn; the owner's Chat and
+        # Telegram, nudges and recovery steer and are accepted mid-turn.
+        if not steer and status.get("phase") in hosts.WORKING:
+            return _deferred("turn_running")
+        # At its usage limit a client takes the message and refuses the turn, so the input waits here.
+        hosts.feed_account_state(agent_id, hosts.view_of(host, status))
+        return _deferred("usage_limit") if account_state.held(agent_id) else None
 
     @staticmethod
-    def _close(hosts, host, named="claude") -> OwnerInputOutcome:
-        receipt = {"client": named, "transport": "managed", "closed": True}
-        try:
-            reply = host.client.close("graceful")
-        except Exception as error:  # noqa: BLE001
-            if not hosts.is_host_error(error):
-                raise
-            if getattr(error, "sent", True) is False:
-                return OwnerInputOutcome(DEFERRED, ManagedAdapter._unreachable(error))
-            return OwnerInputOutcome(UNCERTAIN, "host_timeout" if hosts.is_timeout(error) else "host_connection_lost", receipt)
+    def _close(hosts, host, receipt) -> OwnerInputOutcome:
+        reply, error = _ask(hosts, host.client.close, "graceful")
+        if error is not None:
+            return _deferred(_unreachable(error)) if _unwritten(error) else _uncertain(_lost(hosts, error), receipt)
         if isinstance(reply, dict) and reply.get("status") == "rejected":
-            return OwnerInputOutcome(DEFERRED, reply.get("reason") or "session_closed", receipt)
-        return OwnerInputOutcome(SUBMITTED, "session_closing", receipt)
+            return _deferred(reply.get("reason") or "session_closed", receipt)
+        return _submitted("session_closing", receipt)
 
     @staticmethod
-    def _command(hosts, host, named, name, arguments) -> OwnerInputOutcome:
-        """``/compact`` or ``/model`` of a Codex session, through the host (``thread/compact/start``, ``thread/settings/update``).
-        Nothing is replayed after the request may have been written."""
-        receipt = {"client": named, "transport": "managed", "command": name}
-        try:
-            reply = host.client.command(name, **arguments)
-        except Exception as error:  # noqa: BLE001
-            if not hosts.is_host_error(error):
-                raise
-            if getattr(error, "sent", True) is False:
-                return OwnerInputOutcome(DEFERRED, ManagedAdapter._unreachable(error))
-            return OwnerInputOutcome(UNCERTAIN, "host_timeout" if hosts.is_timeout(error) else "host_connection_lost", receipt)
+    def _command(hosts, host, receipt, name, arguments) -> OwnerInputOutcome:
+        reply, error = _ask(hosts, host.client.command, name, **arguments)
+        if error is not None:
+            return _deferred(_unreachable(error)) if _unwritten(error) else _uncertain(_lost(hosts, error), receipt)
         if not isinstance(reply, dict):
-            return OwnerInputOutcome(UNCERTAIN, "host_connection_lost", receipt)
+            return _uncertain("host_connection_lost", receipt)
         if reply.get("status") == "rejected":
-            reason = reply.get("reason")
-            return OwnerInputOutcome(DEFERRED, reason if reason in MANAGED_DEFERRALS else "command_unsupported", receipt)
+            return _deferred(reply.get("reason") if reply.get("reason") in BUSY_REASONS else "command_unsupported", receipt)
         if reply.get("status") != "ok":
-            return OwnerInputOutcome(FAILED, "command_refused", receipt)
-        if not reply.get("accepted"):
-            # The thread is not ready for it or a turn is running: nothing was changed.
-            return OwnerInputOutcome(DEFERRED, "turn_running", receipt)
-        return OwnerInputOutcome(SUBMITTED, "command_accepted", receipt)
+            return _failed("command_refused", receipt)
+        return _submitted("command_accepted", receipt) if reply.get("accepted") else _deferred("turn_running", receipt)
 
     @staticmethod
-    def _reply(reply, receipt) -> OwnerInputOutcome:
-        if not isinstance(reply, dict):
-            return OwnerInputOutcome(UNCERTAIN, "host_connection_lost", receipt)
-        if reply.get("status") == "rejected":
+    def _replied(reply, receipt) -> OwnerInputOutcome:
+        status = reply.get("status") if isinstance(reply, dict) else None
+        if status == "rejected":
             reason = reply.get("reason")
-            if reason == "fenced":
-                return OwnerInputOutcome(DEFERRED, "host_never_received", receipt)
-            return OwnerInputOutcome(DEFERRED, reason if reason in MANAGED_DEFERRALS else "host_rejected", receipt)
-        if reply.get("status") != "ok":
-            return OwnerInputOutcome(UNCERTAIN, "host_connection_lost", receipt)
-        receipt = {**receipt, "queued": reply.get("mode") == "queued"}
-        if reply.get("duplicate"):
-            return OwnerInputOutcome(SUBMITTED, "accepted_by_host", receipt)
-        if reply.get("mode") == "queued":
-            return OwnerInputOutcome(SUBMITTED, "queued_mid_turn", receipt)
-        return OwnerInputOutcome(SUBMITTED, "processing_confirmed" if reply.get("turn_started") else "processing_not_confirmed", receipt)
+            return _deferred("host_never_received" if reason == "fenced" else reason if reason in BUSY_REASONS else "host_rejected",
+                             receipt)
+        if status != "ok":
+            return _uncertain("host_connection_lost", receipt)
+        queued = reply.get("mode") == "queued"
+        seen = ("accepted_by_host" if reply.get("duplicate") else "queued_mid_turn" if queued else
+                "processing_confirmed" if reply.get("turn_started") else "processing_not_confirmed")
+        return _submitted(seen, {**receipt, "queued": queued})
 
-    def _resolve(self, hosts, managed, agent_id, session, message_uuid, error, receipt) -> OwnerInputOutcome:
-        """A send that was not answered. If the request cannot have been written, nothing happened. Otherwise the host is asked
-        once, with a fence, whether it ever accepted this uuid: it then either has it, or will never accept it."""
-        reason = getattr(error, "reason", None)
-        if getattr(error, "sent", True) is False:
-            return OwnerInputOutcome(DEFERRED, self._unreachable(error), receipt)
-        if reason == "refused":
-            return OwnerInputOutcome(DEFERRED, "host_unverified", receipt)
-        lost = "host_timeout" if hosts.is_timeout(error) else "host_connection_lost"
+    @staticmethod
+    def _unanswered(hosts, managed, agent_id, session, error, receipt) -> OwnerInputOutcome:
+        """The host is asked once, with a fence: it has this uuid, or will never accept it."""
+        if _unwritten(error):
+            return _deferred(_unreachable(error), receipt)
+        if getattr(error, "reason", None) == "refused":
+            return _deferred("host_unverified", receipt)
+        unknown, message_uuid = _uncertain(_lost(hosts, error), receipt), receipt["message_uuid"]
         try:
             host = managed.handle(agent_id)
         except hosts.HostUnverified:
-            return OwnerInputOutcome(UNCERTAIN, lost, receipt)
+            return unknown
         if host is None:
-            # The host is gone: it closed (idle, or asked to) while this message was on its way. Its ledger is written before
-            # anything reaches Claude, so a uuid it never recorded was never sent: that is a closed session, not a lost message.
+            # The host writes its ledger before anything reaches the client: what is not in it was never sent.
             ledger = getattr(managed, "sent_before_exit", None)
-            if ledger is not None and ledger(agent_id, message_uuid) in ("absent", "fenced"):
-                return OwnerInputOutcome(DEFERRED, "session_closed", receipt)
-            return OwnerInputOutcome(UNCERTAIN, lost, receipt)
+            absent = ledger is not None and ledger(agent_id, message_uuid) in ("absent", "fenced")
+            return _deferred("session_closed", receipt) if absent else unknown
         if host.client is None:
-            return OwnerInputOutcome(UNCERTAIN, lost, receipt)
-        identity = host.identity
-        if (identity["conversation_id"], identity["pid"], identity["started"], identity["owner"]) != (
-                session.get("conversation_id"), session.get("process_pid"), session.get("process_started"), session.get("owner")):
-            # Another host or session now answers for this agent: its ledger says nothing about this message.
-            return OwnerInputOutcome(UNCERTAIN, "session_changed", receipt)
-        try:
-            found = host.client.lookup(message_uuid, True)
-        except Exception as failure:  # noqa: BLE001
-            if not hosts.is_host_error(failure):
-                raise
-            return OwnerInputOutcome(UNCERTAIN, lost, receipt)
-        if not isinstance(found, dict) or found.get("status") != "ok":
-            return OwnerInputOutcome(UNCERTAIN, lost, receipt)
+            return unknown
+        if not _serves(host.identity, session):
+            return _uncertain("session_changed", receipt)
+        found, failure = _ask(hosts, host.client.lookup, message_uuid, True)
+        if failure is not None or not isinstance(found, dict) or found.get("status") != "ok":
+            return unknown
         if found.get("seen"):
-            return OwnerInputOutcome(SUBMITTED, "accepted_by_host", {**receipt, "queued": found.get("mode") == "queued"})
-        if found.get("fenced"):
-            return OwnerInputOutcome(DEFERRED, "host_never_received", receipt)
-        return OwnerInputOutcome(UNCERTAIN, lost, receipt)
+            return _submitted("accepted_by_host", {**receipt, "queued": found.get("mode") == "queued"})
+        return _deferred("host_never_received", receipt) if found.get("fenced") else unknown

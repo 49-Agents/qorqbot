@@ -24,46 +24,26 @@ class ConnectorsTest(unittest.TestCase):
         self.environ = {"PATH": str(self.bin), "HOME": str(self.directory), "SHELL": "/nonexistent"}
         self.runtime = SimpleNamespace(paths=SimpleNamespace(runtime=self.runtime_dir), resolver=SimpleNamespace(native_connections={}))
 
-    def test_view_lists_the_extensions_with_their_statuses(self):
+    def test_view_lists_only_the_extensions_the_registry_found(self):
         result = connectors.view(self.runtime, environ=self.environ)
-        self.assertEqual([item["id"] for item in result["connectors"]],
-                         ["openrouter", "whatsapp", "google", "slack"])
-        status = {item["id"]: item["status"] for item in result["connectors"]}
-        self.assertEqual(status["openrouter"], "not_installed")
-        self.assertEqual(status["whatsapp"], "not_installed")
-        self.assertEqual(status["google"], "not_installed")
-        self.assertEqual(status["slack"], "not_installed")
+        self.assertEqual(result["connectors"], [])
         self.assertEqual(set(result), {"connectors", "platform"})
+        # No extension is written into the screen by hand: there is no list of such entries to keep.
+        self.assertFalse(hasattr(connectors, "CATALOG"))
+        self.assertFalse(hasattr(connectors, "HAND_WRITTEN"))
 
     def test_only_qorqbot_extensions_are_listed(self):
         items = connectors.view(self.runtime, environ=self.environ)["connectors"]
-        self.assertEqual({item["kind"] for item in items}, {"extension"})
+        self.assertLessEqual({item["kind"] for item in items}, {"extension"})
         ids = [item["id"] for item in items]
         for hidden in ("browser", "chrome", "playwright", "gmail", "google_calendar", "google_drive", "notion"):
             self.assertNotIn(hidden, ids)
 
-    def test_google_reports_the_extensions_own_setup_state(self):
-        google = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
-                              if item["id"] == "google")
-        self.assertEqual(google(), {"id": "google", "kind": "extension", "clients": ["claude-code", "codex"], "status": "not_installed"})
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=None),))
-        self.assertEqual(google()["status"], "not_installed")
-        views = iter([{"state": "not_set_up"}, {"state": "approved"}, {"state": "waiting_for_google"},
-                      {"state": "connected", "email": "owner@example.com", "connected_at": "2026-11-29T10:00:00Z", "problem": "x"},
-                      {"state": "needs_attention", "email": "owner@example.com"}, {"state": "something_new"}])
-        setup = SimpleNamespace(status=lambda: next(views))
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=setup),))
-        self.assertEqual(google()["status"], "not_set_up")
-        self.assertEqual([google()["status"], google()["status"]], ["setting_up", "setting_up"])    # approved, then waiting for Google
-        connected = google()
-        self.assertEqual({key: connected.get(key) for key in ("status", "email")}, {"status": "connected", "email": "owner@example.com"})
-        self.assertEqual(set(connected) - {"id", "kind", "clients"}, {"status", "email"})            # nothing else of the set-up leaves
-        attention = google()
-        self.assertEqual((attention["status"], attention["email"]), ("needs_attention", "owner@example.com"))
-        self.assertEqual(google()["status"], "needs_attention")                                      # a state it does not know
-        broken = SimpleNamespace(status=lambda: (_ for _ in ()).throw(OSError("unreadable")))
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=broken),))
-        self.assertEqual(google()["status"], "needs_attention")
+    def test_google_is_a_contract_extension_with_no_hand_written_card(self):
+        # Its card comes from its manifest (``qorqut.extension_connections``); the selection names no Google any more.
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("google", ids)
+        self.assertFalse(hasattr(connectors, "_google_status"))
 
     def test_the_view_never_runs_a_program(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("no program may run")), \
@@ -74,61 +54,30 @@ class ConnectorsTest(unittest.TestCase):
         # Its card comes from its manifest (``qorqut.extension_connections``); the selection names no treg any more.
         ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
         self.assertNotIn("treg", ids)
-        self.assertEqual(connectors.HAND_WRITTEN, {"openrouter", "whatsapp", "google", "slack"})
 
-    def test_openrouter_follows_its_extension(self):
-        openrouter = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
-                                  if item["id"] == "openrouter")
-        self.assertEqual(openrouter()["status"], "not_installed")
-        extension = SimpleNamespace(id="openrouter", status=lambda: "not_set_up")
-        self.runtime.selection = SimpleNamespace(extensions=(extension, SimpleNamespace(id="other", status=lambda: "connected")))
-        self.assertEqual(openrouter(), {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"],
-                                        "status": "not_set_up"})
-        extension.status = lambda: "connected"
-        self.assertEqual(openrouter()["status"], "connected")
+    def test_openrouter_is_a_contract_extension_with_no_hand_written_card_or_key_status(self):
+        # Its card comes from its manifest, like treg's; an object left in the selection does not bring a card back.
+        self.assertFalse(hasattr(connectors, "KEYED"))
+        self.assertFalse(hasattr(connectors, "_keyed_status"))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="openrouter", status=lambda: "connected"),))
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("openrouter", ids)
 
-    def test_slack_reports_the_extensions_own_setup_state(self):
-        slack = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
-                             if item["id"] == "slack")
-        self.assertEqual(slack(), {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"], "status": "not_installed"})
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=None),))
-        self.assertEqual(slack()["status"], "not_installed")
-        views = iter([{"state": "not_set_up"},
-                      {"state": "connected", "workspace": "Acme", "user": "Ana", "connected_at": "2026-11-29T10:00:00Z",
-                       "listener": {"connected": True, "last_error": None}},
-                      {"state": "needs_attention", "workspace": "Acme", "user": "Ana"}])
-        setup = SimpleNamespace(status=lambda: next(views))
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=setup),))
-        self.assertEqual(slack()["status"], "not_set_up")
-        connected = slack()
-        self.assertEqual({key: connected.get(key) for key in ("status", "workspace", "user")}, {"status": "connected", "workspace": "Acme", "user": "Ana"})
-        self.assertNotIn("connected_at", connected)
-        attention = slack()
-        self.assertEqual((attention["status"], "workspace" in attention, "user" in attention), ("needs_attention", False, False))
-        broken = SimpleNamespace(status=lambda: (_ for _ in ()).throw(OSError("unreadable")))
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=broken),))
-        self.assertEqual(slack()["status"], "needs_attention")
+    def test_slack_is_a_contract_extension_with_no_hand_written_card_or_status(self):
+        # Its card comes from its manifest, like treg's; an object left in the selection does not bring a card back.
+        self.assertFalse(hasattr(connectors, "_slack_status"))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=SimpleNamespace(
+            status=lambda: {"state": "connected", "workspace": "Acme", "user": "Ana"})),))
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("slack", ids)
 
-    def test_whatsapp_without_extension_is_not_installed_on_every_platform(self):
-        self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "not_installed"})
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="whatsapp", setup=None),))
-        self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "not_installed"})
-
-    def test_whatsapp_reports_the_extensions_own_setup_state(self):
-        views = iter([{"state": "unsupported", "note": "a", "qr": False, "send_ready": False},
-                      {"state": "linking", "note": "b", "qr": True, "send_ready": False},
-                      {"state": "connected", "note": "c", "qr": False, "send_ready": True}])
-        setup = SimpleNamespace(status=lambda: next(views))
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="whatsapp", setup=setup),))
-        self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "unsupported", "note": "a", "send_ready": False})
-        self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "linking", "note": "b", "send_ready": False})
-        self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "connected", "note": "c", "send_ready": True})
-
-    def test_an_unreadable_whatsapp_state_is_reported_not_raised(self):
-        def broken():
-            raise OSError("disk")
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="whatsapp", setup=SimpleNamespace(status=broken)),))
-        self.assertEqual(connectors._whatsapp_status(self.runtime)["status"], "failed")
+    def test_whatsapp_is_a_contract_extension_with_no_hand_written_card_or_status(self):
+        # Its card comes from its manifest, like treg's; an object left in the selection does not bring a card back.
+        self.assertFalse(hasattr(connectors, "_whatsapp_status"))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="whatsapp", setup=SimpleNamespace(
+            status=lambda: {"state": "connected", "note": "c", "qr": False, "send_ready": True})),))
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("whatsapp", ids)
 
 
 class ProbeEnvironmentTest(unittest.TestCase):

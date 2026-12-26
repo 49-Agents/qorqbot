@@ -5,7 +5,6 @@ Runs over ``test_managed_chat_send``'s fakes with the real probe, registry and a
 test's own temporary runtime folder; the terminal backend is never reached (the probe's process check is a stand-in that says the
 marker's process sits in the agent's pane). Nothing starts tmux or a CLI.
 """
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import json
@@ -20,6 +19,7 @@ from qorqut.native_chat import chat as chat_module, commands, launch_options, st
 from qorqut.native_chat.arbiter import TERMINAL_OFFLINE
 from qorqut.native_chat.contracts import OwnerInputOutcome, STATE_WAITING
 from qorqut.native_chat.probe import ProbeResult
+from qorqut.native_chat.session_work import SessionWork
 
 try:
     from starlette.applications import Starlette
@@ -125,7 +125,7 @@ class PayloadTests(TerminalCase):
         self.terminals(False)
         self.assertEqual(set(self.chat.events(OWNER, AGENT, 0)[0][0]["data"]), {"revision", "newest_sequence", "waiting", "managed"})
         session = self.chat.state(OWNER, AGENT)["session"]
-        self.assertEqual(set(session), MANAGED_KEYS)
+        self.assertEqual(set(session), MANAGED_KEYS | {"compaction"})
 
     def test_the_managed_payload_has_neither_execution_nor_launch_commands(self):
         self.terminals(False)
@@ -135,6 +135,14 @@ class PayloadTests(TerminalCase):
 
 
 class SendTests(TerminalCase):
+    def test_terminal_mode_still_sends_both_session_commands_to_the_terminal(self):
+        pin = self.terminal_session()
+        for index, text in enumerate(("/compact", "/clear")):
+            self.chat.send(OWNER, AGENT, text, f"terminal-cmd-{index:04d}", pin)
+        while self.arbiter.dispatch(AGENT):
+            pass
+        self.assertEqual(self.delivered, ["/compact", "/clear"])
+
     def test_a_message_without_a_pin_is_refused_and_nothing_is_opened(self):
         self.chat.managed = Untouchable()
         for pin in (None, "short"):
@@ -347,7 +355,7 @@ class CatalogTests(unittest.TestCase):
     def test_the_default_catalog_is_the_managed_one(self):
         self.assertEqual(commands.catalog("claude"), commands.catalog("claude", managed=True))
         where = {item["name"]: item["where"] for item in commands.catalog("claude")["commands"]}
-        self.assertEqual((where["/model"], where["/clear"], where["/compact"]), ("unavailable", "unavailable", "chat"))
+        self.assertEqual((where["/model"], where["/clear"], where["/compact"]), ("unavailable", "qorqbot", "qorqbot"))
 
     def test_a_bare_slash_command_is_typed_with_one_trailing_space(self):
         self.assertEqual(commands.delivery_text("/compact"), "/compact ")
@@ -371,6 +379,8 @@ class RouteTests(unittest.TestCase):
         calls = self.calls
 
         class Chat:
+            session_work = SessionWork()
+
             def check_events(self, principal_id, agent_id):
                 calls.append(("check_events", agent_id))
 

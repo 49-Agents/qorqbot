@@ -1,157 +1,110 @@
-"""The fixed kind, stage configuration and column bindings of a CRM table: pure validation, no storage.
-
-A table is created either ``general`` (typed data rows) or ``crm`` (memberships that point at existing Task records) and
-keeps that kind. A CRM's configuration holds bounded pipeline stages with stable IDs; a stage may be retired (kept for
-the history of the memberships that name it) but a referenced stage is never removed. A CRM column is a local
-membership field, or, with ``record_field``, a live projection of one whitelisted Task field. Nothing here evaluates
-an expression: the whitelist is the whole vocabulary, so a column can never name an arbitrary path or a provider lookup.
-"""
+"""The stages and columns of a CRM Table. A column has values of its own, or shows a field of the Task with ``record_field``."""
 
 from __future__ import annotations
 
 import re
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations import errors
 
-GENERAL, CRM = "general", "crm"
-KINDS = (GENERAL, CRM)
-KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-MAX_STAGES, MAX_COLUMNS = 100, 100
-MAX_NAME = 200
-
-# The Task fields a CRM column may project, with the column type each one agrees with. Customer-only fields render null on
-# other Task subtypes; ``fields.<id>`` is checked against the Task scope's custom field definitions.
-RECORD_FIELDS = {
-    "title": "text", "task_type": "text", "status": "text", "overview": "text", "customer_kind": "text",
-    "customer_state": "text", "customer_profile.company": "text", "customer_profile.contact_name": "text",
-    "customer_profile.email": "text", "customer_profile.phone": "text", "customer_profile.website": "text",
-    "customer_profile.notes": "text", "tags": "json"}
+GENERAL, CRM = KINDS = ("general", "crm")
+KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
+CUSTOM_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+MAX_STAGES, MAX_COLUMNS, MAX_NAME = 100, 100, 200
+# The Task fields that a column can show, with its type. ``fields.<id>`` is a custom field.
+RECORD_FIELDS = {**dict.fromkeys((
+    "title", "task_type", "status", "overview", "customer_kind", "customer_state", *(f"customer_profile.{name}" for name in (
+        "company", "contact_name", "email", "phone", "website", "notes"))), "text"), "tags": "json"}
 CUSTOM_PREFIX = "fields."
-# A Task custom field definition type and the CRM column type that can hold it.
+# By the type of a custom field.
 CUSTOM_TYPES = {"string": "text", "int": "number", "bool": "boolean", "date": "date", "enum": "text"}
 
-DEFAULT_COLUMNS = (
-    {"id": "record_name", "name": "Name", "type": "text", "record_field": "title"},
-    {"id": "roles", "name": "Roles", "type": "json", "record_field": "tags"},
-    {"id": "email", "name": "Email", "type": "text", "record_field": "customer_profile.email"},
-)
 
-
-def invalid(message, **details):
-    raise DomainError("validation_error", message, details=details or None)
-
-
-def default_config():
-    """A new CRM has no configured stages: the owner chooses them."""
-    return {"stages": []}
+def require(valid, message, **details):
+    errors.require(valid, message, details=details or None)
 
 
 def default_columns():
-    return [dict(column) for column in DEFAULT_COLUMNS]
-
-
-def kind_checked(kind):
-    if kind not in KINDS:
-        invalid("A table kind is general or crm")
-    return kind
+    return [{"id": "record_name", "name": "Name", "type": "text", "record_field": "title"},
+            {"id": "roles", "name": "Roles", "type": "json", "record_field": "tags"},
+            {"id": "email", "name": "Email", "type": "text", "record_field": "customer_profile.email"}]
 
 
 def config_checked(config):
-    """The normalized CRM configuration ``{"stages": [{id, name, archived?}]}``; names are trimmed."""
-    if not isinstance(config, dict) or set(config) - {"stages"} or not isinstance(config.get("stages", []), list):
-        invalid("A CRM configuration is {stages: [{id, name, archived?}]}")
-    stages, ids, names = [], set(), set()
-    if len(config.get("stages", [])) > MAX_STAGES:
-        invalid(f"A CRM supports up to {MAX_STAGES} stages")
-    for stage in config.get("stages", []):
-        if not isinstance(stage, dict) or set(stage) - {"id", "name", "archived"}:
-            invalid("A stage is {id, name, archived?}")
-        identity, name = stage.get("id"), stage.get("name")
-        if not isinstance(identity, str) or not KEY.fullmatch(identity):
-            invalid("A stage ID is a stable lowercase key")
-        if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_NAME:
-            invalid(f"A stage name is 1-{MAX_NAME} characters")
-        if "archived" in stage and type(stage["archived"]) is not bool:
-            invalid("A stage's archived flag is true or false")
+    """The configuration as it is stored: names trimmed, and ``archived`` only where it is true."""
+    given = config.get("stages", []) if isinstance(config, dict) and not config.keys() - {"stages"} else None
+    require(isinstance(given, list), "A CRM configuration is {stages: [{id, name, archived?}]}")
+    require(len(given) <= MAX_STAGES, f"A CRM supports up to {MAX_STAGES} stages")
+    stages, names = {}, set()
+    for stage in given:
+        require(isinstance(stage, dict) and not stage.keys() - {"id", "name", "archived"}, "A stage is {id, name, archived?}")
+        identity, name, archived = stage.get("id"), stage.get("name"), stage.get("archived", False)
+        require(isinstance(identity, str) and KEY.fullmatch(identity), "A stage ID is a stable lowercase key")
+        require(isinstance(name, str) and 1 <= len(name.strip()) <= MAX_NAME, f"A stage name is 1-{MAX_NAME} characters")
+        require(type(archived) is bool, "A stage's archived flag is true or false")
         folded = " ".join(name.split()).casefold()
-        if identity in ids or folded in names:
-            invalid("Stage IDs and names must be unique", stage_id=identity)
-        ids.add(identity)
+        require(identity not in stages and folded not in names, "Stage IDs and names must be unique", stage_id=identity)
         names.add(folded)
-        stages.append({"id": identity, "name": name.strip(), **({"archived": True} if stage.get("archived") else {})})
-    return {"stages": stages}
+        stages[identity] = {"id": identity, "name": name.strip(), **({"archived": True} if archived else {})}
+    return {"stages": [*stages.values()]}
+
+
+def _stages(config):
+    return {stage["id"]: stage for stage in (config or {}).get("stages", [])}
 
 
 def stage_ids(config):
-    return {stage["id"] for stage in (config or {}).get("stages", [])}
+    return {*_stages(config)}
 
 
 def stage_checked(config, stage_id, *, current=None):
-    """A stage a membership may hold: configured, and not retired unless it already holds it. ``None`` is unset."""
-    if stage_id is None:
-        return None
-    stage = next((s for s in (config or {}).get("stages", []) if s["id"] == stage_id), None)
-    if stage is None:
-        invalid("The stage is not configured on this CRM", stage_id=stage_id)
-    if stage.get("archived") and stage_id != current:
-        invalid("The stage is retired; choose an active stage or leave it unset", stage_id=stage_id)
+    """The stage for an entry that is in the stage ``current``; None is no stage."""
+    if stage_id is not None:
+        stage = _stages(config).get(stage_id)
+        require(stage is not None, "The stage is not configured on this CRM", stage_id=stage_id)
+        require(not stage.get("archived") or stage_id == current,
+                "The stage is retired; choose an active stage or leave it unset", stage_id=stage_id)
     return stage_id
 
 
 def stage_removal_checked(before, after, referenced):
-    """Refuse removing a stage that a membership (removed ones included) still names."""
-    gone = (stage_ids(before) - stage_ids(after)) & set(referenced)
-    if gone:
-        invalid("A referenced stage cannot be removed; move the affected entries first or retire the stage",
-                stage_ids=sorted(gone))
+    gone = sorted((stage_ids(before) - stage_ids(after)) & {*referenced})
+    require(not gone, "A referenced stage cannot be removed; move the affected entries first or retire the stage", stage_ids=gone)
 
 
-def record_field_type(field, definitions=None):
-    """The column type a ``record_field`` projects, or a refusal. ``definitions`` are the table scope's Task custom fields.
-
-    A custom field absent from the table's scope is accepted (a linked Task may live in another scope and renders null
-    where it has no such field); one that exists must agree with the column type."""
+def _shown_type(field, definitions):
+    """The type for a column that shows ``field``. None: any, since the Task can be in another scope with other custom fields."""
     if field in RECORD_FIELDS:
         return RECORD_FIELDS[field]
-    if isinstance(field, str) and field.startswith(CUSTOM_PREFIX):
-        name = field[len(CUSTOM_PREFIX):]
-        if not re.fullmatch(r"^[a-z0-9][a-z0-9_-]{0,31}$", name):
-            invalid("A projected custom field names an existing Task field", record_field=field)
-        spec = (definitions or {}).get(name)
-        return CUSTOM_TYPES[spec["type"]] if spec else None
-    invalid("record_field is not a projectable Task field", record_field=field)
+    require(isinstance(field, str) and field.startswith(CUSTOM_PREFIX), "record_field is not a projectable Task field", record_field=field)
+    name = field.removeprefix(CUSTOM_PREFIX)
+    require(CUSTOM_NAME.fullmatch(name), "A projected custom field names an existing Task field", record_field=field)
+    definition = (definitions or {}).get(name)
+    return definition and CUSTOM_TYPES[definition["type"]]
 
 
 def columns_validated(columns, definitions=None, *, crm):
-    """The normalized column list. Only a CRM may bind a column to a Task field."""
-    if not isinstance(columns, list) or not columns or len(columns) > MAX_COLUMNS:
-        invalid(f"A table has 1-{MAX_COLUMNS} columns")
-    ids, names, result = set(), set(), []
+    """``definitions`` are the custom fields of Tasks in the scope of the Table."""
+    require(isinstance(columns, list) and 1 <= len(columns) <= MAX_COLUMNS, f"A table has 1-{MAX_COLUMNS} columns")
+    ids, names = set(), set()
     for column in columns:
-        if not isinstance(column, dict):
-            invalid("A column is {id, name, type}")
-        identity, name = column["id"], column["name"].strip().casefold()
-        if not name or identity in ids or name in names:
-            invalid("Column IDs and names must be non-empty and unique")
+        require(isinstance(column, dict), "A column is {id, name, type}")
+        identity, name, field = column["id"], column["name"].strip().casefold(), column.get("record_field")
+        require(name and identity not in ids and name not in names, "Column IDs and names must be non-empty and unique")
         ids.add(identity)
         names.add(name)
-        field = column.get("record_field")
         if field is not None:
-            if not crm:
-                invalid("Only a CRM column can project a Task field", column_id=identity)
-            agreed = record_field_type(field, definitions)
-            if agreed is not None and column["type"] != agreed:
-                invalid(f"Column {identity} projects {field}, which is {agreed}", column_id=identity)
-        result.append(dict(column))
-    return result
+            require(crm, "Only a CRM column can project a Task field", column_id=identity)
+            shown = _shown_type(field, definitions)
+            require(shown in (None, column["type"]), f"Column {identity} projects {field}, which is {shown}", column_id=identity)
+    return [dict(column) for column in columns]
 
 
 def bindings_checked(before, after):
-    """A column keeps being local or projected; changing that would strand or fabricate values."""
     old = {column["id"]: column.get("record_field") for column in before}
     for column in after:
-        if column["id"] in old and old[column["id"]] != column.get("record_field"):
-            invalid("A column keeps its Task-field binding; add a new column instead", column_id=column["id"])
+        field = column.get("record_field")
+        require(old.get(column["id"], field) == field, "A column keeps its Task-field binding; add a new column instead",
+                column_id=column["id"])
 
 
 def local_ids(columns):

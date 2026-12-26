@@ -49,6 +49,78 @@ remain in `data`. If all entries returned but some need approval or async work,
 the outer status is `ok` with a warning and `all_ok: false`. Always inspect child
 statuses: outer `ok` alone does not mean all requested effects have been applied.
 
+The MCP text begins with an ordered `operation_statuses` index. Match each `id`
+to the submitted operation. `succeeded`, `failed`, and `not_run` distinguish
+returned calls from skipped calls. An `error_code` names a refusal or stop
+reason where available. `signoff_required` and `accepted` remain distinct from
+success. A failed or unsettled browser command also exposes `browser_outcome`
+before its output. This reports the action, not the transport: a successful
+envelope can carry a failed or uncertain command. Inspect `stopped` and
+completed commands before continuing. Dispatch and stop/continue behavior
+are unchanged.
+
+`uncertain` means the action may already have happened, including if dispatch
+returned no trustworthy receipt. Inspect the page before repeating a browser
+command. For durable writes, verify the effect before any same-key retry.
+An ordinary validation or authorization refusal is not uncertain.
+
+An `inbox_acknowledge` row includes the counts of acknowledged, still-pending
+and unavailable events. `incomplete` in this index does not change the API
+status. A still-pending owner response needs its submission handled, not
+another acknowledgment.
+
+When an incomplete batch would exceed 9,500 characters of MCP error text,
+the text includes `result_cut` and marks shortened entries `detail_omitted`.
+The full per-operation results, subject to their usual individual limits,
+are in MCP `structuredContent`. The text keeps the full status index and
+prioritizes receipts over verbose data. If details are unavailable in a
+text-only client, verify the record or use a narrower read. Do not repeat
+a successful write to recover missing details.
+A timeline cut from this text does not count as read: the next `tasks_get` sends
+it again, and `timeline_get` reads it for the affected Task and its ancestors.
+
+For a batch whose outcomes and small identifiers are all that is needed, the caller
+may set top-level `result_detail: "receipts"`. The default remains `full`; use
+`full` for reads when their contents are needed.
+
+- **Delivery rule**: Receipt children execute normally (including authorization,
+  idempotency, and explicit domain effects such as `inbox_acknowledge` and
+  `inbox_resolve`), while conversation-context delivery is disabled (`deliver_context=False`).
+  Timeline delivery (for Task reads, Task writes, and Task/Project-sourced
+  `signoffs_input_create`), `inbox_list` conversation-delivery paging/recording,
+  and `_extension_notes` delivery/rest-file writes are skipped without advancing
+  delivery revisions. A Task read marks `timeline_omitted` when the Task's own
+  timeline holds something the conversation has not seen; eligible Task writes and
+  Task/Project-sourced signoff creations always mark it. A subsequent normal
+  `tasks_get` or `timeline_get` on the affected item (including a Project source)
+  shows the omitted timeline.
+- **Outcome meanings**: `operation_statuses` reflects the actual effect rather
+  than treating generic `ok` as complete: `queued` and `dispatching` sends stay
+  `queued` and `dispatching` (queued work requires confirmation); `uncertain`,
+  `failed`, and `cancelled` sends retain those statuses; sent messages can be
+  `succeeded`; writes returning only a `job_id` without completion evidence are
+  `accepted`; and partial or otherwise unfinished inbox resolutions (including
+  `event_state=partial`, `open`, `blocked`, `needs_attention`, or non-empty
+  `remaining`/`missing`/`conflicts`/`pending`) are `incomplete`, preserving
+  `event_state`, clause IDs/kinds/missing fields, and exact counts. In receipts
+  mode, `data.all_ok` is `false` whenever any indexed effect is unfinished or
+  failed, while preserving the outer `status`, `isError`, execution order, and
+  stop/continue behavior.
+- **Proof IDs**: Any valid six-character `result.receipt_id` (and nested
+  `result.data.signoff.receipt_id` when a completed signoff carries it) is
+  preserved in place and is never manufactured from request/job/record IDs or
+  promoted to the batch envelope.
+- **Size fallback and recovery**: Receipts stay within `BATCH_ERROR_BUDGET`
+  (9,500 serialized characters) and contain no full child payloads, private
+  image bytes, extra image blocks, or `structuredContent`. If a batch exceeds
+  the budget, reduction drops optional prose, oversized identifiers, and
+  repeated operation names first, and then drops outstanding-work breakdown
+  lists while retaining every label in order, effect statuses, states, issued
+  proof IDs, omission flags (`detail_omitted`, `timeline_omitted`,
+  `breakdown_omitted`), exact counts, and reread paths (`inbox_list(event_id)`
+  for inbox events; normal `tasks_get` or `timeline_get` for timelines). Do not
+  repeat writes just to recover omitted output.
+
 For example, known independent work can be submitted as:
 
 ```json

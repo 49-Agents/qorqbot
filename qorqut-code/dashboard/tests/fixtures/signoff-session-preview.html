@@ -1,0 +1,159 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../app.css">
+<link rel="stylesheet" href="../../css/agent-focus.css">
+<link rel="stylesheet" href="../../css/signoffs.css">
+<link rel="stylesheet" href="../../css/attention-review.css">
+<link rel="stylesheet" href="../../css/chat-view.css">
+<link rel="stylesheet" href="../../css/theme-light.css">
+<style>body{margin:0;padding:16px;width:560px;background:var(--bg)}.ref{margin-bottom:14px}</style>
+<div class="agpad"><div class="tbody"><div class="agfocus agfocus-surface-open" style="height:640px;width:560px;display:flex;flex-direction:column"><section class="agfocus-surface"><div class="agfocus-surface-bar"><button class="agfocus-close" aria-label="Close">× Close</button><span class="agfocus-surface-title">Signoffs</span></div><div class="agfocus-surface-body"><div class="agfocus-expansion-content"></div></div></section></div></div></div>
+<pre id="out" hidden></pre>
+<script src="../../js/safe-links.js"></script>
+<script>
+const state = {agents: [], project: 'demo', projects: [{id: 'b1', slug: 'demo', name: 'Demo'}], session: null};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sjDateTime = d => String(d), aicon = () => '', newRequestId = () => 'req';
+const coreData = r => r.data;
+const calls = []; let resolveWrite;
+const post = (url, body) => {
+  if (url === '/root/attention-queue') return Promise.resolve({data: {items: []}});
+  calls.push({url, body});
+  return new Promise(resolve => {
+    resolveWrite = () => {
+      const parts = url.split('/'), id = parts.at(-2), action = parts.at(-1);
+      const signoff = {...items[id], state: action === 'approve' ? 'approved' : 'rejected', status_revision: 2,
+        decision: {at: new Date().toISOString(), feedback: body.feedback}};
+      items[id] = signoff;
+      resolve({status: 'ok', data: {signoff}});
+    };
+  });
+};
+const LONG_BRIEF = 'Find the regional book fairs, craft markets, and school reading days this spring and summer that still have a free stand for small publishers. Check the sign-up dates, stand prices, and the earlier visitor counts, then write an ordered list on the task with a link and a reason for each.';
+const SCHED_BRIEF = 'Look through the newly announced book fairs each Monday morning, keep the ones with free stands in the next two months, check whether we already have enough printed copies ready, and post the best three with their sign-up dates so we can choose which of them to visit.';
+const TYPE_INSTRUCTIONS = 'Produce a short garden tour film with calm voiceover breaks, slow walks along each flower bed, and one short label for every plant shown. Check sound levels, first and last cards, and the picture size before handing the final cut to the head gardener.';
+const field = (path, after, before = null) => ({path, before, after});
+const sessionRes = {resource_type: 'session', resource_id: 'new', label: 'Session'};
+const schedRes = {resource_type: 'session_schedule', resource_id: 'new', label: 'Session schedule'};
+const typeRes = {resource_type: 'agent_type', resource_id: 'new', label: 'Agent type'};
+const typeEditRes = {resource_type: 'agent_type', resource_id: 'garden-tour-film', label: 'Agent type: garden-tour-film'};
+const editRes = {resource_type: 'schedules', resource_id: 'sched-1', label: 'Session schedule: Weekly'};
+const baseItem = (id, operation_name, title, preview) => ({
+  id, state: 'pending', category: 'internal_change', operation_name, review_project_id: null,
+  status_revision: 1, proposal_revision: 1, payload_hash: 'h-' + id, actionable: true, title,
+  editable_fields: [], rejection_requires_message: false, proposer_agent_id: 'a1',
+  proposer_display_name: 'Ordubashy', created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+  preview,
+});
+const items = {
+  session: baseItem('session', 'sessions_start', 'Start a session: Find book fairs with stands', {
+    title: 'Start a session: Find book fairs with stands', rationale: '', affected_scope: {kind: 'global'},
+    resources: [sessionRes],
+    // Fields arrive sorted alphabetically by path from StructuredPreview; signoffs.js orders them for display.
+    changes: [{kind: 'structured', resource: sessionRes, fields: [
+      field('brief', LONG_BRIEF),
+      field('client', 'claude'),
+      field('effort', 'medium'),
+      field('model', 'sonnet'),
+      field('task', 'q7m4xk · Find book fairs with stands'),
+      field('toolkits', ['calendar', 'gmail']),
+      field('type', 'general'),
+    ]}],
+    effects: ['The session opens when there is room.'],
+  }),
+  schedule: baseItem('schedule', 'schedules_session_set', 'Create session schedule: Weekly fair run', {
+    title: 'Create session schedule: Weekly fair run', rationale: '', affected_scope: {kind: 'global'},
+    resources: [schedRes],
+    changes: [{kind: 'structured', resource: schedRes, fields: [
+      field('arguments', {topic: 'bookfair'}),
+      field('brief', SCHED_BRIEF),
+      field('client', 'claude'),
+      field('model', 'sonnet'),
+      field('type', 'general'),
+      field('when', "cron '0 9 * * 1' (America/New_York)"),
+      field('workflow', 'flows/bookfair'),
+    ]}],
+    effects: [],
+  }),
+  edit: baseItem('edit', 'schedules_session_set', 'Replace session schedule: Weekly', {
+    title: 'Replace session schedule: Weekly', rationale: '', affected_scope: {kind: 'global'},
+    resources: [editRes],
+    changes: [{kind: 'structured', resource: editRes, fields: [
+      field('name', 'Weekly fair run', 'Weekly'),
+      field('status', 'active', 'paused'),
+      field('client', 'codex', 'claude'),
+      field('model', 'gpt-5', 'sonnet'),
+      field('effort', 'high', 'medium'),
+      field('when', "cron '0 10 * * 1' (UTC)", "cron '0 9 * * 1' (UTC)"),
+    ]}],
+    effects: [],
+  }),
+  agentType: baseItem('agentType', 'sessions_type_save', 'Save the agent type garden-tour-film', {
+    title: 'Save the agent type garden-tour-film', rationale: '', affected_scope: {kind: 'global'},
+    resources: [typeRes],
+    changes: [{kind: 'structured', resource: typeRes, fields: [
+      field('client', 'claude'),
+      field('description', 'Cuts garden tour videos for spring visitors.'),
+      field('effort', 'high'),
+      field('id', 'garden-tour-film'),
+      field('instructions', TYPE_INSTRUCTIONS),
+      field('model', 'sonnet'),
+      field('title', 'Garden tour film'),
+      field('toolkits', ['video', 'slides']),
+      field('workflow', 'flows/tour-cut'),
+    ]}],
+    effects: ['Writes operations/agents/garden-tour-film/type.yaml. Toolkits: video, slides.'],
+  }),
+  agentTypeEdit: baseItem('agentTypeEdit', 'sessions_type_save', 'Save the agent type garden-tour-film', {
+    title: 'Save the agent type garden-tour-film', rationale: '', affected_scope: {kind: 'global'},
+    resources: [typeEditRes],
+    changes: [{kind: 'structured', resource: typeEditRes, fields: [
+      field('description', 'Cuts and captions garden visit videos.', 'Cuts garden tour videos for spring visitors.'),
+      field('effort', 'high', null),
+      field('title', 'Garden tour film v2', 'Garden tour film'),
+      field('toolkits', ['video'], ['video', 'slides']),
+    ]}],
+    effects: ['Writes operations/agents/garden-tour-film/type.yaml. Toolkits: video.'],
+  }),
+};
+const api = async url => {
+  if (url === '/session') return {status: 'ok', data: {principal_kind: 'human', is_owner: true, principal_id: 'o1'}};
+  if (url === '/root/attention-queue') return {data: {items: []}};
+  if (url.startsWith('/root/signoffs?')) return {data: {items: Object.values(items).filter(s => s.state === 'pending')}};
+  const found = items[decodeURIComponent(url.split('/').pop())];
+  return {status: 'ok', data: {signoff: found}};
+};
+const globalAgentProfile = () => null, globalAgentProfiles = [1], identityAvatar = () => '', RW_CHAT_ICON = '', SVG_X = '', SVG_CHECK = '', T_VIEW_ICON = {signoffs: ''};
+const taskProjectLabel = () => 'Global', projectPortraitHtml = () => '';
+</script>
+<script src="../../js/relative-time.js"></script>
+<script src="../../js/feedback.js"></script>
+<script src="../../js/chat-view.js"></script>
+<script>
+let sessionRequest = null;
+const loadSession = () => state.session ? Promise.resolve(state.session) : (sessionRequest ||= api('/session').then(body => state.session = coreData(body)).catch(() => null).finally(() => { sessionRequest = null; }));
+const failureError = code => Object.assign(new Error(code), {code, details: {}});
+</script>
+<script src="../../js/signoffs.js"></script>
+<script>
+const embeddedAgentPane = true;
+let leave, dispose, currentSession;
+window.focusExpansion = {async open({title, mount}) {
+  if (leave && !await leave()) return null;
+  if (currentSession) await currentSession.close();
+  const host = document.querySelector('.agfocus-expansion-content'); host.replaceChildren();
+  const shell = host.closest('.agfocus-surface'); shell.setAttribute('aria-label', title); shell.querySelector('.agfocus-surface-title').textContent = title;
+  const listeners = [];
+  const session = {host, isCurrent: () => currentSession === session, setTitle(v) { shell.querySelector('.agfocus-surface-title').textContent = v; },
+    setBeforeLeave(fn) { leave = fn; }, onDispose(fn) { listeners.push(fn); },
+    async close() { if (!this.isCurrent() || leave && !await leave()) return false; dispose?.(); dispose = null; leave = null; currentSession = null; listeners.forEach(fn => fn()); host.replaceChildren(); return true; }};
+  currentSession = session; dispose = mount(host, session); return session;
+}};
+document.querySelector('.agfocus-close').onclick = () => currentSession?.close();
+const workRelatedChips = () => {}, accessLost = () => false, remAttempts = new Map(), remVerifiedOwner = async () => 'o1';
+</script>
+<script src="../../js/signoff-attention.js"></script>
+<script>
+window.openItem = id => sgFocusOpen('Signoffs', {workspace: () => 'demo', global: true, execution: true, item: () => ({id, projectId: null})});
+window.testHarness = {calls, items, LONG_BRIEF, SCHED_BRIEF, TYPE_INSTRUCTIONS, releaseWrite() { resolveWrite?.(); }};
+</script>

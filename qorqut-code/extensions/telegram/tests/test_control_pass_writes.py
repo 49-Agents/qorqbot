@@ -8,6 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, new_id
@@ -17,9 +22,10 @@ from qorqut.composition.assembly import host_assembly
 from qorqut.extensions import ExtensionSet
 from qorqut.service.changes import ChangeFeed
 from qorqut_telegram import store
+from qorqut_telegram.api import TelegramApiError
 from qorqut_telegram.bridge import TelegramBridge
 from qorqut_telegram.config import ChatBinding, TelegramConfig
-from qorqut_telegram.extension import Telegram
+from telegram_store import StoredTelegram
 
 NOW = "2026-11-01T09:00:00.000000Z"
 PAST = "2026-11-01T08:00:00.000000Z"
@@ -61,7 +67,7 @@ class ControlPassWrites(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.database = Database(Path(folder.name) / "operations.sqlite",
-                                 assembly=host_assembly(ChangeFeed(), ExtensionSet((Telegram(),)))).initialize_target()
+                                 assembly=host_assembly(ChangeFeed(), ExtensionSet((StoredTelegram(),)))).initialize_target()
         self.addCleanup(self.database.close)
         self.agent = new_id()
         with self.database.transaction() as uow:
@@ -239,6 +245,53 @@ class ControlPassWrites(unittest.TestCase):
         row, = self.read("SELECT * FROM telegram_owner_inputs WHERE id=?", identity)
         self.assertEqual((row["state"], row["error_code"]), ("expired", "expired"))
         self.assertFalse(self.bridge.owner_inputs.reconcile())
+
+
+    # ----- maintenance that starts while the provider is answering ---------------------------------------------------
+
+    def maintenance(self, state):
+        with self.database.transaction() as uow:
+            gates = uow.repository("maintenance_state")
+            gate = gates.get("service")
+            if gate is None:
+                gates.insert({"id": "service", "state": state, "message": "closed for a test"})
+            else:
+                gates.update("service", {"state": state}, expected_revision=gate["revision"])
+
+    def closing(self, method, error):
+        """The provider call that fails with ``error`` just as maintenance closes writes."""
+        def call(*_args, **_kwargs):
+            self.maintenance("closed")
+            raise error
+        return patch.object(self.api, method, call)
+
+    def test_a_send_that_failed_as_maintenance_began_is_sent_afterwards(self):
+        outbox = self.queued_send()
+        with self.closing("send_message", TelegramApiError("rate_limited", "Too Many Requests", retry_after=0.0)):
+            self.assertTrue(self.bridge.dispatcher.dispatch_one(uploads=False))
+        with self.assertRaises(DomainError):
+            self.bridge.dispatcher.run()
+        self.maintenance("open")
+        self.assertTrue(self.bridge.dispatcher.flush())
+        row, = self.read("SELECT * FROM telegram_outbox WHERE id=?", outbox)
+        self.assertEqual((row["state"], row["error_code"]), ("queued", "rate_limited"))
+        self.bridge.clock = lambda: store.parse(LATER)
+        self.assertTrue(self.bridge.dispatcher.dispatch_one(uploads=False))
+        self.assertEqual(self.api.sent, ["hello"])
+
+    def test_a_deletion_that_failed_as_maintenance_began_is_tried_again(self):
+        self.queued_cleanup(provider_id=55)
+        with self.closing("delete_message", TelegramApiError("unreachable", "ConnectionRefusedError")):
+            self.assertTrue(self.bridge.cleanup.one())
+        self.maintenance("open")
+        self.bridge.cleanup.run()
+        job, = self.read("SELECT * FROM telegram_cleanup_jobs")
+        self.assertEqual((job["state"], job["error_code"]), ("queued", "unreachable"))
+        self.bridge.clock = lambda: store.parse(LATER)
+        self.assertTrue(self.bridge.cleanup.run())
+        self.assertEqual(self.api.deleted, [55])
+        job, = self.read("SELECT * FROM telegram_cleanup_jobs")
+        self.assertEqual(job["state"], "deleted")
 
 
 if __name__ == "__main__":

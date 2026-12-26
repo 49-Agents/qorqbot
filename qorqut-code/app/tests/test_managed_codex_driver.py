@@ -19,6 +19,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from qorqut.managed_runtime import codex_driver
 from qorqut.managed_runtime.codex_driver import CodexSession, CodexSessionError
@@ -897,6 +898,25 @@ class InterruptTests(DriverCase):
         self.assertEqual((finished["status"], finished["message_uuids"]), ("interrupted", [message_uuid]))
         session.close()
 
+    def test_an_early_interrupt_whose_message_is_lost_does_not_stop_the_next_turn(self):
+        for lost in ("refused", "orphaned"):
+            with self.subTest(lost=lost):
+                session, sent = self.make()[0], []
+                self.sessions.remove(session)       # never started: only what it writes is looked at
+                session._transport = mock.Mock(write=sent.append)
+                session._state, session._ready, session._thread_id = "running", True, str(uuid.uuid4())
+                first = self.send(session, "one")
+                self.assertTrue(session.interrupt())
+                if lost == "refused":
+                    session._on_message({"id": sent[-1]["id"], "error": {"code": -32600, "message": "not now"}})
+                else:
+                    session._inflight[first] = "accepted"
+                    session._drop_orphans()
+                self.assertFalse(session.busy)
+                self.send(session, "two")
+                session._on_message({"id": sent[-1]["id"], "result": {"turn": {"id": "turn-2"}}})
+                self.assertEqual([record["method"] for record in sent], ["turn/start", "turn/start"])
+
     def test_interrupt_for_a_turn_that_already_ended_gets_no_answer_and_nothing_hangs(self):
         session, recorder = self.make()
         session.start()
@@ -974,10 +994,17 @@ class AccountLabelTests(DriverCase):
         self.assertEqual((finished["error_kind"], finished["reason"]), ("sign_in", "unauthorized"))
         session.close()
 
+    def test_a_full_context_window_is_labelled(self):
+        session, recorder = self.make()
+        session.start()
+        finished = self.finish(session, recorder, {"message": "stream failed", "codexErrorInfo": "contextWindowExceeded"})
+        self.assertEqual((finished["status"], finished["error_kind"]), ("error", "context_full"))
+        session.close()
+
     def test_other_failures_are_not_labelled(self):
         session, recorder = self.make()
         session.start()
-        for info in ("serverOverloaded", "contextWindowExceeded", {"httpConnectionFailed": {"httpStatusCode": 502}}):
+        for info in ("serverOverloaded", {"httpConnectionFailed": {"httpStatusCode": 502}}):
             finished = self.finish(session, recorder, {"message": "stream failed", "codexErrorInfo": info})
             self.assertIn("error_kind", finished)
             self.assertIsNone(finished["error_kind"])

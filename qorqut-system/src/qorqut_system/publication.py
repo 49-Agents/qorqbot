@@ -1,15 +1,10 @@
-"""Exclusive publication of a fully written file, on the version this system uses."""
-
-from __future__ import annotations
-
 import sys
 
 if sys.platform == "win32":
-    from .publication_windows import (RENAME_EXCL, Pending, anonymous_file, discard, prepare_publication, publish,
-                                      publication_supported, require_anonymous_publication, require_same_device)
+    from . import publication_windows as _half
 else:
-    from .publication_unix import (RENAME_EXCL, Pending, anonymous_file, discard, prepare_publication, publish,
-                                   publication_supported, require_anonymous_publication, require_same_device)
+    from . import publication_unix as _half
 
 __all__ = ["RENAME_EXCL", "Pending", "anonymous_file", "discard", "prepare_publication", "publish",
            "publication_supported", "require_anonymous_publication", "require_same_device"]
+globals().update({name: getattr(_half, name) for name in __all__})

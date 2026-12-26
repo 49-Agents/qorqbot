@@ -2,11 +2,10 @@
 ``GET/POST /api/root/context-filing`` (``shared_context/filing_settings.py``).
 
 Automatic is the default and follows the client Ordubashy uses; the owner may choose Claude Code or Codex and a model, with
-``claude-sonnet-5-5`` and ``gpt-6.1-terra`` as the defaults. The choice is read again at every filing attempt. Nothing here
+``claude-sonnet-5-6`` and ``gpt-6.1-terra`` as the defaults. The choice is read again at every filing attempt. Nothing here
 starts a CLI: the runner returned for an attempt is inspected, not run. The route runs through the real ``HTTPAPI`` dispatch
 with a stub runtime; without the service extras it is skipped.
 """
-import isolated_cli_environment  # noqa: F401  before any Qorqbot import
 
 from contextlib import contextmanager
 import json
@@ -90,11 +89,11 @@ class Choosing(unittest.TestCase):
         self.assertEqual(filing_client.choose(None, "codex", broken), "codex")
 
     def test_the_default_models_are_sonnet_5_5_and_gpt_6_1_terra(self):
-        self.assertEqual(filing_client.DEFAULT_MODELS, {"claude": "claude-sonnet-5-5", "codex": "gpt-6.1-terra"})
-        self.assertEqual(filing_client.model_for("claude", None), ("claude-sonnet-5-5", True))
+        self.assertEqual(filing_client.DEFAULT_MODELS, {"claude": "claude-sonnet-5-6", "codex": "gpt-6.1-terra"})
+        self.assertEqual(filing_client.model_for("claude", None), ("claude-sonnet-5-6", True))
         self.assertEqual(filing_client.model_for("codex", None), ("gpt-6.1-terra", True))
         self.assertEqual(filing_client.model_for("claude", "claude-opus-5-5"), ("claude-opus-5-5", False))
-        self.assertEqual(filing_client.model_for("claude", "gpt-6-luna"), ("claude-sonnet-5-5", True), "the other family is not used")
+        self.assertEqual(filing_client.model_for("claude", "gpt-6-luna"), ("claude-sonnet-5-6", True), "the other family is not used")
         self.assertEqual(filing_client.model_for("codex", "sonnet"), ("gpt-6.1-terra", True))
 
 
@@ -116,7 +115,7 @@ class Attempts(base.Fixture):
         chosen = runner.for_attempt()
         self.assertIsInstance(chosen, ClaudeRunner)
         self.assertEqual((chosen.config.executable, chosen.config.model, chosen.config.effort, chosen.config.propagation_timeout),
-                         ("/opt/qorqbot/claude-current/claude", "claude-sonnet-5-5", "max", 600))
+                         ("/opt/qorqbot/claude-current/claude", "claude-sonnet-5-6", "max", 600))
         self.assertEqual(chosen.environment, {"HOME": "/Users/owner", "CLAUDE_CONFIG_DIR": "/q/instance/home/claude",
                                               "PATH": "/q/bin:/usr/bin", "DISABLE_UPDATES": "1"})
         self.assertEqual(self.runner("codex", claude=True, codex=True).for_attempt().config.model, "gpt-6.1-terra")
@@ -130,7 +129,7 @@ class Attempts(base.Fixture):
     def test_a_claude_only_installation_files_with_claude_when_ordubashy_was_set_to_codex(self):
         chosen = self.runner("codex", claude=True).for_attempt()
         self.assertIsInstance(chosen, ClaudeRunner)
-        self.assertEqual(chosen.config.model, "claude-sonnet-5-5")
+        self.assertEqual(chosen.config.model, "claude-sonnet-5-6")
 
     def test_the_owners_choice_and_model_apply_from_the_next_attempt(self):
         runner = self.runner("claude", claude=True, codex=True)
@@ -143,7 +142,7 @@ class Attempts(base.Fixture):
     def test_a_client_that_cannot_run_fails_the_attempt_naming_it_and_where_to_fix_it(self):
         runner = self.runner("codex")
         with self.assertRaisesRegex(RunnerError, r"^Context filing uses Codex, which is not signed in for Qorqbot\. Sign in under "
-                                                 r"Settings > Model/Provider"):
+                                                 r"Settings > Agents"):
             runner.for_attempt()
         self.located.pop("codex")
         with self.assertRaisesRegex(RunnerError, r"^Context filing uses Codex, which is not installed for Qorqbot\. Download it"):
@@ -152,7 +151,7 @@ class Attempts(base.Fixture):
     def test_run_without_for_attempt_still_uses_the_choice_of_now(self):
         runner = self.runner("claude", claude=True)
         with mock.patch.object(ClaudeRunner, "run", autospec=True, side_effect=lambda chosen, **kw: chosen.config.model):
-            self.assertEqual(runner.run(stage="bootstrap", instructions="", payload={}, directory="."), "claude-sonnet-5-5")
+            self.assertEqual(runner.run(stage="bootstrap", instructions="", payload={}, directory="."), "claude-sonnet-5-6")
 
 
 class Coordinator(base.Fixture):
@@ -221,10 +220,10 @@ class Routes(base.Fixture):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "private, no-store")
         self.assertEqual(response.json()["data"], {
-            "client": None, "model": None, "effective_client": "claude", "effective_model": "claude-sonnet-5-5",
+            "client": None, "model": None, "effective_client": "claude", "effective_model": "claude-sonnet-5-6",
             "model_default": True, "model_fits": True, "coordinator_client": "claude", "automatic_client": "claude",
             "clients": {"claude": {"ready": True}, "codex": {"ready": True}},
-            "defaults": {"claude": "claude-sonnet-5-5", "codex": "gpt-6.1-terra"},
+            "defaults": {"claude": "claude-sonnet-5-6", "codex": "gpt-6.1-terra"},
             "suggestions": {name: list(values) for name, values in filing_client.SUGGESTIONS.items()}, "fixed": None})
         self.assertFalse(filing_client.settings_file(self.paths).exists(), "a read writes nothing")
 
@@ -241,7 +240,7 @@ class Routes(base.Fixture):
         self.assertEqual((refused.status_code, refused.json()["error"]["code"]), (422, "validation_error"))
         self.assertIn("gpt-6-luna is a Codex model, and Context filing uses Claude Code", refused.json()["error"]["message"])
         data = self.post({"client": "claude"}).json()["data"]
-        self.assertEqual((data["client"], data["model"], data["effective_model"]), ("claude", None, "claude-sonnet-5-5"))
+        self.assertEqual((data["client"], data["model"], data["effective_model"]), ("claude", None, "claude-sonnet-5-6"))
 
     def test_bad_bodies_are_refused(self):
         for body in ({"effort": "max"}, {"client": "gemini"}, {"model": "-x"}):

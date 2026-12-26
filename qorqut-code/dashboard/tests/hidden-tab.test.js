@@ -11,7 +11,7 @@ const path = require('node:path');
 const source = name => fs.readFileSync(path.join(__dirname, '../js', name), 'utf8');
 const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
 
-// A page: a fake clock and timers, a document whose visibility the test flips, the real store.js and desktop-notify.js, and the
+// A page: a fake clock and timers, a document whose visibility the test flips, the real store.js, read-cache.js and desktop-notify.js, and the
 // requests every `api`/`post` call records. `window` is the context itself, as in the browser.
 function page({notify = {}, extra = {}} = {}) {
   let now = 1_000_000, seq = 0;
@@ -22,7 +22,7 @@ function page({notify = {}, extra = {}} = {}) {
     querySelectorAll: () => [], querySelector: () => null, createElement: () => ({}), hasFocus: () => true, body: {append() {}}};
   const Notification = Object.assign(function () {}, {permission: notify.permission || 'default'});
   const context = {document, Date: {now: () => now}, JSON, Promise, Map, Set, Object, Array, Math, String, Number, Event: class {},
-    URLSearchParams, Intl, console, Notification,
+    URLSearchParams, Intl, console, Notification, structuredClone,
     addEventListener: (t, f) => add('window', t, f), removeEventListener() {},
     localStorage: {getItem: () => JSON.stringify(notify.prefs || {}), setItem() {}},
     sessionStorage: {getItem: () => null, setItem() {}},
@@ -33,7 +33,7 @@ function page({notify = {}, extra = {}} = {}) {
   context.window = context;
   vm.createContext(context);
   const run = (...names) => names.forEach(name => vm.runInContext(source(name), context));
-  run('store.js', 'desktop-notify.js');
+  run('store.js', 'read-cache.js', 'desktop-notify.js');
   const advance = async ms => {
     const end = now + ms;
     for (;;) {
@@ -63,15 +63,6 @@ test('tabHiddenFor is false while visible, true while hidden, and false for a hi
   const refused = page({notify: {permission: 'denied', prefs: {replies: true}}});
   refused.document.hidden = true;
   assert.equal(refused.context.tabHiddenFor('replies'), true, 'the browser does not allow notifications');
-});
-
-test('visibleInterval does not run while hidden and runs on its pace again when the tab is back', async () => {
-  const p = page();
-  let runs = 0;
-  p.context.visibleInterval(() => runs++, 60000);
-  await p.advance(120000); assert.equal(runs, 2);
-  await p.setHidden(true); await p.advance(300000); assert.equal(runs, 2);
-  await p.setHidden(false); await p.advance(60000); assert.equal(runs, 3);
 });
 
 test('onTabBack runs once for the visibility change and the focus of one return, and again for every later return', async () => {
@@ -138,27 +129,54 @@ test('reply notifications: with replies on for desktop notifications a hidden ta
 });
 
 // ---------------------------------------------------------------- reminders
+// A due reminder as schedules_list returns it.
+const schedOf = r => ({id: r.reminder_id, revision: 2, status: 'paused', next_at: null, when: {kind: 'once', at: r.due_at, timezone: 'UTC'},
+  reminder: {reminder_id: r.reminder_id, recipient_id: 'owner', project_id: null, text: r.text, time_critical: r.time_critical === true,
+    linked_item: null, due: true, due_at: r.due_at, occurrence_id: r.occurrence_id}});
 function reminderPage(notify) {
   class Node { constructor() { this.style = {setProperty() {}}; this.classList = {add() {}, remove() {}}; this.isConnected = true; } addEventListener() {} setAttribute() {} appendChild() {} remove() {} }
   const p = page({notify, extra: {
     embeddedAgentPane: false, state: {session: {principal_id: 'owner'}, projects: []}, loadSession: async () => ({principal_id: 'owner', principal_kind: 'human', is_owner: true}),
-    post: async url => { p.requests.push(url); return {reminders: []}; }, api: async () => ({}), requestAnimationFrame() {}, $: () => new Node(), agentGlyph: () => ''}});
+    post: async url => { p.requests.push(url); return {schedules: []}; }, api: async () => ({}), requestAnimationFrame() {}, $: () => new Node(), agentGlyph: () => ''}});
   p.run('relative-time.js', 'reminders.js');
   return p;
 }
 
-test('reminders: a hidden tab with reminders off asks for nothing and the return polls once', async () => {
+test('reminders: a hidden tab with reminders off still polls every 30 seconds, for time-critical ones, and the return polls once', async () => {
   const p = reminderPage();
   await flush();
-  assert.equal(count(p, '/root/operations/reminders_list'), 1);
+  assert.equal(count(p, '/root/operations/schedules_list'), 1);
   await p.setHidden(true);
   p.requests.length = 0;
-  await p.advance(600000);
-  assert.deepEqual(p.requests, []);
+  await p.advance(120000);
+  assert.equal(count(p, '/root/operations/schedules_list'), 4);
+  p.requests.length = 0;
   await p.setHidden(false);
-  assert.equal(count(p, '/root/operations/reminders_list'), 1);
+  assert.equal(count(p, '/root/operations/schedules_list'), 1);
   await p.advance(30000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 2);
+  assert.equal(count(p, '/root/operations/schedules_list'), 2);
+});
+
+test('reminders: a hidden tab with reminders off shows and sounds only a time-critical reminder; the return shows the others', async () => {
+  const notes = [], rung = [];
+  const due = [{reminder_id: 'a', state: 'due', occurrence_id: 'o1', text: 'Water plants', due_at: '2026-12-14T10:00:00Z'},
+    {reminder_id: 'b', state: 'due', occurrence_id: 'o2', text: 'In 5 min: Client call at 3:00 PM', due_at: '2026-12-14T14:55:00Z', time_critical: true}];
+  const p = page({extra: {
+    embeddedAgentPane: false, state: {session: {principal_id: 'owner'}, projects: []}, loadSession: async () => ({principal_id: 'owner'}),
+    post: async url => { p.requests.push(url); return {schedules: p.hiddenNow ? due.map(schedOf) : []}; }, api: async () => ({}),
+    notify: note => notes.push(note), urgentAlert: {ring: alert => { rung.push(alert.key); return true; }},
+    Date: class extends Date { static now() { return Date.parse('2026-12-14T14:55:00Z'); } }}});
+  p.run('relative-time.js', 'reminders.js');
+  await flush();
+  await p.setHidden(true);
+  p.hiddenNow = true;
+  await p.advance(30000);
+  assert.deepEqual(notes.map(n => [n.text, n.urgent]), [['In 5 min: Client call at 3:00 PM', true]]);
+  assert.deepEqual(rung, ['reminder:b:o2']);
+  await p.setHidden(false);
+  assert.deepEqual(notes.map(n => n.text), ['In 5 min: Client call at 3:00 PM', 'Water plants']);
+  assert.equal(notes[1].urgent, false);
+  assert.deepEqual(rung, ['reminder:b:o2'], 'an ordinary reminder never sounds');
 });
 
 test('reminders: with reminders on for desktop notifications a hidden tab still polls every 30 seconds', async () => {
@@ -167,7 +185,7 @@ test('reminders: with reminders on for desktop notifications a hidden tab still 
   await p.setHidden(true);
   p.requests.length = 0;
   await p.advance(120000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 4);
+  assert.equal(count(p, '/root/operations/schedules_list'), 4);
 });
 
 // ---------------------------------------------------------------- signoff attention strip
@@ -178,14 +196,16 @@ function attentionPage(notify) {
   return p;
 }
 
-test('signoff strip: a hidden tab with signoffs off reads nothing; the return reads once even with a held-back event', async () => {
+test('signoff strip: a hidden tab with signoffs off reads only the deliveries, each minute; the return reads once even with a held-back event', async () => {
   const p = attentionPage();
   await flush();
   assert.equal(count(p, '/me/attention'), 2, 'the first read is the overview and the deliveries');
   await p.setHidden(true);
   p.requests.length = 0;
   await p.advance(600000);
-  assert.deepEqual(p.requests, []);
+  assert.deepEqual([...new Set(p.requests)], ['/me/attention/deliveries'], 'deliveries alone, for urgent ones to sound');
+  assert.equal(p.requests.length, 10);
+  p.requests.length = 0;
   p.context.storeNotify('signoffs', null);          // an event held back while hidden
   await p.advance(1000);
   assert.deepEqual(p.requests, []);
@@ -313,7 +333,7 @@ test('after five minutes hidden reminders are polled every 30 s again', async ()
   const p = reminderPage();
   await flush(); await away(p);
   await p.advance(90000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 3);
+  assert.equal(count(p, '/root/operations/schedules_list'), 3);
 });
 
 // ---------------------------------------------------------------- Context tab

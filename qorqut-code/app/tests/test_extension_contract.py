@@ -18,6 +18,7 @@ from qorqut import extension_contract as contract
 from qorqut_agentic.files import split_path
 
 EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "network"
+CONTENT = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "content"
 REPOSITORY = Path(__file__).resolve().parents[3]
 PACKAGE_MAP = REPOSITORY / "qorqut-code" / "app" / "package-sources.json"
 WORKFLOW = {"schema_version": 1, "id": "first-use", "description": "Set up the first Connections.",
@@ -194,11 +195,118 @@ class ManifestTest(Case):
             self.manifest(lambda d: d["setup"].update(kind=kind))
             self.assertEqual(self.findings(), [])
 
-    def test_setup_fields_are_required_exactly_for_key(self):
+    def test_setup_fields_are_required_for_key_and_allowed_for_pairing(self):
         self.manifest(lambda d: d["setup"].update(kind="key"))
         self.assertFinding("`setup.fields` is required")
-        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}]))
-        self.assertFinding("`setup.fields` is allowed only")
+        for kind in ("none", "sign-in"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: d["setup"].update(kind=kind, fields=[{"id": "a", "label": "A"}]))
+                self.assertFinding("`setup.fields` is allowed only")
+
+    def test_setup_fields_with_pairing(self):
+        # A pairing extension may list the values it needs before a code can be shown (Telegram's bot token).
+        fields = [{"id": "bot_token", "label": "Bot token from @BotFather", "secret": True}]
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=fields))
+        self.assertEqual(self.findings(), [])
+        manifest = contract.load_manifest(self.folder)
+        self.assertEqual(manifest.setup_kind, "pairing")
+        self.assertEqual([(field.id, field.label, field.secret) for field in manifest.setup_fields],
+                         [("bot_token", "Bot token from @BotFather", True)])
+        # They are held to the same rules as a key's: a field needs an id and a label, and no id twice.
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}, {"label": "B"}]))
+        self.assertFinding("`setup.fields` entry 2 needs a non-empty `id`")
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]))
+        self.assertFinding("`setup.fields` repeats the id 'a'")
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[]))
+        self.assertFinding("`setup.fields` must be a non-empty list")
+
+    def test_sign_in_is_a_second_way_in_for_kind_key_only(self):
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        # Without it nothing changes: the manifest reads as before and the flag is false.
+        self.manifest(lambda d: d["setup"].update(kind="key", fields=key))
+        self.assertEqual(self.findings(), [])
+        self.assertFalse(contract.load_manifest(self.folder).setup_sign_in)
+        for value in (True, False):
+            self.manifest(lambda d: d["setup"].update(kind="key", fields=key, sign_in=value))
+            self.assertEqual(self.findings(), [])
+            self.assertIs(contract.load_manifest(self.folder).setup_sign_in, value)
+        for kind in ("none", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(kind=kind, sign_in=True)))
+                self.assertFinding("`setup.sign_in` is allowed only when the setup kind is key")
+        self.manifest(lambda d: d["setup"].update(kind="key", fields=key, sign_in="yes"))
+        self.assertFinding("`setup.sign_in` must be true or false")
+
+    def test_setup_tools_are_the_extensions_own_tools_and_optional(self):
+        # Without it the manifest reads as before: none.
+        self.assertEqual(contract.load_manifest(self.folder).setup_tools, ())
+        self.assertEqual(contract.load_manifest(EXAMPLE.parent / "keyed").setup_tools, ())
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        for kind in ("key", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(
+                    kind=kind, tools=["network_start", "network_setup"], **({"fields": key} if kind == "key" else {}))))
+                self.assertEqual(self.findings(), [])
+                self.assertEqual(contract.load_manifest(self.folder).setup_tools, ("network_start", "network_setup"))
+
+    def test_setup_tools_are_refused_when_they_cannot_be_the_extensions_own(self):
+        self.manifest(lambda d: d["setup"].update(kind="sign-in"))
+        refusals = {
+            "kind none": ("none", ["network_start"], "`setup.tools` is allowed only when the setup kind is key, sign-in or pairing."),
+            "empty": ("sign-in", [], "`setup.tools` must be a non-empty list of tool names."),
+            "not a list": ("sign-in", "network_start", "`setup.tools` must be a non-empty list of tool names."),
+            "not a name": ("sign-in", ["Network Start"], "`setup.tools` must be a non-empty list of tool names."),
+            "a number": ("sign-in", [5], "`setup.tools` must be a non-empty list of tool names."),
+            "twice": ("sign-in", ["network_start", "network_start"], "`setup.tools` names a tool twice."),
+            "another extension's": ("sign-in", ["other_start"], "`setup.tools` names 'other_start', which does not start with 'network_'."),
+            "a tool of Qorqbot": ("sign-in", ["settings_get"], "`setup.tools` names 'settings_get', which does not start with 'network_'."),
+            "the id alone": ("sign-in", ["network"], "`setup.tools` names 'network', which does not start with 'network_'."),
+        }
+        for name, (kind, tools, sentence) in refusals.items():
+            with self.subTest(name):
+                self.manifest(lambda d: d["setup"].update(kind=kind, tools=tools))
+                self.assertEqual(self.findings(), [sentence])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_runs_is_optional_and_an_extension_without_it_reads_as_before(self):
+        self.assertIsNone(contract.load_manifest(self.folder).runs)
+        self.assertIsNone(contract.load_manifest(EXAMPLE.parent / "keyed").runs)
+
+    def test_runs_always_goes_with_set_up_kind_none_and_lets_agents_allowed_be_empty(self):
+        self.manifest(lambda d: d.update(runs="always"))
+        self.assertEqual(self.findings(), [])
+        self.assertEqual(contract.load_manifest(self.folder).runs, "always")
+        for value in ([], ["ordubashy"]):
+            self.manifest(lambda d: d["agents"].update(allowed=value))
+            self.assertEqual(self.findings(), [])
+            self.assertEqual(contract.load_manifest(self.folder).agents_allowed, tuple(value))
+        # With no role allowed, nobody can be named as one it is on for once it is set up.
+        self.manifest(lambda d: d["agents"].update(allowed=[], on_after_setup=["ordubashy"]))
+        self.assertFinding("`agents.on_after_setup` names 'ordubashy'", "not in `agents.allowed`")
+
+    def test_runs_takes_only_always(self):
+        self.manifest(lambda d: d.update(runs="always"))
+        for value in ("never", "Always", "", True, 1, ["always"], None):
+            with self.subTest(value=value):
+                self.manifest(lambda d: d.update(runs=value))
+                self.assertEqual(self.findings(), ["`runs` must be 'always'."])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_runs_always_is_refused_with_every_set_up_kind_but_none(self):
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        for kind in ("key", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(
+                    kind=kind, **({"fields": key} if kind == "key" else {})), d.update(runs="always")))
+                self.assertEqual(self.findings(), ["`runs` is allowed only when the setup kind is none."])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_an_empty_agents_allowed_stays_refused_without_runs_always(self):
+        self.manifest(lambda d: d["agents"].update(allowed=[]))
+        self.assertFinding("`agents.allowed` must be a non-empty list of role names")
 
     def test_setup_fields_content(self):
         good = [{"id": "token", "label": "Token", "secret": True}, {"id": "site", "label": "Site"}]
@@ -226,11 +334,33 @@ class ManifestTest(Case):
         self.assertFinding("'learning-applier'", "not in `agents.allowed`")
 
     def test_role_names_are_the_role_ids_qorqbot_has(self):
-        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "learning-applier", "global-worker"]))
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "learning-applier", "session"]))
         self.assertEqual(self.findings(), [])
         for role in ("learning_applier", "coordinator", "Ordubashy"):
             self.manifest(lambda d: d["agents"].update(allowed=[role]))
             self.assertFinding("`agents.allowed` names", repr(role), "not a role Qorqbot has")
+
+    def test_a_retired_role_id_is_ignored_and_the_rest_of_the_list_applies(self):
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "session", "global-worker"],
+                                                   on_after_setup=["ordubashy", "global-worker"]))
+        self.assertEqual(self.findings(), [])
+        manifest = contract.load_manifest(self.folder)
+        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup),
+                         (("ordubashy", "session"), ("ordubashy",)))
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "session", "global-worker", "coordinator"]))
+        self.assertFinding("`agents.allowed` names 'coordinator'", "not a role Qorqbot has")
+
+    def test_an_installed_manifest_that_names_a_retired_role_stays_in_effect_for_ordubashy_and_session(self):
+        # A manifest written before the role was retired: it still lists `global-worker`.
+        real = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "sample-studio"
+        self.assertIn("global-worker", (real / "extension.yaml").read_text())
+        folder = self.root / "sample_studio_work"
+        shutil.copytree(real, folder)
+        manifest = contract.load_manifest(folder)
+        self.assertEqual(manifest.agents_allowed, ("ordubashy", "session"))
+        for role in ("ordubashy", "session"):
+            self.assertIn(role, manifest.agents_allowed)
+        self.assertNotIn("global-worker", manifest.agents_allowed)
 
     def test_on_after_setup_names_role_ids_qorqbot_has(self):
         self.manifest(lambda d: d["agents"].update(allowed=["ordubashy"], on_after_setup=["owner"]))
@@ -346,6 +476,45 @@ class SkillTest(Case):
         self.edit("|\n  two\n  lines", "''")
         self.assertFinding("read_for must be one line of 1 to 160")
 
+    def test_read_for_may_not_cover_a_tool_of_qorqbot(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network with the `content_*` tools")
+        core = frozenset({"content_get"})
+        found = contract.check_folder(self.folder, core_tools=core)
+        self.assertFinding("The skill `network` names `content_*` in read_for", "Qorqbot's own tools content_get",
+                           "name only this extension's tools", found=found)
+        self.edit("`content_*`", "`content_blob_*`")
+        self.assertEqual(contract.check_folder(self.folder, core_tools=core), [])
+
+    def test_read_for_may_not_name_a_tool_of_qorqbot_exactly(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network with the `tasks_create` tool")
+        found = contract.check_folder(self.folder, core_tools=frozenset({"tasks_create", "tasks_delete"}))
+        self.assertFinding("The skill `network` names `tasks_create` in read_for", "Qorqbot's own tools tasks_create",
+                           found=found)
+
+    def test_read_for_may_name_exempt_lookups_exactly(self):
+        lookups = {"context_find", "context_object", "context_expand", "context_home", "personal_get"}
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Lookups " + " ".join(f"`{name}`" for name in sorted(lookups)))
+        self.assertEqual(contract.check_folder(self.folder, core_tools=frozenset(lookups)), [])
+
+    def test_read_for_prefix_only_reports_gated_core_tools(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Working with `context_*` and `personal_*`")
+        lookups = {"context_find", "context_object", "context_expand", "context_home", "personal_get"}
+        found = contract.check_folder(self.folder, core_tools=frozenset(lookups | {"context_edit", "personal_set"}))
+        self.assertFinding("`context_*`", "Qorqbot's own tools context_edit", found=found)
+        self.assertFinding("`personal_*`", "Qorqbot's own tools personal_set", found=found)
+        for name in lookups:
+            with self.subTest(tool=name):
+                self.assertNotIn(name, " ".join(found))
+
+    def test_read_for_without_a_backticked_token_is_not_gated(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network of people")
+        self.assertEqual(contract.check_folder(self.folder, core_tools=frozenset({"content_get"})), [])
+
     def test_description_within_the_managed_skill_bound(self):
         self.edit("description: How to keep the owner's personal network as Connection records.",
                   "description: " + "x" * 601)
@@ -415,6 +584,14 @@ class SkillTest(Case):
                          frozenset({"qorqut-plugin-letters"}))
         with self.assertRaisesRegex(contract.DomainError, "Cannot read package manifest"):
             contract.skill_names_of({"one": ("plugin", package, "missing.yaml")})
+
+
+class CoreToolNamesTest(unittest.TestCase):
+    def test_core_tool_names_are_qorqbot_operations_without_extensions(self):
+        names = contract.core_tool_names()
+        for name in ("content_get", "content_list", "tasks_create"):
+            self.assertIn(name, names)
+        self.assertEqual([name for name in names if name.startswith("treg_")], [])
 
 
 class GuideTest(Case):
@@ -838,6 +1015,76 @@ class RecordsTest(Case):
         self.assertFinding("repeats the field id 'met_at'")
 
 
+class WorkspaceTest(Case):
+    """The ``workspace`` declaration: one pane tab of the extension's own record types (contract section 6)."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "content"
+        shutil.copytree(CONTENT, self.folder)
+
+    def variant(self, mutate):
+        """The findings of the example with ``mutate`` applied to a fresh copy of it."""
+        shutil.rmtree(self.folder)
+        shutil.copytree(CONTENT, self.folder)
+        self.manifest(mutate)
+        return self.findings()
+
+    def lists(self, mutate):
+        return lambda data: mutate(data["workspace"]["lists"])
+
+    def test_the_example_with_a_workspace_passes(self):
+        self.assertEqual(self.findings(), [])
+
+    def test_unknown_keys(self):
+        self.assertFinding("`workspace` has the unknown field 'mode'",
+                           found=self.variant(lambda d: d["workspace"].update(mode="pane")))
+        self.assertFinding("`workspace.lists` entry 1 has the unknown field 'width'",
+                           found=self.variant(self.lists(lambda l: l[0].update(width=3))))
+
+    def test_name_and_lists_are_required(self):
+        message = "`workspace.name` must be 1 to 40 characters"
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].pop("name")))
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].update(name="")))
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].update(name="x" * 41)))
+        message = "`workspace.lists` must be a list of 1 to 4 lists"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l.clear())))
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l.extend([
+            {"id": f"more{index}", "label": "More", "icon": "list", "record_types": ["content_piece"]}
+            for index in range(3)]))))
+
+    def test_list_id_form_and_unique(self):
+        self.assertFinding("`workspace.lists` entry 1 has an `id` that is not lowercase letters, digits and underscores",
+                           found=self.variant(self.lists(lambda l: l[0].update(id="Pieces"))))
+        self.assertFinding("`workspace.lists` repeats the id 'pieces'",
+                           found=self.variant(self.lists(lambda l: l[1].update(id="pieces"))))
+
+    def test_label_and_icon(self):
+        message = "needs a `label` of 1 to 40 characters"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(label=""))))
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(label="x" * 41))))
+        self.assertFinding("The list 'pieces' must have `icon` as one of pencil, newspaper, list, image, video",
+                           found=self.variant(self.lists(lambda l: l[0].update(icon="pencil2"))))
+        for icon in contract.WORKSPACE_ICONS:
+            self.assertEqual(self.variant(self.lists(lambda l: l[0].update(icon=icon))), [], icon)
+
+    def test_record_types_are_one_to_eight_of_its_own(self):
+        message = "`record_types` as a list of 1 to 8 record type ids"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(record_types=[]))))
+        self.assertFinding(message, found=self.variant(self.lists(
+            lambda l: l[0].update(record_types=[f"type{index}" for index in range(9)]))))
+        self.assertFinding("The list 'pieces' names the record type 'connection', which its records.yaml does not declare",
+                           found=self.variant(self.lists(lambda l: l[0].update(
+                               record_types=["content_piece", "connection"]))))
+        self.assertFinding("The list 'pieces' names a record type twice",
+                           found=self.variant(self.lists(lambda l: l[0].update(
+                               record_types=["content_piece", "content_piece"]))))
+        # Only the extension's own types count: another extension's records.yaml is not read.
+        self.write("plugin/records.yaml", "- id: other\n  based_on: task\n  label: Other\n  plural: Others\n")
+        self.assertFinding("The list 'pieces' names the record type 'content_piece', which its records.yaml does not "
+                           "declare")
+
+
 class WorkflowTest(Case):
     def test_valid_workflow_passes(self):
         self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(WORKFLOW))
@@ -879,6 +1126,48 @@ class WorkflowTest(Case):
             self.assertFinding("step 'start'", f"`instruction_ref` {ref!r}")
         self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", verifier="crm/check")))
         self.assertFinding("step 'start'", "`verifier` 'crm/check'")
+
+    # What a step's fields and the run block name is held to the same rule: only this extension's own entries.
+    OTHER = {
+        "check tool": ("crm/check", {"check": {"kind": "tool", "tool": "crm/check"}}),
+        "context ref": ("crm/note", {"context": [{"ref": "crm/note"}]}),
+        "context tool": ("crm/look", {"context": [{"tool": "crm/look"}]}),
+        "hooks text_ref": ("crm/note", {"hooks": {"done": [{"text_ref": "crm/note"}]}}),
+        "hooks tool": ("crm/say", {"hooks": {"started": [{"tool": "crm/say"}]}}),
+    }
+
+    def test_the_references_of_step_fields_outside_the_generated_package_are_findings(self):
+        for key, (ref, fields) in self.OTHER.items():
+            with self.subTest(key=key):
+                self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **fields)))
+                self.assertFinding("step 'start'", f"`{key}` {ref!r}", "'network/' followed by")
+
+    def test_every_reference_inside_the_extension_passes_whatever_field_names_it(self):
+        own = {"check": {"kind": "tool", "tool": "network/network"},
+               "context": [{"ref": "network/network"}, {"tool": "network/first-use"}],
+               "hooks": {"done": [{"text_ref": "network/network"}, {"tool": "network/first-use"}, {"notify": "agent"}]}}
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **own)))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
+
+    def test_each_outside_reference_of_one_step_is_reported_on_its_own(self):
+        fields = {"check": {"kind": "tool", "tool": "crm/check"}, "context": [{"ref": "network/network"}, {"ref": "crm/note"}],
+                  "hooks": {"done": [{"tool": "crm/say"}]}}
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **fields)))
+        found = contract._workflow_findings(self.folder / "plugin", "network")
+        self.assertEqual(len(found), 3, found)
+        self.assertFinding("`check tool` 'crm/check'", found=found)
+        self.assertFinding("`context ref` 'crm/note'", found=found)
+        self.assertFinding("`hooks tool` 'crm/say'", found=found)
+
+    def test_the_text_a_run_adds_may_name_only_the_extensions_own_entries(self):
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"session": "fresh", "add_ref": "network/network"}}))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
+        for ref in ("crm/note", "network/nowhere", "other/network"):
+            self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"add_ref": ref}}))
+            self.assertFinding("first-use.yaml", "`run`", f"`add_ref` {ref!r}", "'network/' followed by")
+        # A run block that adds plain text names nothing.
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"session": "fresh", "add": "Be brief."}}))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
 
 
 class PackageTest(Case):
@@ -1031,14 +1320,14 @@ class CommandLineTest(Case):
 
     def test_with_load_an_id_that_is_a_shipped_id_followed_by_more_is_refused(self):
         from test_extension_tables_runtime import rename
-        folder = rename(self.root / "variants", "telegram_bot", "telegram_bot_items")
+        folder = rename(self.root / "variants", "fastmail_bot", "fastmail_bot_items")
         spec = importlib.util.spec_from_file_location(
             "contract_test_names", REPOSITORY / "qorqut-code" / "tools" / "distribution" / "extension_names.py")
         names = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(names)
         with mock.patch.object(contract, "_names_tool", lambda: names):
             status, lines = self.run_main("--load", folder)
-        self.assertEqual((status, lines[0]), (1, "telegram_bot: The extension id telegram_bot is the id telegram "
+        self.assertEqual((status, lines[0]), (1, "fastmail_bot: The extension id fastmail_bot is the id fastmail "
                                                  "followed by _ and more."))
 
     def test_runs_as_a_module(self):

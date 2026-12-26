@@ -1,6 +1,5 @@
 """What follows a change of account (``native_chat/account_switch.py``, ``SessionOpener.restart``), over ``test_managed_chat_send``'s
 fakes: the real probe, registry, arbiter and opener, and a fake managed runtime. Nothing starts a real session or CLI."""
-import isolated_cli_environment  # noqa: F401 - before any Qorqbot import
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -56,13 +55,16 @@ class OpenerRestartTests(RestartCase):
         self.assertEqual(self.order, [("close", "graceful"), "between", "open"])
         self.assertEqual(during, [(True, None)])                      # nothing runs while it changes; the flight is held
         self.assertEqual(self.managed.open_options[-1]["new_conversation"], False)         # the conversation is resumed, not replaced
-        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", "NOTICE")
-        self.assertEqual(self.managed.first, [(AGENT, "NOTICE", expected)])
+        message = self.opener.RESTART_NOTICE + "\nNOTICE"
+        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", message)
+        self.assertEqual(self.managed.first, [(AGENT, message, expected)])
         self.assertFalse(self.opener._lock(AGENT).locked())
 
-    def test_without_a_notice_nothing_is_sent(self):
+    def test_without_extra_text_the_restart_notice_is_sent_alone(self):
         self.opener.restart(self.profile(), None, "account:claude:1")
-        self.assertEqual((self.order, self.managed.first), ([("close", "graceful"), "open"], []))
+        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", self.opener.RESTART_NOTICE)
+        self.assertEqual((self.order, self.managed.first),
+                         ([("close", "graceful"), "open"], [(AGENT, self.opener.RESTART_NOTICE, expected)]))
 
     def test_a_session_that_is_not_open_is_only_opened(self):
         self.managed.host = None
@@ -124,15 +126,12 @@ class RestartProductTests(RestartCase):
         self.assertEqual(counts, {"restarted": 1, "continued": 1, "failed": 0})
         agent, text, key = self.restarted[0]
         self.assertEqual((agent, key), (AGENT, "account:claude:2026-11-24T10:00:00Z"))
-        self.assertTrue(text.startswith("<qorqut-account-notice>"))          # an opening tag: Chat shows it as an internal notice
-        self.assertIn("carry on with what you were doing", text)
-        self.assertNotIn("account", text.replace("qorqut-account-notice", ""))
-        self.assertNotIn("limit", text)
+        self.assertIsNone(text)
 
     def test_a_session_that_stopped_on_a_sign_in_problem_is_told_so(self):
         self.view(turn_error_kind="sign_in")
         self.switch.restart_product("claude", "k")
-        self.assertIn("carry on with what you were doing", self.restarted[0][1])
+        self.assertIsNone(self.restarted[0][1])
 
     def test_a_session_that_was_fine_is_restarted_and_sent_nothing(self):
         self.view(turn_error_kind=None)
@@ -176,7 +175,27 @@ class RestartProductTests(RestartCase):
         self.managed.start = lambda: None
         self.backend.start = lambda: None
         self.chat.start()
-        self.assertEqual(agent_cli_sign_in._completion_handler, self.chat.account_switch.after_sign_in)
+        told, work = [], self.chat.session_work
+        handler = agent_cli_sign_in._completion_handler
+        with mock.patch.object(self.chat.account_switch, "after_sign_in", lambda *args: told.append(args)):
+            handler("claude", {"at": "now"})
+            work.wait(10)                                    # the restarts are counted work of their own
+            self.assertEqual(told, [("claude", {"at": "now"})])
+            work.hold("stop")
+            handler("codex", {"at": "later"})
+            work.wait(10)
+            self.assertEqual(len(told), 1)                   # kept while Chat is stopped, never lost
+            self.chat.start()
+            work.wait(10)
+            self.assertEqual(told[1:], [("codex", {"at": "later"})])
+
+    def test_a_restart_after_a_sign_in_that_fails_still_ends_the_switch(self):
+        account_state.record_switch("claude", previous_account=None, account={"email": "b@x.y", "plan": "max"}, changed=True,
+                                    state="restarting")
+        with mock.patch.object(self.chat.account_switch, "after_sign_in", side_effect=RuntimeError("synthetic")):
+            self.chat._after_sign_in("claude", {"at": "now"})
+            self.chat.session_work.wait(10)
+        self.assertEqual(account_state.switch("claude")["state"], "done")
 
 
 class UseOtherProductTests(RestartCase):
@@ -200,7 +219,8 @@ class UseOtherProductTests(RestartCase):
         self.assertEqual(stored.read(self.paths, AGENT).client, "codex")
         self.assertEqual(self.order[:2], [("close", "graceful"), "open"])
         text = self.managed.first[0][1]
-        self.assertTrue(text.startswith("<qorqut-account-notice>"))
+        self.assertTrue(text.startswith("<qorqut-restart-notice>"))
+        self.assertIn(account_switch.MOVED, text)
         self.assertIn("This is a new conversation", text)
         self.assertNotIn("Codex", text)
         self.assertNotIn("limit", text)
@@ -223,7 +243,7 @@ class UseOtherProductTests(RestartCase):
         with self.assertRaises(DomainError) as refused:
             self.use()
         self.assertEqual((refused.exception.code, self.order, stored.read(self.paths, AGENT).client), ("cli_not_signed_in", [], None))
-        self.assertIn("Settings > Model/Provider", refused.exception.message)
+        self.assertIn("Settings > Agents", refused.exception.message)
 
     def test_terminals_cannot_move_to_codex(self):
         with mock.patch("qorqut.managed_runtime.mode.is_terminal", return_value=True):

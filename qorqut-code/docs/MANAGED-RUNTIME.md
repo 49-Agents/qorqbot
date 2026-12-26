@@ -110,14 +110,16 @@ The host picks a driver from the launch spec. Both offer the same interface
   reported as `prompt_blocked`.
 - **Codex:** `managed_runtime/codex_driver.py` runs `codex app-server` over stdio
   (JSON-RPC). It starts or resumes one thread. A message sent mid-turn steers
-  the running turn. `compact` and `model` are real app-server calls
-  (`thread/compact/start`, `thread/settings/update`), not typed text.
+  the running turn. Its internal `compact` and `model` operations are real
+  app-server calls (`thread/compact/start`, `thread/settings/update`), not typed
+  text. The owner's Chat `/compact` uses Qorqbot's handoff flow
+  ([Compaction](COMPACTION.md)) and is never sent to the driver's `compact`
+  operation.
   The driver passes the prepared `.codex/config.toml` and hooks itself, and
   refuses to run if Codex does not enforce the prepared permissions.
 
 `managed_runtime/clients.py` is the one table of what differs between the two:
-driver, first message (`/role` for Claude Code, `$role` for Codex), settings
-file, how effort levels are written, and how the client's own compaction is kept
+driver, settings file, how effort levels are written, and how the client's own compaction is kept
 out of the way when Qorqbot compacts the conversation itself (a variable for
 Claude Code, a raised context window for Codex).
 
@@ -133,8 +135,13 @@ Pinned client versions (`app/tools/native_clis/package.json`): Claude Code
 - **On:** anything else.
 
 A host closes its session after 15 idle minutes (`idle_seconds` 900). Idle means
-no turn running, no pending question and no activity for that long. A closed
-session is asleep, not off.
+no turn running, no pending question and no activity for that long. While
+background commands or helpers run it waits an hour instead, because closing ends
+them. A closed session is asleep, not off.
+
+Background work whose end the client never heard of (it was closed for a
+hand-over, a restart, the hour above or a stop) is named to the conversation that
+goes on (`native_chat/background_left.py`), once.
 
 ### What opens a session
 
@@ -155,7 +162,7 @@ At most four sessions start at the same time (`open_busy` beyond that; the
 open is tried again). There is no limit on how many are open. One open runs per
 agent at a time. Non-owner wakes are paced, and a failing open backs off. When
 opens keep failing with `cli_unavailable`, `resume_failed`, `resume_unavailable`
-or `driver_unavailable`, `agents/unreachable.py` tells Ordubashy.
+or `driver_unavailable`, the failure is recorded and the next input tries again.
 
 Qorqbot's own compaction replaces an agent's conversation through the same
 opener (`replace`): close, then a fresh conversation, as one open. It is not an
@@ -163,8 +170,9 @@ input source and is not paced or counted. See [Compaction](COMPACTION.md).
 
 ### Resume
 
-A new session resumes the agent's selected conversation. The first message of a
-fresh session is the role command. If the conversation file is gone and
+A new session resumes the agent's selected conversation. The host sends a session
+no message of its own, fresh or resumed: the first message is the owner's message
+or the wake notice that opened it (`SessionOpener`), delivered at once. If the conversation file is gone and
 Qorqbot's archive holds what it said, the open fails with `resume_unavailable`;
 the owner can choose "new conversation". A failed resume (`resume_failed`) never
 silently starts a new conversation.
@@ -173,7 +181,7 @@ silently starts a new conversation.
 
 `<state folder>/options.json` holds `client` (`claude` or `codex`), `model` and
 `effort` (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`), each optional.
-The owner sets them in Settings > Model/Provider, or with the model pill at the bottom left
+The owner sets them in Settings > Agents, or with the model pill at the bottom left
 of the agent's chat composer. The routes are
 `GET/POST /api/root/agents/<id>/chat/options` (owner only).
 `GET /api/root/agents/<id>/chat/models` lists the models the agent's client
@@ -191,7 +199,10 @@ the stored model.
   client is installed and signed in, else the other one. After the first
   successful open, the client used is stored, so the agent does not change
   client later.
-- A client change is refused with `session_open` while the session is open. A
+- A client change through this route is refused with `session_open` while the
+  session is open. Settings then asks, and "Restart on Codex" (or Claude Code)
+  sends `POST /api/root/agents/<id>/chat/use-other-product`, which changes the
+  client and restarts the session. A
   model or effort that is set also reaches an open session at once (the host's
   `model` command: Claude Code `set_model` and `apply_flag_settings`
   `effortLevel`, Codex `thread/settings/update`), so it applies from the next
@@ -265,7 +276,7 @@ and never ends it; it can be left running. Run it
 with the same `CLAUDE_CONFIG_DIR`, `HOME` and `CODEX_HOME` the old clients had,
 or the conversations are not found. It only touches the installation's own tmux
 socket. It refuses on an installation set to Terminals (legacy); there, the
-setting in Settings > Model/Provider is the way back to managed sessions.
+setting in Settings > Agents is the way back to managed sessions.
 
 ### Role and plugin packages of a release
 
@@ -276,6 +287,27 @@ catalog and pins them in its agent profiles; the instruction update replaces the
 but not those pins. Without this step the pinned manifest decides which tools and skills an agent has and the role version in an
 agent's identity is the pinned one. The step publishes what the installation lacks, moves each pin forward only, and gives
 Ordubashy the agent-control plugin when his profile has none; running it a second time changes nothing.
+
+A role that you changed keeps your changes. The step compares your `role.yaml` with the shipped role it came from: tool rules,
+skills and external connections that you changed stay, and the rest follows the release. The result is published under the next
+free number above your role's and the release's. A tool, skill or connection that this release no longer has is left out. When
+the shipped role yours came from is not known, the stricter of your rule and the release's rule counts for each tool. The
+step's output names for each agent what was kept and what could not be kept (`summary` and `named`); the packaged app writes
+the same lines to `.update-staging/carry-apply.log` and does not show them. The step also builds every active agent at its start and at its end. It fails with the
+agent's name and the reason when one cannot be built at the end; an agent that could not be built at the start either, for a
+reason outside its role, is only named, and its role and plugins stay as they were until the next update. Ordubashy is the
+exception: when he cannot be built at the end or his change is refused, the step always stops and says why, and the packaged app
+shows that sentence and puts the old version back. The sentence never quotes a setting or a text; the full reason is in the
+step's output (`details`) and in `.update-staging/carry-apply.log`. When he was already broken before the update, repair that first. `qorqut-code/tools/shipped_roles.py --write` adds a changed `role.yaml` of the product to the
+list of shipped roles; do this in the same commit as the role change.
+
+The owner-note handling of acknowledged reports ships as one change: the owner-input skill and the inbox checkpoint text
+(Ordubashy 1.97.0 and Learning Applier 1.32.0 carry the skill) together with `inbox_acknowledge`'s `note_refs` check. After
+the adoption `apply`, verify the version pinned in each agent profile and read the acknowledgement rule back from the
+instructions a resumed or fresh managed session was given. A pending event recorded before the upgrade is accepted when its
+note is unambiguous; otherwise the refusal names `signoffs_notes_list` and the agent settles it with `reviewed_history`.
+Rolling back to the earlier text keeps every pending note readable: the check lives in the service, the older instructions
+simply never pass `note_refs`, so roll the service back with the instructions.
 
 ### A start command carried over
 
@@ -299,7 +331,7 @@ sets the root of the owner's Workspace shell, which exists in Terminals mode onl
 
 An installation can run its agents in tmux terminals instead of managed sessions. It is one setting for the whole
 installation, never per agent. Managed sessions are the default and the recommended choice, for new installations and for
-every upgrade. The owner chooses under Settings > Model/Provider > "How agents run": "Managed sessions (recommended)" or
+every upgrade. The owner chooses under Settings > Agents > "How agents run": "Managed sessions (recommended)" or
 "Terminals (legacy)". Only the owner can change it; no agent tool, operation or extension operation does.
 
 - **The setting** is the file `<runtime>/managed-agents/runtime.json` (`qorqut/managed_runtime/mode.py`). A missing,
@@ -311,8 +343,8 @@ every upgrade. The owner chooses under Settings > Model/Provider > "How agents r
 - **What changes in Terminals mode.** Each agent runs the interactive client in its own tmux terminal, started with the
   same prepared settings file the managed client gets and the agent's stored model and effort. The dashboard shows a Terminal
   view beside Chat and the owner's own Workspace shell. Nothing starts an agent by itself: there is no idle close and no wake,
-  so an agent that is not running in its terminal receives nothing until it is started. The six `agent_terminal_*` tools act
-  on the terminal (see [the session control reference](AGENT-TERMINAL-CONTROL.md)). The routes under `/api/root/terminal*`
+  so an agent that is not running in its terminal receives nothing until it is started; the owner starts and attaches it
+  from the dashboard. The routes under `/api/root/terminal*`
   and `/api/root/workspace-terminal*` answer only in Terminals mode, and the managed opener refuses.
 - **The owner's routes** are `GET /api/root/agents/runtime` (the mode, whether Terminals are available, the agents in a turn
   and the progress of a switch) and `POST /api/root/agents/runtime` with `{"mode": "managed" | "terminal", "force": bool}`.
@@ -330,6 +362,3 @@ every upgrade. The owner chooses under Settings > Model/Provider > "How agents r
 - **Updates.** An update or an extension install does not start while agent terminals run.
 - **Managed is unchanged.** With the setting on managed, or without the file, Chat payloads, prepared agent folders and the
   answers of every existing route are as described in this document, and no tmux process is started.
-
-For the tools Ordubashy uses to control sessions, see
-[the session control reference](AGENT-TERMINAL-CONTROL.md).

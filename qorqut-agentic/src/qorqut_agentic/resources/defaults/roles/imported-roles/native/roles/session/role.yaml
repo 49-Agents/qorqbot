@@ -1,0 +1,36 @@
+schema_version: 1
+id: session
+version: 1.0.7
+scope_kinds:
+- ecosystem
+brief: roles/imported-roles/native/roles/session/BRIEF.md
+scope_brief: ecosystem-agent
+skills:
+- id: browser-control
+  path: operations/imported-role-skills/native/skills/managed-browser-control/SKILL.md
+- id: personal-record
+  path: operations/imported-role-skills/native/skills/personal-record/SKILL.md
+- id: environment
+  path: operations/imported-role-skills/native/skills/environment/SKILL.md
+default_tool_policy:
+  session_report: allow
+  agent_config_get: allow
+  context_list: allow
+  context_search: allow
+  context_get: allow
+  tasks_list: allow
+  tasks_get: allow
+  tasks_update: allow
+  tasks_comment: allow
+  crm_activity_list: allow
+  crm_activity_record: allow
+  notes_get: allow
+  notes_list: allow
+  notes_create: allow
+  notes_update: allow
+  notes_register: allow
+  tables_list: allow
+  tables_get: allow
+  tables_rows_list: allow
+  tables_rows_write: allow
+  browser_turn: allow

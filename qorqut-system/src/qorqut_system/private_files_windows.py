@@ -144,14 +144,6 @@ class _SecurityAttributes(ctypes.Structure):
                 ("bInheritHandle", wintypes.BOOL)]
 
 
-class _ACE_HEADER(ctypes.Structure):
-    _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
-
-
-class _ACCESS_ALLOWED_ACE(ctypes.Structure):
-    _fields_ = [("Header", _ACE_HEADER), ("Mask", wintypes.DWORD), ("SidStart", wintypes.DWORD)]
-
-
 class _ACL_SIZE(ctypes.Structure):
     _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD), ("AclBytesFree", wintypes.DWORD)]
 
@@ -1210,6 +1202,17 @@ def set_private(target, *, mode=FILE_MODE):
     _apply_dacl(path, owner, inherit=os.path.isdir(_native(path)))
 
 
+def reopen_folder(path):
+    """Let a closed folder be moved, emptied or removed again. Only its read-only attribute closes a folder here; its access
+    rules stay as they are."""
+    os.chmod(_native(Path(path)), stat.S_IWRITE)
+
+
+def clear_read_only(path):
+    """Take the read-only attribute off ``path``, which keeps this system from removing it; its access list stays."""
+    os.chmod(_native(Path(path)), stat.S_IWRITE)
+
+
 def _apply_dacl(path, owner, *, inherit):
     """Set a protected access list with one owner and the two system principals, and nobody else.
 
@@ -1275,6 +1278,26 @@ def _make_folders(path, *, parents):
         os.mkdir(_native(path))
 
 
+def make_private_folders(path):
+    """Make ``path`` and every missing folder above it, each private.
+
+    Only a folder that this call makes gets rules: one that is there keeps its own, also one that another process made
+    in the same moment."""
+    missing = []
+    for folder in (Path(path), *Path(path).parents):
+        if os.path.isdir(_native(folder)):
+            break
+        missing.append(folder)
+    for folder in reversed(missing):
+        try:
+            os.mkdir(_native(folder))
+        except FileExistsError:
+            if not os.path.isdir(_native(folder)):
+                raise
+            continue
+        _apply_dacl(folder, _user_sid(), inherit=True)
+
+
 def user_key():
     """A short, stable name for the user this process runs as; for a per-user file name."""
     return os.environ.get("USERNAME") or os.environ.get("USERPROFILE") or "user"
@@ -1300,11 +1323,15 @@ def read_link(folder, name=None):
     return target
 
 
-def make_link(target, link, *, target_is_directory=False):
+def make_link(target, link, *, target_is_directory=False, folder=None):
     """Make ``link`` point at ``target``; an existing link is never replaced.
 
     The target is written with this system's separator. A link is followed with ``\\``, and a ``/`` inside a stored
-    target is not taken as one, so a target that goes through another link would stop the walk at that link."""
+    target is not taken as one, so a target that goes through another link would stop the walk at that link.
+
+    ``folder``, a name inside an open folder, has no Windows form here and is refused."""
+    if folder is not None:
+        raise NotImplementedError("A link cannot be made inside an open folder on Windows")
     os.symlink(str(target).replace("/", "\\"), _native(link), target_is_directory=target_is_directory)
 
 

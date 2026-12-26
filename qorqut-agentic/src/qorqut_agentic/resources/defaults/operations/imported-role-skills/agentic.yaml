@@ -32,23 +32,15 @@ entries:
   path: native/skills/project-tables/SKILL.md
 - id: asset-cf11f76cb7384beadca4
   kind: skill
-  description: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and send a Google change that
-    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
-  when_to_use: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and send a Google change that
-    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
+  description: Keep the owner's calendar right with the native Qorqut Calendar tools - every commitment on it once, at the right time and zone, with how to join - and send any change that invites or notifies other people, on every calendar connection, through calendar_event_invite, which waits for the owner's Signoff.
+  when_to_use: Keep the owner's calendar right with the native Qorqut Calendar tools - every commitment on it once, at the right time and zone, with how to join - and send any change that invites or notifies other people, on every calendar connection, through calendar_event_invite, which waits for the owner's Signoff.
   path: native/skills/calendar/SKILL.md
 - id: asset-da350cf43d15c553a310
   kind: skill
-  description: Show the owner a message in Chat with clickable cards for
-    Projects, Tasks, pending Signoffs, configured browsers or registered agents right
-    below it (request_user_input), also whenever the owner asks to refer, link or open
-    one, and select an exact browser with browser_turn action=list and browser_id.
-  when_to_use: Show the owner a message in Chat with clickable cards for
-    Projects, Tasks, pending Signoffs, configured browsers or registered agents right
-    below it (request_user_input), also whenever the owner asks to refer, link or open
-    one, and select an exact browser with browser_turn action=list and browser_id.
+  description: Show Projects, Tasks, Signoffs, configured browsers or Shared Chrome
+    tabs in Chat with request_user_input, or choose a browser using browser_turn.
+  when_to_use: When the owner asks to see a record or a browser, or when selecting
+    a browser for work.
   path: native/skills/chat-references/SKILL.md
 - id: asset-ce65b6ff912f3eb1a965
   kind: skill
@@ -66,37 +58,10 @@ entries:
   path: native/skills/ecosystem-review/SKILL.md
 - id: asset-99280e17c59527767821
   kind: skill
-  description: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
-  when_to_use: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
+  description: Use the agent's configured browser through browser_turn, including
+    Shared Chrome.
+  when_to_use: When the owner asks for browser work or the assignment needs it.
   path: native/skills/managed-browser-control/SKILL.md
-- id: asset-15e8b29ba53f81706f01
-  kind: skill
-  description: Create and supervise an explicitly selected legacy delegated assignment,
-    a saved plan run by a durable Qorqut worker. Ordinary requests to hand work to
-    a worker go to the permanent team; native Codex subagents require an explicit
-    owner request for that runtime.
-  when_to_use: Create and supervise an explicitly selected legacy delegated assignment,
-    a saved plan run by a durable Qorqut worker. Ordinary requests to hand work to
-    a worker go to the permanent team; native Codex subagents require an explicit
-    owner request for that runtime.
-  path: native/skills/operations-delegation/SKILL.md
-- id: asset-dc836f9e4e79b90ca724
-  kind: skill
-  description: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
-  when_to_use: Operate the configured Chrome browser when the owner explicitly asks
-    to use Chrome or a browser, or when work assigned to you needs a browser. Ordinary
-    research, a one-off web request, or a URL supplied as context does not activate
-    this skill.
-  path: native/skills/ordubashy-browser-control/SKILL.md
 - id: asset-e7fd82311103ade31a44
   kind: skill
   description: Ask the owner a question or request a missing decision, access, or
@@ -127,15 +92,17 @@ entries:
 - id: asset-99bf41d25a6be7f04e67
   kind: skill
   description: Create a Project, the container for Tasks, assets, documents, tables,
-    code and routines, with project_create when the owner asks you for or agrees
-    to a new one. Only the configured Ordubashy creates projects. It takes a name,
-    an optional Description and a folder slug and makes only the record and a
-    project folder with an empty code folder, with no agents, setup, services or documents.
+    code and routines, with project_create whenever a piece of work needs its own
+    container. You decide; the owner's approval is not needed. Only the configured
+    Ordubashy creates projects. It takes a name, an optional Description and a
+    folder slug and makes only the record and a project folder with an empty code
+    folder, with no agents, setup, services or documents.
   when_to_use: Create a Project, the container for Tasks, assets, documents, tables,
-    code and routines, with project_create when the owner asks you for or agrees
-    to a new one. Only the configured Ordubashy creates projects. It takes a name,
-    an optional Description and a folder slug and makes only the record and a
-    project folder with an empty code folder, with no agents, setup, services or documents.
+    code and routines, with project_create whenever a piece of work needs its own
+    container. You decide; the owner's approval is not needed. Only the configured
+    Ordubashy creates projects. It takes a name, an optional Description and a
+    folder slug and makes only the record and a project folder with an empty code
+    folder, with no agents, setup, services or documents.
   path: native/skills/project-creation/SKILL.md
 - id: asset-d604a5d406a4deaa0e2c
   kind: skill
@@ -179,16 +146,18 @@ entries:
   path: native/skills/get-set-up/SKILL.md
 - id: asset-3e9a10c8c53c6a7ca327
   kind: skill
-  description: Run the daily experience extraction. Read the report of everything
-    the owner wrote and decided in the period, the failed tool calls and the
-    repeated tool-call patterns, and file observations (issues, complaints,
-    problems, never changes) under clusters. Use when a qorqut-workflow message
-    starts an experience extraction run.
-  when_to_use: Run the daily experience extraction. Read the report of everything
-    the owner wrote and decided in the period, the failed tool calls and the
-    repeated tool-call patterns, and file observations (issues, complaints,
-    problems, never changes) under clusters. Use when a qorqut-workflow message
-    starts an experience extraction run.
+  description: Run the daily experience extraction. Read the Trace of every
+    agent for the period, look for the owner's complaints and corrections, agent
+    failures, tool problems, inconsistent recording, instructions not followed
+    and wasted effort, and file observations (problems, never changes) with a
+    class and the event ids. Use when a qorqut-workflow message starts an
+    experience extraction run.
+  when_to_use: Run the daily experience extraction. Read the Trace of every
+    agent for the period, look for the owner's complaints and corrections, agent
+    failures, tool problems, inconsistent recording, instructions not followed
+    and wasted effort, and file observations (problems, never changes) with a
+    class and the event ids. Use when a qorqut-workflow message starts an
+    experience extraction run.
   path: native/skills/experience-extraction/SKILL.md
 - id: asset-489d4705d6256f9b7721
   kind: skill
@@ -203,3 +172,13 @@ entries:
     owner asks. Use when a qorqut-workflow message starts a review and application
     run, and when the owner answers or discusses a delta proposal.
   path: native/skills/delta-proposals/SKILL.md
+- id: asset-31b37dd400481a286e89
+  kind: skill
+  description: Set up and manage recurring or future work across session, message and script schedules, and ship private-extension updates through the owner's approval card.
+  when_to_use: Set up and manage recurring or future work across session, message and script schedules, and ship private-extension updates through the owner's approval card.
+  path: native/skills/recurring-work/SKILL.md
+- id: asset-3a63607f0c1c8b76732c
+  kind: skill
+  description: Start, follow, direct and stop sessions for work assigned to Ordubashy.
+  when_to_use: Start, follow, direct and stop sessions for work assigned to Ordubashy.
+  path: native/skills/session-management/SKILL.md

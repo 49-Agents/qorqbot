@@ -42,7 +42,7 @@ async function fixture(t, selected = 'morning') {
     const stored = new Map(), posts = [];
     window.rows = ${JSON.stringify(NOTES)};
     const ls = (k,v) => v === undefined ? stored.get(k) : stored.set(k,v);
-    const api = async () => structuredClone(window.rows);
+    const api = async () => ({items: structuredClone(window.rows), next_cursor: null, total: window.rows.length});
     const post = async (url, body) => {
       posts.push({url, body});
       const made = {id:'new-page', title:body.title, content:'', revision:1, content_hash:'n', date:'2026-11-20',
@@ -50,7 +50,7 @@ async function fixture(t, selected = 'morning') {
       window.rows = [made, ...window.rows];
       return made;
     };
-    const toast = () => {}, onChange = () => {}, modal = () => {}, ctxMenu = () => {};
+    const onChange = () => {}, modal = () => {}, ctxMenu = () => {};
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-20');
     const sjToday=()=> '2026-11-20', sjDate=s=>s.slice(0,10);
     const esc = s => String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -59,7 +59,7 @@ async function fixture(t, selected = 'morning') {
     window.posts = posts;
     window.openJournal = sel => { if (sel) ls('nt:/root', sel); window.mount=journalMount(document.querySelector('#host'),{scope:'/root'}); };
   `});
-  for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  for (const file of ['js/feedback.js', 'js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
   await page.evaluate(sel => openJournal(sel), selected);
   await page.waitForSelector('#ntdoc');
   return page;
@@ -95,34 +95,35 @@ test('the square + beside search creates a page through the same create path', b
   assert.equal(await plus.getAttribute('title'), 'New page');
   assert.equal(await page.locator('.ntsidectrl').evaluate(el => [...el.children].map(c => c.id).join(',')), 'ntsearch,ntnew2');
   const box = await plus.boundingBox(), search = await page.locator('#ntsearch').boundingBox();
-  assert.ok(Math.abs(box.width - box.height) < 1 && box.width <= 34, `square button ${box.width}x${box.height}`);
-  assert.ok(search.width > box.width * 4, 'search fills the row');
+  // the design: a little wider than the old square, as tall as the search field it sits beside
+  assert.equal(box.width, 44);
+  assert.ok(Math.abs(box.height - search.height) < 0.5, `plus ${box.height} vs search ${search.height}`);
+  assert.ok(search.width > box.width * 3, 'search fills the rest of the row');
   assert.equal(await page.locator('.ntsidectrl .btn').count(), 0);
   await plus.click();
   await page.waitForSelector('.ntrow.on[data-id="new-page"]');
   assert.deepEqual(await page.evaluate(() => posts.map(p => [p.url, p.body.title])), [['/root/notes', 'Daily']]);
 });
 
-test('the page sits in a centred column with a quiet meta line and a focus-only key hint', browserOnly, async t => {
+test('the page is the plain lines body with only the navigation toggle above it', browserOnly, async t => {
   const page = await fixture(t, 'plan');
   const column = await page.evaluate(() => {
     const inner = document.querySelector('.ntedinner'), editor = document.querySelector('#nteditor');
     const a = inner.getBoundingClientRect(), b = editor.getBoundingClientRect(), cs = getComputedStyle(inner);
-    return {max: cs.maxWidth, content: a.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
-      left: a.left - b.left, right: b.right - a.right, font: getComputedStyle(document.querySelector('#ntdoc')).fontSize,
+    return {max: cs.maxWidth, margin: `${cs.marginLeft} ${cs.marginRight}`, left: a.left - b.left, right: b.right - a.right,
+      font: getComputedStyle(document.querySelector('#ntdoc')).fontSize,
       lineHeight: getComputedStyle(document.querySelector('#ntdoc')).lineHeight};
   });
-  assert.equal(column.max, '680px');
-  assert.ok(column.content <= 680, `content width ${column.content}`);
-  assert.ok(Math.abs(column.left - column.right) < 16, `centred ${column.left} / ${column.right}`);
-  assert.equal(column.font, '16px');
-  assert.equal(column.lineHeight, '27.2px');
-  assert.equal(await page.locator('#ntmeta').innerText().then(s => s.replace(/\s+/g, ' ').trim()), 'Nov 1, 2026 · 4 words · Pinned');
+  assert.equal(column.max, 'none');
+  assert.equal(column.margin, '0px 0px');
+  assert.ok(column.left < 20 && column.right < 20, `fills the width, not a centred column ${column.left} / ${column.right}`);
+  // the old Focus notes metrics, not the 16px page text
+  assert.equal(column.font, '14.5px');
+  assert.equal(column.lineHeight, '25.375px');
+  // the header keeps only the navigation toggle; the title, its controls, meta line, rule and key hint are hidden
+  for (const selector of ['.nttitlein', '.ntedctrls', '.ntmeta', '.nthr', '.nteditorhint']) {
+    assert.equal(await page.locator(selector).isVisible(), false, selector);
+  }
   assert.equal(await page.locator('#ntnavtoggle').isVisible(), true);
-  const hint = page.locator('.nteditorhint');
-  assert.equal(await hint.evaluate(el => getComputedStyle(el).visibility), 'hidden');
-  await page.locator('#ntdoc').click();
-  assert.equal(await hint.evaluate(el => getComputedStyle(el).visibility), 'visible');
-  await page.locator('#nttitle').focus();
-  assert.equal(await hint.evaluate(el => getComputedStyle(el).visibility), 'hidden');
+  assert.equal(await page.locator('#ntnavtoggle').evaluate(el => el.closest('.ntedhead').firstElementChild === el), true);
 });

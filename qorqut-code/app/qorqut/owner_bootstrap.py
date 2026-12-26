@@ -1,29 +1,3 @@
-"""Context-only orientation read for owner-directed code sessions.
-
-One bounded, side-effect-free read that tells a freshly started owner CLI
-conversation which project it is bound to, where that project's code and
-engineering authority live, what the shared published Context says, and what
-else can be fetched on demand (docs/plans/OWNER-DIRECTED-CODE-SESSIONS.md §4,
-§5). It deliberately composes current project/document stores directly instead
-of `AgentConfigResolver`: there is no managed profile, no role work loop, no
-task/Signoff/inbox inventory, no watcher and no write. Identities (owner,
-coordinator) come from current data, never from literals. Projects own
-resources only; the one coordinating agent is the configured Ordubashy (``coordination``).
-
-The one current Context brief is the shared published graph: the runtime supplies the published-Context ``home_text``
-provider (the same one managed-agent bootstrap uses) and its bounded text of the one shared graph is the ``context_home``
-brief with source ``context:published``. It is a derived graph projection, so it carries no document id, path or hash;
-its text names the published revision and the node and relationship references it shows, and says explicitly when the
-graph is not initialized, unavailable or empty. A provider or status that is not ready is reported in ``missing`` so it
-is never mistaken for an empty graph. The authored Product, ICP and Brand documents are ordinary scoped sources: they
-are neither read here nor a fallback when the graph cannot be read, and appear only in the registered-metadata
-``context_index`` like any other project document.
-
-Every expected source that cannot be read is reported in ``missing`` rather
-than silently dropped, so a session never claims to be up to speed on a brief
-it never saw.
-"""
-
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut.agents.global_scope import reaches_project
@@ -36,7 +10,6 @@ from qorqut_context.integration.reading.text import TRUNCATED
 NAME = "owner_session_bootstrap"
 MAX_CHARACTERS = 40000
 MAX_INDEX_ITEMS = 50
-
 GUIDANCE = (
     instruction_text('owner-bootstrap-deeper-context-is-fetched-on-demand-start'),
     instruction_text('owner-bootstrap-project-direction-belongs-to-the-owner-with'),
@@ -48,19 +21,15 @@ OWNER_FALLBACK = "the installation owner"
 
 
 class OwnerSessionBootstrap:
-    """Assembles the orientation from the current project and document stores."""
-
     def __init__(self, documents, paths, context_home=None, context_status=None):
         self.documents, self.paths = documents, paths
-        # Optional published-Context providers: ``context_home(project_id) -> Markdown or None`` (the graph is shared,
-        # so the text does not depend on the project) and ``context_status() -> {"status", "revision", "reason"}``.
-        self.context_home = context_home
-        self.context_status = context_status
+        # context_home(project_id) -> Markdown or None; context_status() -> {"status", "revision", "reason"}
+        self.context_home, self.context_status = context_home, context_status
 
     def register(self, registry):
-        registry.register(OperationDescriptor(NAME, schema(), effect_kind="read", supports_signoff=False,
-            scope_kinds=frozenset({"project"}), exposure=frozenset({"mcp"}),
-            read=lambda ctx, arguments, options, uow: self.read(ctx, uow),
+        registry.register(OperationDescriptor(
+            NAME, schema(), effect_kind="read", supports_signoff=False, scope_kinds=frozenset({"project"}),
+            exposure=frozenset({"mcp"}), read=lambda ctx, arguments, options, uow: self.read(ctx, uow),
             description=instruction_text('owner-bootstrap-orientation-for-an-owner-directed-code-session')))
         return self
 
@@ -68,50 +37,46 @@ class OwnerSessionBootstrap:
         project = uow.repository("projects").get(ctx.project_id, required=True)
         missing = []
         engineering = self._engineering(project, missing)
-        home = self._home_brief(project, missing)
-        briefs = home
+        briefs = self._home_brief(project, missing)
         coordination = self._coordination(project, uow)
         principal = uow.repository("principals").get(ctx.principal_id)
-        owner = (f"{principal['display_name']}, the installation owner"
-                 if principal and principal["display_name"].strip() else OWNER_FALLBACK)
-        return {"project": {"id": project["id"], "slug": project["slug"], "name": project["name"],
-                             "revision": project["revision"]},
-                "engineering": engineering, "briefs": briefs,
-                "context_index": self._index(ctx, uow, missing),
-                "coordination": coordination,
-                "guidance": [f"Selected project: {project['name']} ({project['slug']}, {project['id']})."
-                             f" Every operation in this session is bound to it and acts as {owner}.",
-                             self._peer_line(), *GUIDANCE],
-                "missing": missing,
-                "character_count": sum(len(brief["text"]) for brief in briefs),
-                "character_limit": MAX_CHARACTERS}
+        owner = OWNER_FALLBACK
+        if principal and principal["display_name"].strip():
+            owner = f"{principal['display_name']}, the installation owner"
+        return {
+            "project": {key: project[key] for key in ("id", "slug", "name", "revision")},
+            "engineering": engineering, "briefs": briefs,
+            "context_index": self._index(ctx, uow, missing),
+            "coordination": coordination,
+            "guidance": [
+                f"Selected project: {project['name']} ({project['slug']}, {project['id']})."
+                f" Every operation in this session is bound to it and acts as {owner}.",
+                self._peer_line(), *GUIDANCE],
+            "missing": missing,
+            "character_count": sum(len(brief["text"]) for brief in briefs),
+            "character_limit": MAX_CHARACTERS}
+
+    @staticmethod
+    def _peer_line():
+        return ("This project's work is carried out by the global agents when the owner directs it; do not assign it to"
+                " any other agent without the owner's instruction. This session remains the owner's own code session.")
 
     @staticmethod
     def _coordination(project, uow):
         from qorqut.management.identity import configured_ordubashy
 
-        operations = {"recipients": "agents_message_recipients", "send": "agents_message_send",
-                      "history": "agents_messages_list", "create_task": "tasks_create",
-                      "assign_task": "tasks_assign"}
         identity = configured_ordubashy(uow)
         principal = uow.repository("principals").get(identity) if identity else None
-        # Global project access is derived: every active project, no membership row.
-        available = bool(principal and principal["active"] and reaches_project(uow.connection, identity, project["id"]))
-        if available:
-            reason = None
-        elif identity:
-            reason = "inactive_or_out_of_scope"
-            identity = None
-            principal = None
-        else:
-            reason = "not_configured"
+        reason = None
+        # global access is derived: every active project, without a membership row
+        if not (principal and principal["active"] and reaches_project(uow.connection, identity, project["id"])):
+            reason = "inactive_or_out_of_scope" if identity else "not_configured"
+            identity = principal = None
         return {"coordinator_id": identity, "coordinator_name": principal["display_name"] if principal else None,
-                "available": available, "reason": reason, "operations": operations}
-
-    @staticmethod
-    def _peer_line():
-        return ("This project's work is carried out by the global agents when the owner directs it; do not assign it to any"
-                " other agent without the owner's instruction. This session remains the owner's own code session.")
+                "available": reason is None, "reason": reason,
+                "operations": {"recipients": "agents_message_recipients", "send": "agents_message_send",
+                               "history": "agents_messages_list", "create_task": "tasks_create",
+                               "assign_task": "tasks_assign"}}
 
     def _engineering(self, project, missing):
         config = project["config_json"]
@@ -125,22 +90,21 @@ class OwnerSessionBootstrap:
             missing.append({"source": "engineering.repositories", "reason": "none_registered",
                             "detail": "No code repositories are registered in the project configuration"})
         code = project_code(self.paths, project)
-        return {"code_root": str(code) if code.is_dir() else None, "workspace": str(project_root(self.paths, project)),
+        return {"code_root": str(code) if code.is_dir() else None,
+                "workspace": str(project_root(self.paths, project)),
                 "authority": authority, "repositories": repositories,
                 "note": "Owner/Ordubashy-managed; absent targets are unconfigured. No credential values are"
                         " included here; read Settings variable names through the ordinary operations."}
 
     def _home_brief(self, project, missing):
-        """The shared published Context home as one derived brief; a state that is not a readable graph is reported."""
         if self.context_home is None:
             missing.append({"source": "context_home", "reason": "not_configured",
                             "detail": "No published Context provider is configured for this session"})
             return []
         state = self.context_status() if self.context_status is not None else None
         if state is not None and state.get("status") != "ready":
-            reason = state.get("reason") or {}
-            missing.append({"source": "context_home", "reason": state.get("status"),
-                            "detail": reason.get("message") or "The shared published Context is not readable"})
+            missing.append({"source": "context_home", "reason": state.get("status"), "detail": (
+                state.get("reason") or {}).get("message") or "The shared published Context is not readable"})
         text = (self.context_home(project["id"]) or "").strip()
         if not text:
             missing.append({"source": "context_home", "reason": "unavailable",
@@ -152,17 +116,18 @@ class OwnerSessionBootstrap:
                  "truncated": truncated, "text": text}]
 
     def _index(self, ctx, uow, missing):
+        library = self.documents.library
         try:
-            selected = self.documents.library.select(ctx, {"scope": "project"}, uow)
-        except DomainError as exc:
-            missing.append({"source": "context_index", "reason": exc.code, "detail": exc.message})
+            selected = library.select(ctx, {"scope": "project"}, uow)
+        except DomainError as error:
+            missing.append({"source": "context_index", "reason": error.code, "detail": error.message})
             return {"items": [], "total": 0, "truncated": False, "projection": "registered_metadata"}
         items = []
         for row in selected[:MAX_INDEX_ITEMS]:
-            summary = self.documents.library.summary(row)
-            items.append({"id": summary["id"], "title": summary["title"], "kind": summary["kind"],
-                          "revision": summary["revision"], "content_hash": summary["content_hash"],
-                          "availability": summary["availability"], "updated_at": row["updated_at"]})
+            summary = library.summary(row)
+            items.append({**{key: summary[key] for key in
+                             ("id", "title", "kind", "revision", "content_hash", "availability")},
+                          "updated_at": row["updated_at"]})
         if not selected:
             missing.append({"source": "context_index", "reason": "no_documents",
                             "detail": "This project has no authored context documents yet"})

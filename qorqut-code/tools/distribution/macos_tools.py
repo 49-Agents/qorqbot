@@ -30,181 +30,168 @@ DEPLOYMENT_TARGET = '14.0'
 BUILD_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 PYTHON_VERSION = '3.12.16'
 PYTHON_BUILD = '20261110'
+_PYTHON = f'{PYTHON_VERSION}+{PYTHON_BUILD}'
 SOURCES = {
-    'python-arm64': {
-        'version': PYTHON_VERSION + '+' + PYTHON_BUILD, 'license': 'PSF-2.0',
-        'url': 'https://github.com/astral-sh/python-build-standalone/releases/download/' + PYTHON_BUILD
-               + '/cpython-' + PYTHON_VERSION + '+' + PYTHON_BUILD + '-aarch64-apple-darwin-install_only_stripped.tar.gz',
-        'sha256': '2f11b8aa3726bdbd87dd9eb76568412faddf4f47e26913fa45d6a2e424972acd'},
-    'python-x86_64': {
-        'version': PYTHON_VERSION + '+' + PYTHON_BUILD, 'license': 'PSF-2.0',
-        'url': 'https://github.com/astral-sh/python-build-standalone/releases/download/' + PYTHON_BUILD
-               + '/cpython-' + PYTHON_VERSION + '+' + PYTHON_BUILD + '-x86_64-apple-darwin-install_only_stripped.tar.gz',
-        'sha256': 'b78a4c479f1964ec484880bee567568266f68da102269fb93a05fe8716b45f91'},
-    'git': {
-        'version': '2.56.1', 'license': 'GPL-2.0-only', 'license_file': 'COPYING',
-        'url': 'https://github.com/git/git/archive/refs/tags/v2.56.1.tar.gz',
-        'sha256': '7352791502f1b9745e7414e15e4ae9b7bb4773428b9a1b4f7beb3fdd1073aba4'},
-}
-# git parts Qorqbot and its agents never call: servers, mail and other version-control bridges.
-GIT_UNUSED = ('bin/git-cvsserver', 'bin/git-shell', 'bin/scalar', 'libexec/git-core/git-cvsserver',
-              'libexec/git-core/git-shell', 'libexec/git-core/scalar', 'libexec/git-core/git-daemon',
-              'libexec/git-core/git-http-backend', 'libexec/git-core/git-imap-send',
-              'libexec/git-core/git-instaweb', 'share/bash-completion', 'share/git-gui', 'share/gitk',
-              'share/gitweb', 'share/locale', 'share/perl5', 'share/man')
+    f'python-{chip}': {
+        'version': _PYTHON, 'license': 'PSF-2.0',
+        'url': f'https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_BUILD}/'
+               f'cpython-{_PYTHON}-{arch}-apple-darwin-install_only_stripped.tar.gz',
+        'sha256': checksum}
+    for chip, arch, checksum in (
+        ('arm64', 'aarch64', '2f11b8aa3726bdbd87dd9eb76568412faddf4f47e26913fa45d6a2e424972acd'),
+        ('x86_64', 'x86_64', 'b78a4c479f1964ec484880bee567568266f68da102269fb93a05fe8716b45f91'))}
+SOURCES['git'] = {'version': '2.56.1', 'license': 'GPL-2.0-only', 'license_file': 'COPYING',
+                  'url': 'https://github.com/git/git/archive/refs/tags/v2.56.1.tar.gz',
+                  'sha256': '7352791502f1b9745e7414e15e4ae9b7bb4773428b9a1b4f7beb3fdd1073aba4'}
+# Servers, mail and other version-control bridges of git that Qorqbot and its agents never call.
+GIT_UNUSED = (
+    'bin/git-cvsserver', 'bin/git-shell', 'bin/scalar',
+    *('libexec/git-core/' + name for name in ('git-cvsserver', 'git-shell', 'scalar', 'git-daemon', 'git-http-backend',
+                                             'git-imap-send', 'git-instaweb')),
+    *('share/' + name for name in ('bash-completion', 'git-gui', 'gitk', 'gitweb', 'locale', 'perl5', 'man')))
 SYSTEM_LIBRARY_ROOTS = ('/usr/lib/', '/System/Library/')
 
 
 def machine():
     name = platform.machine().lower()
-    if name in ('arm64', 'aarch64'):
-        return 'arm64'
-    if name in ('x86_64', 'amd64'):
-        return 'x86_64'
+    for chip, aliases in (('arm64', ('arm64', 'aarch64')), ('x86_64', ('x86_64', 'amd64'))):
+        if name in aliases:
+            return chip
     raise RuntimeError('Unsupported Mac chip: ' + name)
 
 
-def sha256(path):
+def require_self_contained(binary, allowed=()):
+    listing = subprocess.run(['/usr/bin/otool', '-L', str(binary)], capture_output=True, text=True, check=True).stdout
+    for line in listing.splitlines()[1:]:
+        library = line.split(' (', 1)[0].strip()
+        if library and not library.startswith(SYSTEM_LIBRARY_ROOTS) and library not in allowed:
+            raise RuntimeError(f'{binary.name} links against {library}, which a clean Mac does not have')
+
+
+def _sha256(path):
     with open(path, 'rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def fetch(name, downloads):
-    """Download one pinned source, or reuse a verified earlier download."""
-    source = SOURCES[name]
-    target = downloads / (name + '-' + source['url'].rsplit('/', 1)[1])
-    if not target.is_file() or sha256(target) != source['sha256']:
-        partial = target.with_name(target.name + '.part')
-        with urllib.request.urlopen(source['url'], timeout=120) as response, partial.open('wb') as output:
-            shutil.copyfileobj(response, output)
-        if sha256(partial) != source['sha256']:
-            partial.unlink()
-            raise RuntimeError('Checksum mismatch for ' + source['url'])
-        partial.replace(target)
-    return target
+def _fetch(name, downloads):
+    """The pinned source in downloads; a verified earlier download is reused."""
+    url, expected = SOURCES[name]['url'], SOURCES[name]['sha256']
+    target = downloads / f'{name}-{url.rsplit("/", 1)[1]}'
+    if target.is_file() and _sha256(target) == expected:
+        return target
+    partial = target.with_name(target.name + '.part')
+    with urllib.request.urlopen(url, timeout=120) as response, partial.open('wb') as sink:
+        shutil.copyfileobj(response, sink)
+    if _sha256(partial) != expected:
+        partial.unlink()
+        raise RuntimeError('Checksum mismatch for ' + url)
+    return partial.replace(target)
 
 
-def unpack(archive, target):
-    """Extract a source archive without its top-level folder."""
-    target.mkdir(parents=True)
-    with tarfile.open(archive) as package:
-        members = package.getmembers()
-        top = members[0].name.split('/', 1)[0]
-        for member in members:
-            if member.name != top and not member.name.startswith(top + '/'):
-                raise RuntimeError('Unexpected archive layout: ' + archive.name)
-        package.extractall(target, filter='data')
-    for item in (target / top).iterdir():
-        item.rename(target / item.name)
-    (target / top).rmdir()
+def _extract(package, target, top, problem, rule):
+    if any(member.name != top and not member.name.startswith(top + '/') for member in package.getmembers()):
+        raise RuntimeError(problem)
+    package.extractall(target, filter=rule)
 
 
-def run(argv, cwd, env, log):
-    with log.open('ab') as output:
-        done = subprocess.run([str(a) for a in argv], cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
-    if done.returncode:
-        tail = log.read_text(errors='replace').splitlines()[-25:]
-        raise RuntimeError('Build step failed: ' + ' '.join(str(a) for a in argv[:3]) + '\n' + '\n'.join(tail))
-
-
-def linked_libraries(binary):
-    lines = subprocess.run(['/usr/bin/otool', '-L', str(binary)], capture_output=True, text=True, check=True).stdout
-    return [line.split(' (', 1)[0].strip() for line in lines.splitlines()[1:] if line.strip()]
-
-
-def require_self_contained(binary, allowed=()):
-    """A shipped program may link only against macOS itself and the libraries shipped beside it."""
-    for library in linked_libraries(binary):
-        if library.startswith(SYSTEM_LIBRARY_ROOTS) or library in allowed:
-            continue
-        raise RuntimeError(f'{binary.name} links against {library}, which a clean Mac does not have')
-
-
-def build(output, work, jobs):
+def _build(output, work, jobs):
     chip = machine()
     downloads, sources, logs = work / 'downloads', work / 'src', work / 'logs'
-    for folder in (downloads, logs):
-        folder.mkdir(parents=True, exist_ok=True)
+    downloads.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(sources, ignore_errors=True)
-    env = {'PATH': BUILD_PATH, 'HOME': str(work), 'LANG': 'C', 'MACOSX_DEPLOYMENT_TARGET': DEPLOYMENT_TARGET}
-    unpack(fetch('git', downloads), sources / 'git')
-    make = ['/usr/bin/make', '-j' + str(jobs)]
+    environment = {'PATH': BUILD_PATH, 'HOME': str(work), 'LANG': 'C', 'MACOSX_DEPLOYMENT_TARGET': DEPLOYMENT_TARGET}
 
-    # git with https through macOS's own libcurl; RUNTIME_PREFIX lets it find its helpers wherever the folder sits.
-    git_options = ['NO_DARWIN_PORTS=1', 'NO_FINK=1', 'NO_RUST=1', 'NO_EXPAT=1', 'NO_GETTEXT=1', 'NO_PERL=1',
-                   'NO_PYTHON=1', 'NO_TCLTK=1', 'NO_OPENSSL=1', 'NO_INSTALL_HARDLINKS=1', 'INSTALL_SYMLINKS=1',
-                   'RUNTIME_PREFIX=YesPlease', 'prefix=/usr/local']
-    run(make + git_options, sources / 'git', env, logs / 'git.log')
+    # The archive's one top-level folder is dropped, so the git sources lie in src/git.
+    archive, source = _fetch('git', downloads), sources / 'git'
+    source.mkdir(parents=True)
+    with tarfile.open(archive) as package:
+        top = package.getmembers()[0].name.split('/', 1)[0]
+        _extract(package, source, top, 'Unexpected archive layout: ' + archive.name, 'data')
+    for item in (source / top).iterdir():
+        item.rename(source / item.name)
+    (source / top).rmdir()
+
+    def make(*arguments):
+        command = ['/usr/bin/make', *arguments]
+        log = logs / 'git.log'
+        with log.open('ab') as sink:
+            done = subprocess.run(command, cwd=source, env=environment, stdout=sink, stderr=subprocess.STDOUT)
+        if done.returncode:
+            tail = log.read_text(errors='replace').splitlines()[-25:]
+            raise RuntimeError('\n'.join(['Build step failed: ' + ' '.join(command[:3]), *tail]))
+
+    # https goes through macOS's libcurl; RUNTIME_PREFIX lets git find its helpers wherever the folder sits.
+    options = [*(f'NO_{part}=1' for part in ('DARWIN_PORTS', 'FINK', 'RUST', 'EXPAT', 'GETTEXT', 'PERL', 'PYTHON',
+                                              'TCLTK', 'OPENSSL', 'INSTALL_HARDLINKS')),
+               'INSTALL_SYMLINKS=1', 'RUNTIME_PREFIX=YesPlease', 'prefix=/usr/local']
+    make('-j' + str(jobs), *options)
     stage = work / 'git-stage'
     shutil.rmtree(stage, ignore_errors=True)
-    run(['/usr/bin/make', *git_options, 'DESTDIR=' + str(stage), 'install'], sources / 'git', env, logs / 'git.log')
+    make(*options, 'DESTDIR=' + str(stage), 'install')
 
     native = output / 'native'
     (native / 'bin').mkdir(parents=True)
-    git_root = stage / 'usr/local'
-    for unused in GIT_UNUSED:
-        target = git_root / unused
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+    installed = stage / 'usr/local'
+    for unused in (installed / name for name in GIT_UNUSED):
+        if unused.is_dir() and not unused.is_symlink():
+            shutil.rmtree(unused)
         else:
-            target.unlink(missing_ok=True)
+            unused.unlink(missing_ok=True)
     for name in ('bin', 'libexec', 'share'):
-        shutil.copytree(git_root / name, native / name, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(installed / name, native / name, symlinks=True, dirs_exist_ok=True)
     licenses = native / 'licenses'
     licenses.mkdir()
-    shutil.copy2(sources / 'git' / SOURCES['git']['license_file'], licenses / 'git.txt')
+    shutil.copy2(source / SOURCES['git']['license_file'], licenses / 'git.txt')
 
-    unpack_python(fetch('python-' + chip, downloads), output / 'python')
+    with tarfile.open(_fetch('python-' + chip, downloads)) as package:
+        _extract(package, output, 'python', 'Unexpected Python archive layout', 'tar')
+    python = output / 'python/bin/python3.12'
+    if not python.is_file():
+        raise RuntimeError('The Python archive has no bin/python3.12')
     shutil.copy2(output / 'python/lib/python3.12/LICENSE.txt', licenses / 'python.txt')
 
-    for binary in (native / 'bin/git', native / 'libexec/git-core/git-remote-http', output / 'python/bin/python3.12'):
+    git = native / 'bin/git'
+    for binary in (git, native / 'libexec/git-core/git-remote-http', python):
         require_self_contained(binary)
     clean = {'PATH': '/usr/bin:/bin', 'HOME': str(work), 'LANG': 'C'}
-    versions = {}
-    for label, argv in (('git', [native / 'bin/git', '--version']),
-                        ('python', [output / 'python/bin/python3.12', '-I', '-c', 'import sys, ssl, sqlite3; print(sys.version.split()[0])'])):
-        versions[label] = subprocess.run([str(a) for a in argv], env=clean, capture_output=True, text=True, check=True).stdout.strip()
+    versions = {
+        label: subprocess.run(command, env=clean, capture_output=True, text=True, check=True).stdout.strip()
+        for label, command in (
+            ('git', [str(git), '--version']),
+            ('python', [str(python), '-I', '-c', 'import sys, ssl, sqlite3; print(sys.version.split()[0])']))}
     if SOURCES['git']['version'] not in versions['git'] or versions['python'] != PYTHON_VERSION:
         raise RuntimeError('A built program reports an unexpected version: ' + json.dumps(versions))
     used = {name: {key: SOURCES[name][key] for key in ('version', 'license', 'url', 'sha256')}
             for name in ('git', 'python-' + chip)}
-    (output / 'TOOLS.json').write_text(json.dumps({
-        'format': 1, 'chip': chip, 'deployment_target': DEPLOYMENT_TARGET, 'reported_versions': versions,
-        'sources': used}, indent=2) + '\n')
+    (output / 'TOOLS.json').write_text(json.dumps(
+        {'format': 1, 'chip': chip, 'deployment_target': DEPLOYMENT_TARGET, 'reported_versions': versions,
+         'sources': used}, indent=2) + '\n')
     return versions
 
 
-def unpack_python(archive, target):
-    with tarfile.open(archive) as package:
-        for member in package.getmembers():
-            if member.name != 'python' and not member.name.startswith('python/'):
-                raise RuntimeError('Unexpected Python archive layout')
-        package.extractall(target.parent, filter='tar')
-    if not (target / 'bin/python3.12').is_file():
-        raise RuntimeError('The Python archive has no bin/python3.12')
-
-
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser = argparse.ArgumentParser(description=__doc__.partition('\n\n')[0])
     parser.add_argument('--output', type=Path, required=True, help='new directory for the built tools')
     parser.add_argument('--work', type=Path, required=True, help='directory for downloads, sources and logs (reused)')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 2)
-    args = parser.parse_args(argv)
+    options = parser.parse_args(argv)
     if sys.platform != 'darwin':
         parser.error('Build the Mac tools on macOS')
-    output, work = args.output.resolve(), args.work.resolve()
+    output, work = options.output.resolve(), options.work.resolve()
     if output.exists():
         parser.error('Output must be a new directory')
     if output.is_relative_to(work) or work.is_relative_to(output):
         parser.error('Output and work directories must be separate')
     work.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True)
-    print(json.dumps({'output': str(output), 'chip': machine(), 'versions': build(output, work, args.jobs)}, indent=2))
+    versions = _build(output, work, options.jobs)
+    print(json.dumps({'output': str(output), 'chip': machine(), 'versions': versions}, indent=2))
 
 
 if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, RuntimeError, tarfile.TarError, subprocess.CalledProcessError) as error:
-        print('macos_tools: ' + str(error), file=sys.stderr)
+        print(f'macos_tools: {error}', file=sys.stderr)
         raise SystemExit(1)

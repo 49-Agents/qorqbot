@@ -21,10 +21,12 @@ run concurrently under bounded deadlines. A failing named sender remains unhealt
   30-minute cooldown and failed-recovery latch. Login/configuration errors need
   attention, not repeated restarts. A healthy probe clears the latch.
 - Failed recovery, login/configuration problems and cooldown-blocked recovery
-  raise one incident via the existing Qorqut local Telegram notification gateway.
-  Recovery updates that incident. An unsuccessful gateway call is retried next
-  tick with the same event key. Gateway acceptance is recorded as `queued`, not
-  proof of Telegram delivery. No email is used to alert about email failure.
+  raise one incident: a message to Ordubashy, sent through the local Qorqbot
+  service, when it fires and one when it resolves.
+  A repeat while the incident stays firing sends nothing. An unsuccessful call is
+  retried next tick with the same idempotency key, so a lost answer never delivers
+  a message twice. The service's acceptance is recorded as `queued`, not proof
+  that Ordubashy has read the message. No email is used to alert about email failure.
 - Intentionally inactive engine/browser services are left inactive. No ledger
   writes, approval extensions, test emails, or retries of uncertain sends occur.
 
@@ -61,35 +63,36 @@ at a writable worktree. Install the scripts into a root-owned immutable director
 render `@INSTALL_DIR@` in the service, and install both units. Retain the existing
 state and cooldown. This service is independent of the host app's native sessions.
 
-Configure a dedicated enabled producer in the Telegram configuration actually read by
-the live app (including its mount namespace). A stale copy of that configuration is not sufficient.
-The root watchdog requires an explicit `peer_uid: 0` binding.
-Keep its credential in a root-owned 0600 file. The private file
-`/etc/qorqut-email/outlook-watchdog-notify.json` contains:
+The alert needs no key. The local Qorqbot service treats a request that names one
+of its configured service origins as `Host` and `Origin` as coming from the
+installation owner, so the message arrives from the owner. The private file
+`/etc/qorqut-email/outlook-watchdog-notify.json` holds the service origin and the
+agent id of the installation's Ordubashy (the `agents_message_recipients`
+operation lists the agent ids):
 
 ```json
 {
-  "socket_path": "/run/qorqut-telegram/notify.sock",
-  "secret_file": "/etc/qorqut-email/outlook-watchdog-notify.secret"
+  "qorqbot_url": "http://127.0.0.1:1049",
+  "ordubashy_agent_id": "00000000-0000-4000-8000-000000000000"
 }
 ```
 
-These are example paths, not a supplied credential or an installed producer.
-If the existing gateway socket lives below `/home`, retain `ProtectHome=yes` and
-bind only that directory to a destination outside `/home`, for example
-`BindReadOnlyPaths=/home/owner/state/telegram:/run/outlook-watchdog-notify`.
-Set `socket_path` to `/run/outlook-watchdog-notify/notify.sock`. Binding back
-under the inaccessible home parent does not make the socket reachable. Verify
-`--check-notifications` with the service sandbox properties, not just a root shell.
-A missing/unreachable notifier is recorded as `notification_status=failed`, never
-as a delivered alert. Use `--check-notifications` to verify authenticated gateway
-access without posting an alert. Verify gateway authorization and actual owner delivery
-before treating alerting as operational; do not manufacture an outage on the
-live sender to test it.
+These are example values, not a supplied configuration. `qorqbot_url` is a
+bare origin (scheme, host and port, no path) that the service lists among its
+configured origins; the watchdog follows no redirect and uses no proxy. The
+unit keeps its network access: do not add `PrivateNetwork=` or an address
+restriction that blocks the service's address.
+A missing, unreachable or refusing service is recorded as `notification_status=failed`,
+never as a delivered alert. Use `--check-notifications` to verify the path without
+posting an alert: it asks the service for its recipients and succeeds only when the
+service answers and the configured agent is among them; otherwise it prints
+`configuration_error` and exits with status 1. Verify that Ordubashy receives the
+message before treating alerting as operational; do not manufacture an outage on
+the live sender to test it.
 
 After installing, reload systemd and restart the watchdog timer (not Chrome or
 Paper). Run the hardened watchdog once, confirm the fresh health snapshot is
-readable as the engine user, check sender metadata, and verify the gateway path.
+readable as the engine user, check sender metadata, and verify the message path.
 An attention state or failed notification exits nonzero for systemd visibility.
 A healthy sender with `notification: failed` means alert delivery needs repair;
 it does not mean Outlook itself crashed.
@@ -103,11 +106,16 @@ Run from the repository root in an environment with the email-engine dependencie
 ```sh
 python3 services/email-engine/tools/outlook_watchdog/test_watchdog.py
 node --test services/email-engine/tools/outlook_watchdog/test_probe.mjs
-PYTHONPATH=services/email-engine python3 -m unittest discover -s services/email-engine/tests
+PYTHONPATH=services/email-engine python3 -X pycache_prefix=~/.cache/qorqut-tests/pycache -m unittest discover -s services/email-engine/tests
 ```
 
-Checks use synthetic tabs, real temporary flock files, a temporary Unix socket,
-and temporary health snapshots. They cover an unresponsive/crashed renderer,
+These checks are not part of the repository test runner's suites; the compile-cache
+prefix is the shared one described in
+[Running tests](../../../../qorqut-code/README.md#running-tests).
+
+Checks use synthetic tabs, real temporary flock files, a loopback stand-in for
+the service, and temporary health snapshots. They cover an unresponsive/crashed renderer,
 login-required state, busy-sender detection and restart fencing, failed recovery,
-notification retry/deduplication/recovery, stale health, and unchanged route pins.
-They do not send production messages or restart live services.
+notification retry/deduplication/recovery against a stand-in for the service, stale
+health, and unchanged route pins. They do not send production messages or restart
+live services.

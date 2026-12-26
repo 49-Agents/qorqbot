@@ -1,10 +1,14 @@
 """The recovery administration refuses a socket folder other users can reach."""
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sys
 import tempfile
+import threading
 import unittest
+from uuid import UUID
 
 from qorqut_operations.contracts import DomainError
 from qorqut.storage import recovery_admin
@@ -41,6 +45,21 @@ class PrivateSocketParent(unittest.TestCase):
         self.addCleanup(os.close, descriptor)
         with self.assertRaises(DomainError):
             recovery_admin._require_private_parent(descriptor)
+
+
+class LongList(unittest.TestCase):
+    def test_a_list_of_many_backups_is_answered(self):
+        rows = [{"generation_id": str(UUID(int=number)), "snapshot_id": f"{number:08x}",
+                 "created_at": "2026-11-01T12:00:00Z"} for number in range(400)]
+        here, there = socket.socketpair()
+        self.addCleanup(here.close)
+        self.addCleanup(there.close)
+        sender = threading.Thread(target=recovery_admin.RecoveryAdministration._send,
+                                  args=(None, there, {"ok": True, "result": {"snapshots": rows}}))
+        sender.start()
+        with here.makefile("rb") as answer:
+            self.assertEqual(json.loads(answer.readline()), {"ok": True, "result": {"snapshots": rows}})
+        sender.join(10)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ async function fixture(run) {
       window.post = (url, args) => new Promise(resolve => pendingReads.push({url, args, resolve}));
     }, PROJECT);
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(() => {
       window.view = mountChatView(document.querySelector('#chat'), {onReference: ref => opened.push(ref)});
@@ -83,5 +84,25 @@ test('a table reference that states its project keeps that project route', {skip
     await page.evaluate(([table, project]) => render({type: 'table', id: table, project_id: project}), [TABLE, PROJECT]);
     await page.waitForFunction(() => pendingReads.length === 1);
     assert.deepEqual(await page.evaluate(() => pendingReads.map(read => [read.url, read.args])), [['/project/acme/operations/tables_get', {table_id: TABLE}]]);
+  });
+});
+
+test('a table link with the short id shows the table’s name, keeps the sentence whole and opens the full id', {skip: !available}, async () => {
+  await fixture(async page => {
+    await page.evaluate(() => view.render({entries: [
+      {key: 's', speaker: 'agent', text: 'The [table](/tables/view?table_id=abc234) now has 60 rows.'},
+      {key: 'a', speaker: 'agent', text: 'Done.\n\n[The list](/tables/view?table_id=def567)'}], composer: {hidden: true}}));
+    await page.waitForFunction(() => pendingReads.length === 2);
+    assert.deepEqual(await page.evaluate(() => pendingReads.map(read => [read.url, read.args.table_id])), [['/root/operations/tables_get', 'abc234'], ['/root/operations/tables_get', 'def567']]);
+    // Until the name is read, the reference carries the link's own words.
+    const chips = page.locator('.gchat-log .gchat-reference');
+    assert.deepEqual(await chips.allTextContents(), ['table', 'The list']);
+    await page.evaluate(([table, project]) => pendingReads[0].resolve({data: {table: {id: table, title: 'Garden clubs', project_id: project}}}), [TABLE, PROJECT]);
+    await page.waitForFunction(() => document.querySelector('.gchat-log .gchat-reference').textContent === 'Garden clubs');
+    assert.equal(await chips.count(), 2);
+    const bodies = await page.locator('.gchat-log .gchat-body').evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
+    assert.deepEqual(bodies, ['The table now has 60 rows.', 'Done.']);
+    await chips.first().click();
+    assert.deepEqual(await page.evaluate(() => opened), [{type: 'table', id: TABLE, project_id: PROJECT}]);
   });
 });

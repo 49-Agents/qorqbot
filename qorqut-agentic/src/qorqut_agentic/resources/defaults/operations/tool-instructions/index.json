@@ -32,16 +32,6 @@
       "line": 36
     },
     {
-      "id": "operational-delegation-read-compact-durable-delegated-assignment-status",
-      "source": "qorqut-code/app/qorqut/agents/operational_delegation.py",
-      "line": 1188
-    },
-    {
-      "id": "operational-delegation-manage-or-checkpoint-a-durable-bounded-assignment",
-      "source": "qorqut-code/app/qorqut/agents/operational_delegation.py",
-      "line": 1519
-    },
-    {
       "id": "operations-read-your-current-identity-role-grants-and-project",
       "source": "qorqut-code/app/qorqut/agents/operations.py",
       "line": 189
@@ -50,11 +40,6 @@
       "id": "operations-list-the-bundled-icons-a-worker-can-be",
       "source": "qorqut-code/app/qorqut/agents/operations.py",
       "line": 190
-    },
-    {
-      "id": "operations-establish-a-supported-global-agent-with-ecosystem-scope",
-      "source": "qorqut-code/app/qorqut/agents/operations.py",
-      "line": 207
     },
     {
       "id": "integration-inspect-a-scoped-background-job-the-initiating-agent",
@@ -185,6 +170,16 @@
       "id": "file-links-build-an-ordinary-link-the-owner-can",
       "source": "qorqut-code/app/qorqut/domains/file_links.py",
       "line": 24
+    },
+    {
+      "id": "file-operations-propose-sending-one-file-from-the-owners",
+      "source": "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/file_operations.py",
+      "line": 49
+    },
+    {
+      "id": "file-operations-what-the-file-is-which-fixes-its-limit",
+      "source": "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/file_operations.py",
+      "line": 65
     },
     {
       "id": "operations-preview-cross-day-unresolved-replacements-or-automatically-reject",
@@ -377,11 +372,6 @@
       "line": 35
     },
     {
-      "id": "viewbox-show-the-owner-a-link-beside-this-session",
-      "source": "qorqut-code/app/qorqut/domains/viewbox.py",
-      "line": 197
-    },
-    {
       "id": "agent-context-pass-next-cursor-exactly-new-cursors-are",
       "source": "qorqut-code/app/qorqut/domains/agent_context.py",
       "line": 24
@@ -527,51 +517,6 @@
       "line": 72
     },
     {
-      "id": "legacy-when-to-remind-the-owner-include-a-timezone",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 35
-    },
-    {
-      "id": "legacy-short-alias-for-the-owner-s-own-one",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 41
-    },
-    {
-      "id": "legacy-owner-and-configured-ordubashy-read-of-the-owner",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 53
-    },
-    {
-      "id": "service-one-concise-sentence-the-recipient-will-read-when",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 48
-    },
-    {
-      "id": "service-a-time-with-its-timezone-offset-for-example",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 49
-    },
-    {
-      "id": "service-five-field-cron-minute-hour-day-of-month",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 51
-    },
-    {
-      "id": "service-iana-timezone-name-for-example-america-new-york",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 53
-    },
-    {
-      "id": "service-read-one-reminder-you-may-see-its-state",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 117
-    },
-    {
-      "id": "service-list-your-reminders-scheduled-and-due-by-default",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 122
-    },
-    {
       "id": "environment-retrieve-one-settings-value-by-key-including-private",
       "source": "qorqut-code/app/qorqut/service/environment.py",
       "line": 43
@@ -697,9 +642,19 @@
       "line": 318
     },
     {
-      "id": "mcp-presentation-note-text-is-complete-omitted-per-note",
+      "id": "mcp-presentation-decision-view-of-one-task-identity-revision",
       "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
-      "line": 320
+      "line": 696
+    },
+    {
+      "id": "mcp-presentation-holder-index-each-holder-s-counts-and-first",
+      "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
+      "line": 697
+    },
+    {
+      "id": "mcp-presentation-work-review-compact-newest-items-and-counts",
+      "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
+      "line": 699
     },
     {
       "id": "mcp-presentation-multiple-names-return-availability-mode-description-name",
@@ -717,6 +672,16 @@
       "line": 22
     },
     {
+      "id": "mcp-short-no-shared-rule",
+      "source": "qorqut-code/app/qorqut/transport/mcp_short.py",
+      "line": 32
+    },
+    {
+      "id": "mcp-short-tool-forms-leave-out-these-rules",
+      "source": "qorqut-code/app/qorqut/transport/mcp_short.py",
+      "line": 80
+    },
+    {
       "id": "init-read-the-installed-workspace-types-with-each-type",
       "source": "qorqut-code/app/qorqut/workspaces/__init__.py",
       "line": 120
@@ -728,117 +693,117 @@
     },
     {
       "id": "media-operations-document-keeps-any-file-up-to-50",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 60
     },
     {
       "id": "media-operations-reply-answers-the-owner-update-reports-progress",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 62
     },
     {
       "id": "media-operations-optional-plain-text-caption-at-most-1024",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 64
     },
     {
       "id": "media-operations-optional-local-message-id-from-telegram-history",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 33
     },
     {
       "id": "media-operations-send-one-file-or-photo-to-the",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 68
     },
     {
       "id": "media-sources-exactly-one-file-source-a-workspace-file",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_sources.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_sources.py",
       "line": 65
     },
     {
       "id": "media-sources-the-lowercase-hexadecimal-sha-256-of-the",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_sources.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_sources.py",
       "line": 75
     },
     {
       "id": "notify-stable-identifier-of-the-condition-the-same-key",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 23
     },
     {
       "id": "notify-what-happened-the-impact-and-the-action-needed",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 26
     },
     {
       "id": "notify-why-the-owner-must-know-now",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 27
     },
     {
       "id": "notify-optional-credential-free-http-s-link",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 28
     },
     {
       "id": "operations-plain-text-at-most-4000-characters-no-formatting",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 31
     },
     {
       "id": "media-operations-optional-local-message-id-from-telegram-history",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 33
     },
     {
       "id": "operations-send-a-plain-text-message-to-the-owner",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 40
     },
     {
       "id": "operations-reply-to-this-message-with-your-answer",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 49
     },
     {
       "id": "operations-reply-to-this-message-with-the-requested-code",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 50
     },
     {
       "id": "operations-do-the-action-on-the-screen-then-reply",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 52
     },
     {
       "id": "operations-read-the-last-messages-default-and-maximum-10",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 83
     },
     {
       "id": "operations-read-delivery-receipts-one-message-by-its-local",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 90
     },
     {
       "id": "operations-post-or-update-one-actionable-notification-in-urgent",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 97
     },
     {
       "id": "operations-owner-status-of-the-telegram-bridge-health-cursor",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 101
     },
     {
       "id": "operations-the-receipt-revision-you-inspected",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 106
     },
     {
       "id": "operations-resolve-one-uncertain-telegram-send-or-edit-named",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 108
     },
     {
@@ -855,6 +820,16 @@
       "id": "operations-the-exact-message-at-most-16384-utf-8",
       "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/operations.py",
       "line": 37
+    },
+    {
+      "id": "media-open-one-whatsapp-image-voice-note-audio-file",
+      "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
+      "line": 42
+    },
+    {
+      "id": "media-the-id-of-the-message-to-open-from",
+      "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
+      "line": 45
     },
     {
       "id": "models-optional-typed-evidence-of-the-result-url-commit",
@@ -1217,6 +1192,11 @@
       "line": 31
     },
     {
+      "id": "records-list-list-the-records-of-given-extension-record-types",
+      "source": "qorqut-code/qorqut-operations/qorqut_operations/tasks/records_list.py",
+      "line": 89
+    },
+    {
       "id": "types-person-or-company-for-a-customer-a-new",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/tasks/types.py",
       "line": 31
@@ -1245,31 +1225,6 @@
       "id": "focus-ask-the-owner-for-browser-input-on-the",
       "source": "qorqut-code/app/qorqut/inbox/focus.py",
       "line": 42
-    },
-    {
-      "id": "service-create-a-reminder-for-yourself-the-owner-and",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 98
-    },
-    {
-      "id": "service-change-a-reminder-using-its-current-revision-a",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 103
-    },
-    {
-      "id": "service-defer-a-scheduled-or-due-reminder-to-a",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 106
-    },
-    {
-      "id": "service-clear-the-current-due-occurrence-using-its-occurrence",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 109
-    },
-    {
-      "id": "service-stop-the-whole-reminder-or-series-and-discard",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 112
     },
     {
       "id": "init-present-a-permitted-workspace-to-its-renderer-with",
@@ -1314,7 +1269,7 @@
     {
       "id": "service-read-a-batch-of-your-pending-updates-for",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/inbox/service.py",
-      "line": 105
+      "line": 111
     },
     {
       "id": "service-list-authorized-subscriptions-including-automatic-owner-task-follows",
@@ -1324,7 +1279,7 @@
     {
       "id": "service-acknowledge-exact-handled-events-a-read-or-a",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/inbox/service.py",
-      "line": 109
+      "line": 115
     },
     {
       "id": "service-follow-an-authorized-item-a-task-action-or",
@@ -1719,12 +1674,12 @@
     {
       "id": "operations-create-your-private-note-with-target-project-id",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/documents/operations.py",
-      "line": 93
+      "line": 107
     },
     {
       "id": "operations-edit-a-note-with-expected-revision-a-project",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/documents/operations.py",
-      "line": 94
+      "line": 108
     },
     {
       "id": "operations-set-a-person-internal-external-classification-using-current",

@@ -19,7 +19,7 @@ async function fixture() {
     window.TASK_TYPE_LABELS={task:'Task'}; window.T_VIEW_ICON={tasks:'<svg></svg>'};
     window.taskTypeIcon=()=>''; window.esc=s=>String(s); window.modal=()=>{throw Error('overlay');};
     window.accessLost=()=>false;window.sourceGone=()=>false;window.uiFailure=e=>e.message || 'Failed';
-    window.toast=()=>{};window.newRequestId=()=> 'same-key';window.coreData=x=>x;
+    window.newRequestId=()=> 'same-key';window.coreData=x=>x;
     window.clearEtagCache=()=>{};window.taskStateForget=()=>{};window.storeInvalidateAll=()=>{};
     window.calls=[];window.movedEvents=[]; document.addEventListener('qorqut-task-moved',e=>movedEvents.push(e.detail));
     window.mode='success';window.dirty=false;window.hookResult=true;window.hookCount=0;
@@ -35,13 +35,13 @@ async function fixture() {
       throw Error(url);
     };
   });
-  for (const file of ['task-move.js','record-workspace.js']) await page.addScriptTag({path:path.join(__dirname,'../js',file)});
+  for (const file of ['feedback.js','task-move.js','record-workspace.js']) await page.addScriptTag({path:path.join(__dirname,'../js',file)});
   await page.evaluate(() => {
     rwDashboardMount=async host=>{
       host.innerHTML='<input value="draft" aria-label="Draft">';
       return {dirty:()=>dirty,discard:()=>{dirty=false;},beforeLeave:async()=>{hookCount++;return hookResult;},dispose(){}};
     };
-    window.ws=recordWorkspaceMount(document.querySelector('#host'),{entry:'focus',closeFirst:true});
+    window.ws=recordWorkspaceMount(document.querySelector('#host'),{entry:'focus'});
     window.openTask=scope=>ws.open({source:{type:'task',id:'t1',project_id:scope},project:scope?'one':null,label:'Parent',task_type:'task',can_thread:false});
   });
   return {browser,page};
@@ -111,12 +111,12 @@ browserTest('different agent selection and Focus controls await the inline dirty
     await page.evaluate(({select,open})=>{
       window.route=(new Function('ws',`let selectionVersion=0, selected='a', gated=false;
         let _agpad={agentId:'a',view:'focus',focusWorkspace:ws};
-        const root={},c={},pane={dataset:{},querySelector(){return null;}},agents=[{agent_id:'a',role:{id:'ordubashy'}},{agent_id:'b',role:{id:'global-worker'}}];
+        const root={dataset:{}},c={},pane={dataset:{},querySelector(){return null;}},agents=[{agent_id:'a',role:{id:'ordubashy'}},{agent_id:'b',role:{id:'global-worker'}}];
         const current=()=>true,overseerRole=()=>false,testingModeEnabled=()=>true;
-        const enterComingSoon=()=>{},leaveComingSoon=()=>{},paintSelection=()=>{},disposeChat=()=>{},ls=()=>{};
+        const enterComingSoon=()=>{},leaveComingSoon=()=>{},paintSelection=()=>{},disposeChat=()=>{};
         const agentWorkspaceCanLeave=async p=>{await p.focusWorkspace.close();return !p.focusWorkspace.isOpen();};
         const agpadRequestView=async(p,v)=>{if(!await agentWorkspaceCanLeave(p))return false;p.view=v;return true;},agpadShownView=p=>p?.view;
-        const mountAgentView=()=>{},agviewboxReveal=()=>{};
+        const mountAgentView=()=>{};
         const agpadMount=(name,el,opts)=>{_agpad={agentId:opts.agentId,view:opts.initialView||'focus'};};
         const $=(selector)=>selector==='.global-agents'?root:{};
         ${select}\n${open}\nreturn {open:(id,opts)=>root.openAgent(id,opts),current:()=>_agpad,view:v=>agpadRequestView(_agpad,v)};`))(ws);

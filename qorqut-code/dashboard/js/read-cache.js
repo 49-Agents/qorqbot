@@ -1,61 +1,66 @@
-// Shared, bounded snapshots for explicitly read-only UI queries. Never cache writes.
-// The server is authoritative; a snapshot can paint immediately while refresh runs.
+// Bounded snapshots for read-only queries (never writes): a snapshot paints at once while a read refreshes it.
 const uiReads = (() => {
-  const entries = new Map(), max = 200;
-  const copy = value => value == null ? value : structuredClone(value);
-  const entry = key => {
-    let item = entries.get(key);
-    if (!item) { item = {data:null, at:0, generation:0, pending:null, listeners:new Set()}; entries.set(key,item); }
-    entries.delete(key); entries.set(key,item);
-    if (entries.size > max) for (const [id,candidate] of entries) {
-      if (!candidate.pending && !candidate.listeners.size && id !== key) { entries.delete(id); break; }
-    }
-    return item;
-  };
-  const publish = item => { for (const listener of item.listeners) listener(copy(item.data)); };
-  return {
-    peek(key) { return copy(entries.get(key)?.data); },
-    subscribe(key, listener) { const item=entry(key); item.listeners.add(listener); return ()=>item.listeners.delete(listener); },
-    read(key, loader, {maxAge=12000, force=false}={}) {
-      const item=entry(key);
-      if (item.pending) return item.pending.then(copy);
-      if (!force && item.data !== null && Date.now()-item.at < maxAge) return Promise.resolve(copy(item.data));
-      const generation=item.generation;
-      const run=Promise.resolve().then(loader).then(data=>{
-        if (generation !== item.generation) throw Object.assign(new Error('Read superseded'),{name:'AbortError'});
-        item.data=copy(data); item.at=Date.now(); publish(item);
-        return data;
-      }).catch(error=>{
-        if (generation === item.generation && (accessLost(error) || error.code === 'not_found')) {
-          item.data=null; item.at=0; publish(item);
-        }
-        throw error;
-      }).finally(()=>{if(item.pending===run)item.pending=null;});
-      item.pending=run;
-      return run.then(copy);
-    },
-    invalidate(prefix='', {drop=false}={}) {
-      for (const [key,item] of entries) if (key.startsWith(prefix)) {
-        item.generation++; item.at=0; item.pending=null;
-        if (drop) { item.data=null; publish(item); }
+  const slots = new Map();
+  const clone = value => value == null ? value : structuredClone(value);
+  const tell = slot => slot.listeners.forEach(listener => listener(clone(slot.data)));
+  // Most recently used last; above 200 the oldest idle, unwatched one goes.
+  function touch(key) {
+    const slot = slots.get(key) || {data: null, at: 0, generation: 0, pending: null, listeners: new Set()};
+    slots.delete(key);
+    slots.set(key, slot);
+    if (slots.size > 200) {
+      for (const [other, {pending, listeners}] of slots) {
+        if (pending || listeners.size || other === key) continue;
+        slots.delete(other);
+        break;
       }
+    }
+    return slot;
+  }
+  async function refresh(slot, loader) {
+    const generation = slot.generation;
+    try {
+      await null; // the loader starts only after `pending` is set
+      const data = await loader();
+      if (generation !== slot.generation) throw Object.assign(new Error('Read superseded'), {name: 'AbortError'});
+      Object.assign(slot, {data: clone(data), at: Date.now()});
+      tell(slot);
+      return data;
+    } catch (error) {
+      if (generation === slot.generation && (accessLost(error) || error.code === 'not_found')) {
+        Object.assign(slot, {data: null, at: 0});
+        tell(slot);
+      }
+      throw error;
+    }
+  }
+  return {
+    peek: key => clone(slots.get(key)?.data),
+    subscribe(key, listener) {
+      const {listeners} = touch(key);
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    read(key, loader, {maxAge = 12000, force = false} = {}) {
+      const slot = touch(key);
+      if (slot.pending) return slot.pending.then(clone);
+      if (!force && slot.data !== null && Date.now() - slot.at < maxAge) return Promise.resolve(clone(slot.data));
+      const run = slot.pending = refresh(slot, loader);
+      const done = () => { if (slot.pending === run) slot.pending = null; };
+      run.then(done, done);
+      return run.then(clone);
+    },
+    invalidate(prefix = '', {drop = false} = {}) {
+      slots.forEach((slot, key) => {
+        if (!key.startsWith(prefix)) return;
+        slot.generation++;
+        Object.assign(slot, {at: 0, pending: null});
+        if (!drop) return;
+        slot.data = null;
+        tell(slot);
+      });
     },
   };
 })();
-const agentFocusKey = id => 'agent-focus:'+id;
-function agentFocusRead(id, options) {
-  return uiReads.read(agentFocusKey(id), async()=>{
-    const data=coreData(await post('/root/operations/todo_get',{scope:'global',agent_id:id,projection:'focus'}));
-    if (data?.agent_id !== id || !data.attention || data.attention.focus?.unavailable) throw Error('Focus unavailable');
-    return data;
-  }, options).catch(error=>{
-    // A refresh failure is not a new focus state. Reuse this agent's last
-    // successful snapshot, including an explicit cleared focus, without aging it.
-    const previous=uiReads.peek(agentFocusKey(id));
-    if (previous?.attention && !previous.attention.focus?.unavailable && !accessLost(error) && error.code !== 'not_found') return previous;
-    throw error;
-  });
-}
-// Change events invalidate only read snapshots. Components keep their normal refresh lifecycle.
-onChange(['agents'], null, ()=>uiReads.invalidate('agent-roster'));
-onChange(['attention','tasks','workflows'], null, ()=>uiReads.invalidate('agent-focus:'));
+onChange(['agents'], null, () => uiReads.invalidate('agent-roster'));
+onChange(['jobs_routines'], null, () => uiReads.invalidate('reminders-due'), {now: true});

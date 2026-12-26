@@ -1,74 +1,65 @@
-"""Trusted startup selection and the small composition of installed extensions.
-
-An extension is an installed Python package that the owner names in the private installation configuration:
-
-    "extensions": [{"factory": "qorqut_paper.extension:create", "config": {...}}]
-
-Only that list (or an explicit Python injection in tests) can name a factory. Selection is fixed for the process: nothing
-here reads a factory from a request, an API, an agent profile, a Project document or a directory scan, and nothing loads,
-unloads or replaces an extension afterwards. ``select`` imports only the selected factory modules, validates the
-declarations they return and refuses duplicates and unknown anchors; a selected package or configuration that is
-unavailable is an error, never a fallback to a host implementation.
-
-An ``Extension`` object is the immutable declaration made by its factory (no network, worker, credential or database
-access) and, after ``install(runtime)``, the one instance that ``runtime.extensions[id]`` holds. Core consumes the
-declarations through a few explicit lists and maps at the call sites that used to name Paper or content directly:
-
-* storage contributions join the host ``HostComposition`` (and so its fingerprint) before it is frozen;
-* catalog metadata, plugin package validators, workspace types and typed item kinds join the registries before any
-  resolver uses them; operation handlers are registered by ``install`` on the still-open registry;
-* lifecycle steps name an existing start-before and stop-before anchor, and recovery drains them as named writers;
-* source handlers are looked up by exact source key by the one inbox finalizer and the inbox, Focus and Task readers;
-* mail accounts (``mail_accounts``, asked at every start of the built-in email engine) and mail arrival sources
-  (``mail_arrival_sources``, asked by the new-mail note writer) are plain data and plain objects: no worker starts there;
-* native preparation contributions and calendar-provider adapters are ordinary objects with ordinary methods (the
-  integrated Project-creation and agent-preparation code makes no extension call: an extension's workers read current
-  database state, so those sites have nothing to call);
-* routes, assets, framing rules and error mappings are consumed by the HTTP and web composition, which keeps its own
-  authentication, origin, CSRF and bearer-scope checks: a route contribution grants no authority.
-
-There is no marketplace, no event bus and no second policy engine here; a hook an extension does not use costs nothing.
-"""
+"""Selection and composition of installed extensions."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping
-from typing import Protocol
-
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib
 import logging
 from pathlib import Path
 import re
 from types import MappingProxyType
+from typing import Protocol
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, PolicyDecision
 
 LOGGER = logging.getLogger(__name__)
+
+OWNER_SENDS_REFUSAL = ("Only Ordubashy proposes an email, a message or a calendar invitation to other people. Send him one "
+                       "message (agents_message_send) with the Task, who it goes to, what it answers and the text you "
+                       "suggest; he prepares the Signoff.")
 
 EXTENSION_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FACTORY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):([A-Za-z_][A-Za-z0-9_]*)$")
 SOURCE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-# The name of the arrival source the host's own email engine is; no extension's source may take it.
-BUILT_IN_MAIL_SOURCE = "mail_engine"
+BUILT_IN_MAIL_SOURCE = "mail_engine"  # reserved: the host's own arrival source
+OWNER_INPUT_SOURCE_METHODS = ("association", "references", "authorize", "reconcile", "record", "evidence",
+                              "owner_predicate")
 ASSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SETUP_STATES = frozenset({"not_set_up", "setting_up", "ready", "needs_attention"})
+SETUP_STARTERS = frozenset({"owner", "ordubashy"})
+
+
+def owner_sends_decision(role_id):
+    if role_id != "ordubashy":
+        return PolicyDecision("deny", "owner_sends_ordubashy_only", {"refusal": OWNER_SENDS_REFUSAL})
 
 
 def _invalid(message, **details):
     return DomainError("invalid_installation", message, details=details or None)
 
 
+def _require(condition, message):
+    if not condition:
+        raise _invalid(message)
+
+
+def _key(value):
+    return isinstance(value, str) and SOURCE_KEY.fullmatch(value)
+
+
+def _dashed_key(value):
+    return isinstance(value, str) and _key(value.replace("-", "_"))
+
+
 @dataclass(frozen=True)
 class SourceHandler:
-    """The handlers of one exact inbox source / resource key (a table such as ``outreach_events``).
+    """Handlers of one inbox source table; a source without a handler stays invisible.
 
-    Every callable is optional; a source without a handler stays unavailable and is never visible by default.
-    ``row(uow, project, identity)`` returns the canonical record (events, Focus). ``targets(uow, data, project, actor)``
-    turns one trigger capture of the source into ``(table, record, actor, event_type, recipients)`` tuples for the one
-    inbox finalizer. ``subscription_visible(service, ctx, identity, project, uow)`` and
-    ``event_visible(service, ctx, row, uow)`` are the current-authorization checks of a subscription and of a delivered
-    event. ``pointer`` is ``(item field, callable(ctx, row, uow))`` and decorates a delivered event. ``reference(inbox,
-    ctx, item, project, uow)`` resolves a typed Focus reference of ``item_type`` to its card fields."""
+    row(uow, project, identity); targets(uow, data, project, actor) -> (table, record, actor, event_type, recipients)
+    tuples; subscription_visible(service, ctx, identity, project, uow); event_visible(service, ctx, row, uow);
+    pointer = (item field, callable(ctx, row, uow)); reference(inbox, ctx, item, project, uow)."""
 
     source: str
     item_type: str | None = None
@@ -81,26 +72,21 @@ class SourceHandler:
     reference: Callable | None = None
 
     def __post_init__(self):
-        if not isinstance(self.source, str) or not SOURCE_KEY.fullmatch(self.source):
-            raise _invalid("A source handler needs an exact lowercase source key")
-        if self.item_type is not None and (not isinstance(self.item_type, str) or not SOURCE_KEY.fullmatch(self.item_type)):
-            raise _invalid("A source handler item type is a lowercase name")
+        _require(_key(self.source), "A source handler needs an exact lowercase source key")
+        _require(self.item_type is None or _key(self.item_type), "A source handler item type is a lowercase name")
         for name in ("row", "targets", "subscription_visible", "event_visible", "reference"):
-            if getattr(self, name) is not None and not callable(getattr(self, name)):
-                raise _invalid(f"Source handler {name} must be callable")
-        if self.pointer is not None and (not isinstance(self.pointer, tuple) or len(self.pointer) != 2
-                                         or not isinstance(self.pointer[0], str) or not callable(self.pointer[1])):
-            raise _invalid("A source handler pointer is (field name, callable)")
+            value = getattr(self, name)
+            _require(value is None or callable(value), f"Source handler {name} must be callable")
+        pointer = self.pointer
+        _require(pointer is None or (isinstance(pointer, tuple) and len(pointer) == 2 and isinstance(pointer[0], str)
+                                     and callable(pointer[1])), "A source handler pointer is (field name, callable)")
 
 
 class SourceHandlers:
-    """Frozen exact-key lookup of the selected extensions' source handlers (empty for a core-only host)."""
-
     def __init__(self, handlers=()):
         by_source, by_type = {}, {}
         for handler in handlers:
-            if not isinstance(handler, SourceHandler):
-                raise _invalid("Only SourceHandler values can be registered")
+            _require(isinstance(handler, SourceHandler), "Only SourceHandler values can be registered")
             if handler.source in by_source:
                 raise _invalid(f"Duplicate source handler: {handler.source}")
             if handler.item_type is not None:
@@ -127,39 +113,29 @@ class SourceHandlers:
 
     @property
     def item_types(self):
-        """``{source key: typed reference name}`` of the handlers that declare a reference type."""
         return {key: handler.item_type for key, handler in self._by_source.items() if handler.item_type}
 
     def __bool__(self):
         return bool(self._by_source)
 
     def joined(self, *handlers):
-        """These handlers and ``handlers`` of the host itself, as one lookup. Used once, where the host builds its inbox:
-        a source the host owns (new-mail notes) is not an extension's and so is not part of any selection."""
         return SourceHandlers((*self._by_source.values(), *handlers))
 
 
 @dataclass(frozen=True)
 class CalendarProvider:
-    """One calendar connection type an extension supplies to the host's ``calendar_*`` operations (``google``, ``fastmail``).
-    Core ships no adapter: a connection type no selected extension supplies is ``provider_unavailable``.
-
-    ``name`` is the ``provider`` value of a connection in the private calendar configuration; ``adapter`` is a class built
-    as ``adapter(connection_id, config, transport=None)`` that is a context manager with the host's calendar provider
-    methods (``qorqut.calendar.providers.Provider`` is its base). It grants nothing: access still requires the Global
-    calendar capability and the host's calendar authority."""
+    """`adapter(connection_id, config, transport=None)`; sends_invitations None: cannot say."""
 
     name: str
     adapter: Callable
     connections: Callable | None = None
+    sends_invitations: bool | None = None
 
     def __post_init__(self):
-        if not isinstance(self.name, str) or not SOURCE_KEY.fullmatch(self.name):
-            raise _invalid("A calendar provider is a lowercase connection type")
-        if not callable(self.adapter):
-            raise _invalid("A calendar provider adapter is a class")
-        if self.connections is not None and not callable(self.connections):
-            raise _invalid("A calendar provider's connections are a function")
+        _require(_key(self.name), "A calendar provider is a lowercase connection type")
+        _require(callable(self.adapter), "A calendar provider adapter is a class")
+        _require(self.connections is None or callable(self.connections),
+                 "A calendar provider's connections are a function")
 
 
 class NativeOrientation(Protocol):
@@ -172,17 +148,7 @@ class NativeGuidance(Protocol):
 
 @dataclass(frozen=True)
 class NativeConnection:
-    """One managed MCP server an installed extension can prepare for an agent whose role declares ``name`` among its
-    ``external_connections`` (``name`` is that role-declared name, ``server`` the managed MCP server it becomes) or whose
-    role id is one of ``roles`` (the general roles the selected extension serves without the role package naming it). Core
-    merges it with its ordinary projection and keeps unrelated servers. ``paths`` is the instance's ``InstancePaths``.
-
-    ``status(paths, agent_id)`` says ``{"prepared": bool, "reason": ...}`` without reading a secret;
-    ``entry(paths, workspace, agent_id)`` returns the Claude/Codex server entry; ``files(paths, workspace, agent_id)`` the
-    generated helper files, each under the managed integration directory; ``orientation(prepared, ordubashy, *, agentic_view)`` and
-    ``guidance(*, agentic_view)`` the readiness and instruction fragments. ``retires`` names older managed server names removed on
-    refresh. The injected view supplies current authored prose. Callbacks must not fall back to pinned text
-    when a managed resource is absent; native readiness, helpers and credentials remain native authority."""
+    """status(paths, agent_id); entry and files(paths, workspace, agent_id); `retires` are old server names."""
 
     name: str
     server: str
@@ -198,25 +164,18 @@ class NativeConnection:
 
     def __post_init__(self):
         for name in ("name", "server"):
-            if not isinstance(getattr(self, name), str) or not SOURCE_KEY.fullmatch(getattr(self, name).replace("-", "_")):
-                raise _invalid(f"A native connection {name} is a bounded lowercase name")
-        if not all(isinstance(role, str) and SOURCE_KEY.fullmatch(role.replace("-", "_")) for role in self.roles):
-            raise _invalid("A native connection's default roles are bounded lowercase role ids")
-        if type(self.require_new_binding) is not bool or any(not isinstance(tool, str) or not SOURCE_KEY.fullmatch(tool) for tool in self.tools):
-            raise _invalid("Invalid native connection tools or ownership contract")
+            _require(_dashed_key(getattr(self, name)), f"A native connection {name} is a bounded lowercase name")
+        _require(all(map(_dashed_key, self.roles)),
+                 "A native connection's default roles are bounded lowercase role ids")
+        _require(type(self.require_new_binding) is bool and all(map(_key, self.tools)),
+                 "Invalid native connection tools or ownership contract")
         for name in ("status", "entry", "files", "orientation", "guidance"):
-            if not callable(getattr(self, name)):
-                raise _invalid(f"Native connection {name} must be callable")
+            _require(callable(getattr(self, name)), f"Native connection {name} must be callable")
 
 
 @dataclass(frozen=True)
 class ServiceDeclaration:
-    """One lifecycle step of an extension service (a worker with start/stop).
-
-    ``start_before`` and ``stop_before`` name existing core steps; the step starts ahead of the first and stops ahead of
-    the second, so the retained orderings hold. ``stop`` is the explicit stop adapter ``(name, service, timeout)`` that
-    returns a ``QuiescenceProof`` only on positive evidence (``service.stopping``). Every declared service is a
-    required recovery writer of the barrier while its extension is selected."""
+    """stop(name, service, timeout) returns a QuiescenceProof."""
 
     name: str
     service: object
@@ -228,18 +187,15 @@ class ServiceDeclaration:
     timeout: float = 5
 
     def __post_init__(self):
-        if not isinstance(self.name, str) or not SOURCE_KEY.fullmatch(self.name) or self.service is None:
-            raise _invalid("A service declaration needs a lowercase name and a service")
-        if not all(isinstance(value, str) and value for value in (self.start_before, self.stop_before)):
-            raise _invalid(f"Service {self.name} must name its start-before and stop-before anchors")
+        _require(_key(self.name) and self.service is not None,
+                 "A service declaration needs a lowercase name and a service")
+        _require(all(isinstance(value, str) and value for value in (self.start_before, self.stop_before)),
+                 f"Service {self.name} must name its start-before and stop-before anchors")
 
 
 @dataclass(frozen=True)
 class OwnerRoute:
-    """An owner-dashboard API route, run after the owner cookie, Origin/Host/CSRF and authority checks.
-
-    ``path`` is the exact API path after ``/api/``. ``handler`` is ``async handler(api, request, actor, request_id)`` with
-    the established ``HTTPAPI`` helpers; it returns a Starlette response."""
+    """`path` follows /api/; handler is async (api, request, actor, request_id), run after the owner checks."""
 
     method: str
     path: tuple
@@ -248,10 +204,7 @@ class OwnerRoute:
 
 @dataclass(frozen=True)
 class IntegrationRoute:
-    """A route under ``/api/integrations/<slug>/...`` served after the generic integration bearer dispatch.
-
-    ``path`` is the tuple after the slug; ``handler`` is ``async handler(api, request, actor, request_id)`` where
-    ``actor`` is the authenticated integration identity. Its slug must own the route (checked by core)."""
+    """/api/integrations/<slug>/<path>; handler is async (api, request, actor, request_id)."""
 
     slug: str
     method: str
@@ -261,8 +214,7 @@ class IntegrationRoute:
 
 @dataclass(frozen=True)
 class AgentRoute:
-    """An agent-credential route under ``/api/agent/...`` (``path`` is the exact tuple including ``agent`` and the
-    extension id). ``handler`` is ``async handler(api, request)`` and authenticates the agent itself."""
+    """`path` includes "agent" and the extension id; handler is async (api, request) and authenticates the agent."""
 
     method: str | None
     path: tuple
@@ -271,8 +223,7 @@ class AgentRoute:
 
 @dataclass(frozen=True)
 class OperationGuard:
-    """Owner-boundary guard for dashboard operation names: ``check(request, name, args, options)`` returns the (possibly
-    adjusted) invocation options or raises. ``names`` is a predicate over the operation name."""
+    """check(request, name, args, options) returns invocation options or raises; `names` is a predicate."""
 
     names: Callable
     check: Callable
@@ -280,20 +231,17 @@ class OperationGuard:
 
 @dataclass(frozen=True)
 class FrameRule:
-    """An exact path or prefix whose responses may be framed by ``origin`` (everything else stays unframeable)."""
-
     path: str
     origin: str
     prefix: bool = False
 
     def __post_init__(self):
-        if not self.path.startswith("/") or ".." in self.path.split("/") or not self.origin:
-            raise _invalid("A frame rule needs an absolute path and an origin")
+        _require(self.path.startswith("/") and ".." not in self.path.split("/") and self.origin,
+                 "A frame rule needs an absolute path and an origin")
 
 
 @dataclass(frozen=True)
 class Assets:
-    """Package-owned UI assets: a directory and the file names it serves, only beneath /extensions/<id>/assets/."""
 
     directory: Path
     scripts: tuple = ()
@@ -303,8 +251,8 @@ class Assets:
         object.__setattr__(self, "directory", Path(self.directory))
         for kind in ("scripts", "styles"):
             names = tuple(getattr(self, kind))
-            if any(not isinstance(name, str) or not ASSET_NAME.fullmatch(name) for name in names):
-                raise _invalid(f"Extension {kind} are plain file names")
+            _require(all(isinstance(name, str) and ASSET_NAME.fullmatch(name) for name in names),
+                     f"Extension {kind} are plain file names")
             object.__setattr__(self, kind, names)
 
     def names(self):
@@ -313,62 +261,45 @@ class Assets:
 
 @dataclass(frozen=True)
 class WebContribution:
-    """ASGI routes inserted before the wildcard API route and the framing rules that belong to them."""
-
     routes: tuple = ()
     framing: tuple = ()
 
 
-# -- set-up of a contract extension (EXTENSION-CONTRACT.md sections 3 and 10) ---------------------------------------
-SETUP_STATES = frozenset({"not_set_up", "setting_up", "ready", "needs_attention"})
-SETUP_STARTERS = frozenset({"owner", "ordubashy"})
-
-
 @dataclass(frozen=True)
 class SetupStatus:
-    """What a set-up handler knows of its extension. ``not_installed`` and ``unsupported`` are the registry's, never a
-    handler's. ``note`` is the owner's plain sentence and never holds a key, a code, a path or an image; ``image`` says a
-    pairing code image can be fetched now; ``open_url`` is where the owner's browser goes next for a sign-in."""
+    """`link` is for the owner's card only; `open_url` is a sign-in's."""
 
     state: str
     note: str = ""
     image: bool = False
     open_url: str | None = None
+    link: str | None = None
 
     def __post_init__(self):
-        if self.state not in SETUP_STATES:
-            raise _invalid("A set-up status is not_set_up, setting_up, ready or needs_attention")
-        if not isinstance(self.note, str) or not isinstance(self.image, bool):
-            raise _invalid("A set-up status note is text and its image flag is true or false")
-        if self.open_url is not None and not isinstance(self.open_url, str):
-            raise _invalid("A set-up status open_url is text")
+        _require(self.state in SETUP_STATES, "A set-up status is not_set_up, setting_up, ready or needs_attention")
+        _require(isinstance(self.note, str) and isinstance(self.image, bool),
+                 "A set-up status note is text and its image flag is true or false")
+        _require(self.open_url is None or isinstance(self.open_url, str), "A set-up status open_url is text")
+        _require(self.link is None or (isinstance(self.link, str) and self.link),
+                 "A set-up status link is text, or left out")
 
 
 @dataclass(frozen=True)
 class SetupStart:
-    """Who asked for set-up to start. ``agent_id`` is the configured Ordubashy when he asked; ``return_url`` is the
-    dashboard address a sign-in sends the owner back to, given on the owner's own starts only."""
-
     by: str
     agent_id: str | None = None
     return_url: str | None = None
 
     def __post_init__(self):
-        if self.by not in SETUP_STARTERS:
-            raise _invalid("Set-up is started by the owner or by Ordubashy")
-        if self.by == "ordubashy" and not (isinstance(self.agent_id, str) and self.agent_id):
-            raise _invalid("A set-up Ordubashy starts names his agent id")
-        if self.return_url is not None and (self.by != "owner" or not isinstance(self.return_url, str)):
-            raise _invalid("Only the owner's start carries a return address")
+        _require(self.by in SETUP_STARTERS, "Set-up is started by the owner or by Ordubashy")
+        _require(self.by != "ordubashy" or (isinstance(self.agent_id, str) and self.agent_id),
+                 "A set-up Ordubashy starts names his agent id")
+        _require(self.return_url is None or (self.by == "owner" and isinstance(self.return_url, str)),
+                 "Only the owner's start carries a return address")
 
 
 class SetupHandler(Protocol):
-    """The one set-up interface of a contract extension (rule 6). Every method returns what the handler now knows; the
-    status itself is stored by the registry. ``status`` reads the extension's own private files only and contacts
-    nothing; while nothing is saved it reads nothing. ``accept`` takes the values (the fields of a key, typed by the
-    owner or handed in by Ordubashy, or the returned parameters of a sign-in) and never returns or raises them. Every
-    ``note`` and every error message is shown to the owner and to Ordubashy, so it never contains any part of a value.
-    ``image`` is the PNG code image of a pairing, for the owner's route only."""
+    """Notes and errors never contain any part of a value."""
 
     def status(self) -> SetupStatus: ...
     def start(self, request: SetupStart) -> SetupStatus: ...
@@ -378,300 +309,265 @@ class SetupHandler(Protocol):
     def disconnect(self) -> SetupStatus: ...
 
 
+def _none(self):
+    return None
+
+
+def _empty(self):
+    return ()
+
+
+def _no_map(self):
+    return {}
+
+
 class Extension:
-    """Base class: every hook is empty. An extension overrides only what it contributes."""
 
     id = ""
-
-    # -- declarations, made before the Assembly, registry and resolvers exist --------------------------------------
-    def storage(self):
-        """Typed engine storage/transaction contributions (their DDL and table specs)."""
-        return ()
-
-    def tables(self):
-        """The tables of a contract extension's own: ``StorageContribution`` values with only statements, table
-        specifications and immutable columns, every object named ``<id>_...``. Qorqbot makes them in the store at start
-        and keeps them in the store's record (``qorqut.composition.extension_tables``). ``ExtensionSet`` never calls it, so
-        the composition of today's extensions cannot see it."""
-        return ()
-
-    def catalog(self):
-        """``CatalogContribution`` values with the operation metadata (and history classifications)."""
-        return ()
-
-    def history(self):
-        """``HistoryContribution`` values: the extension's exported tables and explicit exclusions (no secrets)."""
-        return ()
-
-    def package_validators(self):
-        """``{plugin id: validator(package)}`` for installed plugin packages this extension owns."""
-        return {}
-
-    def workspace_types(self):
-        return ()
-
-    def item_kinds(self):
-        """Engine ``ItemContribution`` values for typed references (Focus, Task notes, relationships)."""
-        return ()
-
-    def sources(self):
-        return ()
-
-    def calendar_providers(self):
-        """``CalendarProvider`` values: connection types the host's calendar operations can use."""
-        return ()
-
-    def mail_accounts(self):
-        """Mail accounts the built-in email engine should hold now, as plain dicts ``{"kind": "gmail", "address",
-        "client_id", "client_secret", "refresh_token"}`` (``"account_id"`` is optional; the host derives it from the
-        address). Asked after every engine start, so it reads the current connection and keeps nothing; the engine holds
-        the credentials in memory only. An extension with no connected mailbox returns ``()``."""
-        return ()
-
-    def mail_arrival_sources(self):
-        """Objects with a lowercase ``name`` and ``arrivals(after, limit) -> {"items": [...], "latest": int | None}``: where
-        the new-mail note writer asks for mail that arrived after its own cursor (``items`` oldest first, each with an
-        integer ``seq``, ``account_id``, ``address``, ``sender``, ``subject``; ``latest`` None means "nothing to report,
-        keep the cursor"). The built-in engine is always one source; this adds others (an engine the extension is
-        configured for). Declared without a connection: nothing is contacted until ``arrivals`` is called."""
-        return ()
-
-    def native_connections(self):
-        return ()
-
-    def global_capabilities(self):
-        """Additional profile grants available only while this extension is selected."""
-        return ()
-
-    def global_discovery_operations(self):
-        """Owned operations whose effective configuration evaluates the global scope independently."""
-        return ()
-
-    def note_derivations(self):
-        """Callables ``(ctx, uow, message) -> reference | None`` resolved on read for Task discussion messages."""
-        return ()
-
-    def error_statuses(self):
-        """``{error code: HTTP status}`` for the extension's own domain errors."""
-        return {}
-
-    def operation_guards(self):
-        return ()
-
-    def policy_rules(self):
-        """Exact operation -> before-override rule; only operations declared by this extension may be named."""
-        return {}
-
-    def operation_guidance(self):
-        """Exact operation -> managed-text callback (agentic_view); composed only when that tool is available."""
-        return {}
-
-    def signoff_outcomes(self):
-        """Exact operation -> local read model callback (row, uow, detail); no provider calls."""
-        return {}
-
-    def private_signoffs(self):
-        """Exact operation -> additional visibility predicate (ctx, uow); never grants ordinary Signoff access."""
-        return {}
-
-    def owner_input_sources(self):
-        """Input type -> trusted source adapter for native receipt reconciliation and private evidence access."""
-        return {}
-
-    def owner_notifications(self):
-        """Optional durable owner reminder transport; None leaves the reminder pending and visible."""
-        return None
+    # tables(): StorageContribution values of a contract extension's own tables, every object named <id>_...
+    storage = tables = catalog = history = workspace_types = item_kinds = sources = calendar_providers = _empty
+    # mail_accounts(): dicts {"kind": "gmail", "address", "client_id", "client_secret", "refresh_token", "account_id"?}
+    # mail_arrival_sources(): objects with `name` and arrivals(after, limit) -> {"items": [{"seq", "account_id",
+    # "address", "sender", "subject"}] oldest first, "latest": int | None (keep the cursor)}
+    mail_accounts = mail_arrival_sources = native_connections = global_capabilities = _empty
+    global_discovery_operations = note_derivations = operation_guards = _empty
+    services = owner_routes = integration_routes = agent_routes = _empty
+    # exact operation -> before-override rule
+    policy_rules = _no_map
+    operation_guidance = _no_map  # operation -> callable(agentic_view)
+    signoff_outcomes = _no_map  # operation -> callable(row, uow, detail)
+    private_signoffs = _no_map  # operation -> predicate(ctx, uow)
+    owner_input_sources = _no_map  # input type -> source adapter
+    package_validators = _no_map  # plugin id -> validator(package)
+    error_statuses = _no_map  # error code -> HTTP status
+    # Tables private_signoffs reads; None: not said, so no count of the Todo board is reused.
+    private_signoff_tables = None
+    # Tables signoff_outcomes reads; None: not said, so the tag follows every write. Likewise reply_notification_tables.
+    signoff_outcome_tables = reply_notification_tables = None
+    owner_notifications = assets = _none
+    integration_adapter = _none  # else adapter(uow, credential_row) -> identity | None
+    setup_handler = _none  # SetupHandler of a contract extension, asked only after install
 
     def reply_notifications(self, uow):
-        """Owner-only reply cards, including their already-authorized body, from this extension's own source."""
         return ()
 
-    def assets(self):
-        return None
-
-    def integration_adapter(self):
-        """Resolve a registered integration's bearer credential: ``adapter(uow, credential_row) -> identity | None``."""
-        return None
-
-    # -- runtime wiring: install runs once, on the open registry, before freeze ------------------------------------
     def install(self, runtime):
-        """Build the runtime-bound services and register the operation handlers. No worker starts here."""
-
-    def setup_handler(self):
-        """The ``SetupHandler`` of a contract extension whose set-up kind is not ``none``, asked for only after
-        ``install``. None for every other extension. (Not named ``setup``: an extension may keep that attribute.)"""
-        return None
-
-    def services(self):
-        return ()
-
-    def owner_routes(self):
-        return ()
-
-    def integration_routes(self):
-        return ()
-
-    def agent_routes(self):
-        return ()
+        """No worker starts here."""
 
     def web(self, api, *, agent_only):
         return WebContribution()
 
 
+class _Counting(Mapping):
+    """{name: (extension id, value)}, counted only while ready(id)."""
+
+    def __init__(self, entries, ready):
+        self._entries, self._ready = dict(entries), ready
+
+    def _counted(self):
+        asked = {}
+        for name, (ext_id, value) in self._entries.items():
+            if ext_id not in asked:
+                asked[ext_id] = bool(self._ready(ext_id))
+            if asked[ext_id]:
+                yield name, value
+
+    def __getitem__(self, name):
+        entry = self._entries.get(name)
+        if entry is None or not self._ready(entry[0]):
+            raise KeyError(name)
+        return entry[1]
+
+    def __iter__(self):
+        return iter(dict(self._counted()))
+
+    def __len__(self):
+        return len(dict(self._counted()))
+
+    def __repr__(self):
+        return f"{type(self).__name__}({dict(self._counted())!r})"
+
+
+def _operations(extension):
+    return {entry.name for contribution in extension.catalog() for entry in contribution.entries}
+
+
+def _chain(hook):
+    def collect(self):
+        return tuple(value for extension in self.extensions for value in getattr(extension, hook)())
+    return collect
+
+
 @dataclass(frozen=True)
 class ExtensionSet:
-    """The immutable selection: validated extensions in id order, and the lookups core consumes."""
 
     extensions: tuple = ()
 
     def __post_init__(self):
-        ordered = []
-        for extension in self.extensions:
-            if not isinstance(extension, Extension) or not EXTENSION_ID.fullmatch(extension.id or ""):
-                raise _invalid("A selected extension must be an Extension with a lowercase id")
-            ordered.append(extension)
-        if len({extension.id for extension in ordered}) != len(ordered):
-            raise _invalid("Duplicate extension id: " + ", ".join(sorted(
-                {e.id for e in ordered if sum(1 for o in ordered if o.id == e.id) > 1})))
-        object.__setattr__(self, "extensions", tuple(sorted(ordered, key=lambda extension: extension.id)))
+        ordered = tuple(self.extensions)
+        for extension in ordered:
+            _require(isinstance(extension, Extension) and EXTENSION_ID.fullmatch(extension.id or ""),
+                     "A selected extension must be an Extension with a lowercase id")
+        counts = Counter(extension.id for extension in ordered)
+        if len(counts) != len(ordered):
+            raise _invalid("Duplicate extension id: " + ", ".join(sorted(k for k, n in counts.items() if n > 1)))
+        selected = tuple(sorted(ordered, key=lambda extension: extension.id))
+
+        def keep(name, value):
+            object.__setattr__(self, name, value)
+
+        keep("extensions", selected)
         capabilities = set()
-        for extension in self.extensions:
+        for extension in selected:
             for name in extension.global_capabilities():
-                if not isinstance(name, str) or not SOURCE_KEY.fullmatch(name) or name in capabilities:
-                    raise _invalid("Duplicate or invalid extension global capability")
+                _require(_key(name) and name not in capabilities, "Duplicate or invalid extension global capability")
                 capabilities.add(name)
-        object.__setattr__(self, "global_capabilities", frozenset(capabilities))
-        global_discovery = set()
-        for extension in self.extensions:
-            declared = {entry.name for contribution in extension.catalog() for entry in contribution.entries}
+        keep("global_capabilities", frozenset(capabilities))
+        discovery = set()
+        for extension in selected:
             names = set(extension.global_discovery_operations())
-            if not names <= declared:
-                raise _invalid("Global discovery requires the extension's own operation declarations")
-            global_discovery.update(names)
-        object.__setattr__(self, "global_discovery_operations", frozenset(global_discovery))
-        object.__setattr__(self, "sources", SourceHandlers(handler for extension in self.extensions
-                                                          for handler in extension.sources()))
+            _require(names <= _operations(extension),
+                     "Global discovery requires the extension's own operation declarations")
+            discovery |= names
+        keep("global_discovery_operations", frozenset(discovery))
+        keep("_readiness", None)
+        keep("sources", SourceHandlers(self._counted_source(extension.id, handler)
+                                       for extension in selected for handler in extension.sources()))
         validators, calendars, connections, statuses = {}, {}, {}, {}
-        for extension in self.extensions:
+        for extension in selected:
             for plugin, validator in dict(extension.package_validators()).items():
                 if plugin in validators or not callable(validator):
                     raise _invalid(f"Duplicate or invalid package validator: {plugin}")
                 validators[plugin] = validator
             for provider in extension.calendar_providers():
-                if not isinstance(provider, CalendarProvider) or provider.name in calendars:
-                    raise _invalid("Duplicate or invalid calendar provider")
-                calendars[provider.name] = provider
+                _require(isinstance(provider, CalendarProvider) and provider.name not in calendars,
+                         "Duplicate or invalid calendar provider")
+                calendars[provider.name] = (extension.id, provider)
             for connection in extension.native_connections():
-                if not isinstance(connection, NativeConnection) or connection.name in connections:
-                    raise _invalid("Duplicate or invalid native connection")
-                connections[connection.name] = connection
+                _require(isinstance(connection, NativeConnection) and connection.name not in connections,
+                         "Duplicate or invalid native connection")
+                connections[connection.name] = (extension.id, connection)
             for code, status in dict(extension.error_statuses()).items():
                 if code in statuses or type(status) is not int or not 400 <= status <= 599:
                     raise _invalid(f"Duplicate or invalid error mapping: {code}")
                 statuses[code] = status
-        adapters = [extension.integration_adapter() for extension in self.extensions if extension.integration_adapter()]
-        if len(adapters) > 1:
-            raise _invalid("Only one integration credential adapter can be selected")
-        arrival_sources, arrival_names = [], {BUILT_IN_MAIL_SOURCE}
-        for extension in self.extensions:
+        adapters = [adapter for extension in selected if (adapter := extension.integration_adapter())]
+        _require(len(adapters) <= 1, "Only one integration credential adapter can be selected")
+        arrivals, names = [], {BUILT_IN_MAIL_SOURCE}
+        for extension in selected:
             for source in extension.mail_arrival_sources():
                 name = getattr(source, "name", None)
-                if (not isinstance(name, str) or not SOURCE_KEY.fullmatch(name) or name in arrival_names
-                        or not callable(getattr(source, "arrivals", None))):
-                    raise _invalid(f"Duplicate or invalid mail arrival source from extension {extension.id}")
-                arrival_names.add(name)
-                arrival_sources.append(source)
-        object.__setattr__(self, "mail_arrival_sources", tuple(arrival_sources))
-        object.__setattr__(self, "package_validators", MappingProxyType(validators))
-        object.__setattr__(self, "calendar_providers", MappingProxyType({name: item.adapter for name, item in calendars.items()}))
-        object.__setattr__(self, "calendar_connections", MappingProxyType(
-            {name: item.connections for name, item in calendars.items() if item.connections is not None}))
-        object.__setattr__(self, "native_connections", MappingProxyType(connections))
-        object.__setattr__(self, "error_statuses", MappingProxyType(statuses))
-        object.__setattr__(self, "integration_adapter", adapters[0] if adapters else None)
-        for hook in ("policy_rules", "private_signoffs", "signoff_outcomes", "operation_guidance", "owner_input_sources"):
+                _require(_key(name) and name not in names and callable(getattr(source, "arrivals", None)),
+                         f"Duplicate or invalid mail arrival source from extension {extension.id}")
+                names.add(name)
+                arrivals.append(source)
+        keep("mail_arrival_sources", tuple(arrivals))
+        keep("package_validators", MappingProxyType(validators))
+
+        def counting(field, optional=False):
+            return _Counting({name: (owner, getattr(item, field)) for name, (owner, item) in calendars.items()
+                              if not optional or getattr(item, field) is not None}, self.ready)
+
+        keep("calendar_providers", counting("adapter"))
+        keep("calendar_sends_invitations", counting("sends_invitations"))
+        keep("calendar_connections", counting("connections", optional=True))
+        keep("native_connections", _Counting(connections, self.ready))
+        keep("error_statuses", MappingProxyType(statuses))
+        keep("integration_adapter", adapters[0] if adapters else None)
+        for hook in ("policy_rules", "private_signoffs", "signoff_outcomes", "operation_guidance",
+                     "owner_input_sources"):
             values = {}
-            for extension in self.extensions:
-                declared = {entry.name for contribution in extension.catalog() for entry in contribution.entries}
+            for extension in selected:
+                declared = _operations(extension)
                 for key, value in getattr(extension, hook)().items():
-                    if key in values or not isinstance(key, str) or not SOURCE_KEY.fullmatch(key):
+                    if key in values or not _key(key):
                         raise _invalid(f"Duplicate or invalid {hook} key: {key}")
-                    if hook != "owner_input_sources" and (key not in declared or not callable(value)):
-                        raise _invalid(f"{hook} must name this extension's own operation: {key}")
-                    if hook == "owner_input_sources" and not all(callable(getattr(value, method, None)) for method in
-                        ("association", "references", "authorize", "reconcile", "record", "evidence", "owner_predicate")):
-                        raise _invalid(f"Incomplete owner input source: {key}")
+                    if hook == "owner_input_sources":
+                        _require(all(callable(getattr(value, method, None)) for method in OWNER_INPUT_SOURCE_METHODS),
+                                 f"Incomplete owner input source: {key}")
+                    else:
+                        _require(key in declared and callable(value),
+                                 f"{hook} must name this extension's own operation: {key}")
                     values[key] = value
-            object.__setattr__(self, hook, MappingProxyType(values))
-        if sum(extension.owner_notifications() is not None for extension in self.extensions) > 1:
-            raise _invalid("Select at most one owner reminder delivery transport")
+            keep(hook, MappingProxyType(values))
+        _require(sum(extension.owner_notifications() is not None for extension in selected) <= 1,
+                 "Select at most one owner reminder delivery transport")
         assets = {}
-        for extension in self.extensions:
+        for extension in selected:
             declared = extension.assets()
             if declared is not None:
-                if not isinstance(declared, Assets):
-                    raise _invalid(f"Extension {extension.id} assets must be an Assets value")
+                _require(isinstance(declared, Assets), f"Extension {extension.id} assets must be an Assets value")
                 assets[extension.id] = declared
-        object.__setattr__(self, "assets", MappingProxyType(assets))
-        self.routes()  # reserved namespaces and collisions are refused at selection, not at the first request
+        keep("assets", MappingProxyType(assets))
+        self.routes()  # refuse namespace faults and collisions at selection
 
     def __bool__(self):
         return bool(self.extensions)
+
+    def bind_readiness(self, ready):
+        object.__setattr__(self, "_readiness", ready)
+
+    def ready(self, ext_id):
+        return self._readiness is None or bool(self._readiness(ext_id))
+
+    def owner_transport(self):
+        for extension in self.extensions:
+            transport = extension.owner_notifications()
+            if transport is not None and self.ready(extension.id):
+                return extension, transport
+        return None
+
+    def _counted_source(self, ext_id, handler):
+        """Stops new events only; stored ones stay visible."""
+        if not isinstance(handler, SourceHandler) or handler.targets is None:
+            return handler
+        targets = handler.targets
+
+        def counted(*arguments, **options):
+            return targets(*arguments, **options) if self.ready(ext_id) else []
+        return replace(handler, targets=counted)
 
     @property
     def ids(self):
         return tuple(extension.id for extension in self.extensions)
 
-    def storage(self):
-        return tuple(contribution for extension in self.extensions for contribution in extension.storage())
-
-    def catalog(self):
-        return tuple(contribution for extension in self.extensions for contribution in extension.catalog())
-
-    def history(self):
-        return tuple(contribution for extension in self.extensions for contribution in extension.history())
-
-    def workspace_types(self):
-        return tuple(value for extension in self.extensions for value in extension.workspace_types())
-
-    def item_kinds(self):
-        return tuple(value for extension in self.extensions for value in extension.item_kinds())
-
-    def operation_guards(self):
-        return tuple(value for extension in self.extensions for value in extension.operation_guards())
-
-    def note_derivations(self):
-        return tuple(value for extension in self.extensions for value in extension.note_derivations())
+    storage = _chain("storage")
+    catalog = _chain("catalog")
+    history = _chain("history")
+    workspace_types = _chain("workspace_types")
+    item_kinds = _chain("item_kinds")
+    operation_guards = _chain("operation_guards")
+    note_derivations = _chain("note_derivations")
 
     def instances(self):
         return MappingProxyType({extension.id: extension for extension in self.extensions})
 
     def mail_accounts(self):
-        """The mail accounts every selected extension wants the built-in engine to hold right now (plain dicts). An
-        extension whose hook fails contributes nothing this time and is named in the log; it never stops the others."""
         accounts = []
         for extension in self.extensions:
+            if not self.ready(extension.id):
+                continue
             try:
                 found = tuple(extension.mail_accounts())
-            except Exception:  # noqa: BLE001 - one extension's account read must not keep the engine from the rest
+            except Exception:
                 LOGGER.warning("Extension %s could not list its mail accounts", extension.id)
                 continue
             accounts.extend(dict(account) for account in found if isinstance(account, Mapping))
         return tuple(accounts)
 
     def routes(self):
-        """``(owner, integration, agent)`` exact-key route maps. Core reserves its own routes: an extension may only
-        register owner paths under ``root/integrations`` or ``root/extensions/<id>``, agent paths under ``agent/<id>`` and
-        integration paths under its own slug, and two registrations of one key are refused."""
+        """(owner, integration, agent) maps."""
         owner, integration, agent = {}, {}, {}
         for extension in self.extensions:
             for route in extension.owner_routes():
                 path = tuple(route.path)
-                if not (path[:2] == ("root", "integrations") or path[:3] == ("root", "extensions", extension.id)) or len(path) < 3:
-                    raise _invalid(f"Extension {extension.id} owner route {'/'.join(path)} is not in its reserved namespace")
+                reserved = path[:2] == ("root", "integrations") or path[:3] == ("root", "extensions", extension.id)
+                if not reserved or len(path) < 3:
+                    raise _invalid(f"Extension {extension.id} owner route {'/'.join(path)} is not in its reserved "
+                                   "namespace")
                 if (route.method, path) in owner:
                     raise _invalid(f"Duplicate owner route: {route.method} {'/'.join(path)}")
-                owner[(route.method, path)] = route.handler
+                owner[route.method, path] = route.handler
             for route in extension.integration_routes():
                 key = (route.slug, route.method, tuple(route.path))
                 if key in integration or not SOURCE_KEY.fullmatch(route.slug):
@@ -680,22 +576,19 @@ class ExtensionSet:
             for route in extension.agent_routes():
                 path = tuple(route.path)
                 if path[:2] != ("agent", extension.id) or len(path) < 3:
-                    raise _invalid(f"Extension {extension.id} agent route {'/'.join(path)} is not in its reserved namespace")
+                    raise _invalid(f"Extension {extension.id} agent route {'/'.join(path)} is not in its reserved "
+                                   "namespace")
                 if (route.method, path) in agent:
                     raise _invalid(f"Duplicate agent route: {'/'.join(path)}")
-                agent[(route.method, path)] = route.handler
+                agent[route.method, path] = route.handler
         return MappingProxyType(owner), MappingProxyType(integration), MappingProxyType(agent)
 
     def shell_assets(self):
-        """The owner-readable list of enabled UI assets (``GET /api/root/extensions``); never configuration."""
-        return {"extensions": [{"id": extension_id, "assets": {
-            "scripts": [f"/extensions/{extension_id}/assets/{name}" for name in assets.scripts],
-            "styles": [f"/extensions/{extension_id}/assets/{name}" for name in assets.styles]}}
-            for extension_id, assets in self.assets.items()]}
+        return {"extensions": [{"id": ext_id, "assets": {
+            kind: [f"/extensions/{ext_id}/assets/{name}" for name in getattr(assets, kind)]
+            for kind in ("scripts", "styles")}} for ext_id, assets in self.assets.items()]}
 
     def asset_file(self, extension_id, name):
-        """The regular file behind ``/extensions/<id>/assets/<name>``, or None. Only the declared file names of a
-        selected extension are served, with no path traversal and no symlink out of the asset directory."""
         assets = self.assets.get(extension_id)
         if assets is None or name not in assets.names():
             return None
@@ -704,75 +597,59 @@ class ExtensionSet:
         return path if path.parent == root and path.is_file() else None
 
     def install(self, runtime):
-        """Install every selected extension once, in id order, on the open registry. Called by ``build_runtime``."""
-        installed = []
         for extension in self.extensions:
             extension.install(runtime)
-            installed.append(extension.id)
-        return tuple(installed)
+        return self.ids
 
 
 NO_EXTENSIONS = ExtensionSet(())
 NO_SOURCES = NO_EXTENSIONS.sources
 
-
-def _factory(entry, position):
-    if not isinstance(entry, Mapping) or set(entry) - {"factory", "config"} or "factory" not in entry:
-        raise _invalid(f"Extension entry {position} must be an object with a factory and an optional config")
-    match = FACTORY.fullmatch(entry["factory"]) if isinstance(entry["factory"], str) else None
-    config = entry.get("config", {})
-    if match is None or not isinstance(config, Mapping):
-        raise _invalid(f"Extension entry {position} names an invalid factory or configuration")
-    return match.group(1), match.group(2), dict(config)
-
-
-# An installation made before the Google Calendar extension was folded into ``google`` still names its factory; it is read as
-# the ``google`` factory, so an old entry never stops a start or an update check.
+# Factories folded into another extension; an old entry is read as its replacement.
 RETIRED_FACTORIES = {("qorqut_google_calendar.extension", "create"): ("qorqut_google.extension", "create")}
 
 
 def validate_entries(entries):
-    """Structure of the installation ``extensions`` list: object entries, valid factory names, no repeats. No import.
-    A retired factory name is read as the factory that replaced it, and dropped when that one is also listed."""
+    """((module, attribute, config), ...), without importing."""
     if entries is None:
         return ()
-    if not isinstance(entries, (list, tuple)):
-        raise _invalid("The extensions setting must be a list")
-    listed = [_factory(entry, position) for position, entry in enumerate(entries)]
-    named = {(module_name, attribute) for module_name, attribute, _ in listed}
-    seen, parsed = set(), []
-    for module_name, attribute, config in listed:
-        renamed = RETIRED_FACTORIES.get((module_name, attribute))
+    _require(isinstance(entries, (list, tuple)), "The extensions setting must be a list")
+    listed = []
+    for position, entry in enumerate(entries):
+        _require(isinstance(entry, Mapping) and not set(entry) - {"factory", "config"} and "factory" in entry,
+                 f"Extension entry {position} must be an object with a factory and an optional config")
+        match = FACTORY.fullmatch(entry["factory"]) if isinstance(entry["factory"], str) else None
+        config = entry.get("config", {})
+        _require(match is not None and isinstance(config, Mapping),
+                 f"Extension entry {position} names an invalid factory or configuration")
+        listed.append((match.groups(), dict(config)))
+    named = {factory for factory, _ in listed}
+    parsed = {}
+    for factory, config in listed:
+        renamed = RETIRED_FACTORIES.get(factory)
         if renamed is not None:
-            if renamed in named or renamed in seen:
+            if renamed in named or renamed in parsed:
                 continue
-            module_name, attribute = renamed
-        if (module_name, attribute) in seen:
-            raise _invalid(f"Extension factory selected twice: {module_name}:{attribute}")
-        seen.add((module_name, attribute))
-        parsed.append((module_name, attribute, config))
-    return tuple(parsed)
+            factory = renamed
+        _require(factory not in parsed, f"Extension factory selected twice: {':'.join(factory)}")
+        parsed[factory] = config
+    return tuple((*factory, config) for factory, config in parsed.items())
 
 
 def select(entries=None, *, instances=None):
-    """The process's extension selection.
-
-    ``entries`` is the ``extensions`` list of the trusted installation configuration (absent means none); ``instances``
-    is explicit Python injection of ready ``Extension`` objects (tests). Both can be given; ids must stay unique."""
     chosen = list(instances or ())
     for module_name, attribute, config in validate_entries(entries):
+        label = f"Selected extension {module_name}:{attribute}"
         try:
             factory = getattr(importlib.import_module(module_name), attribute)
         except (ImportError, AttributeError) as exc:
-            raise _invalid(f"Selected extension {module_name}:{attribute} is not installed or has no such factory") from exc
-        if not callable(factory):
-            raise _invalid(f"Selected extension {module_name}:{attribute} is not callable")
+            raise _invalid(f"{label} is not installed or has no such factory") from exc
+        _require(callable(factory), f"{label} is not callable")
         chosen.append(factory(config))
     return ExtensionSet(tuple(chosen)) if chosen else NO_EXTENSIONS
 
 
 def installed_selection(configuration=None, *, instances=None):
-    """``select`` over the trusted installation configuration (``None`` reads the process's own)."""
     if configuration is None:
         from qorqut.installation import installation_config
         configuration = installation_config() or {}
@@ -780,24 +657,18 @@ def installed_selection(configuration=None, *, instances=None):
 
 
 def arrange(steps, stop_order, declarations, make_step):
-    """Insert extension lifecycle steps at their named anchors; returns the new ``(steps, stop_order)``.
-
-    ``make_step(declaration)`` builds the ``ServiceStep``. Anchors may name core steps or another selected extension;
-    names must be new, and declarations keep their order ahead of a shared anchor."""
-    steps, stop_order = list(steps), list(stop_order)
-    declarations = tuple(declarations)
+    steps, stop_order, declarations = list(steps), list(stop_order), tuple(declarations)
     names = {step.name for step in steps} | set(stop_order)
     for declaration in declarations:
-        if declaration.name in names:
-            raise _invalid(f"Duplicate lifecycle step: {declaration.name}")
+        _require(declaration.name not in names, f"Duplicate lifecycle step: {declaration.name}")
         names.add(declaration.name)
 
     def ordered(initial, attribute):
         result, pending = list(initial), list(declarations)
         available = set(initial) | {item.name for item in declarations}
         for item in pending:
-            if getattr(item, attribute) not in available:
-                raise _invalid(f"Service {item.name} names an unknown anchor: {getattr(item, attribute)}")
+            anchor = getattr(item, attribute)
+            _require(anchor in available, f"Service {item.name} names an unknown anchor: {anchor}")
         while pending:
             remaining = []
             for item in pending:
@@ -806,13 +677,12 @@ def arrange(steps, stop_order, declarations, make_step):
                     result.insert(result.index(anchor), item.name)
                 else:
                     remaining.append(item)
-            if len(remaining) == len(pending):
-                raise _invalid(f"Cyclic lifecycle anchors for {attribute}")
+            _require(len(remaining) < len(pending), f"Cyclic lifecycle anchors for {attribute}")
             pending = remaining
         return result
 
-    start_names = ordered([step.name for step in steps], 'start_before')
-    stop_names = ordered(stop_order, 'stop_before')
+    start_names = ordered([step.name for step in steps], "start_before")
+    stop_names = ordered(stop_order, "stop_before")
     by_name = {step.name: step for step in steps}
     by_name.update((item.name, make_step(item)) for item in declarations)
     return tuple(by_name[name] for name in start_names), tuple(stop_names)

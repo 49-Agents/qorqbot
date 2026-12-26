@@ -1,24 +1,14 @@
-"""A closed set of Ordubashy proposals, applied only by exact owner signoff.
-
-Never impersonate a human or dispatch caller-selected operations/endpoints.
-Existing human-only APIs retain their checks. Adding an action requires review
-of its frozen effects, validation, attribution and approval-time scope checks.
-"""
-
-from qorqut_agentic.behavior.tool_help import text as instruction_text
-
 import json
 
 from qorqut.agents.engineering import validate_authority
 from qorqut.agents.global_scope import reaches_project
+from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, schema, utc_clock
+from qorqut_operations.contracts import DomainError, plain
 
 OPERATION = "owner_action_propose"
-ENGINEERING = "engineering_update"
-NAMES = {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 300},
-         "maxItems": 100, "uniqueItems": True}
+ENGINEERING = "engineering_update"  # the one delegated action; another needs its own review of effects and checks
 
 
 class OwnerActions:
@@ -26,25 +16,23 @@ class OwnerActions:
         self.paths, self.clock = paths, clock
 
     def register(self, registry):
-        actions = {
-            ENGINEERING: schema({key: NAMES for key in ("github_organizations", "repositories", "deployment_targets")},
-                                ("github_organizations", "repositories", "deployment_targets")),
-        }
-        arguments = schema({"action": {"enum": list(actions)}, "parameters": {"type": "object"},
+        fields = ("github_organizations", "repositories", "deployment_targets")
+        names = {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 300}, "maxItems": 100,
+                 "uniqueItems": True}
+        arguments = schema({"action": {"enum": [ENGINEERING]}, "parameters": {"type": "object"},
                             "rationale": {"type": "string", "minLength": 1, "maxLength": 4000}},
                            ("action", "parameters", "rationale"))
-        arguments["oneOf"] = [{"properties": {"action": {"const": action}, "parameters": fields}}
-                              for action, fields in actions.items()]
-        registry.register(OperationDescriptor(OPERATION, arguments,
-            description=instruction_text('owner-actions-ordubashy-only-propose-engineering-update-in-an'),
-            prepare=self.prepare, apply=self.apply, validate_targets=self.guard))
+        arguments["oneOf"] = [{"properties": {"action": {"const": ENGINEERING},
+                                              "parameters": schema(dict.fromkeys(fields, names), fields)}}]
+        registry.register(OperationDescriptor(
+            OPERATION, arguments, prepare=self.prepare, apply=self.apply, validate_targets=self.guard,
+            description=instruction_text("owner-actions-ordubashy-only-propose-engineering-update-in-an")))
 
     def guard(self, ctx, plan, uow):
-        if (ctx.principal_kind != "agent"
-                or ctx.role_artifact_ref is None or ctx.role_artifact_ref.id != "ordubashy"
+        role = ctx.role_artifact_ref
+        if (ctx.principal_kind != "agent" or role is None or role.id != "ordubashy"
                 or not ctx.project_id or ctx.project_id not in ctx.allowed_project_ids):
             raise DomainError("forbidden", "Only scoped Global Ordubashy can propose delegated owner actions")
-        # Derived reach of the active global, not an agent membership row.
         if not reaches_project(uow.connection, ctx.principal_id, ctx.project_id):
             raise DomainError("forbidden", "Delegated owner actions require current project reach")
 
@@ -52,32 +40,27 @@ class OwnerActions:
         self.guard(ctx, None, uow)
         if not args["rationale"].strip():
             raise DomainError("validation_error", "Explain the requested owner action")
-        action, parameters = args["action"], plain(args["parameters"])
-        before = uow.repository("projects").get(ctx.project_id, required=True)
-        require_revision(before, options.expected_revision)
-        config = plain(before["config_json"])
-        if action == ENGINEERING:
-            validate_authority(parameters)
-            key, updated = "engineering", parameters
-            effects = ["GitHub organizations authorize all repositories in each listed organization. "
-                       "Repository entries authorize those explicit repositories. Empty deployment targets grant no standing deployment authority."]
-        else:
+        project = uow.repository("projects").get(ctx.project_id, required=True)
+        require_revision(project, options.expected_revision)
+        if args["action"] != ENGINEERING:
             raise DomainError("validation_error", "Unsupported delegated owner action")
-        builder = PlanBuilder(ctx, OPERATION, args, "Update " + before["name"] + " " + key + " settings", clock=self.clock)
-        builder.record("projects", ctx.project_id, before, {"config_json": {**config, key: updated}}, label=before["name"])
-        # The existing Signoff UI renders effects, not the structured field diff.
-        # The actual values must be visible independently of agent-authored prose.
-        prior = config.get(key) or {}
-        effects.extend(field + ": " + json.dumps(prior.get(field), ensure_ascii=False)
-                       + " → " + json.dumps(value, ensure_ascii=False)
-                       for field, value in updated.items() if prior.get(field) != value)
-        builder.effects.extend(effects)
+        config, wanted = plain(project["config_json"]), plain(args["parameters"])
+        validate_authority(wanted)
+        builder = PlanBuilder(ctx, OPERATION, args, f"Update {project['name']} engineering settings", clock=self.clock)
+        builder.record("projects", ctx.project_id, project, {"config_json": {**config, "engineering": wanted}},
+                       label=project["name"])
+        prior = config.get("engineering") or {}
+        shown = lambda value: json.dumps(value, ensure_ascii=False)
+        # The Signoff shows effects, not the field diff, so the exact values have to stand among them.
+        builder.effects += [
+            "GitHub organizations authorize all repositories in each listed organization. "
+            "Repository entries authorize those explicit repositories. Empty deployment targets grant no standing deployment authority.",
+            *(f"{field}: {shown(prior.get(field))} → {shown(value)}" for field, value in wanted.items() if prior.get(field) != value)]
         return builder.build()
 
     def apply(self, ctx, plan, uow):
         self.guard(ctx, plan, uow)
         apply_records(ctx, plan, uow)
-        action = plan.arguments["action"]
         project = uow.repository("projects").get(ctx.project_id, required=True)
-        key = "engineering"
-        return {"action": action, "project_id": ctx.project_id, "revision": project["revision"], key: project["config_json"][key]}
+        return {"action": plan.arguments["action"], "project_id": ctx.project_id, "revision": project["revision"],
+                "engineering": project["config_json"]["engineering"]}

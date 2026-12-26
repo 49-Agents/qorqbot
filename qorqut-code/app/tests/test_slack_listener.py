@@ -11,8 +11,8 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 
 from qorqut_slack import listener, store  # noqa: E402
 
@@ -122,7 +122,7 @@ class Dormant(unittest.TestCase):
 
     def test_refused_store_is_a_fixed_word_and_contacts_nobody(self):
         rig = Rig(self)
-        os.chmod(rig.root / "private" / "slack" / "connection.json", 0o644)
+        os.chmod(rig.root / "private" / "extensions" / "slack" / "connection.json", 0o644)
         rig.listener.start()
         self.assertFalse(rig.listener.running())
         self.assertEqual(rig.listener.state()["last_error"], "store_refused")
@@ -194,6 +194,32 @@ class Receiving(unittest.TestCase):
         self.assertEqual(seen, ["Ev1", "Ev2"])
         self.assertNotIn("SECRET", json.dumps(rig.listener.state()))
 
+    def test_a_message_the_host_was_too_busy_to_store_is_handed_over_again(self):
+        rig = Rig(self, [FakeSocket([hello(), message("Ev1", "a"), message("Ev2", "b"), TimeoutError()])])
+        busy, tried = [True, True], []
+
+        def store_note(event):
+            tried.append(event["event_id"])
+            if busy:
+                busy.pop()
+                raise DomainError("busy", "Operational storage is busy", retryable=True)
+            rig.events.append(event)
+        rig.listener.on_message = store_note
+        rig.run()
+        self.assertEqual(tried, ["Ev1", "Ev1", "Ev1", "Ev2"])
+        self.assertEqual([event["event_id"] for event in rig.events], ["Ev1", "Ev2"])
+
+    def test_a_refused_message_is_not_handed_over_again(self):
+        rig = Rig(self, [FakeSocket([hello(), message("Ev1", "a"), TimeoutError()])])
+        tried = []
+
+        def refuse(event):
+            tried.append(event["event_id"])
+            raise DomainError("validation_error", "No")
+        rig.listener.on_message = refuse
+        rig.run()
+        self.assertEqual(tried, ["Ev1"])
+
     def test_garbage_frames_are_skipped(self):
         rig = Rig(self, [FakeSocket(["not json", "[1]", "null", hello(), message("Ev1", "a")])]).run()
         self.assertEqual(len(rig.events), 1)
@@ -255,7 +281,7 @@ class Reconnecting(unittest.TestCase):
 
     def test_rate_limit_waits_at_least_retry_after(self):
         rig = Rig(self, max_sleeps=1)
-        rig.fail_open = DomainError("rate_limited", "slow down", retryable=True, details={"retry_after": 30})
+        rig.fail_open = DomainError("slack_rate_limited", "slow down", retryable=True, details={"retry_after": 30})
         rig.run()
         self.assertEqual(rig.sleeps, [30])
         self.assertEqual(rig.listener.state()["last_error"], "rate_limited")

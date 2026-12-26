@@ -78,11 +78,12 @@ function harness() {
     spec.mount(host,session); return session;
   }}},document,$,console,Intl,URL,Date,Map,Set,Promise,JSON,Object,Array,Number,String,RegExp,Error,
     FormData:class { constructor(form) { this.items = Object.values(form.elements).filter(f => !f.disabled && (f.type !== 'checkbox' || f.checked)).map(f => [f.name,f.value]); } [Symbol.iterator]() {return this.items[Symbol.iterator]();} },
-    esc:s=>String(s ?? ''),toast:s=>notices.push(s),coreData:x=>x,accessLost:()=>false,clearEtagCache:()=>{},newRequestId:()=> 'request-'+(++requestNumber),loadSession:async()=>owner ? {principal_id:owner,principal_kind:'human',is_owner:true} : null,AICONS:{},T_VIEW_ICON:{calendar:''},
+    esc:s=>String(s ?? ''),say:s=>notices.push(s),coreData:x=>x,accessLost:()=>false,clearEtagCache:()=>{},newRequestId:()=> 'request-'+(++requestNumber),loadSession:async()=>owner ? {principal_id:owner,principal_kind:'human',is_owner:true} : null,AICONS:{},T_VIEW_ICON:{calendar:''},
     api:async()=>({items:[]}),post:async (url,args) => {calls.push({url,args}); if (url.endsWith('calendar_event_get')) { if (deferRead) return new Promise(resolve=>{resolveRead=()=>resolve({event:{...occurrence,id:args.event_id}});}); return {event:{...occurrence,id:args.event_id}}; } if (successOperation && url.endsWith(successOperation)) return {}; if (url.endsWith('calendar_event_respond')) return new Promise((resolve,reject)=>{rejectResponse=reject;}); throw Error('Provider mutation intentionally rejected');}};
   vm.createContext(context);
   for (const file of ['san-juan-time','global-calendar']) vm.runInContext(fs.readFileSync(path.join(__dirname,`../js/${file}.js`),'utf8'),context);
   const run = code => vm.runInContext(code,context);
+  run('globalThis.announced = 0; calendarChanges.add(() => { announced++; })'); // provider writes told to the mounted views
   const flush = async () => { for(let i=0;i<8;i++) await Promise.resolve(); };
   const button = label => session.host.firstElementChild.footer.children.find(b=>b.textContent===label);
   return {context,run,occurrence,calendar,calls,notices,flush,button,get session(){return session;},focusWindow:()=>{for (const fn of windowListeners) fn();},success: operation => {successOperation=operation;},setOwner: value => {owner=value;},choose: label => { const prompt=session.host.children.at(-1); const option=prompt.children.find(b=>b.textContent===label); assert.ok(option); option.onclick(); },defer:()=>{deferRead=true;},resolveRead:()=>resolveRead(),respond:()=>rejectResponse(Error('Provider mutation intentionally rejected'))};
@@ -106,6 +107,33 @@ test('editing app-local times preserves unchanged instants and the provider recu
   assert.equal(changes.start,'2026-11-01T06:30:45Z');
   assert.equal(changes.end,'2026-11-01T09:00:00.000Z');
   assert.equal(changes.timezone,'America/Los_Angeles');
+});
+
+test('an all-day event shows and takes its last day, also when All day is switched on or off', async () => {
+  const edit = async event => {
+    const h = harness(); h.context.calendars = [h.calendar]; h.context.event = {...h.occurrence,...event};
+    h.run("sjConfigure('UTC')");
+    await h.run('calendarEdit(event,calendars,()=>{})'); await h.flush();
+    const f = h.session.host.firstElementChild.form.elements;
+    return {h,f,all:on => { f.allDay.checked = on; f.allDay.onchange(); },
+      save:async () => { await h.button('Save').onclick(); const {start,end} = h.calls.at(-1).args.changes; return [start,end]; }};
+  };
+  const day = await edit({start:'2026-12-22',end:'2026-12-23'});
+  assert.deepEqual([day.f.start.value,day.f.end.value],['2026-12-22','2026-12-22']);
+  day.f.end.value = '2026-12-24';
+  assert.deepEqual(await day.save(),['2026-12-22','2026-12-25']);
+  const moved = await edit({start:'2026-12-22',end:'2026-12-23'});
+  moved.f.start.value = moved.f.end.value = '2026-12-28';
+  assert.deepEqual(await moved.save(),['2026-12-28','2026-12-29']);
+  const off = await edit({start:'2026-12-22',end:'2026-12-23'}); off.all(false);
+  assert.deepEqual(await off.save(),['2026-12-22T10:00:00.000Z','2026-12-22T11:00:00.000Z']);
+  // An evening event that ends at midnight is a one-day event.
+  const evening = await edit({start:'2026-12-22T20:00:00Z',end:'2026-12-23T00:00:00Z'}); evening.all(true);
+  assert.deepEqual([evening.f.start.value,evening.f.end.value],['2026-12-22','2026-12-22']);
+  evening.all(false);
+  assert.deepEqual([evening.f.start.value,evening.f.end.value],['2026-12-22T20:00','2026-12-23T00:00']);
+  evening.all(true);
+  assert.deepEqual(await evening.save(),['2026-12-22','2026-12-23']);
 });
 
 test('edited timed events use the app zone and invalid DST times never reach the provider', async () => {
@@ -140,7 +168,7 @@ test('detail, occurrence status, RSVP and pending navigation use Focus', async (
   const response=h.button('Accept').onclick(); await h.flush();
   assert.equal(await h.session.attempt(),false);
   assert.equal(h.calls[2].args.event_id,'occ'); assert.equal(h.calls[2].args.attendee,'me@example.com');
-  h.respond(); await response; assert.equal(h.session.isCurrent(),true); assert.match(root.error.textContent,/intentionally rejected/); assert.equal(h.run('calendarWriteGeneration'),0);
+  h.respond(); await response; assert.equal(h.session.isCurrent(),true); assert.match(root.error.textContent,/intentionally rejected/); assert.equal(h.run('announced'),0);
   await h.session.close(); assert.equal(h.context.activeSubscriptions,0);
 });
 
@@ -155,7 +183,7 @@ test('edit, dirty guard and delete cancellation stay within Focus without writes
   const cancel=h.button('Cancel').onclick(); await h.flush(); h.choose('Keep editing'); await cancel; assert.equal(h.session.title,'Edit event');
   const discard=h.button('Cancel').onclick(); await h.flush(); h.choose('Discard changes'); await discard; await h.flush(); assert.equal(h.session.title,'Meeting');
   await h.button('Delete').onclick(); assert.equal(h.session.title,'Delete event?');
-  await h.button('Cancel').onclick(); await h.flush(); assert.equal(h.session.title,'Meeting'); assert.equal(h.run('calendarWriteGeneration'),0);
+  await h.button('Cancel').onclick(); await h.flush(); assert.equal(h.session.title,'Meeting'); assert.equal(h.run('announced'),0);
   await h.button('Open series').onclick(); await h.flush();
   assert.equal(h.calls.at(-1).args.event_id,'series');
   await pill(h.session.host.firstElementChild,'completed').onclick();
@@ -175,7 +203,7 @@ test('edit failures retain the form and exact provider target', async () => {
   assert.equal(update.args.connection_id,'conn'); assert.equal(update.args.calendar_id,'cal'); assert.equal(update.args.event_id,'occ');
   assert.equal(h.session.title,'Edit event'); assert.match(h.session.host.firstElementChild.error.textContent,/intentionally rejected/);
   const close=h.session.close(); await h.flush(); h.choose('Discard changes'); await close;
-  assert.equal(h.run('calendarWriteGeneration'),0);
+  assert.equal(h.run('announced'),0);
 });
 
 
@@ -191,9 +219,9 @@ test('invalidation notifies mounted listeners and runs the refresh callback', as
   const h=harness(); let listenerCalls=0, callbackCalls=0;
   h.context.onChange=()=>{listenerCalls++;}; h.context.onRefresh=()=>{callbackCalls++;};
   h.run('calendarChanges.add(onChange)');
-  const before=h.run('calendarWriteGeneration');
+  const before=h.run('announced');
   h.run('calendarChanged(onRefresh)');
-  assert.equal(listenerCalls,1); assert.equal(callbackCalls,1); assert.equal(h.run('calendarWriteGeneration'),before+1);
+  assert.equal(listenerCalls,1); assert.equal(callbackCalls,1); assert.equal(h.run('announced'),before+1);
   h.run('calendarChanges.delete(onChange); calendarChanged(onRefresh)');
   assert.equal(listenerCalls,1); assert.equal(callbackCalls,2);
 });
@@ -224,7 +252,7 @@ test('failed deletion leaves confirmation and cache untouched', async () => {
   await h.run('calendarStatuses.refresh()'); await h.run('calendarOpen(event, calendars, () => {})'); await h.flush();
   await h.button('Delete').onclick(); await h.button('Delete').onclick();
   assert.equal(h.session.title,'Delete event?'); assert.match(h.session.host.firstElementChild.error.textContent,/intentionally rejected/);
-  assert.equal(h.run('calendarWriteGeneration'),0);
+  assert.equal(h.run('announced'),0);
 });
 
 test('lost delete is retained across close and retried with the original request', async () => {
@@ -384,7 +412,8 @@ test('an upcoming event card shows the start in the notice, the guests and the b
   assert.match(root.notice, /^Starts in 14 min · .* · Work$/);
   assert.match(root.html, /Prep call <a href="https:\/\/ok.example\/x"/);
   assert.match(root.html, /<p>With guest@example.com \(awaiting response\)<\/p>/);
-  assert.deepEqual(labels(root), ['Delete', 'Edit event', 'Rescheduled', 'Cancelled', 'Got it']);
+  assert.deepEqual(labels(root), ['Rescheduled', 'Cancelled', 'Delete', 'Edit event', 'Got it']);
+  assert.match(root.html, /Your note on this event<\/strong> Only for you; guests aren’t notified\./);
   assert.match(card(root, 'Got it').className, /sg-primary-action/);
   assert.equal(h.session.host.firstElementChild.footer.children.length, 0);
 });
@@ -393,7 +422,7 @@ test('an ended event card asks whether it happened and the choices save the matc
   for (const [label, status] of [['It happened', 'completed'], ["Didn't happen", 'cancelled'], ['Rescheduled', 'rescheduled']]) {
     const h = harness(); let discarded = 0; const root = await openCard(h, -50, 30, () => { discarded++; });
     assert.match(root.notice, /^Ended 20 min ago · .* · Work · did it happen\?$/);
-    assert.deepEqual(labels(root), ['Delete', 'Rescheduled', "Didn't happen", 'It happened']);
+    assert.deepEqual(labels(root), ['Rescheduled', "Didn't happen", 'It happened', 'Delete']);
     await card(root, label).onclick({currentTarget: card(root, label)}); await h.flush();
     const write = h.calls.find(call => call.url === '/root/calendar-statuses');
     assert.equal(write.args.status, status); assert.equal(write.args.event_id, 'occ');
@@ -423,7 +452,7 @@ test('a comment on the card is filed into Context as meeting notes with the gues
   const first = h.calls.filter(call => call.url === '/root/context/upload');
   assert.equal(first.length, 1);
   const {idempotency_key, ...payload} = first[0].args;
-  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.', notes:'Meeting notes: Meeting', origin:'meeting', occurred_on:h.run(`calendarDateString(new Date('${h.occurrence.start}'))`), participants:[{name:'guest@example.com'}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.\n\nGuests: guest@example.com', notes:`Meeting notes: Meeting, ${h.run(`calendarDateString(new Date('${h.occurrence.start}'))`)}`});
   assert.equal(root.error.textContent, 'Comment not saved. Offline.'); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);
   fail = false;
   await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();
@@ -443,7 +472,7 @@ test('an empty comment files nothing', async () => {
 test('the card keeps Accept, Maybe and Decline while the owner must respond and an unsaved status leaves it open', async () => {
   const h = harness(); let discarded = 0;
   const root = await openCard(h, 5, 30, () => { discarded++; }, {attendees:[{email:'me@example.com',status:'needsAction'}]});
-  assert.deepEqual(labels(root).slice(0, 3), ['Accept', 'Maybe', 'Decline']);
+  assert.deepEqual(labels(root).slice(2, 5), ['Accept', 'Maybe', 'Decline']);
   h.context.post = async () => { throw Object.assign(new Error('nope'), {httpStatus:400}); };
   await card(root, 'Cancelled').onclick({currentTarget: card(root, 'Cancelled')}); await h.flush();
   assert.match(root.note.textContent, /Not saved/); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);

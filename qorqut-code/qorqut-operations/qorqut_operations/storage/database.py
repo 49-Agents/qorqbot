@@ -1,118 +1,79 @@
-"""Explicit SQLite units of work over one composed, frozen target schema.
-
-Construction is inert: it touches no file. A store is created only by the explicit ``initialize_target``
-(an isolated empty instance or a test) and is later opened by ``open_existing``, which validates the stored
-target identity without creating or converting anything. There is no migration chain and no reader for an
-older format; an incompatible store is refused.
-"""
-
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
-import re
 import weakref
 
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut_system import private_files
+
 from .assembly import Assembly
-from .inventory import CompiledTarget, IDENTITY_DDL, IDENTITY_TABLE, compile_target, describe, differences, read_objects
+from .inventory import (CompiledTarget, IDENTITY_TABLE, column_names, compile_target, create_objects, describe, differences,
+                        read_objects)
 from .relocation import RelocationGuard, permitted
 from .repositories import Repository, UNSET
 from .sqlfunctions import install_sql_functions
 
-# Distinct from the deployed v1 application ID ('BZLK'): a v1 database is never accepted as a target store.
-APPLICATION_ID = 0x514F5053  # 'QOPS'
+APPLICATION_ID = 0x514F5053  # "QOPS"
 LOGGER = logging.getLogger(__name__)
-OBSERVATION = ContextVar('storage_operation', default=('unlabelled', None, None, None))
-REQUEST_TIMING = ContextVar('request_timing', default=None)
-# The catalog of the unit running on this thread/task, so catalog-dependent helpers that keep their v1
-# signatures (``ref``, ``record_key``, ``PlanBuilder``) resolve the same table specs as the repositories.
-ACTIVE_ASSEMBLY = ContextVar('storage_assembly', default=None)
-# What the innermost unit of work open on this thread/task has already worked out (see ``unit_memo``).
-UNIT_MEMO = ContextVar('storage_unit_memo', default=None)
-
-
-def unit_memo():
-    """A dictionary that exists exactly as long as the innermost open unit of work, or ``None`` outside one.
-
-    One operation asks the same question many times inside its unit: which workspace an identity owns, whether a
-    published package is still the bytes that were validated. Each answer costs file system calls, and inside a
-    write unit that is time every other writer waits. The answer may be kept here for the rest of the unit and no
-    longer: the next unit starts empty and asks again, so nothing is trusted for longer than the one operation
-    that established it. Keys name their owner (``(owner, kind, ...)``) so unrelated callers cannot collide.
-
-    Only for facts the unit itself cannot change. A value read from this unit's own tables is not one of them."""
-    return UNIT_MEMO.get()
-
-# Throttle for the `storage_transaction` slow-unit warning below: at most one
-# line per operation name per this many seconds, so a poll burst hitting the
-# same slow operation repeatedly does not flood the log. Plain dict, no lock:
-# writes are already serialized by SQLite and a little slop under concurrent
-# reads is acceptable.
-_SLOW_UNIT_WARNING_WINDOW_SECONDS = 10.0
+_UNLABELLED = ("unlabelled", None, None, None)
+# (operation, request id, job id, receipt id), for the log of slow units
+OBSERVATION = ContextVar("storage_operation", default=_UNLABELLED)
+REQUEST_TIMING = ContextVar("request_timing", default=None)
+ACTIVE_ASSEMBLY = ContextVar("storage_assembly", default=None)
+UNIT_MEMO = ContextVar("storage_unit_memo", default=None)
+# Called before each write unit opens: they import what its body needs, which can take longer than others may wait for the writer.
+BEFORE_WRITING = []
+_SLOW_UNIT_WARNING_WINDOW_SECONDS = 10.0  # per operation
 _SLOW_UNIT_LAST_WARNED_AT: dict[str, float] = {}
 
 
+def unit_memo():
+    """A dict for the innermost open unit of work, None outside one: only for facts that the unit cannot change itself."""
+    return UNIT_MEMO.get()
+
+
 class RequestTiming:
-    """Accumulates per-HTTP-request storage cost for the owner Server-Timing header.
+    """What one HTTP request cost in storage, and what it waited for its worker threads and walked of the instruction tree.
+    Units nest and overlap, so the seconds can exceed the wall time.
 
-    Mutated in place, never re-`.set()`: `_unit` can run inside
-    `anyio.to_thread.run_sync`, which executes on a worker thread holding a
-    *copy* of the context, so a `.set()` there would be invisible once the
-    call returns to the event loop. Mutating the one shared object is
-    visible on both sides.
+    Mutated in place: a unit may run on a worker thread that holds a copy of the context."""
 
-    Every figure is a sum over the units recorded for the request, in seconds
-    or counts. Units can nest (a read inside a write) or run on several
-    threads at once, so the durations may overlap one another and can exceed
-    the request's wall time: never subtract them from it. Nothing here is SQL
-    execution time.
-
-    * ``db_seconds``: time each unit was held, from its transaction opening to
-      its release (commit or rollback, finalizers and publication included).
-    * ``db_read_seconds`` / ``db_write_seconds``: the same hold time, split by
-      read or write unit; the two always add up to ``db_seconds``.
-    * ``db_wait_seconds``: time each unit spent opening its transaction (a
-      writer's turn in this process's writer queue and its lock wait, both
-      under the busy timeout, plus connection checkout and the two statements
-      that open it). A unit whose transaction never opened records its whole
-      wait, with no hold time.
-    * ``units`` = ``read_units`` + ``write_units``, including units that failed.
-      A unit run through ``Database.write_if_needed`` counts as a write unit
-      only when it changed a row; an attempt it had to repeat counts as a read.
-
-    No SQL text, operation name, argument or row content is kept.
-    """
-    __slots__ = ('started', 'db_seconds', 'units', 'db_wait_seconds', 'db_read_seconds', 'db_write_seconds',
-                 'read_units', 'write_units', '_lock')
+    __slots__ = ("started", "db_seconds", "db_wait_seconds", "db_read_seconds", "db_write_seconds", "units", "read_units",
+                 "write_units", "begun", "queue_seconds", "resume_seconds", "files_seconds", "_lock")
 
     def __init__(self):
         self.started = time.monotonic()
-        self.db_seconds = 0.0
-        self.units = 0
-        self.db_wait_seconds = 0.0
-        self.db_read_seconds = 0.0
-        self.db_write_seconds = 0.0
-        self.read_units = 0
-        self.write_units = 0
-        # Units of one request may finish on different worker threads; `+=` on an attribute is not atomic.
+        self.db_seconds = self.db_wait_seconds = self.db_read_seconds = self.db_write_seconds = 0.0
+        self.queue_seconds = self.resume_seconds = self.files_seconds = 0.0
+        self.units = self.read_units = self.write_units = 0
+        self.begun = False
         self._lock = threading.Lock()
 
+    @property
+    def untouched(self):
+        return not (self.begun or self.write_units)
+
+    def add(self, name, seconds):
+        with self._lock:
+            setattr(self, name, getattr(self, name) + seconds)
+
     def record(self, *, writable, wait, held):
-        """Add one finished unit: its transaction-open wait and its hold time, both in seconds."""
         with self._lock:
             self.units += 1
-            self.db_seconds += held
             self.db_wait_seconds += wait
+            self.db_seconds += held
             if writable:
                 self.write_units += 1
                 self.db_write_seconds += held
@@ -121,32 +82,29 @@ class RequestTiming:
                 self.db_read_seconds += held
 
 
+def mark_begun():
+    """The current request may have changed something from here on, so a later refusal must not say otherwise."""
+    if timing := REQUEST_TIMING.get():
+        timing.begun = True
+
+
+class _Connection(sqlite3.Connection):
+    watched = None  # (table names, schema version) that this connection's watch triggers were made for
+
+
 class WriterQueue:
-    """First come, first served admission to SQLite's one writer, for the write units of this process.
+    """Admits this process's write units to SQLite's one writer in arrival order; SQLite's own polling can starve one."""
 
-    SQLite makes a writer that finds the lock taken sleep and try again, in steps that grow to a tenth of a second,
-    and whoever tries first after a release wins. A unit that has waited longest therefore tries least often, and
-    under steady write traffic it can lose every round until its busy timeout fails it. Writers of one process have
-    no need to poll each other: they queue here, in arrival order, and the next one is woken the moment the unit
-    ahead of it releases. SQLite's own wait still applies beneath this, to writers in other processes and to a unit
-    that took the writer without queueing (``Database.write_if_needed``).
-
-    Nothing here makes a unit wait longer than before: ``enter`` gives up after the same busy timeout, the caller
-    then fails exactly as it did when SQLite refused it, and a unit that did wait here spends only the rest of that
-    timeout on SQLite's lock. In particular a write unit opened inside another one on the same thread still fails
-    after the timeout rather than waiting for itself."""
-
-    REFUSED, AT_ONCE, AFTER_WAITING = 0, 1, 2
-    Turn = threading.Lock  # what one waiter blocks on until the unit ahead hands the turn over
+    REFUSED, AT_ONCE, AFTER_WAITING = range(3)
+    Turn = threading.Lock  # what a waiter blocks on until the unit ahead releases it
 
     def __init__(self):
         self._mutex = threading.Lock()
-        self._held = False
         self._waiting = deque()
+        self._held = False
 
     def enter(self, timeout):
-        """Take this caller's turn, waiting up to ``timeout`` seconds for it. Returns ``AT_ONCE``, ``AFTER_WAITING``
-        or ``REFUSED`` (zero) when it gave up; only a caller that was not refused calls ``leave``."""
+        """Unless ``REFUSED``, after ``timeout`` seconds, the caller must ``leave``."""
         with self._mutex:
             if not self._held:
                 self._held = True
@@ -154,200 +112,149 @@ class WriterQueue:
             turn = self.Turn()
             turn.acquire()
             self._waiting.append(turn)
-        if turn.acquire(timeout=timeout):
-            return self.AFTER_WAITING
-        with self._mutex:
-            try:
-                self._waiting.remove(turn)
-            except ValueError:
-                # ``leave`` handed the turn over between the timeout and this check: it is ours, so use it.
-                return self.AFTER_WAITING
-        return self.REFUSED
+        if not turn.acquire(timeout=timeout):
+            with self._mutex:
+                if turn in self._waiting:  # else it was handed over just after the timeout, and is ours
+                    self._waiting.remove(turn)
+                    return self.REFUSED
+        return self.AFTER_WAITING
 
     def leave(self):
-        """Pass the turn to the unit that has waited longest, or free it. ``_held`` stays set across a hand-over,
-        so a caller arriving at that moment queues behind those already waiting instead of overtaking them."""
         with self._mutex:
-            if self._waiting:
+            if self._waiting:  # _held stays set, so that nobody overtakes the next in line
                 self._waiting.popleft().release()
             else:
                 self._held = False
 
 
 class _WriterRequired(BaseException):
-    """A unit that had not taken the writer needed it and could not have it at once; it is run again holding it.
-
-    Deliberately not an ``Exception``: the code being run has handlers that log, defer or compensate when a step
-    fails, and none of that is true here. Nothing failed. The attempt is abandoned where it stands, its transaction
-    is rolled back, and ``Database.write_if_needed`` repeats the whole body inside an ordinary write unit."""
+    """An optimistic unit could not have the writer. No ``Exception``: nothing failed that its body should handle."""
 
 
 class _Attempt:
-    """What one optimistic unit learned: whether its write was refused, and when it first changed a row."""
-    __slots__ = ("refused", "wrote_at")
+    """``wrote_at`` is when the first statement began that changed a row, and with it took the writer."""
 
-    def __init__(self):
-        self.refused = False
-        self.wrote_at = None
+    refused, wrote_at, holder = False, None, None
 
+    def begin(self, connection, claim):
+        self._connection, self._claim, self._changes = connection, claim, connection.total_changes
+        self._statement_began = time.monotonic()
 
-def _refusal(exc):
-    return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    def settle(self):
+        if self.wrote_at is None and self._connection.total_changes != self._changes:
+            self.wrote_at, self.holder = self._statement_began, self._claim()
 
-
-class _OptimisticCursor:
-    """A cursor of an optimistic unit: the same refusal handling for statements run through it."""
-    __slots__ = ("_owner", "_cursor")
-
-    def __init__(self, owner, cursor):
-        self._owner, self._cursor = owner, cursor
-
-    def execute(self, *arguments):
-        self._owner._run(self._cursor.execute, arguments)
-        return self
-
-    def executemany(self, *arguments):
-        self._owner._run(self._cursor.executemany, arguments)
-        return self
-
-    def executescript(self, *arguments):
-        self._owner._run(self._cursor.executescript, arguments)
-        return self
-
-    def __iter__(self):
-        return iter(self._cursor)
-
-    def __getattr__(self, name):
-        return getattr(self._cursor, name)
-
-
-class _OptimisticConnection:
-    """The connection of a write unit that has not taken the writer.
-
-    The unit opened with a plain ``BEGIN``, so it reads from a snapshot like any read unit and SQLite takes the
-    writer for it with its first write statement. SQLite grants that only if nobody is writing and nobody has
-    committed since the snapshot was taken; it refuses at once otherwise, because waiting could not make the
-    snapshot current again. A refusal marks the attempt and abandons it (``_WriterRequired``), and from then on
-    every statement is refused the same way, so no handler in the code being run can carry on in a transaction
-    that is going to be discarded. Everything else is the underlying connection."""
-    __slots__ = ("_connection", "_attempt", "_changes", "_began")
-
-    def __init__(self, connection, attempt):
-        self._connection, self._attempt = connection, attempt
-        self._changes = connection.total_changes
-        self._began = time.monotonic()
-
-    def _run(self, call, arguments):
-        attempt = self._attempt
-        if attempt.refused:
-            raise _WriterRequired()
-        if attempt.wrote_at is None:
-            if self._connection.total_changes != self._changes:
-                # The statement before this one wrote; SQLite counted its rows only once they had been read back.
-                attempt.wrote_at = self._began
-            else:
-                self._began = time.monotonic()
+    def run(self, call, arguments):
+        if self.refused:
+            raise _WriterRequired
+        self.settle()  # SQLite counts the rows of a RETURNING statement only once they have been read
+        if self.wrote_at is None:
+            self._statement_began = time.monotonic()
         try:
             result = call(*arguments)
         except sqlite3.OperationalError as exc:
-            if not _refusal(exc):
+            if not _is_busy(exc):
                 raise
-            attempt.refused = True
-            raise _WriterRequired() from exc
+            self.refused = True
+            raise _WriterRequired from exc
         self.settle()
         return result
 
-    def settle(self):
-        """Note when this unit first changed a row: it has held the writer since that statement began. A statement
-        that takes the writer without changing anything is not seen here, which only makes the unit look idle."""
-        if self._attempt.wrote_at is None and self._connection.total_changes != self._changes:
-            self._attempt.wrote_at = self._began
+
+class _Optimistic:
+    """The connection of an optimistic unit, or a cursor of it."""
+
+    def __init__(self, target, attempt):
+        self._target, self._attempt = target, attempt
+
+    def _run(self, name, arguments):
+        result = self._attempt.run(getattr(self._target, name), arguments)
+        return self if result is self._target else result
 
     def execute(self, *arguments):
-        return self._run(self._connection.execute, arguments)
+        return self._run("execute", arguments)
 
     def executemany(self, *arguments):
-        return self._run(self._connection.executemany, arguments)
+        return self._run("executemany", arguments)
 
     def executescript(self, *arguments):
-        return self._run(self._connection.executescript, arguments)
+        return self._run("executescript", arguments)
 
     def cursor(self, *arguments, **options):
-        return _OptimisticCursor(self, self._connection.cursor(*arguments, **options))
+        return _Optimistic(self._target.cursor(*arguments, **options), self._attempt)
+
+    def __iter__(self):
+        return iter(self._target)
 
     def __getattr__(self, name):
-        return getattr(self._connection, name)
+        return getattr(self._target, name)
+
+
+def _code(exc):
+    return getattr(exc, "sqlite_errorcode", 0)
+
+
+def _is_busy(exc):
+    return _code(exc) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def _busy():
-    error = sqlite3.OperationalError("database is locked")
-    error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_BUSY, "SQLITE_BUSY"
-    return error
-
-
-# What SQLite raises when its busy timeout ends, for the writer queue to fail a unit the same way.
-_BUSY = _busy()
+    return DomainError("busy", "Operational storage is busy; retry with the same idempotency key", retryable=True)
 
 
 def storage_error(exc: sqlite3.Error) -> DomainError:
-    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-        return DomainError("busy", "Operational storage is busy; retry with the same idempotency key", retryable=True)
-    if isinstance(exc, sqlite3.IntegrityError):
-        name = getattr(exc, "sqlite_errorname", "")
-        if name in ("SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"):
-            return DomainError("revision_conflict", "A conflicting resource already exists")
-        return DomainError("validation_error", "Record violates a storage reference or data constraint")
-    return DomainError("storage_error", "Operational storage failed")
+    if _is_busy(exc):
+        return _busy()
+    if not isinstance(exc, sqlite3.IntegrityError):
+        return DomainError("storage_error", "Operational storage failed")
+    if getattr(exc, "sqlite_errorname", "") in ("SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"):
+        return DomainError("revision_conflict", "A conflicting resource already exists")
+    return DomainError("validation_error", "Record violates a storage reference or data constraint")
 
 
-# ``DomainError`` codes that always stand for the store failing, not for the operation refusing. ``storage_error`` is
-# SQLite's generic failure; ``busy`` is also raised without a cause when a nested unit gives up waiting for the writer.
-_STORAGE_CODES = frozenset({"busy", "storage_error", "storage_configuration"})
+_NOT_WRITTEN = frozenset({sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_IOERR_FSYNC, sqlite3.SQLITE_IOERR_DIR_FSYNC,
+                          sqlite3.SQLITE_IOERR_TRUNCATE, sqlite3.SQLITE_IOERR_SHMOPEN, sqlite3.SQLITE_IOERR_SHMSIZE,
+                          sqlite3.SQLITE_IOERR_SHMMAP})
+
+
+def could_not_write(exc: BaseException | None) -> bool:
+    """Whether the disk did not take a write, which can pass by itself."""
+    if not isinstance(exc, DomainError) or exc.code != "storage_error" or not isinstance(exc.__cause__, sqlite3.Error):
+        return False
+    code = _code(exc.__cause__)
+    return code & 0xFF == sqlite3.SQLITE_FULL or code in _NOT_WRITTEN
 
 
 def is_application_refusal(exc: BaseException) -> bool:
-    """True for a ``DomainError`` that is the operation refusing (forbidden, archived, stale, not found, ...).
-
-    False for anything that stands for a storage failure: a code in ``_STORAGE_CODES``, or any ``sqlite3.Error`` in its
-    cause or context chain. ``storage_error`` turns every SQLite failure into a ``DomainError`` chained ``from`` it,
-    including ``validation_error`` and ``revision_conflict`` for constraint violations, so the code alone cannot tell
-    these apart from an application's own ``validation_error``; the chain can."""
-    if not isinstance(exc, DomainError) or exc.code in _STORAGE_CODES:
+    """Whether the operation refused, not the store. ``storage_error`` uses codes of operations too, so the chain decides."""
+    if not isinstance(exc, DomainError) or exc.code in ("busy", "storage_error", "storage_configuration"):
         return False
-    seen = set()
-    while exc is not None and id(exc) not in seen:
+    seen = []
+    while exc is not None and exc not in seen:
         if isinstance(exc, sqlite3.Error):
             return False
-        seen.add(id(exc))
+        seen.append(exc)
         exc = exc.__cause__ or exc.__context__
     return True
 
 
 def _idle(connection) -> bool:
-    """True when no statement of ``connection`` is still active, so the next unit can start on it.
+    """Whether no statement is open, such as a half-read cursor that survived a rollback and would spoil the next unit.
 
-    Since Python 3.11 ``rollback()`` no longer resets cursors, so a cursor that was only partly read and is still
-    referenced (a refusal raised inside ``for row in connection.execute(...)``, whose frames the traceback keeps alive)
-    leaves its statement open although ``in_transaction`` is already false. On such a connection the next ``BEGIN``
-    keeps reading the old snapshot, ``BEGIN IMMEDIATE`` fails as locked, and ``create_function`` is refused. The last is
-    the probe: SQLite will not redefine a function while any statement of the connection is active, and every
-    ``UnitOfWork`` rebinds this one anyway, so restoring its default (as ``install_sql_functions`` sets it) is harmless."""
+    SQLite refuses to redefine a function while one is; each unit of work defines this one anew anyway."""
     try:
         connection.create_function("inbox_actor", 0, lambda: None)
+        return True
     except sqlite3.Error:
         return False
-    return True
 
 
 def active_tables(tables=None):
-    """The table catalog for a catalog-dependent helper: an explicit mapping, else the running unit's."""
     if tables is not None:
         return tables
-    assembly = ACTIVE_ASSEMBLY.get()
-    if assembly is None:
-        raise DomainError("storage_uninitialized", "Table specifications are only available inside a unit of work")
-    return assembly.tables
+    if assembly := ACTIVE_ASSEMBLY.get():
+        return assembly.tables
+    raise DomainError("storage_uninitialized", "Table specifications are only available inside a unit of work")
 
 
 class UnitOfWork:
@@ -356,16 +263,12 @@ class UnitOfWork:
         self.writable, self.project_id = writable, project_id
         self.actor_id = None
         self.completed_file_documents = set()
-        # Document lifecycle events waiting for this unit's verified file finalisation.
-        self.history_events = {}
-        # Memoized derived reads for this unit only. Read units see one
-        # snapshot, so a pure derivation cannot change while they are open.
-        # Writers must not rely on it: their own changes could make it stale.
-        self.memo = {}
-        # The armed Task relocation of this unit, if any (see ``relocating``). Never carried to another unit.
+        self.history_events = {}  # of documents, waiting for this unit's verified files
+        self.memo = {}  # for read units: a writer's own changes could make it stale
         self.relocation = None
-        # SQLite holds this callback in C where gc cannot see it: a strong ref would pin
-        # this unit and its Database for as long as the pooled connection lives.
+        self.feed_position = None  # what the change feed had published just before this unit began
+        self.watching = None  # whether the watched tables this unit writes are recorded
+        # gc cannot see the callbacks in SQLite: a strong reference would keep this unit as long as the pooled connection.
         unit = weakref.ref(self)
         connection.create_function("inbox_actor", 0, lambda: getattr(unit(), "actor_id", None))
         connection.create_function("relocation_permits", 3, lambda old, new, task_id: permitted(unit(), old, new, task_id))
@@ -374,40 +277,93 @@ class UnitOfWork:
         if not self.writable:
             raise DomainError("read_only", "Preparation and reads cannot change operational data")
 
+    def has_written(self, tables) -> bool:
+        """Whether this unit itself has written one of these watched tables; also when nothing records it."""
+        if not self.writable:
+            return False
+        return not self.watching or self.connection.execute(
+            f"SELECT 1 FROM {_TOUCHED} WHERE name IN (SELECT value FROM json_each(?))", (json.dumps([*tables]),)).fetchone() is not None
+
     def repository(self, table: str, *, project_id=UNSET) -> Repository:
         return Repository(self, table, project_id)
 
     @contextmanager
     def relocating(self, source, destination, task_ids):
-        """Arm the relocation guard for exactly these Task ids and this scope pair, and defer reference checks to commit.
-
-        Only a writable unit can arm it, only once, and it is disarmed (with foreign-key deferral switched off) whether the
-        block succeeds or fails. The caller still owns the transaction: a failure inside rolls the whole unit back."""
+        """Lets exactly these Tasks change scope; foreign keys are checked at the commit."""
         self.require_write()
         if self.relocation is not None:
             raise DomainError("relocation_active", "A Task relocation is already in progress in this unit of work")
-        guard = RelocationGuard(source, destination, frozenset(task_ids))
-        self.relocation = guard
+        self.relocation = RelocationGuard(source, destination, frozenset(task_ids))
         self.connection.execute("PRAGMA defer_foreign_keys = ON")
         try:
-            yield guard
+            yield self.relocation
         finally:
             self.relocation = None
             self.connection.execute("PRAGMA defer_foreign_keys = OFF")
 
     def next_sequence(self, name: str) -> int:
         self.require_write()
-        row = self.connection.execute(
-            "UPDATE change_sequences SET value = value + 1 WHERE name = ? RETURNING value", (name,)).fetchone()
-        if row is None:
+        found = self.connection.execute("UPDATE change_sequences SET value = value + 1 WHERE name = ? RETURNING value", (name,)).fetchone()
+        if found is None:
             raise ValueError("Unknown change sequence")
-        return row[0]
+        return found[0]
+
+
+def labelled(database, name):
+    """``database.observe(name)`` unless an enclosing observation already names the unit and its request."""
+    return database.observe(name) if OBSERVATION.get() == _UNLABELLED else nullcontext()
+
+
+@dataclass(frozen=True)
+class DatabaseIdentity:
+    path: Path
+    device: int
+    inode: int
+
+    @classmethod
+    def of(cls, path):
+        try:
+            resolved = Path(path).resolve(strict=True)
+            info = resolved.stat()
+        except (OSError, TypeError, ValueError):
+            raise DomainError("recovery_not_quiescent", "Recovery database identity is unavailable") from None
+        return cls(resolved, info.st_dev, info.st_ino)
+
+    def replaced(self):
+        try:
+            return DatabaseIdentity.of(self.path) != self
+        except DomainError:
+            return True
+
+
+def _read_only(path):
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    install_sql_functions(connection)
+    return connection
+
+
+def _first(connection, statement):
+    row = connection.execute(statement).fetchone()
+    return row and row[0]
+
+
+def _use_wal(connection):
+    if _first(connection, "PRAGMA journal_mode = WAL") != "wal":
+        raise DomainError("storage_configuration", "SQLite WAL mode is unavailable")
+
+
+def _checksum(handle):
+    return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+# The TEMP table in which triggers note the watched tables that a unit changed.
+_TOUCHED = "qorqut_touched"
+_WATCH = "qorqut_watch_"
 
 
 class Database:
-    # anyio's default worker pool plus the background threads that open units
-    # (see docs/perf/... Stage 2 report); a bounded LIFO pool this size covers
-    # ordinary concurrency without retaining connections nothing will reuse.
+    """Usable after ``initialize_target`` or ``open_existing``; nothing is ever converted."""
+
     POOL_SIZE = 16
 
     def __init__(self, path, *, assembly: Assembly, busy_timeout: float = 5.0):
@@ -415,136 +371,109 @@ class Database:
             raise ValueError("Use an explicit local file; units of work use separate connections")
         if not isinstance(assembly, Assembly):
             raise TypeError("A Database needs the frozen Assembly built by trusted composition")
-        self.path = Path(path).absolute()
-        self.assembly = assembly
-        if busy_timeout <= 0 or busy_timeout > 60:
+        if not 0 < busy_timeout <= 60:
             raise ValueError("Busy timeout must be positive and bounded")
-        self.busy_timeout = busy_timeout
+        self.path, self.assembly, self.busy_timeout = Path(path).absolute(), assembly, busy_timeout
+        # Known from ``enable_wal`` on; no connection is opened to another file that takes its place.
+        self.served: DatabaseIdentity | None = None
         self._columns: dict[str, frozenset[str]] = {}
         self._compiled: CompiledTarget | None = None
-        self._pool: deque = deque()
-        self._pool_lock = threading.Lock()
-        self._closed = False
-        # Write units of this process take SQLite's writer in arrival order (see ``WriterQueue``).
+        self._pool, self._pool_lock, self._closed = deque(), threading.Condition(), False
         self._writers = WriterQueue()
+        self._holder = None  # [name] of this process's unit that has the writer; the list itself is its token
+
+    def _replaced(self):
+        return self.served is not None and self.served.replaced()
 
     def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False)
+        if self._replaced():
+            raise DomainError("storage_error", "The database file was replaced while it was in use")
+        connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False,
+                                     factory=_Connection)
         connection.row_factory = sqlite3.Row
         install_sql_functions(connection)
-        connection.execute("PRAGMA foreign_keys = ON")
-        # NORMAL, not FULL, on purpose: in WAL mode a commit then no longer waits for the disk (and no longer holds the one
-        # writer lock through that wait). After a power cut or an operating-system crash the file stays consistent but the
-        # last few commits may be gone; a crash of this process alone loses nothing. Code that must survive a power cut in
-        # order (a file effect, an outside send) must not rely on a commit having reached the disk.
-        connection.execute("PRAGMA synchronous = NORMAL")
-        connection.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout * 1000)}")
-        # Pool-lifetime cache/mmap sizing, set once at connection creation
-        # rather than per acquire: these are page-cache tuning, not per-unit
-        # transaction state, and there is no reason to reissue them on reuse.
-        connection.execute("PRAGMA cache_size = -65536")
-        if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        # NORMAL: a commit does not wait for the disk, so a power cut can lose the last ones, but not consistency.
+        for setting in ("foreign_keys = ON", "synchronous = NORMAL", f"busy_timeout = {int(self.busy_timeout * 1000)}",
+                        "cache_size = -65536"):
+            connection.execute("PRAGMA " + setting)
+        if _first(connection, "PRAGMA foreign_keys") != 1:
             connection.close()
             raise DomainError("storage_configuration", "SQLite foreign keys are unavailable")
         return connection
 
     def dedicated_connection(self):
-        """A fresh connection the caller owns exclusively, outside the pool.
-
-        For a long-lived background reader (the change feed's external-writer
-        ticker) that must never be handed to a unit of work and never opens a
-        transaction of its own. Callers are responsible for closing it.
-        """
         return self._connect()
 
     def _acquire(self):
         with self._pool_lock:
-            if self._pool:
+            # Only the open connections still see a file that was replaced, so a unit waits for one of them.
+            if self._pool or self._replaced() and self._pool_lock.wait_for(lambda: self._pool, self.busy_timeout):
                 return self._pool.pop()
-        return self._connect()
+        try:
+            return self._connect()
+        except sqlite3.Error as exc:
+            raise storage_error(exc) from exc
 
-    def _release(self, connection, *, healthy):
-        if healthy:
-            try:
-                healthy = not connection.in_transaction
-            except sqlite3.ProgrammingError:
-                healthy = False
-        if healthy:
-            with self._pool_lock:
-                if not self._closed and len(self._pool) < self.POOL_SIZE:
-                    self._pool.append(connection)
-                    return
+    def _release(self, connection, healthy):
+        try:
+            healthy = healthy and not connection.in_transaction
+        except sqlite3.ProgrammingError:
+            healthy = False
+        with self._pool_lock:
+            if healthy and not self._closed and len(self._pool) < self.POOL_SIZE:
+                self._pool.append(connection)
+                self._pool_lock.notify()
+                return
         connection.close()
 
-    def close(self):
-        """Drain the pool. Call from service shutdown and test fixture teardown.
-
-        Idempotent, and safe to call even if units are still in flight: a
-        connection currently checked out is simply closed by `_release` (via
-        the now-`_closed` pool) instead of being pooled, once its unit ends.
-        """
+    def _drain_pool(self):
         with self._pool_lock:
-            self._closed = True
-            pool, self._pool = list(self._pool), deque()
-        for connection in pool:
+            idle, self._pool = self._pool, deque()
+        for connection in idle:
             connection.close()
 
+    def close(self):
+        with self._pool_lock:
+            self._closed = True
+        self._drain_pool()
+
     def _remember_columns(self, connection):
-        self._columns = {table: frozenset(row[1] for row in connection.execute(f'PRAGMA table_info("{table}")'))
-                         for table in self.assembly.tables}
+        self._columns = {table: frozenset(column_names(connection, table)) for table in self.assembly.tables}
 
     def compiled(self) -> CompiledTarget:
-        """The expected schema inventory, compiled in a disposable in-memory database from the composed DDL.
-
-        Only explicit initialization and validation call this; it never touches a store."""
         if self._compiled is None:
             self._compiled = compile_target(self.assembly)
         return self._compiled
 
     def initialize_target(self):
-        """Create a new, empty store for this composed target. Explicit, for isolated instances and tests.
-
-        Refuses any existing store that already has tables: it never upgrades, converts or re-initializes one.
-        The target name, version and digest are recorded so a later ``open_existing`` can prove it is looking
-        at exactly this composition, and the created schema is checked against the compiled inventory."""
-        target = self.assembly.target
-        expected = self.compiled()  # an invalid composition fails before any file or directory exists
+        target, expected = self.assembly.target, self.compiled()  # an invalid composition fails before any file exists
         self.path.parent.mkdir(parents=True, exist_ok=True)
         created = not self.path.exists()
-        connection = self._connect()
-        try:
-            if connection.execute("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
-                raise DomainError("invalid_database", "Refusing to initialize a store that already has tables")
-            if connection.execute("PRAGMA application_id").fetchone()[0] not in (0, APPLICATION_ID):
-                raise DomainError("invalid_database", "Database belongs to another application")
-            if connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
-                raise DomainError("storage_configuration", "SQLite WAL mode is unavailable")
-            connection.execute("PRAGMA foreign_keys = OFF")
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(IDENTITY_DDL)
-            for _owner, statements in self.assembly.schema:
-                for statement in statements:
-                    connection.execute(statement)
-            connection.execute(f'INSERT INTO "{IDENTITY_TABLE}" VALUES (\'target\', ?, ?, ?, ?)',
-                               (target.name, target.version, target.digest, utc_now()))
-            connection.execute(f"PRAGMA user_version = {target.version}")
-            connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-            problems = differences(expected.objects, read_objects(connection))
-            if problems:
-                raise DomainError("invalid_database", f"Created schema differs from the composition: {describe(problems)}")
-            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                raise DomainError("invalid_database", "Target schema produced invalid references")
-            connection.commit()
-            connection.execute("PRAGMA foreign_keys = ON")
-            self._remember_columns(connection)
-        except sqlite3.Error as exc:
-            connection.rollback()
-            raise storage_error(exc) from exc
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+        with closing(self._connect()) as connection:
+            try:
+                if _first(connection, "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1"):
+                    raise DomainError("invalid_database", "Refusing to initialize a store that already has tables")
+                if _first(connection, "PRAGMA application_id") not in (0, APPLICATION_ID):
+                    raise DomainError("invalid_database", "Database belongs to another application")
+                _use_wal(connection)
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.execute("BEGIN IMMEDIATE")
+                create_objects(connection, self.assembly)
+                connection.execute(f'INSERT INTO "{IDENTITY_TABLE}" VALUES (\'target\', ?, ?, ?, ?)',
+                                   (target.name, target.version, target.digest, utc_now()))
+                connection.execute(f"PRAGMA user_version = {target.version}")
+                connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+                if problems := differences(expected.objects, read_objects(connection)):
+                    raise DomainError("invalid_database", f"Created schema differs from the composition: {describe(problems)}")
+                if connection.execute("PRAGMA foreign_key_check").fetchone():
+                    raise DomainError("invalid_database", "Target schema produced invalid references")
+                connection.commit()
+                self._remember_columns(connection)
+            except BaseException as exc:
+                connection.rollback()
+                if isinstance(exc, sqlite3.Error):
+                    raise storage_error(exc) from exc
+                raise
         if created:
             private_files.set_private(self.path)
         return self
@@ -553,228 +482,222 @@ class Database:
         if table not in self.assembly.tables:
             raise ValueError("Unknown repository")
         if table not in self._columns:
-            raise DomainError("storage_uninitialized", "Initialize the database before use")
+            raise self._uninitialized()
         return self._columns[table]
 
-    def _validate_target(self, connection, *, error="invalid_database"):
-        """Check an open read-only connection against this composition; raises ``DomainError``.
+    @staticmethod
+    def _uninitialized():
+        return DomainError("storage_uninitialized", "Initialize the database before use")
 
-        The stored identity must be exactly this target, and the schema catalog must hold exactly the compiled
-        inventory: the same tables, indexes and triggers, each with its owner table and stored definition. No rows
-        are read and nothing is repaired."""
+    def _validate_target(self, connection, code, unsupported):
         target = self.assembly.target
-        if connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
-            raise DomainError(error, "Existing database is not an Operations target store")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != target.version:
-            raise DomainError("unsupported_schema", "Existing database is not this target schema version; "
-                              "no conversion is performed")
-        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if IDENTITY_TABLE not in tables:
-            raise DomainError(error, "Existing database has no target identity")
+        if _first(connection, "PRAGMA application_id") != APPLICATION_ID:
+            raise DomainError(code, "Existing database is not an Operations target store")
+        if _first(connection, "PRAGMA user_version") != target.version:
+            raise DomainError("unsupported_schema", unsupported)
+        objects = read_objects(connection)
+        if ("table", IDENTITY_TABLE) not in objects:
+            raise DomainError(code, "Existing database has no target identity")
         identity = connection.execute(f'SELECT name, version, digest FROM "{IDENTITY_TABLE}"').fetchall()
-        if [tuple(row) for row in identity] != [(target.name, target.version, target.digest)]:
-            raise DomainError(error, "Existing database target identity does not match this composition")
-        problems = differences(self.compiled().objects, read_objects(connection))
-        if problems:
-            raise DomainError(error, f"Existing database schema differs from the composed target: {describe(problems)}")
+        if identity != [(target.name, target.version, target.digest)]:
+            raise DomainError(code, "Existing database target identity does not match this composition")
+        if problems := differences(self.compiled().objects, objects):
+            raise DomainError(code, f"Existing database schema differs from the composed target: {describe(problems)}")
         for validator in self.assembly.validators:
             validator(connection)
 
     def open_existing(self):
-        """Validate an already initialized target store without creating, converting or scanning rows.
-
-        Full integrity/reference checks belong to explicit snapshot validation, not every process start.
-        """
-        if (not self.path.is_file() or any(path.is_symlink() for path in (self.path, *self.path.parents))):
+        if not self.path.is_file() or any(path.is_symlink() for path in (self.path, *self.path.parents)):
             raise DomainError("invalid_database", "Existing operational database is missing or crosses a symbolic link")
-        connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
-        try:
-            install_sql_functions(connection)
-            connection.execute("PRAGMA query_only = ON")
-            self._validate_target(connection)
-            self._remember_columns(connection)
-        except sqlite3.Error as exc:
-            raise DomainError("invalid_database", "Existing operational schema cannot be read") from exc
-        finally:
-            connection.close()
+        with closing(_read_only(self.path.resolve())) as connection:
+            try:
+                connection.execute("PRAGMA query_only = ON")
+                self._validate_target(connection, "invalid_database",
+                                      "Existing database is not this target schema version; no conversion is performed")
+                self._remember_columns(connection)
+            except sqlite3.Error as exc:
+                raise DomainError("invalid_database", "Existing operational schema cannot be read") from exc
         return self
 
     def enable_wal(self):
-        """Prepare a validated store for concurrent runtime readers and writers.
-
-        A standalone backup or offline conversion may use DELETE journaling.
-        The host calls this only after taking exclusive instance ownership and
-        before admitting work. Inspection through ``open_existing`` stays read-only.
-        """
+        """Opens the store for serving, before any work is admitted."""
         self.open_existing()
-        # Validation may have pooled readers opened in the restored journal
-        # mode. Replace those handles before serving; SQLite caches that mode
-        # per connection, even when another connection changes the file.
-        with self._pool_lock:
-            idle, self._pool = list(self._pool), deque()
-        for connection in idle:
-            connection.close()
-        connection = self._connect()
-        try:
-            if connection.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
-                raise DomainError("storage_configuration", "SQLite WAL mode is unavailable")
-        except sqlite3.Error as exc:
-            raise DomainError("storage_configuration", "Cannot enable SQLite WAL mode") from exc
-        finally:
-            connection.close()
+        self._drain_pool()  # SQLite keeps the old journal mode in a connection that is open
+        with closing(self._connect()) as connection:
+            try:
+                _use_wal(connection)
+            except sqlite3.Error as exc:
+                raise DomainError("storage_configuration", "Cannot enable SQLite WAL mode") from exc
+        self.served = DatabaseIdentity.of(self.path)
         return self
+
+    def _watch(self, connection):
+        """Outside the transaction, whose rollback would undo the triggers. None when nothing is watched, False when it failed."""
+        watched_tables = getattr(self.assembly.change_publisher, "watched_tables", None)
+        names = watched_tables() if watched_tables else None
+        if not names:
+            return None
+        try:
+            # The schema version moves when a table is made, or made again without its triggers.
+            state = names, _first(connection, "PRAGMA main.schema_version")
+            if connection.watched != state:
+                connection.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_TOUCHED}(name TEXT PRIMARY KEY) WITHOUT ROWID")
+                present = {name for name, in connection.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+                wanted = {f"{_WATCH}{name}_{event.lower()}": (event, name)
+                          for name in names if name in present for event in ("INSERT", "UPDATE", "DELETE")}
+                made = {name for name, in connection.execute(
+                    "SELECT name FROM temp.sqlite_master WHERE type='trigger' AND name LIKE ?", (_WATCH + "%",))}
+                for trigger in made - wanted.keys():
+                    connection.execute(f'DROP TRIGGER temp."{trigger}"')
+                for trigger in wanted.keys() - made:
+                    event, name = wanted[trigger]
+                    connection.execute(f'CREATE TEMP TRIGGER "{trigger}" AFTER {event} ON main."{name}" '
+                                       f"BEGIN INSERT OR IGNORE INTO {_TOUCHED} VALUES('{name}'); END")
+                connection.watched = state
+            return True
+        except sqlite3.Error:
+            LOGGER.exception("watch_triggers_failed")
+            connection.watched = None
+            return False
+
+    def _touched(self, connection, watching):
+        if watching:
+            try:
+                names = tuple(name for name, in connection.execute(f"SELECT name FROM {_TOUCHED}"))
+                if names:
+                    connection.execute(f"DELETE FROM {_TOUCHED}")
+                return names
+            except sqlite3.Error:
+                LOGGER.exception("watch_record_failed")
+        return tuple(self.assembly.change_publisher.watched_tables())
+
+    def _claim_writer(self, name):
+        self._holder = holder = [name]
+        return holder
 
     @contextmanager
     def _unit(self, *, writable, project_id=UNSET, operation=None, attempt=None):
-        """One unit of work. ``attempt`` (see ``write_if_needed``) makes a write unit optimistic: it opens without
-        the writer and takes it with its first write, or is abandoned when that write cannot have it at once."""
+        """With an ``attempt`` (see ``write_if_needed``) the unit opens without the writer."""
         if not self._columns:
-            raise DomainError("storage_uninitialized", "Initialize the database before use")
-        optimistic = attempt is not None
-        started, acquired, outcome, healthy = time.monotonic(), None, 'ok', True
-        queued, remaining = WriterQueue.REFUSED, None
-        if writable and not optimistic:
-            # Wait for this process's other writers here, in order, instead of polling SQLite for the lock. The
-            # wait has the same bound, and giving up is the same failure, as SQLite refusing after its timeout.
-            queued = self._writers.enter(self.busy_timeout)
-            if not queued:
-                self._observe_unit(writable, operation, started, None, time.monotonic(), 'busy')
-                raise storage_error(_BUSY)
-            if queued == WriterQueue.AFTER_WAITING:
-                # What is left of the one busy timeout is all SQLite's own lock may still take (a writer in
-                # another process, or a unit of ``write_if_needed`` that is just committing).
-                remaining = max(self.busy_timeout - (time.monotonic() - started), .05)
+            raise self._uninitialized()
+        for load in BEFORE_WRITING if writable else ():
+            load()
+        name, queued = operation or OBSERVATION.get()[0], writable and attempt is None
+        started, acquired, outcome, healthy, holder = time.monotonic(), None, "ok", True, None
+        rival = self._holder
+        turn = self._writers.enter(self.busy_timeout) if queued else None
+        if turn == WriterQueue.REFUSED:
+            self._report(name, True, started, None, time.monotonic(), "busy", rival)
+            raise _busy()
+        # The waits in the queue and for SQLite's own lock share one busy timeout.
+        patience = max(self.busy_timeout - (time.monotonic() - started), .05) if turn == WriterQueue.AFTER_WAITING else None
         try:
             connection = self._acquire()
         except BaseException:
-            if queued:
+            if turn:
                 self._writers.leave()
             raise
-        catalog_token = ACTIVE_ASSEMBLY.set(self.assembly)
-        memo_token = UNIT_MEMO.set({})
-        handle = None
+        assembly_token, memo_token = ACTIVE_ASSEMBLY.set(self.assembly), UNIT_MEMO.set({})
         try:
-            # A pooled connection may have last been used by a unit that set
-            # this the other way; a fresh connection defaults to OFF, but that
-            # must not be relied on now that connections outlive one unit.
-            connection.execute("PRAGMA query_only = OFF" if writable else "PRAGMA query_only = ON")
-            if remaining is None:
-                connection.execute("BEGIN IMMEDIATE" if writable and not optimistic else "BEGIN")
-            else:
-                connection.execute(f"PRAGMA busy_timeout = {int(remaining * 1000)}")
-                try:
-                    connection.execute("BEGIN IMMEDIATE")
-                finally:
+            connection.execute(f"PRAGMA query_only = {'OFF' if writable else 'ON'}")
+            watching = self._watch(connection) if writable else None
+            if patience:
+                connection.execute(f"PRAGMA busy_timeout = {int(patience * 1000)}")
+            # Read inside the unit it could be newer than the snapshot; this one can only be too old.
+            position = getattr(self.assembly.change_publisher, "position", None)
+            position = position and position()
+            try:
+                connection.execute("BEGIN IMMEDIATE" if queued else "BEGIN")
+            finally:
+                if patience:
                     connection.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout * 1000)}")
-            acquired = time.monotonic()
-            # A coarse-tagged unit (the routine scheduler tick, job admission) opens
-            # this on a fixed cadence whether or not there is anything to do; only a
-            # real row change means the coarse kind actually moved (change_feed.py's
-            # `_publish_commit`). Compared, never assumed: `total_changes` is
-            # cumulative over the pooled connection's whole lifetime, so only the
-            # delta across this one unit means anything.
-            changes_before = connection.total_changes if writable else None
-            # Everything an optimistic unit runs, the commit hooks below included, goes through the handle that
-            # notices a refused write; an ordinary unit uses the connection itself.
-            handle = _OptimisticConnection(connection, attempt) if optimistic else connection
+            acquired, handle, before = time.monotonic(), connection, connection.total_changes
+            if queued:
+                holder = self._claim_writer(name)
+            elif attempt:
+                attempt.begin(connection, lambda: self._claim_writer(name))
+                handle = _Optimistic(connection, attempt)
             uow = UnitOfWork(self, handle, writable=writable, project_id=project_id)
+            uow.feed_position, uow.watching = position, watching
             yield uow
-            publisher, captured = self.assembly.change_publisher, None
+            publisher = self.assembly.change_publisher if writable else None
+            captured, touched = publisher and publisher.capture(handle), ()
             if writable:
-                # Same-transaction half: the publisher's capture, then each contributed finalizer in registration
-                # order. A failure here propagates and rolls the whole unit back.
-                if publisher is not None:
-                    captured = publisher.capture(handle)
                 for finalizer in self.assembly.finalizers:
                     finalizer(uow)
-            if optimistic and attempt.refused:
-                # Something in the body swallowed the refusal and carried on. Nothing of this attempt is kept.
-                raise _WriterRequired()
+            if attempt and attempt.refused:  # the body swallowed the refusal and went on
+                raise _WriterRequired
+            if watching is not None and connection.total_changes != before:
+                touched = self._touched(connection, watching)
             connection.commit()
-            if writable and publisher is not None:
-                # Post-commit half: the unit is durable, so a notification failure can neither undo nor fail it.
-                name, _, _, _ = OBSERVATION.get()
+            if publisher:
                 try:
-                    publisher.publish_commit(captured=captured, operation=operation or name,
-                        project_id=None if project_id is UNSET else project_id,
-                        wrote=connection.total_changes != changes_before)
-                except Exception:
-                    LOGGER.exception("change_publish_failed operation=%s", operation or name)
+                    publisher.publish_commit(
+                        captured=captured, operation=name, project_id=None if project_id is UNSET else project_id,
+                        wrote=connection.total_changes != before, **({"touched_tables": touched} if touched else {}))
+                except Exception:  # the unit is durable already
+                    LOGGER.exception("change_publish_failed operation=%s", name)
         except sqlite3.Error as exc:
-            outcome = storage_error(exc).code
-            healthy = False
+            failure, healthy = storage_error(exc), False
+            outcome = failure.code
             connection.rollback()
-            raise storage_error(exc) from exc
+            raise failure from exc
         except BaseException as exc:
-            abandoned = optimistic and (attempt.refused or isinstance(exc, _WriterRequired))
-            outcome = 'writer_required' if abandoned else 'rolled_back'
-            healthy = False
+            abandoned = attempt is not None and (attempt.refused or isinstance(exc, _WriterRequired))
+            outcome, healthy = "writer_required" if abandoned else "rolled_back", False
             connection.rollback()
-            # Once rolled back, the connection is as sound as after a commit when the body ended in a refusal the
-            # operation chose to make (``is_application_refusal``) or in an abandoned optimistic attempt, which only
-            # read: a unit sets nothing on its connection that outlives its transaction (``query_only`` and the
-            # busy timeout are set again by every unit, the SQL functions are rebound by each ``UnitOfWork``, the
-            # unit memo and the deferred foreign-key check end with the transaction), and ``_release`` still
-            # refuses a connection left in a transaction and ``_idle`` one that still has a statement open (a cursor
-            # the body left half read survives the rollback). No other failure vouches for the state it leaves behind:
-            # a storage failure, an unexpected exception, or a cancellation may have stopped anywhere.
+            # Any other error may have stopped anywhere, so its connection is not reused.
             healthy = (abandoned or is_application_refusal(exc)) and _idle(connection)
             raise
         finally:
-            ACTIVE_ASSEMBLY.reset(catalog_token)
+            ACTIVE_ASSEMBLY.reset(assembly_token)
             UNIT_MEMO.reset(memo_token)
-            if handle is not None and optimistic and not attempt.refused:
-                try:
-                    handle.settle()  # a write whose rows were read back last is only counted by now
-                except sqlite3.Error:
-                    pass
-            self._release(connection, healthy=healthy)
-            if queued:
+            if attempt and acquired is not None:
+                if not attempt.refused:
+                    try:
+                        attempt.settle()
+                    except sqlite3.Error:
+                        pass
+                holder = attempt.holder
+            self._release(connection, healthy)
+            if holder is not None and self._holder is holder:
+                self._holder = None
+            if turn:
                 self._writers.leave()
             ended = time.monotonic()
-            if optimistic:
-                # It held the writer only from its first write; one that never wrote was a read unit in effect.
-                wrote_at = attempt.wrote_at
-                self._observe_unit(wrote_at is not None, operation, started, acquired, ended, outcome,
-                                   blocking=0 if wrote_at is None else ended - wrote_at)
+            if attempt:  # one that never wrote was a read unit in effect
+                self._report(name, attempt.wrote_at is not None, started, acquired, ended, outcome, rival,
+                             0 if attempt.wrote_at is None else ended - attempt.wrote_at)
             else:
-                self._observe_unit(writable, operation, started, acquired, ended, outcome)
+                self._report(name, writable, started, acquired, ended, outcome, rival)
 
-    def _observe_unit(self, writable, operation, started, acquired, ended, outcome, *, blocking=None):
-        """Request timing and the slow-unit warning for one finished unit.
-
-        ``wait`` is the time to open the transaction: for a writer, its place in this process's queue and then the
-        lock. ``blocking`` is how long the unit kept the writer from others when that is not its whole hold time
-        (an optimistic unit, from its first write); the warning reports that figure. An attempt abandoned for the
-        writer is timed but not warned about: the unit that repeats it is the one that waits and holds."""
-        wait = (ended if acquired is None else acquired) - started
-        held = ended - acquired if acquired is not None else 0
-        timing = REQUEST_TIMING.get()
-        if timing is not None:
+    @staticmethod
+    def _report(name, writable, started, acquired, ended, outcome, rival, blocking=None):
+        """``blocking`` is how long the unit kept the writer, if not all its time."""
+        wait, held = (ended - started, 0) if acquired is None else (acquired - started, ended - acquired)
+        if timing := REQUEST_TIMING.get():
             timing.record(writable=writable, wait=wait, held=held)
-        if outcome == 'writer_required':
+        if outcome == "writer_required":  # the unit that repeats it is the one that waits and holds
             return
         if blocking is None:
             blocking = held
-        if wait >= .25 or blocking >= .25 or outcome == 'busy':
-            name, request_id, job_id, receipt_id = OBSERVATION.get()
-            resolved_operation = operation or name
-            # Reuse `ended`, already sampled above, instead of a fresh
-            # `time.monotonic()` call, so the throttle adds no new clock
-            # read for callers (and test fake-clock iterators) to account for.
-            last_warned = _SLOW_UNIT_LAST_WARNED_AT.get(resolved_operation)
-            if last_warned is None or ended - last_warned >= _SLOW_UNIT_WARNING_WINDOW_SECONDS:
-                _SLOW_UNIT_LAST_WARNED_AT[resolved_operation] = ended
-                LOGGER.warning('storage_transaction operation=%s request_id=%s job_id=%s receipt_id=%s wait_ms=%.1f hold_ms=%.1f outcome=%s',
-                    resolved_operation, request_id, job_id, receipt_id, wait * 1000, blocking * 1000, outcome)
+        if max(wait, blocking) < .25 and outcome != "busy":
+            return
+        warned_at = _SLOW_UNIT_LAST_WARNED_AT.get(name)
+        if warned_at is None or ended - warned_at >= _SLOW_UNIT_WARNING_WINDOW_SECONDS:
+            _SLOW_UNIT_LAST_WARNED_AT[name] = ended
+            LOGGER.warning("storage_transaction operation=%s request_id=%s job_id=%s receipt_id=%s "
+                           "wait_ms=%.1f hold_ms=%.1f outcome=%s%s", name, *OBSERVATION.get()[1:], wait * 1000, blocking * 1000,
+                           outcome, f" holder={rival[0] if rival else 'unknown'}" if wait >= 1 else "")
 
     @contextmanager
     def observe(self, operation, request_id=None, *, job_id=None, receipt_id=None):
-        # Never log SQL, arguments, credentials or exception text.
-        name = operation if isinstance(operation, str) and re.fullmatch(r'[a-z_.]{1,100}', operation) else 'unknown'
-        def identity(value):
-            return value if isinstance(value, str) and re.fullmatch(r'[0-9a-f-]{36}', value) else None
-        token = OBSERVATION.set((name, identity(request_id), identity(job_id), identity(receipt_id)))
+        """Names the units inside for the log, which gets only plain names and ids."""
+        def known(value, pattern, otherwise=None):
+            return value if isinstance(value, str) and re.fullmatch(pattern, value) else otherwise
+
+        token = OBSERVATION.set((known(operation, "[a-z_.]{1,100}", "unknown"),
+                                 *(known(value, "[0-9a-f-]{36}") for value in (request_id, job_id, receipt_id))))
         try:
             yield
         finally:
@@ -787,24 +710,9 @@ class Database:
         return self._unit(writable=True, project_id=project_id, operation=operation)
 
     def write_if_needed(self, body, *, project_id=UNSET, operation=None):
-        """Run ``body(uow)`` as one write unit and return its result, holding the writer only if it writes.
+        """The result of ``body(uow)``, for frequent work that seldom writes: only its first write takes the writer.
 
-        For work that runs often and usually finds nothing to change: a periodic reconcile, a claim that is rarely
-        due. Such a unit used to take the writer first and decide afterwards, so every other writer queued behind
-        its reads and its Python. Here it opens without the writer and SQLite takes it with the first write
-        statement. Until then the unit reads one snapshot, and SQLite grants the writer only if nothing has been
-        committed since that snapshot, so what was read is still exactly what a unit holding the writer from the
-        start would have read. A unit that never writes commits nothing and never holds the writer at all.
-
-        When the first write cannot have the writer at once (another unit is writing, or one committed in the
-        meantime), the attempt is rolled back and ``body`` runs again inside an ordinary write unit, which waits
-        its turn like every other. So ``body`` may run twice and must be safe to repeat: everything it does before
-        its first write has to be something a second run can simply do again. Its database work is, by the
-        rollback. A statement that changes no row still takes the writer, so a body that should stay out of other
-        writers' way checks first and writes only a real difference.
-
-        The unit is a write unit throughout: ``uow.writable`` is true, the commit hooks run, and the caller keeps
-        whatever write admission it holds around this call."""
+        When the writer is not free then, or anything was committed meanwhile, the body is rolled back and run again."""
         attempt = _Attempt()
         try:
             with self._unit(writable=True, project_id=project_id, operation=operation, attempt=attempt) as uow:
@@ -812,89 +720,69 @@ class Database:
         except _WriterRequired:
             pass
         except Exception:
-            # An error raised after a refused write describes the abandoned attempt, not the work.
-            if not attempt.refused:
+            if not attempt.refused:  # else the error only describes the abandoned attempt
                 raise
-        with self._unit(writable=True, project_id=project_id, operation=operation) as uow:
+        with self.transaction(project_id=project_id, operation=operation) as uow:
             return body(uow)
 
     def validate_snapshot(self, path):
-        """Check a copied store against this composition's target identity, integrity and references."""
-        path = Path(path).resolve(strict=True)
-        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-        try:
-            install_sql_functions(connection)
+        with closing(_read_only(Path(path).resolve(strict=True))) as connection:
             try:
-                self._validate_target(connection, error="invalid_backup")
-            except DomainError as exc:
-                if exc.code == "unsupported_schema":
-                    raise DomainError("unsupported_schema", "Snapshot schema is unsupported") from exc
-                raise
-            if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise DomainError("invalid_backup", "Snapshot failed integrity validation")
-            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                raise DomainError("invalid_backup", "Snapshot contains invalid references")
-            counts = {table: connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-                      for table in self.assembly.tables}
-            return {"schema_version": self.assembly.target.version, "record_counts": counts}
-        except sqlite3.Error as exc:
-            raise DomainError("invalid_backup", "Snapshot cannot be read") from exc
-        finally:
-            connection.close()
+                self._validate_target(connection, "invalid_backup", "Snapshot schema is unsupported")
+                if _first(connection, "PRAGMA integrity_check") != "ok":
+                    raise DomainError("invalid_backup", "Snapshot failed integrity validation")
+                if connection.execute("PRAGMA foreign_key_check").fetchone():
+                    raise DomainError("invalid_backup", "Snapshot contains invalid references")
+                return {"schema_version": self.assembly.target.version,
+                        "record_counts": {table: _first(connection, f'SELECT COUNT(*) FROM "{table}"') for table in self.assembly.tables}}
+            except sqlite3.Error as exc:
+                raise DomainError("invalid_backup", "Snapshot cannot be read") from exc
 
-    def _publish_snapshot(self, source, destination, *, timeout=60.0):
+    def _publish_snapshot(self, source, destination, timeout):
         destination = Path(destination).absolute()
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        private_files.make_private_folders(destination.parent)
+        exists = DomainError("backup_exists", "Snapshot destination already exists")
         if destination.exists():
-            raise DomainError("backup_exists", "Snapshot destination already exists")
-        fd, name = private_files.make_temporary_file(destination.parent, prefix=".snapshot-", suffix=".sqlite3")
-        os.close(fd)
-        temporary = Path(name)
-        target = sqlite3.connect(temporary)
-        started = time.monotonic()
+            raise exists
+        descriptor, name = private_files.make_temporary_file(destination.parent, prefix=".snapshot-", suffix=".sqlite3")
+        os.close(descriptor)
+        temporary, deadline = Path(name), time.monotonic() + timeout
 
-        def progress(_status, _remaining, _total):
-            if time.monotonic() - started > timeout:
+        def progress(*_):
+            if time.monotonic() > deadline:
                 raise DomainError("busy", "Snapshot exceeded its bounded deadline", retryable=True)
 
         try:
-            source.backup(target, pages=128, progress=progress, sleep=0.05)
-            target.close()
+            with closing(sqlite3.connect(temporary)) as target:
+                source.backup(target, pages=128, progress=progress, sleep=0.05)
             metadata = self.validate_snapshot(temporary)
-            with temporary.open("rb+") as handle:      # Windows flushes a file through a writable handle, not a read-only one
+            with temporary.open("rb+") as handle:  # Windows flushes only a file that is open for writing
                 os.fsync(handle.fileno())
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                checksum = _checksum(handle)
             private_files.link_entry(temporary.parent, temporary.name, destination.name, follow_symlinks=True)
             private_files.sync_folder(destination.parent)
-            return {"path": str(destination), "checksum": digest, **metadata}
         except FileExistsError as exc:
-            raise DomainError("backup_exists", "Snapshot destination already exists") from exc
+            raise exists from exc
         finally:
-            target.close()
             temporary.unlink(missing_ok=True)
+        return {"path": str(destination), "checksum": checksum, **metadata}
 
     def backup(self, destination, *, timeout=60.0):
         if not self._columns:
-            raise DomainError("storage_uninitialized", "Initialize the database before use")
-        connection = self._connect()
-        try:
-            return self._publish_snapshot(connection, destination, timeout=timeout)
-        except sqlite3.Error as exc:
-            raise storage_error(exc) from exc
-        finally:
-            connection.close()
+            raise self._uninitialized()
+        with closing(self._connect()) as connection:
+            try:
+                return self._publish_snapshot(connection, destination, timeout)
+            except sqlite3.Error as exc:
+                raise storage_error(exc) from exc
 
     def restore(self, snapshot, destination, *, expected_checksum=None):
-        """Publish a validated snapshot at a new path and return a Database for it (opened and validated)."""
         snapshot = Path(snapshot).resolve(strict=True)
         self.validate_snapshot(snapshot)
         if expected_checksum is not None:
             with snapshot.open("rb") as handle:
-                if hashlib.file_digest(handle, "sha256").hexdigest() != expected_checksum:
+                if _checksum(handle) != expected_checksum:
                     raise DomainError("invalid_backup", "Snapshot checksum does not match")
-        source = sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)
-        try:
-            self._publish_snapshot(source, destination)
-        finally:
-            source.close()
+        with closing(_read_only(snapshot)) as source:
+            self._publish_snapshot(source, destination, 60.0)
         return Database(destination, assembly=self.assembly, busy_timeout=self.busy_timeout).open_existing()

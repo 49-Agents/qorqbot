@@ -23,11 +23,10 @@ function results() {
 
 test('opening a tab selects it in the live view, switching a view already open on another tab', {skip: !chrome && 'Chrome not installed'}, () => {
   const out = results();
-  // Cold: a tab owned by another agent. The pane's own agent is switched to its Browser mode (never the tab owner), nothing is saved for
-  // the tab owner, and the one live view is on the asked-for tab (not the first page).
+  // Cold: a tab owned by another agent. The pane's own agent is switched to its Browser mode (never the tab owner), and the one live view
+  // is on the asked-for tab (not the first page).
   assert.equal(out.cold.result, true);
   assert.deepEqual(out.cold.navigations, [[AGENT, 'browser']]);
-  assert.equal(out.cold.selection, null);
   assert.deepEqual(out.cold.selectGlobals, []);
   assert.deepEqual([out.cold.open, out.cold.picker, out.cold.live], [[B], B, true]);
   assert.equal(out.cold.consumed, true);
@@ -43,7 +42,7 @@ test('a request is spent by the mount it caused, expires, and is dropped when th
   assert.deepEqual([out.afterwards.open, out.afterwards.picker], [[A], A]);
   // A tab that has closed meanwhile falls back to the live view's usual pick, without an error or a notice.
   assert.deepEqual([out.gone.result, out.gone.open, out.gone.picker, out.gone.toasts], [true, [A], A, []]);
-  // The owner stayed where they were (cancelled the unsaved-changes prompt): no toast, and the request is gone.
+  // The owner stayed where they were (cancelled the unsaved-changes prompt): nothing is said, and the request is gone.
   assert.deepEqual(out.cancelled, {result: false, spent: true, toasts: []});
   // A mount that comes long after the request is an ordinary open.
   assert.deepEqual([out.late.open, out.late.picker], [[A], A]);
@@ -52,8 +51,8 @@ test('a request is spent by the mount it caused, expires, and is dropped when th
 test('with no agent pane open, or with malformed ids, nothing is navigated', {skip: !chrome && 'Chrome not installed'}, () => {
   const out = results();
   assert.deepEqual(out.noPane, {result: false, navigations: [], toasts: [UNAVAILABLE], wanted: null});
-  // Elsewhere in the dashboard: the agents page opens, the saved selection stays, the pane that opens gets the Browser view.
-  assert.deepEqual(out.elsewhere, {result: true, selection: null, selectGlobals: ['agents'], navigations: [[AGENT, 'browser']]});
+  // Elsewhere in the dashboard: the agents page opens, and the pane that opens gets the Browser view.
+  assert.deepEqual(out.elsewhere, {result: true, selectGlobals: ['agents'], navigations: [[AGENT, 'browser']]});
   assert.deepEqual(out.badIds, [false, false, false, false, false, false]);
   assert.deepEqual(out.badIdsEffects, {navigations: 0, toasts: 0, wanted: null});
 });

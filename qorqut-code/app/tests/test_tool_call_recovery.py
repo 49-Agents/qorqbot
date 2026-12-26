@@ -269,12 +269,15 @@ class RevisionTests(Harness):
         self.assertEqual(current['status'], 'ok', current)
 
     def test_task_writes_apply_without_a_revision(self):
+        # A session cannot close a Task; exercise the revision rule with a supported role that can.
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id','learning-applier') "
+                                   "WHERE agent_id=?", (self.agent,))
         task = self.create()
         revision = task['revision']
         for operation, arguments in (
                 ('tasks_update', {'changes': {'due': '2026-12-01'}}),
                 ('tasks_assign', {'assignee_ids': [self.agent]}),
-                ('tasks_delegate', {'worker_id': self.agent, 'brief': 'Call the three candidates.'}),
                 ('tasks_comment', {'text': 'Called two.'}),
                 ('tasks_complete', {})):
             with self.subTest(operation=operation):
@@ -293,7 +296,6 @@ class RevisionTests(Harness):
         for operation, arguments in (
                 ('tasks_update', {'changes': {'due': '2026-12-01'}}),
                 ('tasks_assign', {'assignee_ids': [self.agent]}),
-                ('tasks_delegate', {'worker_id': self.agent}),
                 ('tasks_comment', {'text': 'Second.'}),
                 ('tasks_complete', {})):
             with self.subTest(operation=operation):
@@ -312,8 +314,13 @@ class RevisionTests(Harness):
         pinned = {target.resource.resource_id: target.revision for target in plan.expected_targets
                   if target.resource.resource_type == 'tasks'}
         self.assertEqual(pinned, {task['id']: task['revision']})
-        # The Task moves between preparation and application, as it can while a change waits for a Signoff.
+        # The Task moves between preparation and application, as it can while a change waits for a Signoff. Only a change of
+        # what the plan writes counts.
         moved = self.invoke('tasks_comment', {'task_id': task['id'], 'text': 'Meanwhile.'}, ctx=self.worker)
+        self.assertEqual(moved.status, 'ok', moved.to_dict())
+        with self.db.transaction() as uow:
+            self.app.check_targets(self.ctx, plan, uow)
+        moved = self.invoke('tasks_update', {'task_id': task['id'], 'changes': {'due': '2026-11-01'}}, ctx=self.worker)
         self.assertEqual(moved.status, 'ok', moved.to_dict())
         with self.db.transaction() as uow:
             with self.assertRaises(DomainError) as raised:
@@ -321,14 +328,14 @@ class RevisionTests(Harness):
         self.assertEqual(raised.exception.code, 'revision_conflict')
 
     def test_tool_schema_states_the_revision_rule_without_requiring_it(self):
-        for operation in ('tasks_update', 'tasks_complete', 'tasks_assign', 'tasks_delegate', 'tasks_comment',
+        for operation in ('tasks_update', 'tasks_complete', 'tasks_assign', 'tasks_comment',
                           'tasks_config_update'):
             tool = mcp.tool_schema(self.registry, operation)
             self.assertNotIn('expected_revision', tool['required'], operation)
             described = tool['properties']['expected_revision']
             self.assertEqual((described['type'], described['minimum']), ('integer', 1))
             self.assertIn('Optional for Task writes', described['description'])
-            self.assertIn('Required when editing other existing records', described['description'])
+            self.assertIn('required when editing any other existing record', described['description'])
         self.assertNotIn('expected_revision', mcp.tool_schema(self.registry, 'tasks_list')['properties'])
 
 

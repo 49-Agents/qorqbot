@@ -1,131 +1,121 @@
-// Shared writing-view tooltips, dates and activity board.
-// One shared tooltip for data-tip controls. Hover waits 300ms; keyboard focus
-// opens immediately. Position stays inside the viewport and flips below when needed.
-let writingTipEl = null, writingTipT = null;
+let writingTipEl = null, writingTipT = null, writingTipFrame = 0;
+
 function writingTipEnsure() {
-  if (writingTipEl) return writingTipEl;
-  writingTipEl = document.createElement("div");
-  writingTipEl.className = "jrtip";
-  writingTipEl.setAttribute("role", "tooltip");
-  document.body.appendChild(writingTipEl);
+  if (!writingTipEl) {
+    writingTipEl = document.createElement("div");
+    writingTipEl.className = "jrtip";
+    writingTipEl.setAttribute("role", "tooltip");
+    document.body.appendChild(writingTipEl);
+  }
   return writingTipEl;
 }
 function writingTipPosition(target) {
-  const el = writingTipEl; if (!el) return;
-  const tr = target.getBoundingClientRect(), er = el.getBoundingClientRect(), pad = 6;
-  let left = tr.left + tr.width / 2 - er.width / 2;
-  left = Math.max(pad, Math.min(left, window.innerWidth - er.width - pad));
-  let top = tr.top - er.height - 8;               // side="top": bottom-full + mb-2 (8px gap above)
-  if (top < pad) top = tr.bottom + 8;              // clamp: flip below if it'd clip off the top
-  top = Math.max(pad, Math.min(top, window.innerHeight - er.height - pad));
-  el.style.left = `${left}px`; el.style.top = `${top}px`;
+  const tip = writingTipEl;
+  if (!tip) return;
+  const at = target.getBoundingClientRect(), box = tip.getBoundingClientRect();
+  const clamp = (value, span) => Math.max(6, Math.min(value, span - 6));
+  let top = at.top - box.height - 8;
+  if (top < 6) top = at.bottom + 8;
+  tip.style.left = `${clamp(at.left + at.width / 2 - box.width / 2, window.innerWidth - box.width)}px`;
+  tip.style.top = `${clamp(top, window.innerHeight - box.height)}px`;
 }
 function writingTipShow(target) {
-  const label = target.getAttribute("data-tip"); if (!label) return;
-  const el = writingTipEnsure();
-  el.textContent = label;
-  el.classList.remove("on");
+  const label = target.getAttribute("data-tip");
+  if (!label) return;
+  const tip = writingTipEnsure();
+  tip.textContent = label;
+  tip.classList.remove("on");
   writingTipPosition(target);
-  requestAnimationFrame(() => { writingTipPosition(target); el.classList.add("on"); });
+  writingTipFrame = requestAnimationFrame(() => { writingTipPosition(target); tip.classList.add("on"); });
 }
 function writingTipHide() {
   clearTimeout(writingTipT); writingTipT = null;
-  if (writingTipEl) writingTipEl.classList.remove("on");
+  cancelAnimationFrame(writingTipFrame);
+  writingTipEl?.classList.remove("on");
 }
-document.addEventListener("mouseover", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]"); if (!t || t.contains(e.relatedTarget)) return;
-  clearTimeout(writingTipT);
-  writingTipT = setTimeout(() => writingTipShow(t), 300);
-});
-document.addEventListener("mouseout", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]"); if (!t || t.contains(e.relatedTarget)) return;
-  writingTipHide();
-});
-document.addEventListener("focusin", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]"); if (!t) return;
-  clearTimeout(writingTipT);
-  writingTipShow(t);
-});
-document.addEventListener("focusout", e => {
-  const t = e.target.closest && e.target.closest("[data-tip]"); if (!t) return;
-  writingTipHide();
-});
-document.addEventListener("scroll", () => writingTipHide(), true);
-
+for (const type of ["mouseover", "mouseout", "focusin", "focusout"]) {
+  document.addEventListener(type, event => {
+    const target = event.target.closest && event.target.closest("[data-tip]");
+    if (!target || (type.startsWith("mouse") && target.contains(event.relatedTarget))) return;
+    if (type.endsWith("out")) return writingTipHide();
+    clearTimeout(writingTipT);
+    if (type === "focusin") writingTipShow(target);
+    else writingTipT = setTimeout(() => writingTipShow(target), 300);
+  });
+}
+// A click may remove the control, and a tap has no pointer that would leave it.
+for (const type of ["scroll", "click"]) document.addEventListener(type, () => writingTipHide(), true);
 
 function relativeTime(iso) {
-  const t = Date.parse(iso || ""); if (isNaN(t)) return "";
-  const diff = Date.now() - t;
-  const m = Math.floor(diff / 60000);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 7) return `${d}d ago`;
-  return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: SJ_ZONE });
+  const at = Date.parse(iso || "");
+  if (isNaN(at)) return "";
+  const minutes = Math.floor((Date.now() - at) / 60000), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (hours < 24) return `${hours}h ago`;
+  if (days < 7) return `${days}d ago`;
+  return new Date(at).toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: SJ_ZONE});
 }
 
 const WRITING_HEAT_MAX_MONTHS = 6;
 const WRITING_HEAT_MIN_WEEKS = 4;
 const WRITING_HEAT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WRITING_HEAT_ROWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const writingHeatKey = d => { const p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
+const writingHeatKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const writingHeatFromKey = key => { const [y, m, d] = key.split("-").map(Number); return new Date(y, m - 1, d); };
-const writingHeatLevel = n => n <= 0 ? 0 : n === 1 ? 1 : n === 2 ? 2 : n === 3 ? 3 : 4;  // memo-heatmap.tsx:15-21
+const writingHeatLevel = n => n <= 0 ? 0 : [1, 2, 3].includes(n) ? n : 4;
+
 function writingHeatmapData(entries) {
   const counts = new Map();
-  // Instants bucket on their installation day; literal dates stay as written.
-  (entries || []).forEach(m => { const raw = String(m.date || ""), k = raw.length > 10 ? sjDate(raw) : raw; if (k) counts.set(k, (counts.get(k) || 0) + 1); });
-  const today = writingHeatFromKey(sjToday());
-  const todayKey = writingHeatKey(today);
-  let earliest = todayKey;
-  for (const k of counts.keys()) if (k < earliest) earliest = k;
-  const cap = new Date(today); cap.setMonth(cap.getMonth() - WRITING_HEAT_MAX_MONTHS);
-  const capKey = writingHeatKey(cap);
-  let startKey = earliest > capKey ? earliest : capKey;
-  const minStart = new Date(today); minStart.setDate(minStart.getDate() - WRITING_HEAT_MIN_WEEKS * 7);
-  const minStartKey = writingHeatKey(minStart);
-  if (startKey > minStartKey) startKey = minStartKey;
-  // snap to the start week's Sunday; end on this week's Saturday
-  const cursor = writingHeatFromKey(startKey); cursor.setDate(cursor.getDate() - cursor.getDay());
-  const end = writingHeatFromKey(todayKey); end.setDate(end.getDate() + (6 - end.getDay()));
-  const weeks = Math.max(1, Math.round((end.getTime() - cursor.getTime()) / T_DAY + 1) / 7);
-  const columns = [];
-  for (let w = 0; w < weeks; w++) {
-    const col = [];
-    for (let d = 0; d < 7; d++) {
-      const key = writingHeatKey(cursor);
-      col.push({ key, count: counts.get(key) || 0, future: key > todayKey || key < startKey, month: cursor.getMonth() });
-      cursor.setDate(cursor.getDate() + 1);
-    }
-    columns.push(col);
-  }
-  // month label on the first column of each new month; a span under 3 columns gets evicted by the
-  // next label so a partial first month doesn't glue its label to its neighbour's (memo-heatmap.tsx:86-100)
-  const monthLabels = columns.map(() => "");
-  let lastMonth = -1, lastAt = -10;
-  columns.forEach((col, i) => {
-    const mo = col[0].month;
-    if (mo === lastMonth) return;
-    lastMonth = mo;
-    if (lastAt >= 0 && i - lastAt < 3) monthLabels[lastAt] = "";
-    monthLabels[i] = WRITING_HEAT_MONTHS[mo];
-    lastAt = i;
+  (entries || []).forEach(entry => {
+    const raw = String(entry.date || ""), key = raw.length > 10 ? sjDate(raw) : raw;
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
   });
-  return { columns, monthLabels };
+  const today = writingHeatFromKey(sjToday()), todayKey = writingHeatKey(today);
+  const cap = new Date(today), least = new Date(today);
+  cap.setMonth(cap.getMonth() - WRITING_HEAT_MAX_MONTHS);
+  least.setDate(least.getDate() - WRITING_HEAT_MIN_WEEKS * 7);
+  const capKey = writingHeatKey(cap), leastKey = writingHeatKey(least);
+  let start = [...counts.keys()].reduce((a, b) => b < a ? b : a, todayKey);
+  if (start < capKey) start = capKey;
+  if (start > leastKey) start = leastKey;
+  // Whole weeks: from the start week's Sunday through this week's Saturday.
+  const day = writingHeatFromKey(start), end = writingHeatFromKey(todayKey);
+  day.setDate(day.getDate() - day.getDay());
+  end.setDate(end.getDate() + 6 - end.getDay());
+  const weeks = Math.max(1, Math.round((end.getTime() - day.getTime()) / T_DAY + 1) / 7);
+  const columns = [];
+  for (let week = 0; week < weeks; week++) {
+    const column = [];
+    for (let i = 0; i < 7; i++, day.setDate(day.getDate() + 1)) {
+      const key = writingHeatKey(day);
+      column.push({key, count: counts.get(key) || 0, future: key > todayKey || key < start, month: day.getMonth()});
+    }
+    columns.push(column);
+  }
+  const monthLabels = columns.map(() => "");
+  let month = -1, labelled = -10;
+  columns.forEach(([first], week) => {
+    if (first.month === month) return;
+    month = first.month;
+    // A label less than 3 columns before the next one is dropped so they do not collide.
+    if (labelled >= 0 && week - labelled < 3) monthLabels[labelled] = "";
+    monthLabels[week] = WRITING_HEAT_MONTHS[month];
+    labelled = week;
+  });
+  return {columns, monthLabels};
 }
 function writingHeatmapHtml(entries) {
-  const { columns, monthLabels } = writingHeatmapData(entries);
-  const monthRow = monthLabels.map(l => `<div class="jrhmonth">${l ? `<span>${esc(l)}</span>` : ""}</div>`).join("");
-  const rowLabels = WRITING_HEAT_ROWS.map(l => `<div class="jrhrow-lbl">${l}</div>`).join("");
-  const cols = columns.map(col => `<div class="jrhcol">${col.map(cell => {
-    if (cell.future) return `<div class="jrhcell jrhcell-blank"></div>`;
-    const d = writingHeatFromKey(cell.key);
-    const label = `${WRITING_HEAT_MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
-    const title = `${cell.count} ${cell.count === 1 ? "entry" : "entries"} · ${label}`;
-    return `<button type="button" class="jrhcell jrhl${writingHeatLevel(cell.count)}" data-key="${esc(cell.key)}" data-tip="${esc(title)}"></button>`;
-  }).join("")}</div>`).join("");
+  const {columns, monthLabels} = writingHeatmapData(entries);
+  const monthRow = monthLabels.map(label => `<div class="jrhmonth">${label ? `<span>${esc(label)}</span>` : ""}</div>`).join("");
+  const rowLabels = WRITING_HEAT_ROWS.map(label => `<div class="jrhrow-lbl">${label}</div>`).join("");
+  const cellHtml = ({future, key, count}) => {
+    if (future) return `<div class="jrhcell jrhcell-blank"></div>`;
+    const date = writingHeatFromKey(key);
+    const title = `${count} ${count === 1 ? "entry" : "entries"} · ${WRITING_HEAT_MONTHS[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
+    return `<button type="button" class="jrhcell jrhl${writingHeatLevel(count)}" data-key="${esc(key)}" data-tip="${esc(title)}"></button>`;
+  };
+  const cols = columns.map(column => `<div class="jrhcol">${column.map(cellHtml).join("")}</div>`).join("");
   return `<div class="jrheat">
     <div class="jreyebrow">Activity</div>
     <div class="jrhwrap">
@@ -138,7 +128,10 @@ function writingHeatmapHtml(entries) {
   </div>`;
 }
 
-// One compact card layout for Notes and People.
-function writingCard({id, title, updated, detail = '', icon = '', role, org, summary}) {
-  return `<button class="jrcard${role !== undefined || org !== undefined ? ' person-card' : ''}" type="button" data-id="${esc(id)}"><div class="jrcrow1"><span class="jrctitle">${esc(title || 'Untitled')}</span>${icon}</div>${summary ? `<p class="jrcsummary">${esc(summary)}</p>` : ''}${role !== undefined || org !== undefined ? `<div class="person-role" title="${esc(role || '')}">${esc(role || '')}</div><div class="person-org" title="${esc(org || '')}">${esc(org || '')}</div>` : ''}<div class="jrcfoot"><span>${updated ? esc(relativeTime(updated)) : ''}</span><span>${esc(detail)}</span></div></button>`;
+function writingCard({id, title, updated, detail = "", icon = "", role, org, summary}) {
+  const person = role !== undefined || org !== undefined;
+  const line = (name, value) => `<div class="person-${name}" title="${esc(value || "")}">${esc(value || "")}</div>`;
+  return `<button class="jrcard${person ? " person-card" : ""}" type="button" data-id="${esc(id)}"><div class="jrcrow1"><span class="jrctitle">${esc(title || "Untitled")}</span>${icon}</div>`
+    + `${summary ? `<p class="jrcsummary">${esc(summary)}</p>` : ""}${person ? line("role", role) + line("org", org) : ""}`
+    + `<div class="jrcfoot"><span>${updated ? esc(relativeTime(updated)) : ""}</span><span>${esc(detail)}</span></div></button>`;
 }

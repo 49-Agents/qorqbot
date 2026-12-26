@@ -10,7 +10,7 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import qorqbot_guide
-from qorqut.browser import agent_browsers, live, operations, setup, sign_in
+from qorqut.browser import agent_browsers, control, live, operations, setup, sign_in
 from qorqut.browser.agent_browsers import SHARED_ID
 from qorqut_system import private_files
 
@@ -48,7 +48,7 @@ class LiveViewSignInTest(unittest.TestCase):
             directory = agent_browsers.agent_state(self.paths, name)
             directory.mkdir(parents=True)
             private_file(directory / "meta.json", {"mode": "managed", "managed": {"port": port}})
-        agents = [{"agent_id": agent, "name": name, "role": "global-worker"} for agent, name in NAMES.items()]
+        agents = [{"agent_id": agent, "name": name, "role": "session"} for agent, name in NAMES.items()]
         self.opened, self.ready = [], {"state": "ready"}
         def open_tab(port, url):
             self.opened.append((port, url))
@@ -61,7 +61,7 @@ class LiveViewSignInTest(unittest.TestCase):
                 mock.patch.object(agent_browsers, "supervisor_state", lambda *_args: self.ready),
                 # The tab is the only thing done to the browser: no window, no page command, no other DevTools call.
                 mock.patch.object(sign_in, "_cdp", side_effect=AssertionError("a page was driven")),
-                mock.patch.object(sign_in, "_get_json", side_effect=AssertionError("a browser was asked"))):
+                mock.patch.object(control, "devtools_json", side_effect=AssertionError("a browser was asked"))):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -77,7 +77,7 @@ class LiveViewSignInTest(unittest.TestCase):
         self.assertEqual(self.opened, [(PORTS[SHARED_ID], "https://slack.com")])
         self.assertEqual({key: reply[key] for key in ("opened", "where", "agent")}, {"opened": "slack.com", "where": "live_view", "agent": "Ordubashy"})
         self.assertEqual(set(reply), {"opened", "where", "agent", "next"})
-        for words in ("Ordubashy's Browser tab", "is open in the Shared browser.", "slack.com", "wait until they say so", "password or code"):
+        for words in ("Ordubashy's Browser view", "slack.com", "wait until they say so", "password or code"):
             self.assertIn(words, reply["next"])
 
     def test_the_site_is_recorded_for_the_shared_browser_and_nowhere_else(self):
@@ -96,7 +96,7 @@ class LiveViewSignInTest(unittest.TestCase):
                 with self.subTest(caller=caller):
                     reply = sign_in.open_in_live_view(self.runtime, caller, "slack.com", "https://slack.com")
                     self.assertEqual(reply["agent"], name)
-                    self.assertIn(f"{name}'s Browser tab", reply["next"])
+                    self.assertIn(f"{name}'s Browser view", reply["next"])
         self.assertEqual(shared_port.call_args_list, [mock.call(self.runtime)] * 3)
         self.assertEqual(self.opened, [(PORTS[SHARED_ID], "https://slack.com")] * 3)
 
@@ -117,9 +117,9 @@ class LiveViewSignInTest(unittest.TestCase):
         for words in ("signoffs_input_create", "browser_action", "selection_mode none", "tab set to this reference's id",
                       "source naming the Task that waits", "answers Done", "check that the account is signed in", "password or code"):
             self.assertIn(words, flat)
-        self.assertNotIn("Browser tab in the dashboard", flat)
+        self.assertNotIn("Browser view in the dashboard", flat)
 
-    def test_a_tab_that_cannot_be_named_keeps_the_reply_as_it_was(self):
+    def test_an_unnamed_tab_points_the_owner_to_the_browser_view(self):
         caller = "4f6c1a2e-8d35-4b97-a1c0-2e9d7f3b5a64"
         # The caller is not one of the browser's agents, so the tab is not one of its tabs; and a tab id Chrome never gives.
         for agents, tab in (([], TAB), ([{"agent_id": caller, "name": "Ordubashy", "role": "ordubashy"}], "not-a-tab")):
@@ -128,7 +128,7 @@ class LiveViewSignInTest(unittest.TestCase):
                     mock.patch.object(live, "tabs", side_effect=AssertionError("the tab was looked up")):
                 reply = sign_in.open_in_live_view(self.runtime, caller, "slack.com", "https://slack.com")
             self.assertEqual(set(reply), {"opened", "where", "agent", "next"})
-            self.assertIn("Browser tab in the dashboard", reply["next"])
+            self.assertIn("Browser view in the dashboard", reply["next"])
 
     def test_the_browser_is_neither_stopped_nor_paused(self):
         self.open()
@@ -213,19 +213,19 @@ class InstructionTextTest(unittest.TestCase):
         onboarding = defaults.joinpath("agentic-management/instructions/onboarding-connect-tools.md").read_text()
         return {"tool description": description, "managed browser skill": skill, "connect-tools step": onboarding}
 
-    def test_each_names_the_browser_tab_and_none_still_mentions_a_window_or_the_old_error(self):
+    def test_each_names_the_browser_view_and_preserves_credential_fallback(self):
         for name, text in self.texts().items():
             with self.subTest(name):
-                flat = " ".join(text.split())
+                flat = " ".join(text.replace("**", "").split())
                 self.assertNotIn("Chrome window", flat)
                 self.assertNotIn("no screen", flat)
-                self.assertIn("Browser tab", flat)
+                self.assertIn("Browser view", flat)
                 self.assertNotIn("browser_no_screen", flat)
                 self.assertIn("password or code", flat)               # still the fallback, and only that
 
     def test_the_guide_for_the_owner_says_the_owner_signs_in_in_the_browser_tab(self):
         flat = " ".join(qorqbot_guide.SKILL.split())
-        self.assertIn("The owner signs in there themselves through that agent's **Browser** tab", flat)
+        self.assertIn("The owner signs in through the Shared browser in the **Browser** view", flat)
         self.assertNotIn("Ordubashy signs in on the site's own page", flat)
 
 
@@ -251,7 +251,7 @@ class DevToolsTest(unittest.TestCase):
     def call(self, replies, function, *args):
         socket = self.Socket(replies)
         version = {"webSocketDebuggerUrl": "ws://127.0.0.1:41000/devtools/browser/x"}
-        with mock.patch.object(sign_in, "_get_json", return_value=version) as asked, \
+        with mock.patch.object(control, "devtools_json", return_value=version) as asked, \
                 mock.patch("websockets.sync.client.connect", return_value=socket) as connect:
             result = function(41000, *args)
         asked.assert_called_once_with(41000, "/json/version")

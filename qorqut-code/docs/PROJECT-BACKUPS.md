@@ -31,7 +31,7 @@ returning `application/gzip`. Then, for the project:
 2. Create a Routine: program `backups.pull`, arguments
    `{"endpoint_env": "APP_BACKUP_URL", "token_env": "APP_BACKUP_TOKEN", "keep": 60}`
    (`keep` 1–365, default 30), a cron schedule and timezone. Create it paused,
-   run it once with `routines_run`, check the job and the kept file, then resume.
+   run it once with `schedules_run_now`, check the job and the kept file, then resume (`schedules_pause`).
 
 To restore, `gunzip` a copy and put it back where the product expects its
 database, with the product stopped. Restoring is a manual, reviewed action.

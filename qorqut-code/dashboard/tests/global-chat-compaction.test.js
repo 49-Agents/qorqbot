@@ -41,17 +41,18 @@ function chat(network) {
   const api = async url => { calls.urls.push(url); return {data: await network(url)}; };
   const make = new Function('api', 'view', 'calls', 'agentGlyph', 'GLOBAL_CHAT_ACCEPTED', 'GLOBAL_CHAT_OPENING', 'GLOBAL_CHAT_HIDDEN', `
     ${moduleSource}
-    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null;
+    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null, watcherView = false, turnOnBar = null;
     // Testing mode on: the inbox nudge markers below are drawn (they are hidden otherwise).
     const testingModeEnabled = () => true;
-    let session = null, conversation = null, inputs = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
+    let session = null, conversation = null, inputs = [], held = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
     let stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;
     const live = () => alive, bindComposer = () => {}, saveDraft = () => {}, connect = () => {}, retry = () => {}, paintSession = () => {};
-    const showBanner = text => calls.banners.push(text);
+    let bannerText = '';
+    const showBanner = text => { bannerText = text; calls.banners.push(text); };
     const paint = (patch = {}, scroll) => { if (patch.entries) calls.paints.push({rows: patch.entries, scroll, busy: olderBusy}); };
     ${mountSource}
-    return {load, loadOlder, trimLoaded, queueTrim, invalidatePage, renderedBoundary, acceptedBubbles, openingBubble, newestPosition, olderAbove, earlier, entries,
-      rows: () => orderedEntries(loadedParts()), keys: () => orderedEntries(loadedParts()).map(row => row.key), olderCursor: () => older, lastRead: () => lastRead,
+    return {showBanner, load, loadOlder, trimLoaded, queueTrim, invalidatePage, renderedBoundary, acceptedBubbles, openingBubble, newestPosition, olderAbove, earlier, entries,
+      rows: () => orderedEntries(loadedParts()), keys: () => orderedEntries(loadedParts()).map(row => row.key), heldRows: () => held, olderCursor: () => older, lastRead: () => lastRead,
       restore() { generation++; loading = false; again = false; }, leave() { alive = false; }};`);
   const accepted = new Map(), opening = new Map();
   return {...make(api, view, calls, () => '<svg></svg>', accepted, opening, new Set()), calls, view, accepted, opening};
@@ -90,6 +91,18 @@ test('Chat opened on a continued conversation brings in the one before by itself
   assert.equal(marker.timestamp, AT_C);
   assert.deepEqual(marker.notice, {label: 'Context compacted', verified: true, inputType: 'context_compacted', markerOnly: true});
   assert.deepEqual(marker.typedReferences, []);
+});
+
+test('a clear continuation gets a Conversation cleared marker; context, owner and missing reasons stay Context compacted', async () => {
+  for (const [reason, label, inputType] of [['clear', 'Conversation cleared', 'conversation_cleared'],
+    ['context', 'Context compacted', 'context_compacted'], ['owner', 'Context compacted', 'context_compacted'],
+    [undefined, 'Context compacted', 'context_compacted']]) {
+    const continues = {...C.continues, ...(reason ? {reason} : {})};
+    const c = chain({current: () => ({conversation: {...C, continues}, entries: [entry('c1', 10)], older: null})});
+    await c.load();
+    const marker = c.rows()[0];
+    assert.deepEqual(marker.notice, {label, verified: true, inputType, markerOnly: true}, String(reason));
+  }
 });
 
 test('no marker while the conversation still has an older page, and none for a conversation that continues nothing', async () => {
@@ -168,13 +181,19 @@ test('the marker breaks a run of activity like any other row', async () => {
 });
 
 test('a live update keeps the loaded earlier conversations', async () => {
-  let current = {conversation: C, entries: [entry('c1', 10, 'user'), entry('c2', 20)], older: null};
+  const waiting = {id: 'held-1', kind: 'held', sequence: 3, origin: 'owner', input_type: 'chat', state: 'held', body: 'hold this', idempotency_key: 'held-key'};
+  let current = {conversation: C, entries: [entry('c1', 10, 'user'), entry('c2', 20)], older: null, held: [waiting]};
   const c = chain({current: () => current});
   await c.load(); await flush();
+  assert.deepEqual(c.heldRows(), [waiting]);
+  c.invalidatePage();
+  await c.load(true); await flush();
+  assert.deepEqual(c.heldRows(), [waiting], 'a fresh state read restores the held bubble after page invalidation');
   await c.loadOlder();
   const read = c.calls.urls.length;
-  current = {conversation: {...C}, entries: [entry('c2', 20), entry('c3', 30)], older: 20};
+  current = {conversation: {...C}, entries: [entry('c2', 20), entry('c3', 30)], older: 20, held: [waiting]};
   await c.load(); await flush();
+  assert.deepEqual(c.heldRows(), [waiting], 'a live state update keeps the held bubble');
   assert.deepEqual(c.keys(), [MARK_B, 'b1', 'b2', 'b3', 'b4', MARK_C, 'c1', 'c2', 'c3']);
   assert.equal(c.calls.paints.at(-1).scroll, 'auto');
   assert.equal(c.earlier.length, 1);
@@ -298,12 +317,25 @@ test('an answer for another conversation, or one that arrives after the page cha
   }
 });
 
+test('the load failure banner goes once the retry succeeds, and another banner stays', async () => {
+  let offline = false;
+  const c = chat(() => { if (offline) throw new Error('offline'); return {conversation: A, entries: [entry('a1', 10)], older: null, session: null, inputs: [], cursor: 1}; });
+  await c.load(); await flush();
+  offline = true; await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
+  offline = false; await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), '');
+  c.showBanner("Couldn't confirm that your message arrived.");
+  await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), "Couldn't confirm that your message arrived.");
+});
+
 test('a failed read of the earlier conversation shows the usual banner and leaves the button for another try', async () => {
   const c = chat(url => { if (url.includes('conversation=')) throw new Error('offline'); return {conversation: C, entries: [entry('c1', 10)], older: null, session: null, inputs: [], cursor: 1}; });
   await c.load(); await flush();
-  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
   await c.loadOlder();
-  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
   assert.deepEqual(c.keys(), [MARK_C, 'c1']);
   assert.equal(c.olderAbove(), true);
 });

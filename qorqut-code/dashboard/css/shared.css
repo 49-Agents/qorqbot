@@ -1,0 +1,46 @@
+/* Pieces every screen shares, so the same job looks the same everywhere. A screen's own file keeps its layout only.
+   Buttons are in app.css: .btn-main (filled, the one main action of a screen), .btn-line (outlined), a plain <button> (quiet),
+   each with .btn-sm for the small height. */
+
+/* Which view: a small segment. <div class="seg" role="group"> with buttons marked aria-pressed, aria-checked or aria-selected. */
+.seg { display: inline-flex; flex: none; align-items: center; gap: 2px; height: 32px; padding: 2px; box-sizing: border-box;
+  background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--r-sm); }
+.seg button { height: 26px; min-height: 0; padding: 0 10px; border: 0; border-radius: 4px; background: none; color: var(--fg-2);
+  font: 500 var(--text-s)/1 var(--sans); letter-spacing: normal; }
+.seg button:is([aria-pressed="true"],[aria-checked="true"],[aria-selected="true"]) { background: var(--nav-selected); color: var(--fg); }
+
+/* Which filter: a quiet framed button that opens a menu, <button class="picker">Name <svg/></button>; also for a native select. */
+.picker { display: inline-flex; flex: none; align-items: center; justify-content: flex-start; gap: 6px; height: 32px; min-width: 0; max-width: 200px;
+  padding: 0 10px; box-sizing: border-box; background-color: var(--surface); border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  color: var(--fg-2); font: 500 var(--text-s)/1.2 var(--sans); letter-spacing: normal; }
+.picker.open, .picker[aria-expanded="true"] { background-color: var(--hover); color: var(--fg); }
+select.picker { padding-right: 26px; }
+
+/* The result of what the owner just did: one line at the bottom of the pane (js/feedback.js say). */
+.say-region { display: contents; }
+.say { position: fixed; z-index: 1150; transform: translateX(-50%); width: max-content; display: flex; align-items: center; gap: 10px; box-sizing: border-box;
+  padding: 8px 8px 8px 14px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--elevated); color: var(--fg);
+  box-shadow: var(--shadow-float); font: 400 var(--text-m)/1.45 var(--sans); }
+.say[data-kind="error"] { border-color: color-mix(in srgb, var(--danger) 55%, var(--line-2)); }
+.say-text { min-width: 0; overflow-wrap: anywhere; }
+.say .say-close { flex: none; width: 28px; height: 28px; min-height: 0; padding: 0; border-radius: var(--r-sm); color: var(--fg-2); font: 400 17px/1 var(--sans); }
+.copied-tick { display: inline-flex; } .copied-tick svg { width: 14px; height: 14px; }
+
+/* An empty, loading or failed place (js/feedback.js stateBlock). */
+.state-block { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 32px 20px; text-align: center;
+  color: var(--fg-2); font: 400 var(--text-m)/1.5 var(--sans); }
+.state-block p { margin: 0; max-width: 44ch; overflow-wrap: anywhere; }
+
+/* A finger needs 44px: on a touch screen every button, tab, list row and picker gets at least that, whatever size its own file
+   gives it for a pointer. Left out: the cells of dense grids (Journal squares, calendar days and events, table and CRM cells),
+   the Focus strip, which fits its 44px icons to the width, small marks on a picture and the Work rows' status
+   circles, whose touch area grows without the mark, and the Sessions strip, whose rows set their own height. */
+@media (pointer: coarse) {
+  :is(button, .btn, .btn-main, .btn-line, [role="tab"], select, .cmenu .ci, .trow, [role="menuitem"], [role="menuitemradio"], [role="option"]):not(
+    .jrhcell, .calendar-event, .calendar-monthday, .crm-grid *, .data-grid *, .attention-queue *, .uprm, .wfpanel-head, .wfpanel-session-title, :where(.agwork-body .ball)) { min-height: 44px !important; }
+  :is(button, .btn, .btn-main, .btn-line, [role="tab"]):not(
+    .jrhcell, .calendar-event, .calendar-monthday, .crm-grid *, .data-grid *, .attention-queue *, .uprm, .wfpanel-head, .wfpanel-session-title, :where(.agwork-body .ball)) { min-width: 44px !important; }
+  .seg, .picker { height: auto; }
+  .uprm::after { content: ""; position: absolute; inset: -12px; }
+  input:not([type="checkbox"], [type="radio"]), textarea, select { font-size: 16px; }
+}

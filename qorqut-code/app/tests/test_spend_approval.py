@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, ref, schema
 from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, PolicyDecision, new_id, plain
@@ -45,7 +46,7 @@ class HostRules(Policy):
         return context
 
     def resolve(self, ctx, descriptor, targets, uow):
-        role, defaults, overrides = self.agents.get(ctx.principal_id, ("global-worker", {}, {}))
+        role, defaults, overrides = self.agents.get(ctx.principal_id, ("learning-applier", {}, {}))
         decision = resolve_operation_policy(descriptor.name, defaults, overrides,
                                             self.runtime.application.registry, role_id=role, scope="global")
         return PolicyDecision(decision.mode, decision.provenance, {
@@ -72,7 +73,7 @@ class SpendApprovalCase(unittest.TestCase):
             global_capability="read_global_context", exposure=frozenset({"mcp"}),
             resolve_namespace=lambda ctx, args: "global", description="A paid lookup",
             prepare=self.prepare, apply=self.apply))
-        self.worker = self.rules.add(self.runtime.worker, role="global-worker", defaults={TOOL: "allow"})
+        self.worker = self.rules.add(self.runtime.worker, role="learning-applier", defaults={TOOL: "allow"})
         self.coordinator = self.rules.add(self.runtime.coordinator, role="ordubashy", defaults={TOOL: "allow"})
 
     # -- the test tool standing for an extension's paid lookup --
@@ -159,13 +160,13 @@ class SpendApprovalCase(unittest.TestCase):
     # -- F.5: no allow override or role default removes the Signoff --
 
     def test_an_allow_override_never_removes_the_owners_approval(self):
-        self.rules.add(self.worker, role="global-worker", defaults={TOOL: "allow"},
+        self.rules.add(self.worker, role="learning-applier", defaults={TOOL: "allow"},
                        overrides={spend_approval.OPERATION: "allow"})
         self.held()
         self.assertEqual(self.ran, [])
 
     def test_an_allow_role_default_never_removes_the_owners_approval(self):
-        self.rules.add(self.worker, role="global-worker",
+        self.rules.add(self.worker, role="learning-applier",
                        defaults={TOOL: "allow", spend_approval.OPERATION: "allow"})
         self.held()
         self.assertEqual(self.ran, [])
@@ -173,7 +174,7 @@ class SpendApprovalCase(unittest.TestCase):
     # -- F.6: a denied approval refuses the call --
 
     def test_a_denied_spend_approval_refuses_the_call(self):
-        self.rules.add(self.worker, role="global-worker", defaults={TOOL: "allow"},
+        self.rules.add(self.worker, role="learning-applier", defaults={TOOL: "allow"},
                        overrides={spend_approval.OPERATION: "deny"})
         result = self.call(most_usd=1.01)
         self.assertEqual(result.status, "error")
@@ -191,7 +192,7 @@ class SpendApprovalCase(unittest.TestCase):
     # -- F.8: no agent sees it; a direct call is refused --
 
     def test_no_agent_sees_the_approval_operation_and_a_direct_call_is_refused(self):
-        for role in ("global-worker", "ordubashy", "learning-applier"):
+        for role in ("session", "ordubashy", "learning-applier"):
             self.assertNotIn(spend_approval.OPERATION, self.offered(role), role)
         descriptor = self.runtime.application.registry.get(spend_approval.OPERATION)
         self.assertFalse(RegisteredAgentCaller.exposes(descriptor))

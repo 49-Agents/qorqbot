@@ -51,6 +51,10 @@
     },
     {
       "source": "host",
+      "path": "app/qorqut/agentic/assets/session-report.md"
+    },
+    {
+      "source": "host",
       "path": "app/qorqut/agentic/assets/code-root.md"
     },
     {
@@ -152,6 +156,10 @@
     },
     {
       "source": "host",
+      "path": "app/qorqut/agentic/assets/working-rules.md"
+    },
+    {
+      "source": "host",
       "path": "app/qorqut/agentic/assets/scope.md"
     },
     {
@@ -204,7 +212,8 @@
     },
     {
       "source": "host",
-      "path": "app/qorqut/agentic/assets/viewbox-guidance.md"
+      "path": "app/qorqut/agentic/assets/viewbox-guidance.md",
+      "retired": true
     },
     {
       "source": "host",
@@ -221,7 +230,8 @@
     },
     {
       "source": "host",
-      "path": "app/qorqut/agents/skills/role/SKILL.md"
+      "path": "app/qorqut/agents/skills/role/SKILL.md",
+      "retired": true
     },
     {
       "source": "host",
@@ -237,23 +247,28 @@
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/config.schema.json"
+      "path": "app/plugins/agent-terminal-control/config.schema.json",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/plugin.yaml"
+      "path": "app/plugins/agent-terminal-control/plugin.yaml",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/rules.yaml"
+      "path": "app/plugins/agent-terminal-control/rules.yaml",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/skills/agent-terminal-control/SKILL.md"
+      "path": "app/plugins/agent-terminal-control/skills/agent-terminal-control/SKILL.md",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/tools.yaml"
+      "path": "app/plugins/agent-terminal-control/tools.yaml",
+      "retired": true
     },
     {
       "source": "host",
@@ -285,19 +300,27 @@
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/BRIEF-SECTION.md"
+      "path": "qorqut_telegram/guidance.md"
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/CONNECTOR.md"
+      "path": "qorqut_telegram/optional/roles/BRIEF-SECTION.md",
+      "retired": true
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/skills/telegram-owner-communication/SKILL.md"
+      "path": "qorqut_telegram/optional/roles/CONNECTOR.md",
+      "retired": true
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/resources/telegram-replies.md"
+      "path": "qorqut_telegram/optional/roles/skills/telegram-owner-communication/SKILL.md",
+      "retired": true
+    },
+    {
+      "source": "telegram",
+      "path": "qorqut_telegram/resources/telegram-replies.md",
+      "retired": true
     },
     {
       "source": "whatsapp",

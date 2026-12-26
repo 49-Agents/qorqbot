@@ -3,21 +3,21 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 
 def invoke(url, project, operation, arguments):
     base = url.rstrip('/')
-    parsed = urlsplit(base)
-    if parsed.scheme not in {'http', 'https'} or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
+    parts = urlsplit(base)
+    if parts.scheme not in {'http', 'https'} or not parts.netloc or parts.path or parts.query or parts.fragment or parts.username:
         raise ValueError('URL must be a service origin, such as http://127.0.0.1:1049')
     path = '/api/project/' + quote(project, safe='') if project else '/api/root'
-    request = Request(base + path + '/operations/' + operation, data=json.dumps(arguments).encode(),
-        headers={'Content-Type': 'application/json', 'Origin': base}, method='POST')
-    with urlopen(request, timeout=30) as result:
-        return json.load(result)
+    request = Request(f'{base}{path}/operations/{operation}', data=json.dumps(arguments).encode(),
+                      headers={'Content-Type': 'application/json', 'Origin': base}, method='POST')
+    with urlopen(request, timeout=30) as response:
+        return json.load(response)
 
 
 def main(argv=None):
@@ -27,8 +27,7 @@ def main(argv=None):
     scope.add_argument('--project', help='Project slug')
     scope.add_argument('--global', dest='global_scope', action='store_true')
     commands = parser.add_subparsers(dest='command', required=True)
-    recipients = commands.add_parser('recipients')
-    recipients.add_argument('--role-id')
+    commands.add_parser('recipients').add_argument('--role-id')
     send = commands.add_parser('send')
     send.add_argument('--to', dest='to_agent_id')
     send.add_argument('--reply-to')
@@ -40,31 +39,32 @@ def main(argv=None):
     history.add_argument('--after', type=int, default=0)
     history.add_argument('--limit', type=int, default=20)
     args = parser.parse_args(argv)
-    body = {}
+
+    def given(*names):
+        return {name: getattr(args, name) for name in names if getattr(args, name)}
+
     if args.command == 'send':
         if not args.to_agent_id and not args.reply_to:
             parser.error('send requires --to or --reply-to')
-        body = {'message': sys.stdin.read(16001) if args.message_file == '-' else Path(args.message_file).read_text(encoding='utf-8'),
-                'idempotency_key': args.idempotency_key}
-        if args.to_agent_id: body['to_agent_id'] = args.to_agent_id
-        if args.reply_to: body['reply_to'] = args.reply_to
+        message = (sys.stdin.read(16001) if args.message_file == '-'
+                   else Path(args.message_file).read_text(encoding='utf-8'))
         operation = 'agents_message_send'
+        body = {'message': message, 'idempotency_key': args.idempotency_key, **given('to_agent_id', 'reply_to')}
     elif args.command == 'history':
-        body = {'after': args.after, 'limit': args.limit}
-        if args.thread_id: body['thread_id'] = args.thread_id
-        if args.counterpart_id: body['counterpart_id'] = args.counterpart_id
         operation = 'agents_messages_list'
+        body = {'after': args.after, 'limit': args.limit, **given('thread_id', 'counterpart_id')}
     else:
-        body = {}
-        if args.role_id: body['role_id'] = args.role_id
-        operation = 'agents_message_recipients'
+        operation, body = 'agents_message_recipients', given('role_id')
     try:
         result = invoke(args.url, args.project, operation, body)
     except HTTPError as error:
-        try: result = json.load(error)
-        except ValueError: result = {'status': 'error', 'error': {'message': 'HTTP request failed', 'status': error.code}}
-    except (URLError, ValueError, TimeoutError, OSError):
-        print(json.dumps({'status': 'error', 'error': {'message': 'Service request failed; use the same idempotency key when retrying'}}))
+        try:
+            result = json.load(error)
+        except ValueError:
+            result = {'status': 'error', 'error': {'message': 'HTTP request failed', 'status': error.code}}
+    except (ValueError, OSError):  # includes URLError and TimeoutError
+        print(json.dumps({'status': 'error', 'error': {
+            'message': 'Service request failed; use the same idempotency key when retrying'}}))
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get('status') == 'ok' else 1

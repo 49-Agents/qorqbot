@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 from qorqut_operations.storage.database import unit_memo
@@ -15,7 +16,7 @@ from qorqut.domains.settings_tools import SettingsTools
 
 from private_thread_runtime import build_runtime
 
-COUNTED = ("ensure_writes_open", "current_context", "_scope_plan", "_decisions", "check_targets")
+COUNTED = ("ensure_writes_open", "current_context", "_check_scope", "_decisions", "check_targets")
 
 
 class Units:

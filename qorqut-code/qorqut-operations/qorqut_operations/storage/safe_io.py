@@ -1,16 +1,11 @@
-"""Host file effects anchored to directory descriptors, without symlink traversal.
-
-Project processes can rename their writable directories concurrently. A path
-check followed by ordinary path I/O cannot enforce a host filesystem boundary.
-Walk every component without following a link and keep the parent descriptor through the
-effect, including temporary-file creation, rename, cleanup and directory fsync.
-"""
+"""Other processes may rename folders at any time, so no path is checked and then used: every component is opened without
+following a link, and the parent stays open through the effect."""
 
 from contextlib import contextmanager
 import errno
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import stat
 
@@ -18,32 +13,16 @@ from qorqut_operations.errors import DomainError
 from qorqut_system import private_files
 
 _ANY = object()
-# New atomic replacements use Qorqut names. Recovery must also exclude interrupted
-# replacements left by the previous on-disk contract.
-TEMPORARY_PREFIX = ".qorqut-"
-TEMPORARY_PREFIXES = (TEMPORARY_PREFIX, ".bazarlyk-")
-
-
-def _anchor(path):
-    """The absolute path's own anchor: the drive on Windows, "/" on Unix."""
-    path = Path(path).absolute()
-    if ".." in path.parts or "\0" in str(path):
-        raise DomainError("forbidden", "File path contains an invalid directory component")
-    return path.anchor
-
-
-def _parts(path):
-    path = Path(path).absolute()
-    if ".." in path.parts or "\0" in str(path):
-        raise DomainError("forbidden", "File path contains an invalid directory component")
-    return path.parts[1:]
+# An earlier release may have left files with the second prefix behind.
+TEMPORARY_PREFIXES = (".qorqut-", ".bazarlyk-")
 
 
 @contextmanager
-def directory(path, *, create=False):
-    descriptor = private_files.open_folder(_anchor(path))
+def walk(path, *, create=False, durable=False, what="Directory"):
+    """An open directory, by its absolute path; ``durable`` syncs each folder in which a component is created."""
+    descriptor = private_files.open_folder(path.anchor)
     try:
-        for component in _parts(path):
+        for component in path.parts[1:]:
             try:
                 child = private_files.open_child_folder(descriptor, component)
             except FileNotFoundError:
@@ -53,25 +32,52 @@ def directory(path, *, create=False):
                     private_files.make_folder(descriptor, component)
                 except FileExistsError:
                     pass
+                if durable:
+                    private_files.sync_folder(descriptor)
                 child = private_files.open_child_folder(descriptor, component)
             descriptor.close()
             descriptor = child
         yield descriptor
     except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise DomainError("forbidden", "File path crosses a symbolic link or non-directory") from None
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise DomainError("forbidden", f"{what} path crosses a symbolic link or non-directory") from None
         raise
     finally:
         descriptor.close()
 
 
+def _checked(path):
+    path = Path(path).absolute()
+    if ".." in path.parts or "\0" in str(path):
+        raise DomainError("forbidden", "File path contains an invalid directory component")
+    return path
+
+
+def directory(path, *, create=False):
+    return walk(_checked(path), create=create, what="File")
+
+
 @contextmanager
 def parent(path, *, create=False):
-    path = Path(path).absolute()
-    if not _parts(path):
+    path = _checked(path)
+    if path == path.parent:
         raise DomainError("forbidden", "An ordinary file path is required")
     with directory(path.parent, create=create) as descriptor:
         yield descriptor, path.name
+
+
+def below(root, relative_path, what):
+    """The path of a registered ``what`` ("file" or "directory") under an existing ``root``."""
+    relative = PurePosixPath(relative_path)
+    if (not relative_path or relative.is_absolute() or ".." in relative.parts or "\0" in relative_path or "\\" in relative_path):
+        raise DomainError("validation_error", f"Invalid registered {what} path")
+    with directory(root):
+        current = Path(root).absolute()
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise DomainError("forbidden", f"Registered {what} path crosses a symbolic link")
+    return current
 
 
 @contextmanager
@@ -91,48 +97,45 @@ def _file(descriptor, name, *, private=False):
         yield stream
 
 
-def _read(descriptor, name, *, limit=None, private=False):
-    with _file(descriptor, name, private=private) as stream:
-        content = stream.read(-1 if limit is None else limit + 1)
-        if limit is not None and len(content) > limit:
-            raise DomainError("invalid_configuration", "Managed file exceeds its size limit")
-        return content
-
-
 def read_bytes(path, *, limit=None, private=False):
-    with parent(path) as (descriptor, name):
-        return _read(descriptor, name, limit=limit, private=private)
+    with parent(path) as (descriptor, name), _file(descriptor, name, private=private) as stream:
+        content = stream.read(-1 if limit is None else limit + 1)
+    if limit is not None and len(content) > limit:
+        raise DomainError("invalid_configuration", "Managed file exceeds its size limit")
+    return content
 
 
-def _existing(descriptor, name):
+def _hash_in(descriptor, name):
     try:
-        return _read(descriptor, name)
+        with _file(descriptor, name) as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
     except FileNotFoundError:
         return None
-
-
-def _hash(content):
-    return None if content is None else hashlib.sha256(content).hexdigest()
 
 
 def file_hash(path):
     try:
         with parent(path) as (descriptor, name):
-            with _file(descriptor, name) as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest()
+            return _hash_in(descriptor, name)
     except FileNotFoundError:
         return None
 
 
+def _expect(expected_hash, found, when):
+    if found != expected_hash:
+        raise DomainError("revision_conflict", f"Managed file changed {when}")
+
+
 def atomic_write(path, content, *, mode=0o600, expected_hash=_ANY, enforce_mode=False):
+    """Whether the file was replaced: one with this content already is not. An ``expected_hash`` of None expects no file."""
     with parent(path, create=True) as (descriptor, name):
-        before = _existing(descriptor, name)
-        if expected_hash is not _ANY and _hash(before) != expected_hash:
-            raise DomainError("revision_conflict", "Managed file changed before replacement")
-        if before == content and (not enforce_mode or
-                private_files.mode_of(private_files.stat_entry(descriptor, name), mask=0o7777) == mode):
+        before = _hash_in(descriptor, name)
+        if expected_hash is not _ANY:
+            _expect(expected_hash, before, "before replacement")
+        if before and before == hashlib.sha256(content).hexdigest() and (
+                not enforce_mode or private_files.mode_of(private_files.stat_entry(descriptor, name), mask=0o7777) == mode):
             return False
-        temporary = TEMPORARY_PREFIX + secrets.token_hex(16)
+        temporary = TEMPORARY_PREFIXES[0] + secrets.token_hex(16)
         file = private_files.create_file(descriptor, temporary, mode=mode)
         try:
             with os.fdopen(file, "wb") as stream:
@@ -140,10 +143,8 @@ def atomic_write(path, content, *, mode=0o600, expected_hash=_ANY, enforce_mode=
                 private_files.set_private(stream.fileno(), mode=mode)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if expected_hash is not _ANY and _hash(_existing(descriptor, name)) != expected_hash:
-                raise DomainError("revision_conflict", "Managed file changed while preparing replacement")
-            # Both names resolve against the same retained directory, even if
-            # its former path has been renamed and replaced with a symlink.
+            if expected_hash is not _ANY:
+                _expect(expected_hash, _hash_in(descriptor, name), "while preparing replacement")
             private_files.rename_entry(descriptor, temporary, name)
             private_files.sync_folder(descriptor)
         finally:
@@ -154,8 +155,8 @@ def atomic_write(path, content, *, mode=0o600, expected_hash=_ANY, enforce_mode=
 def unlink(path, *, expected_hash=_ANY, missing_ok=False):
     try:
         with parent(path) as (descriptor, name):
-            if expected_hash is not _ANY and _hash(_existing(descriptor, name)) != expected_hash:
-                raise DomainError("revision_conflict", "Managed file changed before deletion")
+            if expected_hash is not _ANY:
+                _expect(expected_hash, _hash_in(descriptor, name), "before deletion")
             private_files.remove_entry(descriptor, name)
             private_files.sync_folder(descriptor)
     except FileNotFoundError:
@@ -169,7 +170,6 @@ def mkdir(path):
 
 
 def remove_empty_tree(path):
-    """Remove only empty managed directories; never follow links or delete files."""
     def clear(descriptor):
         for name in private_files.list_entries(descriptor):
             child = private_files.open_child_folder(descriptor, name)

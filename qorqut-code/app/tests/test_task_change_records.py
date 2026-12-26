@@ -9,13 +9,13 @@ from uuid import uuid4
 
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
-from qorqut.transport.mcp_presentation import present
+from qorqut.transport.mcp_presentation import INBOX_ENTRY_TEXT, present
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal
 from qorqut_operations.inbox.service import ENTRY_TEXT, InboxService
 from qorqut_operations.items import ItemContribution, ItemResolver
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks import events
@@ -53,7 +53,7 @@ class TaskChangeRecordTests(unittest.TestCase):
                     active=1, created_at=stamp, updated_at=stamp))
                 uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=identity, principal_id=identity,
                     name=name.lower(), workspace='/tmp/' + name.lower(),
-                    status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                    status='active', profile_json={'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                         'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                     created_at=stamp, updated_at=stamp))
         self.ctx = InvocationContext(Principal(self.owner, 'human'), global_capabilities={'read_global_context'})
@@ -175,7 +175,9 @@ class TaskChangeRecordTests(unittest.TestCase):
         self.assertEqual(entries[1], {'kind': 'note', 'text': long_note.strip()[:ENTRY_TEXT], 'truncated': True, 'by': 'Scout'})
         shown = present('inbox_list', {'status': 'ok', 'data': {'items': [
             {'id': 1, 'source_type': 'tasks', 'source_id': task['id'], 'entries': entries, 'visibility_json': '{}'}]}})
-        self.assertEqual(shown['data']['items'][0]['entries'], entries)
+        # The pending row previews each entry's head; the rest stays on the Task's thread.
+        self.assertEqual(shown['data']['items'][0]['entries'],
+                         [entries[0], {**entries[1], 'text': long_note.strip()[:INBOX_ENTRY_TEXT]}])
 
     def test_holders_view_groups_open_work_by_who_must_act_next(self):
         held = self.create(worker_ids=[self.owner])
@@ -187,7 +189,7 @@ class TaskChangeRecordTests(unittest.TestCase):
                               revision=held['revision']).data['task']
         later = datetime.now(timezone.utc) + timedelta(days=2)
         overview = TaskOverview(NS(clock=lambda: later, project_input=lambda ctx, tasks, uow: tasks),
-                                NS(authorize=lambda *a, **k: None))
+                                NS(authorize=lambda *a, **k: None, registry=NS(get=lambda name: None)))
         ctx = self.worker
         with self.db.read() as uow:
             owner = uow.repository('principals').get(self.owner)

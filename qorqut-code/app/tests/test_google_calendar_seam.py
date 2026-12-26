@@ -13,16 +13,17 @@ import unittest
 
 import httpx
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 from qorqut.calendar.operations import CAPABILITY, CalendarOperations
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import CalendarProvider, Extension, ExtensionSet
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from private_thread_runtime import build_runtime  # noqa: E402
+from private_thread_runtime import build_runtime, report_task  # noqa: E402
 from qorqut_google import store  # noqa: E402
 from qorqut_google.calendar import CALENDAR_SCOPE, Calendar  # noqa: E402
 from test_google_calendar import ADDRESS, CLIENT_ID, GMAIL_SCOPE, OWN_CLIENT, OWN_REFRESH, OWN_SECRET, REFRESH, FakeGoogle, record  # noqa: E402
@@ -49,6 +50,7 @@ class SeamTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.runtime = runtime = build_runtime(self.root)
         self.addCleanup(runtime.database.close)
+        report_task(runtime)
         runtime.registry = runtime.application.registry
         runtime.workspace = self.root / "workspace"
         self.folder = PrivateFolder(self.root / "instance", "google")
@@ -93,6 +95,19 @@ class SeamTests(unittest.TestCase):
         store.save(self.folder, record(scopes=[GMAIL_SCOPE]))
         self.assertEqual(self.listed(), {"calendars": [], "errors": [], "configured": False})
 
+    def test_each_connected_account_has_its_own_calendar_with_its_own_key(self):
+        store.save(self.folder, record())
+        self.google.keys["second-refresh-key"] = "second-client-id"
+        store.save(self.folder, record(email="second@example.com", client_id="second-client-id", refresh_token="second-refresh-key"))
+        second = "google-" + store.account_id("second@example.com")
+        self.assertEqual([row["connection_id"] for row in self.listed()["calendars"]], ["google", second])
+        self.assertEqual([form["refresh_token"] for form in self.google.forms], [REFRESH, "second-refresh-key"])
+        self.assertEqual(self.call("calendar_events_list", {"connection_id": second, "calendar_id": "primary",
+                                                            "start": START, "end": END}).status, "ok")
+        # The first account's name never comes to mean the other one.
+        store.forget(self.folder, ADDRESS)
+        self.assertEqual([row["connection_id"] for row in self.listed()["calendars"]], [second])
+
     def test_an_entry_in_the_file_wins_over_the_connection_of_the_same_name(self):
         store.save(self.folder, record())
         self.write_file({"google": OWN})
@@ -124,7 +139,7 @@ class SeamTests(unittest.TestCase):
     def test_a_write_through_the_connection_goes_out_with_the_shared_key(self):
         store.save(self.folder, record())
         result = self.call("calendar_event_create", {"connection_id": "google", "calendar_id": "primary", "title": "Lunch",
-                                                     "start": START, "end": END})
+                                                     "start": START, "end": END, "task": "report-work"})
         self.assertEqual(result.status, "ok", plain(result.error))
         self.assertEqual(plain(result.data)["event"]["title"], "Lunch")
         self.assertEqual(self.google.forms[-1]["refresh_token"], REFRESH)

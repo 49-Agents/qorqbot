@@ -1,54 +1,48 @@
-"""The installation owner's canonical person node; attributes remain ordinary Context data."""
-from __future__ import annotations
+from .controlled import GRAPH, stage
+from .git_store import CONFIG_PATH, CURRENT_CONFIG
+from .schema import ContextError, encode, ensure
 
-from .schema import ContextError
+_IRREMOVABLE = "The canonical personal context node cannot be removed"
 
 
 def initialize(context):
-    """Called only by fresh initialization, before the installation serves readers.
-
-    Seed through the ordinary event machinery so even the blank person has valid
-    source support and a Global creation scope. No historical profile is inferred.
-    """
-    from . import graph_edits
-    from .git_store import CONFIG_PATH, CURRENT_CONFIG
-    from .schema import encode
-
+    """Seeds a fresh store through an ordinary controlled edit, so that the blank person has source support."""
     snapshot = context.snapshot()
-    if snapshot.personal_context_node is not None or snapshot.nodes or snapshot.events:
-        raise ContextError("Personal context is seeded only during fresh initialization")
+    ensure(snapshot.personal_context_node is None and not snapshot.nodes and not snapshot.events,
+           "Personal context is seeded only during fresh initialization")
     node_id = context._allocate(snapshot.used_ids)
-    event_id = context._allocate(snapshot.used_ids | {node_id})
-    explanation = "Provision the installation owner's blank canonical person node; no personal facts have been supplied."
-    operation = {"op": "put_node", "record": {
-        "id": node_id, "summary": "Installation owner", "attributes": {"basic_entity_type": ["person"]}},
-        "explanation": explanation, "citations": ["self"], "support_after": ["self"]}
-    plan = {"format": graph_edits.FORMAT, "expected_revision": snapshot.revision,
-            "rationale": explanation, "operations": [operation]}
-    context.begin_edit(plan, submitted_by="system:personal-context-initialization", event_id=event_id,
+    event_id = context._allocate({*snapshot.used_ids, node_id})
+    reason = "Provision the installation owner's blank canonical person node; no personal facts have been supplied."
+    operation = {"op": "put_node", "explanation": reason, "citations": ["self"], "support_after": ["self"], "record": {
+        "id": node_id, "summary": "Installation owner", "attributes": {"basic_entity_type": ["person"]}}}
+    context.begin_edit({"format": GRAPH.FORMAT, "expected_revision": snapshot.revision, "rationale": reason,
+                        "operations": [operation]},
+                       submitted_by="system:personal-context-initialization", event_id=event_id,
                        record_context={"scope": {"kind": "global"},
                                        "provenance": {"operation": "personal_context_initialize"}})
-    graph_edits.stage(context, event_id, operation)
+    stage(context, event_id, operation)
     context.stage_handoff_note(event_id, "")
-    context.publish(event_id)
+    base = context.publish(event_id)
     with context._lock():
-        before = context.snapshot().revision
         commit = context.git.commit({CONFIG_PATH: encode({**CURRENT_CONFIG, "personal_context_node": node_id})},
-                                    context.runtime, before, "Identify the canonical personal context node")
-        context.git.publish(commit, before)
-        context.git.checkout(before, commit)
+                                    context.runtime, base, "Identify the canonical personal context node")
+        context.git.publish(commit, base)
+        context.git.checkout(base, commit)
         context._ensure_index(context.snapshot())
 
 
-def touches(node_id, kind, object_id, before, after):
-    """A profile edit includes changes to either end of its relationships."""
-    if node_id is None:
-        return False
+def _ends(edge):
+    return edge["from_id"], edge["to_id"]
+
+
+def _is_person(node):
+    return "person" in node["attributes"].get("basic_entity_type", [])
+
+
+def touches(owner, kind, object_id, before, after):
     if kind == "node":
-        return object_id == node_id
-    return kind == "edge" and any(
-        record and node_id in (record["from_id"], record["to_id"])
-        for record in (before, after))
+        return owner is not None and object_id == owner
+    return kind == "edge" and owner is not None and any(edge and owner in _ends(edge) for edge in (before, after))
 
 
 def edits_profile(snapshot, plan):
@@ -56,22 +50,39 @@ def edits_profile(snapshot, plan):
     for operation in plan["operations"]:
         verb, kind = operation["op"].split("_", 1)
         after = operation.get("record")
-        object_id = after["id"] if after is not None else operation["id"]
-        before = snapshot.records(kind).get(object_id)
-        if touches(snapshot.personal_context_node, kind, object_id, before, after):
-            if kind == "node" and verb == "remove":
-                raise ContextError("The canonical personal context node cannot be removed")
+        object_id = operation["id"] if after is None else after["id"]
+        if touches(snapshot.personal_context_node, kind, object_id, snapshot.records(kind).get(object_id), after):
+            ensure((verb, kind) != ("remove", "node"), _IRREMOVABLE)
             affected = True
     return affected
 
 
-def validate_change(snapshot, kind, object_id, before, after, *, controlled_edit):
-    if not touches(snapshot.personal_context_node, kind, object_id, before, after):
+def _with_a_person(owner, edge, nodes):
+    """An end that is not in ``nodes`` yet is judged at publication."""
+    if edge is None:
+        return True
+    others = [end for end in _ends(edge) if end != owner]
+    return len(others) == 1 and (nodes.get(others[0]) is None or _is_person(nodes[others[0]]))
+
+
+def validate_change(snapshot, kind, object_id, before, after, nodes, *, controlled_edit):
+    """Ordinary filing changes only the owner's relationships with people; ``nodes`` are the nodes as they will be."""
+    owner = snapshot.personal_context_node
+    if not touches(owner, kind, object_id, before, after):
+        if kind == "node" and not controlled_edit and before and after and _is_person(before) != _is_person(after):
+            ensure(all({*_ends(edge)} != {owner, object_id} for edge in snapshot.edges.values()),
+                   "The owner is connected to this record, so only Ordubashy changes whether it is a person: "
+                   "keep that as it is and put the correction in the handoff note")
         return
     if kind == "node":
-        if after is None:
-            raise ContextError("The canonical personal context node cannot be removed")
-        if "person" not in after["attributes"].get("basic_entity_type", []):
-            raise ContextError("The canonical personal context node must remain a person")
-    if not controlled_edit:
-        raise ContextError("Personal context is maintained by Ordubashy through context_edit")
+        ensure(after is not None, _IRREMOVABLE)
+        ensure(_is_person(after), "The canonical personal context node must remain a person")
+    if controlled_edit:
+        return
+    if kind == "node":
+        raise ContextError("Only Ordubashy changes the owner's own record, through context_edit: put what the source "
+                           "says about the owner in the handoff note")
+    ensure(_with_a_person(owner, before, snapshot.nodes) and _with_a_person(owner, after, nodes),
+           "Of the owner's relationships, filing changes only those with another person (a node whose "
+           "basic_entity_type includes person), before and after the change: put any other one in the handoff note "
+           "for Ordubashy")

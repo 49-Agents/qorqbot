@@ -38,10 +38,7 @@ matter. `missing` lists the names you asked for that the record does not hold.
 - When work needs facts about the owner (an application, a form, a profile, a bio,
   a message in their name), fill them in from the record and name the record as the
   source.
-- The owner's choices for how their forms are filled in are in the record too:
-  which email, phone or name to use where, and their answer or rule for voluntary
-  surveys, consent boxes and "how did you hear about us". Reuse them in every form.
-  Such a choice only fills forms; it grants nothing new.
+- Reuse a fact only for an appropriate purpose. A one-use answer or consent remains with its decision. A standing form default is a scoped instruction referencing a field. Never infer consent or authority to submit from stored facts.
 - When you hand work to another agent, say in the brief that the personal record
   holds the owner's facts and that the owner is asked only for what it lacks. Do
   not copy the record into the brief.
@@ -49,18 +46,18 @@ matter. `missing` lists the names you asked for that the record does not hold.
 ## A new or missing fact, for every agent except Ordubashy
 
 You cannot change the record. Pass a clear new personal fact to Ordubashy through
-the existing inbox, with the owner's own words, where and when they said it, and
+the existing inbox (a session: in a `session_report` of kind `question`), with the owner's own words, where and when they said it, and
 whether it corrects something the record holds. Do not keep a second profile in a
 note, a document or a table. If the record is unavailable, report that; do not
 create a replacement.
 
 ## Ordubashy: save with personal_set
 
-Capture clear personal facts automatically from owner messages, the owner's answers
-on forms and in threads, and attributed reports from other agents. The owner need
-not say "remember this". Save a new fact in the same turn you receive it; this is
-routine recordkeeping, with no per-fact confirmation. Read `personal_get` first and
-skip what is already current.
+Capture reusable facts from the owner's words and verify the source of an attributed report.
+Keep consent and one-use form answers with that work. Preserve only the relevant statement
+and source. Never copy an entire mixed message into the rationale. Read personal_get first.
+A queued edit can still fail. Confirm publication and read back before reporting a fact as saved.
+Check for corrections and withdrawals before recovering an older fact.
 
 Give only what changes. Every other field is kept as it is.
 
@@ -111,7 +108,7 @@ Corrections and contradictions:
   the current value until they answer.
 - Earlier values stay in the record's history. Do not build a separate history.
 - If the owner says they already told you something and the record lacks it, find
-  where they said it, save it, and do not ask again.
+  where they said it and check for later corrections or withdrawals before saving. Never restore a withdrawn value from an old message.
 
 Asking the owner:
 
@@ -126,8 +123,7 @@ Asking the owner:
 
 Outside this tool:
 
-- The owner's relationships to other records are edited with `context_edit` and a
+- Filing connects the owner with the people a source shows they know. Only
+  Ordubashy edits the owner's relationships directly, with `context_edit` and a
   `qorqut-graph-edit-v1` plan. Read `operations_describe` for the schema.
-- Personal facts are Context data. Instructions for how agents should behave go
-  through the existing preferences workflow; saving a fact does not create a
-  standing instruction.
+- Personal facts are Context data. Relay the owner's words about how agents should behave to Ordubashy; Ordubashy proposes preferences with `preference_set` for the owner to approve on a Signoff. Saving a fact does not create a preference.

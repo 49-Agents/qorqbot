@@ -66,8 +66,8 @@ for the whole run.
 - The commands run in order under one use lock and one read of the target, so a management action cannot fall
   between them. Every command is validated before the first one runs; a refused command (the reply
   names it as `commands[N]`), a browser that is not ready, or a first command the runner cannot start raises as a single
-  command does, with nothing run. `captcha` and `tab-reference` are refused inside a batch (`commands[N]: captcha goes in a
-  call of its own, as command.`), so they always run alone.
+  command does, with nothing run. `captcha`, `download` and `tab-reference` are refused inside a batch (`commands[N]: captcha
+  goes in a call of its own, as command.`), so they always run alone.
 - The run stops at the first command that exits non-zero, times out or fails; the later ones are not run.
 - Only the lease-free path takes `commands`: an agent's own tabs, or a worker's tabs selected by Ordubashy. A delegated
   assignment keeps one command per call, because each action there has a durable record that can be reconciled; `commands`
@@ -110,6 +110,32 @@ after the first the elapsed time is checked, and when 45 seconds from now would 
 bridge, the hop to the service and the reply) the run stops with `time_budget`. In practice a batch of quick commands (the
 median is 0.9 s) is not affected; one slow command can end it early. The first command is never refused for time.
 The constants are in `qorqut/browser/access.py`, and a test fails if the bridge's window changes.
+
+### What Ordubashy reads
+
+The reply above is what every other agent reads, and what is checked and stored. Ordubashy in person reads a batch in which
+every command succeeded in fewer words, the same facts (`qorqut/transport/coordinator_view/browser.py`):
+
+```json
+{"status":"ok","data":{"columns":"index step exit_code stdout",
+ "results":[[0,"fill e1",0,"✓ Done\n"],[1,"press",0,"✓ Done\n"]],
+ "exit_code":0,"action":{"action_id":"<id>","state":"succeeded"}}}
+```
+
+- A row is the command's place in `commands`, a short step and its whole output. The step is the command word, with the tab
+  id, the ref acted on, `main` for `frame main` or what a `get` asked for. The command itself stands in the call.
+- In a `snapshot` tree, the plain options of a closed menu with six or more stand up to six to a line,
+  `- options e11 "One" | e12 "Two"`; a selected or disabled option keeps its own line.
+- In an interactive `--selector` snapshot, opening lines that follow themselves verbatim stand once, then
+  `[First 91 lines repeated 1 more time verbatim: same refs, same controls]`. Such a tree keeps its menus as they are.
+- A `--delta` or `--full` snapshot keeps its lines: a later changes-only answer counts them. It never counts from an
+  ordinary snapshot (tried with agent-browser 0.38.1; try again when the pinned version changes).
+- An `observe` result has its ordinary items as rows `[role, name, region, fields?]` under `arrayColumns`; a `null` region
+  is the one directly above. Critical items stay objects, and `budget` is that of the observation as it was made.
+
+The reply keeps the form above when a command failed or did not run, wrote `stderr` or had its output cut, when it carries
+anything beside `status` and `data`, when a row's command is not the one sent, for a single `command`, and wherever the new
+form would not be shorter. A page keeps its text wherever it is not exactly the expected shape.
 
 ## Explicit Global selection (configured Ordubashy only)
 

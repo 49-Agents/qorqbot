@@ -1,11 +1,7 @@
-"""Machine-readable errors shared by the Python facade and the JSON CLI."""
-
 from __future__ import annotations
 
 from typing import Any
 
-# Every code the library can return, with a one-line meaning. docs/INTERFACES.md
-# documents these; tests assert the two stay in step.
 ERROR_CODES: dict[str, str] = {
     "protected_agentic_area": "A requested write targets a protected agentic area.",
     "invalid_request": "The request is malformed: unknown or missing parameter, wrong type, bad identifier.",
@@ -23,6 +19,7 @@ ERROR_CODES: dict[str, str] = {
     "verification_blocked": "A configured verifier could not produce a verdict; the step is not verified.",
     "store_not_initialized": "No initialized state exists at the given path; open never creates one.",
     "already_initialized": "The state path already holds an initialized store.",
+    "installation_owned": "The folders belong to an installation; a new layer there would not be its own.",
     "invalid_root": "The authoring root is missing, not a dedicated Git working tree, or overlaps the state path.",
     "invalid_state_path": "The state path is unusable (inside the root, or a non-empty foreign directory).",
     "state_mismatch": "The state store is bound to a different authoring root or has an unsupported version.",
@@ -38,6 +35,7 @@ ERROR_CODES: dict[str, str] = {
     "git_failed": "A Git command failed; bounded stderr is included.",
     "git_identity_required": "A commit needs an author identity, which was neither supplied nor configured locally.",
     "nothing_to_commit": "The selected paths have no changes to commit.",
+    "instance_in_use": "The host that owns this store is running; stop it first.",
     "lock_timeout": "The authoring lock could not be acquired in time.",
     "limit_exceeded": "A size, count or output limit was exceeded.",
     "internal_error": "An unexpected failure; the exception type and message are included.",
@@ -45,21 +43,20 @@ ERROR_CODES: dict[str, str] = {
 
 
 class AgenticError(Exception):
-    """Base error. ``code`` is one of :data:`ERROR_CODES`; ``details`` is JSON-able."""
-
     code = "internal_error"
+    # Text the command prints for the owner of a stopped host, beside the error.
+    owner_message: str | None = None
 
     def __init__(self, message: str, *, code: str | None = None, details: dict[str, Any] | None = None):
         super().__init__(message)
         self.message = message
-        if code is not None:
-            self.code = code
-        self.details: dict[str, Any] = dict(details or {})
+        self.code = self.code if code is None else code
+        self.details = dict(details or {})
 
     def to_dict(self) -> dict[str, Any]:
         return {"code": self.code, "message": self.message, "details": self.details}
 
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+    def __repr__(self) -> str:
         return f"{type(self).__name__}({self.code!r}, {self.message!r})"
 
 
@@ -116,8 +113,6 @@ class VerificationBlockedError(AgenticError):
 
 
 class StoreError(AgenticError):
-    """Initialization/open problems; ``code`` is passed explicitly."""
-
     code = "store_not_initialized"
 
 

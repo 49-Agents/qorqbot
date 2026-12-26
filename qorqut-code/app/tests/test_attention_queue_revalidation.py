@@ -5,17 +5,21 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from qorqut_operations.contracts import InvocationOptions, new_id, plain
+import no_real_clients  # noqa: F401 - before every product import
+from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
+import qorqut.attention_queue as attention_queue
 from qorqut.attention_queue import queue
+from qorqut.extensions import Extension, ExtensionSet
 from qorqut.reply_notifications import replies
 import qorqut.reply_notifications as reply_notifications
 
-from private_thread_runtime import build_runtime, create, invoke, reply, report_task
+from private_thread_runtime import build_runtime, create, fill_row, fire_due, invoke, reply, report_task, with_schedules
 
 try:
     from starlette.applications import Starlette
@@ -41,6 +45,17 @@ def thread(runtime, source_type, source_id, project_id=None, text='Ordubashy ans
             'refs_json) VALUES(?,?,?,?,?,?,?)', (new_id(), conversation, runtime.coordinator.principal_id, 'coordinator', text,
             STAMP, '[]'))
     return conversation
+
+
+class Hooked(Extension):
+    """An extension with a reply hook that lists nothing and, if given, the tables it says the hook reads."""
+    id = 'hooked'
+
+    def __init__(self, tables=None):
+        self.reply_notification_tables = tables
+
+    def reply_notifications(self, uow):
+        return ()
 
 
 def project(runtime, slug, archived=False):
@@ -135,13 +150,14 @@ class RevalidationTests(unittest.TestCase):
         from qorqut.transport.http import HTTPAPI
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.runtime = runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(runtime.database.close)
         runtime.changes = runtime.database.assembly.change_publisher
+        attention_queue.watch(runtime.changes, runtime.selection)       # what the service does at start
         runtime.require_authority = lambda: None
         self.signoff = create(runtime)
         reply(runtime, self.signoff)
-        api = HTTPAPI.__new__(HTTPAPI)
+        api = self.api = HTTPAPI.__new__(HTTPAPI)
         api.runtime = runtime
         api.authentication = SimpleNamespace(installation_owner=lambda: (SimpleNamespace(id=runtime.owner.principal_id, display_name='Owner'),))
         api.origins = SimpleNamespace(validate=lambda request, mutation=False: None)
@@ -185,6 +201,25 @@ class RevalidationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.headers['etag'], response.json()['data']
 
+    def test_access_is_decided_in_the_worker_and_before_a_304_or_a_build(self):
+        api, on_loop, loop = self.api, [], []
+
+        def context(actor, slug=None):
+            on_loop.append(threading.get_ident() == loop[-1])
+            if self.refused:
+                raise DomainError('forbidden', 'No longer the owner')
+            return self.runtime.owner, None
+        api.context, api.origins.validate = context, lambda request, mutation=False: loop.append(threading.get_ident())
+        for path in ('/api/root/attention-queue', '/api/root/reply-notifications'):
+            self.refused = False
+            tag, _ = self.first(path)
+            self.assert_unchanged(tag, path)
+            self.refused, builds = True, self.builds
+            for known in (tag, None):
+                self.assertEqual(self.get(path, known).status_code, 403)
+            self.assertEqual(self.builds, builds)
+        self.assertEqual(on_loop, [False] * 8)
+
     def test_an_unchanged_queue_answers_304_without_building_it(self):
         tag, data = self.first()
         self.assertEqual({item['kind'] for item in data['items']}, {'thread', 'signoff'})
@@ -198,12 +233,6 @@ class RevalidationTests(unittest.TestCase):
         coordinator = runtime.coordinator.principal_id
         tag, _ = self.first()
         source = {'type': 'signoff', 'id': self.signoff['id'], 'project_id': None}
-
-        def placement():
-            with runtime.database.transaction() as uow:
-                uow.connection.execute('INSERT INTO agent_viewbox_items(id,agent_id,canonical_link,link,title,created_at,placed_at,'
-                    'placement_sequence) VALUES(?,?,?,?,?,?,?,1)', (new_id(), coordinator, 'https://e/1', 'https://e/1', 'Board item',
-                    STAMP, STAMP))
 
         def presentation():
             with runtime.database.transaction() as uow:
@@ -229,13 +258,74 @@ class RevalidationTests(unittest.TestCase):
             runtime.changes.publish_wildcard()   # what the external-writer ticker does on its next second
 
         writes = {'a new coordinator reply': lambda: reply(runtime, self.signoff, 'Another answer'), 'a read boundary': read_boundary,
-                  'a new Signoff': lambda: create(runtime, title='Second'), 'a board placement': placement,
+                  'a new Signoff': lambda: create(runtime, title='Second'),
                   'an agent profile': presentation, 'an installation row': installation, 'another process': another_process}
         for name, write in writes.items():
             with self.subTest(write=name):
                 write()
                 tag, _ = self.assert_fresh(tag)
                 self.assert_unchanged(tag)
+
+    def write(self, table):
+        """One committed write to ``table``, by the real write unit."""
+        runtime = self.runtime
+        with runtime.database.transaction() as uow:
+            if table == 'agent_profiles':
+                uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.icon','star') WHERE agent_id=?",
+                                       (runtime.coordinator.principal_id,))
+            else:
+                fill_row(uow.connection, table)
+
+    def tags(self):
+        return self.first()[0], self.first('/api/root/reply-notifications?communications_after=0')[0]
+
+    def test_a_write_to_any_table_a_build_reads_answers_fresh_and_to_any_other_does_not(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        queue_tables = attention_queue.TABLES | reply_notifications.ITEM_TABLES
+        reply_tables = reply_notifications.ITEM_TABLES | reply_notifications.COMMUNICATION_TABLES
+        for table in sorted(queue_tables | reply_tables):
+            with self.subTest(table=table):
+                queue_tag, reply_tag = self.tags()
+                self.write(table)
+                if table in queue_tables:
+                    queue_tag, _ = self.assert_fresh(queue_tag)
+                if table in reply_tables:
+                    reply_tag, _ = self.assert_fresh(reply_tag, path)
+                self.assert_unchanged(queue_tag)
+                self.assert_unchanged(reply_tag, path)
+
+    def test_a_write_to_a_table_neither_build_reads_leaves_both_tags_alone(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        queue_tag, reply_tag = self.tags()
+        builds = self.builds
+        for table in ('inbox_events', 'jobs', 'idempotency_receipts'):
+            with self.subTest(table=table):
+                self.write(table)
+                self.assert_unchanged(queue_tag)
+                self.assert_unchanged(reply_tag, path)
+        self.assertEqual(self.builds, builds)
+
+    def test_a_hook_that_names_its_tables_is_followed_by_them_and_one_that_does_not_by_every_write(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        runtime = self.runtime
+        runtime.selection = ExtensionSet((Hooked({'maintenance_state'}),))
+        attention_queue.watch(runtime.changes, runtime.selection)
+        queue_tag, reply_tag = self.tags()
+        self.write('jobs')
+        self.assert_unchanged(queue_tag)
+        self.assert_unchanged(reply_tag, path)
+        self.write('maintenance_state')
+        queue_tag, _ = self.assert_fresh(queue_tag)
+        reply_tag, _ = self.assert_fresh(reply_tag, path)
+        second = Hooked()
+        second.id = 'hooked_two'          # a selection holds one extension per id
+        runtime.selection = ExtensionSet((Hooked({'maintenance_state'}), second))
+        queue_tag, reply_tag = self.tags()
+        self.write('jobs')
+        queue_tag, _ = self.assert_fresh(queue_tag)
+        reply_tag, _ = self.assert_fresh(reply_tag, path)
+        self.assert_unchanged(queue_tag)
+        self.assert_unchanged(reply_tag, path)
 
     def test_viewing_and_discarding_answer_fresh(self):
         tag, data = self.first()
@@ -257,8 +347,9 @@ class RevalidationTests(unittest.TestCase):
     def test_a_reminder_falling_due_and_a_new_day_answer_fresh(self):
         runtime = self.runtime
         at = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-        created = runtime.application.invoke(runtime.owner, 'reminders_create', {'text': 'Call back', 'at': at},
-                                              InvocationOptions(idempotency_key=new_id()))
+        created = runtime.application.invoke(runtime.owner, 'schedules_message_set',
+            {'shape': 'reminder', 'target': 'owner', 'text': 'Call back', 'when': {'kind': 'once', 'at': at}},
+            InvocationOptions(idempotency_key=new_id()))
         self.assertEqual(created.status, 'ok', plain(created.error))
         tag, data = self.first()
         self.assertNotIn('reminder', {item['kind'] for item in data['items']})
@@ -266,8 +357,7 @@ class RevalidationTests(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(minutes=10)
         runtime.reminders.clock = lambda: later
         self.assert_unchanged(tag)
-        with runtime.database.transaction() as uow:
-            self.assertEqual(runtime.reminders.reconcile(uow)['fired'], 1)
+        self.assertEqual(fire_due(runtime, later), 1)
         tag, data = self.assert_fresh(tag)
         self.assertIn('reminder', {item['kind'] for item in data['items']})
         # The discard retention window moves with the day, so a new day is a new tag.

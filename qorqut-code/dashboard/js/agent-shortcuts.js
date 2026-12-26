@@ -1,37 +1,30 @@
-// Navigation chords never intercept an editor, composer, terminal or open dialog.
 (() => {
-  let tabHeld=false, chordAllowed=false, navigating=false;
-  const typing=target=>target instanceof Element && !!target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,.agentchat,[role="dialog"]');
-  const reset=()=>{tabHeld=false;chordAllowed=false;};
-  async function jump(role) {
-    if(navigating)return;
-    navigating=true;
+  let armed = null, busy = false; // armed: null while Tab is up, else whether this Tab press may fire
+  const reset = () => { armed = null; };
+  const openOrdubashy = async () => {
+    if (busy) return;
+    busy = true;
     try {
-      const agents=await loadGlobalAgentProfiles();
-      const agent=agents.find(agent=>agent.role?.id===role && globalRosterAgent(agent));
-      if(!agent){toast('This agent is not available.');return;}
-      ls('ag:scope:global',agent.agent_id);
-      await selectGlobal('agents');
-    } catch(error){toast(uiFailure(error, {load: true}));}
-    finally {navigating=false;}
-  }
-  document.addEventListener('keydown',event=>{
-    if(event.isComposing || event.ctrlKey || event.metaKey || event.altKey)return;
-    if(event.key==='Tab') {
-      if(event.repeat)return;
-      const blocked=typing(event.target) || !!document.querySelector('.overlay');
-      if(event.shiftKey && !blocked && state.scope==='global' && state.globalTab==='agents') {
-        // Global agents in roster order, then the owner's workspace Terminal when agents run in terminals.
-        const rows=[...document.querySelectorAll('.global-agents [data-global-agent]')]
-          .filter(node=>!node.disabled && node.getClientRects().length);
-        if(rows.length){event.preventDefault();event.stopImmediatePropagation();const index=rows.findIndex(row=>row.classList.contains('on'));const next=rows[(index+1)%rows.length];next.click();next.focus({preventScroll:true});reset();return;}
-      }
-      tabHeld=true;chordAllowed=!blocked && !event.shiftKey;return;
+      const found = (await loadGlobalAgentProfiles()).find(agent => agent.role?.id === 'ordubashy' && globalRosterAgent(agent));
+      if (found) await agentsOpen(found.agent_id);
+      else say('This agent is not available.', {error: true});
+    } catch (error) {
+      say(uiFailure(error, {load: true}), {error: true});
+    } finally { busy = false; }
+  };
+  document.addEventListener('keydown', event => {
+    const {key, target, shiftKey} = event;
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (key === 'Tab') {
+      if (!event.repeat) armed = !shiftKey && !(target instanceof Element && target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,.agentchat,[role="dialog"]'))
+        && !document.querySelector('.overlay');
+    } else if (armed && !shiftKey && key.toLowerCase() === 'o') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      reset();
+      void openOrdubashy();
     }
-    if(tabHeld && chordAllowed && !event.shiftKey && event.key.toLowerCase()==='o') {
-      event.preventDefault();event.stopImmediatePropagation();reset();void jump('ordubashy');
-    }
-  },true);
-  document.addEventListener('keyup',event=>{if(event.key==='Tab')reset();},true);
-  window.addEventListener('blur',reset);
+  }, true);
+  document.addEventListener('keyup', event => { if (event.key === 'Tab') reset(); }, true);
+  window.addEventListener('blur', reset);
 })();

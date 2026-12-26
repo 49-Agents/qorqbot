@@ -45,9 +45,17 @@ For later starts, open Ubuntu and run `cd ~/qorqbot && ./qorqbot`, or run
 `./qorqbot install-command` once and then just `qorqbot` from any folder. It writes
 `~/.local/bin/qorqbot`; Ubuntu adds that folder to PATH for new terminals once it exists. All application
 state stays under that Linux folder, including `instance/operations/`. Keep it
-at the same path after setup. Back up the stopped folder before updates/removal.
+at the same path after setup. Make a backup before updates and removal.
 Do not unregister the WSL distro as an application-uninstall method: that would
 delete other Linux data too.
+
+Keep a backup outside the Qorqbot folder. [The backup guide](../BACKUP-AND-RESTORE.md)
+says how to make one and how to bring Qorqbot back after a loss. A backup is
+restored with the same version of Qorqbot that made it.
+
+A copy of the whole stopped folder is a backup too. To put it back after the
+folder is gone, do not only copy it: use `./qorqbot restore --copy`, as the guide
+says.
 
 Qorqbot downloads the Linux Claude Code and Codex clients **inside Ubuntu** itself;
 you sign in from the dashboard. Optional desktop tools used by agents must be
@@ -58,8 +66,9 @@ Agents' web browsing works as in the Linux guide: the package ships the
 Google Chrome installed in Windows does not count. The Windows browser displays the dashboard; it does not
 replace the agent's Linux automation browser. Accounts are user-managed.
 WhatsApp is built in, as in the Linux download, and stays dormant until set up by
-asking Ordubashy or from Settings > Connections. Fastmail and Telegram use the same
-separate Linux connector bundles.
+asking Ordubashy or from Settings > Connections. Fastmail is built in the same way: it needs a
+Fastmail API token, which Ordubashy asks the owner for. Telegram is built in too: Ordubashy makes the bot, and the owner
+opens the pairing link on its card. No connector is a separate download.
 The normal Linux guide covers provider setup and supported updates.
 
 The Linux payload is qualified independently. Actual Windows/WSL launch,

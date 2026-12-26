@@ -1,0 +1,124 @@
+/* Expert agents: the session nav is the Journal's (css/notes.css) and the work folder is the Files tab's
+   (css/agent-files.css). These are only the rules this tab needs of its own: its host and columns, the session row's
+   two lines, the task ball inside that row, and the unread mark the attention chips draw. */
+.tasks .tbody.xagents-host { padding: 0; overflow: hidden; }
+.xagents, .xagents .nted { height: 100%; min-height: 0; }
+.xagents .nted { position: relative; }
+.xagents .ntside { width: var(--xa-nav-w, 220px); }
+/* The Journal's pane-host control: 44px wide and 32px high, its icon at the nav's own size (css/notes.css). */
+.xagents .ntsidectrl .xa-new { margin-left: auto; width: 44px; height: 32px; border-radius: var(--r-lg); }
+.xagents .xa-work { overflow: hidden; }
+/* The session list's divider, over the nav's right border and dragged like the Explorer's list/reader split
+   (agentSplitMount in js/agent-explorer.js). The work folder's own tree/reader divider is that same one. */
+.xagents .xa-split {
+  position: absolute; top: 0; bottom: 0; left: calc(var(--xa-nav-w, 220px) - 3px); width: 7px; z-index: 3;
+  cursor: col-resize; touch-action: none; background: linear-gradient(to right, transparent 3px, transparent 3px);
+}
+.xagents .xa-split:hover, .xagents .xa-split.dragging { background: linear-gradient(to right, transparent 2px, var(--line-2) 2px, var(--line-2) 5px, transparent 5px); }
+.xagents .xa-split.dragging { background: linear-gradient(to right, transparent 2px, var(--fg-3) 2px, var(--fg-3) 5px, transparent 5px); }
+.xagents .xa-split:focus-visible { outline: 2px solid var(--fg-2); outline-offset: -2px; }
+.xagents .nted.xa-resizing, .xagents .nted.xa-resizing .xa-nav { user-select: none; -webkit-user-select: none; cursor: col-resize; transition: none; }
+
+/* One session: the state ball, its name, and one line of its summary under the name. */
+.xa-row { position: relative; height: auto; min-height: 46px; padding: 6px 10px; gap: 8px; align-items: center; }
+.xa-row .ball {
+  position: relative; flex: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--r-full);
+  background: none; box-shadow: none; color: var(--fg-2); font: inherit; font-weight: 400; letter-spacing: normal;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0; cursor: pointer;
+  user-select: none; -webkit-user-select: none;
+}
+@media (hover: hover) {
+  .xa-row .ball:hover { background: none; color: var(--fg); }
+  .xa-row .ball:hover .core { transform: scale(1.1); }
+}
+.xa-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.xa-text .ntrttl { flex: none; }
+.xa-sum { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 400 var(--text-xs)/1.35 var(--sans); color: var(--fg-3); }
+.xa-sum:empty { display: none; }
+.xa-unsent { font-weight: 600; color: var(--danger); }
+/* The name and summary open the session's chat, with the keyboard too; the ring is drawn around the whole row. */
+.xa-text[role="button"]:focus-visible { outline: none; }
+.xa-row:has(.xa-text[role="button"]:focus-visible) { outline: 2px solid var(--fg-2); outline-offset: -2px; }
+/* The row's menu: Rename, Move and Archive. */
+.xa-row .xa-more {
+  flex: none; display: grid; place-items: center; width: 26px; height: 28px; margin-right: -6px; padding: 0;
+  border-radius: var(--r-sm); color: var(--fg-3);
+}
+.xa-row .xa-more svg { width: 16px; height: 16px; }
+@media (hover: hover) { .xa-row .xa-more:hover { color: var(--fg); } }
+@media (pointer: coarse) { .xa-row .xa-more { width: 40px; height: 44px; } }
+/* What the last action on the list could not do. */
+.xa-note { flex: none; margin: 0; padding: 10px 16px; border-top: 1px solid var(--line); font: 400 var(--text-s)/1.45 var(--sans); color: var(--danger); overflow-wrap: anywhere; }
+.xa-note[hidden] { display: none; }
+/* The unread mark is the attention chip's own dot (css/agent-focus.css), drawn on the session's row. */
+.xa-row[data-unread="true"]::after {
+  content: ""; position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 1px #777; pointer-events: none;
+}
+:root[data-theme="light"] .xa-row[data-unread="true"]::after { background: var(--fg); box-shadow: none; }
+
+/* The right side fills its column; the Files shell scrolls its own tree and detail. */
+.xa-files { height: 100%; }
+.xa-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 32px 28px; max-width: 480px; }
+/* The reader's empty state takes the Files tab's folder head (css/agent-files.css). */
+.xa-empty h2 { margin: 0; font-size: 18px; font-weight: 550; }
+.xa-empty p { margin: 0; font-size: var(--text-xs); line-height: 1.7; color: var(--fg-2); }
+
+/* The session's chat on the left, in place of Ordubashy's chat while this tab is open (js/expert-chat.js): a small head
+   with the session's name and its class, and the shared chat view filling the rest of the column. */
+.xchat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.xchat-head { display: flex; align-items: baseline; gap: 10px; padding: 0 6px 12px; min-width: 0; }
+/* The session's name is the thread head's title (css/global-chat.css); the class is one of its neighbours. */
+.xchat-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 500 13px/1.3 var(--sans); color: var(--fg); }
+.xchat-class { flex: none; font: 400 var(--text-xs)/1.3 var(--sans); color: var(--fg-3); }
+.xchat-feed { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+
+/* New chat: the class, the provider and the optional name. */
+.xa-form { display: flex; flex-direction: column; gap: 14px; }
+.xa-field { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-xs); color: var(--fg-2); }
+.xa-field small { color: var(--fg-3); }
+.xa-field .inp, .xa-field select { width: 100%; }
+/* Why a dialog's request was refused, inside that dialog. */
+.xa-error { margin: 0; font-size: var(--text-s); line-height: 1.45; color: var(--danger); overflow-wrap: anywhere; }
+p + .xa-error { margin-top: 12px; }
+.xa-error[hidden] { display: none; }
+
+/* The status line above the session's composer. */
+.xchat-activity { padding: 0 10px 8px; }
+
+/* The list is grouped by class: the Journal's group label, with its chevron, the number of sessions, and this group's New
+   chat. The group of everything else is drawn the same way. */
+.xa-group { display: flex; align-items: center; gap: 6px; padding: 14px 10px 4px; cursor: pointer; }
+.xa-group .xa-gchev { display: grid; place-items: center; flex: none; width: 12px; height: 12px; color: var(--fg-3); transition: transform .12s ease; }
+.xa-group .xa-gchev svg { width: 11px; height: 11px; }
+.xa-group .xa-gchev.open { transform: rotate(90deg); }
+.xa-group .xa-gtitle { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.xa-group .xa-gcount { flex: none; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.xa-group .xa-gnew {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0;
+  border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer; opacity: 0;
+  transition: opacity .15s ease, color .15s ease, background .15s ease;
+}
+.xa-group:focus-within .xa-gnew { opacity: 1; }
+@media (hover: hover) {
+  .xa-group:hover .xa-gnew { opacity: 1; }
+  .xa-group .xa-gnew:hover { background: var(--hover); color: var(--fg); }
+}
+/* Without a pointer that hovers, the group's New chat is always there. */
+@media (hover: none) { .xa-group .xa-gnew { opacity: 1; width: 40px; height: 40px; margin: -8px -8px -8px 0; } }
+.xa-group .xa-gnew svg { width: 13px; height: 13px; }
+.xa-group:focus-visible { outline: 2px solid var(--fg-2); outline-offset: -2px; border-radius: 6px; }
+/* A folded group with something new in it keeps the row's own unread dot, on its header. */
+.xa-group[data-unread="true"]::after {
+  content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 1px #777; pointer-events: none;
+}
+:root[data-theme="light"] .xa-group[data-unread="true"]::after { background: var(--fg); box-shadow: none; }
+/* Only a conversation Qorqbot found on disk and that sits in no class folder is dragged, onto another group. */
+.xa-row[draggable="true"] { cursor: grab; }
+.xa-row.dragging { opacity: .55; }
+.xa-group.xa-drop { background: var(--hover); border-radius: 6px; }
+
+/* The line above the composer while another client holds the conversation: the first message continues it here. */
+.xchat-elsewhere { padding: 0 10px 6px; font: 400 var(--text-xs)/1.4 var(--sans); color: var(--fg-3); }
+.xchat-elsewhere span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

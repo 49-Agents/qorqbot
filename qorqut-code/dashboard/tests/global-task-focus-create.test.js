@@ -21,7 +21,7 @@ function harness(embedded=false){
   host.querySelector=s=>selectors[s]||null;
   host.querySelectorAll=s=>s==='[name="assignee"]'||s==='[name="assignee"]:checked'?[assignee]:[];
   const ctx={window:{parent:{taskOpenGlobalCreate(){calls.push('parent');}},focusExpansion:{open(s){spec=s;s.mount(host,session);return session;}}},embeddedAgentPane:embedded,document:{activeElement:null,createElement:()=>new Node()},
-    taskStateSubscribe:()=>()=>{}, taskStateObserve:(_,task)=>task, post:async(url,args)=>{calls.push([url,args]);if(url.endsWith('assignees_list'))return {assignees:[{id:'owner',is_owner:true}]};if(url.endsWith('tasks_create')){writes.push(args);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}return {tasks:[]};},coreData:x=>x,loadGlobalAgentProfiles:async()=>[],esc:x=>String(x),T_STATES:['open'],T_LABEL:{open:'Open'},taskTypeFields:()=>'',taskSnoozePicker:()=>'',taskSnoozeWire(){},taskSnoozeChange:()=>undefined,taskTypeMount:()=>({values:()=>({task_type:'task',overview:''}),confirmConversion:async()=>true,dispose(){}}),tagPickerMount:()=>({labels:()=>[]}),tagNormalize:x=>x,taskShowsState:()=>true,newRequestId:()=>`id-${++ids}`,uiFailure:e=>e.message,refreshTasks:()=>{calls.push('refresh');return Promise.resolve();},toast(){},identityAvatar:()=>'',globalAgentProfile:()=>null,taskRowLayout:()=>'',taskStateSnapshot:()=>({}),taskStateBind(){},tClosed:()=>false};
+    taskStateSubscribe:()=>()=>{}, taskStateObserve:(_,task)=>task, post:async(url,args)=>{calls.push([url,args]);if(url.endsWith('assignees_list'))return {assignees:[{id:'owner',is_owner:true}]};if(url.endsWith('tasks_create')){writes.push(args);return new Promise((resolve,reject)=>pending.push({resolve,reject}));}return {tasks:[]};},coreData:x=>x,loadGlobalAgentProfiles:async()=>[],esc:x=>String(x),T_STATES:['open'],T_LABEL:{open:'Open'},taskTypeFields:()=>'',taskSnoozePicker:()=>'',taskSnoozeWire(){},taskSnoozeChange:()=>undefined,taskTypeMount:()=>({values:()=>({task_type:'task',overview:''}),confirmConversion:async()=>true,dispose(){}}),tagPickerMount:()=>({labels:()=>[]}),tagNormalize:x=>x,taskShowsState:()=>true,newRequestId:()=>`id-${++ids}`,elt:(_tag,_cls,text)=>{const node=new Node();node.textContent=text;return node;},say:text=>{calls.push(['say',text]);},uiFailure:e=>e.message,refreshTasks:()=>{calls.push('refresh');return Promise.resolve();},identityAvatar:()=>'',globalAgentProfile:()=>null,taskRowLayout:()=>'',taskStateSnapshot:()=>({}),taskStateBind(){},tClosed:()=>false};
   vm.createContext(ctx);vm.runInContext(source,ctx);
   return {ctx,calls,writes,pending,host,fields,form,back,retry,newButton,session,get spec(){return spec;}};
 }
@@ -42,6 +42,12 @@ test('create preserves payload and retry key; pending blocks close and unknown w
  let closing=h.session.close();let prompt=h.host.children.at(-1);assert.match(prompt.children[0].textContent,/may have succeeded/);prompt.children[1].onclick();assert.equal(await closing,false);
  h.retry.onclick();await tick();assert.deepEqual(JSON.parse(JSON.stringify(h.writes[1])),JSON.parse(JSON.stringify(h.writes[0])));
  h.pending[1].resolve({task:{id:'id-1'}});await tick();await tick();assert.equal(h.session.closed,1);assert.ok(h.calls.includes('refresh'));
+});
+
+test('a create that waits for approval says so once and cannot be sent again',async()=>{
+ const h=await opened();h.fields.title.value='Draft';h.form.onsubmit({preventDefault(){}});await tick();
+ h.pending[0].resolve({status:'signoff_required'});await tick();await tick();
+ assert.equal(h.session.closed,1);assert.equal(h.writes.length,1);assert.equal(h.calls.filter(c=>c[0]==='say').length,1);
 });
 
 test('Global list New opens the parent entry point',async()=>{

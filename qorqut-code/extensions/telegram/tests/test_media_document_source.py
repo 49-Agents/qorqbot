@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from qorqut_operations.contracts import DomainError
-from qorqut_telegram import media_sources
-from qorqut_telegram.media_sources import SOURCE_SCHEMA, complete_document_source, parse_source
+from qorqut.outbound_files import sources as media_sources
+from qorqut.outbound_files.sources import SOURCE_SCHEMA, complete_document_source, parse_source
 
 PROJECT = '11111111-1111-4111-8111-111111111111'
 OTHER = '22222222-2222-4222-8222-222222222222'
@@ -38,7 +38,7 @@ class DocumentSourceTests(unittest.TestCase):
         self.db.executemany('INSERT INTO documents VALUES(?,?,?)', [
             (ASSET, PROJECT, 'asset'), (NOTE, OTHER, 'agent_note'), (GLOBAL, None, 'content'), (PLAN, PROJECT, 'plan')])
         self.uow = NS(connection=self.db)
-        self.ctx = NS(owner_session_project_id=None, delegation_assignment_id=None)
+        self.ctx = NS(owner_session_project_id=None)
         Reach.operations = []
         patcher = patch('qorqut_operations.records.references.ScopeReach', Reach)
         patcher.start()
@@ -91,7 +91,7 @@ class DocumentSourceTests(unittest.TestCase):
         self.assertEqual(self.complete(source), source)
 
     def test_a_delegated_or_bound_session_gets_only_its_own_project(self):
-        self.ctx = NS(owner_session_project_id=OTHER, delegation_assignment_id=None)
+        self.ctx = NS(owner_session_project_id=OTHER)
         source = {'type': 'document', 'document_id': ASSET}
         self.assertEqual(self.complete(source), source)
 

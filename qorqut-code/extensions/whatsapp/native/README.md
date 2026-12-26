@@ -34,7 +34,27 @@ pending installer pass. Live account and native-client acceptance remain separat
   of searchable text. Decryption failures are reported, not treated as new text.
 - Ephemeral/view-once content is omitted. History from a chat flagged as
   disappearing is conservatively omitted too. Only message metadata is kept
-  for omitted content; raw message protobufs and media keys are not indexed.
+  for omitted content; raw message protobufs are not indexed, and an omitted
+  message keeps no media details at all.
+- An ordinary image, audio, video or document message keeps, in a private
+  `media` table of the index, the details needed to open its file later: where
+  WhatsApp stores it, its media key and its hashes, with the file type, size and
+  (for documents) file name. Nothing is downloaded when the message arrives. The
+  details are never returned by `whatsapp_read` and never logged; a received
+  revocation deletes them.
+- The read socket also answers `GET /media?chat_id=&id=` with the decrypted file
+  of one message, and only the host's media operation asks for it; it is not an
+  action of the `whatsapp_read` tool. `HEAD` on the same route makes the checks
+  that need only the index and describes the file (type, kind, file name,
+  voice-note flag, and `Content-Length` when the indexed length is known)
+  without contacting WhatsApp or downloading, so the host can reuse a file it
+  already saved. Files over 25 MiB are refused before any download, and a
+  download stops at that size. A refusal carries one fixed `reason`, in the
+  `X-WhatsApp-Reason` header and (for `GET`) in a JSON body: `not_found`,
+  `hidden` (view-once or disappearing), `no_media`, `no_details` (indexed
+  before details were kept), `too_large`, `gone` (WhatsApp no longer has the
+  file) or `unavailable`. No answer carries upstream text, keys or paths. The
+  reader never asks the sender's phone to upload an expired file again.
 - No read receipts, mark-read, presence, reactions, group mutations,
   account management, or QR retrieval tool exists. Reading the index does not
   change the phone's read state. Whatsmeow still performs the normal protocol
@@ -100,11 +120,11 @@ program then submits it. This section describes the connector half.
   --data-dir /private/persistent/whatsapp-personal \
   --socket /private/runtime/whatsapp-personal/read.sock \
   --managed-send-socket /private/runtime/whatsapp-personal/send.sock \
-  --managed-send-secret-file /private/instance/private/whatsapp-personal-send.key
+  --managed-send-secret-file /private/instance/private/extensions/whatsapp/send.key
 ```
 
 - The managed transport is a second Unix socket (mode 0600). The read socket and
-  the `whatsapp_read` MCP never gain a send path; a send-shaped request to the
+  the host's `whatsapp_read` never gain a send path; a send-shaped request to the
   read socket is refused exactly as before.
 - Every managed request is a `POST` signed with HMAC-SHA256 over a fixed prefix,
   the method, path, timestamp and body hash, using an operator-created secret
@@ -117,8 +137,9 @@ program then submits it. This section describes the connector half.
   required together and must differ from the read socket.
 - Routes: `/managed/account` (opaque account reference and connection state),
   `/managed/chat` (is this exact `chat_id` a chat listed by `whatsapp_read` action
-  `chats`, and its display name), `/managed/send`, and `/managed/receipt` (receipt-only
-  lookup). Bodies are strict JSON; unknown fields are refused.
+  `chats`, and its display name), `/managed/send`, `/managed/send-media`, and
+  `/managed/receipt` (receipt-only lookup). Bodies are strict JSON; unknown fields
+  are refused.
 - The account reference is a SHA-256 over a random per-data-directory salt and
   the account JID, so no phone number reaches host configuration, receipts or
   logs. Re-pairing a different account, or a new data directory, changes it, and
@@ -130,6 +151,22 @@ program then submits it. This section describes the connector half.
   reused with a different recipient or text is refused. The host derives the
   request ID from the approved job (`qorqut-job-<job id>`); callers cannot
   supply one.
+- `/managed/send-media` sends one file as `image`, `video`, `audio`, `voice` or
+  `document`. The request names only the file's SHA-256, its name and media type,
+  and an optional caption; the host has already staged the file at
+  `<data-dir>/outbox/<sha256>`, and the connector opens only that path. A symlink
+  or other non-regular file, a size of 0 or over 2 GiB, and content that does not
+  hash to the named value are refused before anything is reserved. The file is
+  uploaded under the WhatsApp media type of its kind, with the encrypted copy
+  kept in `<data-dir>/tmp` and removed afterwards; a failed upload is still a
+  refusal that sent nothing. Only then is the request reserved and the message
+  sent. Audio cannot carry a caption, a voice note sets the voice-note flag, and
+  a document carries its file name as name and title. This route uploads the
+  whole file before it answers, so its timeout is 240 seconds; the other routes
+  keep theirs, and all of them keep the body cap. Its fingerprint is the same
+  encoding of `[chat_id, kind, file_sha256, filename, mime, caption]`, so
+  repeating a recorded request returns its receipt without another upload or
+  send and a different file under the same request ID is refused.
 - A receipt carries the request ID, the chat ID, the message ID, the state
   (`accepted` or `unknown`), the account reference and the payload fingerprint,
   never the text. The fingerprint is `sha256` of Go's `json.Marshal` of
@@ -163,8 +200,9 @@ message/chat storage, local contact lookup and encrypted-edit decryption failure
 without exposing message contents or keys. These counters reset with the reader process; retain
 the prior status when investigating a restart. Metadata-only history entries
 without message bodies are skipped before sender parsing.
-Media captions are searchable, but files, images and voice notes are not
-downloaded or transcribed. IDs are WhatsApp identifiers, including LIDs; do not
+Media captions are searchable. Files, images and voice notes are downloaded only
+when the host opens one message through `/media`, and this reader never
+transcribes. IDs are WhatsApp identifiers, including LIDs; do not
 interpret every ID as a phone number or assume two IDs identify different people.
 Chat names depend on contacts and aliases received by this linked device, with
 history/push-name fallbacks; they are not an authoritative address book. Contact

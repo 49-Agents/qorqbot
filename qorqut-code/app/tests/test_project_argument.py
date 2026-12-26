@@ -14,7 +14,11 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from qorqut_agentic.layer import AgenticLayer
+
 from qorqut.agentic import access as native_access
+from qorqut.agentic.client import NativeClient
+from qorqut.agents.diagnostics import AgentDiagnostics
 from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut.composition.assembly import host_assembly
 from qorqut.composition.catalog import builtin_registry
@@ -22,13 +26,16 @@ from qorqut.domains.projects import ProjectRecords, access
 from qorqut.domains.projects.compose import OPERATIONS
 from qorqut.domains.projects.lookup import ProjectLookup
 from qorqut.service.changes import ChangeFeed
-from qorqut.transport import mcp
+from qorqut.transport import mcp, mcp_presentation
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal
 from qorqut_operations.items import ItemContribution, ItemResolver
+from qorqut_operations.records import public_ids
 from qorqut_operations.storage.database import Database
+
+from test_agentic_native_client import FLOW, MANIFEST
 
 try:
     from starlette.applications import Starlette
@@ -124,27 +131,31 @@ class Harness(unittest.TestCase):
         self.registry.register(sample('sample_selector_read', {'project_id': UUID, 'label': {'type': 'string'}}))
         self.registry.register(sample('sample_global_read', {'project_id': UUID}, ('project_id',), scopes=('global',)))
 
+    def shown(self, internal):
+        """The id a caller of this route is shown for the record ``internal``: the record's own id here."""
+        return internal
+
     def records(self, call, reach):
         """Each of the six operations once: read Alpha, list it, find Beta, read Beta as its item, link and unlink it."""
         item = {'type': 'project', 'id': self.beta, 'project_id': self.beta}
         read = call('project_record_get', {'project_id': self.alpha})
         self.assertEqual(read['status'], 'ok', read)
-        self.assertEqual(read['data']['project']['id'], self.alpha)
+        self.assertEqual(read['data']['project']['id'], self.shown(self.alpha))
         listed = call('project_items_list', {'project_id': self.alpha})
         self.assertEqual(listed['status'], 'ok', listed)
         self.assertEqual(listed['data']['items'], [])
         found = call('project_items_candidates', {'project_id': self.alpha, 'source_project_id': None, 'type': 'project'})
         self.assertEqual(found['status'], 'ok', found)
         # Every other Project the caller reaches, never the Project itself.
-        self.assertEqual({entry['id'] for entry in found['data']['items']}, reach - {self.alpha})
+        self.assertEqual({entry['id'] for entry in found['data']['items']}, {self.shown(project) for project in reach - {self.alpha}})
         shown = call('project_item_get', {'project_id': self.alpha, 'item': item})
         self.assertEqual(shown['status'], 'ok', shown)
-        self.assertEqual(shown['data']['record']['project']['id'], self.beta)
+        self.assertEqual(shown['data']['record']['project']['id'], self.shown(self.beta))
         linked = call('project_items_link', {'project_id': self.alpha, 'item': item, 'idempotency_key': str(uuid4())})
         self.assertEqual(linked['status'], 'ok', linked)
         link = linked['data']['link']
         listed = call('project_items_list', {'project_id': self.alpha})
-        self.assertEqual([entry['id'] for entry in listed['data']['items']], [self.beta], listed)
+        self.assertEqual([entry['id'] for entry in listed['data']['items']], [self.shown(self.beta)], listed)
         # expected_revision is the unlink's own input as well as an option name; either way it reaches the handler.
         stale = call('project_items_unlink', {'project_id': self.alpha, 'link_id': link['id'],
                                               'expected_revision': link['revision'] + 1, 'idempotency_key': str(uuid4())})
@@ -154,6 +165,28 @@ class Harness(unittest.TestCase):
         self.assertEqual(removed['status'], 'ok', removed)
         self.assertEqual(removed['data'], {'removed': True})
         self.assertEqual(call('project_items_list', {'project_id': self.alpha})['data']['items'], [])
+
+
+class DescribeTests(Harness):
+    def test_a_tool_an_agent_may_only_use_in_a_project_is_not_called_denied(self):
+        allowed = self.policy.resolve
+
+        def resolve(context, descriptor, targets, uow):
+            if context.project_id is None and descriptor.name == 'sample_scoped_read' or descriptor.name == 'sample_selector_read':
+                return PolicyDecision('deny', 'test')
+            return allowed(context, descriptor, targets, uow)
+        self.policy.resolve = resolve
+        plain_text = NS(description=lambda text: text, metadata=lambda value: value)
+        tool = AgentDiagnostics(NS(registry=self.registry, application=self.app, resolver=NS(
+            require_agentic_view=lambda: NS(tool_instructions=lambda: plain_text))))
+        ctx = InvocationContext(Principal(self.agent, 'agent'), allowed_project_ids=frozenset({self.alpha, self.beta}),
+                                global_capabilities=READS, source='mcp')
+        with self.db.read() as uow:
+            scoped, denied, everywhere = tool.describe(
+                ctx, {'names': ['sample_scoped_read', 'sample_selector_read', 'sample_global_read']}, None, uow)['tools']
+        self.assertEqual((scoped['available'], scoped['mode'], scoped['only_with']), (True, 'allow', 'project_id'))
+        self.assertEqual(denied, {'name': 'sample_selector_read', 'available': False, 'reason': 'policy_denied'})
+        self.assertEqual((everywhere['available'], 'only_with' in everywhere), (True, False))
 
 
 class OwnProjectRuleTests(Harness):
@@ -204,10 +237,15 @@ class MCPTests(Harness):
                 raise DomainError('forbidden', OUT_OF_SCOPE)
             return replace(base, project_id=project_id, review_project_id=review_project_id,
                            session_registration_id=session_registration_id)
-        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context)
+        # The scope options' public ids are read from the database.
+        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
-        self.actor = NS(principal=base.principal, registration_id=self.registration, credential_id=str(uuid4()),
-                        delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        self.actor = NS(principal=base.principal, registration_id=self.registration, credential_id=str(uuid4()))
+
+    def shown(self, internal):
+        """Agents over MCP are shown a record's public id, never its internal one."""
+        with self.db.read() as uow:
+            return public_ids.registered(uow.connection, internal)
 
     def send(self, name, arguments):
         return asyncio.run(self.transport._single_result(name, arguments, self.actor))
@@ -273,18 +311,33 @@ class MCPTests(Harness):
                 del self.options[:]
                 result = self.send(name, {'project_id': self.alpha, 'label': 'x'})
                 self.assertEqual(result['status'], 'ok', result)
-                self.assertEqual(result['data'], {'arguments': {'label': 'x'}, 'selected_project_id': self.alpha})
+                self.assertEqual(result['data'], {'arguments': {'label': 'x'}, 'selected_project_id': self.shown(self.alpha)})
                 self.assertEqual(self.options, [self.alpha])
                 beyond = self.send(name, {'project_id': self.gamma})
                 self.assertEqual(beyond['error']['message'], OUT_OF_SCOPE, beyond)
         del self.options[:]
         kept = self.send('sample_global_read', {'project_id': self.gamma})
-        self.assertEqual(kept['data'], {'arguments': {'project_id': self.gamma}, 'selected_project_id': None}, kept)
+        self.assertEqual(kept['data'], {'arguments': {'project_id': self.shown(self.gamma)}, 'selected_project_id': None}, kept)
         self.assertEqual(self.options, [None])
 
     def access(self, **context):
         with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None):
             return self.send('agentic_access', {'operation': 'catalog.list', **context})
+
+    def test_agentic_refusals_point_to_flares(self):
+        access = self.registry.get('agentic_access').read.__self__
+        profile = NS(agent_id=self.agent, revision=1,
+                     scope=NS(kind='ecosystem', global_capabilities={native_access.CAPABILITY}))
+        access.resolver.profile = lambda principal, connection=None: (profile, {'workspace': WORKSPACE})
+        operations = [next(name for name in native_access.OPERATIONS if name.startswith(prefix))
+                      for prefix in ('authoring.', 'overseer.')]
+        with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None), \
+             patch.object(native_access, 'active_role_holder', lambda *a: None):
+            for operation in operations:
+                result = self.send('agentic_access', {'operation': operation})
+                self.assertEqual(result['status'], 'error')
+                self.assertIn('flare_raise', result['error']['message'])
+                self.assertNotIn('experience_observation_file', result['error']['message'])
 
     def test_agentic_access_without_a_project(self):
         result = self.access(work_type='research')
@@ -302,6 +355,54 @@ class MCPTests(Harness):
         self.assertEqual(self.options, [None])
         self.assertEqual(self.policy.scopes, [('agentic_access', None)])
 
+    def helper(self):
+        """The native helper of this agent on a real toolkit: its registration names full ids, and what it is sent is
+        what the transport sends."""
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        layer = AgenticLayer.initialize(base / 'tree', base / 'state')
+        layer.authoring.import_package(
+            {'actor_id': 'tests', 'actor_kind': 'host', 'reason': 'native helper tests'}, 'native-test',
+            {'files': [{'path': 'agentic.yaml', 'content': MANIFEST}, {'path': 'workflows/flow.yaml', 'content': FLOW}]})
+        self.registry.get('agentic_access').read.__self__.view = NS(layer=layer, selection=lambda profile, **context: {
+            'package_ids': ['native-test'], 'project_id': context.get('project_id'), 'work_type': context.get('work_type')})
+        registration = base / 'workspace/.qorqut/registration.json'
+        registration.parent.mkdir(parents=True)
+        registration.write_text(json.dumps({
+            'schema_version': 1, 'registration_id': self.registration, 'agent_id': self.agent,
+            'workspace': str(base / 'workspace'), 'service_url': 'http://127.0.0.1:1/mcp',
+            'credential_file': '.qorqut/credential'}), encoding='utf-8')
+
+        def handle(message):
+            if message['method'] != 'tools/call':
+                return {'jsonrpc': '2.0', 'id': message.get('id'), 'result': {}}
+            with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None):
+                result = self.send(message['params']['name'], message['params']['arguments'])
+            text = mcp_presentation.serialize(mcp_presentation.finalize(result))
+            return {'jsonrpc': '2.0', 'id': message['id'], 'result': {
+                'content': [{'type': 'text', 'text': text}], 'isError': result['status'] == 'error'}}
+        return NativeClient(registration, bridge=NS(handle=handle, close=lambda: None))
+
+    def test_the_native_helper_starts_and_lists_a_workflow_with_the_answer_it_is_sent(self):
+        client = self.helper()
+        start = {'operation': 'workflows.start', 'arguments': {'ref': 'native-test/flow', 'operation_id': 'start-1'}}
+        run = client.execute(start)['run']
+        # A run belongs to the agent by its full id, whatever ids agents are shown.
+        self.assertEqual(run['actor'], {'actor_id': self.agent, 'actor_kind': 'agent'})
+        self.assertEqual([entry['run_id'] for entry in client.execute({'operation': 'workflows.list', 'arguments': {}})['runs']],
+                         [run['run_id']])
+
+    def test_the_native_helper_takes_a_project_by_the_id_agents_are_shown(self):
+        client = self.helper()
+        self.send('project_record_get', {'project_id': self.alpha})
+        short = self.shown(self.alpha)
+        self.assertTrue(public_ids.is_public(short), short)
+        arguments = {'ref': 'native-test/flow', 'operation_id': 'start-1'}
+        run = client.execute({'operation': 'workflows.start', 'arguments': arguments, 'context': {'project_id': short}})['run']
+        self.assertEqual(run['selection']['project_id'], self.alpha)
+        for named in (short, self.alpha):
+            listed = client.execute({'operation': 'workflows.list', 'arguments': {}, 'context': {'project_id': named}})
+            self.assertEqual([entry['run_id'] for entry in listed['runs']], [run['run_id']], named)
+
     def test_agentic_access_refuses_an_archived_or_unknown_project_itself(self):
         with self.db.transaction() as uow:
             uow.connection.execute('UPDATE projects SET archived_at=? WHERE id=?', (STAMP, self.gamma))
@@ -314,6 +415,19 @@ class MCPTests(Harness):
         malformed = self.access(project_id='ALPHA')
         self.assertEqual(malformed['status'], 'error', malformed)
         self.assertEqual(self.options, [None, None, None])
+
+    def test_agentic_access_requires_operation_id_only_for_ordubashy(self):
+        ordubashy = self.access()
+        self.assertEqual(ordubashy['status'], 'ok', ordubashy)
+        self.assertIs(ordubashy['data']['operation_id_required'], True)
+        other_agent = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert(dict(id=other_agent, kind='agent', display_name='Other', active=1,
+                                                     created_at=STAMP, updated_at=STAMP))
+            uow.connection.execute("UPDATE installation SET management_coordinator_id=? WHERE id='service'", (other_agent,))
+        other = self.access()
+        self.assertEqual(other['status'], 'ok', other)
+        self.assertIs(other['data']['operation_id_required'], False)
 
 
 @unittest.skipUnless(SERVICE, "Starlette is not installed")

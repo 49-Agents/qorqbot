@@ -1,15 +1,15 @@
 """The ``google`` extension as the host sees it: its hooks and how it composes the Gmail tools, and the two set-up tools on a real
 store with the real Signoff path (held for the owner, approved once, the instructions that come back, the typed secret never
-stored). Google and the email engine are fakes; nothing contacts any network."""
-import importlib
+stored). Google and the email engine are fakes; nothing contacts any network. How the folder loads under the contract and what
+its set-up reports are in ``test_google_contract.py``."""
 import json
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.composition.catalog import builtin_registry
 from qorqut.composition.policy import resolve_operation_policy
 from qorqut.extension_private import PrivateFolder
@@ -18,7 +18,7 @@ from qorqut_operations.background import ProgramRegistry
 from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, new_id, plain
 from qorqut_operations.storage.repositories import decode_row
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from private_thread_runtime import Policy, build_runtime  # noqa: E402
@@ -32,7 +32,7 @@ class ExtensionTest(unittest.TestCase):
     def test_a_configuration_is_refused(self):
         self.assertEqual(create().id, "google")
         self.assertIsNone(create(None).connection())
-        for bad in ({"x": 1}, "x", []):
+        for bad in ({"x": 1}, "x", [1]):
             with self.assertRaises(DomainError) as caught:
                 create(bad)
             self.assertEqual(caught.exception.code, "invalid_installation")
@@ -47,18 +47,18 @@ class ExtensionTest(unittest.TestCase):
         self.assertEqual((entries[text.START_TOOL].supports_signoff, entries[text.START_TOOL].effect_kind), (True, "records"))
         self.assertEqual((entries[text.SETUP_TOOL].supports_signoff, entries[text.SETUP_TOOL].effect_kind), (False, "records"))
         self.assertTrue(all(set(entry.exposure) == {"mcp"} for name, entry in entries.items() if name.startswith("google_setup")))
-        gmail = [name for name in entries if name.startswith("gmail_")]
-        self.assertIn("gmail_send", gmail)
+        gmail = [name for name in entries if name.startswith("google_gmail_")]
+        self.assertIn("google_gmail_send", gmail)
         self.assertEqual(len(entries), len(contributions[0].entries))             # no operation named twice
         rules = extension.policy_rules()
         self.assertIs(rules[text.START_TOOL], setup.start_policy)
         self.assertIs(rules[text.SETUP_TOOL], setup.setup_policy)
-        self.assertTrue({"gmail_send", "gmail_reply", "gmail_forward"} <= set(rules))
+        self.assertTrue({"google_gmail_send", "google_gmail_reply", "google_gmail_forward"} <= set(rules))
         self.assertEqual(extension.global_capabilities(), ("manage_gmail",))
         self.assertEqual(extension.global_discovery_operations()[0], text.START_TOOL)
         self.assertTrue(set(extension.global_discovery_operations()) <= set(entries))
-        self.assertTrue({"gmail_send"} <= set(extension.private_signoffs()) and {"gmail_send"} <= set(extension.signoff_outcomes()))
-        self.assertTrue(set(extension.error_statuses()) and all(code.startswith("gmail_") for code in extension.error_statuses()))
+        self.assertTrue({"google_gmail_send"} <= set(extension.private_signoffs()) and {"google_gmail_send"} <= set(extension.signoff_outcomes()))
+        self.assertTrue(set(extension.error_statuses()) and all(code.startswith("google_") for code in extension.error_statuses()))
 
     def test_the_host_accepts_the_selection_and_the_registry_composes(self):
         extension = create()
@@ -66,41 +66,16 @@ class ExtensionTest(unittest.TestCase):
         registry = builtin_registry(selection)
         self.assertEqual(selection.global_capabilities, frozenset({"manage_gmail"}))
         owner_routes = selection.routes()[0]
-        self.assertTrue({key[0] for key in owner_routes if key[1] == ("root", "extensions", "google", "setup")} == {"GET", "POST"}, list(owner_routes))
+        # Set-up is served by the card's own route; the one route of the extension opens a waiting mail's file.
+        self.assertEqual([key for key in owner_routes if key[1][:3] == ("root", "extensions", "google")],
+                         [("GET", ("root", "extensions", "google", "file"))])
         self.assertIn(text.START_TOOL, registry.extension_global_discovery)
         # both set-up tools are registered on the open registry by install
         extension.install(NS(paths=NS(instance_root=Path(tempfile.gettempdir())), registry=registry, programs=ProgramRegistry(),
                              application=NS(database=None), extension_private=lambda name: PrivateFolder(Path(tempfile.gettempdir()), name),
-                             database=None))
+                             contact_times=NS(provide=lambda source, read: None), database=None))
         self.assertEqual((registry.get(text.START_TOOL).supports_signoff, registry.get(text.SETUP_TOOL).supports_signoff), (True, False))
         self.assertIn("read_global_context", {registry.get(text.START_TOOL).global_capability})
-
-    def test_without_the_gmail_package_the_extension_offers_set_up_alone(self):
-        real = importlib.import_module
-
-        def missing(name, package=None):
-            if name == ".gmail":
-                raise ModuleNotFoundError("No module named 'qorqut_google.gmail'", name="qorqut_google.gmail")
-            return real(name, package)
-
-        with mock.patch("importlib.import_module", missing):
-            extension = create()
-        self.assertIsNone(extension.gmail)
-        self.assertEqual([entry.name for entry in extension.catalog()[0].entries], [text.START_TOOL, text.SETUP_TOOL])
-        self.assertEqual(set(extension.policy_rules()), {text.START_TOOL, text.SETUP_TOOL})
-        self.assertEqual((extension.global_capabilities(), extension.private_signoffs(), extension.error_statuses()), ((), {}, {}))
-        self.assertEqual(extension.global_discovery_operations(), (text.START_TOOL,))
-
-    def test_a_module_that_is_missing_for_another_reason_is_not_hidden(self):
-        real = importlib.import_module
-
-        def broken(name, package=None):
-            if name == ".gmail":
-                raise ModuleNotFoundError("No module named 'something_else'", name="something_else")
-            return real(name, package)
-
-        with mock.patch("importlib.import_module", broken), self.assertRaises(ModuleNotFoundError):
-            create()
 
     def test_nothing_is_offered_until_installed_and_connected(self):
         extension = create()
@@ -142,7 +117,7 @@ class HeldPolicy(Policy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if descriptor.name in (text.START_TOOL, text.SETUP_TOOL):
-            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "global-worker"
+            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "session"
             mode = resolve_operation_policy(descriptor.name, {}, {}, self.runtime.application.registry, role_id=role, scope="global").mode
             return PolicyDecision(mode, "test", {"global_capability": descriptor.global_capability})
         return super().resolve(ctx, descriptor, targets, uow)

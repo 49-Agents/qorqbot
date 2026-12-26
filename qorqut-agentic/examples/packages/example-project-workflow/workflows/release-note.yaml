@@ -1,0 +1,29 @@
+schema_version: 1
+id: release-note
+description: "EXAMPLE: write a short release note from gathered changes; a reviewer confirms it."
+run:
+  session: fresh
+  add: Keep to plain words; customers read the note, not engineers.
+output:
+  description: The finished release note.
+  schema:
+    type: object
+    additionalProperties: false
+    required: [title, body]
+    properties:
+      title: {type: string, minLength: 1}
+      body: {type: string, minLength: 1}
+steps:
+  - id: gather
+    instructions: List the changes since the last release, one line each.
+  - id: write
+    instructions: Write the release note from the gathered changes.
+    depends_on: [gather]
+    notify: done
+    check: {kind: review}
+    context:
+      - {ref: example-project-workflow/brief}
+      - {from_step: gather}
+    hooks:
+      returned:
+        - text: Read the reviewer's feedback and change only what it names.

@@ -40,7 +40,7 @@ async function open(browser, types, task, mount = 'recordCustomerMount') {
     window.taskTypeIcon = () => ''; window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.modal = () => {};
   }, types);
-  await page.addScriptTag({path: path.join(root, 'js/editable-field.js')});
+  for (const file of ['js/feedback.js', 'js/editable-field.js', 'js/context-published.js', 'js/global-context-base.js']) await page.addScriptTag({path: path.join(root, file)});
   await page.addScriptTag({content: typeSource});
   await page.evaluate(() => { window.taskLinksMount = () => ({refresh() {}, dispose() {}}); window.taskLinkOpen = () => {}; });
   await page.addScriptTag({path: path.join(root, 'js/record-panel.js')});
@@ -133,5 +133,31 @@ test('a type switched on after the page loaded shows on the next dashboard; none
     const storyView = await shown(typed.page);
     assert.deepEqual(storyView.options, ['Story', 'Milestone']); assert.deepEqual(storyView.values, {when: '2026-12-01'});
     assert.deepEqual([...errors, ...plain.errors, ...story.errors, ...typed.errors], []);
+  } finally { await browser.close(); }
+});
+
+test('saving a Story dashboard before leaving it saves its record type edits too', {skip}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const milestone = {...CONNECTION, id: 'milestone', label: 'Milestone', based_on: 'story', fields: [{id: 'when', label: 'When', type: 'date'}]};
+    const {page, errors} = await open(browser, [milestone], {task_type: 'story', record_type: 'milestone', fields: {when: '2026-12-01'}}, 'recordStoryMount');
+    const date = async value => { const field = page.locator('[data-record-field="when"]'); await field.click(); await field.fill(value); };
+    await date('2027-01-15');
+    assert.equal(await page.evaluate(() => window.part.hasUnsaved()), true);
+    // The record's "Unsaved changes" dialog leaves once this answers true.
+    assert.equal(await page.evaluate(() => window.part.save()), true);
+    assert.deepEqual(await page.evaluate(() => window.saves), [{fields: {when: '2027-01-15'}}]);
+    assert.equal(await page.evaluate(() => window.part.hasUnsaved()), false);
+    // Both edited: both are saved.
+    await page.evaluate(() => { const field = document.querySelector('[data-story-overview]'); field.value = 'The plan'; field.dispatchEvent(new Event('input')); });
+    await date('2027-02-01');
+    assert.equal(await page.evaluate(() => window.part.save()), true);
+    assert.deepEqual(await page.evaluate(() => window.saves.slice(1)), [{overview: 'The plan'}, {fields: {when: '2027-02-01'}}]);
+    // A refused save is not a save.
+    await date('2027-03-01');
+    await page.evaluate(() => { window.workCall = async () => { throw Object.assign(new Error('No.'), {code: 'validation_error'}); }; });
+    assert.equal(await page.evaluate(() => window.part.save()), false);
+    assert.equal(await page.evaluate(() => window.part.hasUnsaved()), true);
+    assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

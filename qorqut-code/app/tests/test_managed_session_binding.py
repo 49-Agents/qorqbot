@@ -7,7 +7,7 @@ filter that only passes on mocks proves nothing about the strictness it exists f
 """
 import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -64,6 +64,10 @@ class Database:
             self.connection.execute(statement)
         self.connection.execute("CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, "
                                 "binding_json TEXT NOT NULL, generation INTEGER NOT NULL, desired_state TEXT NOT NULL DEFAULT 'running')")
+
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
 
     @contextmanager
     def read(self):
@@ -465,7 +469,6 @@ class ManagedBindingTests(unittest.TestCase):
         self.arbiter = InputArbiter(self.runtime, self.probe, self.registry, self.adapter)
         self.profile = profile()
         for patcher in (mock.patch.object(InputArbiter, "_profile", lambda arbiter, agent_id: self.profile),
-                        mock.patch.object(arbiter_module, "forward_owner_message", mock.Mock()),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER)):
@@ -568,7 +571,7 @@ class ManagedBindingTests(unittest.TestCase):
     def test_a_menu_only_command_is_refused_for_a_managed_session_before_anything_is_recorded(self):
         self.db.adopt(self.client.pid, self.client.started)
         self.reconcile()
-        for index, text in enumerate(("/clear", "/model", "/resume", "/cost", " /STATUS now", "/help")):
+        for index, text in enumerate(("/model", "/resume", "/cost", " /STATUS now", "/help")):
             with self.subTest(text=text):
                 result = self.arbiter.submit(self.request(text, TYPE_CHAT, key=f"cmd-{index:04d}"))
                 self.assertEqual((result.state, result.reason, result.input_id), (RESULT_REJECTED, MANAGED_COMMAND, None))
@@ -579,7 +582,7 @@ class ManagedBindingTests(unittest.TestCase):
     def test_everything_else_is_admitted_and_only_owner_chat_is_refused(self):
         self.db.adopt(self.client.pid, self.client.started)
         self.reconcile()
-        for index, text in enumerate(("/compact", "/model sonnet", "/tmp/foo", "/init", "hello")):
+        for index, text in enumerate(("/compact", "/clear", "/model sonnet", "/tmp/foo", "/init", "hello")):
             result = self.arbiter.submit(self.request(text, TYPE_CHAT, key=f"ok-{index:04d}"))
             self.assertEqual((result.state, result.created), (STATE_WAITING, True), text)
         for input_type in (TYPE_TELEGRAM, TYPE_BROADCAST):

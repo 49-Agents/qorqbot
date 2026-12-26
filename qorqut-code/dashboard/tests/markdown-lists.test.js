@@ -15,7 +15,7 @@ test('nested bullets become nested lists, with bold and italics', {skip: (!chrom
     const page = await browser.newPage();
     await page.setContent('<main></main>');
     await page.evaluate(() => { window.esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])); });
-    for (const file of ['js/safe-links.js', 'js/chat-view.js']) await page.addScriptTag({path: path.join(root, file)});
+    for (const file of ['js/feedback.js', 'js/safe-links.js', 'js/chat-view.js']) await page.addScriptTag({path: path.join(root, file)});
     const shape = await page.evaluate(() => {
       const main = document.querySelector('main');
       main.innerHTML = chatViewMarkdown('**49Agents** (top level): Strategy\n\n- **Marketing**: the four channels\n  - **SEO**: sites\n  - **Personal reputation**. Three stories:\n    - *Direct*: Dorado\n    - *Second-level*: podcast\n  - **Social**: LinkedIn\n- **Agency**: clients\n1. one\n2. two');

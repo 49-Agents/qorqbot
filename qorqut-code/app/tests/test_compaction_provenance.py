@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from qorqut.domains.learnings import analysis
 from qorqut.native_chat import projection, schema, store
-from qorqut.native_chat.reader import ConversationReader
+from qorqut.native_chat.reader import ConversationReader, MAX_WINDOW
 from qorqut.native_chat.captures import Indexer, StepResult
 
 
@@ -105,6 +105,130 @@ class CompactionProvenanceTests(unittest.TestCase):
                 yield iter(row for row in records if row.offset >= offset)
         entries = ConversationReader._project(Archive(), None, "claude", "session", 0, 20)
         self.assertEqual([entry.text for entry in entries], ["Actual owner input"])
+
+    def test_handoff_index_positions_hide_bounded_windows_for_both_clients(self):
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                conn = sqlite3.connect(':memory:')
+                self.addCleanup(conn.close)
+                conn.row_factory = sqlite3.Row
+                conn.execute('CREATE TABLE principals(id TEXT PRIMARY KEY)')
+                for statement in schema.SCHEMA:
+                    conn.execute(statement)
+                conn.execute("INSERT INTO principals VALUES('agent')")
+                session = {'agent_id': 'agent', 'provider': provider, 'conversation_id': 'session',
+                           'id': 'binding', 'transcript_path': '/registered/session.jsonl'}
+                request = '<qorqut-handoff-request>File now.</qorqut-handoff-request>'
+
+                def user(text, key):
+                    if provider == 'claude':
+                        value = claude(text=text)
+                        value['uuid'] = key
+                        return value
+                    return event('user_message', message=text)
+
+                def assistant(text, key):
+                    if provider == 'claude':
+                        value = claude('assistant', text)
+                        value['uuid'] = key
+                        value['message']['id'] = key
+                        value['message']['stop_reason'] = 'end_turn'
+                        return value
+                    return {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                            'id': key, 'channel': 'final', 'content': [{'type': 'output_text', 'text': text}]}}
+
+                values = [user('Original question.', 'u1'), assistant('Before request.', 'a1'),
+                          user(request, 'request'), assistant('Hidden one.', 'a2'), user(request, 'again'),
+                          assistant('Hidden two.', 'a3'), user('Next question.', 'u2'), assistant('After owner.', 'a4')]
+                if provider == 'codex':
+                    values.insert(0, {'type': 'session_meta', 'payload': {'id': 'session'}})
+                records = [record(value, number * 10) for number, value in enumerate(values)]
+                start = 30 if provider == 'codex' else 20
+                end = start + 40
+
+                class Archive:
+                    @contextmanager
+                    def iter_records(self, receipt, offset=0, **kwargs):
+                        yield iter(row for row in records if row.offset >= offset)
+
+                class Database:
+                    @contextmanager
+                    def transaction(self, **kwargs):
+                        with conn:
+                            yield SimpleNamespace(connection=conn)
+
+                runtime = SimpleNamespace(database=Database(), application=SimpleNamespace(ensure_writes_open=lambda uow: None))
+                receipt = SimpleNamespace(record_boundary=len(records) * 10, length=len(records) * 10, sequence=1,
+                                          receipt_id='receipt', archive_id='archive', complete=True)
+                store.ensure_capture(conn, session)
+                with patch('qorqut.native_chat.captures.BATCH_RECORDS', 1):
+                    for _ in records:
+                        capture = store.get_capture(conn, 'agent', provider, 'session')
+                        Indexer(runtime)._index(Archive(), capture, session, receipt, False, StepResult())
+                capture = store.get_capture(conn, 'agent', provider, 'session')
+                state = json.loads(capture['index_state_json'])
+                self.assertEqual((state['hidden_from'], state['hidden_until']), (start, end))
+                self.assertEqual([row[0] for row in conn.execute('SELECT raw_offset FROM native_replies ORDER BY raw_offset')],
+                                 [start - 10, end + 10])
+                for begin, expected in ((0, ['Original question.', 'Before request.', 'Next question.', 'After owner.']),
+                                        (start + 10, ['Next question.', 'After owner.']),
+                                        (end, ['Next question.', 'After owner.'])):
+                    entries = ConversationReader._project(Archive(), receipt, provider, 'session', begin, receipt.record_boundary,
+                                                          hidden_from=start, hidden_until=end)
+                    self.assertEqual([entry.text for entry in entries], expected)
+                # A capture without stored positions keeps the historical projection.
+                old = ConversationReader._project(Archive(), receipt, provider, 'session', start + 10, end)
+                self.assertIn('Hidden one.', [entry.text for entry in old])
+
+    def test_handoff_unindexed_tail_tracks_markers_before_the_window_for_both_clients(self):
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                request = '<qorqut-handoff-request>File now.</qorqut-handoff-request>'
+                if provider == 'claude':
+                    values = [self.user(provider, 'Earlier.'), self.user(provider, request),
+                              self.final(provider), self.user(provider, 'Next question.'), self.final(provider)]
+                else:
+                    values = [self.user(provider, 'Earlier.'), self.user(provider, request),
+                              self.final(provider), self.user(provider, 'Next question.'), self.final(provider)]
+                records = [record(value, number * 10) for number, value in enumerate(values)]
+
+                class Archive:
+                    @contextmanager
+                    def iter_records(self, receipt, offset=0, **kwargs):
+                        yield iter(row for row in records if row.offset >= offset)
+
+                reader = ConversationReader
+                for begin, expected in ((0, ['Earlier.', 'Next question.', 'Continuing.']),
+                                        (20, ['Next question.', 'Continuing.'])):
+                    tail = reader._project(Archive(), None, provider, 'session', begin, 50, indexed_offset=10)
+                    indexed = reader._project(Archive(), None, provider, 'session', begin, 50, indexed_offset=50,
+                                              hidden_from=10, hidden_until=30)
+                    self.assertEqual([entry.text for entry in tail], expected)
+                    self.assertEqual([entry.text for entry in indexed], expected)
+
+    def test_handoff_large_unindexed_gap_uses_index_state_without_scanning(self):
+        start = MAX_WINDOW + 20
+        records = [record(self.user('claude', '<qorqut-handoff-request>File.</qorqut-handoff-request>'), 0),
+                   record(self.final('claude'), start)]
+
+        class Archive:
+            def __init__(self):
+                self.offsets = []
+
+            @contextmanager
+            def iter_records(self, receipt, offset=0, **kwargs):
+                self.offsets.append(offset)
+                yield iter(row for row in records if row.offset >= offset)
+
+        archive = Archive()
+        shown = ConversationReader._project(archive, None, 'claude', 'session', start, start + 10, indexed_offset=0)
+        self.assertEqual([entry.text for entry in shown], ['Continuing.'])
+        self.assertEqual(archive.offsets, [start])
+        archive = Archive()
+        hidden = ConversationReader._project(archive, None, 'claude', 'session', start, start + 10,
+                                             indexed_offset=0, hidden_from=0)
+        self.assertEqual(hidden, [])
+        self.assertEqual(archive.offsets, [start])
 
     def test_reply_counter_does_not_advance_owner_work_for_summary_only_turn(self):
         conn = sqlite3.connect(":memory:")

@@ -6,8 +6,8 @@ Qorqut host, not an independent production server: the host service
 authenticated HTTP MCP endpoint from one process. Agents run as managed
 sessions by default. Terminals are a legacy option for the whole installation,
 chosen in Settings, and are offered only where `tmux` is installed; the dashboard
-then shows each agent's Terminal beside its Chat, and the owner's own Workspace
-shell appears in the agents menu.
+then shows each agent's Terminal beside its Chat, and a Terminal button beside the
+Settings gear opens the owner's own Workspace shell.
 `start.sh` launches that service; `server.py` is only a thin entry point that
 forwards its arguments to it. There is no project-chat subprocess, CLI domain
 bridge, per-agent MCP server or arbitrary command runner.
@@ -57,12 +57,12 @@ opens the Signoff in Focus, where it is read, edited and answered. A row waiting
 on the owner has an accent edge; decided rows are quieter. A nearby row rereads
 its Signoff, so it follows decisions made elsewhere. Showing the row is never an
 owner read. Drawer and Focus layouts are unchanged.
-Check: `node --test tests/signoff-chat-reference.test.js`.
+Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k signoff-chat-reference.test.js`.
 
 The Focus toolbar keeps Browser/Desktop fixed on the left and shows pending
 Signoffs in a scrolling row on the right. Each opens the existing review window;
 only a decision removes it. Browser, Desktop and Viewbox open inside the board below
-that row, filling its height under the same pill Close, and the toolbar switches
+that row, filling its height under the same Close at the right, and the toolbar switches
 between them; a surface carries no browser-versus-desktop switch or reconnect of its
 own. Viewbox links still open their existing Focus detail.
 Check: `node tests/test_focus_signoff_queue_browser.js`.
@@ -76,7 +76,7 @@ card in Chat or a record shows the button only, since a conversation is already
 beside it. These items are left out of the Signoffs count; the tab shows an outlined
 to-read count only when no decision is waiting. Their Focus chips show an eye, read "Attention" and
 come after the decisions, and their notification is titled "For your attention".
-Check: `node --test tests/signoff-acknowledge.test.js`.
+Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k signoff-acknowledge.test.js`.
 
 ## Setup and lifecycle
 
@@ -109,31 +109,44 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
 
 ## Shell and navigation
 
+- **The start.** `js/start.js` is the first script. Before the other scripts and the styles load it asks
+  `GET /api/root/start` for what the page reads at its start: a stream with one line per part, each the answer of an
+  ordinary route. `api(path)` takes the part that stands for its path; the due reminders are taken by name. A part is
+  good for 3 seconds after it arrived and until a change that can show in it: `KINDS` names the kinds of each part, a part
+  without them is void after every change, and a write of this page counts for the kinds that its name tells
+  (`API_WRITES` in `js/core.js`), else for all. The stream goes on for the other parts. Without a part (an older
+  server, a broken stream), or when it is not there 1.5 seconds after it was asked for, the reader sends its own request.
+  An embedded pane starts no stream. What nobody sees at first (`pageStart.later`: backup notices, the update check,
+  the calendar list, browser surfaces, workspace types, notes that are not on the screen) waits for the first content
+  and an idle moment, at the latest 2 seconds. Check: `node --test qorqut-code/dashboard/tests/start.test.js`.
 - **No Todo tab.** The agent workspace has no Todo board for any agent; the owner keeps
   todos as "-" lines in the Focus notes (the feather left of Browser in Focus returns to them). A saved
   or linked `attentionBoard` view opens Focus, and task links open the task record in
   Focus. The server's todo operations are unchanged for agents.
-  Check: `node --test tests/todo-tab-removed.test.js tests/task-focus-routing.test.js`.
-- **Chat focus.** The top strip of the chat input, above a thin line, shows Ordubashy's
-  icon and recorded focus; input and focus are one box. Click the strip to expand or
-  collapse; the button also works with Enter and Space. Expanded, it shows his intent
-  and the names and focus of other active agents with a recorded focus; agents without
-  one are hidden, and a long list scrolls inside a fixed maximum height. Icons, working
-  dots and the arrow centre on the middle of the capitals of their text line (on the
-  line box where the browser cannot trim text). The pane requests only focus
-  projections and does not display Todo lists or workflow steps. A workflow focus is
-  titled by the agent's intent for the run (not repeated below), else by the last part
-  of its reference in plain words ("get-set-up" shows as "Get set up"); a workflow
-  reference is never shown. Other-agent reads
-  stop while collapsed, and all focus reads stop when the chat is hidden.
-  Working dots remain tied to the chat's
-  own session. Check: `node --test tests/chat-focus.test.js` (requires Playwright Chromium).
-- **No main menu.** The Agents navigation (roster, Walkthrough and Settings below it)
-  is the only navigation. A non-Agent top-level page such as Settings offers one
-  **Back to agents** action. First visits open Global → Agents with the registered
-  Ordubashy selected; explicit URL destinations win over the saved workspace
-  route, and a missing saved agent falls back to Ordubashy, then the first
-  Global agent. Check: `node tests/test_initial_navigation.js`.
+  Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k todo-tab-removed.test.js` and `-k task-focus-routing.test.js`.
+- **Chat sessions.** The top strip of the chat input shows Ordubashy's sessions.
+  Click the strip or use its button to expand or collapse the list. Running and
+  queued sessions appear before ended and crashed sessions, newest first within each
+  group. A session title opens its conversation in the existing read-only Chat view;
+  Back returns to the main conversation and its draft. Working dots remain tied to
+  the main chat. Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-focus.test.js` (requires Playwright Chromium).
+- **Watcher.** The Watcher is a fixed first row of that strip. The row says whether it is
+  running, when it runs next, that it is starting soon or that it is off. It opens read-only,
+  like a session. A **Turn on** button shows there when the Watcher is stopped. On a phone it
+  is the "Watcher" line in the Screens list.
+- **No main menu.** A plain visit opens Global → Agents with Ordubashy on screen.
+  Other saved pages reopen, and an explicit URL wins over them. The Settings gear is at
+  the top right, or top left on a phone. A page such as Settings offers one **Back to
+  agents** action. While another agent or the shell is on screen, **Back to Ordubashy**
+  returns.
+- **What waits, seen from anywhere.** The Focus tab, and on a phone the Screens
+  button, carry the number of Signoffs and due reminders waiting for the owner, red when
+  one of them blocks work (`js/waiting-mark.js`, read at most once a minute while the page is visible).
+  On the Screens side of a phone, a dot on the Chat button says that the agent whose chat
+  it shows has replied (`js/reply-notifications.js`).
+- **Phone.** A narrow window shows either **Chat** or **Screens** (`js/phone-workspace.js`).
+  On the Screens side the button at the left lists the pane's views, then "Watcher" and
+  "Settings".
 - **Global and projects.** The workspace selector keeps **Global** above the
   projects. Global has no selected project and
   keeps the personal task drawer. Global pages use `#/global/<page>` with refresh
@@ -146,31 +159,27 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   `tests/test_project_creation_absent_browser.js`,
   `tests/test_agent_pane_destinations_browser.js`.
 - **Archive and restore.** Applied project-archive Signoffs refresh the workspace
-  menu while preserving the Global review panel; the drawer Charts view lists
+  menu while preserving the Global review panel; Settings > Projects lists
   archived projects with Restore (`GET /api/root/projects/archived`,
-  `POST /api/root/project-restore`). Checks:
-  `tests/test_project_archive_browser.js`, `tests/test_project_restore_browser.js`.
-- **Global roster.** Agents lists the active Global agents (Ordubashy, the
-  Learning Applier and any number of `global-worker` agents) from
-  `/api/root/agents`, then Walkthrough and Settings below a rule. There
-  are no lookup or pin controls. A saved or linked agent that is not an active
-  Global agent shows "This agent is no longer active. Its history is kept." and
-  falls back to Ordubashy, as does a saved or linked selection of the retired workspace shell (without a message). Check: `node tests/test_global_roster_browser.js`.
-- **Weekly report.** Desktop agent navigation counts the selected agent's actions
-  for today and the previous six days in the installation timezone. It follows
-  every page of the date-filtered action read before displaying totals; failed
-  pages show an unavailable state. Selecting a day filters the complete weekly
-  action list. Task totals remain the separate historical counts across workspaces.
-  Check: `node --test tests/agent-nav-overlay.test.js` (requires Playwright Chromium).
+  `POST /api/root/project-restore`).
+- **Global agents.** `/api/root/agents` lists Ordubashy, the Learning Applier and the
+  Watcher. Ordubashy is the agent on screen. The Learning Applier opens only from a direct
+  link (`?agent=<id>`, an old Context link or a change link in Chat). A link to the
+  Watcher opens its session view. A link to an agent that is no longer active says "This
+  agent is no longer active. Its history is kept."
 - **Testing mode.** Global Settings has one owner-wide Testing mode switch, off by
   default, stored per owner in the runtime's dashboard preferences and read/written
-  through `GET|POST /api/root/testing-mode`. While it is off, Overseer stays in the
-  Global roster with a dimmed avatar and an accessible "Available in testing
-  mode only" label; selecting it shows one restrained centered availability
-  state instead of mounting its chat or agent pane. Saved pins and other preferences are untouched, and a
+  through `GET|POST /api/root/testing-mode`. While it is off, a link to Overseer
+  shows one restrained centered availability state instead of mounting its chat or
+  agent pane. Saved pins and other preferences are untouched, and a
   failed or unknown preference read stays closed. Turning it back on restores the
-  normal Overseer view without stopping any backend session.
-- **Agent-pane views.** Context is the Learning Applier's first tab (graph and
+  normal Overseer view without stopping any backend session. It also gates six views of Ordubashy's
+  pane: Timeline, Journal, Files, Explorer, Expert agents and Agentic layer (`AGPAD_TESTING_VIEWS` in
+  `js/agentpane.js`); only the screens are hidden, so expert sessions keep running.
+- **Agent-pane views.** Coming back to an agent, or reloading, opens the tab left there;
+  a new visit opens the agent's first tab, and a link that names a view always wins.
+  Search text, open folders and scroll position of Work, Explorer and Files stay while
+  the page is open. Context is the Learning Applier's first tab (graph and
   object details, People, Learning, Filed context, source editing and Upload);
   Tables, Calendar, Costs and Charts are shared-drawer tabs. Old `#/global/context`,
   `/learning`, `#/global/tables` and `#/global/calendar` URLs translate to the
@@ -186,8 +195,8 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   `tests/test_overview_drawer_browser.js`.
 - **Global Routines and Signoffs** read root-scoped routine and `/api/root/signoffs`
   records, refresh every 12 seconds while open and use the same review cards as
-  project Signoffs. Routines take registered program ids and typed arguments,
-  never shell strings. Check: `node tests/test_global_routines_browser.js`.
+  project Signoffs. Routines (script schedules) are read-only here: they take registered program ids and typed arguments,
+  never shell strings, and are managed through the `schedules_*` tools. Check: `node tests/test_global_routines_browser.js`.
 
 ## Focus, attention and conversations
 
@@ -199,11 +208,11 @@ Journal's status ball (`js/status-ball.js`, `css/status-ball.css`), and the stat
 with the text. Until the owner saves anything it shows "Your notes here"; after that it
 keeps exactly what they left, even empty. No agent
 reads or writes the notes, and agents cannot place anything on Focus. Check:
-`node --test tests/focus-notes.test.js`.
+`python3 qorqut-code/tools/run_tests.py --suite dashboard -k focus-notes.test.js`.
 
 - A thread opens in the Chat area on the left, under a header with "‹ Chat" and the
   thread's title; the record's details fill the board on the right, under the launcher
-  row, with a pill Close. "‹ Chat" or Close hands the left side back to the main Chat,
+  row, with Close at the right end of its header. "‹ Chat" or Close hands the left side back to the main Chat,
   draft and all. The record-type icon tab shows that record's full-width dashboard, Back
   restores a prior record's tab and edits, and Escape closes. Where Focus runs without
   that Chat area beside it, threads stay in the board. Thread messages render like the
@@ -212,11 +221,11 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   Reads and sends use `owner_conversation_get`, `owner_conversation_send` and
   `owner_conversation_mark_read`; only a visible Chat selection/load through the latest
   sequence acknowledges it. Source-keyed drafts survive closing and reopening the record. See
-  [the record workspace](docs/RECORD-WORKSPACE.md). Check: `node --test tests/chat-takeover.test.js`.
+  [the record workspace](docs/RECORD-WORKSPACE.md). Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-takeover.test.js`.
 - Focus's top area is one row: Notes, Browser and Desktop (and Calendar while a calendar is connected,
   see [Calendar](#calendar)), a thin divider that shows only while the queue does, then the attention queue (pending Signoffs, due reminders, calendar events and recovery
   actions, `/root/attention-queue`), which scrolls sideways when it does not fit. Check:
-  `node --test tests/focus-strip-row.test.js`. Reply
+  `python3 qorqut-code/tools/run_tests.py --suite dashboard -k focus-strip-row.test.js`. Reply
   notifications poll `/root/reply-notifications` every 10 seconds while visible and
   every 30 seconds hidden. Checks: `tests/test_attention_queue_browser.js`,
   `tests/test_owner_attention_browser.js`, `tests/test_reply_notifications_browser.js`.
@@ -226,7 +235,7 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   until the owner right-clicks it away. Discards are saved per owner on the server
   (`POST /root/attention-queue` with `discarded`, kept 30 days) and never touch the provider
   event. The browser reads a window from seven days back to two hours ahead (see
-  [Calendar](#calendar)). Check: `node --test tests/calendar-attention.test.js`.
+  [Calendar](#calendar)). Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-attention.test.js`.
 - Task state circles update optimistically (a dashed outline marks saving), serialize
   per task and reconcile on failure. Check: `node tests/test_task_state.js`.
 - Story and Email Task types show an icon in place of the state ball, with no
@@ -244,7 +253,7 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   unlinks only explicit associations.
   Canonical Action/document/table readers and Project per-family envelopes stay in the
   pane. Reminders open as a safe text/schedule/state reader; automation items are routines
-  whose runs page through the scoped `routines_runs`, with job detail only through
+  whose runs page through the scoped `schedules_history` (`runs: true`), with job detail only through
   `jobs_get`. A typed Project chat reference keeps its chip and adds an Open Project
   action. Checks:
   `tests/test_global_tasks_browser.js`, `tests/test_project_tasks_browser.js`,
@@ -284,17 +293,8 @@ the persistent native Chat (`js/global-chat.js`) over
 Checks: `tests/test_global_chat_browser.js`, `tests/test_chat_view_browser.js`,
 `tests/test_chat_parity_browser.js`, `node tests/test_safe_links.js`.
 
-### Retained components
-
-No normal Broadcast entry point is currently exposed in the
-navigation. Its modules (`js/broadcast.js`, `css/broadcast.css`)
-and draft lifecycle are retained, and they are covered only
-as components mounted directly in a test page, not as reachable features. Checks:
-`tests/test_broadcast_browser.js` and
-`tests/test_broadcast_real_browser.js` (direct `renderBroadcast` mounts).
-
-Shift+Tab cycles agents on Global → Agents; hold Tab and press O to jump to
-Ordubashy on Global → Agents (not while typing or with a dialog open). Check: `tests/test_agent_shortcuts_browser.js`.
+Hold Tab and press O to jump to Ordubashy (not while typing or with a dialog open).
+Tab and Shift+Tab only move between controls.
 
 ## Agent pane workspaces
 
@@ -304,7 +304,7 @@ presentation actions, and the pane derives its views from the selected agent's r
 Renderers register with `window.registerWorkspaceRenderer(name, {mount, tick?,
 dispose?, leading?, views:{key:{label,icon}}})`; duplicate names and malformed
 definitions throw. Core registers the `focus_board` renderer (Focus, first tab). The
-built-in Focus declaration, which supports the `ordubashy` and `global-worker` roles,
+built-in Focus declaration, which supports the `ordubashy` role,
 is only a fallback for the time before a server declaration is available (the
 best-effort `workspace_types` read is pending, unavailable or malformed). Once the
 server returns a list of types, that declaration replaces the fallback entirely,
@@ -318,6 +318,21 @@ manifest (`{extensions:[{id, assets:{scripts, styles}}]}`). Each asset must be a
 same-origin `/extensions/<id>/assets/<file>.js|.css` path of that extension and is
 loaded once; a failed or malformed entry leaves its workspace unsupported. A server
 without the endpoint, or with an empty list, is core-only and loads nothing.
+
+The built-in `record_lists` renderer (`js/record-lists.js`, `css/record-lists.css`)
+draws a pane tab an extension declares in its manifest (`workspace`,
+[EXTENSION-CONTRACT](../docs/EXTENSION-CONTRACT.md) section 6), so the extension ships
+no asset of its own for it. Its type key is `ext_` and the extension's id (a
+namespace the pane's own view keys cannot take), its tab wears the workspace's `name`
+and the icon of its first list, it is offered while the extension is ready and on for
+the agent's role, and it carries the declared `lists`. The tab copies
+the Focus row's launchers (one per list, the first selected), then reads the selected
+list's `record_types` through the owner-only `tasks_records_list` read, grouped by
+project, with a Story's children nested under it, a "Show closed" toggle and an "Open
+file" button for a record whose `fields.file` is a path. The Focus row's signoff queue
+is mounted above the lists, filtered to the pending signoffs whose source is a record in
+any of the tab's lists. With no extension declaring a workspace, nothing in the pane
+changes.
 
 ### Viewbox
 
@@ -352,11 +367,13 @@ owner table page. Checks: `tests/test_agent_viewbox_browser.js` (stub API) and
 
 ## Timelines
 
-`js/agent-work.js` is the Work tab in Ordubashy's pane, just before the Explorer: the active work (Tasks and Stories, plus Routines) in one read-only view, for all projects or for one (the scope button beside the search field), grouped by status, as a List or a Board (the two buttons at the right). Moving work shows under Needs your input, Working, Blocked and Open; waiting or snoozed work sits in one folded group, and Routines come last. Each scope's top-level Tasks are read through `tasks_list` (100 a page) and its Routines through `/routines`, the Routines only after the Tasks have painted, so the Task groups never wait for the slower Routine reads; Customer and email records are left out. A row is its title with the project name, subtasks chip, due date and workers at the right; the status line is the row's tooltip. A scope's rows show as soon as its read returns, and what was last read is kept for the page's life, so the tab paints at once on a later visit and then reads again quietly. A row opens the record reader (`js/record-workspace.js`) in place of the list, paired with the Chat area as in the Explorer; closing it brings the list back and reads again quietly. `css/agent-work.css` holds its few own rules. Tests: `tests/agent-work.test.js`.
+`js/agent-work.js` is the Work tab in Ordubashy's pane, just before the Explorer: the active work (Tasks and Stories, plus Routines) in one view, for all projects or for one (the project picker beside the search field), grouped by status, as a List or a Board (the switch at the right). "New task" opens the Task or Project-task form and comes back to Work when it closes; a row's circle opens the Task page's status menu and changes the status there. Moving work shows under Needs your input, Working, Blocked and Open; waiting or snoozed work sits in one folded group, then come Routines, and last a folded Finished group, read only when it is opened (25 a scope, "Show more" for the rest). The open Tasks and the Routines of every scope shown come in one read, `GET /api/root/work` (`?project=` for one scope), and are painted together; a server without it is read scope by scope through `tasks_list` (100 a page) and then `/routines`. Customer and email records are left out. A row is its title with the project name, subtasks chip, due date and workers at the right; the status line is the row's tooltip, or a line under the title where there is no pointer. Search also finds subtasks by title and opens their parent. A Routine's row opens the read-only routine reader; Routines that could not be read say so, with Retry. The read is also made once when the start of the page has settled (`js/start.js`), and what was last read is kept for the page's life, so the tab paints at once on a later visit and then reads again quietly, as it does when a Task or Routine changes elsewhere (`onChange`, at most every five seconds, `agentFilesPaced` in `js/agent-files.js`). A row opens the record reader (`js/record-workspace.js`) in place of the list, paired with the Chat area as in the Explorer; closing it brings the list back and reads again quietly. `css/agent-work.css` holds its few own rules. Tests: `tests/agent-work.test.js`.
 
-`js/agent-explorer.js` is the Explorer tab in Ordubashy's pane, after Journal: the operational layer as one read-only tree. Global is the root; under it sit the Projects (in the owner's sidebar order), then Global's own Tasks; a Project or a Task opens onto its Tasks. A level is read when its row is first expanded, through `tasks_list` with `parent_id` in that scope (100 a page, "Show more" for the rest). Finished Tasks are left out until the switch beside the search field is on, and then show crossed; a Task whose Tasks are all finished has no arrow. Search matches Project names in the page and asks each scope's `tasks_list` search, and lists the matches flat. Selecting a row opens the record reader (`js/record-workspace.js`) on the right, paired with the Chat area as in Focus (`agpadPairedView` in `js/agentpane.js`, `agentWorkspacePairedCurrent` in `js/agent-workspace.js`); the Global row has no record page: a click on it only opens or closes it, like its arrow. The tree is built from the Files tab's parts (`css/agent-files.css`); `css/agent-explorer.css` holds its few own rules. Tests: `tests/agent-explorer.test.js`.
+`js/agent-explorer.js` is the Explorer tab in Ordubashy's pane, after Journal and only in Testing mode: the operational layer as one read-only chart. Every Project, subproject and Story is a node under the one it belongs to, and Global stands beside them; `js/explorer-chart.js` holds what stands on the chart (`model`), where (`places`, `settle`) and the board that draws it (`board`). "Open now" leaves out what has no open work, "Everything" shows all of it, with the quiet parts faded. A click on a node drops down its Tasks: what needs the user first, then the rest, with what is put off under Later and finished ones under Done (a Story carries its own; a Project's are read when "Show finished" is pressed). A Task, or "Open project" and "Open story", opens the record reader (`js/record-workspace.js`) in place of the chart, paired with the Chat area as in Focus (`agpadPairedView` in `js/agentpane.js`, `agentWorkspacePairedCurrent` in `js/agent-workspace.js`); closing it brings the chart back where it was. Search looks through the Project, Story and open Task titles the chart was drawn from. Reading is one `tasks_list` per scope without `parent_id` (all unfinished Tasks, 100 a page, six scopes at a time); a scope that fails keeps what it showed, is tried again later and offers "Try again". When Tasks change the chart reads the scopes that changed again, at most every 20 seconds and not while a record is open. It is laid out for the pane it stands in until the user drags a node; from then on every node of that view keeps its place (`qorqut.explorer.chart` in localStorage), new ones get a free place under their parent, and "Tidy up" lays it out again. `css/agent-explorer.css` holds the styles. The file also carries `agentSplitMount`, the list divider that Settings and an Expert agent's work folder use. Tests: `tests/explorer-chart.test.js`, `tests/agent-explorer.test.js`.
 
-`js/timeline-panel.js` draws the owner's read-only view of an item's timeline. `timelineJournalMount` is the journal the record reader (`js/record-workspace.js`) shows as the Timeline tab of a Task or Project, the tab a record opens on: every entry, open question and closed question newest first in the look of the rail Timeline page (`css/agent-timeline.css`), removed entries struck through, the owner's quoted words behind the row's chevron; it reads `timeline_view` with `history: true` each time the tab is shown, and a thread shows no timeline. `timelinePanelMount` is the older panel: the current state (goal, decisions, facts, latest progress, open questions) with a History switch. Open questions for the owner are question Signoffs: the sign-off strip marks them with a question icon (`asks` on the queue row, `signoffIcon` in `js/attention-queue.js`), and `js/signoffs.js` draws them as a heading, one button per choice, a "Something else…" field and Send (`sgIsAsk`). All text goes through `timelineEsc`. Tests: `tests/timeline-panel.test.js`.
+A Task's page opens from one read, `GET /api/root/task-view` (`rwTaskView` in `js/record-workspace.js`): the Task, the first page of its timeline, its related records, the people it can be given to and, for a record type, the record types. A press on a row of the Work tab starts it. Each part is used once, by the first reader of that part; a part that failed, a change since the read began of a kind that can show on the page (`RW_VIEW_KINDS`) in the Task's project or without a project, and a server without the route all mean that the reader asks for itself, as every later refresh does; after a change the whole view is asked for once more first.
+
+`js/timeline-panel.js` draws the owner's read-only view of an item's timeline. `timelineJournalMount` is the journal the record reader (`js/record-workspace.js`) shows as the Timeline tab of a Task or Project, the tab a record opens on: every entry, open question and closed question newest first in the look of the rail Timeline page (`css/agent-timeline.css`), removed entries struck through, the owner's quoted words behind the row's chevron; it reads `timeline_view` with `history: true, newest: true` each time the tab is shown (the first time the newest page is painted at once and the older ones join below it; a server that answers without `newest` is read to the end first), and a thread shows no timeline. Open questions for the owner are question Signoffs: the sign-off strip marks them with a question icon (`asks` on the queue row, `signoffIcon` in `js/attention-queue.js`), and `js/signoffs.js` draws them as a heading, one button per choice, a "Something else…" field and Send (`sgIsAsk`). All text goes through `timelineEsc`. Tests: `tests/timeline-panel.test.js`.
 
 ## Calendar
 
@@ -373,26 +390,29 @@ and the drawer Calendar, never a provider change, and a recurring event's status
 belongs to the clicked occurrence. Checks: `tests/test_calendar_browser.js` (needs the
 host fixture) and
 `PLAYWRIGHT_MODULE=/path/to/playwright node tests/test_agent_calendar_browser.js`.
-Timezone regression checks: `node --test tests/calendar-timezone.test.js tests/calendar-focus.test.js`
-and `PLAYWRIGHT_MODULE=/path/to/playwright CHROME_PATH=/path/to/chrome node --test tests/calendar-timezone-browser.test.js`.
+Timezone regression checks: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone.test.js` and `-k calendar-focus.test.js`,
+and `PLAYWRIGHT_MODULE=/path/to/playwright CHROME_PATH=/path/to/chrome python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone-browser.test.js`.
 
 Until a calendar can be connected from the app, a new user never meets the Calendar as a dead end. Every way into it (the
 Focus launcher, the pane's Calendar view, `?workspace=calendar` and old `#/global/calendar` links) exists only while the
 calendar list (`calendar_calendars_list`) says `configured`; while that is unknown, failed or false there is none
 (`calendarConnection` in `js/global-calendar.js`). The answer comes from the reads that already happen (the attention
 strip's calendar read, opening the Calendar) plus one check when the first agent pane mounts; a link that arrives before
-that check waits for it. The walkthrough has no Calendar step (progress saved there resumes at Projects). An empty Calendar
+that check waits for it. The walkthrough has no Calendar step (progress saved there resumes at the hello). An empty Calendar
 says only "No calendar connected yet."; the developer guide is linked there in Testing mode alone. Checks:
-`node --test tests/testing-mode-views.test.js tests/calendar-focus.test.js tests/onboarding-plan.test.js`, and with
-Chrome `tests/focus-strip-row.test.js` and `tests/calendar-timezone-browser.test.js`.
+`python3 qorqut-code/tools/run_tests.py --suite dashboard -k testing-mode-views.test.js`, `-k calendar-focus.test.js` and `-k onboarding-plan.test.js`, and with
+Chrome `-k focus-strip-row.test.js` and `-k calendar-timezone-browser.test.js`.
 
-## Tasks, notes and uploads
+## Tasks and notes
 
 - The task drawer shows open tasks assigned to the current human across authorized
   projects in Global, and only the selected project's tasks in a project workspace
   (`GET /api/me/tasks`). Tasks keep their project; details and edits always use the
   owning project. Check: `tests/test_personal_tasks_browser.js`.
-- Tables provides typed inline cell editing, search and sorting; row edits stay local
+- A table opens in Focus, where it can be searched, sorted and exported as CSV over all its
+  rows. A tables link that names no table opens the list of all tables there
+  (`docs/RECORD-WORKSPACE.md`).
+- The Tables screen provides typed inline cell editing, search and sorting; row edits stay local
   drafts until Save, and column settings save separately. Topics is the only tag kind.
   Global → Tables reuses the view for Global general tables through
   `/root/operations/<op>` with an explicit `scope: "global"`. Checks:
@@ -407,12 +427,7 @@ Chrome `tests/focus-strip-row.test.js` and `tests/calendar-timezone-browser.test
   Reopening the same scope paints the last successful in-memory list immediately and
   refreshes in the background; an unchanged response keeps the editor intact. Failed
   initial loads offer Retry, and failed refreshes retain the visible notes. Check:
-  `PLAYWRIGHT_MODULE=/path/to/playwright node --test tests/journal-loading.test.js`.
-- The upload form has a **Context | Call | Meeting** switch and participant typeahead
-  over People. Global uploads go through `/api/root/context/upload` and
-  `/api/root/context/people`, are owner-only and refuse media or data files. Checks:
-  `tests/test_uploads.js`, `tests/test_upload_participants_browser.js`,
-  `tests/test_global_uploads_browser.js`.
+  `PLAYWRIGHT_MODULE=/path/to/playwright python3 qorqut-code/tools/run_tests.py --suite dashboard -k journal-loading.test.js`.
 - The completed-actions capture button and owner journal are Global-only.
 - Stored email references (Focus cards, Context links, record panels, Signoff
   questions) show a historical-reference note and never call a mail endpoint.
@@ -420,18 +435,28 @@ Chrome `tests/focus-strip-row.test.js` and `tests/calendar-timezone-browser.test
 
 ## Context
 
-The brain icon opens Context: Learning, Graph, Tasks, Tables and People. Learning
-review cards are queued per browser, show saving feedback and keep drafts when
+The brain icon opens the Context graph (`js/context-brain.js`): families of records on
+a canvas, a search that also looks in the text, and a card with the record's text, its
+relationships and, when asked, its sources and history. It is read once; when Context
+changes, a button offers the new version. The pages behind `#/global/context/…` are
+Graph, People, Learning and Filed context. Learning review cards are queued per
+browser, show saving feedback, say on the card what went wrong, and keep drafts when
 confirmation fails. The Learning page separates factual review from a paginated,
 read-only view of retained procedural records: the browser loads one bounded
 inventory page at a time, reassembles an oversized detail page's byte stream with
-the same evidence/history selection in bounded steps (a Continue control keeps a
+the same evidence/history selection in bounded steps (a Keep loading button keeps a
 partially read page, and a failed chunk is retried from its saved cursor), and then
 follows each collection cursor, merging sources by (run, session) and history
 events by event ID. Retained deltas have no decision, edit, work or reconciliation
 controls. Checks: `node tests/test_learning.js`, `node tests/test_learning_history.js`,
 and the real Chromium acceptance with every response intercepted:
 `PLAYWRIGHT_MODULE=<node_modules/playwright> node tests/test_learning_history_browser.js`.
+
+`js/context-brain.js` is the read-only Context graph in Ordubashy's pane. "Everything" is a map of every record and link, drawn by
+`js/context-map.js` with the vendored force-graph; "Main" is a chart of the 20 most linked records on the Explorer's board
+(`js/explorer-chart.js`). A click drops down what is known about a record: its text, the records linked to it and, when asked, its sources and
+history (`js/context-published.js`). A search that no name matches looks in the records' text. Both views come from one
+`context_overview` read, made again once a minute while the graph is on screen; the view and moved records are kept in the browser.
 
 The published Context graph and People pages read canonical objects through
 `context_home`, `context_find`, `context_object` and `context_expand`
@@ -464,8 +489,18 @@ owner-only `/api/root/files/*` routes. Checks: `tests/test_file_viewer_browser.j
 
 ## Tests
 
-From this directory, with the host's `app` checkout and an interpreter that has the pinned
-Operations and Context engines installed:
+The Node `--test` files run through the repository's test runner, invoked from the
+repository root; the per-feature `Check:` commands in this document are that runner's
+dashboard suite with a `-k` file filter (see [Running tests](../README.md#running-tests)):
+
+```sh
+python3 qorqut-code/tools/run_tests.py --suite dashboard
+python3 qorqut-code/tools/run_tests.py --suite dashboard -k calendar-timezone.test.js
+```
+
+Plain-script browser fixtures are run directly, from this directory, with the host's
+`app` checkout and an interpreter that has the pinned Operations and Context engines
+installed:
 
 ```sh
 QORQUT_CORE_ROOT=/absolute/path/to/qorqut-code/app \
@@ -479,7 +514,7 @@ python3 -m pytest -q tests/test_foreground_launcher.py
 Browser fixtures use real assets with synthetic API responses and never launch Claude. They need Playwright with Chromium: set `PLAYWRIGHT_MODULE` (or
 `NODE_PATH`) and, for an existing browser, `PLAYWRIGHT_CHROMIUM_EXECUTABLE` (the Global
 task check uses `CHROMIUM_PATH`). Plain Node checks need no browser, for example
-`node tests/test_learning.js`, `tests/test_routines.js`, `tests/test_task_state.js`,
+`node tests/test_learning.js`, `tests/test_task_state.js`,
 `tests/test_safe_links.js` and `tests/test_san_juan_time.js`. Several legacy host tests
 need modules that have moved to the separate Operations engine; run only the focused
 fixture that matches the change.

@@ -33,24 +33,10 @@
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "attention-continue",
-      "kind": "instruction",
-      "path": "messages/attention-continue.md",
-      "description": "Attention continue",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
       "id": "attention-data",
       "kind": "instruction",
       "path": "messages/attention-data.md",
       "description": "Attention data",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-detach",
-      "kind": "instruction",
-      "path": "messages/attention-detach.md",
-      "description": "Attention detach",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
@@ -59,20 +45,6 @@
       "path": "messages/attention-empty.md",
       "description": "Attention empty",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-focus",
-      "kind": "instruction",
-      "path": "messages/attention-focus.md",
-      "description": "Attention focus",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-focus-transition",
-      "kind": "instruction",
-      "path": "messages/attention-focus-transition.md",
-      "description": "attention focus transition",
-      "when_to_use": "agents/attention.py"
     },
     {
       "id": "attention-more",
@@ -110,38 +82,10 @@
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "attention-focus-held",
-      "kind": "instruction",
-      "path": "messages/attention-focus-held.md",
-      "description": "Attention focus held",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-step-returned",
-      "kind": "instruction",
-      "path": "messages/attention-step-returned.md",
-      "description": "Attention step returned",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-step-waiting",
-      "kind": "instruction",
-      "path": "messages/attention-step-waiting.md",
-      "description": "Attention step waiting",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
       "id": "attention-team-available",
       "kind": "instruction",
       "path": "messages/attention-team-available.md",
       "description": "Attention team available",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-team-awaiting",
-      "kind": "instruction",
-      "path": "messages/attention-team-awaiting.md",
-      "description": "Attention team awaiting",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
@@ -369,27 +313,6 @@
       "when_to_use": "bootstrap/mcp_reconnect.py"
     },
     {
-      "id": "delegated-worker-continue",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-continue.md",
-      "description": "delegated worker continue",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
-      "id": "delegated-worker-rules",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-rules.md",
-      "description": "delegated worker rules",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
-      "id": "delegated-worker-start",
-      "kind": "instruction",
-      "path": "messages/delegated-worker-start.md",
-      "description": "delegated worker start",
-      "when_to_use": "bootstrap/delegated_runtime.py"
-    },
-    {
       "id": "environment-guidance",
       "kind": "instruction",
       "path": "messages/environment-guidance.md",
@@ -450,7 +373,21 @@
       "kind": "instruction",
       "path": "messages/inbox-nudge.md",
       "description": "inbox nudge",
-      "when_to_use": "inbox_nudges/contracts.py"
+      "when_to_use": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-more",
+      "kind": "instruction",
+      "path": "messages/inbox-nudge-more.md",
+      "description": "inbox nudge more",
+      "when_to_use": "native_chat/nudges.py"
+    },
+    {
+      "id": "inbox-nudge-rows",
+      "kind": "instruction",
+      "path": "messages/inbox-nudge-rows.md",
+      "description": "inbox nudge rows",
+      "when_to_use": "native_chat/nudges.py"
     },
     {
       "id": "initial-learning-assignment",
@@ -464,6 +401,13 @@
       "kind": "instruction",
       "path": "messages/initial-ordubashy-assignment.md",
       "description": "initial ordubashy assignment",
+      "when_to_use": "bootstrap/initialize.py"
+    },
+    {
+      "id": "initial-watcher-assignment",
+      "kind": "instruction",
+      "path": "messages/initial-watcher-assignment.md",
+      "description": "initial watcher assignment",
       "when_to_use": "bootstrap/initialize.py"
     },
     {
@@ -516,32 +460,18 @@
       "when_to_use": "always skills; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "skill-discovery-header-claude-code",
+      "id": "skill-discovery-header",
       "kind": "instruction",
-      "path": "messages/skill-discovery-header-claude-code.md",
-      "description": "Skill discovery header, Claude Code",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
+      "path": "messages/skill-discovery-header.md",
+      "description": "Skill discovery header",
+      "when_to_use": "bootstrap/preparation.py; every preparation; lists installed skills that are not loaded."
     },
     {
-      "id": "skill-discovery-header-codex",
+      "id": "skill-discovery-line",
       "kind": "instruction",
-      "path": "messages/skill-discovery-header-codex.md",
-      "description": "Skill discovery header, Codex",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
-    },
-    {
-      "id": "skill-discovery-line-claude-code",
-      "kind": "instruction",
-      "path": "messages/skill-discovery-line-claude-code.md",
-      "description": "Skill discovery line, Claude Code",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
-    },
-    {
-      "id": "skill-discovery-line-codex",
-      "kind": "instruction",
-      "path": "messages/skill-discovery-line-codex.md",
-      "description": "Skill discovery line, Codex",
-      "when_to_use": "bootstrap/claude_session.py; every fresh start; lists installed skills that are not loaded."
+      "path": "messages/skill-discovery-line.md",
+      "description": "Skill discovery line",
+      "when_to_use": "bootstrap/preparation.py; every preparation; lists installed skills that are not loaded."
     },
     {
       "id": "skill-gate-refusal",
@@ -563,6 +493,13 @@
       "kind": "instruction",
       "description": "Brief, clear replies by default",
       "when_to_use": "Every successful user prompt, respecting explicit preferences and requested detail."
+    },
+    {
+      "id": "startup-briefing-pointer",
+      "kind": "instruction",
+      "path": "messages/startup-briefing-pointer.md",
+      "description": "startup briefing pointer",
+      "when_to_use": "AGENTS.md startup context; every agent."
     },
     {
       "id": "startup-denied",
@@ -614,20 +551,6 @@
       "when_to_use": "claude session; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "task-action-missing",
-      "kind": "instruction",
-      "path": "messages/task-action-missing.md",
-      "description": "task action missing",
-      "when_to_use": "transport/mcp.py; the configured coordinator reads or closes a done Task that has no Action"
-    },
-    {
-      "id": "task-action-recorded",
-      "kind": "instruction",
-      "path": "messages/task-action-recorded.md",
-      "description": "task action recorded",
-      "when_to_use": "transport/mcp.py; the configured coordinator reads or closes a done Task that has its Action"
-    },
-    {
       "id": "tool-validation-recovery",
       "kind": "instruction",
       "path": "messages/tool-validation-recovery.md",
@@ -642,6 +565,13 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
+      "id": "workspace-claude-session",
+      "kind": "instruction",
+      "path": "messages/workspace-claude-session.md",
+      "description": "workspace claude of a session",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
       "id": "workspace-code-roots",
       "kind": "instruction",
       "path": "messages/workspace-code-roots.md",
@@ -649,17 +579,31 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
-      "id": "workspace-codex",
+      "id": "workspace-code-roots-listed",
       "kind": "instruction",
-      "path": "messages/workspace-codex.md",
-      "description": "workspace codex",
+      "path": "messages/workspace-code-roots-listed.md",
+      "description": "workspace code roots the client lists itself",
       "when_to_use": "trusted workspace preparation"
     },
     {
-      "id": "workspace-completion",
+      "id": "workspace-project-index",
       "kind": "instruction",
-      "path": "messages/workspace-completion.md",
-      "description": "workspace completion",
+      "path": "messages/workspace-project-index.md",
+      "description": "where every project description is",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
+      "id": "workspace-agents",
+      "kind": "instruction",
+      "path": "messages/workspace-agents.md",
+      "description": "workspace agents",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
+      "id": "workspace-agents-session",
+      "kind": "instruction",
+      "path": "messages/workspace-agents-session.md",
+      "description": "workspace agents of a session",
       "when_to_use": "trusted workspace preparation"
     },
     {
@@ -719,13 +663,6 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
-      "id": "workspace-team-queue",
-      "kind": "instruction",
-      "path": "messages/workspace-team-queue.md",
-      "description": "workspace team queue",
-      "when_to_use": "trusted workspace preparation"
-    },
-    {
       "id": "workspace-team-unavailable",
       "kind": "instruction",
       "path": "messages/workspace-team-unavailable.md",
@@ -737,13 +674,6 @@
       "kind": "instruction",
       "path": "messages/workspace-worker-browser.md",
       "description": "workspace worker browser",
-      "when_to_use": "trusted workspace preparation"
-    },
-    {
-      "id": "workspace-worker-delegation",
-      "kind": "instruction",
-      "path": "messages/workspace-worker-delegation.md",
-      "description": "workspace worker delegation",
       "when_to_use": "trusted workspace preparation"
     },
     {

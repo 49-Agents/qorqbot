@@ -1,7 +1,6 @@
 """Fastmail's ``account_arrivals`` over a scripted JMAP server (httpx.MockTransport; nothing leaves this process)."""
 import json
 import unittest
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx

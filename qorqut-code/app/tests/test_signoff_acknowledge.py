@@ -4,7 +4,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from qorqut_operations.contracts import Principal, new_id, plain
+import no_real_clients  # noqa: F401 - before every product import
+from qorqut_operations.contracts import DomainError, Principal, new_id, plain
 
 import private_thread_runtime as chats
 import test_signoff_sources as fixture
@@ -67,7 +68,7 @@ class AcknowledgeTests(unittest.TestCase):
         # It is the owner's alone and announces itself without being asked to.
         self.assertEqual(signoff['input']['response_policy'], 'owner_only')
         self.assertEqual((signoff['attention']['notify'], signoff['attention']['urgent'], signoff['attention']['blocking']), (1, 0, 0))
-        self.refused(self.post(self.agent('global-worker')), 'forbidden')
+        self.refused(self.post(self.agent('session')), 'forbidden')
         self.refused(self.post(self.ctx), 'forbidden')
 
     def test_it_asks_nothing_and_blocks_nothing(self):
@@ -91,6 +92,7 @@ class AcknowledgeTests(unittest.TestCase):
     def test_the_owner_acknowledges_without_an_answer(self):
         ctx = self.coordinator()
         signoff = self.posted(ctx)
+        self.refused(self.respond(signoff, talk_first=True), 'validation_error')
         self.refused(self.respond(signoff, selected_choices=['x']), 'validation_error')
         self.assertEqual(self.state(signoff['id']), 'pending')
         result = self.respond(signoff)
@@ -117,6 +119,162 @@ class AcknowledgeTests(unittest.TestCase):
             delivered = uow.connection.execute('SELECT e.event_type FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id '
                 "WHERE d.agent_id=? AND e.source_type='signoffs' AND e.source_id=?", (ctx.principal_id, signoff['id'])).fetchall()
         self.assertEqual(sum('response_submitted' in row[0] for row in delivered), 1)
+
+    # --- Clearing an acknowledgement that carries an owner comment -------------------------------------------------------
+
+    def events(self, ctx, signoff):
+        with self.db.read() as uow:
+            return [row['event_id'] for row in uow.connection.execute('SELECT d.event_id FROM inbox_deliveries d JOIN inbox_events e '
+                "ON e.id=d.event_id WHERE d.agent_id=? AND e.source_type='signoffs' AND e.source_id=? AND d.acknowledged_at IS NULL "
+                'ORDER BY d.event_id', (ctx.principal_id, signoff['id']))]
+
+    @property
+    def inbox(self):
+        if getattr(self, '_inbox', None) is None:
+            from qorqut.inbox.service import InboxService
+            # Not registered (the registry is frozen): `clear` runs its apply directly. Who may see an event is the host's rule
+            # and has its own tests; here the recipient owns every event.
+            self._inbox = InboxService(self.app, None)
+            self._inbox.event_visible = lambda ctx, row, uow: True
+        return self._inbox
+
+    def clear(self, ctx, ids, refs=None):
+        """The acknowledgement operation's own validation and write, in one unit of work like a real call."""
+        from types import SimpleNamespace as NS
+        from qorqut_operations.contracts import OperationResult
+        args = {'scope': 'global', 'consumer_id': ctx.principal_id, 'event_ids': ids, **({'note_refs': refs} if refs is not None else {})}
+        try:
+            with self.db.transaction() as uow:
+                result = self.inbox.apply(ctx, NS(operation_name='inbox_acknowledge', arguments=args), uow)
+        except DomainError as error:
+            return OperationResult.failure(error)
+        return OperationResult.ok(result)
+
+    def pending(self, ctx):
+        with self.db.read() as uow:
+            return {row['event_id'] for row in uow.connection.execute(
+                'SELECT event_id FROM inbox_deliveries WHERE agent_id=? AND acknowledged_at IS NULL', (ctx.principal_id,))}
+
+    def answered(self, ctx, key, notes=None):
+        signoff = self.posted(ctx, key=key, form={'title': 'Report ' + key})
+        result = self.respond(signoff, **({'notes': notes} if notes else {}))
+        self.assertEqual(result.status, 'ok', result.error)
+        done = plain(result.data)['signoff']
+        return done, self.events(ctx, done)[0], done['decision']['message_id']
+
+    def test_a_commented_acknowledgement_cannot_be_cleared_by_status_alone(self):
+        ctx = self.coordinator()
+        signoff, event, note = self.answered(ctx, 'plan', 'Whom do we contact? Which ticket is which?')
+        self.assertIsNotNone(note)
+        with self.db.read() as uow:
+            listed = self.inbox.pending(ctx, uow)['items']
+        item = next(row for row in listed if row['id'] == event)
+        self.assertTrue(item['has_owner_note'])
+        # The comment's words come with the event; clearing it still needs the reference read from the Signoff.
+        self.assertEqual([entry['text'] for entry in item['entries']], ['Whom do we contact? Which ticket is which?'])
+        failure = self.clear(ctx, [event])
+        self.refused(failure, 'owner_note_unread')
+        self.assertIn(str(event), failure.error['message'])
+        self.assertIn('signoffs_get', failure.error['message'])
+        self.assertNotIn('Whom do we contact', failure.error['message'])
+        self.refused(self.clear(ctx, [event], [{'event_id': event, 'message_id': new_id()}]), 'owner_note_unread')
+        self.assertEqual(self.pending(ctx), {event})
+        self.assertEqual(self.clear(ctx, [event], [{'event_id': event, 'message_id': note}]).status, 'ok')
+        self.assertEqual(self.pending(ctx), {event})  # Receipt is not disposition of the two questions.
+        # Retrying a received acknowledgement is harmless and needs no reference.
+        self.assertEqual(self.clear(ctx, [event]).status, 'ok')
+
+    def test_a_blank_acknowledgement_clears_by_id(self):
+        ctx = self.coordinator()
+        signoff, event, note = self.answered(ctx, 'blank')
+        self.assertIsNone(note)
+        self.assertNotIn('has_owner_note', next(row for row in self.listed(ctx) if row['id'] == event))
+        self.assertEqual(self.clear(ctx, [event]).status, 'ok')
+        self.assertEqual(self.pending(ctx), set())
+
+    def listed(self, ctx):
+        with self.db.read() as uow:
+            return self.inbox.pending(ctx, uow)['items']
+
+    def test_a_mixed_batch_is_refused_whole_and_each_reference_clears_only_its_card(self):
+        ctx = self.coordinator()
+        _, blank, none = self.answered(ctx, 'one')
+        _, first, first_note = self.answered(ctx, 'two', 'A question for the second report?')
+        _, second, second_note = self.answered(ctx, 'three', 'Another question?')
+        for order in ([blank, first], [first, blank]):
+            self.refused(self.clear(ctx, order, [{'event_id': blank}]), 'owner_note_unread')
+        # One card's note cannot clear another card's event.
+        self.refused(self.clear(ctx, [first, second], [{'event_id': first, 'message_id': second_note},
+                                                       {'event_id': second, 'message_id': first_note}]), 'owner_note_unread')
+        self.refused(self.clear(ctx, [first, second], [{'event_id': first, 'message_id': first_note}]), 'owner_note_unread')
+        self.refused(self.clear(ctx, [blank], [{'event_id': first, 'message_id': first_note}]), 'validation_error')
+        self.assertEqual(self.pending(ctx), {blank, first, second})
+        self.assertEqual(self.clear(ctx, [blank]).status, 'ok')
+        self.assertEqual(self.clear(ctx, [first, second], [{'event_id': first, 'message_id': first_note},
+                                                           {'event_id': second, 'message_id': second_note}]).status, 'ok')
+        self.assertEqual(self.pending(ctx), {first, second})  # Both full inputs still need handling.
+
+    def test_available_events_are_cleared_and_unavailable_ids_are_reported_in_order(self):
+        ctx = self.coordinator()
+        _, first, _ = self.answered(ctx, 'partial-one')
+        _, hidden, _ = self.answered(ctx, 'partial-hidden')
+        _, second, _ = self.answered(ctx, 'partial-two')
+        unknown, absent = 900001, 900002
+        self.inbox.event_visible = lambda caller, row, uow: row['id'] != hidden
+        result = self.clear(ctx, [unknown, second, hidden, absent, first], [{'event_id': hidden}, {'event_id': unknown}])
+        self.assertEqual(result.status, 'ok', result.error)
+        self.assertEqual(plain(result.data), {'acknowledged': [second, first], 'unavailable': [unknown, hidden, absent]})
+        self.assertEqual(self.pending(ctx), {hidden})
+        unavailable = self.clear(ctx, [unknown, hidden, absent])
+        self.refused(unavailable, 'not_found')
+        self.assertEqual(unavailable.error['message'], 'Inbox item is unavailable')
+        again = self.clear(ctx, [first, second])
+        self.assertEqual((again.status, plain(again.data)), ('ok', {'acknowledged': [first, second]}))
+
+    def test_available_events_keep_whole_batch_refusals(self):
+        ctx = self.coordinator()
+        _, blank, _ = self.answered(ctx, 'partial-blank')
+        _, commented, note = self.answered(ctx, 'partial-commented', 'Please check this.')
+        unknown = 900003
+        failure = self.clear(ctx, [unknown, blank, commented])
+        self.refused(failure, 'owner_note_unread')
+        self.assertEqual(self.pending(ctx), {blank, commented})
+        bad_reference = self.clear(ctx, [unknown, blank], [{'event_id': unknown + 1}])
+        self.refused(bad_reference, 'validation_error')
+        self.assertEqual(self.pending(ctx), {blank, commented})
+
+    def test_a_returned_report_needs_its_own_new_note(self):
+        ctx = self.coordinator()
+        signoff, event, note = self.answered(ctx, 'again', 'First comment')
+        self.assertEqual(self.clear(ctx, [event], [{'event_id': event, 'message_id': note}]).status, 'ok')
+        # A later note on the same report is not the response the older event delivered.
+        with self.db.transaction() as uow:
+            self.assertEqual(self.inbox.expected_note(
+                uow.connection.execute('SELECT * FROM inbox_events WHERE id=?', (event,)).fetchone(), uow), (note, False))
+
+    def legacy(self, ctx, event):
+        """A copy of ``event`` as it was recorded before note ids were kept (events are immutable, so it is a new row)."""
+        with self.db.transaction() as uow:
+            row = uow.connection.execute('SELECT * FROM inbox_events WHERE id=?', (event,)).fetchone()
+            cursor = uow.connection.execute('INSERT INTO inbox_events(project_id,source_type,source_id,event_type,summary,visibility_json,'
+                "created_at) VALUES(?,?,?,?,?,'{}',?)", (row['project_id'], row['source_type'], row['source_id'], row['event_type'],
+                row['summary'], row['created_at']))
+            uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (ctx.principal_id, cursor.lastrowid))
+            return cursor.lastrowid
+
+    def test_an_event_recorded_before_note_ids_were_kept(self):
+        ctx = self.coordinator()
+        signoff, event, note = self.answered(ctx, 'old', 'Older comment')
+        older = self.legacy(ctx, event)
+        newer = self.legacy(ctx, event)
+        # Two responses for one Signoff: the older cannot be tied to a note, so it is settled after the history is reviewed.
+        refusal = self.clear(ctx, [older])
+        self.refused(refusal, 'owner_note_unread')
+        self.assertIn('signoffs_notes_list', refusal.error['message'])
+        self.assertEqual(self.clear(ctx, [older], [{'event_id': older, 'reviewed_history': True}]).status, 'ok')
+        # The latest one is unambiguous: the Signoff's decision names the note.
+        self.refused(self.clear(ctx, [newer]), 'owner_note_unread')
+        self.assertEqual(self.clear(ctx, [newer], [{'event_id': newer, 'message_id': note}]).status, 'ok')
 
     def test_a_new_report_replaces_the_unacknowledged_one(self):
         ctx = self.coordinator()
@@ -174,7 +332,7 @@ class AcknowledgeCommentTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = chats.build_runtime(Path(directory.name))
+        self.runtime = chats.with_schedules(chats.build_runtime(Path(directory.name)))
         self.addCleanup(self.runtime.database.close)
 
     def test_commenting_and_acknowledging_are_independent(self):

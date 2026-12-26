@@ -44,7 +44,13 @@ const globalAgentProfile = () => null, globalAgentProfiles = [1], identityAvatar
 const taskProjectLabel = () => 'Demo', projectPortraitHtml = () => '';
 </script>
 <script src="../../js/relative-time.js"></script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/chat-view.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
 <script src="../../js/signoffs.js"></script>
 <script>
 const embeddedAgentPane=true;
@@ -60,7 +66,7 @@ window.focusExpansion={async open({title,mount}){
   currentSession=session;dispose=mount(host,session);return session;
 }};
 document.querySelector('.agfocus-close').onclick=()=>currentSession?.close();
-const workRelatedChips=()=>{}, toast=()=>{}, accessLost=()=>false, remAttempts=new Map(), remVerifiedOwner=async()=> 'o1';
+const workRelatedChips=()=>{}, accessLost=()=>false, remAttempts=new Map(), remVerifiedOwner=async()=> 'o1';
 </script><script src="../../js/signoff-attention.js"></script><script>
 window.openItem=id=>{return sgFocusOpen('Signoffs',{workspace:()=> 'demo',global:true,execution:true,item:()=>({id,projectId:null})});};
 </script><script>

@@ -1,89 +1,54 @@
-"""Read-only display of the typed references an immutable note holds, across Task relocations.
-
-A note's references are stored as ``{type, id}`` relative to the scope the note was written in, and a stored note never
-changes. A relocation moves the Task that holds the note, and may move the Task a note names, so the display - never the
-payload - resolves each reference like this:
-
-1. In the scope it was written in: ``reference_namespace`` for a note whose Task has moved (the first relocation pins it), else
-   the reader's own scope. A record at that exact scope always wins, so a destination record that merely shares a bare id is
-   never mistaken for the original target.
-2. For a Task that is no longer there, the audited relocation resolver names where that very Task is now, and only a caller who
-   is authorized to read it there sees its label and place. Anything else - no access, an ambiguous identity, a record that
-   never existed - is shown as unavailable and discloses nothing.
-
-A readable reference whose identity is scope-qualified (a Task, and the documents and tables a scope owns) always carries the
-authorized place it resolved in - ``project_id`` (an explicit ``None`` is Global), ``project_slug`` and ``project_name`` - so a
-client opens exactly that record and never has to reconstruct the scope. Any other reference carries them only when it resolved
-outside the reader's own scope. An unavailable reference carries none. Writes and strict validation never use this path: they
-resolve in the caller's current scope and a moved target is refused there."""
+"""Shows the references in stored notes. A note never changes, and its references are relative to the scope it was written in: its
+``reference_namespace`` once its Task has moved, before that the scope of the reader. A Task that has moved is shown where it is
+now. What the reader may not read is only ``unavailable``."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.tasks import links
-from qorqut_operations.tasks.relocation import moved_location, scope_of
+from . import links
+from .relocation import moved_location, scope_of
 
-HIDDEN = {"not_found", "forbidden", "policy_denied", "operation_unavailable"}
-# Kinds whose identity is ``(scope, id)``: a readable reference of these always names the scope it resolved in.
-SCOPED = frozenset({"task", "topic", "material", "table"})
-# No Task is there for the reader to open.
-ABSENT = object()
-
-
-def stored_namespace(row):
-    """The ``reference_namespace`` of a stored message (a dict or a row), or ``None`` when it has never needed one."""
-    return row["reference_namespace"] if "reference_namespace" in row.keys() else None
+HIDDEN = links.HIDDEN - {"invalid_principal"}
+# Types whose items belong to one scope, so that the view always names it.
+SCOPED = {"task", "topic", "material", "table"}
+ABSENT = object()  # no Task that the reader can open
 
 
 class HistoricalReferences:
-    """The display resolver of one ``TaskOperations``: its item resolver, host reference types and application."""
+    place = staticmethod(links.place)
 
     def __init__(self, operations):
         self.operations = operations
 
     def show(self, ctx, refs, uow, namespace=None):
-        """``refs`` as the reader may see them. ``namespace`` is the message's stored ``reference_namespace`` (or ``None``)."""
-        if namespace is None:
-            return [self.one(ctx, item, uow, ctx.project_id) for item in refs]
-        valid, origin = scope_of(namespace)
+        """``namespace`` is the ``reference_namespace`` of the message."""
+        valid, origin = (True, ctx.project_id) if namespace is None else scope_of(namespace)
         return [self.one(ctx, item, uow, origin) if valid else {"unavailable": True} for item in refs]
 
     def one(self, ctx, item, uow, origin):
         try:
-            return self.resolved(ctx, item, uow, origin)
+            return self._resolved(ctx, item, uow, origin)
         except DomainError as error:
             if error.code not in HIDDEN:
                 raise
-        if item["type"] == "task":
-            location = moved_location(uow, origin, item["id"])
-            if location is not None:
-                try:
-                    # The exact current target is authorized (its own read operation, overrides included) before it is shown.
-                    links.resolve(self.operations, ctx, {"project_id": location, "task_id": item["id"]}, uow)
-                    return self.resolved(ctx, item, uow, location)
-                except DomainError:
-                    pass
+        location = self._moved(ctx, item["id"], uow, origin) if item["type"] == "task" else ABSENT
+        if location is not ABSENT:
+            try:
+                return self._resolved(ctx, item, uow, location)
+            except DomainError:
+                pass
         return {"unavailable": True}
 
-    def resolved(self, ctx, item, uow, scope):
-        scoped = self.context(ctx, scope, uow)
-        references = self.operations.ports.references
-        view = references.resolve(scoped, item, uow) if item["type"] in references.host_types else self.operations.items.resolve(scoped, item, uow)
-        shown = {**item, "label": view["label"], "state": view.get("state"),
-                 **({"resource_type": view["resource_type"]} if item["type"] == "material" else {})}
-        if item["type"] not in references.host_types and (item["type"] in SCOPED or scope != ctx.project_id):
-            shown.update(self.place(uow, scope))
-        return shown
-
     def target(self, ctx, task_id, uow, origin):
-        """The scope a Task reference written in ``origin`` names for this reader, for consumers that open the Task themselves
-        (CRM note-derived discovery): ``origin`` while a Task with that exact identity is still there - whoever the reader is,
-        so a same-id Task elsewhere is never substituted - else the place the audited resolver names, but only when the reader
-        may read the Task there. ``ABSENT`` for anything else; no location is disclosed."""
+        """The scope of the Task that a reference from ``origin`` names, or ABSENT. A Task that is still in ``origin`` is not checked
+        for the reader's right to it."""
         if uow.connection.execute("SELECT 1 FROM tasks WHERE project_id IS ? AND id=?", (origin, task_id)).fetchone():
             return origin
+        return self._moved(ctx, task_id, uow, origin)
+
+    def _moved(self, ctx, task_id, uow, origin):
         location = moved_location(uow, origin, task_id)
         if location is None:
             return ABSENT
@@ -94,7 +59,7 @@ class HistoricalReferences:
         return location
 
     def context(self, ctx, scope, uow):
-        """``ctx`` selected on ``scope`` with the caller's current reach there; any failure reads as an absent reference."""
+        """The caller in ``scope`` with the rights of this moment."""
         if scope == ctx.project_id:
             return ctx
         try:
@@ -102,11 +67,14 @@ class HistoricalReferences:
         except DomainError:
             raise DomainError("not_found", "Reference scope is unavailable") from None
 
-    @staticmethod
-    def place(uow, scope):
-        project = uow.repository("projects").get(scope) if scope else None
-        return {"project_id": scope, "project_slug": project["slug"] if project else None,
-                "project_name": (project.get("name", project["slug"]) if project else "Global")}
-
-
-__all__ = ["ABSENT", "HIDDEN", "HistoricalReferences", "SCOPED", "stored_namespace"]
+    def _resolved(self, ctx, item, uow, scope):
+        selected, operations = self.context(ctx, scope, uow), self.operations
+        references, kind = operations.ports.references, item["type"]
+        hosted = kind in references.host_types
+        view = (references if hosted else operations.items).resolve(selected, item, uow)
+        shown = {**item, "label": view["label"], "state": view.get("state")}
+        if kind == "material":
+            shown["resource_type"] = view["resource_type"]
+        if not hosted and (kind in SCOPED or scope != ctx.project_id):
+            shown |= self.place(uow, scope)
+        return shown

@@ -32,6 +32,68 @@ test('a newer release is an ordinary pop-up, shown once per page and not again a
   } finally { delete global.notify; delete global.sessionStorage; delete global.window; }
 });
 
+test('a supported update opens About and keeps the session dismissal', async () => {
+  const notes = [], store = new Map(), navigation = [];
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value)};
+  global.appUpdate = {view: () => ({supported: true, available: {version: '9.9.2'}})};
+  global.selectGlobal = async section => navigation.push(section);
+  global.settingsShowSection = section => navigation.push(section);
+  try {
+    gate.paintUpdate({update: {version: '9.9.2'}});
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.2 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Update']);
+    await notes[0].actions[1].run();
+    assert.deepStrictEqual(navigation, ['settings', 'about']);
+    assert.strictEqual(store.get('qorqbot:update-notice-dismissed'), '9.9.2');
+  } finally {
+    delete global.notify; delete global.sessionStorage; delete global.appUpdate; delete global.selectGlobal; delete global.settingsShowSection;
+  }
+});
+
+test('the release recheck refreshes update support before painting the notice', async () => {
+  const notes = [], timers = [], calls = [], release = {version: '9.9.3', url: 'https://example.test/download'};
+  let reads = 0;
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: () => null, setItem: () => {}};
+  global.coreData = response => response.data;
+  global.api = async () => ({data: {required: false, update: reads++ ? release : null}});
+  global.appUpdate = {start: async () => calls.push('start'), view: () => ({supported: true, available: null}),
+    refresh: async () => { calls.push('refresh'); return {supported: true, available: release}; }};
+  const oldTimeout = global.setTimeout, oldInterval = global.setInterval;
+  global.setTimeout = (fn, ms) => { timers.push([fn, ms]); }; global.setInterval = () => {};
+  try {
+    await gate.boot(); assert.strictEqual(notes.length, 0);
+    assert.strictEqual(timers[0][1], 15000); await timers[0][0]();
+    assert.deepStrictEqual(calls, ['start', 'refresh']);
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.3 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Update']);
+  } finally {
+    global.setTimeout = oldTimeout; global.setInterval = oldInterval;
+    delete global.notify; delete global.sessionStorage; delete global.coreData; delete global.api; delete global.appUpdate;
+  }
+});
+
+test('a failed update read during a release recheck uses the download notice', async () => {
+  const notes = [], timers = [], release = {version: '9.9.4', url: 'https://example.test/download'};
+  let reads = 0;
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: () => null, setItem: () => {}};
+  global.coreData = response => response.data;
+  global.api = async () => ({data: {required: false, update: reads++ ? release : null}});
+  global.appUpdate = {start: async () => {}, view: () => ({supported: true, available: null}),
+    refresh: async () => { throw new Error('unavailable'); }};
+  const oldTimeout = global.setTimeout, oldInterval = global.setInterval;
+  global.setTimeout = fn => { timers.push(fn); }; global.setInterval = () => {};
+  try {
+    await gate.boot(); await timers[0]();
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Download']);
+  } finally {
+    global.setTimeout = oldTimeout; global.setInterval = oldInterval;
+    delete global.notify; delete global.sessionStorage; delete global.coreData; delete global.api; delete global.appUpdate;
+  }
+});
+
 test('the license and privacy links point at the website pages', () => {
   assert.strictEqual(gate.LICENSE_URL, 'https://qorqbot.com/license/');
   assert.strictEqual(gate.PRIVACY_URL, 'https://qorqbot.com/privacy/');
@@ -82,4 +144,51 @@ test('the sign-in screen blocks the page behind it and reports a resent code as 
   assert.match(source, /<p class="account-gate-note" data-account-note role="status">/);
   assert.match(source, /showNote\(section, 'A new code is on its way\.'\)/);
   assert.ok(!source.includes("showError(section, {message: 'A new code"));
+});
+
+test('the free date comes from the licence data and is left out when it is unknown or has passed', () => {
+  assert.strictEqual(gate.freeDate(view({commercial_free_until: '2027-06-30'}), '2027-01-02'), 'June 30, 2027');
+  assert.strictEqual(gate.freeDate(view({commercial_free_until: '2027-01-01'}), '2027-01-01'), 'January 1, 2027');
+  assert.strictEqual(gate.freeDate(view({commercial_free_until: '2027-01-01'}), '2027-01-02'), '');
+  for (const unknown of [null, {}, view(null), view({commercial_free_until: 'soon'})]) assert.strictEqual(gate.freeDate(unknown, '2027-01-02'), '');
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../js/account-gate.js'), 'utf8');
+  assert.doesNotMatch(source, /'January|until January/);
+});
+
+let chromium;
+try { ({chromium} = require('playwright')); } catch (_) { /* optional local browser test dependency */ }
+const executable = process.env.CHROME_PATH || chromium?.executablePath();
+const browserOnly = {skip: !(chromium && executable && require('node:fs').existsSync(executable)) && 'Playwright Chromium unavailable'};
+
+test('a dropped connection while signing in keeps the code, the use and the company', browserOnly, async () => {
+  const path = require('node:path'), browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<main class="app"></main>');
+    await page.evaluate(() => {
+      window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+      window.coreData = value => value; window.sent = []; window.down = false;
+      window.api = async () => ({required: true, signed_in: false, license: {commercial_free_until: '2999-01-01'}});
+      window.post = async (url, body) => {
+        window.sent.push({url, body});
+        if (window.down) throw Object.assign(new Error('unreachable'), {code: 'provider_unavailable'});
+        return url.endsWith('/verify') ? {signed_in: true} : {sent: true};
+      };
+    });
+    await page.addScriptTag({path: path.join(__dirname, '../js/account-gate.js')});
+    await page.evaluate(() => { accountGate.boot().then(view => { window.done = view; }); });
+    await page.fill('input[name=email]', 'sam@example.com'); await page.click('button[type=submit]');
+    await page.fill('input[name=code]', '123456'); await page.check('input[value=work]', {force: true});
+    await page.fill('input[name=company]', 'Acme');
+    assert.match(await page.locator('[data-account-work]').innerText(), /free until January 1, 2999/);
+    await page.evaluate(() => { window.down = true; }); await page.click('button[type=submit]');
+    await page.click('[data-account-retry]');
+    assert.deepStrictEqual(await page.evaluate(() => { const form = document.querySelector('[data-account-code]');
+      return [form.code.value, form.use.value, form.company.value, form.company.hidden]; }), ['123456', 'work', 'Acme', false]);
+    await page.evaluate(() => { window.down = false; }); await page.click('button[type=submit]');
+    await page.waitForFunction(() => window.done);
+    const verified = await page.evaluate(() => window.sent.at(-1).body);
+    assert.deepStrictEqual([verified.code, verified.use, verified.company], ['123456', 'work', 'Acme']);
+    assert.strictEqual(await page.locator('.account-gate').count(), 0);
+  } finally { await browser.close(); }
 });

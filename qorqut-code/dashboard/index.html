@@ -6,8 +6,11 @@
 <title>Qorqbot</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/css/brand/favicon-32.png">
 <link rel="icon" type="image/svg+xml" sizes="any" href="/css/brand/favicon.svg">
+<script src="/js/start.js"></script>
 <script src="/js/appearance.js"></script>
+<script src="/js/app-shell.js"></script>
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/css/shared.css">
 <link rel="stylesheet" href="/css/agents.css">
 <link rel="stylesheet" href="/css/agentpane.css">
 <link rel="stylesheet" href="/css/agent-timeline.css">
@@ -16,10 +19,8 @@
 <link rel="stylesheet" href="/css/search-field.css">
 <link rel="stylesheet" href="/css/tasks.css">
 <link rel="stylesheet" href="/css/conversation.css">
-<link rel="stylesheet" href="/css/timeline-panel.css">
 <link rel="stylesheet" href="/css/safe-links.css">
 <link rel="stylesheet" href="/css/agent-focus.css">
-<link rel="stylesheet" href="/css/agent-viewbox.css">
 <link rel="stylesheet" href="/css/writing.css">
 <link rel="stylesheet" href="/css/status-ball.css">
 <link rel="stylesheet" href="/css/notes.css">
@@ -27,10 +28,9 @@
 <link rel="stylesheet" href="/css/editable-field.css">
 <link rel="stylesheet" href="/css/record-panel.css">
 <link rel="stylesheet" href="/css/record-workspace.css">
+<link rel="stylesheet" href="/css/record-lists.css">
 <link rel="stylesheet" href="/css/task-move.css">
 <link rel="stylesheet" href="/css/signoffs.css">
-<link rel="stylesheet" href="/css/uploads.css">
-<link rel="stylesheet" href="/css/side.css">
 <link rel="stylesheet" href="/css/context.css">
 <link rel="stylesheet" href="/css/review-cards.css">
 <link rel="stylesheet" href="/css/project-progress.css">
@@ -56,21 +56,27 @@
 <link rel="stylesheet" href="/css/global-costs.css">
 <link rel="stylesheet" href="/css/actions.css">
 <link rel="stylesheet" href="/css/ui-surfaces.css">
-<link rel="stylesheet" href="/css/broadcast.css">
 <link rel="stylesheet" href="/css/agent-workspace.css">
-<link rel="stylesheet" href="/css/agent-workspace-nav.css">
+<link rel="stylesheet" href="/css/agentic-layer.css">
 <link rel="stylesheet" href="/css/agent-files.css">
 <link rel="stylesheet" href="/css/agent-explorer.css">
 <link rel="stylesheet" href="/css/agent-work.css">
+<link rel="stylesheet" href="/css/expert-agents.css">
+<link rel="stylesheet" href="/css/oncall.css">
+<link rel="stylesheet" href="/css/scheduled.css">
 <link rel="stylesheet" href="/css/onboarding.css">
 <link rel="stylesheet" href="/css/account-gate.css">
 <link rel="stylesheet" href="/css/agent-clients.css">
+<link rel="stylesheet" href="/css/app-update.css">
 <link rel="stylesheet" href="/css/agent-mode.css">
 <link rel="stylesheet" href="/css/agent-options.css">
 <link rel="stylesheet" href="/css/connectors.css">
 <link rel="stylesheet" href="/css/settings.css">
 <link rel="stylesheet" href="/css/theme-light.css">
 <link rel="stylesheet" href="/css/attention-review.css">
+<link rel="stylesheet" href="/css/phone-workspace.css">
+<link rel="stylesheet" href="/css/phone-chat.css">
+<link rel="stylesheet" href="/css/phone-pane.css">
 </head>
 <body>
 <script>
@@ -86,7 +92,9 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <div class="toasts" id="toasts"></div>
 
 <script src="/js/relative-time.js"></script>
+<script src="/js/feedback.js"></script>
 <script src="/js/core.js"></script>
+<script src="/js/speed.js"></script>
 <script src="/js/agent-mode.js"></script>
 <script src="/js/xterm.js"></script>
 <script src="/js/testing-mode.js"></script>
@@ -95,6 +103,8 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/san-juan-time.js"></script>
 <script src="/js/store.js"></script>
 <script src="/js/read-cache.js"></script>
+<script src="/js/differences.js"></script>
+<script src="/js/live-views.js"></script>
 <script src="/js/events.js"></script>
 <script src="/js/agents.js"></script>
 <script src="/js/ctxmap.js"></script>
@@ -114,7 +124,6 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/conversation.js"></script>
 <script src="/js/work-groups.js"></script>
 <script src="/js/relationships.js"></script>
-<script src="/js/uploads.js"></script>
 <script src="/js/tables.js"></script>
 <script src="/js/crm.js"></script>
 <script src="/js/tables-crm.js"></script>
@@ -125,6 +134,7 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/task-snooze.js"></script>
 <script src="/js/tags.js"></script>
 <script src="/js/task-state.js"></script>
+<script src="/js/task-outcomes.js"></script>
 <script src="/js/task-move.js"></script>
 <script src="/js/record-move.js"></script>
 <script src="/js/overview-drawer.js"></script>
@@ -140,21 +150,31 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/overseer.js"></script>
 <script src="/js/agentpane.js"></script>
 <script src="/js/agent-files.js"></script>
+<script src="/js/explorer-chart.js"></script>
 <script src="/js/agent-explorer.js"></script>
 <script src="/js/agent-work.js"></script>
+<script src="/js/expert-agents.js"></script>
+<script src="/js/scheduled.js"></script>
+<script src="/js/expert-chat.js"></script>
+<script src="/js/oncall-call.js"></script>
+<script src="/js/oncall.js"></script>
 <script src="/js/owner-timeline.js"></script>
 <script src="/js/agent-timeline.js"></script>
 <script src="/js/timeline-panel.js"></script>
-<script src="/js/focus-text.js"></script>
+<script src="/js/focus-journal.js"></script>
 <script src="/js/agent-focus.js"></script>
-<script src="/js/agent-viewbox.js"></script>
+<script src="/js/agent-focus-surfaces.js"></script>
+<script src="/js/record-lists.js"></script>
 <script src="/js/agent-browser-live.js"></script>
 <script src="/js/agent-browser.js"></script>
 <script src="/js/desktop-notify.js"></script>
+<script src="/js/urgent-alert.js"></script>
 <script src="/js/owner-timezone.js"></script>
 <script src="/js/settings.js"></script>
 <script src="/js/setup-notice.js"></script>
+<script src="/js/backup-notice.js"></script>
 <script src="/js/account-gate.js"></script>
+<script src="/js/app-update.js"></script>
 <script src="/js/agent-clients.js"></script>
 <script src="/js/agent-options.js"></script>
 <script src="/js/context-filing.js"></script>
@@ -163,6 +183,7 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/connectors.js"></script>
 <script src="/js/agent-runtime.js"></script>
 <script src="/js/chat-model-picker.js"></script>
+<script src="/js/chat-conversation-menu.js"></script>
 <script src="/js/agent-start.js"></script>
 <script src="/js/agent-trust-row.js"></script>
 <script src="/js/voice-input.js"></script>
@@ -171,12 +192,11 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/terminal.js"></script>
 <script src="/js/agent-terminal-view.js"></script>
 <script src="/js/global-chat.js"></script>
-<script src="/js/agent-nav-timeline.js"></script>
+<script src="/js/phone-workspace.js"></script>
 <script src="/js/global-agents.js"></script>
-<script src="/js/broadcast.js"></script>
-<script src="/js/agent-fleet.js"></script>
 <script src="/js/global-calendar.js"></script>
 <script src="/js/vendor/force-graph.min.js"></script>
+<script src="/js/context-map.js"></script>
 <script src="/js/context-brain.js"></script>
 <script src="/js/global-filing-costs.js"></script>
 <script src="/js/global-costs.js"></script>
@@ -190,6 +210,8 @@ document.body.classList.add(new URLSearchParams(location.search).has('agent-pane
 <script src="/js/reply-notifications.js"></script>
 <script src="/js/reminders.js"></script>
 <script src="/js/attention-queue.js"></script>
+<script src="/js/waiting-mark.js"></script>
+<script src="/js/agentic-layer.js"></script>
 <script src="/js/agent-workspace.js"></script>
 <script src="/js/onboarding-plan.js"></script>
 <script src="/js/onboarding.js"></script>

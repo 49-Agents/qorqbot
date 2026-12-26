@@ -12,7 +12,8 @@ from qorqut_operations.tasks.relocation import Relocation
 from qorqut_operations.timeline import state as timeline_state
 
 from qorqut.domains.tasks.relocation import HostRelocation
-from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_READ, Timeline
+from qorqut.composition import public_ids as host_public_ids
+from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_ANSWER, NO_GLOBAL_READ, Timeline
 
 from test_single_source import Fixture
 
@@ -234,17 +235,19 @@ class TimelineTests(Fixture):
         asked = self.asked(self.item, [{'action': 'ask', 'text': 'Pay creator F. in dollars?', 'blocking': True},
                                        {'action': 'ask', 'text': 'Pay on Fridays?', 'blocking': False}])['filed']['questions']
         child = self.task(self.lead, 'Subtask', parent_id=self.work['id'])
+        # The text an agent receives names each entry and question by its public id, never by the internal one.
+        public = host_public_ids.names(self.db, [('timeline', identity) for identity in (decision, fact, *asked)])
         self.assertEqual(self.read(self.item)['text'], '\n'.join([
             'Task "Pay creators" — what holds now (revision 6)',
             'Goal: Pay every approved creator by 20 November.',
             'Decisions:',
-            f'- [{decision}] Pay through one provider only. (13 Nov)',
+            f'- [{public[decision]}] Pay through one provider only. (13 Nov)',
             'Facts:',
-            f'- [{fact}] The hold on creator R. was cleared. (13 Nov)',
+            f'- [{public[fact]}] The hold on creator R. was cleared. (13 Nov)',
             'Progress: 9 of 14 paid; 5 wait for invoices. (13 Nov)',
             'Open questions for the owner:',
-            f'- [{asked[0]}, blocks] Pay creator F. in dollars?',
-            f'- [{asked[1]}] Pay on Fridays?',
+            f'- [{public[asked[0]]}, blocks] Pay creator F. in dollars?',
+            f'- [{public[asked[1]]}] Pay on Fridays?',
             'Further reading: 1 subtask (timeline_get with history)']))
         self.assertEqual(goal, self.read(self.item)['state']['goal']['id'])
         links = self.read(self.item, history=True)['links']
@@ -272,11 +275,6 @@ class TimelineTests(Fixture):
         change = [{'action': 'add', 'kind': 'fact', 'text': 'x'}]
         self.assertEqual(self.code(self.file(self.worker, self.item, change)), 'forbidden')
         self.assertEqual(self.code(self.file(self.owner, self.item, change)), 'forbidden')
-        delegated = replace(self.ctx(self.lead), delegation_binding_id=str(uuid4()), delegation_assignment_id=str(uuid4()),
-                            delegation_generation=1)
-        result = self.app.invoke(delegated, 'timeline_file', {'scope': 'global', 'item': self.item, 'changes': change},
-                                 {'idempotency_key': str(uuid4())})
-        self.assertEqual(self.code(result), 'forbidden')
         dashboard = replace(self.ctx(self.lead), source='dashboard')
         self.assertEqual(self.code(self.app.invoke(dashboard, 'timeline_file', {'scope': 'global', 'item': self.item, 'changes': change},
                                                    {'idempotency_key': str(uuid4())})), 'forbidden')
@@ -361,7 +359,10 @@ class TimelineTests(Fixture):
     def test_filing_on_global_is_refused_with_advice_after_the_filer_check(self):
         change = [{'action': 'add', 'kind': 'decision', 'text': 'Reply in plain words.'}]
         self.refused(self.file(self.lead, self.global_item, change), NO_GLOBAL)
-        self.assertIn('experience_observation_file', NO_GLOBAL)
+        for text in (NO_GLOBAL, NO_GLOBAL_ANSWER):
+            self.assertIn('preference_set', text)
+            self.assertNotIn('flare_raise', text)
+            self.assertNotIn('experience_observation_file', text)
         # Who is not the coordinator is told so first, whatever item the call names.
         self.assertEqual(self.code(self.file(self.worker, self.global_item, change)), 'forbidden')
         self.assertEqual(self.code(self.file(self.owner, self.global_item, change)), 'forbidden')
@@ -461,6 +462,96 @@ class TimelineTests(Fixture):
         self.assertEqual(self.code(self.file(self.lead, self.item, changes)), 'validation_error')
         self.assertEqual(self.rows('SELECT COUNT(*) FROM timeline_entries'), [(1,)])
 
+    # -- the stale check after a decision ----------------------------------------------------------------------------
+
+    def subproject(self, name='Furniture'):
+        """A subproject of the test project, in the coordinator's reach."""
+        identity = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('projects').insert({'id': identity, 'name': name, 'slug': name.lower(), 'workspace': name.lower(),
+                                               'parent_id': self.project_id})
+        self.current = frozenset({self.project_id, identity})
+        return {'type': 'project', 'id': identity, 'project_id': identity}
+
+    def project_task(self, item, title, **extra):
+        """A Task created in the project the item names, as the item that names its timeline."""
+        made = self.app.invoke(replace(self.ctx(self.lead), project_id=item['id']), 'tasks_create', {'title': title, **extra},
+                               {'idempotency_key': str(uuid4())})
+        return {'type': 'task', 'id': self.ok(made)['task']['id'], 'project_id': item['id']}
+
+    def project_done(self, item):
+        """The Task closed as done, in its own project's scope."""
+        self.ok(self.app.invoke(replace(self.ctx(self.lead), project_id=item['project_id']), 'tasks_complete',
+                                {'task_id': item['id']}, {'idempotency_key': str(uuid4())}))
+
+    def named(self, kind, identity):
+        return self.rows('SELECT id FROM public_ids WHERE kind=? AND target=?', kind, identity)[0][0]
+
+    def test_a_decision_on_a_project_names_the_open_work_below_it(self):
+        sub = self.subproject()
+        for title in ('Order the new office chairs', 'Ask about the delivery'):
+            self.project_task(self.project, title)
+        self.project_task(sub, 'Ask the warehouse')
+        self.project_done(self.project_task(self.project, 'Measure the front rooms'))
+        archived = self.project_task(self.project, 'Old order')
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE tasks SET archived=1 WHERE id=?', (archived['id'],))
+        result = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'Done with all the suppliers.'}])
+        # Two open Tasks in the Project and one in its subproject; the done one and the archived one are not counted.
+        self.assertTrue(result['check_stale'].startswith('Open Tasks in Project "Example project" and below it: 3 ('),
+                        result['check_stale'])
+        self.assertTrue(result['check_stale'].endswith('Close or change what this makes stale.'), result['check_stale'])
+
+    def test_a_decision_on_a_task_shows_the_standing_decisions_above_it_to_replace(self):
+        old = self.add('decision', 'Rent a large hall.', self.project)
+        gone = self.add('decision', 'Visit every venue.', self.project)
+        self.filed(self.project, [{'action': 'remove', 'entry_id': gone}])
+        parent = self.project_task(self.project, 'Venue')
+        above = self.add('decision', 'Only free venues.', parent)
+        child = self.project_task(self.project, 'Ask the library', parent_id=parent['id'])
+        result = self.filed(child, [{'action': 'add', 'kind': 'decision', 'text': 'Only the library now.'}])
+        self.assertEqual(result['check_stale'], '\n'.join((
+            'Standing decisions above this Task. Remove or replace any that this one overrides:',
+            'Project "Example project":',
+            f'- [{self.named("timeline", old)}] 13 Nov: Rent a large hall.',
+            'Task "Venue":',
+            f'- [{self.named("timeline", above)}] 13 Nov: Only free venues.')))
+        # A goal overrides no decision, and a fact is no decision: neither lists them.
+        for kind in ('goal', 'fact'):
+            self.assertNotIn('check_stale', self.filed(child, [{'action': 'add', 'kind': kind, 'text': f'A {kind}.'}]))
+
+    def test_a_filing_without_a_decision_or_a_goal_asks_for_no_stale_check(self):
+        for number, kind in enumerate(('fact', 'progress')):
+            self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'add', 'kind': kind, 'text': f'{kind} {number}.'}]))
+        entry = self.add('fact', 'The hold was cleared.')
+        self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'remove', 'entry_id': entry}]))
+
+    def test_a_goal_on_a_project_names_the_open_work_below_it_only_when_there_is_any(self):
+        self.assertNotIn('check_stale', self.filed(self.project, [{'action': 'add', 'kind': 'goal', 'text': 'Apply.'}]))
+        work = self.project_task(self.project, 'Order the chairs')
+        result = self.filed(self.project, [{'action': 'add', 'kind': 'goal', 'text': 'Furnish the new office.'}])
+        self.assertEqual(result['check_stale'],
+                         f'Open Tasks in Project "Example project" and below it: 1 ({self.named("task", work["id"])}). '
+                         'Close or change what this makes stale.')
+
+    def test_a_decision_or_goal_that_only_repeats_what_stands_names_nothing(self):
+        self.project_task(self.project, 'Order the chairs')
+        for kind in ('decision', 'goal'):
+            first = self.filed(self.project, [{'action': 'add', 'kind': kind, 'text': f'One {kind} only.'}])
+            self.assertIn('check_stale', first)
+            again = self.filed(self.project, [{'action': 'add', 'kind': kind, 'text': f'one  {kind} only.'}])
+            self.assertEqual([row['kind'] for row in again['filed']['skipped']], [kind])
+            self.assertNotIn('check_stale', again)
+
+    def test_a_decision_on_a_task_names_the_open_subtasks_below_it(self):
+        parent = self.project_task(self.project, 'Applications')
+        child = self.project_task(self.project, 'Ask the warehouse', parent_id=parent['id'])
+        grandchild = self.project_task(self.project, 'Order the chairs', parent_id=child['id'])
+        self.project_done(self.project_task(self.project, 'Measure the front rooms', parent_id=parent['id']))
+        result = self.filed(parent, [{'action': 'add', 'kind': 'decision', 'text': 'Only oak ones now.'}])
+        self.assertEqual(result['check_stale'],
+                         f'Open subtasks below Task "Applications": 2 ({self.named("task", child["id"])}, '
+                         f'{self.named("task", grandchild["id"])}). Close or change what this makes stale.')
 
 if __name__ == '__main__':
     unittest.main()

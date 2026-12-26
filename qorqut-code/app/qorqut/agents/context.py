@@ -16,14 +16,14 @@ from qorqut.catalog.packages import ArtifactPackage, content_hash
 from qorqut_operations.contracts import DomainError, canonical_bytes
 from .models import AgentProfile
 from .roles import SUPPORTED_GLOBAL_ROLES
-from . import role_workflow
 from qorqut_agentic.behavior import composition as instruction_policy
 from qorqut.agentic.text import bundled, render
 
-# A generous total delivery budget, roughly 20k tokens for ordinary English.
+# A generous total delivery budget, roughly 60k tokens for ordinary English.
 # This is a character bound, not an assertion about a model's tokenizer.
-MAX_CONTEXT_CHARACTERS = 160000
-VIEWBOX_GUIDANCE = (bundled("host", "app/qorqut/agentic/assets/viewbox-guidance.md"))
+MAX_CONTEXT_CHARACTERS = 250000
+# A start's opening message carries no more briefing than this; a longer one is replaced by a pointer to the reads.
+MAX_BRIEFING_CHARACTERS = 80_000
 
 
 FILES_LINK_GUIDANCE = (bundled("host", "app/qorqut/agentic/assets/files-link-guidance.md"))
@@ -92,8 +92,9 @@ def project_aliases(row) -> list[str]:
     return result
 
 
-def project_directory(projects, *, agentic_view=None) -> str:
-    """One entry per active project: name, ID, its parent when it is a subproject, and one-liner."""
+def project_directory(projects, *, agentic_view=None, described=None) -> str:
+    """One entry per active project: name, ID, its parent when it is a subproject, and one-liner. With ``described``, only
+    the projects of those IDs keep their one-liner."""
     lines = []
     def name(row):
         return row.get("display_name") or row.get("name") or row["id"]
@@ -105,6 +106,8 @@ def project_directory(projects, *, agentic_view=None) -> str:
         one_liner = " ".join(str(config.get("one_liner") or "").split())
         if len(one_liner) > 300:
             one_liner = one_liner[:299].rsplit(" ", 1)[0] + "…"
+        if described is not None and item["id"] not in described:
+            one_liner = ""
         aliases = project_aliases(item)
         parent = item.get("parent_id")
         line = (f"- {name(item)} ({item['id']})."
@@ -157,9 +160,15 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     identity += "\nGlobal capabilities: " + (", ".join(profile.scope.global_capabilities) or "none") + "."
     derived("Identity And Assignment", identity, "profile:" + profile.agent_id, "Mandatory current identity and assignment")
     if role.id == 'ordubashy':
+        from qorqut.transport import mcp_short  # the transport imports the agents
         derived("Core Working Rules", agentic_view.runtime_instructions().render('ordubashy-core'),
                 "agentic:ordubashy-core", "Canonical operational intake and delegation workflow")
+        derived("Shared Field Rules", mcp_short.guide(agentic_view.tool_instructions()), "transport:shared-field-rules",
+                "What this agent's tool forms leave out")
     add("Universal Foundation", required("foundation"), "Common rules for every registered agent")
+    working_rules = render(agentic_view, "host", "app/qorqut/agentic/assets/working-rules.md")
+    add("Working Rules", ContextSource("core:working-rules", working_rules, 1, content_hash(working_rules.encode()),
+        "qorqut-core:working-rules", "core"), "Paying, doing the work's own steps and looking first, for every agent")
     response_style = render(agentic_view, "host", "app/qorqut/agentic/assets/response-style.md")
     add("Response Style", ContextSource("core:response-style", response_style, 1,
         content_hash(response_style.encode()), "qorqut-core:response-style", "core"),
@@ -169,12 +178,6 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     brief = agentic_view.role_brief(role)
     add("Role Brief", ContextSource(f"role:{role.id}@{role.version}", brief["body"],
         brief["revision"], brief["sha256"], brief["path"], "agentic"), "Current authored mandatory responsibilities")
-    role_instructions = render(agentic_view, "host", "app/qorqut/agentic/assets/role-workflow.md")
-    if role.id == 'ordubashy':
-        role_instructions = role_workflow.for_ordubashy(role_instructions)
-    add("Role Work Loop", ContextSource("core:role-workflow", role_instructions, 1,
-        content_hash(role_instructions.encode()), "qorqut-core:role-workflow", "core"),
-        "Standing startup, continuation and idle behavior")
     toolkit = render(agentic_view, "host", "app/qorqut/agentic/assets/toolkit.md",
                      TOOLKIT_COMMAND=shlex.quote(str(Path(workspace) / ".qorqut/agentic")))
     add("Agentic Toolkit", ContextSource("core:agentic-toolkit", toolkit, 1, content_hash(toolkit.encode()),
@@ -215,7 +218,6 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
         "trusted-handoffs": render(agentic_view, "host", "app/qorqut/agentic/assets/trusted-handoffs.md"),
         "project-briefing": render(agentic_view, "host", "app/qorqut/agentic/assets/project-briefing.md"),
         "capability-handoffs": render(agentic_view, "host", "app/qorqut/agentic/assets/capability-handoffs.md"),
-        "viewbox-guidance": render(agentic_view, "host", "app/qorqut/agentic/assets/viewbox-guidance.md"),
         "environment-set": render(agentic_view, "host", "app/qorqut/agentic/assets/environment-set.md"),
         "environment-get": render(agentic_view, "host", "app/qorqut/agentic/assets/environment-get.md"),
         "operation-batches": render(agentic_view, "host", "app/qorqut/agentic/assets/operation-batches.md"),
@@ -237,9 +239,13 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     from .preferences import plugin_discovery_guidance
     orientation.append(plugin_discovery_guidance(agentic_view.runtime_instructions()))
     orientation.extend(extension_guidance)
+    session = role.id == 'session'
+    if session:
+        guidance_by_name["session-report"] = render(agentic_view, "host", "app/qorqut/agentic/assets/session-report.md")
     orientation.extend(guidance_by_name[path]
-                       for path in instruction_policy.orientation_tail(available_operations))
-    if {'inbox_list', 'inbox_acknowledge'} <= available_operations:
+                       for path in instruction_policy.orientation_tail(available_operations, session=session))
+    # A session has no inbox loop; only the other roles carry the inbox guidance.
+    if not session and {'inbox_list', 'inbox_acknowledge'} <= available_operations:
         inbox_instructions = render(agentic_view, "host", "app/qorqut/agentic/assets/inbox.md")
         add("Agent inbox", ContextSource("core:agent-inbox", inbox_instructions, 1,
             content_hash(inbox_instructions.encode()), "qorqut-core:agent-inbox", "core"),

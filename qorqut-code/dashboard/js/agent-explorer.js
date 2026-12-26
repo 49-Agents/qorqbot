@@ -1,19 +1,10 @@
-// The Explorer: the operational layer as one read-only tree. Global is the root; under it sit the Projects, then
-// Global's own Tasks; under a Project or a Task sit its Tasks. A level is read when its row is first expanded
-// (`tasks_list` by parent). Selecting a row opens the existing record reader (js/record-workspace.js) on the right.
-// The tree is built from the Files tab's parts (css/agent-files.css); css/agent-explorer.css adds the few rules of its own.
 T_VIEW_LABEL.explorer = 'Explorer';
 T_VIEW_ICON.explorer = agentFilesIcon('subprojects');
+// Unfinished Tasks last read, by scope ('' is Global), painted at once on the next mount.
+const agentExplorerSnapshot = new Map();
 
-const AGEXPLORER_PAGE = 100, AGEXPLORER_SEARCH_PAGE = 20;
-// A Task's status as the shared status ball (css/status-ball.css) shows it.
-const AGEXPLORER_BALL = {open: 'white', working: 'in_progress', blocked: 'blocked', waiting: 'white', needs_input: 'white', done: 'done', cancelled: 'cancelled'};
-const agentExplorerFinished = status => status === 'done' || status === 'cancelled';
-const agentExplorerGlobe = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${(typeof AICONS === 'object' && AICONS.globe) || ''}</svg>`;
-
-const AGEXPLORER_SPLIT_KEY = 'qorqut.explorer.listWidth', AGEXPLORER_LIST_MIN = 200, AGEXPLORER_READER_MIN = 320, AGEXPLORER_SPLIT_STEP = 16;
-// A draggable divider between the list and the reader of a `.agfiles-layout`. Width is kept in localStorage; double-click resets it.
-function agentSplitMount(layout, key = AGEXPLORER_SPLIT_KEY) {
+// Divider for a .agfiles-layout: the list width is kept in localStorage under `key`, double-click resets it.
+function agentSplitMount(layout, key) {
   const list = layout.firstElementChild;
   if (!list) return () => {};
   const handle = document.createElement('div');
@@ -23,34 +14,37 @@ function agentSplitMount(layout, key = AGEXPLORER_SPLIT_KEY) {
   handle.setAttribute('aria-label', 'Resize list');
   handle.tabIndex = 0;
   layout.appendChild(handle);
-  let width = null;
-  try { const n = Number.parseFloat(localStorage.getItem(key)); if (Number.isFinite(n) && n > 0) width = n; } catch (_) { /* Works without storage. */ }
-  const bounds = () => { const total = layout.clientWidth, min = AGEXPLORER_LIST_MIN; return {min, max: Math.max(min, total - AGEXPLORER_READER_MIN), total}; };
-  const clamp = value => { const b = bounds(); return Math.min(b.max, Math.max(b.min, Math.round(value))); };
+  let width = null, drag = null;
+  try { const stored = Number.parseFloat(localStorage.getItem(key)); if (Number.isFinite(stored) && stored > 0) width = stored; } catch (_) {}
+  const bounds = () => ({min: 200, max: Math.max(200, layout.clientWidth - 320)});
+  const clamp = value => { const {min, max} = bounds(); return Math.min(max, Math.max(min, Math.round(value))); };
+  const listWidth = () => list.getBoundingClientRect().width;
   const sync = () => {
     if (width === null) layout.style.removeProperty('--agfiles-list-w'); else layout.style.setProperty('--agfiles-list-w', clamp(width) + 'px');
-    const b = bounds(), now = Math.round(list.getBoundingClientRect().width);
+    const {min, max} = bounds(), now = Math.round(listWidth());
     handle.style.left = (now - 3) + 'px';
-    handle.setAttribute('aria-valuemin', String(b.min)); handle.setAttribute('aria-valuemax', String(b.max)); handle.setAttribute('aria-valuenow', String(now));
+    for (const [name, value] of [['min', min], ['max', max], ['now', now]]) handle.setAttribute(`aria-value${name}`, String(value));
   };
-  const save = () => { try { if (width === null) localStorage.removeItem(key); else localStorage.setItem(key, String(width)); } catch (_) { /* Works without storage. */ } };
-  const set = value => { width = value === null ? null : clamp(value); sync(); save(); };
-  let drag = null;
-  handle.addEventListener('pointerdown', event => {
+  const set = value => {
+    width = value === null ? null : clamp(value);
+    sync();
+    try { if (width === null) localStorage.removeItem(key); else localStorage.setItem(key, String(width)); } catch (_) {}
+  };
+  const on = (type, listener) => handle.addEventListener(type, listener);
+  on('pointerdown', event => {
     if (event.button > 0) return;
     event.preventDefault();
-    drag = {x: event.clientX, w: list.getBoundingClientRect().width};
-    try { handle.setPointerCapture(event.pointerId); } catch (_) { /* Not every pointer can be captured. */ }
-    handle.classList.add('dragging'); layout.classList.add('agfiles-resizing');
+    drag = {x: event.clientX, w: listWidth()};
+    try { handle.setPointerCapture(event.pointerId); } catch (_) {}
+    handle.classList.add('dragging');
+    layout.classList.add('agfiles-resizing');
   });
-  handle.addEventListener('pointermove', event => { if (drag) set(drag.w + event.clientX - drag.x); });
+  on('pointermove', event => { if (drag) set(drag.w + event.clientX - drag.x); });
   const end = () => { drag = null; handle.classList.remove('dragging'); layout.classList.remove('agfiles-resizing'); };
-  handle.addEventListener('pointerup', end); handle.addEventListener('pointercancel', end); handle.addEventListener('lostpointercapture', end);
-  handle.addEventListener('dblclick', () => set(null));
-  handle.addEventListener('keydown', event => {
-    const base = list.getBoundingClientRect().width;
-    if (event.key === 'ArrowLeft') set(base - AGEXPLORER_SPLIT_STEP);
-    else if (event.key === 'ArrowRight') set(base + AGEXPLORER_SPLIT_STEP);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) on(type, end);
+  on('dblclick', () => set(null));
+  on('keydown', event => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') set(listWidth() + (event.key === 'ArrowLeft' ? -16 : 16));
     else if (event.key === 'Home' || event.key === 'Escape') set(null);
     else return;
     event.preventDefault();
@@ -66,285 +60,324 @@ function agentExplorerMount(p) {
   const host = $('#agpad-body', p.el);
   if (!host) return;
   host.classList.add('agfiles-host');
-  const saved = p.explorerState || {};
-  // lists: one read level per key (scope + parent). nodes: every row seen so far, by its row id.
-  const s = {lists: new Map(), nodes: new Map(), expanded: new Set(saved.expanded || ['global']), selected: saved.selected || null,
-    finished: !!saved.finished, filter: '', found: null, closed: false, generation: 0, searchRun: 0, searchTimer: null};
+  const kept = (() => {
+    let read = null;
+    try { read = JSON.parse(localStorage.getItem('qorqut.explorer.chart')); } catch (_) {}
+    return {all: read?.all === true, places: {now: read?.places?.now || null, all: read?.places?.all || null}};
+  })();
+  const keep = () => { try { localStorage.setItem('qorqut.explorer.chart', JSON.stringify(kept)); } catch (_) {} };
+  const s = {tasks: new Map(agentExplorerSnapshot), nodes: new Map(), cams: {...p.explorerState?.cams}, loaded: agentExplorerSnapshot.size > 0, done: 0, failed: 0,
+    picked: null, folds: new Set(), finished: new Map(), filter: '', open: false, closed: false, generation: 0, readAt: 0, reading: false, timer: null, changed: new Set(), shown: null, size: ''};
   const shell = document.createElement('section');
   shell.className = 'agfiles agexplorer';
   shell.setAttribute('aria-label', 'Explorer');
-  shell.innerHTML = `<div class="agexplorer-top">${searchField({placeholder: "Find a project or task"})}
-    <button type="button" class="agfiles-icon-btn" data-finished aria-pressed="${s.finished}" title="Show finished" aria-label="Show finished">${agentFilesIcon('tasks')}</button></div>
-    <div class="agfiles-layout"><div class="agfiles-tree" role="tree" aria-label="Global, its projects and their tasks"></div><section class="agfiles-detail" aria-label="Selected record"></section></div>`;
+  shell.innerHTML = `<div class="agexplorer-top">${searchField({placeholder: 'Find a project or task'})}
+      <span class="agexplorer-views" role="group" aria-label="Show"><button type="button" data-view="now">Open now</button><button type="button" data-view="all">Everything</button></span></div>
+    <div class="agexplorer-board"><div class="agexplorer-list" role="dialog" data-chart-ignore hidden></div><div class="agexplorer-found" data-chart-ignore hidden></div>
+      <div class="agexplorer-note" data-chart-ignore></div>
+      <div class="agexplorer-zoom" data-chart-ignore><button type="button" data-tidy hidden>Tidy up</button><button type="button" data-zoom="out" aria-label="Smaller">−</button><button type="button" data-fit title="Show the whole chart" aria-label="Show the whole chart"></button><button type="button" data-zoom="in" aria-label="Larger">+</button></div>
+      <div class="agexplorer-chart"></div></div>
+    <section class="agexplorer-record" aria-label="Selected record" hidden></section>`;
   host.replaceChildren(shell);
   p.explorerMount = shell;
-  const tree = shell.querySelector('.agfiles-tree'), detail = shell.querySelector('.agfiles-detail');
+  const part = name => shell.querySelector(name);
+  const top = part('.agexplorer-top'), stage = part('.agexplorer-board'), list = part('.agexplorer-list'), found = part('.agexplorer-found'), note = part('.agexplorer-note');
+  const recordHost = part('.agexplorer-record'), input = part('input[type=search]'), tidy = part('[data-tidy]'), fitButton = part('[data-fit]');
   const live = () => !s.closed && shell.isConnected;
-  agentSplitMount(shell.querySelector('.agfiles-layout'));
+  const view = () => kept.all ? 'all' : 'now';
   const projects = () => typeof workspaceProjects === 'function' ? workspaceProjects() : (state.projects || []);
+  const projectId = project => project.id || project.project_id || project.slug;
   const projectOf = slug => (state.projects || []).find(project => project.slug === slug) || null;
+  const projectPath = slug => { const project = projectOf(slug); return !project ? slug : typeof workspaceProjectPath === 'function' ? workspaceProjectPath(project) : project.name || slug; };
+  const chartProjects = () => projects().map(project => ({id: projectId(project), slug: project.slug, name: project.name || project.slug,
+    parent: typeof workspaceProjectParent === 'function' ? workspaceProjectParent(project) : null}));
 
-  // ---- rows. A row id names its scope, so a Task id alone is never trusted across Projects.
-  const GLOBAL = {id: 'global', kind: 'global', scope: '', name: 'Global', parent: null};
-  s.nodes.set('global', GLOBAL);
-  // A subproject sits under its parent Project's row, before that Project's own Tasks.
-  const parentOf = project => typeof workspaceProjectParent === 'function' ? workspaceProjectParent(project) : null;
-  const projectById = id => (state.projects || []).find(project => (project.id || project.project_id) === id) || null;
-  const subprojects = node => node.kind === 'global' ? projects().filter(project => !parentOf(project))
-    : node.kind === 'project' ? projects().filter(project => parentOf(project) === (node.project.id || node.project.project_id)) : [];
-  function projectNode(project) {
-    const parent = parentOf(project) && projectById(parentOf(project));
-    const node = {id: 'p:' + project.slug, kind: 'project', scope: project.slug, name: project.name || project.slug,
-      parent: parent ? 'p:' + parent.slug : 'global', project};
-    s.nodes.set(node.id, node);
-    return node;
-  }
-  function taskNode(task, scope, parent) {
-    const id = `t:${scope}:${task.id}`;
-    const node = {id, kind: 'task', scope, name: task.title || 'Untitled task', parent, task,
-      status: task.status, type: task.task_type || 'task', children: task.children || [], more: !!task.children_has_more};
-    s.nodes.set(id, node);
-    return node;
-  }
-  const finished = node => node.kind === 'task' && agentExplorerFinished(node.status);
-  // The level a row opens: a Project's or Global's top Tasks, or a Task's own Tasks.
-  const listKey = node => node.scope + '|' + (node.kind === 'task' ? node.task.id : '');
-  const listOf = node => s.lists.get(listKey(node));
-  function expandable(node) {
-    if (node.kind === 'global' || (node.kind === 'project' && subprojects(node).length)) return true;
-    const list = listOf(node);
-    if (list?.loaded) return list.rows.length > 0 || !!list.next_cursor;
-    if (node.kind === 'project') return true;
-    // Before its level is read, a Task says so itself: it opens when it has a Task that would show.
-    return node.more || node.children.some(child => s.finished || !agentExplorerFinished(child.status));
-  }
-
-  async function load(node, more = false) {
-    const key = listKey(node);
-    let list = s.lists.get(key);
-    if (list?.loading || (!more && list?.loaded)) return;
-    list ||= {rows: []};
-    s.lists.set(key, list);
-    list.loading = true; list.error = null;
-    const generation = s.generation;
-    paintTree();
-    try {
-      const path = node.scope ? `/project/${encodeURIComponent(node.scope)}` : '/root';
-      const data = coreData(await post(`${path}/operations/tasks_list`, {parent_id: node.kind === 'task' ? node.task.id : null,
-        snooze_filter: 'all', include_closed: s.finished, limit: AGEXPLORER_PAGE, ...(more && list.next_cursor ? {cursor: list.next_cursor} : {})}));
-      if (!live() || generation !== s.generation) return;
-      const rows = (data.tasks || []).map(task => taskNode(task, node.scope, node.id));
-      list.rows = more ? [...new Map([...list.rows, ...rows].map(row => [row.id, row])).values()] : rows;
-      list.next_cursor = data.next_cursor || null; list.loaded = true;
-      // A row that was left open (before a reload, or on an earlier visit) reads its own level too.
-      for (const child of rows) if (s.expanded.has(child.id)) void load(child);
-    } catch (error) {
-      if (live() && generation === s.generation) list.error = error?.message || 'These tasks could not be loaded.';
-    } finally {
-      if (live() && generation === s.generation) { list.loading = false; paintTree(); }
-    }
-  }
-
-  function icon(node) {
-    if (node.kind === 'global') return agentExplorerGlobe();
-    if (node.kind === 'project') return agentFilesIcon('folder');
-    if (node.type !== 'task' && typeof taskTypeIcon === 'function') return taskTypeIcon(node.type);
-    return `<span class="agexplorer-ball"><span class="ntball ntb-${AGEXPLORER_BALL[node.status] || 'white'}"><span class="ntdot"></span></span></span>`;
-  }
-  function row(node, level, flat = false) {
-    const expanded = s.expanded.has(node.id), selected = s.selected === node.id, opens = !flat && expandable(node);
-    const path = scope => { const project = projectOf(scope); return project ? (typeof workspaceProjectPath === 'function' ? workspaceProjectPath(project) : project.name) : scope; };
-    const parentPath = node.kind === 'project' && parentOf(node.project) ? path(projectById(parentOf(node.project))?.slug) : '';
-    const where = flat ? `<small>${esc(node.kind === 'project' ? (parentPath ? 'Subproject of ' + parentPath : 'Project') : node.scope ? path(node.scope) : 'Global')}</small>` : '';
-    return `<div class="agfiles-row${selected ? ' selected' : ''}${finished(node) ? ' agexplorer-done' : ''}" role="treeitem" aria-level="${level + 1}" aria-selected="${selected}" ${opens ? `aria-expanded="${expanded}"` : ''} tabindex="-1" data-row="${esc(node.id)}" style="--depth:${flat ? 0 : level}" title="${esc(node.name)}">
-      ${opens ? `<button type="button" tabindex="-1" class="agfiles-toggle${expanded ? ' expanded' : ''}" data-toggle="${esc(node.id)}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${esc(node.name)}">${agentFilesIcon('chevron')}</button>` : '<span class="agfiles-indent"></span>'}
-      <button type="button" tabindex="-1" class="agfiles-name" data-select="${esc(node.id)}">${icon(node)}<span>${esc(node.name)}${where}</span></button></div>`;
-  }
-  function branch(node, depth) {
-    const list = listOf(node);
-    let html = '';
-    if (node.kind !== 'task') html += subprojects(node).map(project => { const child = projectNode(project); return row(child, depth) + group(child, depth); }).join('');
-    if (!list) return html;
-    html += list.rows.map(child => row(child, depth) + group(child, depth)).join('');
-    if (list.loading) html += `<div class="agfiles-status" role="status">Loading…</div>`;
-    if (list.error) html += `<div class="agfiles-status" role="alert">${esc(list.error)} <button type="button" data-retry="${esc(node.id)}">Try again</button></div>`;
-    if (list.next_cursor) html += `<button type="button" class="agfiles-more" data-more="${esc(node.id)}" ${list.loading ? 'disabled' : ''}>Show more</button>`;
-    return html;
-  }
-  const group = (node, depth) => s.expanded.has(node.id) && expandable(node) ? `<div role="group">${branch(node, depth + 1)}</div>` : '';
-
-  function paintTree() {
+  const board = explorerChart.board(part('.agexplorer-chart'), {
+    pick: id => s.picked === id ? closeList() : openList(id),
+    empty: () => { closeList(); found.hidden = true; },
+    camera: (cam, byOwner) => { if (byOwner) s.cams[view()] = cam; fitButton.textContent = Math.round(cam.z * 100) + '%'; placeList(); },
+    moved: () => {
+      kept.places[view()] = Object.fromEntries([...board.places()].map(([id, at]) => [id, [at.x, at.y]]));
+      keep();
+      tidy.hidden = false;
+      placeList();
+    }});
+  function paint({fit = false} = {}) {
     if (!live()) return;
-    const focused = tree.contains(document.activeElement) ? document.activeElement.closest('[data-row]')?.dataset.row : null;
-    const scroll = tree.scrollTop;
-    if (s.filter) {
-      const found = s.found;
-      tree.innerHTML = !found ? '<div class="agfiles-status" role="status">Searching…</div>'
-        : (found.rows.length ? found.rows.map(node => row(node, 0, true)).join('') : '<div class="agfiles-status">No project or task matches.</div>')
-          + (found.failed ? `<div class="agfiles-status" role="alert">${found.failed === 1 ? 'One project' : found.failed + ' projects'} could not be searched.</div>` : '');
-    } else tree.innerHTML = row(GLOBAL, 0) + group(GLOBAL, 0);
-    const rows = [...tree.querySelectorAll('[data-row]')];
-    const current = rows.find(node => node.dataset.row === (focused || s.selected)) || rows[0];
-    if (current) { current.tabIndex = 0; if (focused) current.focus({preventScroll: true}); }
-    tree.scrollTop = scroll;
+    const every = explorerChart.model(chartProjects(), s.tasks), held = kept.places[view()];
+    s.every = every;
+    s.nodes = kept.all ? every : explorerChart.model(chartProjects(), s.tasks, {all: false});
+    for (const button of shell.querySelectorAll('[data-view]')) button.setAttribute('aria-pressed', String(button.dataset.view === view()));
+    tidy.hidden = !held;
+    if (s.loaded && stage.clientWidth) {
+      board.show(s.nodes, held ? explorerChart.settle(s.nodes, held) : explorerChart.places(s.nodes, {width: stage.clientWidth || 900, height: stage.clientHeight || 700}));
+      if (fit || s.shown !== view()) { const cam = s.cams[view()]; if (cam && !fit) board.look(cam.x, cam.y, cam.z); else board.fit(); }
+      s.shown = view();
+    }
+    note.innerHTML = !s.loaded ? `<span role="status">Loading… ${s.done ? `${s.done} of ${projects().length + 1}` : ''}</span>`
+      : s.failed ? `<span role="alert">${s.failed === 1 ? 'One project' : s.failed + ' projects'} could not be read.</span> <button type="button" data-retry>Try again</button>`
+      : s.nodes.size ? '' : '<span>Nothing is open. Choose Everything to see all projects.</span>';
+    if (s.picked) { if (s.nodes.has(s.picked)) fillList(); else closeList(); }
+    if (s.filter) paintFound();
   }
 
-  // ---- search: Project names here, Tasks through each scope's own search, a few scopes at a time.
+  async function readScope(scope, options) {
+    const path = scope ? `/project/${encodeURIComponent(scope)}` : '/root', rows = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page++) {
+      const data = coreData(await post(`${path}/operations/tasks_list`, {snooze_filter: 'all', include_closed: false, limit: 100, ...options, ...(cursor ? {cursor} : {})}));
+      rows.push(...(data.tasks || []));
+      const next = data.next_cursor || null;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return rows;
+  }
+  async function reload(only = null) {
+    const generation = ++s.generation, scopes = ['', ...projects().map(project => project.slug)];
+    const queue = scopes.filter(scope => !only || only.has(scope) || !s.tasks.has(scope)), wanted = queue.length, read = new Map();
+    const current = () => live() && generation === s.generation;
+    let failed = 0;
+    for (const scope of queue) s.changed.delete(scope);
+    s.reading = true;
+    watch();
+    await Promise.all(Array.from({length: Math.min(6, wanted)}, async () => {
+      while (queue.length && current()) {
+        const scope = queue.shift();
+        try { read.set(scope, await readScope(scope)); }
+        catch (_) { failed++; s.changed.add(scope); }
+        if (!s.loaded && current()) { s.done = wanted - queue.length; paint(); }
+      }
+    }));
+    if (!current()) return;
+    s.reading = false;
+    s.readAt = Date.now();
+    s.tasks = new Map(scopes.filter(scope => read.has(scope) || s.tasks.has(scope)).map(scope => [scope, read.get(scope) || s.tasks.get(scope)]));
+    s.failed = failed;
+    s.loaded = true;
+    for (const [id] of s.finished) if (read.has(id === 'global' ? '' : id.slice(2))) s.finished.delete(id);
+    agentExplorerSnapshot.clear();
+    for (const [scope, rows] of s.tasks) agentExplorerSnapshot.set(scope, rows);
+    paint();
+    changed();
+  }
+  function changed(scope) {
+    if (scope !== undefined) s.changed.add(scope);
+    if (s.timer || s.reading || s.open || !live() || !s.changed.size) return;
+    s.timer = setTimeout(() => {
+      s.timer = null;
+      if (live() && !s.open && !s.reading) void reload(new Set(s.changed));
+    }, Math.max(0, s.readAt + 20000 - Date.now()));
+  }
+  const watched = new Map();
+  function watch() {
+    if (typeof onChange !== 'function') return;
+    for (const [scope, id] of [['', ''], ...projects().map(project => [project.slug, projectId(project)])]) if (!watched.has(scope)) watched.set(scope, onChange(['tasks'], id, () => changed(scope)));
+  }
+
+  function dueWords(task) {
+    const due = task.due ? String(task.due).slice(0, 10) : '';
+    if (!due) return '';
+    const now = typeof sjToday === 'function' ? sjToday() : new Date().toISOString().slice(0, 10);
+    const name = new Date(due + 'T12:00:00').toLocaleDateString('en-US', {month: 'short', day: 'numeric', ...(due.slice(0, 4) === now.slice(0, 4) ? {} : {year: 'numeric'})});
+    return due === now ? 'due today' : due < now ? `overdue since ${name}` : `due ${name}`;
+  }
+  function taskRow(row, scope, where = '') {
+    const {task} = row, status = task.work_status || task.status, closed = explorerChart.closed(task);
+    const said = [closed ? task.status === 'cancelled' ? 'cancelled' : '' : dueWords(task), ['blocked', 'waiting'].includes(status) && !row.fold ? status : '', where].filter(Boolean).join(', ');
+    const mark = task.task_type && !['task', 'story'].includes(task.task_type) && typeof taskTypeIcon === 'function' ? taskTypeIcon(task.task_type) : '';
+    const ball = {working: 'in_progress', blocked: 'blocked', done: 'done', cancelled: 'cancelled'}[status] || 'white';
+    return `<button type="button" class="agexplorer-row${row.under ? ' under' : ''}${closed ? ' agexplorer-done' : ''}" data-task="${esc(task.id)}" data-scope="${esc(scope)}">
+      ${mark || `<span class="agexplorer-ball"><span class="ntball ntb-${ball}"><span class="ntdot"></span></span></span>`}
+      <span class="agexplorer-words"><span class="agexplorer-text">${esc((row.own ? task.next_step || task.title : task.title) || 'Untitled task')}</span>${row.asks || said ? `<span class="agexplorer-said">${row.asks ? '<b class="agx-flag">Needs you</b>' : ''}${said ? `<small>${esc(said)}</small>` : ''}</span>` : ''}</span></button>`;
+  }
+  const taskRows = (rows, scope) => rows.map(row => taskRow(row, scope)).join('');
+  function fold(name, rows, scope) {
+    const open = s.folds.has(name);
+    return `<button type="button" class="agexplorer-fold" data-fold="${name}" aria-expanded="${open}">${agentFilesIcon('chevron')}<span>${name}</span><small>${rows.length}</small></button>
+      ${open ? taskRows(rows, scope) : ''}`;
+  }
+  function fillList() {
+    const node = s.nodes.get(s.picked), scroll = list.querySelector('.agexplorer-rows')?.scrollTop || 0, focus = list.contains(document.activeElement) ? document.activeElement : null;
+    const again = focus && ['task', 'fold', 'open', 'finished'].map(name => focus.dataset[name] !== undefined ? `[data-${name}="${CSS.escape(focus.dataset[name])}"]` : '').find(Boolean);
+    const inFold = name => node.rows.filter(row => row.fold === name);
+    const later = inFold('Later'), done = inFold('Done');
+    const read = s.finished.get(node.id), isRead = Array.isArray(read), fetched = isRead && read.length;
+    list.setAttribute('aria-label', node.title);
+    list.innerHTML = `<header><h2>${esc(node.title)}</h2><p>${esc(node.sub)}</p>${node.kind === 'global' ? '' : `<button type="button" data-open="${esc(node.id)}">Open ${node.kind}</button>`}</header>
+      <div class="agexplorer-rows">${taskRows(node.rows.filter(row => !row.fold), node.scope)}${later.length ? fold('Later', later, node.scope) : ''}${done.length ? fold('Done', done, node.scope) : ''}
+        ${fetched ? fold('Done', read, node.scope) : ''}
+        ${!node.rows.length && !fetched ? `<p class="agfiles-status">${isRead ? 'No tasks.' : 'No open tasks.'}</p>` : ''}
+        ${node.kind !== 'story' && !isRead ? `<button type="button" class="agexplorer-fold" data-finished="" ${read === 'reading' ? 'disabled' : ''}>${agentFilesIcon('chevron')}<span>${read === 'reading' ? 'Loading…' : read === 'failed' ? 'Finished tasks could not be read. Try again' : 'Show finished'}</span></button>` : ''}</div>`;
+    list.querySelector('.agexplorer-rows').scrollTop = scroll;
+    if (again) list.querySelector(again)?.focus({preventScroll: true});
+    placeList();
+  }
+  const placeList = () => { if (s.picked && !list.hidden) board.hang(list, s.picked); };
+  function openList(id) {
+    const node = s.nodes.get(id);
+    if (!node) return;
+    s.picked = id;
+    s.folds = new Set(node.rows.length && node.rows.every(row => row.fold) ? [node.rows[0].fold] : []);
+    found.hidden = true;
+    list.hidden = false;
+    list.replaceChildren();
+    board.pick(id);
+    fillList();
+  }
+  function closeList(focus = false) {
+    if (!s.picked) return;
+    if (focus) part(`[data-node="${CSS.escape(s.picked)}"]`)?.focus({preventScroll: true});
+    s.picked = null;
+    list.hidden = true;
+    board.pick(null);
+  }
+  async function readFinished(id) {
+    const node = s.nodes.get(id);
+    if (!node || s.finished.get(id) === 'reading') return;
+    s.finished.set(id, 'reading');
+    fillList();
+    const result = await readScope(node.scope, {parent_id: null, include_closed: true})
+      .then(all => all.filter(explorerChart.closed).map(task => ({task, under: false, fold: 'Done', asks: false}))).catch(() => 'failed');
+    if (!live()) return;
+    s.finished.set(id, result);
+    if (s.picked === id) { s.folds.add('Done'); fillList(); }
+  }
+
+  function paintFound() {
+    const needle = s.filter.toLocaleLowerCase(), has = text => String(text || '').toLocaleLowerCase().includes(needle);
+    const where = node => node.kind === 'global' ? '' : node.kind === 'story' ? `Story in ${node.scope ? projectPath(node.scope) : 'Global'}` : node.parent ? `Subproject of ${s.every.get(node.parent).title}` : 'Project';
+    const rows = [...s.every.values()].filter(node => has(node.title)).map(node => {
+      const under = where(node), icon = node.kind === 'global' ? agentFilesIcon('subprojects') : node.kind === 'story' ? taskTypeIcon('story') : agentFilesIcon('folder');
+      return `<button type="button" class="agexplorer-row" data-go="${esc(node.id)}">${icon}<span class="agexplorer-words"><span class="agexplorer-text">${esc(node.title)}</span>${under ? `<span class="agexplorer-said"><small>${esc(under)}</small></span>` : ''}</span></button>`;
+    });
+    for (const [scope, tasks] of s.tasks) for (const task of tasks) if (task.task_type !== 'story' && has(task.title))
+      rows.push(taskRow({task, under: false, fold: '', asks: explorerChart.asks(task)}, scope, scope ? projectPath(scope) : 'Global'));
+    found.innerHTML = rows.slice(0, 40).join('') + (rows.length > 40 ? `<p class="agfiles-status">${rows.length - 40} more. Type more to narrow it down.</p>` : '')
+      || `<p class="agfiles-status">${s.loaded ? 'No project or open task matches.' : 'Loading…'}</p>`;
+  }
   function search(text) {
     s.filter = text;
-    clearTimeout(s.searchTimer);
-    const run = ++s.searchRun;
-    s.found = null;
-    paintTree();
+    found.hidden = !text;
     if (!text) return;
-    s.searchTimer = setTimeout(async () => {
-      const needle = text.toLocaleLowerCase(), list = projects();
-      const rows = list.filter(project => `${project.name || ''} ${project.slug}`.toLocaleLowerCase().includes(needle)).map(projectNode);
-      const queue = ['', ...list.map(project => project.slug)], found = {rows, failed: 0};
-      await Promise.all(Array.from({length: Math.min(4, queue.length)}, async () => {
-        while (queue.length && live() && run === s.searchRun) {
-          const scope = queue.shift();
-          try {
-            const data = coreData(await post(`${scope ? `/project/${encodeURIComponent(scope)}` : '/root'}/operations/tasks_list`,
-              {search: text, snooze_filter: 'all', include_closed: s.finished, limit: AGEXPLORER_SEARCH_PAGE}));
-            if (run !== s.searchRun) return;
-            for (const task of data.tasks || []) found.rows.push(s.nodes.get(`t:${scope}:${task.id}`) || taskNode(task, scope, task.parent_id ? `t:${scope}:${task.parent_id}` : scope ? 'p:' + scope : 'global'));
-          } catch (_) { if (run === s.searchRun) found.failed++; }
-        }
-      }));
-      if (live() && run === s.searchRun) { s.found = found; paintTree(); }
-    }, 250);
+    closeList();
+    s.every ||= new Map();
+    paintFound();
+    found.scrollTop = 0;
+  }
+  function go(id) {
+    found.hidden = true;
+    if (!s.nodes.has(id)) { kept.all = true; keep(); paint(); }
+    board.reveal(id, true);
+    openList(id);
   }
 
-  // ---- the right side: the record reader, beside the Chat area when this is Ordubashy's pane.
   let workspace = null;
-  const paired = () => p.workspaceRole === 'ordubashy' && typeof agfocusLeftChatReady === 'function' && agfocusLeftChatReady();
+  function showRecord(open) { s.open = open; top.hidden = stage.hidden = open; recordHost.hidden = !open; }
   function reader() {
     if (workspace?.alive?.()) return workspace;
-    detail.replaceChildren();
+    recordHost.replaceChildren();
     const mount = document.createElement('div');
-    mount.className = 'agexplorer-record';
-    detail.append(mount);
-    workspace = p.explorerWorkspace = recordWorkspaceMount(mount, {entry: 'explorer', paired: paired(), independentChat: true,
+    mount.className = 'agexplorer-record-mount';
+    recordHost.append(mount);
+    return workspace = p.explorerWorkspace = recordWorkspaceMount(mount, {entry: 'explorer', independentChat: true,
+      paired: p.workspaceRole === 'ordubashy' && typeof agfocusLeftChatReady === 'function' && agfocusLeftChatReady(),
       onPairedSource: (record, parentTable) => agfocusPairedSource(record, parentTable),
       visible: () => live() && _agpad === p && p.view === 'explorer' && !document.hidden,
-      onClose: () => { workspace = p.explorerWorkspace = null; s.selected = null; paintDetail(); paintTree(); }});
-    return workspace;
+      onClose: () => {
+        workspace = p.explorerWorkspace = null;
+        if (!live()) return;
+        showRecord(false);
+        paint();
+        void reload();
+      }});
   }
-  function recordOf(node) {
-    if (node.kind === 'project') {
-      const id = node.project.id || node.project.project_id || node.project.slug;
-      return rwRecordFromItem({source: {type: 'project', id, project_id: id, project_slug: node.scope, label: node.name}}, {can_thread: true});
-    }
-    const project = node.scope ? projectOf(node.scope) : null;
-    return rwRecordFromItem({source: {type: 'task', id: node.task.id, project_id: project ? project.id || project.project_id || project.slug : null,
-      ...(project ? {project_slug: project.slug, project_name: project.name} : {}), label: node.name, task_type: node.type, state: node.status}}, {can_thread: true});
+  async function openRecord(record) {
+    if (!record || record.scopeMissing) { say('This record is unavailable.', {at: shell, error: true}); return false; }
+    showRecord(true);
+    const opened = await reader().open(record, {root: true});
+    if (!live()) return false;
+    if (opened === false && !workspace?.isOpen?.()) { showRecord(false); return false; }
+    return opened !== false;
   }
-  function paintDetail() {
-    if (workspace?.alive?.()) return;
-    detail.innerHTML = '<p class="agfiles-status agexplorer-empty">Select a project or a task to read it.</p>';
+  function openTask(scope, id) {
+    const rows = [...(s.tasks.get(scope) || []), ...[...s.finished.values()].filter(Array.isArray).flat().map(row => row.task)];
+    const task = rows.find(row => row.id === id) || rows.flatMap(row => row.children || []).find(row => row.id === id) || {}, project = scope ? projectOf(scope) : null;
+    return openRecord(rwRecordFromItem({source: {type: 'task', id, project_id: project ? projectId(project) : null,
+      ...(project ? {project_slug: project.slug, project_name: project.name} : {}), label: task.title || 'Untitled task', task_type: task.task_type || 'task', state: task.status}}, {can_thread: true}));
   }
-  async function select(id) {
+  function openNode(id) {
     const node = s.nodes.get(id);
     if (!node) return;
-    // Global has no record page and no timeline: its row only opens and closes, like its arrow.
-    if (node.kind === 'global') { toggle(id); return; }
-    const record = recordOf(node);
-    if (!record || record.scopeMissing) { toast('This record is unavailable.'); return; }
-    const opened = await reader().open(record, {root: true});
-    if (!live()) return;
-    if (opened === false) { paintDetail(); return; }
-    s.selected = id; paintTree();
+    if (node.kind === 'story') { void openTask(node.scope, node.task.id); return; }
+    const key = projectId(projectOf(node.scope) || {slug: node.scope});
+    void openRecord(rwRecordFromItem({source: {type: 'project', id: key, project_id: key, project_slug: node.scope, label: node.title}}, {can_thread: true}));
   }
-  // A record named by the Chat area opens here, whether or not its row is loaded.
   async function openReference(ref) {
     if (!ref?.type || !ref.id) return false;
-    const record = rwRecordFromItem({source: {type: ref.type, id: ref.id, project_id: ref.project_id ?? null, project_slug: ref.project_slug,
-      project_name: ref.project_name, label: ref.label, state: ref.state, resource_type: ref.resource_type, task_type: ref.task_type}}, {can_thread: ref.can_thread});
-    if (!record || record.scopeMissing) return false;
-    const opened = await reader().open(record, {root: true});
-    if (!live() || opened === false) return false;
-    const scope = record.project || '';
-    s.selected = record.source.type === 'project' ? 'p:' + scope : record.source.type === 'task' ? `t:${scope}:${record.source.id}` : null;
-    paintTree();
-    return true;
-  }
-
-  function toggle(id) {
-    const node = s.nodes.get(id);
-    if (!node) return;
-    if (s.expanded.has(id)) s.expanded.delete(id);
-    else { s.expanded.add(id); void load(node); }
-    paintTree();
-  }
-  // Global and the open Projects read their levels; an open Task follows when its parent's level arrives.
-  function openLevels() {
-    void load(GLOBAL);
-    for (const project of projects()) if (s.expanded.has('p:' + project.slug)) void load(projectNode(project));
-  }
-  // Every open level is read again: the finished switch changes what a level holds.
-  function reload() {
-    s.generation++;
-    s.lists.clear();
-    paintTree();
-    openLevels();
-    if (s.filter) search(s.filter);
+    const {type, id, project_slug, project_name, label, resource_type, task_type} = ref;
+    const record = rwRecordFromItem({source: {type, id, project_id: ref.project_id ?? null, project_slug, project_name, label, state: ref.state, resource_type, task_type}}, {can_thread: ref.can_thread});
+    return !record || record.scopeMissing ? false : openRecord(record);
   }
 
   shell.addEventListener('click', event => {
     const button = event.target.closest('button');
-    if (!button || button.disabled || !shell.contains(button) || detail.contains(button)) return;
-    if (button.hasAttribute('data-toggle')) toggle(button.dataset.toggle);
-    else if (button.hasAttribute('data-select')) void select(button.dataset.select);
-    else if (button.hasAttribute('data-more')) { const node = s.nodes.get(button.dataset.more); if (node) void load(node, true); }
-    else if (button.hasAttribute('data-retry')) { const node = s.nodes.get(button.dataset.retry); if (node) { const list = listOf(node); if (list) list.loaded = false; void load(node, !!list?.next_cursor); } }
-    else if (button.hasAttribute('data-finished')) { s.finished = !s.finished; button.setAttribute('aria-pressed', String(s.finished)); reload(); }
+    if (!button || button.disabled || recordHost.contains(button)) return;
+    const data = button.dataset;
+    if (data.view) { kept.all = data.view === 'all'; keep(); closeList(); paint(); }
+    else if (data.zoom) board.zoomBy(data.zoom === 'in' ? 1.2 : 1 / 1.2);
+    else if (data.fit !== undefined) board.fit(true);
+    else if (data.tidy !== undefined) { kept.places[view()] = null; keep(); closeList(); paint({fit: true}); }
+    else if (data.retry !== undefined) void reload();
+    else if (data.fold) { if (!s.folds.delete(data.fold)) s.folds.add(data.fold); fillList(); }
+    else if (data.finished !== undefined) void readFinished(s.picked);
+    else if (data.open) openNode(data.open);
+    else if (data.go) go(data.go);
+    else if (data.task) void openTask(data.scope, data.task);
   });
-  tree.addEventListener('keydown', event => {
-    const current = event.target.closest('[data-row]');
-    if (!current) return;
-    const rows = [...tree.querySelectorAll('[data-row]')], index = rows.indexOf(current), id = current.dataset.row, node = s.nodes.get(id);
-    let next;
-    if (event.key === 'ArrowDown') next = rows[Math.min(index + 1, rows.length - 1)];
-    else if (event.key === 'ArrowUp') next = rows[Math.max(index - 1, 0)];
-    else if (event.key === 'Home') next = rows[0];
-    else if (event.key === 'End') next = rows.at(-1);
-    else if (event.key === 'ArrowRight' && current.hasAttribute('aria-expanded')) {
-      if (!s.expanded.has(id)) toggle(id); else next = rows[index + 1];
-    } else if (event.key === 'ArrowLeft') {
-      if (s.expanded.has(id) && current.hasAttribute('aria-expanded')) toggle(id); else next = rows.find(other => other.dataset.row === node?.parent);
-    } else if (event.key === 'Enter' || event.key === ' ') void select(id);
-    else return;
+  shell.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || recordHost.contains(event.target)) return;
+    if (!found.hidden) { input.value = ''; search(''); input.focus(); } else if (s.picked) closeList(true); else return;
     event.preventDefault();
-    if (next) { rows.forEach(other => { other.tabIndex = -1; }); next.tabIndex = 0; next.focus(); }
+    event.stopPropagation();
   });
-  shell.querySelector('input[type=search]').addEventListener('input', event => search(event.target.value.trim()));
+  input.addEventListener('input', () => search(input.value.trim()));
+  input.addEventListener('focus', () => { if (s.filter && found.hidden) search(s.filter); });
+  input.addEventListener('keydown', event => { if (event.key === 'Enter' && !found.hidden) { event.preventDefault(); found.querySelector('button')?.click(); } });
 
-  // The Chat area's thread header and a thread that has gone reach the reader through these, as they do in Focus.
-  const pairedUnavailable = source => workspace?.invalidate?.(source) ?? false;
-  const pairedReference = ref => openReference(ref);
-  const pairedClose = () => workspace?.close?.();
-  window.agentWorkspacePairedUnavailable = pairedUnavailable;
-  window.agentWorkspacePairedReference = pairedReference;
-  window.agentWorkspacePairedClose = pairedClose;
-  // Leaving the Explorer asks before dropping unsaved edits in the open record.
+  const measure = () => stage.clientWidth + 'x' + stage.clientHeight;
+  const resized = () => {
+    const size = measure();
+    if (!live() || !stage.clientWidth || size === s.size) return;
+    const first = !s.size;
+    s.size = size;
+    if (s.loaded) paint({fit: !first && !kept.places[view()]});
+  };
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resized) : null;
+  if (observer) observer.observe(stage); else window.addEventListener('resize', resized);
+
+  const hooks = {agentWorkspacePairedUnavailable: source => workspace?.invalidate?.(source) ?? false,
+    agentWorkspacePairedReference: ref => openReference(ref), agentWorkspacePairedClose: () => workspace?.close?.()};
+  Object.assign(window, hooks);
   p.explorerCanLeave = async () => {
     if (!workspace?.isOpen?.() || !workspace.hasUnsaved?.()) return true;
     await workspace.close();
     return !workspace?.isOpen?.();
   };
   p.workspaceDispose = () => {
-    p.explorerState = {expanded: [...s.expanded], selected: null, finished: s.finished};
+    p.explorerState = {cams: s.cams};
     s.closed = true;
-    clearTimeout(s.searchTimer);
-    workspace?.dispose?.(); workspace = p.explorerWorkspace = null;
-    p.explorerMount = null; p.explorerCanLeave = null;
-    if (window.agentWorkspacePairedUnavailable === pairedUnavailable) delete window.agentWorkspacePairedUnavailable;
-    if (window.agentWorkspacePairedReference === pairedReference) delete window.agentWorkspacePairedReference;
-    if (window.agentWorkspacePairedClose === pairedClose) delete window.agentWorkspacePairedClose;
+    clearTimeout(s.timer);
+    for (const stop of watched.values()) stop();
+    if (observer) observer.disconnect(); else window.removeEventListener('resize', resized);
+    workspace?.dispose?.();
+    workspace = p.explorerWorkspace = null;
+    p.explorerMount = p.explorerCanLeave = null;
+    for (const [name, hook] of Object.entries(hooks)) if (window[name] === hook) delete window[name];
     host.classList.remove('agfiles-host');
   };
 
-  paintTree(); paintDetail();
-  openLevels();
+  s.size = measure();
+  paint();
+  void reload();
 }

@@ -48,7 +48,9 @@ as "the narrator" stays in the text until the narrator's identity is established
 do not guess the narrator's name or merge narrators across sources without evidence.
 A mention inside a reported activity is not independent evidence for a new
 attribute or relationship; a clearly identified person or organization may still
-be an entity. Entity summaries may mention material context but must not reproduce notes.
+be an entity. A reported meeting, conversation, introduction or shared work
+between the owner and a person does show that they know each other: record that
+relationship. Entity summaries may mention material context but must not reproduce notes.
 
 Recording a report or request never accepts an operational Action, creates a task,
 authorizes execution or creates a deliverable entity: "we hired Jesse", "I registered
@@ -99,6 +101,16 @@ as the name of exactly that one person, company, product or project. When a sour
 uses a new form for an existing entity, add it to that entity's `aliases`; this
 alone is a change worth making. Do not record a description that could fit
 several entities, and do not record a form the source does not use.
+
+### Transcripts
+
+A source whose metadata has `tags: ["transcript"]` is a verbatim record of a call or
+meeting. Speaker labels, timestamps and filler are its format, not facts. Read the
+whole transcript, not only its opening. Record who took part and what each speaker
+said that matters later: decisions, agreements, offers, requests, introductions,
+plans, dates, amounts and next steps, each as a note that names who said it. A
+speaker's statement about themselves or others is that speaker's account, not
+established fact. Leave out small talk.
 
 ### Questions
 

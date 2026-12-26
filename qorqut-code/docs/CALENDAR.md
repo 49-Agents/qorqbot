@@ -3,11 +3,12 @@
 Ordubashy and the installation owner can list calendars, list/get events,
 create/update/delete events and accept/decline/tentatively respond to invitations.
 Changes go straight to the connected provider. Core ships no provider adapter: each connection type is supplied by an
-extension, Google Calendar by `qorqut-google` (`extensions/google/` in this repository, built into every download) and Fastmail
-CalDAV by the optional `qorqut-fastmail`. A connection whose extension is not selected is reported as `provider_unavailable`. Which account
+extension, Google Calendar by the built-in Google extension (`extensions/google/` in this repository, built into every download) and Fastmail
+CalDAV by the built-in Fastmail extension (`qorqut-code/extensions/fastmail/`). A connection whose extension is not selected, or is not ready, is reported as `provider_unavailable`. Which account
 an event belongs to is the owner's choice of connection and calendar. Apple Calendar and Qorqut display the same provider
-events. There is no local event database, background sync worker, scheduling policy, conflict checker or additional approval
-workflow.
+events. There is no local event database, background sync worker, scheduling policy or conflict checker. An agent's change
+that invites or notifies other people goes through `calendar_event_invite` and waits for the owner's Signoff on every
+connection; the owner's own dashboard changes are not held.
 
 ## Connect accounts once
 
@@ -32,15 +33,19 @@ Google Calendar and Gmail use one Google connection, which the owner's Ordubashy
 once, then Ordubashy makes the "Personal" Google app in the owner's Google account and connects it, and the owner signs in to
 Google himself. The key carries the Gmail and Calendar scopes, so one connection serves both. The connection shows in **Settings >
 Connections > Google** with the owner's address and **Disconnect**, and it needs no `calendar.json` entry. A `calendar.json` entry
-with its own OAuth client (provider `google`), made with `qorqbot calendar-connect`, keeps working and is read on every tool call.
+with its own OAuth client (provider `google`), made with `./qorqbot calendar-connect`, keeps working and is read on every tool call; the
+command leaves the marker that makes Google ready for Calendar alone when no key is saved (see the extension's
+[Calendar notes](../extensions/google/docs/CALENDAR.md)).
 
-### Fastmail (optional extension)
+### Fastmail (built-in extension)
 
-Fastmail CalDAV is not part of the core. The optional `qorqut-fastmail` package (selected through the host's extensions
-setting) supplies the `fastmail` connection type to these same `calendar_*` operations, and its `icalendar` dependency; its setup
-helper (`python -m qorqut_fastmail.calendar_connect`) and the connection details are in that repository's `docs/CALENDAR.md`.
+Fastmail CalDAV is not part of the core. The built-in Fastmail extension (a folder under `qorqut-code/extensions/fastmail/`)
+supplies the `fastmail` connection type to these same `calendar_*` operations; the host carries its `icalendar` dependency. The
+login stays in the owner's `calendar.json`; its setup helper (`python -m qorqut_fastmail.calendar_connect`) and the connection
+details are in that folder's `docs/CALENDAR.md`. The connection type is offered while the extension is ready, which is once the
+owner's Fastmail API token has been given.
 
-Without an extension selected, its connections in `calendar.json` are reported by `calendar_calendars_list` as
+While the extension is not ready, its connections in `calendar.json` are reported by `calendar_calendars_list` as
 `provider_unavailable`, and the other providers' connections keep working unchanged.
 
 The configuration contains a `connections` object keyed by the names you choose (each entry applies only with its provider's
@@ -84,7 +89,9 @@ Mutations use the normal native `idempotency_key`. Reuse it with the exact paylo
 after a lost response. Creation uses a stable provider ID to prevent duplicate
 events. Reads return provider revisions; reread after a revision conflict. A
 provider error is not proof that a timed-out change failed; inspect the current
-event before forming another request. No extra Signoff is created by these tools.
+event before forming another request. An agent's change that invites or notifies other people goes through
+`calendar_event_invite` and waits for the owner's Signoff on every connection; the owner's own dashboard changes are not
+held.
 
 Times are ISO date-times with an offset. All-day events use ISO dates with an
 exclusive end date. Timed recurring events also name an IANA timezone. Recurrence
@@ -98,8 +105,7 @@ operations ([shared reminders](REMINDERS.md)). `google_meet: true` creates a Mee
 conference creation can briefly remain pending, so reread for its link. Fastmail
 events can use a supplied meeting link in `location`.
 
-Invitations, changes, cancellations and RSVPs are delivered by the provider.
-Do not send a second email invitation. Reading a pending invitation does not
+Whether guests hear of an invitation, change or cancellation depends on the calendar connection. When the write result's `invitations.sent` is true, the provider sent it: send no second invitation. When it is null, it is not confirmed; the calendar usually tells guests itself, so send no second invitation and report it as not confirmed. When it is false, the guests are only saved on the event. A result's `invitations.guests` map names the guests whose delivery the provider reported, each `sent`, `pending` or `failed`. A calendar listed with `guest_invitations: synced_service` is synced from another service: make a change with guests through that account's own connection. RSVPs are sent by the provider. Reading a pending invitation does not
 accept it. The role asks the owner before a new acceptance or independent commitment,
 but acts directly on the owner's explicit requests. Already accepted provider updates
 appear on the next read; no new scheduler or automatic invitation watcher exists.

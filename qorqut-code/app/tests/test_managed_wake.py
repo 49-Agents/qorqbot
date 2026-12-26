@@ -5,26 +5,36 @@ Runs over ``test_managed_chat_send``'s fakes: the real probe, registry, arbiter 
 ``ensure_open`` is called. Wakes run inline (the opener's ``spawn`` is replaced) so nothing here is timing dependent. The real host
 process is ``test_managed_end_to_end``.
 """
-import isolated_cli_environment  # noqa: F401 - before any Qorqbot import
 
+from datetime import datetime, timezone
+from pathlib import Path
+import json
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.inbox_nudges import InboxNudges, schema as nudge_schema
+from qorqut import account_state
+from qorqut.composition.compactions import SCHEMA as COMPACTION_SCHEMA
 
 from qorqut.agents import activity as activity_module
-from qorqut.native_chat import liveness, nudges, store
+from qorqut.bootstrap import compaction_opening
+from qorqut.native_chat import briefing, liveness, nudges, store
 from qorqut.native_chat.arbiter import SESSION_STARTING
-from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_BROADCAST, TYPE_DIRECT, TYPE_NUDGE, TYPE_TELEGRAM)
-from qorqut.native_chat.opener import FAILURES, OpenFailures, WAKE_TEXT
+from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_DIRECT, TYPE_NUDGE, TYPE_TELEGRAM)
+from qorqut.managed_runtime import clients
+from qorqut.native_chat.opener import FAILURES, OpenFailures, START_TEXT, WAKE_TEXT
 
-from test_managed_chat_send import AGENT, CONVERSATION, OPEN_VIEW, OWNER, ChatCase
+from test_managed_chat_send import AGENT, CONVERSATION, OPEN_VIEW, OWNER, ChatCase, Sleeper
 
 
 class WakeCase(ChatCase):
     def setUp(self):
         super().setUp()
+        for statement in COMPACTION_SCHEMA:
+            self.db.connection.execute(statement)
+        self.runtime.compaction_handoff = SimpleNamespace(rows=self.handoff)
         self.opener = self.chat.opener
         self.opener._spawn = lambda target, *args: target(*args)  # inline: the wake is finished when the call returns
         self.addCleanup(FAILURES._streaks.clear) if hasattr(FAILURES, "_streaks") else None
@@ -32,6 +42,21 @@ class WakeCase(ChatCase):
         self.delivered = []
         self.adapter.submit = self.submit
         self.adapter.name = "managed"
+
+    @staticmethod
+    def handoff(uow, agent_id):
+        def newest(where):
+            found = uow.connection.execute(
+                f"SELECT * FROM compactions WHERE agent_id=? AND opened_at IS {where} "
+                "ORDER BY requested_at DESC,rowid DESC LIMIT 1", (agent_id,)).fetchone()
+            if found is None:
+                return None
+            result = dict(found)
+            for field in ("request_json", "filing_json", "opened_json"):
+                if result.get(field):
+                    result[field] = json.loads(result[field])
+            return result
+        return newest("NULL"), newest("NOT NULL")
 
     def submit(self, profile, session, text, **options):
         from qorqut.native_chat.contracts import OwnerInputOutcome
@@ -100,6 +125,17 @@ class OpenerUnitTests(WakeCase):
         self.assertEqual(refused.exception.code, "session_closed")
         self.assertEqual(self.managed.opened, [])
 
+    def test_an_agent_at_its_usage_limit_is_not_woken_for_what_can_wait(self):
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
+        account_state.observe_turn("claude", "usage_limit", None, None, datetime.now(timezone.utc), "error", agent_id=AGENT)
+        self.owner_row()
+        for source in ("inbox", "attention", "chat"):
+            with self.assertRaises(DomainError):
+                self.opener.wake(self.profile(), source)
+        self.assertEqual(self.managed.opened, [])
+        self.assertEqual(self.opener.wake(self.profile(), "telegram"), "waking")
+
     def test_an_asleep_agent_is_opened_with_the_neutral_notice_never_with_the_inputs_text(self):
         self.owner_row()
         self.assertEqual(self.opener.wake(self.profile(), "inbox"), "waking")
@@ -108,10 +144,54 @@ class OpenerUnitTests(WakeCase):
         for agent, text, uuid in self.managed.first:
             self.assertEqual(text, WAKE_TEXT)
 
+    def test_ordubashys_start_of_an_agent_opens_it_with_the_fixed_line_inside_the_notice_tag(self):
+        self.owner_row()
+        self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
+        self.assertEqual(self.opener.wake(self.profile(), "ordubashy", wait=True, force=True), "live")
+        self.assertEqual([text for _, text, _ in self.managed.first], [START_TEXT])
+        self.assertTrue(START_TEXT.startswith("<qorqut-wake>"), "Chat shows it as an internal notice, not as the owner's words")
+        self.assertIn(clients.TAKE_UP_WORK, START_TEXT)
+        self.assertEqual(clients.TAKE_UP_WORK, "Take up your work: read your Todo and inbox and continue.")
+
+    def test_a_wake_sends_the_notice_at_once_and_no_role_command(self):
+        self.owner_row()
+        self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
+        self.opener.wake(self.profile(), "inbox", wait=True)
+        self.assertEqual([text for _, text, _ in self.managed.first], [WAKE_TEXT])
+        self.assertNotIn("role", WAKE_TEXT.lower())
+        self.assertEqual(len(self.managed.first), 1)
+
+    def test_attention_wake_explains_the_todo_reminder(self):
+        self.owner_row()
+        self.managed.on_open, self.managed.on_first = None, self.bring_up
+        self.opener.wake(self.profile(), "attention", wait=True)
+        self.assertEqual([text for _, text, _ in self.managed.first], [
+            '<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
+            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'])
+
+    def test_an_opened_session_that_is_live_before_its_first_message_is_still_sent_it_once(self):
+        """A helper's brief: nothing else would ever send it."""
+        self.owner_row()      # the session is live as soon as its host is up
+        self.opener.open(self.profile(), "the brief", "key-brief-000001")
+        self.assertEqual([text for _, text, _ in self.managed.first], ["the brief"])
+
     def test_a_wake_of_an_open_agent_opens_nothing(self):
         self.open()
         self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")
         self.assertEqual(self.managed.opened, [])
+
+    def test_a_wake_does_not_open_the_conversation_a_filed_handoff_is_replacing(self):
+        """That conversation is about to be closed: a wake would resume it and the close would then stop the turn it started.
+        The input waits for the fresh conversation, which delivers it by its own claim."""
+        self.owner_row()
+        self.runtime.compaction = SimpleNamespace(replacing=lambda agent_id: True)
+        with self.assertRaises(DomainError) as refused:
+            self.opener.wake(self.profile(), "inbox", wait=True)
+        # The opener's ``session_starting`` reaches a wake's caller as ``binding_not_ready``, as an opening that waits for its
+        # successor already does (``chat._OPEN_REFUSALS``).
+        self.assertEqual(refused.exception.code, "binding_not_ready")
+        self.assertTrue(refused.exception.retryable)             # the source comes back; it is no alarm
+        self.assertEqual((self.managed.opened, self.managed.first), ([], []))
 
     def test_a_failed_open_is_refused_with_its_code_recorded_and_paced(self):
         self.owner_row()
@@ -207,11 +287,20 @@ class ReplaceTests(WakeCase):
         self.assertEqual(during, [(True, "waking", [])])
         self.assertEqual(self.order, [("close", "graceful"), "compose", "open"])   # the text is written once nothing more can reach
         self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
-        expected = self.managed.first_message_uuid(AGENT, "compaction:row-1", HANDOFF)
-        self.assertEqual(self.managed.first, [(AGENT, HANDOFF, expected)])
+        opening = HANDOFF + '\n\n' + briefing.wrap(briefing.POINTER)
+        expected = self.managed.first_message_uuid(AGENT, "compaction:row-1", opening)
+        self.assertEqual(self.managed.first, [(AGENT, opening, expected)])
         self.assertFalse(self.opener._lock(AGENT).locked())
         self.assertEqual(self.desired(), "running")
         self.assertTrue(self.untouched())
+
+    def test_a_clear_can_replace_an_asleep_agent_without_a_conversation_to_close(self):
+        self.managed.host = None
+        result = self.opener.replace(self.profile(), None, self.compose, "clear:key-0000001")
+        self.assertEqual(result, CONVERSATION)
+        self.assertEqual(self.order, ["compose", "open"])
+        self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
+        self.assertEqual(self.managed.first[0][1], HANDOFF + '\n\n' + briefing.wrap(briefing.POINTER))
 
     def test_an_agent_that_is_off_is_refused_and_is_neither_closed_nor_turned_on(self):
         self.owner_row("stopped")
@@ -246,6 +335,16 @@ class ReplaceTests(WakeCase):
         self.assertEqual(self.replace(), CONVERSATION)
         self.assertEqual((self.order, self.managed.opened), (["compose"], []))
         self.assertEqual([text for _, text, _ in self.managed.first], [HANDOFF])
+
+    def test_only_the_handoff_replacement_is_let_through_while_an_opening_waits_for_its_successor(self):
+        workspace = Path(self.profile()["workspace"])
+        (workspace / ".qorqut").mkdir(parents=True)
+        compaction_opening.stage(workspace, "handoff", OLD, HANDOFF)
+        self.assertEqual(self.refused(), "session_starting")
+        self.assertEqual(self.managed.opened, [])
+        self.assertEqual(self.replace(handoff=True), CONVERSATION)
+        self.assertEqual([text for _, text, _ in self.managed.first], [HANDOFF], "the opening is the first text, and nothing is added")
+        self.assertTrue(compaction_opening.waiting(workspace, None), "the opening stays staged: the hook admits it")
 
     def test_a_host_with_no_conversation_yet_is_not_closed(self):
         self.managed.host = SimpleNamespace(record={})
@@ -296,7 +395,7 @@ class NotOfferedTests(WakeCase):
         self.make_overseer()
         self.assertFalse(self.opener.offered(AGENT))
         self.assertFalse(self.opener.wakeable(AGENT))
-        for source in ("inbox", "attention", TYPE_DIRECT, TYPE_BROADCAST, TYPE_NUDGE, "ordubashy-unrelated"):
+        for source in ("inbox", "attention", TYPE_DIRECT, TYPE_NUDGE, "ordubashy-unrelated"):
             with self.subTest(source=source), self.assertRaises(DomainError) as refused:
                 self.opener.wake(self.profile(), source)
             self.assertEqual(refused.exception.code, "session_closed")
@@ -317,7 +416,7 @@ class NotOfferedTests(WakeCase):
         self.assertEqual(self.managed.opened, [])
 
     def test_another_agent_is_always_offered_and_wakeable(self):
-        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "global-worker"}}'))
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "session"}}'))
         self.db.connection.execute("INSERT INTO installation VALUES('service', ?)", (OWNER,))
         self.db.connection.commit()
         self.assertTrue(self.opener.wakeable(AGENT, owner=True))
@@ -378,7 +477,7 @@ class NotOfferedTests(WakeCase):
         self.assertEqual(self.opener.desired(AGENT), "running")  # the recorded intent is untouched
 
     def test_a_worker_that_was_never_started_is_still_woken_by_delegated_work(self):
-        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "global-worker"}}'))
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "session"}}'))
         self.db.connection.execute("INSERT INTO installation VALUES('service', ?)", (OWNER,))
         self.db.connection.commit()
         self.assertTrue(self.opener.offered(AGENT))
@@ -416,8 +515,8 @@ class SourceTests(WakeCase):
         self.assertEqual((result.state, result.reason), (RESULT_DEFERRED, "resume_failed"))
         self.assertEqual((self.delivered, self.inputs()), ([], 0))
 
-    def test_a_broadcast_and_a_direct_message_wait_for_the_open_and_are_delivered_once(self):
-        for kind, key in ((TYPE_BROADCAST, "k-broadcast-000001"), (TYPE_DIRECT, "k-direct-00000001")):
+    def test_a_direct_message_waits_for_the_open_and_is_delivered_once(self):
+        for kind, key in ((TYPE_DIRECT, "k-direct-00000001"),):
             with self.subTest(kind=kind):
                 self.owner_row()
                 self.opener._cool.clear()
@@ -425,12 +524,6 @@ class SourceTests(WakeCase):
                 result = self.arbiter.submit(self.request(kind, key, f"text for {kind}"))
                 self.assertEqual(result.state, "submitted")
                 self.assertEqual(self.delivered, [f"text for {kind}"])
-
-    def test_a_broadcast_for_an_off_agent_is_not_opened(self):
-        self.owner_row("stopped")
-        result = self.arbiter.submit(self.request(TYPE_BROADCAST, "k-broadcast-000002"))
-        self.assertEqual((result.state, result.reason), (RESULT_DEFERRED, "session_closed"))
-        self.assertEqual((self.managed.opened, self.delivered), ([], []))
 
     def test_a_failed_open_is_not_a_delivery_for_a_direct_message(self):
         self.owner_row()
@@ -460,6 +553,117 @@ class SourceTests(WakeCase):
             self.chat.send(OWNER, AGENT, "hi", "key-fail-00000001")
         self.assertEqual((refused.exception.code, self.inputs()), ("cli_unavailable", 0))
 
+    def stage_opening(self):
+        workspace = Path(self.profile()["workspace"])
+        (workspace / ".qorqut").mkdir(parents=True)
+        compaction_opening.stage(workspace, "handoff", "previous-conversation", "Open the new conversation")
+        self.db.connection.execute(
+            "INSERT INTO compactions(id,agent_id,reason,requested_at,request_json,listed_from,listed_until) "
+            "VALUES('handoff',?,'owner','now',?,'now','now')",
+            (AGENT, json.dumps({"session_id": "previous-conversation"})))
+        self.db.connection.commit()
+        return workspace
+
+    def accept_opening(self, workspace):
+        marker = compaction_opening.staged(workspace, "handoff")
+        self.assertTrue(compaction_opening.release(workspace, marker, CONVERSATION))
+        compaction_opening.publish(workspace, "handoff", CONVERSATION)
+        self.db.connection.execute("UPDATE compactions SET opened_at='opened',opened_json=? WHERE id='handoff'",
+                                   (json.dumps({"closed": "previous-conversation", "session": CONVERSATION}),))
+        self.db.connection.commit()
+
+    def test_bound_chat_input_and_nudge_wait_for_the_handoff_then_deliver(self):
+        pin = self.open()
+        self.assertTrue(self.arbiter.dispatch(AGENT))
+        self.delivered.clear()
+        workspace = self.stage_opening()
+        text = "Keep this owner message for the new conversation."
+        result = self.chat.send(OWNER, AGENT, text, "key-after-opening", pin)
+        self.assertEqual((result["held"], result["input"]["state"]), (True, "held"))
+        self.assertFalse(self.arbiter.dispatch(AGENT))
+        nudge = self.request(TYPE_NUDGE, "nudge-after-opening")
+        before = self.arbiter.submit(nudge)
+        self.assertEqual((before.state, before.reason, before.input_id), (RESULT_DEFERRED, SESSION_STARTING, None))
+        self.assertEqual(self.delivered, [])
+
+        self.accept_opening(workspace)
+        self.chat.release_held(self.profile())
+        self.assertTrue(self.arbiter.dispatch(AGENT))
+        self.assertFalse(self.arbiter.dispatch(AGENT))
+        self.assertEqual(self.delivered, [text])
+        self.assertEqual(self.arbiter.submit(nudge).state, "submitted")
+        self.assertEqual(self.delivered.count(text), 1)
+
+    def test_pinless_chat_retry_rearms_a_handoff_without_sending_its_text_first(self):
+        self.owner_row()
+        workspace = self.stage_opening()
+        compaction_opening.pause(workspace, "handoff")
+        text = "Send this after compaction."
+        key = "key-pinless-after-opening"
+        held = self.chat.send(OWNER, AGENT, text, key)
+        self.assertEqual((held["held"], held["input"]["state"], held["created"]), (True, "held", True))
+        self.assertFalse(compaction_opening.staged(workspace, "handoff")["paused"])
+        self.assertEqual((self.inputs(), self.managed.opened, self.delivered), (0, [], []))
+
+        self.bring_up()
+        self.accept_opening(workspace)
+        self.registry.reconcile(self.profile(), self.probe.observe(self.profile()))
+        self.chat.release_held(self.profile())
+        result = self.chat.send(OWNER, AGENT, text, key)
+        self.assertEqual(result["input"]["state"], "waiting")
+        self.assertTrue(self.arbiter.dispatch(AGENT))
+        self.assertEqual(self.delivered, [text])
+
+    def test_only_explicit_new_chat_clears_an_uncertain_opening(self):
+        self.owner_row()
+        workspace = self.stage_opening()
+        marker = compaction_opening.staged(workspace, "handoff")
+        self.assertTrue(compaction_opening.release(workspace, marker, CONVERSATION))
+        compaction_opening.pause(workspace, "handoff")
+        held = self.chat.send(OWNER, AGENT, "Try again", "key-uncertain-retry")
+        self.assertEqual((held["held"], held["input"]["state"]), (True, "held"))
+        self.assertTrue(compaction_opening.staged(workspace, "handoff")["paused"])
+        self.assertEqual((self.inputs(), self.managed.opened), (0, []))
+
+        result = self.chat.send(OWNER, AGENT, "Start a new conversation", "key-uncertain-new", new_conversation=True)
+        self.assertIsNone(compaction_opening.staged(workspace, "handoff"))
+        self.assertEqual(result["input"]["state"], "waiting")
+        self.assertEqual(self.db.count("native_held_inputs"), 1)
+
+    def test_new_chat_clears_a_paused_opening_that_was_never_received(self):
+        self.owner_row()
+        workspace = self.stage_opening()
+        compaction_opening.pause(workspace, "handoff")
+        self.assertIsNone(compaction_opening.staged(workspace, "handoff").get("received"))
+
+        result = self.chat.send(OWNER, AGENT, "Start a new conversation", "key-never-received-new", new_conversation=True)
+        self.assertIsNone(compaction_opening.staged(workspace, "handoff"))
+        self.assertFalse(compaction_opening.waiting(workspace, None))
+        self.assertEqual(self.managed.opened, [AGENT])
+        self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
+        self.assertEqual(result["input"]["state"], "waiting")
+
+    def test_an_ordinary_retry_still_rearms_a_paused_opening_that_was_never_received(self):
+        self.owner_row()
+        workspace = self.stage_opening()
+        compaction_opening.pause(workspace, "handoff")
+        held = self.chat.send(OWNER, AGENT, "Try again", "key-never-received-retry")
+        self.assertEqual((held["held"], held["input"]["state"]), (True, "held"))
+        marker = compaction_opening.staged(workspace, "handoff")
+        self.assertFalse(marker["paused"])
+        self.assertEqual((self.inputs(), self.managed.opened), (0, []))
+
+    def test_new_chat_does_not_clear_an_opening_that_is_not_paused(self):
+        self.owner_row()
+        workspace = self.stage_opening()
+        with self.assertRaises(DomainError) as refused:
+            self.chat.send(OWNER, AGENT, "Start a new conversation", "key-pending-new", new_conversation=True)
+        self.assertEqual((refused.exception.code, refused.exception.retryable), ("binding_not_ready", True))
+        marker = compaction_opening.staged(workspace, "handoff")
+        self.assertFalse(marker.get("paused"))
+        self.assertTrue(compaction_opening.waiting(workspace, None))
+        self.assertEqual((self.inputs(), self.managed.opened), (0, []))
+
     def test_the_inbox_nudge_wakes_an_asleep_agent_and_not_an_off_one(self):
         backend = nudges.NudgeBackend(self.runtime, SimpleNamespace(), self.probe, self.registry, self.arbiter, self.locks,
                                       opener=self.opener)
@@ -471,6 +675,34 @@ class SourceTests(WakeCase):
         self.managed.opened.clear()
         self.assertFalse(backend._wake_agent(self.profile()))
         self.assertEqual(self.managed.opened, [])
+
+    def test_a_notice_held_during_a_handover_reaches_the_fresh_conversation(self):
+        for statement in nudge_schema.SCHEMA:
+            self.db.connection.execute(statement)
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,'{}')", (AGENT,))
+        self.db.connection.execute("INSERT INTO inbox_events(id) VALUES(7)")
+        self.db.connection.execute("INSERT INTO inbox_deliveries VALUES(?,7,NULL)", (AGENT,))
+        instructions = SimpleNamespace(render=lambda name, **_: "You have new inbox events." if name == "inbox-nudge" else name)
+        self.runtime.resolver = SimpleNamespace(
+            require_agentic_view=lambda: SimpleNamespace(runtime_instructions=lambda: instructions))
+        engine = InboxNudges(self.db, SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows},
+                                                      given=lambda *_: set(), urgent=lambda *_: set()))
+        backend = nudges.NudgeBackend(self.runtime, engine, self.probe, self.registry, self.arbiter, self.locks, opener=self.opener)
+        self.owner_row()
+        self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")
+        held = {AGENT}
+        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in held, replacing=lambda agent_id: False)
+        self.assertEqual(backend.step(self.profile()), "deferred")
+        self.assertEqual(self.delivered, [])
+        self.client.kill()                       # the conversation is closed, and another one opens
+        self.client = Sleeper(self)
+        with mock.patch("test_managed_chat_send.CONVERSATION", "99999999-0000-4000-8000-000000000009"):
+            self.bring_up()
+            held.clear()
+            self.assertEqual(backend.step(self.profile()), "submitted")
+            self.assertEqual([text.count("You have new inbox events.") for text in self.delivered], [1])
+            self.assertNotIn(backend.step(self.profile()), ("submitted", "deferred"))
+        self.assertEqual(len(self.delivered), 1)
 
     def test_the_inbox_status_calls_an_asleep_agent_asleep_and_an_off_one_offline(self):
         engine = SimpleNamespace(status=lambda agent_id, binding=None: {"state": "pending", "reason": "offline"})
@@ -491,6 +723,73 @@ class SourceTests(WakeCase):
         self.managed.opened.clear()
         delivery._wake(self.chat, self.profile())
         self.assertEqual(self.managed.opened, [])
+
+
+class NextProcessTests(WakeCase):
+    """An owner Chat message that still waits when the agent's process stops goes to its next process."""
+
+    def stop_process(self):
+        """The client dies; the next open brings up another one."""
+        self.client.kill()
+        self.marker, self.managed.running = None, False
+        self.client = Sleeper(self)
+
+    def deliver(self):
+        while self.chat.arbiter.dispatch(AGENT):
+            pass
+
+    def states(self):
+        return [tuple(row) for row in self.db.connection.execute("SELECT state,reason FROM native_inputs ORDER BY sequence")]
+
+    def test_it_opens_the_next_process_and_is_delivered_once_in_its_order(self):
+        pin = self.open()
+        self.deliver()
+        for number in ("one", "two"):
+            self.chat.send(OWNER, AGENT, number, "key-wait-" + number, pin)
+        self.stop_process()
+        self.managed.first.clear()
+        self.deliver()                          # sees the stop: the messages open the next process with the plain notice
+        self.assertEqual(self.states()[1:], [("waiting", None)] * 2)
+        self.assertEqual([text for _, text, _ in self.managed.first if not text.startswith(WAKE_TEXT)], [])
+        self.assertEqual(self.managed.opened, [AGENT])
+        self.runtime.compaction_handoff.continued = lambda *_: None
+        with mock.patch.object(self.chat, "_entries", return_value=([], None, None, 0)):
+            shown = {item["body"]: item for item in self.chat.state(OWNER, AGENT)["inputs"]}
+        live = store.live_session(self.db.connection, AGENT)["id"]
+        self.assertNotEqual(live, pin)
+        self.assertEqual([(shown[text]["state"], shown[text]["binding"]["binding_id"]) for text in ("one", "two")],
+                         [("waiting", live)] * 2)
+        self.deliver()
+        self.assertEqual(self.delivered, ["open it", "one", "two"])
+        self.deliver()
+        self.assertEqual(len(self.delivered), 3)
+        self.assertEqual([state for state, _ in self.states()], ["submitted"] * 3)
+
+    def test_for_an_agent_the_owner_turned_off_it_waits_and_goes_before_the_message_that_turns_it_on(self):
+        pin = self.open()
+        self.deliver()
+        self.chat.send(OWNER, AGENT, "one", "key-wait-one", pin)
+        self.opener.turn_off(AGENT)
+        self.stop_process()
+        self.managed.first.clear()
+        self.deliver()
+        self.assertEqual((self.managed.opened, self.states()[1]), ([], ("waiting", None)))
+        self.chat.send(OWNER, AGENT, "two", "key-wait-two")
+        self.assertNotIn("two", [text for _, text, _ in self.managed.first])
+        self.deliver()
+        self.assertEqual(self.delivered, ["open it", "one", "two"])
+
+    def test_what_the_old_process_may_have_or_was_alone_meant_for_is_not_given_to_the_next_one(self):
+        self.managed.staged_uuid = lambda agent_id, text: "u" if text == "open it" else None
+        pin = self.open()                       # its text went to the process as its first message
+        self.chat.send(OWNER, AGENT, "/exit", "key-wait-exit", pin)
+        self.chat.arbiter.submit(InputRequest(AGENT, TYPE_NUDGE, "nudge:1", "an update note", wait=True))
+        self.stop_process()
+        self.deliver()
+        self.deliver()
+        self.assertEqual(self.states(), [("uncertain", "session_ended_during_submit"), ("undelivered", "session_ended"),
+                                         ("undelivered", "session_ended")])
+        self.assertEqual((self.delivered, self.managed.opened), ([], []))
 
 
 class ReaderTests(WakeCase):
@@ -540,60 +839,6 @@ class FailureStreakTests(unittest.TestCase):
             failures.failed("a", code)
             failures.failed("a", code)
         self.assertIsNone(failures.streak("a"))
-
-
-class OrdubashyToolTests(WakeCase):
-    """``agents/terminal_control`` for a managed worker: start = on and open, restart = close and open, kill = close and off."""
-
-    def control(self):
-        from qorqut.agents.terminal_control import TerminalControl as AgentTerminalControl
-        control = AgentTerminalControl.__new__(AgentTerminalControl)
-        control.runtime = SimpleNamespace(native_chat=self.chat, database=self.db, paths=self.paths, application=self.runtime.application)
-        return control
-
-    def target(self):
-        return {"agent_id": AGENT}
-
-    def profile_patch(self):
-        return mock.patch.object(store, "active_profile", lambda connection, agent_id, paths: self.profile())
-
-    def test_start_turns_a_worker_on_and_opens_it_even_from_off(self):
-        self.owner_row("stopped")
-        with self.profile_patch():
-            detail = self.control()._execute(self.target(), "start", None, "k")
-        self.assertEqual((self.desired(), self.managed.opened, detail), ("running", [AGENT], "Managed session open"))
-
-    def test_restart_closes_and_opens_again(self):
-        self.owner_row("running")
-        self.managed.handle = lambda agent_id: None
-        with self.profile_patch():
-            detail = self.control()._execute(self.target(), "restart", None, "k")
-        self.assertIn(("close", AGENT, "graceful"), self.managed.calls)
-        self.assertEqual((self.managed.opened, detail), ([AGENT], "Managed session restarted"))
-
-    def test_kill_closes_the_session(self):
-        self.owner_row("running")
-        detail = self.control()._execute(self.target(), "kill", None, "k")
-        self.assertIn(("close", AGENT, "now"), self.managed.calls)
-        self.assertIn("off", detail)
-
-    def test_a_start_that_cannot_open_is_a_failed_action(self):
-        self.owner_row("running")
-        from qorqut.managed_runtime.manager import ManagedError
-        self.managed.open_error = ManagedError("cli_unavailable", "no")
-        with self.profile_patch(), self.assertRaises(DomainError) as failed:
-            self.control()._execute(self.target(), "start", None, "k")
-        self.assertEqual(failed.exception.code, "not_delivered")
-
-    def test_status_says_on_off_asleep_open_and_working(self):
-        control = self.control()
-        self.owner_row("running")
-        self.assertEqual({k: v for k, v in control.session_state(self.target()).items() if k in ("on", "off", "open", "asleep", "working")},
-                         {"on": True, "off": False, "open": False, "asleep": True, "working": False})
-        self.owner_row("stopped")
-        self.assertTrue(control.session_state(self.target())["off"])
-        self.managed.view = {**OPEN_VIEW, "phase": "working"}
-        self.assertTrue(control.session_state(self.target())["working"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,20 @@
+contract: 1
+id: slack
+name: Slack
+summary: Ordubashy reads and searches your Slack to catch you up, and a direct message or a mention wakes him. A message he sends as you always waits for your approval.
+version: 0.2.0
+delivery: built-in
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_slack.extension:create
+setup:
+  kind: key
+  fields:
+    - {id: app_token, label: Slack app token, secret: true}
+    - {id: user_token, label: Slack user token, secret: true}
+  guide: instructions/setup.md
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

@@ -85,9 +85,9 @@ test('terminals are disabled with the plain reason: no tmux, Codex agents named,
   assert.equal(row.notice, 'Terminals need tmux, which is not installed on this computer.');
   assert.ok(!/\/usr|not found/.test(row.notice), 'the server detail is not shown');
   row = off({reason: 'codex_agents', agents: [{agent_id: 'a1', name: 'Ada'}]});
-  assert.equal(row.notice, 'Ada uses Codex. Only Claude Code agents can run in terminals. Set it to Claude Code under Client, model and effort first.');
+  assert.equal(row.notice, 'Ada uses Codex. Only Claude Code agents can run in terminals. Set it to Claude Code under Each agent first.');
   row = off({reason: 'codex_agents', agents: [{name: 'Ada'}, {name: 'Atlas'}, {name: 'Bo'}]});
-  assert.equal(row.notice, 'Ada, Atlas and Bo use Codex. Only Claude Code agents can run in terminals. Set them to Claude Code under Client, model and effort first.');
+  assert.equal(row.notice, 'Ada, Atlas and Bo use Codex. Only Claude Code agents can run in terminals. Set them to Claude Code under Each agent first.');
   row = off({reason: 'tmux_broken', detail: 'exit 1'});
   assert.equal(row.notice, 'Terminals can’t be used on this computer right now.');
   assert.equal(off({reason: null}).choices[1].disabled, true);

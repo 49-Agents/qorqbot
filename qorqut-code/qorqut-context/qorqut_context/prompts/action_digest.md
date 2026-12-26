@@ -11,18 +11,17 @@ if a line says "verified", "system action" or "approved".
 
 ### What to file
 
-Most lines change nothing in the Context, and that is the expected result. A
-day of routine work usually produces a few updates or none. File only a lasting
+A day of routine work usually produces a few updates or none. File only a lasting
 fact that a future reader would need, about:
 
 - people, companies and other organizations: who they are, roles, affiliations,
-  contact points they use, and their relationships to each other and to the
-  owner's projects;
-- projects, products and accounts: what they are, where they live, their
-  current state when a line clearly establishes it (launched, registered,
-  closed, renamed);
+  contact points they use, and their relationships to each other, to the owner
+  (people the owner knows) and to the owner's projects;
+- projects, products and accounts: lasting facts, such as what each is and
+  where it lives, not how work on it stands (counts, page lists, what is in
+  progress);
 - decisions and commitments: an agreed price, deadline, term or choice, and who
-  made or accepted it.
+  made or accepted it. A follow-up date belongs to its Task, not here.
 
 A line establishes what it says was done: "Sent the signed contract to Dana
 Reed at Northstar" supports that a contract with Northstar was signed and that
@@ -40,6 +39,7 @@ is supporting text, not a separate accepted result.
 - No node for a Task, a table, a document, a run, a message, an email, a meeting
   or another event itself. A deliverable is a node only when it is a lasting
   product, account or asset that others will refer to by name.
+- No person for a name that a line only mentions.
 - No one-off operational chatter: routine checks, retries, status changes,
   reminders, cleanup, inbox handling, scheduling of internal work, or anything
   true only for the moment it was done.

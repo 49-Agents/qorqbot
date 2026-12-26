@@ -38,9 +38,9 @@ def store(path):
                        "REFERENCES routine_runs(id), job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id))")
     connection.execute("INSERT INTO principals VALUES ('agent')")
     connection.execute("INSERT INTO signoffs VALUES ('signoff')")
-    connection.execute("INSERT INTO routines(namespace,id,name,scope,target,schedule,timezone,status,job_kind,arguments_json,"
-                       "timeout_seconds,created_at,updated_at) VALUES ('global','routine','Sync','global','root','* * * * *',"
-                       "'UTC','active','email.sync','{}',60,?,?)", (OLD, OLD))
+    connection.execute("INSERT INTO routines(namespace,id,name,scope,target,job_kind,arguments_json,"
+                       "timeout_seconds,created_at) VALUES ('global','routine','Sync','global','root',"
+                       "'email.sync','{}',60,?)", (OLD,))
     return connection
 
 

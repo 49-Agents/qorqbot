@@ -1,21 +1,15 @@
-"""What an experience extraction reads: the report of conversations and the two tool-call reports."""
+"""What an experience extraction reads besides the Trace: the two tool-call reports."""
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
 
 from qorqut_operations.contracts import new_id
 
-from qorqut.experience import conversations
 from qorqut.native_archive import CaptureError
 
 import test_experience
 import test_owner_inputs as inputs
-from private_thread_runtime import create, invoke, reply
 
 at = inputs.at
-
-FORM = {'title': 'Choose a date', 'explanation': 'Which date works for the call?', 'kind': 'question', 'selection_mode': 'single',
-        'choices': [{'id': 'mon', 'label': 'Monday', 'explanation': 'The 16th.'}, {'id': 'tue', 'label': 'Tuesday', 'explanation': 'The 17th.'}]}
 
 
 class Transcript(inputs.Archive):
@@ -56,85 +50,15 @@ class ReportCase(test_experience.ExperienceCase):
             raise CaptureError('unavailable', 'The archive of this conversation is not there')
         return self.archives[profile['agent_id']]
 
-    def pages(self):
-        found, cursor = [], None
-        while True:
-            page = self.ok('experience_conversations', {'run_id': self.run_id, **({'cursor': cursor} if cursor else {})})
-            found.append(page)
-            cursor = page.get('next_cursor')
-            if cursor is None:
-                return found
 
-
-class ConversationsReportTests(ReportCase):
-    def test_the_report_is_one_timeline_of_what_the_owner_wrote_and_decided_and_what_was_answered(self):
-        asked, _ = self.turn(self.lead, 'Send the Linden contract today.', at(10))
-        sent = self.said(self.lead, 'Sent to Linden at 10:04.', at(10, 5))
-        late, _ = self.turn(self.worker, 'Why is the report late again?', at(11))
-        long = self.said(self.worker, 'Because ' + 'the export failed. ' * 400, at(11, 2))
-        self.said(self.worker, 'A reply to a reminder, not to the owner.', at(11, 30), origin='nudge')
-        private, _ = self.turn(self.lead, 'my card number is zq-secret-77', at(12), redacted=True)
-        self.said(self.lead, 'I have noted the card number zq-secret-77.', at(12, 1))
-        chat = create(self.runtime, 'Stop asking me to send files you can send.')
-        reply(self.runtime, chat, 'Understood. I will send them myself.')
-        self.stamp_thread('Stop asking me to send files you can send.', at(13))
-        self.stamp_thread('Understood. I will send them myself.', at(13, 1))
-        question = invoke(self.runtime, 'signoffs_input_create', {'request_key': 'call-date', 'form': FORM}, ctx=self.runtime.worker)['signoff']
-        self.answer(question['id'], selected_choices=['tue'], notes='Tuesday, and stop asking twice.')
-
-        page, = self.pages()
-        text = page['report']
-        positions = [text.index(part) for part in (
-            f'[10:00] OWNER to Ordubashy in chat   id {asked}\nSend the Linden contract today.',
-            f'[10:05] ORDUBASHY replied to the owner in chat   id {sent}\nSent to Linden at 10:04.',
-            f'[11:00] OWNER to Atlas in chat   id {late}\nWhy is the report late again?',
-            f'[11:02] ATLAS replied to the owner in chat   id {long}\nBecause the export failed.',
-            f'[12:00] OWNER to Ordubashy in chat   id {private}\n(a possibly private input: its text is withheld)',
-            'OWNER in the thread of signoff "A record"',
-            'Stop asking me to send files you can send.',
-            'ORDUBASHY in the thread of signoff "A record"',
-            'Understood. I will send them myself.',
-            'OWNER ANSWERED the Signoff "Choose a date" proposed by Atlas',
-            'chose: Tuesday',
-            'the words: Tuesday, and stop asking twice.')]
-        self.assertEqual(positions, sorted(positions))
-        self.assertTrue(text.startswith('## Thursday 2026-11-12 (UTC)\n\n[10:00] OWNER'))
-        # Every record is named with how to open it.
-        self.assertIn(f'open: signoff {chat["id"]}', text)
-        self.assertIn(f'id signoff:{question["id"]}   open: signoff {question["id"]}', text)
-        # A long reply is cut, saying how to read the rest; the owner's words are whole.
-        self.assertIn(f'more characters. Read all of it with experience_message_get id {long}]', text)
-        whole = self.ok('experience_message_get', {'id': long})['item']
-        self.assertEqual((whole['chars'], whole['truncated'], whole['agent']['name']), (len('Because ' + 'the export failed. ' * 400), False, 'Atlas'))
-        self.assertEqual(self.ok('experience_message_get', {'id': asked})['item']['text'], 'Send the Linden contract today.')
-        self.refused('experience_message_get', {'id': 'signoff:' + question['id']}, says='signoffs_get')
-        # Left out: a reply to something other than the owner, what followed a possibly private input, and the note that
-        # only repeats the words of a decision.
-        self.assertNotIn('reminder', text)
-        self.assertNotIn('zq-secret-77', text)  # not hex, so no record id in the report can contain it
-        self.assertEqual(text.count('stop asking twice'), 1)
-        self.assertEqual(([gap['code'] for gap in page['gaps']], page['shown']), (['private'], {'owner': 4, 'reply': 3, 'decision': 1}))
-        self.assertEqual((page['entries_in_period'], page['from_entry'], page['to_entry']), (9, 1, 9))
-        self.assertEqual(page['end_token'], conversations.end_token(self.row(self.run_id)))
-
-    def test_the_report_comes_in_pages_and_only_the_last_one_ends_it(self):
-        for minute in range(6):
-            self.turn(self.lead, f'Message number {minute}. ' + 'x' * 300, at(9, minute))
-        with patch.object(conversations, 'PAGE_CHARACTERS', 700):
-            pages = self.pages()
-        self.assertEqual([(page['from_entry'], page['to_entry'], 'end_token' in page) for page in pages],
-                         [(1, 2, False), (3, 4, False), (5, 6, True)])
-        self.assertEqual([page['report'].count('Message number') for page in pages], [2, 2, 2])
-        self.assertTrue(all(page['report'].startswith('## Thursday 2026-11-12 (UTC)') for page in pages))
-        self.refused('experience_conversations', {'run_id': self.run_id, 'cursor': '99'}, says='beyond the end')
-
-    def test_the_report_is_the_learning_appliers_alone_and_belongs_to_an_extraction(self):
+class ToolReportAccessTests(ReportCase):
+    def test_the_tool_reports_are_the_learning_appliers_alone_and_belong_to_an_extraction(self):
         for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker):
-            self.refused('experience_conversations', {'run_id': self.run_id}, ctx=ctx, code='forbidden')
-            self.refused('experience_tool_problems', {'run_id': self.run_id}, ctx=ctx, code='forbidden')
-        self.refused('experience_conversations', {'run_id': 'missing'}, code='not_found')
+            for tool in ('experience_tool_problems', 'experience_tool_patterns'):
+                self.refused(tool, {'run_id': self.run_id}, ctx=ctx, code='forbidden')
+        self.refused('experience_tool_problems', {'run_id': 'missing'}, code='not_found')
         self.write("UPDATE experience_runs SET kind='review', slot='x' WHERE id=?", (self.run_id,))
-        self.refused('experience_conversations', {'run_id': self.run_id}, says='experience extraction run')
+        self.refused('experience_tool_problems', {'run_id': self.run_id}, says='experience extraction run')
 
 
 class ToolReportTests(ReportCase):

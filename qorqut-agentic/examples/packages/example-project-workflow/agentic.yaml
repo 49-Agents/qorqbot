@@ -26,3 +26,8 @@ entries:
     description: "EXAMPLE: prepare a landing page: brief, copy and assets in parallel, then assemble and verify."
     when_to_use: Use to prepare (not publish) a landing page for a product.
     path: workflows/landing-page.yaml
+  - id: release-note
+    kind: workflow
+    description: "EXAMPLE: write a release note: a run block, an output schema, a review check, step context and a hook."
+    when_to_use: Use to see the step fields of the workflow format; it publishes nothing.
+    path: workflows/release-note.yaml

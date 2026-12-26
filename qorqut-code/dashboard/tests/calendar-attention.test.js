@@ -45,85 +45,101 @@ test('calendar events join the queue an hour before they start, retire two hours
 });
 
 function strip(options = {}) {
-  const now = Date.now(), writes = [], toasts = [], opened = [], notes = [], listeners = {}, calendarChanges = new Set();
+  let clock = options.now || Date.now();
+  class FakeDate extends Date { constructor(...args) { super(...(args.length ? args : [clock])); } static now() { return clock; } }
+  const now = clock, writes = [], toasts = [], opened = [], notes = [], listeners = {}, timerFns = [], calendarChanges = new Set();
   const event = id => ({id, title:id, start:new Date(now + (id === 'upcoming' ? 20 : -30) * 60000).toISOString(), end:'x'});
   const row = (id, appearMinutes, retireMinutes = 120) => ({key:`calendar:2026-11-11:["c","cal","${id}","${id}"]`, appear:now + appearMinutes * 60000, retire:now + retireMinutes * 60000, event:event(id), label:`${id} label`});
-  const rows = [row('past', -90), row('upcoming', -40), row('hidden', 20), row('ended', -300, -1)];
-  const context = {Date, Promise, Map, Set, URLSearchParams, AbortController, JSON, esc:value => String(value ?? '').replace(/"/g,'&quot;'), coreData:x => x,
+  const rows = options.rows || [row('past', -90), row('upcoming', -40), row('hidden', 20), row('ended', -300, -1)];
+  // The Calendar launcher lives beside the board host inside .agfocus-surfaces; attributes are kept in a plain map.
+  const attrs = new Map(options.disabled ? [['aria-disabled','true']] : []);
+  const launcher = {setAttribute:(name, value) => attrs.set(name, String(value)), removeAttribute:name => attrs.delete(name), hasAttribute:name => attrs.has(name), getAttribute:name => attrs.get(name)};
+  const context = {Date:FakeDate, Promise, Map, Set, URLSearchParams, AbortController, JSON, esc:value => String(value ?? '').replace(/"/g,'&quot;'), coreData:x => x,
     accessLost:() => false, document:{addEventListener(){}, hidden:false}, window:{addEventListener(){}}, T_VIEW_ICON:{calendar:'<svg></svg>'},
     api:async () => ({items:[]}), calendarChanges, remindersOwnerDue:async () => options.reminders || [], remVerifiedOwner:async () => 'owner', remAttempts:new Map(),
-    setTimeout:() => 0, clearTimeout(){}, toast:text => toasts.push(text), calendarQueueLoad:async () => ({items:rows,calendars:[{id:'cal'}],errors:options.errors || []}),
+    setTimeout:fn => { timerFns.push(fn); return timerFns.length; }, clearTimeout(){}, say:text => toasts.push(text), calendarQueueLoad:async () => ({items:rows,calendars:[{id:'cal'}],errors:options.errors || []}),
     calendarOpen:(item, calendars, refresh, clicked, origin, opts) => { opened.push({item, calendars, origin, opts}); },
-    notify:note => notes.push(note), calendarToastLine:event => `Starts soon · ${event.id}`,
+    notify:note => notes.push(note), calendarToastLine:event => `Starts soon · ${event.id}`, calendarTime:date => 'T' + date.toISOString().slice(11,16),
     calendarEventSpan:event => ({start:Date.parse(event.start), end:Date.parse(event.start) + (event.id === 'past' ? -20 : 30) * 60000}),
     post:(url, args) => new Promise((resolve, reject) => writes.push({url, args, resolve, reject}))};
-  const host = {isConnected:true, innerHTML:'', hidden:true, addEventListener(name, fn){listeners[name] = fn;}, removeEventListener(name){delete listeners[name];}, contains:() => true};
+  const host = {isConnected:true, innerHTML:'', hidden:true, addEventListener(name, fn){listeners[name] = fn;}, removeEventListener(name){delete listeners[name];}, contains:() => true,
+    closest:selector => selector === '.agfocus-surfaces' ? {querySelector:sel => sel === '[data-focus-surface="calendar"]' ? launcher : null} : null};
   vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));
   vm.runInContext(source('attention-queue.js') + '\nthis.queue = attentionQueue;', context);
-  const chip = key => ({dataset:{calendarKey:key}, closest(selector){return selector === '[data-calendar-key]' ? this : null;}});
-  return {context, host, writes, toasts, opened, notes, listeners, calendarChanges, rows, chip};
+  return {context, host, writes, toasts, opened, notes, listeners, calendarChanges, rows, attrs, timerFns, advance:ms => { clock += ms; }, row};
 }
+const eventAt = (id, startMs, extra = {}) => ({id, title:id, start:new Date(startMs).toISOString(), end:new Date(startMs + 1800000).toISOString(), ...extra});
+const rowFor = (event, now) => ({key:`calendar:d:["c","cal","${event.id}","${event.start}"]`, appear:event.start.length === 10 ? now - 1000 : Date.parse(event.start) - 3600000, retire:now + 7200000, event, label:`${event.id} label`});
 
-test('the strip shows calendar events that have appeared and not yet retired, past ones included, and opens them', async () => {
-  const s = strip();
-  const dispose = s.context.queue.mountSignoffs(s.host);
+test('the strip has no calendar chips and no calendar retry button, however many events are due', async () => {
+  const bad = strip({errors:['Work: provider unavailable']});
+  bad.context.queue.mountSignoffs(bad.host);
   await tick(); await tick();
-  const keys = [...s.host.innerHTML.matchAll(/data-calendar-key="([^"]+)"/g)].map(match => match[1].replace(/&quot;/g,'"'));
-  assert.deepEqual(keys, [s.rows[0].key, s.rows[1].key]);
-  assert.match(s.host.innerHTML, /data-calendar-key="[^"]*past[^"]*" data-calendar-state="past"/);
-  assert.match(s.host.innerHTML, /data-calendar-key="[^"]*upcoming[^"]*" data-calendar-state="upcoming"/);
-  assert.doesNotMatch(s.host.innerHTML, /hidden/);
-  assert.doesNotMatch(s.host.innerHTML, /ended/);
-  assert.equal(s.calendarChanges.size, 1);
-  const target = s.chip(s.rows[1].key);
-  s.listeners.click({target, currentTarget:s.host});
-  assert.equal(s.opened.length, 1);
-  assert.equal(s.opened[0].item.id, 'upcoming');
-  assert.equal(s.opened[0].origin, target);
-  dispose();
-  assert.equal(s.calendarChanges.size, 0);
+  assert.doesNotMatch(bad.host.innerHTML, /data-calendar-key|focus-calendar-chip|data-calendar-retry|Retry calendar|provider unavailable/);
+  assert.equal(bad.calendarChanges.size, 1);
+  bad.host.innerHTML = '';
 });
 
-test('right-click discards a calendar chip at once, saves it, and restores it when saving fails', async () => {
-  const s = strip();
+test('the Calendar launcher dot shows from 30 minutes before a timed event until it starts', async () => {
+  const now = Date.parse('2026-11-11T12:00:00Z');
+  const cases = [['just inside', 29 * 60000 + 59000, true], ['at the edge', 30 * 60000, true], ['just outside', 30 * 60000 + 1000, false], ['at the start', 0, false], ['after the start', -60000, false]];
+  for (const [name, offset, dot] of cases) {
+    const ev = eventAt('e', now + offset), s = strip({now, rows:[rowFor(ev, now)]});
+    s.context.queue.mountSignoffs(s.host);
+    await tick(); await tick();
+    assert.equal(s.attrs.get('data-calendar-soon'), dot ? 'true' : undefined, name);
+    if (dot) {
+      assert.match(s.attrs.get('data-calendar-soon-label'), /^Event soon: e at T12:\d\d$/);
+      assert.equal(s.attrs.get('aria-description'), s.attrs.get('data-calendar-soon-label'));
+    } else { assert.equal(s.attrs.has('aria-description'), false, name); assert.equal(s.attrs.has('data-calendar-soon-label'), false, name); }
+  }
+});
+
+test('an all-day event never lights the Calendar launcher', async () => {
+  const now = Date.parse('2026-11-11T12:00:00Z'), s = strip({now, rows:[rowFor({id:'holiday', title:'Holiday', start:'2026-11-11', end:'2026-11-12'}, now), rowFor({id:'tomorrow', title:'Tomorrow', start:'2026-11-12', end:'2026-11-13'}, now)]});
   s.context.queue.mountSignoffs(s.host);
   await tick(); await tick();
-  const [first, second] = s.rows;
-  const event = key => ({target:s.chip(key), currentTarget:s.host, preventDefault(){this.prevented = true;}});
-  const one = event(first.key);
-  s.listeners.contextmenu(one);
-  assert.equal(one.prevented, true);
-  assert.doesNotMatch(s.host.innerHTML.replace(/&quot;/g,'"'), new RegExp(first.key.replace(/[[\]().]/g,'\\$&')));
-  await tick();
-  assert.equal(s.writes.length, 1);
-  assert.equal(s.writes[0].url, '/root/attention-queue');
-  assert.deepEqual(JSON.parse(JSON.stringify(s.writes[0].args)), {discarded:[first.key]});
-  s.writes[0].resolve({items:[], discarded:[first.key]});
-  await tick();
-  assert.doesNotMatch(s.host.innerHTML.replace(/&quot;/g,'"'), /"c","cal","past"/);
-  assert.match(s.host.innerHTML.replace(/&quot;/g,'"'), /"c","cal","upcoming"/);
-  // A second right-click on the same chip does not save again.
-  s.listeners.contextmenu(event(first.key)); await tick();
-  assert.equal(s.writes.length, 1);
-  s.listeners.contextmenu(event(second.key));
-  assert.doesNotMatch(s.host.innerHTML.replace(/&quot;/g,'"'), /"c","cal","upcoming"/);
-  await tick();
-  s.writes[1].reject(new Error('offline'));
-  await tick(); await tick();
-  assert.match(s.host.innerHTML.replace(/&quot;/g,'"'), /"c","cal","upcoming"/);
-  assert.deepEqual(s.toasts, ['Could not discard calendar event: offline']);
+  assert.equal(s.attrs.has('data-calendar-soon'), false);
 });
 
-test('a calendar read failure shows a retry control and keeps the last events', async () => {
-  const s = strip({errors:['Work: provider unavailable']});
+test('the dot follows the clock: it appears and disappears on the minute repaint with no new read', async () => {
+  const now = Date.parse('2026-11-11T12:00:00Z'), s = strip({now, rows:[rowFor(eventAt('e', now + 31 * 60000), now)]});
   s.context.queue.mountSignoffs(s.host);
   await tick(); await tick();
-  assert.match(s.host.innerHTML, /data-calendar-retry/);
-  assert.match(s.host.innerHTML, /provider unavailable/);
-  assert.match(s.host.innerHTML, /data-calendar-key/);
+  assert.equal(s.attrs.has('data-calendar-soon'), false);
+  // The strip keeps one minute repaint timer armed (the one that re-arms itself); running it a minute later paints the dot.
+  const minute = () => s.timerFns.filter(fn => String(fn).includes('armMinute')).at(-1)();
+  s.advance(90000); minute();
+  assert.equal(s.attrs.get('data-calendar-soon'), 'true');
+  s.advance(29 * 60000); minute();
+  assert.equal(s.attrs.get('data-calendar-soon'), 'true');
+  s.advance(60000); minute();
+  assert.equal(s.attrs.has('data-calendar-soon'), false);
 });
 
-test('the strip opens events as a card and a pop-up appears once for each event that has not ended', async () => {
+test('the dot ignores the owner discards, shows the earliest event, and stays set on a disabled launcher', async () => {
+  const now = Date.parse('2026-11-11T12:00:00Z'), later = rowFor(eventAt('later', now + 25 * 60000, {title:'Later'}), now), first = rowFor(eventAt('first', now + 10 * 60000, {title:'First'}), now);
+  const s = strip({now, disabled:true, rows:[later, first]});
+  s.context.queue.mountSignoffs(s.host);
+  await tick(); await tick();
+  assert.equal(s.attrs.get('aria-disabled'), 'true');
+  assert.equal(s.attrs.get('data-calendar-soon'), 'true');
+  assert.match(s.attrs.get('data-calendar-soon-label'), /^Event soon: First at T12:10$/);
+  const done = s.context.queue.discardCalendar(first.key); await tick();
+  s.writes.at(-1).resolve({items:[], discarded:[first.key]}); await done; await tick();
+  assert.match(s.attrs.get('data-calendar-soon-label'), /^Event soon: First at T12:10$/);
+  assert.equal(s.attrs.get('aria-disabled'), 'true');
+});
+
+test('a launcher the strip does not sit beside is left alone', async () => {
+  const s = strip();
+  s.host.closest = () => null;
+  s.context.queue.mountSignoffs(s.host);
+  await tick(); await tick();
+  assert.equal(s.attrs.has('data-calendar-soon'), false);
+});
+
+test('the strip pops each event up once and "Got it" and the card discard it; a failed discard says so', async () => {
   const s = strip();
   s.context.queue.mountSignoffs(s.host);
   await tick(); await tick();
@@ -134,24 +150,23 @@ test('the strip opens events as a card and a pop-up appears once for each event 
   assert.deepEqual(Array.from(note.actions, a => a.label), ['Open', 'Got it']);
   await s.context.queue.refreshSignoffs(); await tick(); await tick();
   assert.equal(s.notes.length, 1);
-  // Clicking the chip and "Open" both open the card; "Got it" saves a discard of that chip only.
-  s.listeners.click({target:s.chip(s.rows[1].key), currentTarget:s.host});
-  assert.equal(s.opened[0].opts.card, true);
+  // "Open" and clicking the note open the card; "Got it" saves a discard of that event only.
   await note.actions[0].run();
-  assert.equal(s.opened.length, 2); assert.equal(s.opened[1].opts.card, true);
+  assert.equal(s.opened.length, 1); assert.equal(s.opened[0].opts.card, true); assert.equal(s.opened[0].item.id, 'upcoming');
   const done = note.actions[1].run(); await tick();
   assert.deepEqual(JSON.parse(JSON.stringify(s.writes.at(-1).args)), {discarded:[s.rows[1].key]});
   s.writes.at(-1).resolve({items:[], discarded:[s.rows[1].key]}); await done;
-  // The card's own completion discards the chip the same way.
-  const again = s.opened[0].opts.onDone();
+  // The card's own completion discards the event the same way; a failed save reports itself.
+  const again = s.opened[0].opts.onDone(); await tick();
   assert.ok(again instanceof Promise || again === undefined);
+  const failing = s.context.queue.discardCalendar(s.rows[0].key); await tick();
+  s.writes.at(-1).reject(new Error('offline')); await failing; await tick();
+  assert.deepEqual(s.toasts, ['The event was not taken off the list. offline']);
 });
 
-test('calendar chips sit at the right end of the row, after due reminders and Signoffs, even when they started earlier', async () => {
+test('a due reminder is the only chip at the start of the row; calendar events add none', async () => {
   const s = strip({reminders:[{reminder_id:'r1', text:'Call back', due_at:new Date().toISOString()}]});
   s.context.queue.mountSignoffs(s.host);
   await tick(); await tick(); await tick();
-  const order = [...s.host.innerHTML.matchAll(/data-(reminder|calendar|signoff)-key=/g)].map(match => match[1]);
-  assert.ok(order.includes('reminder'), s.host.innerHTML);
-  assert.deepEqual(order, ['reminder', 'calendar', 'calendar']);
+  assert.deepEqual([...s.host.innerHTML.matchAll(/data-(reminder-group|calendar-key|signoff-key|signoff-group)=/g)].map(match => match[1]), ['reminder-group']);
 });

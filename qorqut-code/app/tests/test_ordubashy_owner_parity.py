@@ -16,6 +16,8 @@ from qorqut.composition.policy import ORDUBASHY_WITHHELD, resolve_operation_poli
 OWNER_ONLY = frozenset({
     # Approving, reviewing and retrying a proposal: the coordinator cannot approve its own work.
     'signoffs_review', 'signoffs_retry_apply',
+    # Only the owner can confirm, waive, or reopen a named required Task outcome.
+    'tasks_outcome_decide',
     # Who the coordinator is.
     'management_coordinator_set',
     # The owner's private conversations.
@@ -29,7 +31,7 @@ OWNER_ONLY = frozenset({
 # The owner approves each of these: the coordinator proposes, a Signoff decides.
 NEEDS_APPROVAL = frozenset({
     'project_archive', 'tables_archive', 'owner_action_propose', 'roles_publish', 'plugins_publish',
-    'shared_instructions_update', 'learnings_extract',
+    'shared_instructions_update', 'expert_message_send', 'preference_set', 'skill_rule_set',
 })
 # The role file denies direct Context writes by name; the coordinator files through context_instruct and context_edit.
 ROLE_DENIES = frozenset({
@@ -90,15 +92,11 @@ class OrdubashyOwnerParity(unittest.TestCase):
         self.assertNotIn('tags_create', self.defaults)
         allowed = self.decision('tags_create', 'global')
         self.assertEqual((allowed.mode, allowed.provenance), ('allow', 'ordubashy_owner_parity'))
-        for role in ('global-worker', 'learning-applier', None):
+        for role in ('session', 'learning-applier', None):
             self.assertEqual(self.decision('tags_create', 'global', role=role).mode, 'deny')
 
     def test_an_explicit_deny_still_wins(self):
         self.assertEqual(self.decision('tags_create', 'global', overrides={'tags_create': 'deny'}).mode, 'deny')
-
-    def test_routines_need_no_approval(self):
-        for name in ('routines_create', 'routines_update', 'routines_delete', 'routines_resume', 'routines_run'):
-            self.assertEqual(self.decision(name, 'global').mode, 'allow')
 
 
 if __name__ == '__main__':

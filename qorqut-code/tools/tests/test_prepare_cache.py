@@ -28,11 +28,11 @@ class WheelReuse(unittest.TestCase):
     def prepare(self, cache=True):
         self.runs += 1
         output = self.root / f"prepared-{self.runs}"
-        preparer = prepare.Preparer(self.source, output, False, False, wheel_cache=self.cache if cache else None)
+        preparer = prepare.Preparer(self.source, output, False, wheel_cache=self.cache if cache else None)
         preparer.src = self.source
         preparer.wheels.mkdir(parents=True)
 
-        def build(_python, _key, relative):
+        def build(_key, relative):
             self.builds += 1
             wheel = preparer.wheels / "qorqut_example-1.0-py3-none-any.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
@@ -41,7 +41,7 @@ class WheelReuse(unittest.TestCase):
             return wheel
 
         with patch.object(preparer, "build_wheel", side_effect=build):
-            preparer.build("unused-python", "example", "pkg")
+            preparer.build("example", "pkg")
         return preparer
 
     def test_unchanged_content_reuses_wheel_and_reads_metadata(self):

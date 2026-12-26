@@ -1,61 +1,75 @@
-"""The owner's file viewer: one resolver for metadata, preview, download and saved history.
+"""The owner's viewer: metadata, preview, download, saved history and the one edit of a file or document.
 
-A file is named by an operations-root-relative ``path`` (always its current
-contents) or by a registered ``document_id`` (current contents at its present
-location, or one saved version). Only the installation owner reaches this (the
-HTTP route checks that first); agents never do. Nothing here writes: viewing
-records no history and creates no document ID.
+Only the installation owner reaches this (the HTTP route checks); reading records nothing.
 """
-
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
+import hashlib
 from pathlib import Path
 import posixpath
+import re
 from urllib.parse import quote, urlsplit
 
-from qorqut_operations.contracts import DomainError, InvocationContext, plain
+from qorqut.atomic_write import atomic_write
 from qorqut.composition.locations import document_location, document_path_at, document_path_at_global
+from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.document_history.text import BASELINE_AUTHOR, EXTERNAL_AUTHOR
 
-from . import files, previews
+from . import content_edit, files, previews, text_edits
 from .inline_images import inline_images
-from .paths import Selector, normalize_path, viewer_url
+from .paths import editable_place, normalize_path, parse_selector, viewer_url
 
 API = "/api/root/files"
+PAGE_EMBED_BYTES = 8 * 1024 * 1024
 DIFF_CHARS = 1024 * 1024
-HISTORY_LIMITS = {"before_version", "limit", "from_version", "to_version"}
+EDIT_BYTES = min(1024 * 1024, previews.PREVIEW_BYTES)
+SAVE_REQUEST_BYTES = 4 * 1024 * 1024
+EDIT_MODES = {"text": ["text"], "markdown": ["text"], "html": ["page_text", "text"]}
 SYSTEM_AUTHORS = {BASELINE_AUTHOR: "History baseline (earlier edits were not recorded)",
                   EXTERNAL_AUTHOR: "Edited outside Qorqut"}
 
 
+def _refused(message):
+    return DomainError("validation_error", message)
+
+
 def positive(value, name, *, maximum=2**31 - 1):
     if not isinstance(value, str) or not value.isdecimal() or not 1 <= int(value) <= maximum:
-        raise DomainError("validation_error", f"{name} must be a positive integer")
+        raise _refused(f"{name} must be a positive integer")
     return int(value)
 
 
 def parse_history_query(items, roots):
-    """``(Selector, history arguments)`` from a history query: a document plus a page or a two-version diff."""
-    from .paths import parse_selector
+    """(Selector, arguments of a history page or of a two-version diff)."""
     selected, arguments = [], {}
     for key, value in items:
-        if key in HISTORY_LIMITS:
-            if key in arguments:
-                raise DomainError("validation_error", f"Duplicate field: {key}")
-            arguments[key] = positive(value, key, maximum=200 if key == "limit" else 2**31 - 1)
-        else:
+        if key not in ("before_version", "limit", "from_version", "to_version"):
             selected.append((key, value))
+        elif key in arguments:
+            raise _refused(f"Duplicate field: {key}")
+        else:
+            arguments[key] = positive(value, key, maximum=200 if key == "limit" else 2**31 - 1)
     selector = parse_selector(selected, roots)
     if not selector.is_document or selector.version is not None:
-        raise DomainError("validation_error", "History is read for a document_id (with project_id unless Global)")
+        raise _refused("History is read for a document_id (with project_id unless Global)")
     diff = {"from_version", "to_version"} & arguments.keys()
     if diff and (len(diff) != 2 or {"before_version", "limit"} & arguments.keys()):
-        raise DomainError("validation_error", "A comparison needs from_version and to_version only")
+        raise _refused("A comparison needs from_version and to_version only")
     return selector, arguments
 
 
+def _edited_bytes(text):
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _refused("The text is not valid UTF-8") from None
+    if len(data) > EDIT_BYTES:
+        raise _refused("The text is larger than 1 MiB")
+    return data
+
+
 def content_disposition(name):
-    """An attachment header whose names cannot carry a quote, separator or line break."""
     fallback = "".join(char if 32 < ord(char) < 127 and char not in '"\\;%/' else "_" for char in name) or "download"
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
 
@@ -65,18 +79,29 @@ def version_name(name, version):
     return f"{stem}.v{version}.{ext}" if dot and stem else f"{name}.v{version}"
 
 
+def _name(location):
+    return location.rsplit("/", 1)[-1]
+
+
+@contextmanager
+def _closed_on_error(body):
+    try:
+        yield
+    except BaseException:
+        if not isinstance(body, bytes):
+            body.close()
+        raise
+
+
 class FileViewer:
-    """Bound to one ``runtime``; ``scope`` maps a project ID (or None for Global) to the owner's invocation context."""
+    """``scope`` maps a project ID (None for Global) to the owner's invocation context."""
 
     def __init__(self, runtime, scope):
         self.runtime, self.scope = runtime, scope
         self.root = Path(runtime.root).resolve(strict=True)
         self.roots = tuple(dict.fromkeys((str(self.root), str(runtime.root))))
 
-    # Selection
-
     def selector(self, items):
-        from .paths import parse_selector
         return parse_selector(items, self.roots)
 
     def _store(self):
@@ -92,38 +117,34 @@ class FileViewer:
         return paths
 
     def location(self, row, uow):
-        """The registered document's present root-relative location."""
-        if row["project_id"] is None:
-            return normalize_path(document_location(self._paths(), None, row["path"]), ())
-        project = uow.connection.execute("SELECT slug FROM projects WHERE id=?", (row["project_id"],)).fetchone()
-        if project is None:
-            raise DomainError("forbidden", "The registered document is outside the operations root")
+        project = None
+        if row["project_id"] is not None:
+            project = uow.connection.execute("SELECT slug FROM projects WHERE id=?", (row["project_id"],)).fetchone()
+            if project is None:
+                raise DomainError("forbidden", "The registered document is outside the operations root")
         return normalize_path(document_location(self._paths(), project, row["path"]), ())
 
     def document(self, selector):
-        """``(row, scope context, location)`` for a document selector, through the existing document rules."""
+        """(row, scope context, location)."""
         ctx = self.scope(selector.project_id)
         with self.runtime.database.read() as uow:
             row = self._store().get(ctx, selector.document_id, uow)
-            if row["project_id"] != selector.project_id:
-                # A link never re-scopes a document: a project ID must be the owner's, and Global means Global.
+            if row["project_id"] != selector.project_id:  # a link never re-scopes a document
                 raise DomainError("not_found", "Document not found")
             return row, ctx, self.location(row, uow)
 
     def managed_for_path(self, relative):
-        """The one registered document at this location, or None (none, or more than one)."""
+        """The only registered document at this location, else None."""
         paths = self._paths()
         with self.runtime.database.read() as uow:
             connection = uow.connection
             candidates = [(None, document_path_at_global(paths, relative))]
-            for project in connection.execute("SELECT * FROM projects"):
-                candidates.append((project["id"], document_path_at(paths, project, relative)))
+            candidates += [(project["id"], document_path_at(paths, project, relative))
+                           for project in connection.execute("SELECT * FROM projects")]
             found = [row for project_id, path in candidates if path is not None for row in connection.execute(
                 "SELECT id, project_id, kind, revision FROM documents WHERE project_id IS ? AND path = ?",
                 (project_id, path))]
         return dict(found[0]) if len(found) == 1 else None
-
-    # History through the existing owner-only operation
 
     def read_history(self, ctx, document_id, **arguments):
         result = self.runtime.application.invoke(
@@ -153,19 +174,17 @@ class FileViewer:
         return {**item, "author_name": names.get(item["author_id"], item["author_id"])}
 
     def history(self, selector, arguments):
-        """Saved versions (a page of metadata) or a unified diff of two, for one registered document."""
         row, ctx, location = self.document(selector)
         data = self.read_history(ctx, row["id"], **arguments)
-        result = {"document_id": row["id"], "project_id": row["project_id"], "current_revision": data["current_revision"]}
+        result = {"document_id": row["id"], "project_id": row["project_id"],
+                  "current_revision": data["current_revision"]}
         if "diff" in data:
             diff = data["diff"]
             return {**result, "from_version": data["from_version"], "to_version": data["to_version"],
                     "diff": diff[:DIFF_CHARS], "diff_truncated": len(diff) > DIFF_CHARS}
         names = self._author_names({item["author_id"] for item in data["versions"]})
         versions = [self._version(item, names) for item in data["versions"]]
-        current = None
-        if "before_version" not in arguments:
-            current = self._current_hash(location)
+        current = None if "before_version" in arguments else self._current_hash(location)
         return {**result, "versions": versions, "next_before_version": data["next_before_version"],
                 "current_content_sha256": current,
                 "current_matches_latest": (None if current is None or not versions
@@ -173,54 +192,42 @@ class FileViewer:
 
     def _current_hash(self, location):
         try:
-            opened = files.open_regular(self.root, location)
+            with closing(files.open_regular(self.root, location)) as opened:
+                return opened.sha256(previews.PREVIEW_BYTES)
         except DomainError:
             return None
-        try:
-            return opened.sha256(previews.PREVIEW_BYTES)
-        finally:
-            opened.close()
 
     def _saved_version(self, ctx, document_id, number):
-        """The one saved version's metadata (no content)."""
-        data = self.read_history(ctx, document_id, before_version=number + 1, limit=1)
-        if not data["versions"] or data["versions"][0]["history_version"] != number:
+        versions = self.read_history(ctx, document_id, before_version=number + 1, limit=1)["versions"]
+        if not versions or versions[0]["history_version"] != number:
             raise DomainError("not_found", "No saved version with this number")
-        item = data["versions"][0]
-        return self._version(item, self._author_names({item["author_id"]}))
-
-    # Metadata, content, download
+        return self._version(versions[0], self._author_names({versions[0]["author_id"]}))
 
     def metadata(self, selector):
         if selector.is_document:
             row, ctx, location = self.document(selector)
             managed = self._managed(row, ctx, selector.project_id)
         else:
-            row, ctx, location = None, None, selector.path
-            found = self.managed_for_path(location)
-            managed = None
-            if found:
+            row, ctx, location, managed = None, None, selector.path, None
+            if found := self.managed_for_path(location):
                 try:
                     managed = self._managed(found, self.scope(found["project_id"]), found["project_id"])
                 except DomainError:
-                    managed = None  # An archived or unavailable project: show the plain current file.
-        name = location.rsplit("/", 1)[-1]
+                    pass  # e.g. an archived project: show the plain file
+        name = _name(location)
         base = {"name": name, "path": location, "managed": managed}
         if selector.version is not None:
             saved = self._saved_version(ctx, row["id"], selector.version)
             return {**base, "current": False, "version": saved, "size": None, "modified_at": saved["created_at"],
                     "preview_kind": previews.kind_for(name), "binary": False,
-                    "urls": self._urls(selector, managed, name)}
-        opened = files.open_regular(self.root, location)
-        try:
+                    "urls": self._urls(selector, managed), "editable": False, "sha256": None, "edit_modes": []}
+        with closing(files.open_regular(self.root, location)) as opened:
             head, _ = opened.read_preview(previews.SNIFF_BYTES)
             kind = previews.sniff(name, head)
             return {**base, "current": True, "version": None, "size": opened.size, "modified_at": opened.modified_at,
-                    # A PDF has no text preview: it stays ``binary`` for readers of `content` and is shown from `pdf`.
-                    "preview_kind": kind, "binary": kind in {"binary", "pdf", "video"}, "preview_limit": previews.PREVIEW_BYTES,
-                    "urls": self._urls(selector, managed, name)}
-        finally:
-            opened.close()
+                    "preview_kind": kind, "binary": kind in {"binary", "pdf", "video"},
+                    "preview_limit": previews.PREVIEW_BYTES,
+                    "urls": self._urls(selector, managed), **self._edit_fields(location, opened)}
 
     def _managed(self, row, ctx, project_id):
         available = self._history_available(ctx, row["id"])
@@ -233,92 +240,138 @@ class FileViewer:
                 "revision": row["revision"], "history_available": available,
                 "stable_url": viewer_url(document_id=row["id"], project_id=project_id) if available else None}
 
-    def _urls(self, selector, managed, name):
-        query = urlsplit(selector.url()).query
-        result = {"view": selector.url(), "content": f"{API}/content?{query}", "download": f"{API}/download?{query}",
-                  "copy": selector.url(), "image": f"{API}/image?{query}", "pdf": f"{API}/pdf?{query}",
-                  "video": f"{API}/video?{query}"}
+    def _urls(self, selector, managed):
+        view = selector.url()
+        query = urlsplit(view).query
+        result = {"view": view, "content": f"{API}/content?{query}", "download": f"{API}/download?{query}",
+                  "copy": view, **{kind: f"{API}/{kind}?{query}" for kind in ("image", "pdf", "video", "page")}}
         if managed and managed["history_available"] and not selector.is_document:
             result["copy"] = managed["stable_url"]
         if selector.version is not None:
             result["current"] = viewer_url(document_id=selector.document_id, project_id=selector.project_id)
         return result
 
-    def base_dir(self, location):
-        return posixpath.dirname(location)
+    def _saved_bytes(self, selector):
+        row, ctx, location = self.document(selector)
+        saved = self.read_history(ctx, row["id"], version=selector.version)["version"]
+        return location, saved["content"].encode("utf-8")
+
+    def _location_of(self, selector):
+        return self.document(selector)[2] if selector.is_document else selector.path
 
     def content(self, selector):
         if selector.version is not None:
-            row, ctx, location = self.document(selector)
-            saved = self.read_history(ctx, row["id"], version=selector.version)["version"]
-            data = saved["content"].encode("utf-8")
-            # A saved version never picks up the sibling images of today's file; their references are only counted.
-            return previews.build_preview(location.rsplit("/", 1)[-1], data[:previews.PREVIEW_BYTES],
-                                          truncated=len(data) > previews.PREVIEW_BYTES, size=len(data),
-                                          base_dir=self.base_dir(location),
-                                          embed_images=lambda text: self._embed_images(text, location, historical=True))
-        location = self.document(selector)[2] if selector.is_document else selector.path
-        opened = files.open_regular(self.root, location)
-        try:
+            location, data = self._saved_bytes(selector)
+            # A saved version never picks up today's sibling images.
+            return {**previews.build_preview(
+                _name(location), data[:previews.PREVIEW_BYTES], truncated=len(data) > previews.PREVIEW_BYTES,
+                size=len(data), base_dir=posixpath.dirname(location),
+                embed_images=lambda text: self._embed_images(text, location, historical=True)),
+                "editable": False, "sha256": None, "edit_modes": []}
+        with closing(files.open_regular(self.root, self._location_of(selector))) as opened:
+            location = opened.relative
             data, truncated = opened.read_preview(previews.PREVIEW_BYTES)
-            return previews.build_preview(opened.name, data, truncated=truncated, size=opened.size,
-                                          base_dir=self.base_dir(location),
-                                          embed_images=lambda text: self._embed_images(text, location))
-        finally:
-            opened.close()
+            return {**previews.build_preview(
+                opened.name, data, truncated=truncated, size=opened.size, base_dir=posixpath.dirname(location),
+                embed_images=lambda text: self._embed_images(text, location)),
+                **self._edit_fields(location, opened)}
+
+    def _editable(self, location, opened):
+        """(piece folder, file in it, sha256, kind) when the owner may edit this current file, else None."""
+        place = editable_place(location)
+        if place is None or opened.size > EDIT_BYTES:
+            return None
+        data, truncated = opened.read_preview(EDIT_BYTES)
+        if truncated or previews.decode(data, truncated=False) is None:
+            return None
+        kind = previews.sniff(opened.name, data[:previews.SNIFF_BYTES])
+        if kind not in EDIT_MODES:
+            return None
+        digest = opened.sha256(EDIT_BYTES)
+        if digest is None or self.managed_for_path(location) is not None:
+            return None
+        return (*place, digest, kind)
+
+    def _edit_fields(self, location, opened):
+        place = self._editable(location, opened)
+        modes = list(EDIT_MODES[place[3]]) if place else []
+        return {"editable": bool(modes), "sha256": place[2] if place else None, "edit_modes": modes}
+
+    def save(self, selector, text=None, expected_sha256=None, *, edits=None):
+        """Replaces an editable file with ``text``, or applies ``edits`` to an HTML page, then commits it.
+
+        ``expected_sha256`` must match the current file; unchanged bytes write nothing.
+        """
+        location = selector.path
+        if location is None:
+            raise _refused("A save names a file path")
+        if (text is None) == (edits is None):
+            raise _refused("A save names exactly one of text or edits")
+        if edits is None:
+            if not isinstance(text, str):
+                raise _refused("text must be a string")
+            data = _edited_bytes(text)
+        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise _refused("expected_sha256 must be the file's sha256 as the page read it")
+        with closing(files.open_regular(self.root, location, redirect=False)) as opened:
+            place = self._editable(location, opened)
+            if place is None:
+                raise DomainError("forbidden", "This file is not an editable file in a project's content folder")
+            current, _ = opened.read_preview(EDIT_BYTES)
+            mode = opened.mode
+            if edits is not None:
+                if place[3] != "html":
+                    raise _refused("edits apply only to an HTML page")
+                data = _edited_bytes(text_edits.apply_text_edits(current.decode("utf-8"), edits))
+            if opened.sha256(EDIT_BYTES) != expected_sha256:
+                raise DomainError("conflict", "This file changed since it was opened")
+        answer = {"path": location, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                  "committed": False, "version": None, "unchanged": data == current}
+        if answer["unchanged"]:
+            return answer
+        atomic_write(self.root / location, data, mode=mode)
+        committed, version = content_edit.record(self.root / place[0], place[1])
+        return {**answer, "committed": committed, "version": version}
 
     def _embed_images(self, text, location, *, historical=False):
-        rendered, counts = inline_images(text, self.base_dir(location), None if historical else lambda path: files.open_regular(self.root, path))
+        opener = None if historical else lambda path: files.open_regular(self.root, path)
+        rendered, counts = inline_images(text, posixpath.dirname(location), opener)
         return rendered, {**counts, "historical": historical}
 
     def download(self, selector):
-        """``(filename, size, opened file or bytes)``: the open file to stream, or a saved version's exact text."""
+        """(filename, size, opened file, or bytes of a saved version)."""
         if selector.version is not None:
-            row, ctx, location = self.document(selector)
-            saved = self.read_history(ctx, row["id"], version=selector.version)["version"]
-            data = saved["content"].encode("utf-8")
-            return version_name(location.rsplit("/", 1)[-1], selector.version), len(data), data
-        location = self.document(selector)[2] if selector.is_document else selector.path
-        opened = files.open_regular(self.root, location)
+            location, data = self._saved_bytes(selector)
+            return version_name(_name(location), selector.version), len(data), data
+        opened = files.open_regular(self.root, self._location_of(selector))
         return opened.name, opened.size, opened
 
-    def image(self, selector):
-        """Stream recognized raster bytes through the same owner-only safe resolver."""
+    def _recognized(self, selector, recognize, kind):
         name, size, body = self.download(selector)
-        try:
+        with _closed_on_error(body):
             head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            mime = previews.image_mime(head)
-            if mime is None:
-                raise DomainError("validation_error", "This file is not a supported image")
-            return mime, size, body
-        except BaseException:
-            if not isinstance(body, bytes):
+            if not (found := recognize(head)):
+                raise _refused(f"This file is not a {kind}")
+            return name, found, size, body
+
+    def image(self, selector):
+        return self._recognized(selector, previews.image_mime, "supported image")[1:]
+
+    def page(self, selector):
+        name, size, body = self.download(selector)
+        with _closed_on_error(body):
+            if name.rsplit(".", 1)[-1].lower() not in previews.HTML_EXTENSIONS:
+                raise _refused("This file is not an HTML page")
+            if selector.version is None and size <= PAGE_EMBED_BYTES:
+                source = body.read_preview(PAGE_EMBED_BYTES)[0].decode("utf-8", "replace")
+                out = self._embed_images(source, body.relative)[0].encode("utf-8")
                 body.close()
-            raise
+                return name, len(out), out
+            return name, size, body
 
     def video(self, selector):
-        """``(mime, size, body)`` for a file whose own signature says video; never decided by its name."""
-        name, size, body = self.download(selector)
-        try:
-            head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            mime = previews.video_mime(head)
-            if mime is None:
-                raise DomainError("validation_error", "This file is not a supported video")
-            return mime, size, body
-        except BaseException:
-            if not isinstance(body, bytes):
-                body.close()
-            raise
+        return self._recognized(selector, previews.video_mime, "supported video")[1:]
 
     def pdf(self, selector):
-        """``(filename, size, body)`` for a file whose own header says PDF, for the browser's PDF viewer."""
-        name, size, body = self.download(selector)
-        try:
-            head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
-            if not previews.is_pdf(head):
-                raise DomainError("validation_error", "This file is not a PDF")
-            return name, size, body
-        except BaseException:
-            if not isinstance(body, bytes):
-                body.close()
-            raise
+        name, _, size, body = self._recognized(selector, previews.is_pdf, "PDF")
+        return name, size, body

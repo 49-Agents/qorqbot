@@ -1,7 +1,6 @@
 """The installation-wide runtime setting (``managed_runtime/mode.py``) and the tmux check (``terminal_support.py``).
 
 Nothing here starts a service, a host or tmux."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import json
 import os
@@ -32,7 +31,6 @@ class ModeTests(unittest.TestCase):
 
     def test_no_file_means_managed(self):
         self.assertEqual(mode.current(self.paths), mode.MANAGED)
-        self.assertTrue(mode.is_managed(self.paths))
         self.assertFalse(mode.is_terminal(self.paths))
         self.assertEqual(mode.mode_of(self.paths, "any-agent"), mode.MANAGED)
         self.assertEqual(mode.document(self.paths), {})

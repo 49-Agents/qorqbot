@@ -1,0 +1,16 @@
+contract: 1
+id: mail
+name: Email engine
+summary: The email engine of your Qorqbot, which the Google connection uses to read and send Gmail, and the note that tells Ordubashy about new mail. It runs whenever Qorqbot does and needs no set-up.
+version: 1.0.0
+delivery: built-in
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_mail.extension:create
+setup:
+  kind: none
+agents:
+  allowed: []
+runs: always

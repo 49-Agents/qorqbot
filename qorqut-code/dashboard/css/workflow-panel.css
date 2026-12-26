@@ -1,4 +1,4 @@
-/* Clickable agent focus strip: the top part of the native chat composer, above a hairline. */
+/* Clickable sessions strip: the top part of the native chat composer, above a hairline. */
 .wfpanel { zoom:.9; position:relative; display:flex; flex-direction:column; grid-column:1 / -1; min-width:0; min-height:0; max-height:min(36vh,260px); box-sizing:border-box; margin:0 calc(-10px / .9) calc(6px / .9); padding:0; overflow:hidden; border:0; border-bottom:1px solid var(--line); border-radius:calc(24px / .9) calc(24px / .9) 0 0; background:transparent; color:var(--fg); font-size:13px; line-height:1.45; cursor:pointer; }
 .wfpanel[hidden], .wfpanel [hidden] { display:none; }
 /* The composer becomes one box: no top padding above the strip, and the rounder corners of a multi-line box. */
@@ -21,7 +21,7 @@
 .wfpanel-focus-icon .identity-avatar svg { width:20px; height:20px; }
 .wfpanel-context-row > .gchat-working-tag { flex:none; height:24px; margin:calc((21px - 24px) / 2) 0 0; }
 .wfpanel button.wfpanel-head { display:flex; align-items:center; justify-content:center; flex:none; width:24px; height:24px; min-height:24px; margin:calc((21px - 24px) / 2) 0 0; padding:3px; border:0; border-radius:4px; box-shadow:none; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
-.wfpanel button.wfpanel-head:hover { background:transparent; transform:none; }
+.wfpanel button.wfpanel-head:hover { background:transparent; }
 .wfpanel-chevron { flex:none; display:inline-flex; color:var(--fg-2); transition:transform .15s ease; }
 .wfpanel-collapsed .wfpanel-chevron { transform:rotate(-90deg); }
 .wfpanel-head:focus-visible { outline:2px solid currentColor; outline-offset:-2px; border-radius:4px; }
@@ -33,24 +33,38 @@
 .wfpanel-context-row:has(~ .wfpanel-expanded:not([hidden]) > :not([hidden])), .wfpanel-context-row:has(+ .mchat-activity:not([hidden])) { padding-bottom:2px; }
 /* The chat's activity line (what the agent is doing, Stop) takes the intent's place: its dots sit under the avatar, its text under the focus text. */
 .wfpanel > .mchat-activity { flex:none; gap:8px; padding:0 16px 8px; cursor:default; }
+.wfpanel-usage { flex:none; white-space:nowrap; font-size:var(--text-xs); font-variant-numeric:tabular-nums; line-height:21px; color:var(--fg-2); }
 .wfpanel > .mchat-activity .mchat-dots { flex:none; width:20px; justify-content:center; }
 .wfpanel > .mchat-activity .mchat-stop { height:20px; min-height:0; padding:0 9px; font-weight:400; }
-.wfpanel .gchat-focus-intent { margin:0; padding:0 0 8px 28px; color:var(--fg-2); font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
 .wfpanel-agents { padding:0 0 6px; }
-.wfpanel-agent { display:flex; align-items:flex-start; gap:8px; min-width:0; min-height:28px; padding:3px 0; font-size:12px; line-height:1.5; }
-.wfpanel-agent-mark { display:flex; align-items:center; justify-content:center; flex:none; width:20px; height:18px; }
-.wfpanel-agent .identity-avatar { flex:none; width:20px; height:20px; }
-.wfpanel-agent .identity-avatar svg { width:18px; height:18px; }
-.wfpanel-agent-summary { min-width:0; overflow-wrap:anywhere; white-space:normal; }
-.wfpanel-agent-name { font-weight:500; }
+/* Under the Watcher's row, the line saying there is nothing else lines up with its name. */
+.wfpanel-agent + .wfpanel-none { display:flex; align-items:center; min-height:24px; padding-left:23px; font-size:var(--text-xs); color:var(--fg-2); }
+/* A session is always one line: its name is cut short, the time, state and duration never are. */
+.wfpanel-agent { display:flex; align-items:center; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:var(--text-xs); line-height:1.5; }
+.wfpanel-agent-mark { display:flex; align-items:center; justify-content:center; flex:none; width:16px; height:18px; margin-right:7px; }
+.wfpanel-agent-mark .identity-avatar { width:16px; height:16px; border:0; background:none; }
+.wfpanel-agent-mark .identity-avatar svg { width:16px; height:16px; }
+.wfpanel button.wfpanel-session-title { display:block; flex:0 1 auto; height:auto; min-width:0; min-height:0; margin:-4px 0; padding:4px 0; border:0; border-radius:2px; background:none; box-shadow:none; color:var(--fg); font:inherit; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (hover:hover) { .wfpanel button.wfpanel-session-title:hover { background:none; text-decoration:underline; } }
+.wfpanel button.wfpanel-session-title:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+.wfpanel-session-sep, .wfpanel-session-time { flex:none; color:var(--fg-2); white-space:pre; }
+.wfpanel-session-state { flex:none; color:var(--fg); white-space:nowrap; }
+.wfpanel-session-state:has(.mchat-dots) { display:inline-flex; align-items:center; height:1lh; }
+.wfpanel-session-duration { flex:none; margin-left:auto; padding-left:12px; color:var(--fg-2); font-variant-numeric:tabular-nums; white-space:nowrap; }
 
 @supports (text-box: trim-both cap alphabetic) {
   /* The trimmed text box runs from the capitals' top to the baseline; the padding gives back the trimmed space. */
-  .wfpanel .gchat-focus-label, .wfpanel-agent-summary { text-box:trim-both cap alphabetic; }
+  .wfpanel .gchat-focus-label, .wfpanel-session-title, .wfpanel-session-sep, .wfpanel-session-time, .wfpanel-session-state:not(:has(.mchat-dots)), .wfpanel-session-duration { text-box:trim-both cap alphabetic; }
   .wfpanel-context-row { padding:calc(12px + (21px - 1cap) / 2) 16px calc(10px + (21px - 1cap) / 2); }
   .wfpanel-context-row:has(~ .wfpanel-expanded:not([hidden]) > :not([hidden])), .wfpanel-context-row:has(+ .mchat-activity:not([hidden])) { padding-bottom:calc(2px + (21px - 1cap) / 2); }
   .wfpanel .wfpanel-focus-icon { height:1cap; }
+  .wfpanel-context-row > .wfpanel-usage { margin-top:calc((1cap - 21px) / 2); }
   .wfpanel-context-row > .gchat-working-tag, .wfpanel button.wfpanel-head { margin-top:calc((1cap - 24px) / 2); }
-  .wfpanel-agent { min-height:calc(28px - (1lh - 1cap)); padding:calc(3px + (1lh - 1cap) / 2) 0; }
-  .wfpanel-agent-mark { height:1cap; }
+  .wfpanel-agent { min-height:24px; padding:calc((24px - 1cap) / 2) 0; }
+  .wfpanel-agent-mark, .wfpanel-session-state:has(.mchat-dots) { height:1cap; }
+}
+/* Fingers: the whole height of the row is the session's button. Rows are kept close together, below the usual 44px. */
+@media (pointer:coarse) {
+  .wfpanel-agent { min-height:30px; padding:0; }
+  .wfpanel button.wfpanel-session-title { align-self:stretch; margin:0; padding:0; }
 }

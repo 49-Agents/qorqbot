@@ -72,6 +72,28 @@ class Executable(unittest.TestCase):
         self.assertFalse(private_files.is_executable(self.root, "link"))
 
 
+class ReadOnly(unittest.TestCase):
+    """The step before a refused removal is tried again."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.path = self.root / "kept"
+        self.path.write_bytes(b"x")
+        os.chmod(self.path, stat.S_IREAD)
+
+    def test_the_owner_may_write_and_remove_the_file_again(self):
+        private_files.clear_read_only(self.path)
+        self.assertTrue(self.path.stat().st_mode & stat.S_IWRITE)
+        self.path.unlink()
+
+    @unittest.skipIf(os.name == "nt", "Windows has no mode bits")
+    def test_nobody_else_gets_a_right(self):
+        os.chmod(self.path, 0o444)
+        private_files.clear_read_only(str(self.path))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o200)
+
+
 class TemporaryNames(unittest.TestCase):
     """The layer's temporary names, files and folders, where ``tempfile`` would leave them or never refuse."""
 
@@ -712,6 +734,20 @@ class EntriesAreLinkedRenamedAndOpened(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             private_files.make_link(target, link)
 
+    def test_a_link_inside_an_open_folder_stays_there_when_another_folder_takes_its_path(self):
+        place, moved = self.parent / "place", self.parent / "moved"
+        place.mkdir()
+        opened = private_files.open_folder(place)
+        self.addCleanup(opened.close)
+        try:
+            place.rename(moved)
+            place.mkdir()
+            private_files.make_link("target", "link", folder=opened)
+        except (OSError, NotImplementedError):
+            self.skipTest("This system makes no link inside an open folder")
+        self.assertEqual(private_files.read_link(moved / "link"), "target")
+        self.assertEqual(list(place.iterdir()), [])
+
     def test_a_link_is_replaced_by_another_one(self):
         """``current`` names the build in use; a new install moves it to the new build in one step."""
         for name in ("build-1", "build-2"):
@@ -884,6 +920,17 @@ class CreatingPrivateFolders(unittest.TestCase):
         self.assertEqual(private_files.make_private_directory(path), path)
         if os.name != "nt":
             self.assertEqual(private_files.mode_of(path.stat()), private_files.DIRECTORY_MODE)
+
+    def test_a_closed_folder_is_opened_for_its_owner_and_can_be_emptied(self):
+        closed = self.root / "closed"
+        closed.mkdir()
+        (closed / "held").write_text("held")
+        closed.chmod(0o555)
+        private_files.reopen_folder(closed)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(closed.stat().st_mode), private_files.DIRECTORY_MODE)
+        (closed / "held").unlink()
+        closed.rmdir()
 
     def test_a_missing_parent_is_not_created_unless_asked(self):
         with self.assertRaises(FileNotFoundError):

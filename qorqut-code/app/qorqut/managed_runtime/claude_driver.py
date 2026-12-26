@@ -1,45 +1,3 @@
-"""Drive one long-lived headless Claude Code session in a prepared agent folder.
-
-This replaces typing into the terminal UI for a managed agent. It starts the CLI directly::
-
-    claude <caller args> -p --input-format stream-json --output-format stream-json --verbose \\
-        --permission-prompt-tool stdio (--session-id=<new uuid> | --resume=<id>)
-
-and speaks its stream-json protocol over stdin and stdout, so it needs no extra package and keeps the CLI's own default
-system prompt. Everything about the process (reading, writing, killing) lives in ``_ProcessTransport``; the protocol lives in
-``ClaudeSession``. A different transport (for example the Python SDK) can replace the first by setting
-``ClaudeSession.transport_class`` to anything with the same four-method shape (``start``, ``write``, ``close_input``,
-``close``) that calls ``on_message(dict)``, ``on_problem(kind, detail)`` and ``on_exit(code)``.
-
-What the protocol was observed to do (Claude Code 2.1.269 and 2.1.327, see docs/MANAGED-RUNTIME.md):
-
-* A user record ``{"type": "user", "uuid", "origin": {"kind": "human"}, "message": {"role": "user", "content": text}}`` is
-  queued by the CLI (``command_lifecycle`` ``queued`` then ``started`` then ``completed``, keyed by ``command_uuid``). A
-  message sent while a turn runs waits until the running tool call ends, then is answered inside the same run, which ends
-  with ONE ``result`` record whose ``user_message_uuids`` lists every message it covered.
-* ``{"type": "control_request", "request": {"subtype": "interrupt"}}`` is answered at once (``still_queued``) and ends the
-  run with ``result`` / ``error_during_execution``; the next message starts a normal new run. On an idle session it is
-  answered at once and does nothing.
-* A prompt blocked by a UserPromptSubmit hook still produces ``result`` / ``success`` (``num_turns`` 0). The only marker is
-  a ``system`` / ``informational`` record carrying ``prompt_submit_outcome.kind == "blocked_by_hook"``. When such a prompt was
-  steered into a run that was holding a tool call, the CLI reports its lifecycle ``started`` then ``completed`` (then the
-  ``informational`` record) while the run's ``result`` does NOT list it in ``user_message_uuids``; a ``completed`` seen before
-  the run's ``result`` therefore finishes that message together with the run's turn (Claude Code 2.1.327, captured).
-* ``system`` / ``init`` arrives only after the first message was taken up and its UserPromptSubmit hooks finished, so a new
-  session is announced (``session_started``) late; ``session_id`` is known from the start (``--session-id`` is ours).
-* With ``--permission-prompt-tool stdio`` the CLI sends ``control_request`` / ``can_use_tool`` (``tool_name``, ``input``,
-  ``tool_use_id``, ...) and waits for a ``control_response`` carrying ``{"behavior": "allow", "updatedInput": ...}`` or
-  ``{"behavior": "deny", "message": ...}``. A question to the user (the AskUserQuestion tool) arrives the same way.
-* Every ``assistant`` record carries the ``usage`` of the model request it came from (``input_tokens``,
-  ``cache_creation_input_tokens``, ``cache_read_input_tokens``, ``output_tokens``); the three input numbers together are the whole
-  context that request sent. A subagent's records have a ``parent_tool_use_id`` and count its own context, not the session's.
-  ``result`` carries ``modelUsage`` ``{<model>: {..., "contextWindow"}}``, the model's limit (Claude Code 2.1.328, captured).
-
-Threads: a reader (stdout), a stderr drain, a writer (stdin), a waiter (process exit) and an event dispatcher. The reader
-never calls user code, so a slow ``on_event`` cannot fill the CLI's output pipe; the writer is the only thread that can block
-on stdin, so ``send``, ``answer`` and ``interrupt`` never block the caller.
-"""
-
 from __future__ import annotations
 
 import collections
@@ -52,317 +10,246 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from qorqut_system import platform as _platform
-from qorqut_system import processes as _processes
+from qorqut_system import platform, processes
 
 from . import account_errors
 
-__all__ = ["ClaudeSession", "ClaudeSessionError"]
+INPUT_LIMIT_BYTES = 16 * 1024
+SUGGESTION_LIMIT = 10
+SUGGESTIONS_TOTAL_BYTES = 8 * 1024
+# How ``claude --effort`` writes each level it can take.
+EFFORT_LEVELS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+MODEL_NAME = re.compile(r"(?!-)[A-Za-z0-9._:/\[\]-]{1,100}")
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+QUESTION_TOOL = "AskUserQuestion"
 
-# Flags the driver owns. A caller cannot change the protocol, the session identity or the permission route through ``args``.
-_PROTECTED_FLAGS = frozenset({
-    "-p", "--print", "--input-format", "--output-format", "--permission-prompt-tool", "--resume", "-r", "--session-id",
-    "--continue", "-c", "--fork-session", "--replay-user-messages",
-})
-_SESSION_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_NAME_CHARS = r"[A-Za-z0-9_.\-]*"
-_SECRET_LIKE = (
-    (re.compile(r"(?i)\bbearer\s+\S+"), "[redacted]"),
-    # NAME=value / NAME: value where the name merely contains a credential word (ANTHROPIC_API_KEY, GITHUB_TOKEN, DB_PASSWORD ...)
-    (re.compile(r"(?i)" + _NAME_CHARS + r"(?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|pwd|authorization|credential|"
-                r"private[_-]?key)s?" + _NAME_CHARS + r"[\"']?\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"), "[redacted]"),
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@]+@"), r"\1[redacted]@"),      # scheme://user:password@host, scheme://token@host
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "[redacted]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-.]{16,}"), "[redacted]"),
-    (re.compile(r"[A-Za-z0-9+/_\-]{32,}"), "[redacted]"),
-)
-_ID_SAFE = re.compile(r"[^A-Za-z0-9_.:\-]")
-_RESULT_MARK = re.compile(rb'"type"\s*:\s*"result"')
-_RESULT_HEAD = re.compile(rb'^\s*\{\s*"type"\s*:\s*"result"')
-_DROPPED_STATES = frozenset({"cancelled", "canceled", "dropped", "discarded", "removed"})
+_CREDENTIAL = r"(?:api[_-]?key|access[_-]?key|token|secret|passw(?:or)?d|pwd|authorization|credential|private[_-]?key)s?"
+_SECRETS = [(re.compile(pattern), replacement) for pattern, replacement in (
+    (r"(?i)\bbearer\s+\S+", "[redacted]"),
+    (rf"""(?i)[A-Za-z0-9_.\-]*{_CREDENTIAL}[A-Za-z0-9_.\-]*["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|\S+)""", "[redacted]"),
+    (r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@]+@", r"\1[redacted]@"),
+    (r"\bsk-[A-Za-z0-9_\-]{6,}", "[redacted]"),
+    (r"\beyJ[A-Za-z0-9_\-.]{16,}", "[redacted]"),
+    (r"[A-Za-z0-9+/_\-]{32,}", "[redacted]"),
+)]
 
-
-# Run as ``python -I -S -c <this> <parent pid> <argv...>``: ask the kernel to SIGKILL this process when its parent (thread) dies, then
-# replace itself with the CLI (same pid, so the pid the host records is the CLI's). Isolated mode so nothing in the agent folder
-# (the working directory) can shadow a module. If the parent is already gone by now, die instead of running unsupervised.
-_PDEATHSIG_SHIM = (
-    "import os, signal, sys\n"
-    "try:\n"
-    "    import ctypes\n"
-    "    ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"
-    "except Exception:\n"
-    "    pass\n"
-    "if os.getppid() != int(sys.argv[1]):\n"
-    "    os._exit(1)\n"
-    "try:\n"
-    "    os.execvp(sys.argv[2], sys.argv[2:])\n"
-    "except OSError as error:\n"
-    "    sys.stderr.write('could not start the CLI: %s\\n' % type(error).__name__)\n"
-    "    os._exit(127)\n"
-)
+# Becomes the CLI under the same pid, after asking the kernel to kill it with the thread that started it (1 is
+# PR_SET_PDEATHSIG). Run with -I -S, so that nothing in the agent's folder shadows a module.
+_DIE_WITH_PARENT_SHIM = """\
+import os, signal, sys
+parent, *command = sys.argv[1:]
+try:
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL), 0, 0, 0)
+except Exception:
+    pass
+if os.getppid() != int(parent):
+    os._exit(1)
+try:
+    os.execvp(command[0], command)
+except OSError as error:
+    sys.stderr.write('could not start the CLI: %s\\n' % type(error).__name__)
+    os._exit(127)
+"""
 
 
 class ClaudeSessionError(RuntimeError):
-    """The session cannot do what was asked (not started, already closed, backlog full, could not start the CLI)."""
+    pass
 
 
 def _clean(text):
-    text = "".join(ch if ch.isprintable() or ch == " " else " " for ch in str(text))
-    return " ".join(text.split())
+    return " ".join("".join(char if char.isprintable() else " " for char in str(text)).split())
 
 
 def _bounded(text, limit):
     text = _clean(text)
-    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-_MARKDOWN_MARKS = re.compile(r"^[ \t]*(?:#{1,6}|>|[-*+]|\d+\.)[ \t]+|\*\*|`+", re.M)
+def id_safe(text, limit=None):
+    return re.sub(r"[^A-Za-z0-9_.:\-]", "", str(text))[:limit]
 
 
 def said_activity(text):
-    """The activity line for the agent's own words: its latest message as plain text (headings, quotes, bullets, bold and code
-    marks taken out)."""
-    return _MARKDOWN_MARKS.sub("", str(text or ""))
+    return re.sub(r"(?m)^[ \t]*(?:#{1,6}|>|[-*+]|\d+\.)[ \t]+|\*\*|`+", "", str(text or ""))
 
 
 def scrub_diagnostic(raw, limit=300):
-    """The last ``limit`` characters of CLI diagnostics (bytes or str) with anything credential-shaped replaced, on one line."""
-    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    text = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
     text = _clean(text)[-4 * limit:]
-    for pattern, replacement in _SECRET_LIKE:
+    for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
-    return text if len(text) <= limit else "\u2026" + text[-(limit - 1):]
+    return text if len(text) <= limit else "…" + text[1 - limit:]
 
 
 def _shorten_input(value, string_limit=2000, depth=0):
-    """A copy of a tool input with long strings and deep or wide structures cut, for a permission card."""
-    truncated = False
+    """``(copy, whether anything was cut)``: long strings, more than 50 items, more than six levels."""
     if isinstance(value, str):
-        if len(value) > string_limit:
-            return value[:string_limit] + "…", True
-        return value, False
+        cut = len(value) > string_limit
+        return value[:string_limit] + "…" if cut else value, cut
     if depth >= 6:
         return "…", True
+    if not isinstance(value, (dict, list, tuple)):
+        return value, False
+    items = value.values() if isinstance(value, dict) else value
+    short = [_shorten_input(item, string_limit, depth + 1) for item in islice(items, 50)]
+    copy = [item for item, _ in short]
     if isinstance(value, dict):
-        out = {}
-        for index, (key, item) in enumerate(value.items()):
-            if index >= 50:
-                truncated = True
-                break
-            out[str(key)], cut = _shorten_input(item, string_limit, depth + 1)
-            truncated = truncated or cut
-        return out, truncated
-    if isinstance(value, (list, tuple)):
-        out = []
-        for index, item in enumerate(value):
-            if index >= 50:
-                truncated = True
-                break
-            item, cut = _shorten_input(item, string_limit, depth + 1)
-            out.append(item)
-            truncated = truncated or cut
-        return out, truncated
-    return value, False
-
-
-INPUT_LIMIT_BYTES = 16 * 1024
-SUGGESTION_LIMIT = 10
-SUGGESTION_ITEM_BYTES = 2 * 1024
-SUGGESTIONS_TOTAL_BYTES = 8 * 1024
+        copy = dict(zip(map(str, value), copy))
+    return copy, len(value) > 50 or any(cut for _, cut in short)
 
 
 def _json_size(value):
     try:
-        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode())
     except (TypeError, ValueError):
         return INPUT_LIMIT_BYTES + 1
 
 
 def _bounded_input(value, limit=INPUT_LIMIT_BYTES):
-    """``(copy, truncated)``: the whole tool input when its JSON fits ``limit`` bytes (so a card can show the full command),
-    otherwise a copy with strings, depth and width cut until it does. ``truncated`` tells the UI it is not the whole input."""
-    shown, truncated = _shorten_input(value, string_limit=limit)
-    for string_limit in (4000, 2000, 1000, 400, 150):
+    for string_limit in (limit, 4000, 2000, 1000, 400, 150):
+        shown, cut = _shorten_input(value, string_limit)
         if _json_size(shown) <= limit:
-            return shown, truncated
-        shown, _ = _shorten_input(value, string_limit=string_limit)
-        truncated = True
-    return (shown, True) if _json_size(shown) <= limit else ({"\u2026": "input too large to show"}, True)
+            return shown, cut or string_limit != limit
+    return {"…": "input too large to show"}, True
 
 
 def _bounded_suggestions(suggestions):
-    """At most ``SUGGESTION_LIMIT`` permission suggestions, each at most ``SUGGESTION_ITEM_BYTES`` of JSON (a bigger one is
-    replaced by ``{"type": ..., "truncated": true}``), all together at most ``SUGGESTIONS_TOTAL_BYTES``."""
-    kept, total = [], 0
+    kept, left = [], SUGGESTIONS_TOTAL_BYTES
     for item in suggestions[:SUGGESTION_LIMIT]:
-        size = _json_size(item)
-        if size > SUGGESTION_ITEM_BYTES:
+        if _json_size(item) > 2048:
             item = {"type": _bounded(item.get("type") or "", 40) if isinstance(item, dict) else "", "truncated": True}
-            size = _json_size(item)
-        if total + size > SUGGESTIONS_TOTAL_BYTES:
+        left -= _json_size(item)
+        if left < 0:
             break
         kept.append(item)
-        total += size
     return kept
 
 
+_FILE_TOOLS = {"Read": "Reading", "Write": "Writing", "Edit": "Editing", "MultiEdit": "Editing", "NotebookEdit": "Editing"}
+_TOOLS = {"Glob": "Searching files", "Grep": "Searching files", "WebSearch": "Searching the web", "Task": "Running a subagent",
+          "Agent": "Running a subagent", "ToolSearch": "Looking up tools", "TodoWrite": "Updating the to-do list",
+          QUESTION_TOOL: "Asking a question"}
+
+
+def connector_activity(server, tool):
+    return f"Using {id_safe(tool, 40) or 'a tool'} ({id_safe(server, 40) or 'connector'})"
+
+
 def _tool_activity(name, tool_input):
-    """One short plain sentence about a tool call. Never the command or the content, only a file name, host or the model's own
-    one-line description, each cut short."""
+    """Never the command or the content: only a file name, a host or the model's own description."""
     name = str(name or "")
     data = tool_input if isinstance(tool_input, dict) else {}
-
-    def base(key="file_path"):
-        value = data.get(key) or data.get("path") or data.get("notebook_path")
-        return _bounded(os.path.basename(str(value)), 60) if isinstance(value, str) and value else ""
-
-    if name == "Read":
-        return "Reading " + base() if base() else "Reading a file"
-    if name == "Write":
-        return "Writing " + base() if base() else "Writing a file"
-    if name in ("Edit", "MultiEdit", "NotebookEdit"):
-        return "Editing " + base() if base() else "Editing a file"
+    if name in _TOOLS:
+        return _TOOLS[name]
+    if name in _FILE_TOOLS:
+        path = data.get("file_path") or data.get("path") or data.get("notebook_path")
+        file = _bounded(os.path.basename(path), 60) if isinstance(path, str) else ""
+        return f"{_FILE_TOOLS[name]} {file or 'a file'}"
     if name == "Bash":
-        described = data.get("description")
-        return _bounded(described, 80) if isinstance(described, str) and described.strip() else "Running a command"
-    if name in ("Glob", "Grep"):
-        return "Searching files"
-    if name == "WebSearch":
-        return "Searching the web"
+        said = data.get("description")
+        return _bounded(said, 80) if isinstance(said, str) and said.strip() else "Running a command"
     if name == "WebFetch":
         host = urlsplit(str(data.get("url") or "")).hostname
-        return "Fetching " + _bounded(host, 60) if host else "Fetching a web page"
-    if name in ("Task", "Agent"):
-        return "Running a subagent"
-    if name == "ToolSearch":
-        return "Looking up tools"
-    if name == "TodoWrite":
-        return "Updating the to-do list"
-    if name == "AskUserQuestion":
-        return "Asking a question"
+        return "Fetching " + (_bounded(host, 60) if host else "a web page")
     if name == "Skill":
         skill = data.get("skill") or data.get("name")
-        return "Using skill " + _ID_SAFE.sub("", str(skill))[:40] if skill else "Using a skill"
+        return "Using skill " + id_safe(skill, 40) if skill else "Using a skill"
     if name.startswith("mcp__"):
-        _, _, rest = name.partition("mcp__")
-        server, _, tool = rest.partition("__")
-        return "Using %s (%s)" % (_ID_SAFE.sub("", tool)[:40] or "a tool", _ID_SAFE.sub("", server)[:40] or "connector")
-    return "Using " + (_ID_SAFE.sub("", name)[:40] or "a tool")
+        server, _, tool = name[5:].partition("__")
+        return connector_activity(server, tool)
+    return "Using " + (id_safe(name, 40) or "a tool")
 
 
 def _transcript_path(folder, session_id, env):
-    """Where Claude Code writes this session's transcript: ``<config dir>/projects/<folder, non-alphanumerics as "-">/<id>.jsonl``.
-    When the computed file does not exist the other project folders are checked for the id (Claude Code shortens very long
-    folder names with a hash this does not reproduce); failing that the computed path is returned."""
+    """Claude Code shortens a very long folder name with a hash of its own: such a file is looked up by its session id."""
     config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".claude")
-    claude_projects = Path(config) / "projects"
-    try:
-        real = os.path.realpath(folder)
-    except OSError:
-        real = str(folder)
-    expected = claude_projects / re.sub(r"[^A-Za-z0-9]", "-", real) / (session_id + ".jsonl")
-    if expected.exists():
-        return str(expected)
-    try:
-        for candidate in claude_projects.iterdir():
-            found = candidate / (session_id + ".jsonl")
-            if found.exists():
-                return str(found)
-    except OSError:
-        pass
+    projects, name = Path(config, "projects"), session_id + ".jsonl"
+    expected = projects / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder)) / name
+    if not expected.exists():
+        with suppress(OSError):
+            return str(next((path for item in projects.iterdir() if (path := item / name).exists()), expected))
     return str(expected)
 
 
 class _ProcessTransport:
-    """The CLI as a child process: newline-delimited JSON in both directions, nothing about what the records mean.
+    """A client as a child process that speaks one JSON object per line.
 
-    ``on_message(dict)``, ``on_problem(kind, detail)`` and ``on_exit(code)`` are called from this class's own threads; ``on_exit``
-    is called once, after every message has been delivered."""
+    Its own threads call ``on_message(dict)``, ``on_problem(kind, detail)`` and, once and last, ``on_exit(code)``."""
 
     MAX_LINE_BYTES = 8 * 1024 * 1024
     MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024
     STDERR_TAIL_BYTES = 8 * 1024
     DRAIN_SECONDS = 2.0
+    DIE_WITH_PARENT = True      # Linux only; the parent is the thread that calls start()
 
     def __init__(self, argv, cwd, env, on_message, on_problem, on_exit):
         self._argv, self._cwd, self._env = list(argv), cwd, env
         self._on_message, self._on_problem, self._on_exit = on_message, on_problem, on_exit
         self._process = None
-        self._lock = threading.Lock()
-        self._wake = threading.Condition(self._lock)
+        self._threads = {}
+        self._wake = threading.Condition()
         self._pending = collections.deque()
         self._pending_bytes = 0
         self._input_closed = False
-        self._stderr_tail = bytearray()
+        self._stderr = b""
         self._exited = threading.Event()
-        self._reap_lock = threading.Lock()   # held while the process group is signalled and while the leader is reaped
+        self._reap_lock = threading.Lock()      # held while signalling and while reaping: a reaped pid may be another's
         self._reaped = False
-        self._threads = []
         self.exit_code = None
 
-    # -- lifecycle ---------------------------------------------------------------------------------------------------
-    DIE_WITH_PARENT = True
-
     def _spawn_argv(self):
-        """The argv to execute: the CLI's own, behind the PDEATHSIG shim on Linux when the CLI can be resolved here (a CLI that
-        cannot be found is left to ``Popen`` to refuse with the usual ``FileNotFoundError``)."""
-        argv = list(self._argv)
-        if not (self.DIE_WITH_PARENT and _platform.family() == "linux" and sys.executable and argv):
-            return argv
-        executable = argv[0]
-        resolved = executable if os.sep in executable else shutil.which(executable, path=self._env.get("PATH") or os.defpath)
-        if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
-            return argv
-        return [sys.executable, "-I", "-S", "-c", _PDEATHSIG_SHIM, str(os.getpid()), resolved, *argv[1:]]
+        if not (self.DIE_WITH_PARENT and platform.family() == "linux" and sys.executable and self._argv):
+            return self._argv
+        program, *rest = self._argv
+        if os.sep not in program:
+            program = shutil.which(program, path=self._env.get("PATH") or os.defpath)
+        if not (program and os.path.isfile(program) and os.access(program, os.X_OK)):
+            return self._argv       # refused by Popen, with its own error
+        return [sys.executable, "-I", "-S", "-c", _DIE_WITH_PARENT_SHIM, str(os.getpid()), program, *rest]
 
     def start(self):
-        self._process = _processes.start_in_background(
-            self._spawn_argv(), cwd=self._cwd, env=self._env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE)
-        for name, target in (("read", self._read_stdout), ("stderr", self._read_stderr), ("write", self._write_stdin),
-                             ("wait", self._wait_exit)):
-            thread = threading.Thread(target=target, name="claude-driver-" + name, daemon=True)
-            self._threads.append(thread)
+        self._process = processes.start_in_background(self._spawn_argv(), cwd=self._cwd, env=self._env, stdin=subprocess.PIPE,
+                                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for name, work in {"read": self._read_stdout, "stderr": self._read_stderr, "write": self._write_stdin,
+                           "wait": self._wait_exit}.items():
+            self._threads[name] = threading.Thread(target=work, name="claude-driver-" + name, daemon=True)
+        for thread in self._threads.values():
             thread.start()
 
     @property
     def pid(self):
-        return self._process.pid if self._process is not None else None
+        return self._process.pid if self._process else None
 
     @property
     def exited(self):
         return self._exited.is_set()
 
     def stderr_tail(self):
-        with self._lock:
-            return bytes(self._stderr_tail)
+        return self._stderr
 
     def write(self, record):
-        """Queue one JSON record; never blocks on the pipe. Raises ClaudeSessionError when the child is gone or its input is
-        backed up beyond ``MAX_PENDING_WRITE_BYTES``."""
-        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         with self._wake:
-            if self._input_closed or self._exited.is_set():
+            if self._input_closed or self.exited:
                 raise ClaudeSessionError("the Claude session is not running")
             if self._pending_bytes + len(data) > self.MAX_PENDING_WRITE_BYTES:
                 raise ClaudeSessionError("the Claude session is not accepting input (backlog full)")
             self._pending.append(data)
             self._pending_bytes += len(data)
-            self._wake.notify()
+            self._wake.notify_all()
 
     def close_input(self):
-        """End of input after everything queued so far (the CLI finishes its run and exits)."""
         with self._wake:
             self._input_closed = True
-            self._wake.notify()
+            self._wake.notify_all()
 
     def close(self, grace, term_grace):
-        """Stop the child and everything it started: end its input and wait ``grace`` seconds, then SIGTERM the process group
-        and wait ``term_grace``, then SIGKILL. Always sweeps the group at the end so no helper outlives the session. Bounded
-        by about ``grace + term_grace + 3`` seconds."""
         if self._process is None:
             return
         self.close_input()
@@ -372,196 +259,115 @@ class _ProcessTransport:
                 self._signal(gentle=False)
                 self._exited.wait(2.0)
         self._signal(gentle=False, group_only=True)
-        deadline = time.monotonic() + 2.0
-        for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(max(0.05, deadline - time.monotonic()))
+        self.join_all(2.0)
 
     def join_all(self, timeout):
         deadline = time.monotonic() + timeout
-        for thread in self._threads:
+        for thread in self._threads.values():
             if thread is not threading.current_thread():
                 thread.join(max(0.0, deadline - time.monotonic()))
 
     def alive_threads(self):
-        return [thread for thread in self._threads if thread.is_alive()]
+        return [thread for thread in self._threads.values() if thread.is_alive()]
 
     def _signal(self, *, gentle=True, group_only=False):
-        """Signal the CLI's process group (it leads its own session), or just the CLI. Only while the leader has not been
-        reaped: after that its pid may belong to an unrelated process, so nothing is signalled by number any more."""
-        process = self._process
-        if process is None:
-            return
         with self._reap_lock:
-            if self._reaped:
+            if self._process is None or self._reaped:
                 return
-            if _platform.family() in ("linux", "mac"):
+            pid = self._process.pid
+            if platform.family() in ("linux", "mac"):
                 try:
-                    if gentle:
-                        _processes.terminate_process_group(process.pid)
-                    else:
-                        _processes.kill_process_group(process.pid)
+                    (processes.terminate_process_group if gentle else processes.kill_process_group)(pid)
                     return
-                except (ProcessLookupError, PermissionError):
-                    if group_only:
-                        return
                 except OSError:
                     pass
-            if group_only:
-                return
-            try:
-                if gentle:
-                    _processes.terminate_pid(process.pid)
-                else:
-                    _processes.kill_pid(process.pid)
-            except OSError:
-                pass
+            if not group_only:
+                with suppress(OSError):
+                    (processes.terminate_pid if gentle else processes.kill_pid)(pid)
 
-    # -- threads -----------------------------------------------------------------------------------------------------
     def _write_stdin(self):
-        stream = self._process.stdin
-        try:
+        with suppress(OSError, ValueError), self._process.stdin as stream:
             while True:
                 with self._wake:
-                    while not self._pending and not self._input_closed and not self._exited.is_set():
-                        self._wake.wait()
-                    if self._pending:
-                        data = self._pending.popleft()
-                        self._pending_bytes -= len(data)
-                    elif self._input_closed or self._exited.is_set():
+                    self._wake.wait_for(lambda: self._pending or self._input_closed or self.exited)
+                    if not self._pending:
                         return
+                    data = self._pending.popleft()
+                    self._pending_bytes -= len(data)
                 try:
                     stream.write(data)
                     stream.flush()
                 except (OSError, ValueError) as error:
-                    if not self._exited.is_set():
+                    if not self.exited:
                         self._on_problem("write_failed", type(error).__name__)
                     return
-        finally:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+
+    @staticmethod
+    def _ends_turn(head, tail):
+        """Whether an oversized record, of which only the first and last bytes are at hand, is the one that ends a turn."""
+        kind = rb'"type"\s*:\s*"result"'
+        return bool(re.search(kind, tail) or re.match(rb"\s*\{\s*" + kind, head))
 
     def _read_stdout(self):
-        stream, limit = self._process.stdout, self.MAX_LINE_BYTES
-        try:
-            while True:
-                line = stream.readline(limit + 1)
-                if not line:
-                    return
+        limit = self.MAX_LINE_BYTES
+        with suppress(OSError, ValueError):
+            while line := self._process.stdout.readline(limit + 1):
                 if len(line) > limit and not line.endswith(b"\n"):
-                    tail, head = bytes(line[-2048:]), bytes(line[:64])
-                    length = len(line)
-                    while True:  # discard the rest of the oversized record without holding it
-                        chunk = stream.readline(limit)
-                        length += len(chunk)
-                        tail = (tail + chunk)[-2048:]
-                        if not chunk or chunk.endswith(b"\n"):
-                            break
-                    self._on_problem("oversized_line", {"bytes": length, "looks_like_result": bool(_RESULT_MARK.search(tail) or _RESULT_HEAD.match(head))})
-                    continue
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    self._on_problem("malformed_line", {"bytes": len(line)})
-                    continue
-                if not isinstance(message, dict):
-                    self._on_problem("malformed_line", {"bytes": len(line)})
-                    continue
-                try:
-                    self._on_message(message)
-                except Exception as error:  # a bug in a handler must not stop the pipe being drained
-                    self._on_problem("handler_failed", type(error).__name__)
-        except (OSError, ValueError):
+                    head, tail, size = line[:128], line[-2048:], len(line)
+                    while not tail.endswith(b"\n") and (more := self._process.stdout.readline(limit)):
+                        tail, size = (tail + more)[-2048:], size + len(more)
+                    self._on_problem("oversized_line", {"bytes": size, "looks_like_result": self._ends_turn(head, tail)})
+                elif line := line.strip():
+                    self._take(line)
+
+    def _take(self, line):
+        try:
+            message = json.loads(line)
+        except ValueError:
+            message = None
+        if not isinstance(message, dict):
+            self._on_problem("malformed_line", {"bytes": len(line)})
             return
+        try:
+            self._on_message(message)
+        except Exception as error:      # the pipe has to be drained whatever a handler does
+            self._on_problem("handler_failed", type(error).__name__)
 
     def _read_stderr(self):
-        stream = self._process.stderr
-        try:
-            while True:
-                chunk = stream.read1(4096)
-                if not chunk:
-                    return
-                with self._lock:
-                    self._stderr_tail += chunk
-                    if len(self._stderr_tail) > self.STDERR_TAIL_BYTES:
-                        del self._stderr_tail[: len(self._stderr_tail) - self.STDERR_TAIL_BYTES]
-        except (OSError, ValueError):
-            return
-
-    def _wait_for_exit_without_reaping(self):
-        """Block until the CLI has exited but leave it unreaped (a zombie still owns its pid, so the pid and its process group
-        number cannot be reused). ``False`` when this platform cannot do that here."""
-        return _processes.wait_for_exit_without_reaping(self._process.pid)
+        with suppress(OSError, ValueError):
+            while chunk := self._process.stderr.read1(4096):
+                self._stderr = (self._stderr + chunk)[-self.STDERR_TAIL_BYTES:]
 
     def _wait_exit(self):
-        if self._wait_for_exit_without_reaping():
-            with self._reap_lock:
-                # anything the CLI started and left behind is removed now, while the leader's pid is still ours
-                try:
-                    _processes.kill_process_group(self._process.pid)
-                except OSError:
-                    pass
-                code = self._process.wait()
+        process = self._process
+        if processes.wait_for_exit_without_reaping(process.pid):
+            with self._reap_lock:       # what the client left behind goes while its pid, and so the group, is still its own
+                with suppress(OSError):
+                    processes.kill_process_group(process.pid)
+                self.exit_code = process.wait()
                 self._reaped = True
         else:
-            code = self._process.wait()
+            self.exit_code = process.wait()
             with self._reap_lock:
                 self._reaped = True
-        self.exit_code = code
         with self._wake:
             self._exited.set()
             self._wake.notify_all()
-        readers = [thread for thread in self._threads if thread.name in ("claude-driver-read", "claude-driver-stderr")]
         deadline = time.monotonic() + self.DRAIN_SECONDS
-        for thread in readers:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        for thread in readers:                  # still open: something outside the group holds the pipes; stop reading them
-            if thread.is_alive():
-                thread.join(1.0)
-        for stream in (self._process.stdout, self._process.stderr):
-            try:
+        for name in ("read", "stderr"):     # a pipe may be held open by something outside the group
+            self._threads[name].join(max(1.0, deadline - time.monotonic()))
+        for stream in (process.stdout, process.stderr):
+            with suppress(OSError, ValueError):
                 stream.close()
-            except (OSError, ValueError):
-                pass
-        try:
-            self._on_exit(code)
-        except Exception:
-            pass
+        with suppress(Exception):
+            self._on_exit(self.exit_code)
 
 
-class ClaudeSession:
-    """One headless Claude Code session in ``folder``. Thread-safe; events go to ``on_event(dict)`` on a private thread, in order.
+class Session:
+    """What the sessions of both clients share: a subclass sets CLIENT, SHORT_NAME, THREADS (the prefix of their names), ID_KIND,
+    ERROR and OWNED_FLAGS. Thread-safe; events reach ``on_event(dict)`` in order on a thread of their own.
 
-    ``env`` is added to this process's environment (a value of None removes the variable); ``args`` go right after the
-    executable (``--settings``, ``--setting-sources``, ``--model`` ...) and may not contain the flags the driver owns. A new
-    session gets ``--session-id`` (so ``session_id`` is known before the first message); ``resume_session_id`` resumes one.
-
-    Events (every dict has ``type``): ``session_started`` {session_id, transcript_path}; ``turn_started`` {message_uuid} (the CLI
-    took the message up: its lifecycle ``started``; a UserPromptSubmit hook may still hold or block the prompt afterwards, so it
-    does not mean a model turn is running, ``prompt_blocked`` follows for a blocked one);
-    ``activity`` {text}; ``permission_request`` {request_id, tool, input, tool_use_id, ...}; ``question`` {request_id,
-    questions, tool_use_id}; ``request_cancelled`` {request_id, reason} (the CLI withdrew a request, or its turn ended);
-    ``prompt_blocked`` {message_uuid, reason}; ``usage`` {last {totalTokens, inputTokens, cachedInputTokens, outputTokens},
-    contextWindow when known} (what the session's context holds after the latest model request, in the Codex driver's names;
-    sent each time it has moved by ``USAGE_STEP_TOKENS``, so a long run reports it while it runs); ``turn_finished`` {status
-    "completed"|"interrupted"|"error", message_uuids, blocked_message_uuids, ``usage`` (the same, when known), ...};
-    ``error`` {message, kind}; ``exited`` {code, unexpected}, always last.
-
-    One ``turn_finished`` covers every message the CLI answered in that run: a message sent while a run is busy is answered in
-    the same run. A prompt a hook blocked is reported by ``prompt_blocked`` and, as the CLI says "success" for it, by a
-    ``turn_finished`` with status "completed" whose ``message_uuids`` and ``blocked_message_uuids`` both name it (also when the
-    run's ``result`` did not list it, see above).
-
-    Process safety (Linux): the CLI is started through a tiny exec shim that sets ``PR_SET_PDEATHSIG`` (SIGKILL), so it dies with
-    the process that started it. The kernel ties that signal to the *thread* that spawned the child: call ``start()`` from a
-    thread that lives as long as the session (the host's main thread does). ``_ProcessTransport.DIE_WITH_PARENT = False`` turns it off. macOS has
-    no equivalent; there the host's ``clean_stale`` (identity-checked) is the only protection against an orphaned CLI.
-    """
+    ``env`` is added to this process's environment, a value of None removes a name; ``args`` follow the executable."""
 
     transport_class = _ProcessTransport
     CLOSE_GRACE_SECONDS = 5.0
@@ -570,73 +376,51 @@ class ClaudeSession:
     MAX_QUEUED_EVENTS = 10_000
     MAX_PROBLEM_EVENTS = 20
     RESULT_TEXT_LIMIT = 2000
-    COMPLETED_GRACE_SECONDS = 2.0
     USAGE_STEP_TOKENS = 10_000
+    SAID_ACTIVITY_SECONDS = 1.0
 
-    def __init__(self, folder, executable, env=None, args=(), resume_session_id=None, on_event=None):
-        self._folder = os.fspath(folder)
-        self._executable = os.fspath(executable)
-        for argument in args:
-            if not isinstance(argument, (str, os.PathLike)):
-                raise ValueError("args must be strings")
-            flag = os.fspath(argument).split("=", 1)[0]
-            if flag in _PROTECTED_FLAGS:
-                raise ValueError("%s is set by the driver and cannot be passed in args" % flag)
-        self._args = [os.fspath(argument) for argument in args]
-        if resume_session_id is not None and not _SESSION_ID.match(str(resume_session_id)):
-            raise ValueError("resume_session_id must be a session UUID")
+    def __init__(self, folder, executable, env, args, resume_session_id, on_event):
+        self._folder, self._executable = os.fspath(folder), os.fspath(executable)
+        args = list(args)
+        if not all(isinstance(argument, (str, os.PathLike)) for argument in args):
+            raise ValueError("args must be strings")
+        self._args = self._own_options([os.fspath(argument) for argument in args])
+        for argument in self._args:
+            flag = argument.partition("=")[0]
+            if flag in self.OWNED_FLAGS:
+                raise ValueError(f"{flag} is set by the driver and cannot be passed in args")
+        if resume_session_id is not None and not SESSION_ID.fullmatch(str(resume_session_id)):
+            raise ValueError(f"resume_session_id must be a {self.ID_KIND} UUID")
         self._resume = str(resume_session_id).lower() if resume_session_id else None
-        self._on_event = on_event
-        environment = dict(os.environ)
-        for key, value in (env or {}).items():
-            if value is None:
-                environment.pop(key, None)
-            else:
-                environment[str(key)] = str(value)
-        self._env = environment
-        self._session_id = self._resume or str(uuid.uuid4())
+        changes = {str(name): value for name, value in (env or {}).items()}
+        self._env = {name: str(value) for name, value in {**os.environ, **changes}.items() if value is not None}
 
         self._lock = threading.RLock()
-        self._state = "new"  # new, running, closing, closed
+        self._state = "new"         # new, starting, running, closing, closed
         self._transport = None
-        self._inflight = collections.OrderedDict()  # message uuid -> "queued" | "started" | "completed" (CLI says done, no result yet)
-        self._current = None  # uuid of the message the CLI last reported starting
-        self._saw_lifecycle = False
-        self._blocked = []
-        self._dropped = []
+        self._inflight = collections.OrderedDict()      # message uuid -> how far the client got with it
         self._pending_requests = {}
-        self._interrupt_ids = {}
+        self._blocked = []
         self._interrupt_requested = False
-        self._still_queued = None
         self._request_counter = 0
-        self._announced_session = None
+        self._usage = None
+        self._usage_told = 0        # tokens, in the last usage event
         self._last_activity = None
-        self._usage = None            # what the context holds after the latest model request of the session itself
-        self._usage_told = 0          # its size when a ``usage`` event last said so
-        self._model = self._context_window = None
+        self._said_at = float("-inf")
         self._problem_counts = collections.Counter()
-        self._flush_timer = None
-        self._api_error = None        # the failed request's own record in this run: {error, api_error, status, rate_limit_info}
-        self._rate_limit = None       # the newest ``rate_limit_info`` the CLI reported
-
-        self._events = collections.deque()
-        self._events_wake = threading.Condition(threading.Lock())
-        self._dispatch_done = False
-        self._dispatcher = None
-        self._closed = threading.Event()
-        self._close_claimed = False
-        self._expected_exit = False
+        self._timers = {}
         self._exit_code = None
+        self._expected_exit = self._close_claimed = False
+        self._closed = threading.Event()
 
-    # -- public ------------------------------------------------------------------------------------------------------
-    @property
-    def session_id(self):
-        """The session id: assigned at start for a new session, the resumed id otherwise; confirmed by ``session_started``."""
-        return self._announced_session or self._session_id
+        self._on_event = on_event
+        self._events = collections.deque()
+        self._events_wake = threading.Condition()
+        self._dispatch_done = False
+        self._dispatcher = threading.Thread(target=self._dispatch, name=self.THREADS + "-events", daemon=True)
 
-    @property
-    def transcript_path(self):
-        return _transcript_path(self._folder, self.session_id, self._env)
+    def _own_options(self, args):
+        return args
 
     @property
     def busy(self):
@@ -645,161 +429,113 @@ class ClaudeSession:
 
     @property
     def pid(self):
-        return self._transport.pid if self._transport is not None else None
+        return self._transport.pid if self._transport else None
 
     @property
     def command(self):
-        """The argv this session starts (for diagnostics and tests)."""
         return self._argv()
 
     def start(self):
+        """Call it from a thread that lives as long as the session: on Linux the client dies with that thread."""
         with self._lock:
             if self._state != "new":
-                raise ClaudeSessionError("the session was already started")
+                raise self.ERROR("the session was already started")
             if not os.path.isdir(self._folder):
-                raise ClaudeSessionError("the agent folder does not exist")
-            transport = self.transport_class(
-                self._argv(), self._folder, self._env, self._on_message, self._on_problem, self._on_exit)
-            self._dispatcher = threading.Thread(target=self._dispatch, name="claude-driver-events", daemon=True)
+                raise self.ERROR("the agent folder does not exist")
+            self._state = "starting"
+        extra = self._launch_arguments()
+        with self._lock:
+            if self._state != "starting":
+                raise self.ERROR("the session was closed while it started")
+            transport = self.transport_class(self._argv(*extra), self._folder, self._env, self._on_message, self._on_problem,
+                                             self._finish_exit)
             self._dispatcher.start()
             try:
                 transport.start()
             except OSError as error:
                 self._state = "closed"
                 self._stop_dispatcher()
-                raise ClaudeSessionError("could not start Claude Code: %s" % type(error).__name__) from error
-            self._transport = transport
-            self._state = "running"
+                raise self.ERROR(f"could not start {self.CLIENT}: {type(error).__name__}") from error
+            self._transport, self._state = transport, "running"
+            self._opened()
+
+    def _launch_arguments(self):
+        """Runs outside the lock, for it may take a while."""
+        return ()
+
+    def _opened(self):
+        pass
 
     def send(self, text, message_uuid):
-        """Hand one human message to the session; usable at any time, including while a turn runs. ``message_uuid`` is the id
-        every later event about it carries."""
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        if len(text.encode("utf-8")) > self.MAX_MESSAGE_BYTES:
+        if len(text.encode()) > self.MAX_MESSAGE_BYTES:
             raise ValueError("the message is too large")
         try:
-            canonical = str(uuid.UUID(str(message_uuid)))
+            message_uuid = str(uuid.UUID(str(message_uuid)))
         except ValueError:
             raise ValueError("message_uuid must be a UUID") from None
-        record = {"type": "user", "uuid": canonical, "origin": {"kind": "human"},
-                  "message": {"role": "user", "content": text}}
         with self._lock:
             if self._state != "running":
-                raise ClaudeSessionError("the Claude session is not running")
-            if canonical in self._inflight:
+                raise self.ERROR(f"the {self.SHORT_NAME} session is not running")
+            if message_uuid in self._inflight:
                 raise ValueError("message_uuid is already in use by an unfinished message")
-            self._inflight[canonical] = "queued"
+            self._inflight[message_uuid] = "queued"
             try:
-                self._transport.write(record)
-            except ClaudeSessionError:
-                del self._inflight[canonical]
-                raise
+                self._hand_over(message_uuid, text)
+            except ClaudeSessionError as error:
+                self._forget(message_uuid)
+                raise self.ERROR(str(error)) from error
 
-    def interrupt(self):
-        """Stop the running turn. Returns False without sending anything when nothing is running (an idle session needs no
-        interrupt), True when the request was sent. The turn then ends with ``turn_finished`` status "interrupted"."""
-        with self._lock:
-            if self._state != "running" or not (self._pending_requests or any(
-                    state != "completed" for state in self._inflight.values())):
-                return False
-            self._interrupt_requested = True
-            return self._send_interrupt()
-
-    # ``claude --effort`` levels (Qorqbot's ``minimal`` is the lowest of them); a running session takes them as ``effortLevel``.
-    _EFFORT_LEVELS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
-    _MODEL_NAME = re.compile(r"^[A-Za-z0-9._:/\[\]-]{1,100}$")
-
-    def update_settings(self, model=None, effort=None):
-        """Use ``model`` and/or ``effort`` from the next model request on, without a restart: ``set_model`` and
-        ``apply_flag_settings`` ``{"effortLevel": ...}`` (checked against Claude Code 2.1.329: ``get_settings`` then reports the
-        new values as applied). False when the session is not running; ``ValueError`` for a value the CLI cannot take."""
-        if model is not None and (not isinstance(model, str) or not self._MODEL_NAME.match(model) or model.startswith("-")):
-            raise ValueError("model is not a valid model name")
-        if effort is not None and effort not in self._EFFORT_LEVELS:
-            raise ValueError("effort is not a valid effort level")
-        if model is None and effort is None:
-            raise ValueError("nothing to change")
-        with self._lock:
-            if self._state != "running":
-                return False
-            requests = ([{"subtype": "set_model", "model": model}] if model is not None else []) + (
-                [{"subtype": "apply_flag_settings", "settings": {"effortLevel": self._EFFORT_LEVELS[effort]}}] if effort is not None else [])
-            try:
-                for request in requests:
-                    self._transport.write({"type": "control_request", "request_id": self._next_request_id("settings"),
-                                           "request": request})
-            except ClaudeSessionError:
-                return False
-            return True                  # the next assistant message reports the model in use (``_on_usage``)
+    def _forget(self, message_uuid):
+        self._inflight.pop(message_uuid, None)
 
     def answer(self, request_id, decision):
-        """Reply to a ``permission_request`` or ``question``. ``decision`` is True/"allow" or False/"deny", or a dict:
-        ``{"behavior": "allow"|"deny", "message": ..., "interrupt": bool, "updated_input": {...}, "answers": {...},
-        "updated_permissions": [...]}``. ``answers`` (question text to chosen label) answers a ``question`` and is the only thing
-        that may stand without ``behavior``, and only for the AskUserQuestion tool: every other request needs an explicit
-        allow or deny. Returns False when the request is unknown or no longer pending, True when the reply was sent; raises
-        ``ValueError`` (and leaves the request pending) for a decision that is not valid for that request."""
+        """False when the request is not pending any more; ValueError, and it stays pending, for a decision it cannot take."""
         with self._lock:
-            if self._state != "running":
-                return False
             pending = self._pending_requests.get(request_id)
-            if pending is None:
+            if self._state != "running" or pending is None:
                 return False
-            body = self._decision_body(decision, pending)
+            record = self._answer_record(request_id, decision, pending)
             try:
-                self._transport.write({"type": "control_response", "response": {
-                    "subtype": "success", "request_id": request_id, "response": body}})
+                self._transport.write(record)
             except ClaudeSessionError:
                 return False
             del self._pending_requests[request_id]
             return True
 
     def close(self, timeout=None):
-        """End the session: interrupt a running turn, end the CLI's input and wait, then terminate and kill it, all within about
-        ``CLOSE_GRACE_SECONDS + TERMINATE_GRACE_SECONDS + 3`` seconds (``timeout`` replaces the first). The process group is
-        swept, so nothing the CLI started outlives this call. Safe to call twice and from ``on_event``."""
+        """``timeout`` replaces CLOSE_GRACE_SECONDS. Safe to call twice and from ``on_event``."""
         with self._lock:
-            if self._state == "new":
+            first, self._close_claimed = not self._close_claimed, True
+            if self._transport is None:
                 self._state = "closed"
-                self._close_claimed = True
                 self._stop_dispatcher()
                 self._closed.set()
                 return
-            if self._transport is None:       # start() failed: nothing was ever running
-                self._close_claimed = True
-                self._closed.set()
-                return
-            already = self._close_claimed
-            if not already:
-                self._close_claimed = True
-                if self._state == "running":
-                    self._state = "closing"
-                    self._expected_exit = True
-                    if self._inflight or self._pending_requests:
-                        self._interrupt_requested = True
-                        self._send_interrupt()
-        if already:
+            if first and self._state == "running":
+                self._state, self._expected_exit = "closing", True
+                if self._turn_runs():
+                    self._interrupt_requested = True
+                    self._send_interrupt()
+        if not first:
             if threading.current_thread() is not self._dispatcher:
                 self._closed.wait(self.CLOSE_GRACE_SECONDS + self.TERMINATE_GRACE_SECONDS + 6.0)
             return
-        grace = self.CLOSE_GRACE_SECONDS if timeout is None else float(timeout)
         try:
-            self._transport.close(grace, self.TERMINATE_GRACE_SECONDS)
+            self._transport.close(self.CLOSE_GRACE_SECONDS if timeout is None else float(timeout), self.TERMINATE_GRACE_SECONDS)
             self._transport.join_all(2.0)
         finally:
             self._finish_exit(self._transport.exit_code if self._transport.exited else -9)
             self._closed.set()
-        dispatcher = self._dispatcher
-        if dispatcher is not None and dispatcher is not threading.current_thread():
-            dispatcher.join(5.0)
+        for thread in (self._dispatcher, *self._timers.values()):
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(5.0)
 
     def alive_threads(self):
-        """Names of this session's threads that are still running (empty once closed); for leak checks."""
-        names = [thread.name for thread in (self._transport.alive_threads() if self._transport else [])]
-        if self._dispatcher is not None and self._dispatcher.is_alive():
-            names.append(self._dispatcher.name)
-        return names
+        own = (self._dispatcher, *self._timers.values())
+        return [thread.name for thread in (*(self._transport.alive_threads() if self._transport else ()), *own)
+                if thread.is_alive()]
 
     def __enter__(self):
         self.start()
@@ -808,191 +544,314 @@ class ClaudeSession:
     def __exit__(self, *exc):
         self.close()
 
-    # -- command line ------------------------------------------------------------------------------------------------
-    def _argv(self):
-        argv = [self._executable, *self._args, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                "--verbose", "--permission-prompt-tool", "stdio"]
-        argv.append("--resume=" + self._resume if self._resume else "--session-id=" + self._session_id)
-        return argv
-
-    # -- events ------------------------------------------------------------------------------------------------------
     def _emit(self, event_type, /, **fields):
-        event = {"type": event_type, **fields}
         with self._events_wake:
-            if event_type == "activity" and len(self._events) >= self.MAX_QUEUED_EVENTS:
-                return  # a stalled consumer loses progress lines, never outcomes
-            self._events.append(event)
-            self._events_wake.notify()
+            if event_type != "activity" or len(self._events) < self.MAX_QUEUED_EVENTS:      # outcomes are never dropped
+                self._events.append({"type": event_type, **fields})
+                self._events_wake.notify()
 
     def _dispatch(self):
         while True:
             with self._events_wake:
-                while not self._events and not self._dispatch_done:
-                    self._events_wake.wait()
+                self._events_wake.wait_for(lambda: self._events or self._dispatch_done)
                 if not self._events:
                     return
                 event = self._events.popleft()
-            callback = self._on_event
-            if callback is not None:
-                try:
-                    callback(event)
-                except Exception:
-                    pass  # a consumer's bug cannot stop events or the session
+            if self._on_event is not None:
+                with suppress(Exception):
+                    self._on_event(event)
 
     def _stop_dispatcher(self):
         with self._events_wake:
             self._dispatch_done = True
             self._events_wake.notify_all()
 
-    # -- protocol ----------------------------------------------------------------------------------------------------
-    def _next_request_id(self, prefix):
-        self._request_counter += 1
-        return "%s-%d-%s" % (prefix, self._request_counter, uuid.uuid4().hex[:8])
+    def _later(self, name, seconds, work):
+        self._cancel_timer(name)
+        timer = self._timers[name] = threading.Timer(seconds, work)
+        timer.name, timer.daemon = f"{self.THREADS}-{name}", True
+        timer.start()
 
-    def _send_interrupt(self):
-        request_id = self._next_request_id("interrupt")
-        self._interrupt_ids[request_id] = True
-        try:
-            self._transport.write({"type": "control_request", "request_id": request_id,
-                                   "request": {"subtype": "interrupt"}})
-        except ClaudeSessionError:
-            self._interrupt_ids.pop(request_id, None)
-            return False
-        return True
+    def _cancel_timer(self, name):
+        if name in self._timers:
+            self._timers[name].cancel()
 
-    _ALLOW_WORDS = frozenset({"allow", "approve", "yes"})
+    def _activity(self, text, said=False, **source):
+        """``said``: the agent's own words, which come in bursts and are told at most once in SAID_ACTIVITY_SECONDS."""
+        text, now = _bounded(text, 100), time.monotonic()
+        if said and now - self._said_at < self.SAID_ACTIVITY_SECONDS:
+            return
+        self._said_at = now if said else self._said_at
+        if text and text != self._last_activity:
+            self._last_activity = text
+            self._emit("activity", text=text, **source)
 
-    def _decision_body(self, decision, pending):
-        question = pending.get("tool") == "AskUserQuestion"
-        if isinstance(decision, dict):
-            fields = decision
-        elif decision is True or (isinstance(decision, str) and decision.strip().lower() in self._ALLOW_WORDS):
-            fields = {"behavior": "allow"}
-        else:
-            fields = {"behavior": "deny"}
-        answers = fields.get("answers")
-        if answers is not None and not isinstance(answers, dict):
-            raise ValueError("answers must be an object")
-        behavior = fields.get("behavior")
-        if behavior is None:
-            if answers is None or not question:
-                raise ValueError("an explicit allow or deny is required")
-            behavior = "allow"
-        behavior = str(behavior).strip().lower()
-        if behavior not in ("allow", "deny"):
-            raise ValueError("behavior must be allow or deny")
-        if behavior == "allow":
-            updated = fields.get("updated_input")
-            updated = dict(updated) if isinstance(updated, dict) else dict(pending["input"])
-            if answers is not None and question:
-                updated["answers"] = answers
-            body = {"behavior": "allow", "updatedInput": updated}
-            if isinstance(fields.get("updated_permissions"), list):
-                body["updatedPermissions"] = fields["updated_permissions"]
-            return body
-        body = {"behavior": "deny", "message": str(fields.get("message") or "The user declined this request.")}
-        if fields.get("interrupt"):
-            body["interrupt"] = True
-        return body
+    def _usage_moved(self, tokens):
+        moved = abs(tokens - self._usage_told) >= self.USAGE_STEP_TOKENS
+        if moved:
+            self._usage_told = tokens
+        return moved
+
+    @staticmethod
+    def _label(event, found):
+        """``error_kind`` is None for a failure of no known kind; without the key nobody looked."""
+        event["error_kind"] = found["kind"] if found else None
+        event.update({name: found[name] for name in ("resets_at", "resets_text") if found and found[name]})
+
+    def _cancel_requests(self, reason):
+        for request_id in list(self._pending_requests):
+            del self._pending_requests[request_id]
+            self._emit("request_cancelled", request_id=request_id, reason=reason)
 
     def _on_problem(self, kind, detail):
-        if kind == "oversized_line" and isinstance(detail, dict) and detail.get("looks_like_result"):
-            # the line that ends a run was too big to read: do not leave its messages waiting forever
-            with self._lock:
-                self._finish_turn({"subtype": "error_result_too_large", "is_error": True}, forced_error="result record too large")
+        sized = isinstance(detail, dict)
         with self._lock:
+            if kind == "oversized_line" and sized and detail.get("looks_like_result"):
+                self._lost_result()
             self._problem_counts[kind] += 1
-            count = self._problem_counts[kind]
-        if count <= self.MAX_PROBLEM_EVENTS:
-            messages = {
-                "malformed_line": "Claude Code wrote a line that is not valid JSON; it was skipped.",
-                "oversized_line": "Claude Code wrote a record larger than the limit; it was skipped.",
-                "write_failed": "Could not write to Claude Code; it is probably exiting.",
-                "handler_failed": "An output record could not be processed and was skipped.",
-            }
-            extra = {}
-            if isinstance(detail, dict):
-                extra["bytes"] = detail.get("bytes")
-            self._emit("error", message=messages.get(kind, "Claude Code driver problem."), kind=kind, **extra)
-
-    def _on_exit(self, code):
-        self._finish_exit(code)
+            if self._problem_counts[kind] > self.MAX_PROBLEM_EVENTS:
+                return
+        message = {
+            "malformed_line": f"{self.CLIENT} wrote a line that is not valid JSON; it was skipped.",
+            "oversized_line": f"{self.CLIENT} wrote a record larger than the limit; it was skipped.",
+            "write_failed": f"Could not write to {self.CLIENT}; it is probably exiting.",
+            "handler_failed": "An output record could not be processed and was skipped.",
+        }.get(kind, f"{self.CLIENT} driver problem.")
+        self._emit("error", message=message, kind=kind, **({"bytes": detail.get("bytes")} if sized else {}))
 
     def _finish_exit(self, code):
         with self._lock:
             if self._exit_code is not None:
                 return
-            self._exit_code = code if code is not None else -1
-            if self._flush_timer is not None:
-                self._flush_timer.cancel()
-                self._flush_timer = None
+            self._exit_code = -1 if code is None else code
+            for name in self._timers:
+                self._cancel_timer(name)
             unexpected = not self._expected_exit
-            pending_ids = list(self._pending_requests)
-            self._pending_requests.clear()
-            for request_id in pending_ids:
-                self._emit("request_cancelled", request_id=request_id, reason="session_ended")
+            self._cancel_requests("session_ended")
             inflight = list(self._inflight)
-            self._inflight.clear()
+            for message_uuid in inflight:
+                self._forget(message_uuid)
             if unexpected:
-                tail = scrub_diagnostic(self._transport.stderr_tail()) if self._transport is not None else ""
-                self._emit("error", kind="process_exited", message="Claude Code exited unexpectedly (code %s)%s" % (
-                    code, ": " + tail if tail else ""))
+                tail = scrub_diagnostic(self._transport.stderr_tail()) if self._transport else ""
+                self._emit("error", kind="process_exited",
+                           message=f"{self.CLIENT} exited unexpectedly (code {code})" + (": " + tail if tail else ""))
             if inflight:
                 self._emit("turn_finished", status="error" if unexpected else "interrupted",
                            reason="process_exited" if unexpected else "session_closed", message_uuids=inflight,
-                           blocked_message_uuids=list(self._blocked), session_id=self.session_id)
+                           blocked_message_uuids=self._blocked, session_id=self.session_id)
             self._blocked = []
             self._state = "closed"
+            self._ended()
             self._emit("exited", code=self._exit_code, unexpected=unexpected)
             self._stop_dispatcher()
 
-    def _on_message(self, message):
-        kind = message.get("type")
+    def _ended(self):
+        pass
+
+
+def check_settings(model, effort, efforts, effort_error):
+    if model is not None and not (isinstance(model, str) and MODEL_NAME.fullmatch(model)):
+        raise ValueError("model is not a valid model name")
+    if effort is not None and effort not in efforts:
+        raise ValueError(effort_error)
+
+
+class ClaudeSession(Session):
+    """One ``claude -p`` process over stream-json. ``_inflight`` holds "queued", "started" or "completed" (the CLI is done with
+    the message, but no result covered it yet)."""
+
+    CLIENT = "Claude Code"
+    SHORT_NAME = "Claude"
+    THREADS = "claude-driver"
+    ID_KIND = "session"
+    ERROR = ClaudeSessionError
+    OWNED_FLAGS = frozenset({
+        "-p", "--print", "--input-format", "--output-format", "--permission-prompt-tool", "--resume", "-r", "--session-id",
+        "--continue", "-c", "--fork-session", "--replay-user-messages"})
+    COMPLETED_GRACE_SECONDS = 2.0
+    SETTINGS_SECONDS = 4.0      # below the timeout of the host's client
+
+    def __init__(self, folder, executable, env=None, args=(), resume_session_id=None, on_event=None):
+        super().__init__(folder, executable, env, args, resume_session_id, on_event)
+        self._session_id = self._resume or str(uuid.uuid4())
+        self._announced_session = None
+        self._current = None
+        self._saw_lifecycle = False
+        self._dropped = []
+        self._still_queued = None
+        self._interrupt_ids = set()
+        self._settings_answers = {}     # request id -> None, then whether the CLI took the change
+        self._settings_answered = threading.Condition(self._lock)
+        self._background = 0
+        self._model = self._context_window = None
+        self._api_error = {}            # what the failed request of this run said
+        self._rate_limit = None
+
+    @property
+    def session_id(self):
+        return self._announced_session or self._session_id
+
+    @property
+    def transcript_path(self):
+        return _transcript_path(self._folder, self.session_id, self._env)
+
+    def _argv(self):
+        session = f"--resume={self._resume}" if self._resume else f"--session-id={self._session_id}"
+        return [self._executable, *self._args, *"-p --input-format stream-json --output-format stream-json --verbose"
+                " --permission-prompt-tool stdio".split(), session]
+
+    def _hand_over(self, message_uuid, text):
+        self._transport.write({"type": "user", "uuid": message_uuid, "origin": {"kind": "human"},
+                               "message": {"role": "user", "content": text}})
+
+    def _new_id(self, kind):
+        self._request_counter += 1
+        return f"{kind}-{self._request_counter}-{uuid.uuid4().hex[:8]}"
+
+    def _control(self, request_id, request):
+        self._transport.write({"type": "control_request", "request_id": request_id, "request": request})
+
+    def _turn_runs(self):
+        return self._inflight or self._pending_requests
+
+    def interrupt(self):
         with self._lock:
-            if kind == "result":
-                self._finish_turn(message)
-            elif kind == "assistant":
-                self._on_assistant(message)
-            elif kind == "rate_limit_event":
-                info = message.get("rate_limit_info")
-                self._rate_limit = info if isinstance(info, dict) else self._rate_limit
-            elif kind == "system":
-                self._on_system(message)
-            elif kind == "command_lifecycle":
-                self._on_lifecycle(message)
-            elif kind == "control_request":
-                self._on_control_request(message)
-            elif kind == "control_response":
-                self._on_control_response(message)
-            elif kind == "control_cancel_request":
-                request_id = message.get("request_id")
-                if self._pending_requests.pop(request_id, None) is not None:
-                    self._emit("request_cancelled", request_id=request_id, reason="cancelled_by_claude")
+            if self._state != "running" or not self._pending_requests and set(self._inflight.values()) <= {"completed"}:
+                return False
+            self._interrupt_requested = True
+            return self._send_interrupt()
+
+    def _send_interrupt(self):
+        request_id = self._new_id("interrupt")
+        self._interrupt_ids.add(request_id)
+        try:
+            self._control(request_id, {"subtype": "interrupt"})
+            return True
+        except ClaudeSessionError:
+            self._interrupt_ids.discard(request_id)
+            return False
+
+    def update_settings(self, model=None, effort=None):
+        """From the next model request on. True only when the CLI said within SETTINGS_SECONDS that it took every change."""
+        check_settings(model, effort, EFFORT_LEVELS, "effort is not a valid effort level")
+        requests = []
+        if model is not None:
+            requests.append({"subtype": "set_model", "model": model})
+        if effort is not None:
+            requests.append({"subtype": "apply_flag_settings", "settings": {"effortLevel": EFFORT_LEVELS[effort]}})
+        if not requests:
+            raise ValueError("nothing to change")
+        with self._lock:
+            if self._state != "running":
+                return False
+            asked, answers = {self._new_id("settings"): request for request in requests}, self._settings_answers
+            answers.update(dict.fromkeys(asked))
+            try:
+                for request_id, request in asked.items():
+                    self._control(request_id, request)
+                self._settings_answered.wait_for(
+                    lambda: self._state != "running" or all(answers[item] is not None for item in asked), self.SETTINGS_SECONDS)
+                return all(answers[item] for item in asked)
+            except ClaudeSessionError:
+                return False
+            finally:
+                for item in asked:
+                    del answers[item]
+
+    def _answer_record(self, request_id, decision, pending):
+        question = pending["tool"] == QUESTION_TOOL
+        if not isinstance(decision, dict):
+            word = decision.strip().lower() if isinstance(decision, str) else decision
+            decision = {"behavior": "allow" if word is True or word in ("allow", "approve", "yes") else "deny"}
+        answers, behavior = decision.get("answers"), decision.get("behavior")
+        if answers is not None and not isinstance(answers, dict):
+            raise ValueError("answers must be an object")
+        if behavior is None and answers is not None and question:
+            behavior = "allow"
+        if behavior is None:
+            raise ValueError("an explicit allow or deny is required")
+        behavior = str(behavior).strip().lower()
+        if behavior == "allow":
+            changed = decision.get("updated_input")
+            body = {"behavior": behavior, "updatedInput": dict(changed if isinstance(changed, dict) else pending["input"])}
+            if answers is not None and question:
+                body["updatedInput"]["answers"] = answers
+            if isinstance(decision.get("updated_permissions"), list):
+                body["updatedPermissions"] = decision["updated_permissions"]
+        elif behavior == "deny":
+            body = {"behavior": behavior, "message": str(decision.get("message") or "The user declined this request.")}
+            if decision.get("interrupt"):
+                body["interrupt"] = True
+        else:
+            raise ValueError("behavior must be allow or deny")
+        return {"type": "control_response", "response": {"subtype": "success", "request_id": request_id, "response": body}}
+
+    def _ended(self):
+        self._settings_answered.notify_all()
+
+    def _lost_result(self):
+        self._finish_turn({"subtype": "error_result_too_large", "is_error": True}, "result record too large")
+
+    def _on_message(self, message):
+        with self._lock:
+            match message.get("type"):
+                case "result":
+                    self._finish_turn(message)
+                case "assistant":
+                    self._on_assistant(message)
+                case "system":
+                    self._on_system(message)
+                case "command_lifecycle":
+                    self._on_lifecycle(message)
+                case "control_request":
+                    self._on_control_request(message)
+                case "control_response":
+                    self._on_control_response(message)
+                case "control_cancel_request":
+                    request_id = message.get("request_id")
+                    if self._pending_requests.pop(request_id, None):
+                        self._emit("request_cancelled", request_id=request_id, reason="cancelled_by_claude")
+                case "rate_limit_event" if isinstance(message.get("rate_limit_info"), dict):
+                    self._rate_limit = message["rate_limit_info"]
 
     def _on_system(self, message):
-        subtype = message.get("subtype")
-        if subtype == "init":
-            session_id = message.get("session_id")
-            if isinstance(session_id, str) and session_id and session_id != self._announced_session:
-                self._announced_session = session_id
-                self._emit("session_started", session_id=session_id,
-                           transcript_path=_transcript_path(self._folder, session_id, self._env))
-            if not self._saw_lifecycle:  # a CLI that does not report message lifecycle: the first init starts the oldest
-                for message_uuid, state in self._inflight.items():
-                    if state == "queued":
-                        self._mark_started(message_uuid)
-                    break
-        elif subtype == "informational":
-            outcome = message.get("prompt_submit_outcome")
-            if isinstance(outcome, dict) and outcome.get("kind") == "blocked_by_hook":
-                target = self._current if self._current in self._inflight else next(iter(self._inflight), None)
-                if target is not None:
-                    self._blocked.append(target)
-                self._emit("prompt_blocked", message_uuid=target, reason=_bounded(outcome.get("reason") or "", 500))
-        elif subtype == "permission_denied":
-            self._activity("Permission was denied for " + (_ID_SAFE.sub("", str(message.get("tool_name") or "a tool"))[:40]))
-        elif subtype == "api_retry":
-            self._activity("Waiting to retry a failed request")
+        match message.get("subtype"):
+            case "init":
+                self._on_init(message.get("session_id"))
+            case "background_tasks_changed":
+                tasks = message.get("tasks")
+                count = sum(isinstance(task, dict) and not task.get("ambient")
+                            for task in (tasks if isinstance(tasks, list) else ()))
+                if count != self._background:
+                    self._background = count
+                    self._emit("background_tasks", count=count)
+            case "informational":
+                outcome = message.get("prompt_submit_outcome")
+                if isinstance(outcome, dict) and outcome.get("kind") == "blocked_by_hook":
+                    target = self._current if self._current in self._inflight else next(iter(self._inflight), None)
+                    if target:
+                        self._blocked.append(target)
+                    self._emit("prompt_blocked", message_uuid=target, reason=_bounded(outcome.get("reason") or "", 500))
+            case "permission_denied":
+                self._activity("Permission was denied for " + id_safe(message.get("tool_name") or "a tool", 40))
+            case "api_retry":
+                self._activity("Waiting to retry a failed request")
+
+    def _on_init(self, session_id):
+        if isinstance(session_id, str) and session_id and session_id != self._announced_session:
+            self._announced_session = session_id
+            self._emit("session_started", session_id=session_id, transcript_path=self.transcript_path)
+        oldest = next(iter(self._inflight), None)
+        if oldest is None:      # a turn the CLI starts by itself
+            self._activity("Thinking")
+        elif not self._saw_lifecycle:       # a CLI that does not tell the lifecycle of messages
+            self._mark_started(oldest)
+
+    def _mark_started(self, message_uuid):
+        if self._inflight[message_uuid] == "queued":
+            self._inflight[message_uuid] = "started"
+            self._current = message_uuid
+            self._emit("turn_started", message_uuid=message_uuid)
 
     def _on_lifecycle(self, message):
         message_uuid, state = message.get("command_uuid"), message.get("state")
@@ -1002,240 +861,168 @@ class ClaudeSession:
         if state == "started":
             self._mark_started(message_uuid)
         elif state == "completed":
-            # Normally ``result`` comes first and the message is already gone. A ``completed`` that arrives while the message is
-            # still ours is a prompt the CLI finished on its own (a steered message a hook blocked while a tool call was held):
-            # the run's ``result`` will not list it, so it is finished together with the next ``result`` (or by the timer below).
-            if self._inflight.get(message_uuid) != "completed":
+            # Normally the result came first. This is a steered prompt that a hook blocked, which no result will list: it is
+            # finished with the next result, or by the timer when none comes.
+            if self._inflight[message_uuid] != "completed":
                 self._inflight[message_uuid] = "completed"
-                self._schedule_completed_flush()
-        elif state in _DROPPED_STATES:
-            del self._inflight[message_uuid]
+                self._later("flush", self.COMPLETED_GRACE_SECONDS, self._flush_completed)
+        elif state in ("cancelled", "canceled", "dropped", "discarded", "removed"):
+            self._forget(message_uuid)
             self._dropped.append(message_uuid)
-
-    def _schedule_completed_flush(self):
-        timer = self._flush_timer
-        if timer is not None:
-            timer.cancel()
-        timer = threading.Timer(self.COMPLETED_GRACE_SECONDS, self._flush_completed)
-        timer.name, timer.daemon = "claude-driver-flush", True
-        self._flush_timer = timer
-        timer.start()
+            self._later("flush", self.COMPLETED_GRACE_SECONDS, self._flush_completed)    # with no run, no result reports it
 
     def _flush_completed(self):
-        """No run's ``result`` came for messages the CLI reported completed: finish them, unless a run is going on whose
-        ``result`` will."""
         with self._lock:
-            if self._state not in ("running", "closing"):
-                return
-            if not any(state == "completed" for state in self._inflight.values()):
-                return
-            if any(state == "started" for state in self._inflight.values()) or self._pending_requests:
-                return
-            self._finish_turn({"subtype": "success", "user_message_uuids": []})
-
-    def _mark_started(self, message_uuid):
-        if self._inflight.get(message_uuid) in ("started", "completed"):
-            return
-        self._inflight[message_uuid] = "started"
-        self._current = message_uuid
-        self._emit("turn_started", message_uuid=message_uuid)
-
-    # The agent's own words change with every message: at most one such line a second, so a burst of messages is not a burst of events.
-    SAID_ACTIVITY_SECONDS = 1.0
-    _said_at = float("-inf")
-
-    def _activity(self, text, said=False):
-        text = _bounded(text, 100)
-        if said:
-            if time.monotonic() - self._said_at < self.SAID_ACTIVITY_SECONDS:
-                return
-            self._said_at = time.monotonic()
-        if text and text != self._last_activity:
-            self._last_activity = text
-            self._emit("activity", text=text)
+            states = self._inflight.values()
+            if self._state in ("running", "closing") and (self._dropped or "completed" in states) \
+                    and "started" not in states and not self._pending_requests:
+                self._finish_turn({"subtype": "success", "user_message_uuids": []})
 
     def _on_assistant(self, message):
-        self._note_api_error(message)
         body = message.get("message")
-        blocks = body.get("content") if isinstance(body, dict) else None
-        if isinstance(body, dict) and message.get("parent_tool_use_id") is None:
+        body = body if isinstance(body, dict) else {}
+        source = {}
+        if message.get("parent_tool_use_id") is None:
+            self._note_failed_request(message)
             self._on_usage(body)
-        if not isinstance(blocks, list):
-            return
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use":
-                self._activity(_tool_activity(block.get("name"), block.get("input")))
-            elif block.get("type") == "thinking":
-                self._activity("Thinking")
-            elif block.get("type") == "text" and str(block.get("text") or "").strip():
-                self._activity(said_activity(block["text"]), said=True)   # the agent's latest words, on one line (``_activity`` cuts it short)
+        else:
+            source["helper"] = True
+        blocks = body.get("content")
+        for block in blocks if isinstance(blocks, list) else ():
+            match block:
+                case {"type": "tool_use"}:
+                    self._activity(_tool_activity(block.get("name"), block.get("input")), **source)
+                case {"type": "thinking"}:
+                    self._activity("Thinking", **source)
+                case {"type": "text", "text": words} if str(words or "").strip():
+                    self._activity(said_activity(words), said=True, **source)
 
-    def _note_api_error(self, message):
-        """A request the CLI could not complete is written as an assistant message that names the failure (``error``, ``api_error``,
-        ``api_error_status`` and ``api_error_params``): kept for the run's ``result``, which labels the turn (``account_errors``)."""
-        if message.get("parent_tool_use_id") is not None:
-            return
-        code = message.get("error") if isinstance(message.get("error"), str) else None
-        kind = message.get("api_error") if isinstance(message.get("api_error"), str) else None
-        if not (code or kind or message.get("is_api_error_message")):
-            return
-        params = message.get("api_error_params") if isinstance(message.get("api_error_params"), dict) else {}
-        info = params.get("rate_limit_info") if isinstance(params.get("rate_limit_info"), dict) else None
-        self._api_error = {"error": code, "api_error": kind, "status": message.get("api_error_status"), "rate_limit_info": info}
+    def _note_failed_request(self, message):
+        code, kind = (message.get(name) if isinstance(message.get(name), str) else None for name in ("error", "api_error"))
+        if code or kind or message.get("is_api_error_message"):
+            params = message.get("api_error_params")
+            info = params.get("rate_limit_info") if isinstance(params, dict) else None
+            self._api_error = {"error": code, "api_error": kind,
+                               "rate_limit_info": info if isinstance(info, dict) else None}
 
     def _on_usage(self, body):
-        """Keep what the latest model request of the session held: all it sent (cached or not) plus what it wrote is what the
-        context holds now. Said in a ``usage`` event when it has moved by ``USAGE_STEP_TOKENS`` since the last one."""
         usage = body.get("usage")
         if not isinstance(usage, dict):
             return
-
-        def count(key):
-            value = usage.get(key)
-            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-        cached, written = count("cache_read_input_tokens"), count("output_tokens")
-        sent = count("input_tokens") + count("cache_creation_input_tokens") + cached
-        if not sent:
-            return                      # a record the CLI wrote itself (an error text): no model request, nothing measured
+        fresh, created, cached, written = (
+            value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+            for value in map(usage.get, ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                                         "output_tokens")))
+        sent = fresh + created + cached
+        if not sent:        # written by the CLI itself, not by a model
+            return
         self._usage = {"totalTokens": sent + written, "inputTokens": sent, "cachedInputTokens": cached, "outputTokens": written}
         if isinstance(body.get("model"), str):
             self._model = body["model"]
-        if abs(self._usage["totalTokens"] - self._usage_told) >= self.USAGE_STEP_TOKENS:
-            self._usage_told = self._usage["totalTokens"]
+        if self._usage_moved(sent + written):
             self._emit("usage", **self._usage_record())
 
     def _usage_record(self):
-        record = {"last": dict(self._usage)}
-        if self._context_window:
-            record["contextWindow"] = self._context_window
-        return record
-
-    def _on_model_usage(self, models):
-        """``result.modelUsage``: the limit of the model the session runs on (the largest one when that model is not named)."""
-        if not isinstance(models, dict):
-            return
-        windows = {name: item["contextWindow"] for name, item in models.items()
-                   if isinstance(item, dict) and isinstance(item.get("contextWindow"), int) and item["contextWindow"] > 0}
-        if windows:
-            self._context_window = windows.get(self._model) or max(windows.values())
+        return {"last": dict(self._usage), **({"contextWindow": self._context_window} if self._context_window else {})}
 
     def _on_control_request(self, message):
-        request_id = message.get("request_id")
-        request = message.get("request")
+        request_id, request = message.get("request_id"), message.get("request")
         request = request if isinstance(request, dict) else {}
-        subtype = request.get("subtype")
         if not isinstance(request_id, str) or not request_id:
             return
-        if subtype != "can_use_tool":
-            try:
+        if request.get("subtype") != "can_use_tool":
+            with suppress(ClaudeSessionError):
                 self._transport.write({"type": "control_response", "response": {
                     "subtype": "error", "request_id": request_id, "error": "unsupported request"}})
-            except ClaudeSessionError:
-                pass
             self._emit("error", kind="unsupported_request", message="Claude Code sent a request this driver does not support: "
-                       + _ID_SAFE.sub("", str(subtype))[:40])
+                       + id_safe(request.get("subtype"), 40))
             return
-        tool = str(request.get("tool_name") or "")
-        tool_input = request.get("input") if isinstance(request.get("input"), dict) else {}
+        tool, tool_input = str(request.get("tool_name") or ""), request.get("input")
+        tool_input = tool_input if isinstance(tool_input, dict) else {}
         self._pending_requests[request_id] = {"tool": tool, "input": tool_input}
         shown, truncated = _bounded_input(tool_input)
-        common = {"request_id": request_id, "tool_use_id": _bounded(request.get("tool_use_id") or "", 200) or None}
-        if tool == "AskUserQuestion":
-            questions = shown.get("questions") if isinstance(shown, dict) else None
-            self._emit("question", questions=questions if isinstance(questions, list) else [], input=shown,
-                       input_truncated=truncated, **common)
+        event = {"input": shown, "input_truncated": truncated, "request_id": request_id,
+                 "tool_use_id": _bounded(request.get("tool_use_id") or "", 200) or None}
+        if tool == QUESTION_TOOL:
+            questions = shown.get("questions")
+            self._emit("question", questions=questions if isinstance(questions, list) else [], **event)
             return
-        extra = {key: _bounded(request[key], 500) for key in ("title", "display_name", "description", "decision_reason",
-                                                               "agent_id") if isinstance(request.get(key), str)}
+        for name in ("title", "display_name", "description", "decision_reason", "agent_id"):
+            if isinstance(request.get(name), str):
+                event[name] = _bounded(request[name], 500)
         if isinstance(request.get("blocked_path"), str):
-            extra["blocked_path"] = "".join(ch if ch.isprintable() else " " for ch in request["blocked_path"])[:4096]
+            event["blocked_path"] = "".join(char if char.isprintable() else " " for char in request["blocked_path"])[:4096]
         if isinstance(request.get("permission_suggestions"), list):
-            extra["suggestions"] = _bounded_suggestions(request["permission_suggestions"])
-        self._emit("permission_request", tool=_bounded(tool, 200), input=shown, input_truncated=truncated, **common, **extra)
+            event["suggestions"] = _bounded_suggestions(request["permission_suggestions"])
+        self._emit("permission_request", tool=_bounded(tool, 200), **event)
 
     def _on_control_response(self, message):
         response = message.get("response")
         response = response if isinstance(response, dict) else {}
         request_id = response.get("request_id")
-        if request_id not in self._interrupt_ids:
-            return
-        del self._interrupt_ids[request_id]
-        if response.get("subtype") == "error":
-            self._emit("error", kind="interrupt_failed", message="Claude Code did not accept the interrupt: "
-                       + _bounded(response.get("error") or "", 200))
-            return
-        body = response.get("response")
-        queued = body.get("still_queued") if isinstance(body, dict) else None
-        if isinstance(queued, list):
-            self._still_queued = [item for item in queued if isinstance(item, str)]
+        if request_id in self._settings_answers:
+            self._settings_answers[request_id] = response.get("subtype") == "success"
+            self._settings_answered.notify_all()
+        elif request_id in self._interrupt_ids:
+            self._interrupt_ids.remove(request_id)
+            body = response.get("response")
+            queued = body.get("still_queued") if isinstance(body, dict) else None
+            if response.get("subtype") == "error":
+                self._emit("error", kind="interrupt_failed", message="Claude Code did not accept the interrupt: "
+                           + _bounded(response.get("error") or "", 200))
+            elif isinstance(queued, list):
+                self._still_queued = [item for item in queued if isinstance(item, str)]
 
-    def _label_failure(self, event, result, text):
-        """``error_kind`` (``usage_limit`` or ``sign_in``, None for any other failure) and the reset time of a failed run, from the
-        failed request's own record, the newest ``rate_limit_info`` and, last, the result sentence (``account_errors``). The key is
-        always there for a failed run the driver looked at, so a reader can tell a label of None from a host that never labelled."""
-        recorded = self._api_error or {}
-        info = recorded.get("rate_limit_info") or self._rate_limit
-        found = account_errors.classify_claude(
-            recorded.get("error"), recorded.get("api_error") or result.get("api_error"),
-            recorded.get("status") if recorded.get("status") is not None else result.get("api_error_status"),
-            info, text if isinstance(text, str) else None)
-        event["error_kind"] = found["kind"] if found else None
-        if found:
-            for key in ("resets_at", "resets_text"):
-                if found[key]:
-                    event[key] = found[key]
+    def _covered(self, result, lost):
+        """The messages a result finishes: those it lists, else those that started, else all; and what the CLI completed."""
+        listed, single = result.get("user_message_uuids"), result.get("user_message_uuid")
+        if not isinstance(listed, list) and isinstance(single, str):
+            listed = [single]
+        if isinstance(listed, list) and not lost:
+            covered = [item for item in listed if item in self._inflight]
+        else:
+            covered = [item for item, state in self._inflight.items() if state != "queued"] or list(self._inflight)
+        return covered + [item for item, state in self._inflight.items() if state == "completed" and item not in covered]
 
-    def _finish_turn(self, result, forced_error=None):
-        subtype = str(result.get("subtype") or "")
-        failed = bool(result.get("is_error")) or subtype != "success"
-        covered = result.get("user_message_uuids")
-        if not isinstance(covered, list) and isinstance(result.get("user_message_uuid"), str):
-            covered = [result["user_message_uuid"]]
-        if isinstance(covered, list):
-            finished = [item for item in covered if item in self._inflight]
-        else:
-            finished = [key for key, state in self._inflight.items() if state != "queued"] or list(self._inflight)
-        if forced_error:
-            finished = [key for key, state in self._inflight.items() if state != "queued"] or list(self._inflight)
-        # messages the CLI completed on its own that this ``result`` does not list (a hook-blocked steered message)
-        finished += [key for key, state in self._inflight.items() if state == "completed" and key not in finished]
-        for key in finished:
-            self._inflight.pop(key, None)
-        if forced_error or failed:
-            status = "interrupted" if self._interrupt_requested and not forced_error else "error"
-        else:
-            status = "completed"
-        text = result.get("result")
-        event = {"status": status, "message_uuids": finished, "blocked_message_uuids": [item for item in self._blocked],
+    def _finish_turn(self, result, lost=None):
+        covered = self._covered(result, lost)
+        for item in covered:
+            self._forget(item)
+        subtype, text = str(result.get("subtype") or ""), result.get("result")
+        status = "completed"
+        if lost or result.get("is_error") or subtype != "success":
+            status = "interrupted" if self._interrupt_requested and not lost else "error"
+        event = {"status": status, "message_uuids": covered, "blocked_message_uuids": self._blocked,
                  "session_id": result.get("session_id") or self.session_id, "subtype": subtype or None}
-        for key in ("stop_reason", "terminal_reason", "num_turns", "duration_ms"):
-            if result.get(key) is not None:
-                event[key] = result[key]
+        event.update({name: result[name] for name in ("stop_reason", "terminal_reason", "num_turns", "duration_ms")
+                      if result.get(name) is not None})
+        said = text if isinstance(text, str) else None
         if status == "error":
-            event["error"] = forced_error or _bounded(text if isinstance(text, str) and text else subtype or "error", 500)
-            if not forced_error:
-                self._label_failure(event, result, text)
-        elif isinstance(text, str) and not (finished and set(finished) <= set(self._blocked)):
-            event["result_text"] = text[: self.RESULT_TEXT_LIMIT]
-        self._api_error = None
-        self._on_model_usage(result.get("modelUsage"))
+            event["error"] = lost or _bounded(said or subtype or "error", 500)
+            if not lost:
+                failed = self._api_error
+                self._label(event, account_errors.classify_claude(
+                    failed.get("error"), failed.get("api_error") or result.get("api_error"),
+                    failed.get("rate_limit_info") or self._rate_limit,
+                    said, result.get("terminal_reason")))
+        elif said is not None and not (covered and set(covered) <= set(self._blocked)):
+            event["result_text"] = said[:self.RESULT_TEXT_LIMIT]
+        self._note_context_window(result.get("modelUsage"))
         if self._usage:
             event["usage"] = self._usage_record()
         if self._dropped:
-            event["dropped_message_uuids"] = list(self._dropped)
+            event["dropped_message_uuids"] = self._dropped
         if self._still_queued is not None and status == "interrupted":
-            event["still_queued"] = list(self._still_queued)
-        for request_id in list(self._pending_requests):
-            del self._pending_requests[request_id]
-            self._emit("request_cancelled", request_id=request_id, reason="turn_ended")
-        self._blocked, self._dropped, self._still_queued = [], [], None
+            event["still_queued"] = self._still_queued
+        self._cancel_requests("turn_ended")
+        self._blocked, self._dropped, self._still_queued, self._api_error = [], [], None, {}
         self._interrupt_requested = False
-        if self._flush_timer is not None and not any(state == "completed" for state in self._inflight.values()):
-            self._flush_timer.cancel()
-            self._flush_timer = None
-        self._current = None
-        self._last_activity = None
+        self._current = self._last_activity = None
+        self._cancel_timer("flush")
         self._emit("turn_finished", **event)
+
+    def _note_context_window(self, models):
+        windows = {name: item["contextWindow"] for name, item in (models.items() if isinstance(models, dict) else ())
+                   if isinstance(item, dict) and isinstance(item.get("contextWindow"), int) and item["contextWindow"] > 0}
+        if windows:
+            self._context_window = windows.get(self._model) or max(windows.values())

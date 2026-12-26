@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+license = "PolyForm-Noncommercial-1.0.0"
+name = "qorqut-mail"
+version = "1.0.0"
+description = "The built-in email engine of a Qorqbot host and the writer of its new-mail note, as one built-in extension"
+requires-python = ">=3.12"
+# The host (import package ``qorqut``) supplies the extension API and the engine's supervisor, client and note writer
+# (``qorqut.mail_engine``); the engine itself is the host's ``engine_email`` package. This package adds no dependency.
+# The licence files sit at the top of the extension's folder, as the contract's folder shape has them, so no wheel is
+# built from this file: the folder itself is the extension's code part.
+dependencies = ["qorqut-core==1.3.0.dev0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_mail*"]

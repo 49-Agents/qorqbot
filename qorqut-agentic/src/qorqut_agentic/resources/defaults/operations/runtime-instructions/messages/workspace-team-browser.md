@@ -1,3 +1,1 @@
-Browser work stays direct unless the owner delegates that task or you assign it to a permanent
-worker granted browser use; delegation means a permanent worker unless the owner explicitly names a
-native Codex subagent.
+Use a session for new browser work that needs an agent. Handle sign-in and owner approval yourself when the session asks. When a finished session reports browser use, close tabs that are no longer needed.

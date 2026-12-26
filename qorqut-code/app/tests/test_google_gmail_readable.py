@@ -1,6 +1,13 @@
 """An agent reads the words of an HTML Gmail message, not its markup; the source stays one argument away."""
 import unittest
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_google.gmail.readable import FORMATS, is_html, readable, text_of
 
 HTML = """<!DOCTYPE html><html><head><title>Hidden</title><style>p{color:red}</style></head>
@@ -25,6 +32,12 @@ class ReadableTests(unittest.TestCase):
             self.assertIn(kept, text)
         for dropped in ("Hidden", "color:red", "track()", "<h1>", "<td>"):
             self.assertNotIn(dropped, text)
+
+    def test_a_head_that_is_never_closed_does_not_hide_the_message(self):
+        for head in ("<head><title/></head>", "<head><title/>", "<head><style>p{color:red}</style>"):
+            with self.subTest(head=head):
+                self.assertEqual(text_of(f"<html>{head}<body><p>Your booking is confirmed</p></body></html>"),
+                                 "Your booking is confirmed")
 
     def test_a_message_read_says_the_markup_was_removed_and_how_to_read_the_source(self):
         body = readable(message(HTML))["message"]["body"]

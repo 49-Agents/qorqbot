@@ -13,25 +13,31 @@ const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
 let sequence=0;
 const newRequestId = () => 'request-'+(++sequence);
 const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
-const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
 const base = (id,input,title) => ({id,state:'pending',category:'input_request',operation_name:'signoffs_input_create',review_project_id:null,status_revision:1,proposal_revision:1,
   payload_hash:'hash-'+id,actionable:true,title,created_at:'2026-11-12T12:00:00Z',input,input_kind:input.kind,attention:{notify:1,urgent:0,blocking:0},preview:{changes:[]}});
 const report = id => base(id,{title:'Daily report, 12 Nov',kind:'acknowledge',selection_mode:'none',choices:[],selection_required:false,notes_required:false,response_policy:'owner_only',
   explanation:'## Forgotten\n\nNothing was dropped.\n\n## Done\n\n- Linden contract **sent** ([contract](/files/view?path=linden.pdf))\n- Invoice filed'},'Daily report, 12 Nov');
 const question = id => base(id,{title:'Choose a date',kind:'question',selection_mode:'none',choices:[],selection_required:false,notes_required:true,response_policy:'owner_only',
   explanation:'Which date works?'},'Choose a date');
-const items={report:report('report'),card:report('card'),question:question('question')};
+const oldBrief = (id, stateName, extra={}) => ({...base(id,{title:extra.title || 'Old guide',kind:'request',selection_mode:'none',choices:[],selection_required:false,notes_required:true,response_policy:'owner_only',
+  explanation:extra.explanation || '## Guide\n\n- Check **originals** ([doc](/files/view?path=guide.md))'},extra.title || 'Old guide'),
+  operation_name:'brief_submit',state:stateName,actionable:stateName==='pending',...extra});
+const items={report:report('report'),card:report('card'),question:question('question'),note:report('note'),
+  histPending:oldBrief('histPending','pending',{title:'Pending guide'}),
+  histAnswered:oldBrief('histAnswered','answered',{title:'Answered guide',decision:{kind:'respond',by:'owner',at:'2026-11-10T13:00:00Z',notes:'Use a session.',selected_choices:[]}}),
+  histCancelled:oldBrief('histCancelled','cancelled',{title:'Cancelled guide',explanation:'No longer needed.'})};
 const api = async url => {
   if(url === '/session') return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
-  if(url.startsWith('/root/signoffs?')) return {data:{items:['report','question'].map(id=>items[id]).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
-    review_project_id:null,counts:{pending:2},to_read:1,next_cursor:null}};
+  if(url.startsWith('/root/signoffs?')) return {data:{items:['report','question','note'].map(id=>items[id]).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
+    review_project_id:null,counts:{pending:3},to_read:2,next_cursor:null}};
   return {data:{signoff:structuredClone(items[url.split('/').pop()])}};
 };
 const posts=[];
 const post = async (url,body) => {
   const id=url.split('/').at(-2); posts.push({id,action:url.split('/').at(-1),body:structuredClone(body)});
   const s=items[id]; s.state='answered'; s.actionable=false; s.status_revision++; s.decision_state='acknowledged';
-  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:null,selected_choices:[]};
+  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:body.notes?'message-'+id:null,selected_choices:[]};
   return {data:{signoff:structuredClone(s)}};
 };
 // The private conversation is its own component; this records how the card mounts it.
@@ -43,13 +49,19 @@ function conversationMount(host,source,adapter) {
   return host._conversation={expand(){record.expanded=true;},refresh(){},dispose(){record.disposed=true;}};
 }
 </script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/chat-view.js"></script>
 <script src="../../js/relative-time.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
 <script src="../../js/signoffs.js"></script>
 <script>
 const refs=document.getElementById('refs'), hosts={}, views={};
 for(const id of ['list','card']) {hosts[id]=document.createElement('div');hosts[id].className='ref';refs.append(hosts[id]);}
-views.list=sgCreateView({active:()=>true,body:()=>hosts.list,global:true,workspace:()=> 'scope:global',prefix:'list-'});
+views.list=sgCreateView({active:()=>true,body:()=>hosts.list,global:true,workspace:()=> 'scope:global'});
 views.list.paint();
 views.card=sgChatMount({id:'card',project_id:null},hosts.card);
 const wait = ms => new Promise(r=>setTimeout(r,ms));
@@ -61,14 +73,44 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
   try {
     await wait(300);
     if(location.hash==='#shot') {hosts.card.hidden=true;row('report').querySelector('.sg-rowhead').click();return;}
-    out.ownGroup=JSON.stringify(rows('toread'))==='["report"]' && JSON.stringify(rows('waiting'))==='["question"]' && !q('list','.sg-toread').hidden
+    const sample = '## Needs you\n- **Review draft** — [Open draft](/files/view?path=draft.pdf) (by Jan 10)\n## Waiting\n- A plain bullet with more than six words';
+    const preview = document.createElement('div');
+    preview.innerHTML = sgReportHtml(sample, 'fixture');
+    const summaries = preview.querySelectorAll('.sg-brief-title');
+    out.reportRows = summaries.length === 2 && summaries[0].textContent === 'Review draft'
+      && summaries[1].textContent === 'A plain bullet with more than…'
+      && preview.querySelector('.sg-brief-meta').textContent === 'Jan 10'
+      && !!preview.querySelector('.sg-brief-full a.safe-link')
+      && !sgReportHtml(sample).includes('sg-brief')
+      && !sgReportHtml('Plain text', 'fixture').includes('sg-brief')
+    // The daily report's shape: bold heading lines, a plain line between groups, leads that end in a colon.
+    const daily = '**Done differently**\n- *"sort"* (Dec 13): 15 of 25 sorted.\n\nNothing you asked for was found dropped.\n\n**Needs you**\n- **Helga:** shall I draft a message?\n- **Library card** in the blue folder\n\n**Quiet**\n- Vegetable garden: no change';
+    const dailyPreview = document.createElement('div');
+    dailyPreview.innerHTML = sgReportHtml(daily, 'daily');
+    const dailyTitles = [...dailyPreview.querySelectorAll('.sg-brief-title')].map(el => el.textContent);
+    out.dailyRows = dailyPreview.querySelectorAll('.sg-brief-group').length === 3
+      && dailyPreview.querySelector('.sg-brief-group .sg-brief-note')?.textContent === 'Nothing you asked for was found dropped.'
+      && dailyPreview.querySelectorAll('.sg-brief-note').length === 1
+      && dailyTitles[1] === 'Helga' && dailyTitles[2] === 'Library card'
+      && dailyPreview.querySelectorAll('.sg-brief-full')[1].textContent.trim() === 'shall I draft a message?'
+      && dailyPreview.querySelectorAll('.sg-brief-full')[2].textContent.includes('Library card');
+    // Read on its own: a quoted line as a quote, bold lead lines as headings, "**Name**: text" lists as tables; a list
+    // with one item outside that shape stays a list, untouched.
+    const reading = document.createElement('div');
+    reading.innerHTML = sgReportHtml('**"which rooms?"**\n\nIntro.\n\n**Repaint (like Upstairs)**\n\n- **Kitchen**: white.\n- **Office**: green.\n\n**Floors**: done.\n\n- **Attic**: boxes.\n- plain line', 'read');
+    out.readingView = reading.querySelector('.sg-read-quote')?.textContent === 'which rooms?'
+      && JSON.stringify([...reading.querySelectorAll('.sg-read-heading')].map(el => el.textContent)) === '["Repaint · like Upstairs","Floors"]'
+      && JSON.stringify([...reading.querySelectorAll('.sg-read-table td')].map(el => el.textContent)) === '["Kitchen","white.","Office","green."]'
+      && reading.querySelectorAll('ul li strong').length === 1 && reading.querySelector('ul li').textContent === 'Attic: boxes.'
+      && [...reading.querySelectorAll('p')].some(el => el.textContent === 'Done.');
+    out.ownGroup=JSON.stringify(rows('toread'))==='["report","note"]' && JSON.stringify(rows('waiting'))==='["question"]' && !q('list','.sg-toread').hidden
       && q('list','.sg-toread h2').textContent==='For your attention';
     row('report').querySelector('.sg-rowhead').click();await wait(200);
     const card=row('report');
     out.markdown=card.querySelectorAll('.sg-report .gc-heading').length===2 && card.querySelectorAll('.sg-report li').length===2
       && !!card.querySelector('.sg-report strong') && /\/files\/view\?path=linden\.pdf/.test(card.querySelector('.sg-report a.safe-link')?.getAttribute('href') || '');
     const actions=[...card.querySelectorAll('.sg-detail button[data-sg]')];
-    out.oneButton=actions.length===1 && actions[0].dataset.sg==='respond' && actions[0].textContent==='Acknowledge' && !actions[0].disabled && actions[0].classList.contains('sg-primary-action');
+    out.oneButton=actions.length===2 && actions[0].dataset.sg==='later' && actions[1].dataset.sg==='respond' && actions[1].textContent==='Acknowledge' && !actions[1].disabled && actions[1].classList.contains('sg-primary-action');
     // No choices; only the same optional comment line every Signoff has.
     out.noAnswerField=card.querySelector('.sg-feedback')?.placeholder==='Add a comment…' && !card.querySelector('.sg-choice');
     // A report has no comment box of its own: its conversation is its Task's thread.
@@ -81,12 +123,40 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
     row('report').querySelector('[data-sg="respond"]').click();await wait(200);
     out.payload=posts[0];
     const done=row('report');
-    out.acknowledged=!!done && JSON.stringify(rows('toread'))==='["report"]' && !done.querySelector('[data-sg="respond"]')
+    out.acknowledged=!!done && JSON.stringify(rows('toread'))==='["note"]' && JSON.stringify(rows('execution'))==='["report"]' && !done.querySelector('[data-sg="respond"]')
       && /^Acknowledged /.test(done.querySelector('.sg-savedresponse').textContent) && !done.querySelector('.sg-comment') && comments.length===0;
     out.onePost=posts.length===1;
+    // A comment written on the report goes with the acknowledgement as `notes`, in that one request.
+    row('note').querySelector('.sg-rowhead').click();await wait(200);
+    const field=row('note').querySelector('.sg-feedback');field.value='Should we ask Morgan?';field.dispatchEvent(new Event('input',{bubbles:true}));
+    row('note').querySelector('[data-sg="respond"]').click();await wait(200);
+    out.commentPayload=posts[1];
+    out.commentSent=posts.length===2 && posts[1].id==='note' && posts[1].body.notes==='Should we ask Morgan?';
     // In a chat it is one row that opens Focus: no button of its own, no report text and no nested comment box.
     out.inlineCard=q('card','.sg-chat-row-word')?.textContent==='Waiting' && !q('card','[data-sg]') && !q('card','.sg-report')
       && !q('card','.sg-comment') && comments.length===0;
+    // Historical input Signoffs (including old brief_submit rows) open in the ordinary detail view without Copy for Expert.
+    out.noCopyHelper = typeof sgExpertBriefLine === 'undefined';
+    for (const id of ['histPending', 'histAnswered', 'histCancelled']) {
+      const box = document.createElement('div'); box.className = 'ref'; refs.append(box);
+      const single = sgCreateView({active:()=>true,body:()=>box,global:true,workspace:()=> 'scope:global',item:()=>({id,projectId:null})});
+      single.paint(); await wait(200);
+      const r = box.querySelector(`.sg-row[data-id="${id}"]`);
+      out[id] = {
+        noCopy: !r.querySelector('.sg-expert-copy') && !r.querySelector('.sg-expert-copy-text') && !r.textContent.includes('Copy for Expert'),
+        title: r.querySelector('.sg-rowtitle')?.textContent || '',
+        statusTag: r.querySelector('.sg-state-tags')?.textContent || '',
+        itemStatus: sgItemStatus(items[id], {pending:'Waiting', answered:'Answered', cancelled:'Cancelled'}),
+        hasMarkdownHeading: !!r.querySelector('.sg-preview .gc-heading'),
+        hasMarkdownStrong: !!r.querySelector('.sg-preview strong'),
+        hasSafeLink: /\/files\/view\?path=guide\.md/.test(r.querySelector('.sg-preview a.safe-link')?.getAttribute('href') || ''),
+        previewText: r.querySelector('.sg-preview')?.textContent?.trim() || '',
+        savedResponse: r.querySelector('.sg-savedresponse')?.textContent?.trim() || '',
+        hasAnswerInput: r.querySelector('.sg-feedback')?.placeholder === 'Your answer',
+        buttons: [...r.querySelectorAll('.sg-actionarea button')].map(b => b.textContent.trim()),
+      };
+      single.dispose();
+    }
     views.list.dispose();out.disposed=comments.length===0;
   } catch(error) {out.error=error.stack;}
   document.getElementById('out').textContent=JSON.stringify(out);

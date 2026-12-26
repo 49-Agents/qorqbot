@@ -1,0 +1,5 @@
+body{display:flex;flex-direction:column;height:100dvh}
+body>.agfocus{flex:1;min-height:0;padding:0 12px}
+body>.agfocus.agfocus-surface-open{height:0;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+body>.agfocus>.agfocus-surface{flex:1;min-height:0;height:100%;overflow:hidden}
+body>.agfocus>.agfocus-surface:not([hidden]){display:flex;flex-direction:column}

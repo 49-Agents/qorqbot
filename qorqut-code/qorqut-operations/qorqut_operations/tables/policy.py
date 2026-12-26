@@ -1,43 +1,40 @@
-"""The Global-table permission rule, contributed to the policy evaluator as data.
-
-Global tables are a separate namespace from every project. The same operations (the table ones, plus archive and the
-CRM membership and Table discussion ones) serve both;
-``GLOBAL_TABLE_ROLES`` alone may use the Global one, whatever their project defaults. ``global_tables`` is a
-``before_override`` rule: the host places it in that phase, at its existing position among the combined rules, and
-supplies the configured role and identity facts the evaluator passes in. It alters nothing but the decision it returns."""
+"""What the host's shared services ask about Tables: a ``before_override`` policy rule and a hook for record effects."""
 
 from __future__ import annotations
 
 from qorqut_operations.contracts import PolicyDecision
 from qorqut_operations.roles import ORDUBASHY_ROLE
 
-GLOBAL_TABLE_ROLES = frozenset({ORDUBASHY_ROLE})
-GLOBAL_TABLE_OPERATIONS = frozenset({"tables_list", "tables_get", "tables_rows_list", "tables_history", "tables_create",
-                                     "tables_update", "tables_rows_write", "tables_history_retry", "tables_archive",
-                                     # A CRM's memberships and a Table's discussion: Table-scoped, so Global uses the same rule.
-                                     "crm_entries_list", "crm_entries_add", "crm_entries_update", "crm_entries_remove",
-                                     "tables_thread_get", "tables_comment", "tables_follow"})
+GLOBAL_TABLE_OPERATIONS = frozenset({
+    "tables_list", "tables_get", "tables_rows_list", "tables_history", "tables_create", "tables_update", "tables_rows_write",
+    "tables_history_retry", "tables_archive", "crm_entries_list", "crm_entries_add", "crm_entries_update", "crm_entries_remove",
+    "tables_thread_get", "tables_comment", "tables_follow"})
+ARCHIVAL = "global_table_archive_owner_approval"
 
 
 def global_tables(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    if name in GLOBAL_TABLE_OPERATIONS and scope == "global":
-        # The named roles hold direct Global defaults. Any other eligible Global agent (the runtime checks that it is
-        # an active ecosystem agent holding read_global_context) needs an explicit override; role project
-        # defaults never carry over, and a missing grant denies.
-        default_role = role_id in GLOBAL_TABLE_ROLES
-        if name == "tables_archive":
-            # An agent never archives a Global table on its own authority: an explicit deny (here or on
-            # tables_update, which carries the same effect) wins, and no 'allow' removes the owner's approval.
-            grants = (overrides.get(name), overrides.get("tables_update"))
-            if "deny" in grants:
-                return PolicyDecision("deny", "global_table_archive_owner_approval")
-            if default_role or {"allow", "signoff"} & set(grants):
-                return PolicyDecision("signoff", "global_table_archive_owner_approval")
-            return PolicyDecision("deny", "global_table_grant_required")
-        if name in overrides:
-            return PolicyDecision(overrides[name], "agent_override")
-        return (PolicyDecision("allow", "global_table_role") if default_role
-                else PolicyDecision("deny", "global_table_grant_required"))
-    if name == "tables_archive":
-        return (PolicyDecision(overrides[name], "agent_override") if name in overrides
-                else resolve("tables_update"))
+    """In Global only Ordubashy has defaults; what another role may do in projects does not count there. An agent never archives a
+    Global Table without the owner."""
+    archival, own = name == "tables_archive", overrides.get(name)
+    if name not in GLOBAL_TABLE_OPERATIONS or scope != "global":
+        if not archival:
+            return None
+        return resolve("tables_update") if own is None else PolicyDecision(own, "agent_override")
+    granted = role_id == ORDUBASHY_ROLE
+    if archival:
+        grants = {own, overrides.get("tables_update")}
+        if "deny" in grants:
+            return PolicyDecision("deny", ARCHIVAL)
+        if granted or grants & {"allow", "signoff"}:
+            return PolicyDecision("signoff", ARCHIVAL)
+    elif own is not None:
+        return PolicyDecision(own, "agent_override")
+    elif granted:
+        return PolicyDecision("allow", "global_table_role")
+    return PolicyDecision("deny", "global_table_grant_required")
+
+
+def force_table_revision(plan, change):
+    """A Table takes a new revision, and with it a version, also when only its rows or entries change."""
+    return change.resource.resource_type == "data_tables" and any(
+        other.resource.resource_type in ("data_rows", "crm_entries") and other.action != "policy_effect" for other in plan.changes)

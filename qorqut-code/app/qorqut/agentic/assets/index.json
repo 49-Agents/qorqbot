@@ -5,7 +5,7 @@
       "id": "role-workflow",
       "path": "app/qorqut/agentic/assets/role-workflow.md",
       "parameters": [],
-      "source_site": "app/qorqut/agents/role_workflow.py:INSTRUCTIONS"
+      "source_site": "app/qorqut/agents/role_workflow.py:work_loop"
     },
     {
       "id": "inbox-session",
@@ -26,12 +26,6 @@
       "source_site": "app/qorqut/agents/engineering.py:SOFTWARE_OWNERSHIP_BOUNDARY"
     },
     {
-      "id": "viewbox-guidance",
-      "path": "app/qorqut/agentic/assets/viewbox-guidance.md",
-      "parameters": [],
-      "source_site": "app/qorqut/agents/context.py:VIEWBOX_GUIDANCE"
-    },
-    {
       "id": "files-link-guidance",
       "path": "app/qorqut/agentic/assets/files-link-guidance.md",
       "parameters": [],
@@ -46,6 +40,12 @@
     {
       "id": "startup",
       "path": "app/qorqut/agentic/assets/startup.md",
+      "parameters": [],
+      "source_site": "app/qorqut/agents/context.py:compose_context"
+    },
+    {
+      "id": "working-rules",
+      "path": "app/qorqut/agentic/assets/working-rules.md",
       "parameters": [],
       "source_site": "app/qorqut/agents/context.py:compose_context"
     },
@@ -88,6 +88,12 @@
     {
       "id": "capability-handoffs",
       "path": "app/qorqut/agentic/assets/capability-handoffs.md",
+      "parameters": [],
+      "source_site": "app/qorqut/agents/context.py:compose_context"
+    },
+    {
+      "id": "session-report",
+      "path": "app/qorqut/agentic/assets/session-report.md",
       "parameters": [],
       "source_site": "app/qorqut/agents/context.py:compose_context"
     },

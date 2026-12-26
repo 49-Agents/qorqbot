@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, Principal, new_id, plain
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.signoffs.inputs import BROWSER_ACTION_ANSWERS, validate_form
@@ -158,7 +159,7 @@ class BrowserActionTests(unittest.TestCase):
     # -- who files it, and the tab ----------------------------------------------------------------------------------
 
     def test_only_ordubashy_files_one(self):
-        for ctx in (self.agent('global-worker'), self.ctx):
+        for ctx in (self.agent('session'), self.ctx):
             error = self.refused(self.post(ctx), 'forbidden')
             self.assertIn('give Ordubashy the tab reference', error['message'])
         self.assertEqual(self.tabs.checks, 0)
@@ -205,6 +206,7 @@ class BrowserActionTests(unittest.TestCase):
         for key, choice, notes in (('one', 'done', ''), ('two', 'not_done', 'The code never came.')):
             with self.subTest(choice=choice):
                 signoff = self.posted(key=key)['signoff']
+                self.refused(self.respond(signoff, talk_first=True), 'validation_error')
                 for wrong in (['yes'], ['done', 'not_done']):
                     self.refused(self.respond(signoff, selected_choices=wrong), 'validation_error')
                 before = self.tabs.views
@@ -244,10 +246,11 @@ class BrowserActionTests(unittest.TestCase):
 
     def test_management_cannot_answer_it_for_the_owner(self):
         signoff = self.posted()['signoff']
-        result = self.app.invoke(self.ordubashy, 'signoffs_input_answer_delegated', {'scope': 'global', 'signoff_id': signoff['id'],
-            'proposal_revision': signoff['proposal_revision'], 'payload_hash': signoff['payload_hash'],
-            'expected_status_revision': signoff['status_revision'], 'selected_choices': ['done']}, {'idempotency_key': new_id()})
-        self.refused(result, 'forbidden')
+        for identity in (signoff['id'], signoff['id'][:8]):
+            result = self.app.invoke(self.ordubashy, 'signoffs_input_answer_delegated', {'scope': 'global', 'signoff_id': identity,
+                'proposal_revision': signoff['proposal_revision'], 'payload_hash': signoff['payload_hash'],
+                'expected_status_revision': signoff['status_revision'], 'selected_choices': ['done']}, {'idempotency_key': new_id()})
+            self.refused(result, 'forbidden')
         self.assertEqual(self.get(signoff)['state'], 'pending')
 
     def test_it_is_one_of_the_open_asks_on_its_task(self):
@@ -292,7 +295,7 @@ class AttentionQueueTests(unittest.TestCase):
         self.tabs = Tabs()
         ports = lambda **values: SignoffPorts(**{**values, 'tabs': self.tabs})
         with mock.patch.object(chats, 'SignoffPorts', ports):
-            self.runtime = chats.build_runtime(Path(directory.name))
+            self.runtime = chats.with_schedules(chats.build_runtime(Path(directory.name)))
         self.addCleanup(self.runtime.database.close)
 
     def test_the_queue_row_asks_for_a_browser_action_without_asking_the_browser(self):

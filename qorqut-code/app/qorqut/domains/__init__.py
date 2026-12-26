@@ -1,43 +1,44 @@
-"""Domain operations implemented against the shared application contracts."""
-
 from dataclasses import dataclass
-from .viewbox import AgentViewbox
-from .document_history import DocumentHistory
-from .file_links import FileLinks
-from .documents import DocumentOperations
-from .tasks import task_ports
+
+from qorqut.agents.roles import LEARNING_APPLIER_ROLE
+from qorqut.composition.catalog import install_contribution
+from qorqut.composition.locations import project_root, relative_to_operations
+from qorqut.extensions import NO_EXTENSIONS
+from qorqut.instance_paths import PROJECTS_DIRECTORY
+from qorqut.shared_context.service import INSTRUCT_ROLES
 from qorqut_context.integration.filing.source_operations import ContextSourceOperations
-from qorqut_context.integration.queue import ContextQueueOperations
 from qorqut_context.integration.questions import ContextQuestionOperations, QuestionStore
+from qorqut_context.integration.queue import ContextQueueOperations
 from qorqut_context.integration.reading import SharedContextReader, shared_context_contribution
 from qorqut_context.integration.usage import ContextUsageOperations
 from qorqut_operations.actions import ActionOperations
 from qorqut_operations.actions.writeback import ActionWriteback
+from qorqut_operations.application.plans import utc_clock
 from qorqut_operations.assets import AssetOperations
 from qorqut_operations.crm import CRMOperations
 from qorqut_operations.items import ItemResolver
 from qorqut_operations.projects.archive import ProjectArchive
 from qorqut_operations.projects.creation import ProjectCreationOperations
-from qorqut_operations.tags import TagOperations
-from qorqut_operations.tables import DataUploadOperations, TableOperations
-from qorqut_operations.tasks import TaskOperations
+from qorqut_operations.records.resources import RelatedResources
 from qorqut_operations.relationships import ContextReviews, RelationshipOperations
-from qorqut.composition.locations import project_root, relative_to_operations
-from qorqut.instance_paths import PROJECTS_DIRECTORY
-from qorqut.extensions import NO_EXTENSIONS
-from .items.compose import build_neutral_items
-from .items.resources import RelatedResources
-from qorqut_operations.application.plans import utc_clock
-from qorqut.composition.catalog import install_contribution
-from .project_creation.access import creator_actor
-from .costs import CostOperations
+from qorqut_operations.tables import DataUploadOperations, TableOperations
+from qorqut_operations.tags import TagOperations
+from qorqut_operations.tasks import TaskOperations
+
 from .agent_context import AgentContext
+from .costs import CostOperations
+from .document_history import DocumentHistory
+from .documents import DocumentOperations
+from .documents_health import DocumentsHealth
+from .file_links import FileLinks
+from .items.compose import build_neutral_items
 from .owner_actions import OwnerActions
-from .project_progress import ProjectProgress
+from .preferences import Preferences
 from .project_briefing import ProjectBriefing
+from .project_creation.access import creator_actor
+from .project_progress import ProjectProgress
 from .records_health import RecordsHealth
-from qorqut.agents.roles import LEARNING_APPLIER_ROLE
-from qorqut.shared_context.service import INSTRUCT_ROLES
+from .tasks import task_ports
 
 
 @dataclass(frozen=True)
@@ -58,86 +59,76 @@ class ProjectDomains:
     context_sources: ContextSourceOperations = None
     context_questions: ContextQuestionOperations = None
     shared_context: SharedContextReader = None
-    viewbox: AgentViewbox = None
     actions: ActionOperations = None
     tags: TagOperations = None
     queue: ContextQueueOperations = None
     crm: CRMOperations = None
     records_health: RecordsHealth = None
+    documents_health: DocumentsHealth = None
 
     def resolve_file_target(self, resource):
-        if resource.resource_type == "project_creation_directories":
-            return self.project_creation.creation.directory_target(resource)
-        return self.documents.store.resolve_file_target(resource)
+        owner = (self.project_creation.creation.directory_target if resource.resource_type == "project_creation_directories"
+                 else self.documents.store.resolve_file_target)
+        return owner(resource)
 
 
 def no_additional_asset_references(row, ctx, uow):
-    """The host has no source of ``used_by`` entries for an asset beyond the Operations documents that name it."""
     return []
 
 
 def register_project_domains(registry, application, paths, *, agent_resolver, queue, on_revision, catalog=None, clock=utc_clock,
-                              job_programs=None, filing=None, graph_edits=None, extensions=NO_EXTENSIONS):
-    """Register every domain. ``queue`` is the composed Context queue and ``on_revision`` the one Action revision
-    admission (``ContextComposition.on_revision``) that ``ActionOperations``, the surviving Action writer, settles through;
-    both are required."""
+                             job_programs=None, filing=None, graph_edits=None, extensions=NO_EXTENSIONS):
+    """Builds every domain and registers its operations; the catalog keeps the order they are registered in."""
     if queue is None:
         raise TypeError("The domains need the composed Context queue (ContextComposition.queue)")
-    tables = TableOperations(application.database, paths.operations, lambda project: project_root(paths, project), clock=clock, job_programs=job_programs)
-    activity = ActionWriteback(clock=clock)
+
+    def root(project):
+        return project_root(paths, project)
+
+    tables = TableOperations(application.database, paths.operations, root, clock=clock, job_programs=job_programs)
     documents = DocumentOperations(application.database, paths, clock=clock, job_programs=job_programs, filing=filing)
     assets = AssetOperations(documents.store, additional_references=no_additional_asset_references, clock=clock)
     data_uploads = DataUploadOperations(documents.store, clock=clock)
-    viewbox = AgentViewbox(application, clock=clock)
     ProjectProgress(clock=clock).register(registry)
     ProjectBriefing(application, clock=clock).register(registry)
     records_health = RecordsHealth(clock=clock).register(registry)
+    documents_health = DocumentsHealth(paths, clock=clock).register(registry)
+    Preferences(agent_resolver, paths).register(registry)
     tables.register(registry)
     context_sources = ContextSourceOperations(filing=documents.filing, clock=documents.clock, graph_edits=graph_edits,
                                               instruct_roles=INSTRUCT_ROLES).register(registry)
     context_questions = ContextQuestionOperations(application, lambda: QuestionStore(paths.context_questions),
                                                   learning_applier_role=LEARNING_APPLIER_ROLE).register(registry)
     ContextUsageOperations().register(registry)
-    # The one published Context read engine: registered directly over the instance's graph locations, with no
-    # per-project reads beside it. ``documents.shared_context`` is the reader the other host read consumers use.
     shared_context = SharedContextReader(paths.context, paths.context_runtime)
     install_contribution(registry, shared_context_contribution(shared_context))
-    DocumentHistory(documents).register(registry)
-    FileLinks(documents, paths).register(registry)
-    assets.register(registry)
-    data_uploads.register(registry)
+    for service in (DocumentHistory(documents), FileLinks(documents, paths), assets, data_uploads):
+        service.register(registry)
     neutral = build_neutral_items(application, documents=documents, clock=clock, extensions=extensions.item_kinds())
-    # The engine's operational records: the shared tag catalog, Tasks (over the neutral items and the host's ports),
-    # Actions and the Context input queue. Their handlers install here.
     tags = TagOperations(clock=clock)
     tasks = TaskOperations(application, neutral.items, task_ports(application, extensions.note_derivations()), clock=clock)
     actions = ActionOperations(application, tasks.note_references(), tasks=tasks, on_revision=on_revision, clock=clock)
-    for contribution in (tags.contribution(), tasks.contribution(), actions.contribution(), queue.contribution()):
-        install_contribution(registry, contribution)
-    # The Operations CRM Domain: composed over the Table service, Tasks and the neutral items. Tables dispatch CRM rows to
-    # it, so the binding is made here, before the catalog freezes; no discovery or fallback exists. Its storage is
-    # installed once by ``composition.schema``; the host keeps no CRM implementation of its own.
+    for part in (tags, tasks, actions, queue):
+        install_contribution(registry, part.contribution())
+    # Tables hand CRM rows to the CRM, so the two are bound before the catalog freezes.
     crm = CRMOperations(application, tables, tasks, neutral.items, clock=clock)
     tables.bind_crm(crm)
     crm.register(registry)
     OwnerActions(paths, clock=clock).register(registry)
     install_contribution(registry, neutral.relationships.contribution())
     archive = ProjectArchive(application)
-    archive.register(registry)
     project_creation = ProjectCreationOperations(
-        application,
-        operations_root=paths.operations,
-        staging_root=paths.runtime / "staging" / PROJECTS_DIRECTORY,
-        project_root=lambda row: project_root(paths, row),
-        relative_path=lambda path: relative_to_operations(paths, path),
-        projects_directory=PROJECTS_DIRECTORY,
-        creator_actor=creator_actor,
-    )
-    project_creation.register(registry)
-    CostOperations(clock=clock).register(registry)
+        application, operations_root=paths.operations, staging_root=paths.runtime / "staging" / PROJECTS_DIRECTORY,
+        project_root=root, relative_path=lambda path: relative_to_operations(paths, path),
+        projects_directory=PROJECTS_DIRECTORY, creator_actor=creator_actor)
     agent_context = AgentContext(application, agent_resolver, clock=clock)
-    agent_context.register(registry)
+    for service in (archive, project_creation, CostOperations(clock=clock), agent_context):
+        service.register(registry)
     if agent_resolver is not None:
         agent_resolver.startup_context = agent_context
     documents.register(registry, application, shared_context=shared_context)
-    return ProjectDomains(tasks, activity, documents, assets, tables, data_uploads, neutral.relationships, neutral.items, neutral.related, neutral.reviews, project_creation, agent_context, archive, context_sources=context_sources, context_questions=context_questions, shared_context=shared_context, viewbox=viewbox, actions=actions, tags=tags, queue=queue, crm=crm, records_health=records_health)
+    return ProjectDomains(
+        tasks, ActionWriteback(clock=clock), documents, assets, tables, data_uploads, neutral.relationships, neutral.items,
+        neutral.related, neutral.reviews, project_creation, agent_context, archive, context_sources=context_sources,
+        context_questions=context_questions, shared_context=shared_context, actions=actions, tags=tags, queue=queue, crm=crm,
+        records_health=records_health, documents_health=documents_health)

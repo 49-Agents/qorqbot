@@ -1,1 +1,1 @@
-Bounded snapshot, not an inventory: lists are capped and sorted by relevance. Read the named tools before acting; unavailable sections are not empty.
+Every open Task of the Project is listed unless not_shown says otherwise. Read a Task before acting on it; an unavailable section is not an empty one.

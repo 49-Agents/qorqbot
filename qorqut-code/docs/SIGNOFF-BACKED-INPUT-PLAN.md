@@ -19,11 +19,17 @@ Mutations check Signoff visibility and proposer/owner authority, plus the source
 authority. Linking an approval does not require permission to execute its prepared change.
 
 The new `signoff_source_links` table stores dependencies separately from Tasks and immutable Signoff proposals.
-Neither linking nor answering changes Task revisions or work status. Task reads return `work_status`, `input_needed`,
-`input_requests` and `input_version`; `status` projects `needs_input` while any linked Signoff is pending and not
-superseded. Answering, rejecting, cancelling or superseding the last pending request restores the work-status display.
-Agents must reassess what the response means for the work. Task list filters, Todo summaries, compact MCP reads and
-thread context use this projection. The independent Signoff clock prevents stale client reads from undoing a response.
+Linking never changes a Task's revision or work status. Real owner input on the card — a response (note, choice,
+answers, draft), a comment or a decision, but not an acknowledgement with nothing written — brings every Task the card
+is linked to back in the same transaction: a `waiting` Task becomes `open`, and an `open`, `working` or `waiting` Task
+gives up its snooze. It is one `tasks_update` write in the Task's own project, attributed to the owner, with the usual
+thread entry and event plus a line saying why. A blocked, needing-input, closed or archived Task is left exactly as it
+is, and a Task already open or working and not snoozed is not written at all. Task reads return `work_status`,
+`input_needed`, `input_requests` and `input_version`; `status` projects `needs_input` while any linked Signoff is
+pending and not superseded. Answering, rejecting, cancelling or superseding the last pending request restores the
+work-status display. Agents must reassess what the response means for the work. Task list filters, Todo summaries,
+compact MCP reads and thread context use this projection. The independent Signoff clock prevents stale client reads
+from undoing a response.
 
 Pending Signoffs have their own visible section above the chat history, using the existing response cards. This section
 does not depend on message pagination, progress-note expansion or Focus membership. Each Signoff's own read policy still
@@ -336,7 +342,7 @@ parent/child propagation: link each affected task deliberately.
 | UI state and rendering | `task-state.js`, `tasks.js`, `project-tasks.js`, `global-tasks.js`, `attention-board.js`, `agent-focus.js`, `conversation.js`, `signoffs.js`. Include list paint signatures and task-type status hiding. |
 | Refresh and cache dependencies | Host `service/changes.py`, `transport/http.py`, `transport/compatibility.py`, and the dashboard subscribers for task/Signoff refresh. Binding writes and cross-scope responses must invalidate the same derived input projection. |
 | Move to project | Operations `tasks/relocation.py` and host `domains/tasks/relocation.py`: extend preview tokens/dependency inventory and either carry the binding with checked scopes or report a precise blocker. |
-| Agent instructions | [`role-workflow.md`](../../qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/qorqut/agentic/assets/role-workflow.md), [`thread-replies.md`](../../qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/qorqut/agentic/assets/thread-replies.md), [`agents/skills/role/SKILL.md`](../../qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/qorqut/agents/skills/role/SKILL.md), and the owner-input/owner-focus default packages named below. |
+| Agent instructions | [`role-workflow.md`](../../qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/qorqut/agentic/assets/role-workflow.md), [`thread-replies.md`](../../qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/host/app/qorqut/agentic/assets/thread-replies.md), and the owner-input/owner-focus default packages named below. |
 | Operator/developer docs | Update this plan and [`SIGNOFF-INPUT-NOTIFICATIONS.md`](SIGNOFF-INPUT-NOTIFICATIONS.md), including its stale response-delivery description. |
 
 Host instruction sources have moved into

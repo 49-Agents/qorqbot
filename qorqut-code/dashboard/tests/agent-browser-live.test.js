@@ -155,6 +155,29 @@ test('Escape pressed twice quickly leaves the picture, so Tab is the dashboardâ€
   } finally { await browser.close(); }
 });
 
+test('a phone types through the Keyboard button: words it composes and corrects, Backspace and Enter reach the page', skip, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await live(browser);
+    await page.locator('[data-live-keyboard]').dispatchEvent('click');
+    const typing = () => page.evaluate(() => document.activeElement === document.querySelector('[data-live-typer]'));
+    assert.equal(await typing(), true, 'a text field has the focus, so the phone shows its keyboard');
+    // An Android keyboard names no keys: the word is composed in the field, then replaced by its correction.
+    const phone = await page.context().newCDPSession(page);
+    for (const text of ['t', 'te', 'teh']) await phone.send('Input.imeSetComposition', {text, selectionStart: text.length, selectionEnd: text.length});
+    await phone.send('Input.insertText', {text: 'the '});
+    await page.keyboard.press('Enter');
+    // Tapping another place on the page keeps the keyboard, and Backspace works there though nothing was typed yet.
+    const box = await page.locator('[data-live-screen]').boundingBox();
+    await page.mouse.click(box.x + 50, box.y + 50);
+    assert.equal(await typing(), true);
+    await page.keyboard.press('Backspace');
+    await settle(page);
+    const sent = (await events(page)).filter(item => item.type === 'text' || (item.type === 'key' && item.action === 'down')).map(item => item.text || item.key);
+    assert.deepEqual(sent, ['t', 'e', 'h', 'Backspace', 'Backspace', 'he ', '\r', 'Backspace']);
+  } finally { await browser.close(); }
+});
+
 test('the wheel is the dashboardâ€™s until the picture is live, and then only over the picture', skip, async () => {
   const browser = await chromium.launch({headless: true});
   try {
@@ -312,11 +335,19 @@ test('pointer moves alone wait for the answer, and a key behind them does not', 
     await settle(page);
     let sent = await inputs(page);
     assert.equal(sent.length, 1, 'only the first moves went out while their answer is awaited');
+    // Look again when half the pause that gathers moves is over. The key press itself starts this timer, so it does not depend on a fast computer.
+    await page.evaluate(() => document.addEventListener('keydown', () => setTimeout(() => {
+      window.keyLeft = window.sent.some(item => item.body.events?.some(input => input.type === 'key' && input.action === 'down'));
+    }, AGLIVE_SEND_MS / 2), {capture: true, once: true}));
     await page.keyboard.press('x');
     await settle(page);
     sent = await inputs(page);
+    assert.equal(await page.evaluate(() => window.keyLeft), true, 'the key does not wait for the pause that gathers moves');
     // The key goes at once, behind the one latest pointer position that was waiting.
-    assert.deepEqual(sent[1].events.map(item => [item.type, item.action, item.x ?? item.key, item.y ?? '']), [['mouse', 'move', 100, 100], ['key', 'down', 'x', '']]);
+    const listed = batches => batches.flatMap(batch => batch.events).map(item => [item.type, item.action, item.x ?? item.key, item.y ?? '']);
+    assert.deepEqual(listed(sent.slice(1, 2)).slice(0, 2), [['mouse', 'move', 100, 100], ['key', 'down', 'x', '']]);
+    // Its release follows it: in the same request when it came before that one left, otherwise in the next.
+    assert.deepEqual(listed(sent.slice(1)), [['mouse', 'move', 100, 100], ['key', 'down', 'x', ''], ['key', 'up', 'x', '']]);
     assert.deepEqual(sent.map(item => item.order), sent.map((_, index) => sent[0].order + index));
   } finally { await browser.close(); }
 });
@@ -338,9 +369,20 @@ test('switching tabs, a closed tab and a broken stream each leave exactly one st
     await page.locator('[data-live-reconnect]').click();
     await page.locator('[data-live-screen]').waitFor();
     assert.equal(await page.evaluate(() => window.sources.length), 3);
+    // A broken stream closes its view first and opens one new one by itself; if that breaks too, the owner is asked.
     await page.evaluate(() => window.sources[2].onerror());
+    assert.equal(await page.evaluate(() => window.sources[2].closed && window.sources.length === 3), true);
+    await page.getByText('Connection lost.').waitFor();
+    await page.waitForFunction(() => window.sources.length === 4);
+    await page.evaluate(() => window.sources[3].onerror());
     await page.getByText('The live view stopped.').waitFor();
-    assert.equal(await page.evaluate(() => window.sources[2].closed), true, 'the view does not reconnect by itself');
+    await page.waitForTimeout(1300);
+    assert.deepEqual(await page.evaluate(() => [window.sources.length, window.sources.every(source => source.closed)]), [4, true]);
+    // The network coming back opens one more, once.
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => window.sources.length === 5);
+    await page.evaluate(() => window.sources[4].onerror());
+    await page.getByText('The live view stopped.').waitFor();
     // Leaving the Browser tab closes whatever is open.
     await page.locator('[data-live-reconnect]').click();
     await page.locator('[data-live-screen]').waitFor();
@@ -380,11 +422,11 @@ async function launcher(browser, live) {
       throw Object.assign(new Error('This agent has no browser'), {code: live === 'stopped' ? 'browser_not_ready' : 'not_found'});
     };
   }, live);
-  for (const name of ['agent-viewbox.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
+  for (const name of ['feedback.js', 'agent-focus-surfaces.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
   await page.evaluate(() => {
     const pane = window.pane = {agentId: 'agent-1', workspaceScope: 'global', workspaceRole: 'global-worker'};
     _agpad = pane;
-    pane.focusSurfaces = agviewboxSurfacesMount(pane, document.querySelector('#row'));
+    pane.focusSurfaces = agfocusSurfacesMount(pane, document.querySelector('#row'));
     agbrowserDiscover(pane);
   });
   return page;
@@ -403,9 +445,10 @@ test('the Focus launcher opens Browser for an agent with a built-in browser and 
       assert.equal(await page.locator('[data-focus-surface="desktop"]').getAttribute('aria-disabled'), 'true', live);
     }
     const none = await launcher(browser, 'none');
-    await none.waitForFunction(() => document.querySelector('[data-focus-surface="browser"]').title.includes('no configured browser'));
+    await none.waitForFunction(() => document.querySelector('[data-focus-surface="browser"]').title === 'This agent has no browser yet.');
     await none.locator('[data-focus-surface="browser"]').click({force: true});
     assert.deepEqual(await none.evaluate(() => window.requested), []);
+    assert.equal(await none.locator('.agfocus-why').innerText(), 'This agent has no browser yet.');
   } finally { await browser.close(); }
 });
 
@@ -424,7 +467,7 @@ test('the feather left of Browser carries the Journal icon and returns to the no
       let record = true;
       pane.focusWorkspace = {isOpen: () => record, close: async () => { steps.push('record'); record = false; }};
       window.agpadSurfaceClose = async p => { steps.push('surface'); p.surface = null; };
-      window.focusText = {focus: p => steps.push(p === pane ? 'notes' : 'other')};
+      window.focusJournal = {focus: p => steps.push(p === pane ? 'notes' : 'other')};
     });
     await page.locator('[data-focus-notes]').click();
     await page.waitForFunction(() => steps.includes('notes'));

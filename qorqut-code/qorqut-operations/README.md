@@ -21,7 +21,7 @@ and the target identity/validation model), the source map and what the host stil
 | `application.engine` | `Application`: the one authenticated invocation path, prepared-plan validation and application |
 | `application.registry`, `.catalog`, `.review` | Operation metadata/handlers; trusted catalog composition; review-scope exceptions |
 | `application.plans`, `.batches` | `PlanBuilder`, `apply_records`, paging/revision helpers; the `operations_batch` discovery contract |
-| `application.ports`, `.delegation` | Typed injected ports (`SignoffStager`, `FileExecutor`, `DelegationProvider`) and the delegated-worker checks |
+| `application.ports` | Typed injected ports (`SignoffStager`, `FileExecutor`) |
 | `policy.rules`, `.resolver` | Mode precedence with contributed `PolicyRules`; principal-aware `PolicyResolver` over an `AgentAuthority` port |
 | `storage.assembly`, `.specs`, `.core_schema` | Trusted schema/hook assembly with a freeze boundary; the engine-owned tables and DDL |
 | `storage.database`, `.repositories` | Explicit SQLite units of work, scoped repositories, revision CAS, snapshots |
@@ -171,8 +171,8 @@ title, id, overview, status line, next step and comments, with Unicode case fold
 Every Task view names what its ids point at: `project_name`, `assignees`
 (`{id, kind, name}`) and `blockers` (`{id, title, status}`), beside the existing id
 lists. `tasks_get` accepts `include: ["actions", "signoffs"]` to return the first page of
-each as `tasks_associated_records` would, under that operation's own grant; a type the
-caller may not read or the host does not install is reported as `unavailable`.
+each, with the `total`, as `tasks_associated_records` would, under that operation's own grant; a
+type the caller may not read or the host does not install is reported as `unavailable`.
 
 ### Customers
 

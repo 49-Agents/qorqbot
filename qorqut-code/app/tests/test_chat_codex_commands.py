@@ -1,4 +1,4 @@
-"""Codex slash commands in Chat: ``/compact`` and ``/model <name> [effort]`` run through the driver, every other built-in command
+"""Codex slash commands in Chat: ``/model <name> [effort]`` runs through the driver, every other built-in command
 (a menu only a terminal shows) is refused before anything is recorded, and ordinary text goes to the thread as a message.
 
 The arbiter runs on a real in-memory database holding the native Chat tables, with a fake probe, session registry and adapter; nothing
@@ -72,24 +72,23 @@ def request(text, *, key="key-0001"):
 
 
 class CodexCommandFunctions(unittest.TestCase):
-    def test_compact_and_model_are_driver_commands(self):
-        self.assertEqual(commands.codex_command("/compact"), ("compact", {}))
-        self.assertEqual(commands.codex_command("  /COMPACT now"), ("compact", {}))
+    def test_only_model_is_a_driver_command(self):
         self.assertEqual(commands.codex_command("/model gpt-x"), ("model", {"model": "gpt-x", "effort": None}))
         self.assertEqual(commands.codex_command("/model gpt-x high"), ("model", {"model": "gpt-x", "effort": "high"}))
         self.assertEqual(commands.codex_command("/model low"), ("model", {"model": None, "effort": "low"}))
-        for text in ("/model", "/new", "hello /compact", "/tmp/foo", "/compactly", "//compact", ""):
+        for text in ("/compact", "  /COMPACT now", "/clear", "/model", "/new", "hello /compact", "/tmp/foo", "/compactly", "//compact", ""):
             self.assertIsNone(commands.codex_command(text), text)
 
     def test_every_other_built_in_is_unrunnable_and_text_is_not(self):
         names = [name for name, _, _ in commands.BUILT_IN["codex"]]
         self.assertIn("/compact", names)
+        self.assertIn("/clear", names)
         for name in names:
             for text in (name, name.upper(), f"  {name}"):
                 with self.subTest(text=text):
-                    self.assertEqual(commands.unrunnable("codex", text), None if name in ("/compact", "/exit") else name)
+                    self.assertEqual(commands.unrunnable("codex", text), None if name in ("/compact", "/clear", "/exit") else name)
         self.assertIsNone(commands.unrunnable("codex", "/model gpt-x"))
-        for text in ("/tmp/foo", "/clear", "//compact", "hello /compact", "/ compact", "/unknown"):
+        for text in ("/tmp/foo", "//compact", "hello /compact", "/ compact", "/unknown"):
             self.assertIsNone(commands.unrunnable("codex", text), text)
 
     def test_claude_menu_commands_stay_unrunnable(self):
@@ -97,6 +96,7 @@ class CodexCommandFunctions(unittest.TestCase):
         self.assertEqual(commands.unrunnable("claude", "/model"), "/model")
         self.assertIsNone(commands.unrunnable("claude", "/model sonnet"))
         self.assertIsNone(commands.unrunnable("claude", "/compact"))
+        self.assertIsNone(commands.unrunnable("claude", "/clear"))
 
 
 class ChatCodexCommandTest(unittest.TestCase):
@@ -112,9 +112,7 @@ class ChatCodexCommandTest(unittest.TestCase):
         self.runtime = SimpleNamespace(database=self.db, paths=None, application=SimpleNamespace(ensure_writes_open=lambda uow: None))
         self.probe, self.registry, self.adapter = Probe(), Registry(), Adapter()
         self.arbiter = InputArbiter(self.runtime, self.probe, self.registry, self.adapter)
-        self.forwarded = mock.Mock()
         for patcher in (mock.patch.object(InputArbiter, "_profile", lambda arbiter, agent_id: PROFILE),
-                        mock.patch.object(arbiter_module, "forward_owner_message", self.forwarded),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER)):
@@ -131,10 +129,9 @@ class ChatCodexCommandTest(unittest.TestCase):
                 result = self.arbiter.submit(request(text, key=f"key-{index:04d}"))
                 self.assertEqual((result.state, result.reason, result.input_id), (RESULT_REJECTED, MANAGED_COMMAND, None))
         self.assertEqual((self.db.count("native_inputs"), self.adapter.typed), (0, []))
-        self.forwarded.assert_not_called()
 
-    def test_the_driver_commands_and_ordinary_text_are_admitted_and_delivered(self):
-        texts = ["/compact", "/model gpt-x high", "/tmp/foo", "/compact:more", "/clear", "/unknown", "//compact", "hello /compact", "/exit"]
+    def test_the_model_command_and_ordinary_text_are_admitted_and_delivered(self):
+        texts = ["/model gpt-x high", "/tmp/foo", "/compact:more", "/unknown", "//compact", "hello /compact", "/exit"]
         for index, text in enumerate(texts):
             with self.subTest(text=text):
                 result = self.arbiter.submit(request(text, key=f"text-{index:04d}"))

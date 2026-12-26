@@ -9,7 +9,8 @@ from unittest import mock
 import unittest
 from unittest import mock
 
-from qorqut_operations.background import BackgroundAuthority, ProgramRegistry
+import no_real_clients  # noqa: F401 - before every product import
+from qorqut_operations.background import BackgroundAuthority, ProgramPending, ProgramRegistry
 from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, new_id, plain
 from qorqut_operations.storage.repositories import decode_row
 
@@ -41,7 +42,7 @@ class HeldPolicy(Policy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if descriptor.name in EXTENSION_DOWNLOADS:
-            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "global-worker"
+            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "session"
             mode = resolve_operation_policy(descriptor.name, {}, {}, self.runtime.application.registry, role_id=role,
                                             scope="global").mode
             return PolicyDecision(mode, "test", {"global_capability": descriptor.global_capability})
@@ -136,7 +137,7 @@ class PolicyTest(ToolsCase):
                                                       scope="global").mode, "signoff")
             self.assertEqual(resolve_operation_policy(name, {}, {name: "deny"}, rules, role_id="ordubashy",
                                                       scope="global").mode, "deny")
-            for role in ("global-worker", "learning-applier", "project-worker"):
+            for role in ("session", "learning-applier", "project-worker"):
                 self.assertEqual(resolve_operation_policy(name, {name: "allow"}, {}, rules, role_id=role,
                                                           scope="global").mode, "deny", role)
 
@@ -157,7 +158,7 @@ class ExtensionToolsTableTest(ToolsCase):
         rules = self.rt.application.registry
         register_step_three(rules, self.found)
         for name, modes in self.TABLE.items():
-            for role, mode in zip(("ordubashy", "learning-applier", "global-worker"), modes):
+            for role, mode in zip(("ordubashy", "learning-applier", "session"), modes):
                 for overrides in ({}, {name: "allow"}):
                     with self.subTest(name=name, role=role, overrides=overrides):
                         self.assertEqual(resolve_operation_policy(name, {}, overrides, rules, role_id=role,
@@ -330,6 +331,17 @@ class InstallTest(ToolsCase):
                                                                           .read_text())["extensions"][0], "platforms": ["mac"]}]})
         self.assertEqual(plain(self.ask(tools.INSTALL_TOOL).error)["message"], "It runs only on mac, not on linux.")
 
+    def test_two_approved_together_are_both_carried_out_one_after_the_other(self):
+        row = self.held(tools.INSTALL_TOOL)
+        first = change._new_change(change.REMOVE, "other", None, None, None, None, None)
+        change._write(self.paths, first, self.restart, "remove extension other", lambda: None)
+        job = self.approve(row)
+        self.assertIsInstance(self.run_job(job), ProgramPending)
+        self.assertEqual((change.pending(self.paths)["id"], self.notes(row["id"])), ("other", []))
+        self.next_start()
+        self.assertTrue(self.run_job(job).data["staged"])
+        self.assertEqual(change.pending(self.paths)["id"], "network")
+
     def test_another_change_waiting_is_refused(self):
         self.held(tools.INSTALL_TOOL)
         self.assertTrue(self.stage().staged)
@@ -390,7 +402,7 @@ class RemoveTest(ToolsCase):
         # replaced it, which is no outcome of its own.
         ordubashy = self.rt.coordinator.principal_id
         self.assertEqual(self.delivered(ordubashy, row["id"]), [])
-        self.assertEqual(self.delivered(ordubashy, new["id"])[-2:], ["action_outcome", "note_added"])
+        self.assertEqual(self.delivered(ordubashy, new["id"])[-1:], ["note_added"])
         self.assertEqual(self.signoff(row["id"])["state"], "conflicted")
 
     def test_the_owner_can_choose_nothing_else(self):
@@ -733,7 +745,8 @@ class NothingNewTest(ToolsCase):
         found = self.registry()
         self.assertEqual((found.list(), found.in_use()), ([], False))
         self.assertEqual(self.resolver_check(found), (set(), set()))
-        self.assertEqual(connectors._contract_items(NS(extension_registry=found, database=self.rt.database)), ([], set()))
+        # The card entries alone, as a list.
+        self.assertEqual(connectors._contract_items(NS(extension_registry=found, database=self.rt.database)), [])
 
     def test_one_index_entry_gives_all_five_their_policy(self):
         from qorqut.extension_operations import MANAGING
@@ -742,7 +755,7 @@ class NothingNewTest(ToolsCase):
         self.assertEqual(self.resolver_check(found), (set(MANAGING), set(MANAGING)))
         [entry] = found.list()
         self.assertEqual((entry.id, entry.status), ("network", "not_installed"))
-        items, _ = connectors._contract_items(NS(extension_registry=found, database=self.rt.database, extension_tools=self.tools))
+        items = connectors._contract_items(NS(extension_registry=found, database=self.rt.database, extension_tools=self.tools))
         self.assertEqual([(item["id"], item["status"]) for item in items], [("network", "not_installed")])
 
 

@@ -1,124 +1,109 @@
-"""Canonical runtime prose and pure hook policy; also usable as an isolated hook helper.
-
-The host supplies a catalog reader or a prepared snapshot. There is deliberately
-no runtime fallback to packaged defaults and no service, process or credential IO.
-This module uses only the standard library so trusted preparation can copy it
-beside an isolated native-client hook without importing the application.
-"""
-
+# Installations copy this file alone and run it there: standard library only, and nothing of this package.
 import errno
 import json
 import os
-from pathlib import Path
 import re
 import stat
+from pathlib import Path
 
 PACKAGE = "runtime-instructions"
 SNAPSHOT = ".qorqut/runtime-instructions.json"
 HELPER = ".qorqut/agentic-instructions.py"
 MAX_BYTES = 512 * 1024
-TOKEN = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
-
-ALWAYS_SKILLS = (
-    "qorqut-role-chat-references",
-    "qorqut-role-owner-input", "qorqut-role-action-recording",
-    "qorqut-plugin-email-management", "qorqut-role-project-tables",
-    "qorqut-qorqbot-guide",
-)
-# Loaded with the always-loaded skills while the owner is new (the FIRST CONVERSATION and FIRST MESSAGE lines).
-FIRST_CONVERSATION_SKILLS = ("qorqut-role-get-set-up",)
+ALWAYS_SKILLS = ("qorqut-role-chat-references", "qorqut-role-owner-input", "qorqut-role-action-recording")
+FIRST_CONVERSATION_SKILLS = ("qorqut-role-get-set-up",)  # loaded as well while the owner is new
 SKILL_ROOTS = {"codex": ".agents/skills", "claude-code": ".claude/skills"}
+# Limits in characters, the interval in seconds.
 SKILL_BUDGET = 120000
-# The ordered startup message combines the two previously separate deliveries.
-# The mandatory part follows qorqut.agents.context.MAX_CONTEXT_CHARACTERS.
 BOOTSTRAP_BUDGET = 160000 + SKILL_BUDGET
 ACTIVITY_INTERVAL = 900
+EXTENSION_REST_FILE = ".qorqut/extension-notes-{point}.md"
+DISCOVERY_LINE_LIMIT = 220
+_DISCOVERY_LIMIT = 6000
+_PHRASE_LIMIT = 160
+# Lookups that the base instructions tell every agent to make first; no skill gates them. The host's activity hook reads
+# this name too, and accepts only a frozenset.
+SKILL_GATE_UNGATED = frozenset({"context_find", "context_object", "context_expand", "context_home", "personal_get"})
+SKILL_GATE_REFUSAL = ("Not run. `{{TOOL}}` is covered by the skill {{NAME}}, which you have not read in this "
+                      "conversation. Read it in full now with the Skill tool, by that name, then make this call again.")
+SKILL_GATE_REFUSAL_SEVERAL = ("Not run. `{{TOOL}}` is covered by the skills {{NAMES}}, which you have not read in this "
+                              "conversation. Read each of them in full now with the Skill tool, by those names, then "
+                              "make this call again.")
+_TOKEN = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+
+
+def _fill(template, values):
+    # In one pass, so that a token inside a value stays text.
+    return _TOKEN.sub(lambda token: values[token[1]], template)
+
+
+def _is_message(key, item):
+    return (re.fullmatch("[a-z][a-z0-9-]*", key) and isinstance(item, dict) and isinstance(item.get("body"), str)
+            and item["body"].strip() and isinstance(item.get("parameters"), list)
+            and item["parameters"] == sorted(set(_TOKEN.findall(item["body"]))))
 
 
 class Instructions:
     def __init__(self, document):
-        if (not isinstance(document, dict) or document.get("format") != 1
-                or document.get("package") != PACKAGE or not isinstance(document.get("messages"), dict)):
+        if not (isinstance(document, dict) and document.get("format") == 1 and document.get("package") == PACKAGE
+                and isinstance(document.get("messages"), dict)):
             raise ValueError("Invalid runtime instruction snapshot")
-        self.document = document
         for key, item in document["messages"].items():
-            if (not re.fullmatch(r"[a-z][a-z0-9-]*", key) or not isinstance(item, dict)
-                    or not isinstance(item.get("body"), str) or not item["body"].strip()
-                    or not isinstance(item.get("parameters"), list)
-                    or sorted(set(TOKEN.findall(item["body"]))) != item["parameters"]):
+            if not _is_message(key, item):
                 raise ValueError("Invalid runtime instruction: " + key)
+        self.document = document
 
     def render(self, key, **values):
-        item = self.document["messages"][key]
-        if set(values) != set(item["parameters"]) or any(not isinstance(v, str) for v in values.values()):
+        message = self.document["messages"][key]
+        if set(values) != set(message["parameters"]) or not all(isinstance(value, str) for value in values.values()):
             raise ValueError("Runtime instruction arguments do not match: " + key)
-        # Substitute once: values are data, never a second template or executable code.
-        return TOKEN.sub(lambda match: values[match.group(1)], item["body"])
+        return _fill(message["body"], values)
 
     def bytes(self):
         return (json.dumps(self.document, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
 def from_catalog(read):
-    """Read one consistent catalog snapshot; the host owns the read transaction."""
+    """``read`` gives the text of a file of the instruction package, all from one state of the catalog."""
     index = json.loads(read("index.json"))
     if index.get("format") != 1 or not isinstance(index.get("entries"), list):
         raise ValueError("Invalid runtime instruction index")
     messages = {}
     for entry in index["entries"]:
-        key, path = entry["id"], entry["path"]
-        if key in messages or path != "messages/" + key + ".md":
+        key = entry["id"]
+        if key in messages or entry["path"] != f"messages/{key}.md":
             raise ValueError("Invalid runtime instruction path or duplicate ID")
-        messages[key] = {"body": read(path), "parameters": entry["parameters"]}
+        messages[key] = {"body": read(entry["path"]), "parameters": entry["parameters"]}
     return Instructions({"format": 1, "package": PACKAGE, "messages": messages})
 
 
 def _is_link(info):
-    """Whether a stat result describes a link rather than the file it points at.
-
-    Windows has directory junctions beside symbolic links, and its stat calls both reparse points; where the field or
-    the flag does not exist the result reads no more than ``S_ISLNK``."""
+    # A Windows junction is a reparse point that S_ISLNK does not report.
     return bool(stat.S_ISLNK(info.st_mode)
                 or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def _links_elsewhere(path):
-    """Whether a path is a link; a path that is not there is not one."""
+def _is_link_path(path):
     try:
         return _is_link(os.lstat(path))
     except OSError:
         return False
 
 
-def _open_without_a_final_link(path):
-    """Open a regular file whose final name is never a link, with what each system's standard library offers.
-
-    The systems that have the flag refuse the link inside the open itself. Every system also reads the name before the
-    open and then requires the opened file to be the very file it read, so a link at the name, and a file swapped in
-    between the two reads, are refused too. A refusal is the error the flag itself raises, so callers see no new
-    error type."""
-    before = os.lstat(path)
-    if _is_link(before):
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-    try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
 def from_prepared(registration_path):
-    """Read the prepared, bounded local copy even while the service is unavailable."""
+    """Reads the snapshot beside the registration file, and never through a link."""
     path = Path(registration_path).parent / Path(SNAPSHOT).name
-    if any(_links_elsewhere(parent) for parent in path.parents):
+    if any(map(_is_link_path, path.parents)):
         raise ValueError("Runtime instruction directory cannot be a symlink")
-    descriptor = _open_without_a_final_link(path)
-    with os.fdopen(descriptor, "rb") as stream:
+    named = os.lstat(path)
+    linked = OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    if _is_link(named):
+        raise linked
+    # Not every system can refuse a link here, so the opened file must also be the one that had the name before.
+    with open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
         info = os.fstat(stream.fileno())
+        if not os.path.samestat(info, named):
+            raise linked
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
             raise ValueError("Invalid runtime instruction snapshot file")
         data = stream.read(MAX_BYTES + 1)
@@ -128,14 +113,13 @@ def from_prepared(registration_path):
 
 
 def bootstrap_failure(instructions, *, code, message, pending, denial, temporary):
-    """Choose recovery behavior without altering identity or permission decisions."""
     if pending:
         return instructions.render("startup-pending")
-    key = "startup-denied" if denial else "startup-unavailable" if temporary else "startup-repair"
-    values = {"CODE": code}
-    if key != "startup-unavailable":
-        values["MESSAGE"] = message
-    return instructions.render(key, **values) + instructions.render("startup-fault")
+    if temporary and not denial:
+        text = instructions.render("startup-unavailable", CODE=code)
+    else:
+        text = instructions.render("startup-denied" if denial else "startup-repair", CODE=code, MESSAGE=message)
+    return text + instructions.render("startup-fault")
 
 
 def activity_reminder_due(*, checkpoint_enabled, event, state, now, reminder_at, work_at):
@@ -147,75 +131,49 @@ def completion_wrapper(instructions, correction):
     return instructions.render("completion-wrapper") + correction
 
 
-# Where the texts of extensions that do not fit the room at a point are written in the agent's workspace, one file per
-# point, as the start context that does not fit is written to ``.qorqut/startup-context.md``.
-EXTENSION_REST_FILE = ".qorqut/extension-notes-{point}.md"
-
-
 def extension_notes(instructions, own, notes, limit, rest_file, *, separator="\n\n", spilled=()):
-    """Qorqbot's own text at a point followed by the texts of extensions, as ``(text, rest, count)``.
+    """``own`` and the ``(extension, text)`` pairs that fit: ``(text, content for rest_file or None, notes shown)``.
 
-    ``notes`` are ``(extension name, text)`` pairs in delivery order; each is framed by ``extension-hook-text``. With no
-    notes, or when they all fit ``limit`` after ``own``, ``own`` is returned as it is with the framed notes after it. Otherwise
-    notes are shown in order while they and the ``extension-hook-rest`` sentence fit; that one and every later one go to
-    ``rest`` (the content for ``rest_file``), and the text ends with the sentence that points to the file. The sentence is
-    always delivered: when it does not fit after ``own`` even with no note shown, ``own`` is cut as far as it needs. No
-    extension text is cut. ``count`` is how many notes are shown. ``spilled`` are notes that go to ``rest`` whatever the
-    room, after those of ``notes`` that did not fit; with any, the pointing sentence is delivered."""
-    framed = [instructions.render("extension-hook-text", NAME=name, TEXT=text) for name, text in notes]
-    forced = [instructions.render("extension-hook-text", NAME=name, TEXT=text) for name, text in spilled]
-    whole = separator.join(filter(None, (own, *framed)))
+    ``spilled`` pairs always go to the rest. With a rest the text ends with a pointer to the file, for which ``own`` is
+    cut if it must be; a note never is."""
+    framed, forced = ([instructions.render("extension-hook-text", NAME=name, TEXT=text) for name, text in pairs]
+                      for pairs in (notes, spilled))
+
+    def join(*texts):
+        return separator.join(filter(None, texts))
+
+    whole = join(own, *framed)
     if not forced and (not framed or len(whole) <= limit):
         return whole, None, len(framed)
     pointer = instructions.render("extension-hook-rest", FILE=rest_file)
-    shown = []
-    for text in framed:
-        if len(separator.join(filter(None, (own, *shown, text, pointer)))) > limit:
-            break
-        shown.append(text)
-    if not shown and own and len(own) + len(separator) + len(pointer) > limit:
-        own = own[:max(limit - len(separator) - len(pointer), 0)]
-    return (separator.join(filter(None, (own, *shown, pointer))), separator.join(framed[len(shown):] + forced),
-            len(shown))
-
-
-DISCOVERY_SKIPPED = ("role",)  # /role is the first message of every conversation: it is loaded, not discovered.
-DISCOVERY_LINE_LIMIT = 220
-DISCOVERY_SECTION_LIMIT = 6000
-DISCOVERY_PHRASE_LIMIT = 160  # A skill's own phrase is under 120; a description's first sentence is cut to this.
+    count = 0
+    while count < len(framed) and len(join(own, *framed[:count + 1], pointer)) <= limit:
+        count += 1
+    if own and not count:
+        room = limit - len(separator) - len(pointer)
+        own = own if len(own) <= room else own[:max(room, 0)]
+    return join(own, *framed[:count], pointer), separator.join(framed[count:] + forced), count
 
 
 def skill_front_matter(text):
-    """The `name`, `description` and `read_for` values of a SKILL.md, read without a YAML library.
-
-    Plain, quoted and folded (``>``) or literal (``|``) one-key values are understood; anything else is ignored.
-    """
+    """``name``, ``description`` and ``read_for`` of a SKILL.md, for plain, quoted, folded and literal values."""
     lines = text.replace("\r\n", "\n").split("\n")
-    if not lines or lines[0].strip() != "---":
+    marks = [at for at, line in enumerate(lines) if line.strip() == "---"]
+    if marks[:1] != [0] or len(marks) < 2:
         return {}
-    block = []
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
-        block.append(line)
-    else:
-        return {}
-    found, index = {}, 0
-    while index < len(block):
-        match = re.match(r"([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", block[index])
-        index += 1
-        if not match:
+    found, block = {}, None
+    for line in lines[1:marks[1]]:
+        if block and (not line.strip() or line[0] in " \t"):
+            found[block] = f"{found[block]} {line.strip()}".strip()
             continue
-        key, value = match.group(1), match.group(2).strip()
-        if value[:1] in ">|":
-            parts = []
-            while index < len(block) and (not block[index].strip() or block[index][:1] in " \t"):
-                parts.append(block[index].strip())
-                index += 1
-            value = " ".join(part for part in parts if part)
-        elif value[:1] in "\"'" and value[-1:] == value[:1] and len(value) > 1:
-            value = value[1:-1]
-        found[key] = value
+        block = None
+        if match := re.match(r"([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line):
+            key, value = match[1], match[2].strip()
+            if not value or value[0] in ">|":
+                block, value = key, ""
+            elif value[0] in "\"'" and value[-1] == value[0] and len(value) > 1:
+                value = value[1:-1]
+            found[key] = value
     return {key: found[key] for key in ("name", "description", "read_for") if found.get(key)}
 
 
@@ -223,145 +181,144 @@ def _shorten(text, limit):
     text = " ".join(text.split())
     if len(text) <= limit:
         return text
-    cut = text[:max(limit - 1, 1)].rsplit(" ", 1)[0] or text[:max(limit - 1, 1)]
-    return cut.rstrip(" ,;:.-") + "…"
+    cut = text[:max(limit - 1, 1)]
+    return (cut.rsplit(" ", 1)[0] or cut).rstrip(" ,;:.-") + "…"
 
 
 def _first_sentence(text):
-    text = " ".join(text.split())
-    match = re.search(r"[.!?](?:\s|$)", text)
-    return text[:match.start()] if match else text
+    return re.split(r"[.!?](?:\s|$)", " ".join(text.split()), maxsplit=1)[0]
+
+
+def _through_link(path):
+    return path.is_symlink() or any(parent.is_symlink() for parent in path.parents)
 
 
 def installed_skills(workspace, runtime):
-    """``[(name, front matter)]`` for every skill folder installed for this agent, by name; unreadable ones are kept
-    with an empty front matter so that no installed skill goes unlisted."""
+    """``[(name, front matter)]`` by name; the front matter of a skill that cannot be read is empty."""
     root = Path(workspace) / SKILL_ROOTS[runtime]
     try:
-        if root.is_symlink() or any(parent.is_symlink() for parent in root.parents) or not root.is_dir():
+        if _through_link(root) or not root.is_dir():
             return []
-        children = sorted(child for child in root.iterdir() if child.is_dir() and not child.is_symlink())
+        folders = sorted(child for child in root.iterdir() if child.is_dir() and not child.is_symlink())
     except OSError:
         return []
     found = []
-    for child in children:
-        path = child / "SKILL.md"
+    for folder in folders:
+        path = folder / "SKILL.md"
         try:
             if path.is_symlink() or not path.is_file():
                 continue
             front = skill_front_matter(path.read_text(encoding="utf-8")[:20000])
         except (OSError, UnicodeError):
             front = {}
-        found.append((child.name, front))
+        found.append((folder.name, front))
     return found
 
 
+def unloaded_skills(skills, loaded=()):
+    return [(name, front) for name, front in skills if name not in set(loaded)]
+
+
 def discovery_entries(workspace, runtime, loaded=()):
-    """The installed skills the "Skills to read first" section lists: all but ``role`` and those loaded in full."""
-    skipped = set(DISCOVERY_SKIPPED) | set(loaded)
-    return [(name, front) for name, front in installed_skills(workspace, runtime) if name not in skipped]
+    return unloaded_skills(installed_skills(workspace, runtime), loaded)
+
+
+def render_discovery(instructions, entries):
+    if not entries:
+        return ""
+    header = instructions.render("skill-discovery-header")
+
+    def line(name, front, room):
+        work = front.get("read_for") or _first_sentence(front.get("description", "")) or "Work this skill covers"
+        for _ in range(200):
+            text = instructions.render("skill-discovery-line", WORK=_shorten(work, room), NAME=name)
+            over = len(text) - DISCOVERY_LINE_LIMIT
+            if over <= 0 or room <= 8:
+                break
+            room = max(room - over, 8)
+        return text
+
+    room = _PHRASE_LIMIT
+    while True:
+        section = "\n".join([header, *(line(name, front, room) for name, front in entries)])
+        if len(section) <= _DISCOVERY_LIMIT or room <= 8:
+            return section
+        room = int(room * 0.75)
 
 
 def render_skill_discovery(instructions, workspace, runtime, loaded=()):
-    """The "for this kind of work, read this skill first" section: one line for each installed skill that is not loaded in full.
-
-    ``loaded`` names the skills this start already carries in full. The ``role`` skill is never listed. A skill
-    brings its own short phrase as `read_for` in its front matter; without one its line is built from the first
-    sentence of its description. Returns "" when nothing is left to list.
-    """
-    entries = discovery_entries(workspace, runtime, loaded)
-    if not entries:
-        return ""
-    suffix = runtime  # Claude Code reads a skill by name; Codex opens the file, so its lines carry the path.
-    header = instructions.render("skill-discovery-header-" + suffix)
-
-    def build(phrase_limit):
-        lines = []
-        for name, front in entries:
-            path = f"{SKILL_ROOTS[runtime]}/{name}/SKILL.md"
-            work = front.get("read_for") or _first_sentence(front.get("description", "")) or "Work this skill covers"
-            room = phrase_limit
-            for _ in range(200):
-                where = {"PATH": path} if runtime == "codex" else {}
-                line = instructions.render("skill-discovery-line-" + suffix, WORK=_shorten(work, room),
-                                           NAME=name, **where)
-                over = len(line) - DISCOVERY_LINE_LIMIT
-                if over <= 0 or room <= 8:
-                    break
-                room = max(room - over, 8)  # Only this line gets shorter.
-            lines.append(line)
-        return header + "\n" + "\n".join(lines)
-
-    phrase_limit = DISCOVERY_PHRASE_LIMIT
-    section = build(phrase_limit)
-    while len(section) > DISCOVERY_SECTION_LIMIT and phrase_limit > 8:
-        phrase_limit = int(phrase_limit * 0.75)
-        section = build(phrase_limit)
-    return section
+    return render_discovery(instructions, discovery_entries(workspace, runtime, loaded))
 
 
-def render_skills(instructions, workspace, runtime, limit=SKILL_BUDGET, extra=()):
-    root = Path(workspace) / SKILL_ROOTS[runtime]
-    header = instructions.render("skills-header")
-    parts, notes, size = [header], [], len(header)
-    names = (*ALWAYS_SKILLS, *extra)
+def skills_text(instructions, names, read, path_of, limit):
+    """The full texts of the skills ``names`` within ``limit`` characters, with a note for each that is left out."""
+    parts, notes = [instructions.render("skills-header")], []
+    size = len(parts[0])
     for name in names:
-        path = root / name / "SKILL.md"
         try:
-            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
-                raise OSError("symlink")
-            text = path.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
+            text = read(name)
+        except (OSError, UnicodeError, KeyError):
             notes.append(f"- {name}: not available in this workspace; skipped.")
             continue
-        block = f'<skill name="{name}" path="{path}">\n{text}\n</skill>'
-        if size + len(block) + 2 > limit - 250 * len(names):
-            notes.append(instructions.render("skills-omitted", NAME=name, PATH=str(path)))
-            continue
-        parts.append(block)
-        size += len(block) + 2
+        block = f'<skill name="{name}" path="{path_of(name)}">\n{text}\n</skill>'
+        if size + len(block) + 2 > limit - 250 * len(names):  # room for the notes
+            notes.append(instructions.render("skills-omitted", NAME=name, PATH=path_of(name)))
+        else:
+            parts.append(block)
+            size += len(block) + 2
     if notes:
-        parts.append("Skill notes:\n" + "\n".join(notes))
+        parts.append("\n".join(["Skill notes:", *notes]))
     return "\n\n".join(parts)
 
 
-# The skill-read gate (Claude Code). A tool a listed skill's `read_for` names in backticks is refused until that skill
-# has been read in this conversation. `name_*` covers every tool whose name starts with `name_`; any other token is an
-# exact tool name. A skill without a backticked tool in its `read_for` (or without a `read_for`) is not gated.
-SKILL_GATE_TOKEN = re.compile(r"`([A-Za-z0-9][A-Za-z0-9_]*\*?)`")
-SKILL_GATE_REFUSAL = ("Not run. `{{TOOL}}` is covered by the skill {{NAME}}, which you have not read in this "
-                      "conversation. Read it in full now with the Skill tool, by that name, then make this call again.")
-SKILL_GATE_REFUSAL_SEVERAL = ("Not run. `{{TOOL}}` is covered by the skills {{NAMES}}, which you have not read in this "
-                              "conversation. Read each of them in full now with the Skill tool, by those names, then "
-                              "make this call again.")
+def render_skills(instructions, workspace, runtime, limit=SKILL_BUDGET, extra=(), names=None):
+    def path_of(name):
+        return Path(workspace) / SKILL_ROOTS[runtime] / name / "SKILL.md"
+
+    def read(name):
+        path = path_of(name)
+        if _through_link(path):
+            raise OSError("symlink")
+        return path.read_text(encoding="utf-8").strip()
+
+    return skills_text(instructions, (*ALWAYS_SKILLS, *extra) if names is None else names, read,
+                       lambda name: str(path_of(name)), limit)
+
+
+def render_skills_from_files(instructions, files, limit=SKILL_BUDGET):
+    """``files`` maps paths in the workspace to bytes that are not written yet."""
+    def path_of(name, runtime="claude-code"):
+        return f"{SKILL_ROOTS[runtime]}/{name}/SKILL.md"
+
+    return skills_text(instructions, ALWAYS_SKILLS, lambda name: bytes(files[path_of(name)]).decode("utf-8").strip(),
+                       lambda name: f"{path_of(name)} (Claude Code) or {path_of(name, 'codex')} (Codex)", limit)
 
 
 def skill_gate_tools(read_for):
-    """The tool names and ``prefix_*`` patterns a `read_for` value names in backticks, in order."""
-    return tuple(dict.fromkeys(SKILL_GATE_TOKEN.findall(read_for or "")))
+    """The tool names and ``prefix_*`` patterns that stand in backticks."""
+    return tuple(dict.fromkeys(re.findall(r"`([A-Za-z0-9][A-Za-z0-9_]*\*?)`", read_for or "")))
 
 
 def skill_gate_map(workspace, runtime, loaded=()):
-    """``[(pattern, skill)]`` for every skill the discovery section lists for this agent; the same skills, by the same
-    rule, so the gate and the section cannot name different skills."""
     return [(pattern, name) for name, front in discovery_entries(workspace, runtime, loaded)
             for pattern in skill_gate_tools(front.get("read_for"))]
 
 
 def skill_gate_covers(pattern, tool):
+    if tool in SKILL_GATE_UNGATED:
+        return False
     return tool.startswith(pattern[:-1]) if pattern.endswith("_*") else tool == pattern
 
 
 def skill_gate_refusal(instructions, tool, names):
-    """The refusal for one tool and the unread skills that cover it. A snapshot without these messages uses the same
-    wording built in."""
-    names = list(names)
-    several = len(names) > 1
-    key = "skill-gate-refusal-several" if several else "skill-gate-refusal"
-    joined = ", ".join(names[:-1]) + " and " + names[-1] if several else names[0]
-    values = {"TOOL": tool, **({"NAMES": joined} if several else {"NAME": joined})}
+    *others, last = names
+    if others:
+        key, template = "skill-gate-refusal-several", SKILL_GATE_REFUSAL_SEVERAL
+        values = {"TOOL": tool, "NAMES": ", ".join(others) + " and " + last}
+    else:
+        key, template = "skill-gate-refusal", SKILL_GATE_REFUSAL
+        values = {"TOOL": tool, "NAME": last}
     try:
         return instructions.render(key, **values)
-    except (AttributeError, KeyError, ValueError):
-        template = SKILL_GATE_REFUSAL_SEVERAL if several else SKILL_GATE_REFUSAL
-        return TOKEN.sub(lambda match: values[match.group(1)], template)
+    except (AttributeError, KeyError, ValueError):  # a snapshot from before these messages
+        return _fill(template, values)

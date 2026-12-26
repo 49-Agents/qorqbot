@@ -4,7 +4,8 @@ This page covers today's `plugin.yaml` packages. How a whole extension is to loo
 [EXTENSION-CONTRACT.md](../EXTENSION-CONTRACT.md).
 
 Copy [basic](../../app/templates/plugins/basic) into a task worktree. (The creative-channel scaffold belongs to
-the optional content extension and is shipped there as `templates/creative-channel`.)
+the content extension and is shipped there as `templates/creative-channel`. This build does not include the content
+extension, so the creative-channel parts of this page cannot be used with it.)
 It is a native Qorqut plugin, not a Codex plugin manifest; there is no scaffolding
 CLI. Rename IDs and skill paths together, then validate the instantiated directory:
 

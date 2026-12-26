@@ -1,53 +1,50 @@
-"""Instruction assembly policy; the host supplies authorized sources and data.
-
-Standing instructions precede the current identity, assignment and contextual data.
-"""
-
-SECTION_ORDER = (
-    "Core Working Rules", "Universal Foundation", "Response Style", "User Preferences",
-    "Scope Operating Brief", "Role Brief", "Role Work Loop", "Agentic Toolkit",
-    "Agent inbox", "Work Orientation", "Engineering workspace and authority", "Identity And Assignment",
-    "Ecosystem Orientation", "Projects", "Selected Project", "Context Home",
-)
-INSTRUCTION_SECTIONS = frozenset(SECTION_ORDER[:11])
+_STANDING = (
+    "Core Working Rules", "Shared Field Rules", "Universal Foundation", "Working Rules", "Response Style",
+    "User Preferences", "Scope Operating Brief", "Role Brief", "Agentic Toolkit", "Agent inbox", "Work Orientation",
+    "Engineering workspace and authority")
+SECTION_ORDER = (*_STANDING, "Identity And Assignment", "Ecosystem Orientation", "Projects", "Selected Project",
+                 "Context Home")
+INSTRUCTION_SECTIONS = frozenset(_STANDING)
 LEADING_ORIENTATION = ("software-ownership", "startup")
-COMMON_ORIENTATION = ("completion-report", "thread-replies", "owner-decisions", "trusted-handoffs")
-CAPABILITIES = (
-    (('viewbox_place',), 'viewbox-guidance'),
-    (('operations_batch',), 'operation-batches'),
-    (('tasks_overview',), 'task-overview'),
-    (('files_link',), 'files-link-guidance'),
-    (('agents_list', 'tasks_list'), 'team-queue'),
-    (('tasks_list', 'tasks_update'), 'backlog'),
-    (('owner_conversation_get', 'owner_conversation_send'), 'private-owner-replies'),
-    (('tasks_assign',), 'task-assignment'),
-    (('tasks_create', 'tasks_update'), 'task-relations'),
-    (('signoffs_get', 'signoffs_list'), 'signoff-evidence'),
-    (('learnings_review_get', 'learnings_review_list'), 'learning-review'),
-    (('context_expand', 'context_find', 'context_home', 'context_object'), 'context-reads'),
-)
+_GUIDANCE = {  # a text, and the operations that must all be available for it
+    "operation-batches": {"operations_batch"},
+    "task-overview": {"tasks_overview"},
+    "files-link-guidance": {"files_link"},
+    "team-queue": {"agents_list", "tasks_list"},
+    "backlog": {"tasks_list", "tasks_update"},
+    "private-owner-replies": {"owner_conversation_get", "owner_conversation_send"},
+    "task-assignment": {"tasks_assign"},
+    "task-relations": {"tasks_create", "tasks_update"},
+    "signoff-evidence": {"signoffs_get", "signoffs_list"},
+    "learning-review": {"learnings_review_get", "learnings_review_list"},
+    "context-reads": {"context_expand", "context_find", "context_home", "context_object"},
+}
 
 
-def orientation_tail(available_operations):
-    paths = list(COMMON_ORIENTATION)
-    if "project_briefing" in available_operations:
-        paths.append("project-briefing")
-    return (*paths, "capability-handoffs")
+def orientation_tail(available_operations, *, session=False):
+    briefing = ("project-briefing",) if "project_briefing" in available_operations else ()
+    if session:  # It asks only its manager, so one text stands for owner replies, owner Tasks and completion labels.
+        return ("owner-decisions", "trusted-handoffs", *briefing, "session-report")
+    return ("completion-report", "thread-replies", "owner-decisions", "trusted-handoffs", *briefing, "capability-handoffs")
 
 
 def capability_guidance(available_operations):
-    return tuple(path for required, path in CAPABILITIES if set(required) <= available_operations)
+    return tuple(text for text, needed in _GUIDANCE.items() if needed <= available_operations)
 
 
 def assemble_sections(header, sections):
-    by_title = dict(sections)
-    if len(by_title) != len(sections) or set(by_title) - set(SECTION_ORDER):
+    """``sections`` are ``(title, body)`` pairs; ``header`` opens the part after the standing instructions."""
+    bodies = dict(sections)
+    if len(bodies) != len(sections) or not bodies.keys() <= set(SECTION_ORDER):
         raise ValueError("Unknown or duplicate mandatory instruction section")
-    instructions = "\n\n".join(by_title[title] for title in SECTION_ORDER if title in by_title and title in INSTRUCTION_SECTIONS)
-    context = header + "\n\n".join(by_title[title] for title in SECTION_ORDER if title in by_title and title not in INSTRUCTION_SECTIONS)
-    return "\n\n".join(filter(None, (instructions, context)))
+    standing, context = ("\n\n".join(bodies[title] for title in SECTION_ORDER
+                                     if title in bodies and (title in INSTRUCTION_SECTIONS) is wanted)
+                         for wanted in (True, False))
+    return "\n\n".join(filter(None, (standing, header + context)))
 
 
 def split_sections(header, sections):
-    return (assemble_sections('', [(title, body) for title, body in sections if title in INSTRUCTION_SECTIONS]),
-            assemble_sections(header, [(title, body) for title, body in sections if title not in INSTRUCTION_SECTIONS]))
+    parts = {True: [], False: []}
+    for title, body in sections:
+        parts[title in INSTRUCTION_SECTIONS].append((title, body))
+    return assemble_sections("", parts[True]), assemble_sections(header, parts[False])

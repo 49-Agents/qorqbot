@@ -1,69 +1,50 @@
-"""The one opener of a managed agent's session, used by every input source, and the agent's on/off state.
+"""The one opener of a managed agent's session, for every input source.
 
-A managed session closes after 15 idle minutes and is opened again by the next input. Three words say where an agent stands:
-
-* **asleep** - no host runs for it (never started, idle close, service restart, a crash);
-* **off**    - ``native_session_owners.desired_state == 'stopped'``: the owner ended its session, or Ordubashy killed the worker;
-* **on**     - anything else.
-
-An asleep-and-on agent is opened by whatever reaches it. An off agent is opened only by the owner's own input (Chat, Telegram,
-which also turn it on) or, for a worker, by Ordubashy's start and restart. Idle close, a service restart and a crashed host
-change nothing about on/off. ``paused`` (nothing writes it today) is never woken either.
-
-``SessionOpener.open`` is the flow the owner's Chat message always used, generalised: make the host ready
-(``ManagedRuntime.ensure_open``, which keeps the limit of concurrent starts and answers ``open_busy`` beyond it), then wait for
-the session to be bound, handing the first message to the host (``send_first``) when the session does not announce itself.
-Binding cannot appear before the client has taken up a first message, and a resumed session is sent none by its host, so:
-
-* an owner message is its own first message (the arbiter then recognises its uuid and types it once);
-* every other input source wakes the agent with a short notice (``WAKE_TEXT``) as that first message and then delivers its input
-  the ordinary way, through its own record: the nudge engine's attempt, the reminder claim, the Telegram queue, the broadcast
-  delivery. The notice carries no input and no secret, so a failed open leaves every input exactly as it was, and an input is
-  delivered once, by its own claim, never by the wake.
-
-One open per agent at a time (``_flights``); an owner or a synchronous caller waits for the open in progress and then finds the
-session bound, any other source is told it is already waking. Non-owner sources are paced (``_cooldown``): nothing retries faster
-than the source's own wait/retry loop, and a failing open backs off up to ``MAX_BACKOFF_SECONDS``.
-
-``SessionOpener.replace`` is not an input source: it closes a running conversation and opens a fresh one in its place, under the
-same flight, for Qorqbot's own compaction (``native_chat/compaction.py``, ``docs/COMPACTION.md``).
+An agent is off (``desired_state`` stopped: only the owner or Ordubashy's start opens it), or on, and asleep while no host
+runs. An opened session is sent a first message, since it may not bind without one, and may bind before it: the owner's
+message is its own, every other source sends a notice and delivers its input by its own claim afterwards, so nothing is lost
+with a failed open or delivered twice.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import functools
 import logging
 import threading
 import time
 import uuid
 
 from qorqut_operations.contracts import DomainError
-from qorqut.managed_runtime import mode
+from qorqut import account_state
+from qorqut.bootstrap import compaction_opening
+from qorqut.composition.compactions import BLOCKED_TEXT
+from qorqut.managed_runtime import clients, mode
+
+from . import briefing, selection, store
+from .session_work import SessionWork
 
 LOG = logging.getLogger(__name__)
 
-# Starts with an opening tag, so Chat shows it as an internal notice and not as something the owner said.
-WAKE_TEXT = ('<qorqut-wake>\nQorqut started this session because input is waiting for you. It is delivered next; '
-             'handle it when it arrives. This notice needs no reply.\n</qorqut-wake>')
+# The leading tag makes Chat hide these.
+WAKE_TEXT = ("<qorqut-wake>\nQorqut started this session because input is waiting for you. It is delivered next; "
+             "handle it when it arrives. This notice needs no reply.\n</qorqut-wake>")
+ATTENTION_WAKE_TEXT = ("<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. "
+                       "The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>")
+START_TEXT = f"<qorqut-wake>\n{clients.TAKE_UP_WORK}\n</qorqut-wake>"
 OFF_STATES = frozenset({"stopped"})
-# What a source never wakes: off, and paused (a recorded intent not to run).
 NOT_WAKEABLE = frozenset({"stopped", "paused"})
-# The sources that are the owner's own words (they turn an off agent on; none opens an agent the product does not offer).
 OWNER_SOURCES = frozenset({"chat", "telegram"})
-# Open failures that repeat until someone changes something: what ``agents/unreachable.py`` tells Ordubashy about.
+# These repeat until someone changes something.
 REPEATING = frozenset({"cli_unavailable", "cli_not_signed_in", "resume_failed", "resume_unavailable", "driver_unavailable"})
-# A host that is merely busy, starting or slow: asked again soon, never an alarm.
 TRANSIENT = frozenset({"open_busy", "session_opening", "open_timeout", "host_unverified", "session_starting", "session_closed",
                        "host_rejected", "host_busy"})
-# What an agent answers when nothing can open it here (no managed runtime composed, or the installation runs its agents in
-# terminals): not an alarm.
-NOT_OPENABLE = frozenset({"managed_unavailable", "not_managed", "terminal_present"})
-SWITCHING = ("runtime_switching", "Agents are being switched. Try again in a minute.")
+NOT_OPENABLE = frozenset({"managed_unavailable", "not_managed", "terminal_present"})  # not an alarm
 SPACING_SECONDS = 10.0
 TRANSIENT_SECONDS = 5.0
 BACKOFF_SECONDS = (30.0, 60.0, 120.0, 300.0)
 MAX_BACKOFF_SECONDS = 600.0
-# A quiet pause after an open in progress or a busy host: the callers' own loops (3 s pass, Telegram backoff) are not faster.
 SESSION_OPENING = ("session_opening", "A session is being opened for this agent; try again in a moment")
 
 
@@ -72,22 +53,17 @@ def _utc() -> datetime:
 
 
 class OpenFailures:
-    """The streak of failed opens per agent, for ``agents/unreachable.py``: ``(code, since, count)`` while the last opens failed
-    with one of the ``REPEATING`` codes. Memory only; a service restart starts the count again."""
+    """Per agent ``(code, since, count)`` while its last opens failed with one ``REPEATING`` code. Memory only."""
 
     def __init__(self, clock=_utc):
         self._clock, self._guard, self._streaks = clock, threading.Lock(), {}
 
     def failed(self, agent_id: str, code: str) -> None:
+        if code not in REPEATING:
+            return self.opened(agent_id)
         with self._guard:
-            current = self._streaks.get(agent_id)
-            if code not in REPEATING:
-                self._streaks.pop(agent_id, None)
-                return
-            if current is None or current[0] != code:
-                self._streaks[agent_id] = (code, self._clock(), 1)
-            else:
-                self._streaks[agent_id] = (code, current[1], current[2] + 1)
+            last, since, count = self._streaks.get(agent_id) or (None, None, 0)
+            self._streaks[agent_id] = (code, since, count + 1) if last == code else (code, self._clock(), 1)
 
     def opened(self, agent_id: str) -> None:
         with self._guard:
@@ -101,59 +77,69 @@ class OpenFailures:
 FAILURES = OpenFailures()
 
 
+def _counted(kind: str):
+    def wrap(method):
+        @functools.wraps(method)
+        def call(self, *args, **kwargs):
+            with self.work.counted(kind):
+                return method(self, *args, **kwargs)
+        return call
+    return wrap
+
+
+def _closed(message="This agent's session is not open"):
+    return DomainError("session_closed", message)
+
+
 class SessionOpener:
-    """See the module text. ``managed_of()`` returns the ``ManagedRuntime`` (or None while it is not composed). ``probe``, ``registry`` and
-    ``locks`` are the native Chat's own; ``wake`` nudges the backend observer; ``adopt(profile)`` lets Chat adopt the new
-    conversation; ``limits()`` returns ``(total, poll, role_grace, record)`` seconds read late (tests change them);
-    ``failure(error)`` turns a manager error into the refusal callers show (default: unchanged)."""
+    """``limits()``: the seconds for a whole open, between polls, and for which an owner's open is remembered. ``wake`` nudges
+    the observer; ``failure(error)`` turns a manager's error into the refusal callers show."""
 
     def __init__(self, runtime, *, managed_of, probe, registry, locks, wake, adopt, limits, failure=None, failures=FAILURES,
-                 clock=time.monotonic, sleep=time.sleep, spawn=None):
+                 clock=time.monotonic, sleep=time.sleep, spawn=None, work=None):
         self.runtime, self._managed_of, self.probe, self.registry, self.locks = runtime, managed_of, probe, registry, locks
         self._wake_backend, self._adopt, self._limits = wake, adopt, limits
         self._failure = failure or (lambda error: error)
-        self.failures, self._clock, self._sleep = failures, clock, sleep
-        self._spawn = spawn or self._thread
+        self.failures, self._clock, self._sleep, self.work = failures, clock, sleep, work or SessionWork()
+        self._spawn = spawn or self.work.spawner("managed-wake")
         self._guard = threading.Lock()
         self._flights: dict[str, threading.Lock] = {}
-        self._cool: dict[str, tuple[float, str]] = {}
+        self._cool: dict[str, tuple[float, str]] = {}  # no wake before this time, for this reason
         self._streak: dict[str, int] = {}
-        self._episodes: dict[str, str] = {}
-        # The pinless owner message that last opened (or tried to open) each agent: ``agent_id -> (key, expires)``. A retry of it,
-        # after the open gave up while the host kept starting, is admitted for the session that has come up.
-        self._opens: dict[str, tuple[str, float]] = {}
+        self._episodes: dict[str, str] = {}  # one wake notice id until an open succeeds
+        self._opens: dict[str, tuple[str, float]] = {}  # the owner message that last opened the agent, until when
 
     @property
     def database(self):
         return self.runtime.database
 
+    @property
+    def managed(self):
+        return self._managed_of()
+
     def _paths(self):
         return getattr(self.runtime, "paths", None)
 
-    def _terminals(self) -> bool:
-        """Whether the installation runs its agents in terminals now (asked every time): nothing is opened or woken then."""
-        return mode.is_terminal(self._paths())
+    def _not_switching(self) -> None:
+        if mode.switching(self._paths()):
+            raise DomainError("runtime_switching", "Agents are being switched. Try again in a minute.", retryable=True)
 
-    @property
-    def managed(self):
-        """The managed runtime, read late: it may be composed or replaced after the opener was built."""
-        return self._managed_of()
+    # ----- on, off, offered
 
-    # ----- on / off ---------------------------------------------------------------------------------------------------
-
-    def desired(self, agent_id: str) -> str | None:
-        """``native_session_owners.desired_state`` of this agent, or None when it never bound a session (it is then on)."""
+    def _recorded(self, agent_id) -> str | None:
         with self.database.read() as uow:
             row = uow.connection.execute("SELECT desired_state FROM native_session_owners WHERE agent_id=?", (agent_id,)).fetchone()
-        return row["desired_state"] if row is not None else None
+        return row and row["desired_state"]
+
+    def desired(self, agent_id: str) -> str | None:
+        """None for an agent that never bound a session, which is on."""
+        return self._recorded(agent_id)
 
     def is_off(self, agent_id: str) -> bool:
         return self.desired(agent_id) in OFF_STATES
 
     def offered(self, agent_id: str) -> bool:
-        """Whether the product offers this agent. The Learning Applier (shown as Overseer) is offered only while the owner's Testing
-        mode is on, whether or not it ever had a session: while it is off the agent does not run and nothing is sent to it. Every
-        other agent is always offered. An unreadable preference counts as off, as it does on the dashboard."""
+        """The Learning Applier is offered only in the owner's Testing mode; an unreadable preference is off."""
         from qorqut.agents.roles import LEARNING_APPLIER_ROLE, profile_role
         with self.database.read() as uow:
             row = uow.connection.execute("SELECT profile_json FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
@@ -167,39 +153,42 @@ class SessionOpener:
             return False
 
     def close_unoffered(self, agent_id: str) -> bool:
-        """Close the running session of an agent the product does not offer (the Learning Applier while Testing mode is off), as an
-        idle close does: ``desired_state`` is left alone, so its needs are delivered once it is offered again. True when a close
-        was asked for. Never raises."""
         try:
             managed = self.managed
-            if managed is None or self.offered(agent_id) or managed.handle(agent_id) is None:
-                return False
-            return bool(managed.close(agent_id, "graceful"))
-        except Exception:  # noqa: BLE001 - asked again on the next pass
+            return bool(managed is not None and not self.offered(agent_id) and managed.handle(agent_id) is not None
+                        and managed.close(agent_id, "graceful"))
+        except Exception:
             LOG.debug("Closing the unoffered agent %s failed", agent_id, exc_info=True)
             return False
 
     def wakeable(self, agent_id: str, *, owner: bool = False) -> bool:
-        """Whether an input may open this agent's session: managed runtime composed, not off or paused, and the agent is one the
-        product offers (``offered``). Not even the owner's own input opens an agent that is not offered (``owner`` is kept for callers)."""
-        return (not self._terminals() and self.managed is not None and self.desired(agent_id) not in NOT_WAKEABLE
-                and self.offered(agent_id))
+        return (not mode.is_terminal(self._paths()) and self.managed is not None and self.desired(agent_id) not in NOT_WAKEABLE
+                and self.offered(agent_id) and (owner or not self.blocked(agent_id)))
+
+    def blocked(self, agent_id: str) -> bool:
+        blocked = getattr(getattr(self.runtime, "compaction", None), "blocked", None)
+        return blocked is not None and blocked(agent_id)
 
     def set_desired(self, agent_id: str, state: str) -> bool:
-        """Record the intent durably (the Chat view moves with it). False when there is no owner row to write: an agent that never
-        bound a session has nothing recorded and is on."""
-        from . import store
-        with self.database.read() as uow:
-            row = uow.connection.execute("SELECT desired_state FROM native_session_owners WHERE agent_id=?", (agent_id,)).fetchone()
-        if row is None:
+        """False when the agent never bound a session: there is no row to record the intent in."""
+        current = self._recorded(agent_id)
+        if current is None:
             return False
-        if row["desired_state"] == state:
-            return True
-        with self.database.transaction(operation="native_chat.desired_state") as uow:
-            self.runtime.application.ensure_writes_open(uow)
-            uow.connection.execute("UPDATE native_session_owners SET desired_state=? WHERE agent_id=?", (state, agent_id))
-            store.bump(uow.connection, agent_id)
+        if current != state:
+            with store.writes(self.runtime, "native_chat.desired_state") as uow:
+                self._record_desired(uow.connection, agent_id, state)
         return True
+
+    @staticmethod
+    def _record_desired(conn, agent_id, state) -> None:
+        conn.execute("UPDATE native_session_owners SET desired_state=? WHERE agent_id=?", (state, agent_id))
+        store.bump(conn, agent_id)
+
+    def stop_all(self) -> None:
+        """For a restore: it runs while writes are closed, when ``set_desired`` refuses."""
+        with self.database.transaction(operation="native_chat.desired_state") as uow:
+            for row in uow.connection.execute("SELECT agent_id FROM native_session_owners WHERE desired_state<>'stopped'").fetchall():
+                self._record_desired(uow.connection, row["agent_id"], "stopped")
 
     def turn_on(self, agent_id: str) -> bool:
         return self.set_desired(agent_id, "running")
@@ -207,206 +196,209 @@ class SessionOpener:
     def turn_off(self, agent_id: str) -> bool:
         return self.set_desired(agent_id, "stopped")
 
-    # ----- the owner's own opens --------------------------------------------------------------------------------------
+    # ----- the owner's own opens
+
+    def _recent_open(self, agent_id) -> str | None:
+        with self._guard:
+            key, until = self._opens.get(agent_id, (None, 0))
+        return key if key is not None and until > self._clock() else None
 
     def opened_by(self, agent_id: str, key: str) -> bool:
-        with self._guard:
-            found = self._opens.get(agent_id)
-            return found is not None and found[0] == key and found[1] > self._clock()
+        return key is not None and self._recent_open(agent_id) == key
 
-    def open(self, profile: dict, text: str, key: str, new_conversation: bool = False) -> str:
-        """The owner's message opens the agent: its session is made ready and bound, the message handed to the host as its first
-        message (the admitted input carries the same uuid, so it is typed once). Returns the binding id the message is admitted for;
-        ``DomainError`` with the refusal code when it cannot be opened. Turns the agent on. Waits for an open in progress."""
+    @contextmanager
+    def owner_on_the_way(self, agent_id: str):
+        """Yields whether an open or an owner's message is under way; when not, no open can start inside the block."""
+        lock = self._lock(agent_id)
+        if not lock.acquire(blocking=False):
+            yield True
+            return
+        try:
+            found = self._recent_open(agent_id) is not None
+            if not found:
+                with self.database.read() as uow:
+                    found = store.owner_input_pending(uow.connection, agent_id)
+            yield found
+        finally:
+            lock.release()
+
+    @contextmanager
+    def _reported(self, agent_id):
+        try:
+            yield
+        except DomainError as error:
+            self._failed(agent_id, error)
+            raise self._failure(error) from None
+
+    @_counted("open")
+    def open(self, profile: dict, text: str, key: str, new_conversation: bool = False, *, notice: bool = False) -> str:
+        """The owner's own open; turns the agent on and returns the binding id. ``notice``: ``text`` is a wake text."""
         agent_id = profile["agent_id"]
-        if mode.switching(self._paths()):
-            raise DomainError(*SWITCHING, retryable=True)
+        self._not_switching()
         if self.managed is None:
             raise self._failure(DomainError("driver_unavailable", "The session could not be started"))
         if not self.offered(agent_id):
-            raise DomainError("session_closed", "This agent is not offered while Testing mode is off")
+            raise _closed("This agent is not offered while Testing mode is off")
         with self._guard:
-            self._opens[agent_id] = (key, self._clock() + self._limits()[3])
+            self._opens[agent_id] = (key, self._clock() + self._limits()[2])
         self.turn_on(agent_id)
+        blocked = self.blocked(agent_id)
+        if blocked and not new_conversation:
+            with self._reported(agent_id):  # the message follows into the fresh conversation the ordinary way
+                self.runtime.compaction.exit_block(profile)
         total = self._limits()[0]
         deadline = self._clock() + total
-        with self._flight(agent_id, deadline, "open_timeout"):
-            try:
-                found = self._bound(profile, text, key, new_conversation, deadline, total)
-            except DomainError as error:
-                self._failed(agent_id, error)
-                raise self._failure(error) from None
+        with self._flight(agent_id, deadline, "open_timeout"), self._reported(agent_id):
+            found = self._bound(profile, text, key, new_conversation, deadline, total, owner_open=True, briefed=notice)
+        if blocked and new_conversation:
+            self.runtime.compaction.new_conversation_started(agent_id, self._conversation(agent_id))
         self._opened(agent_id, space=False)
         return found
 
-    # ----- every other source -----------------------------------------------------------------------------------------
+    # ----- every other source
 
     def wake(self, profile: dict, source: str, *, wait: bool = False, force: bool = False) -> str:
-        """Open an asleep-and-on agent for an input that is not the owner's Chat message.
-
-        ``"live"`` when its session is bound (``wait=True`` waits for the open, an open in progress included, within the usual
-        45 seconds); ``"waking"`` when an open runs or was started in the background (``wait=False``: nothing here blocks the
-        caller, the source asks again on its own schedule). ``DomainError`` (``retryable``) when it must not or cannot be opened now:
-        off, paced, busy or failed; the code is the reason. The input itself is never carried or marked here.
-
-        ``force`` is Ordubashy's start and restart of a worker: neither the off state nor the pacing holds it back (it has just
-        turned the agent on), and a failure is still recorded."""
+        """``"live"``, or ``"waking"`` when an open runs in the background. ``force`` is Ordubashy's own start: neither the off
+        state nor the pacing holds it back."""
         agent_id = profile["agent_id"]
-        if mode.switching(self._paths()):
-            raise DomainError(*SWITCHING, retryable=True)
-        if self._terminals():
-            # A terminal agent that is not running receives nothing until it is started: no wake, quiet and not paced.
-            raise DomainError("session_closed", "This agent's session is not open")
-        if self.managed is None:
-            raise DomainError("session_closed", "This agent's session is not open")
+        self._not_switching()
+        if mode.is_terminal(self._paths()) or self.managed is None:
+            raise _closed()
         if not self.offered(agent_id):
-            raise DomainError("session_closed", "This agent is not offered while Testing mode is off")
-        if not force:
-            if self.desired(agent_id) in NOT_WAKEABLE:
-                raise DomainError("session_closed", "This agent is turned off")
-            self._paced(agent_id)
+            raise _closed("This agent is not offered while Testing mode is off")
+        if not force and self.desired(agent_id) in NOT_WAKEABLE:
+            raise _closed("This agent is turned off")
+        # An owner's Chat message has a try of its own elsewhere; one from Telegram has only this.
+        if not force and source != "telegram" and account_state.held(agent_id):
+            raise _closed("This agent waits for the end of a usage limit")
+        if self.blocked(agent_id):
+            if not force and source not in OWNER_SOURCES:
+                raise _closed(BLOCKED_TEXT)
+            self.runtime.compaction.exit_block(profile, wait=wait)
+            if not wait:
+                return "waking"
+        elif not force:
+            with self._guard:
+                until, code = self._cool.get(agent_id, (None, None))
+            if until is not None and self._clock() < until:
+                raise DomainError(code, "This agent's session could not be opened a moment ago; it is tried again shortly",
+                                  retryable=True)
         if wait:
             total = self._limits()[0]
             deadline = self._clock() + total
-            with self._flight(agent_id, deadline, SESSION_OPENING[0]):
+            with self.work.counted("wake"), self._flight(agent_id, deadline, SESSION_OPENING[0]):
                 return self._woken(profile, source, deadline, total)
         lock = self._lock(agent_id)
-        if not lock.acquire(blocking=False):
-            return "waking"
-        try:
-            self._spawn(self._background, profile, source, lock)
-        except BaseException:
-            lock.release()
-            raise
+        if lock.acquire(blocking=False):
+            try:
+                self._spawn(self._background, profile, source, lock)
+            except BaseException:
+                lock.release()
+                raise
         return "waking"
 
     def wake_quietly(self, profile: dict, source: str) -> None:
-        """``wake`` in the background for a source that has no result to give (reminders, overseer, Ordubashy's inbox): whatever
-        stops it is already recorded for pacing and unreachable alerts."""
         try:
             self.wake(profile, source)
         except DomainError:
             LOG.debug("Wake of %s for %s deferred", profile.get("agent_id"), source, exc_info=True)
 
     def _background(self, profile, source, lock) -> None:
+        """``lock`` is the agent's flight, taken by ``wake``."""
         try:
-            deadline = self._clock() + self._limits()[0]
-            self._woken(profile, source, deadline, self._limits()[0])
-        except DomainError:
-            LOG.debug("Background wake of %s for %s failed", profile.get("agent_id"), source, exc_info=True)
-        except Exception:  # noqa: BLE001 - nothing may escape a thread of the service
-            LOG.warning("Background wake of %s for %s failed", profile.get("agent_id"), source, exc_info=True)
+            total = self._limits()[0]
+            self._woken(profile, source, self._clock() + total, total)
+        except Exception as error:
+            LOG.log(logging.DEBUG if isinstance(error, DomainError) else logging.WARNING, "Background wake of %s for %s failed",
+                    profile.get("agent_id"), source, exc_info=True)
         finally:
             lock.release()
 
-    @staticmethod
-    def _thread(target, *args) -> None:
-        threading.Thread(target=target, args=args, name="managed-wake", daemon=True).start()
-
     def _woken(self, profile, source, deadline, total) -> str:
-        """Under the agent's flight: the session is already bound (another open finished first), or it is opened now."""
         agent_id = profile["agent_id"]
-        try:
-            if self._live(profile) is not None:
-                self._opened(agent_id)
-                return "live"
-            with self._guard:
-                episode = self._episodes.setdefault(agent_id, uuid.uuid4().hex)
-            self._bound(profile, WAKE_TEXT, f"wake:{episode}", False, deadline, total)
-        except DomainError as error:
-            self._failed(agent_id, error)
-            raise self._failure(error) from None
-        except Exception:  # noqa: BLE001 - an unexpected failure is paced like any other, never retried at once
-            LOG.warning("Opening the session of %s failed unexpectedly", agent_id, exc_info=True)
-            error = DomainError("driver_unavailable", "The session could not be started")
-            self._failed(agent_id, error)
-            raise self._failure(error) from None
+        with self._reported(agent_id):
+            try:
+                if self._live(profile) is None:
+                    with self._guard:
+                        episode = self._episodes.setdefault(agent_id, uuid.uuid4().hex)
+                    text = {"ordubashy": START_TEXT, "attention": ATTENTION_WAKE_TEXT}.get(source, WAKE_TEXT)
+                    self._bound(profile, text, f"wake:{episode}", False, deadline, total, briefed=True)
+            except DomainError:
+                raise
+            except Exception:
+                LOG.warning("Opening the session of %s failed unexpectedly", agent_id, exc_info=True)
+                raise DomainError("driver_unavailable", "The session could not be started") from None
         self._opened(agent_id)
         return "live"
 
-    # ----- replacing a conversation (Qorqbot's own compaction) --------------------------------------------------------
+    # ----- closing and opening again
 
-    def replace(self, profile: dict, closing: str, compose, key: str, *, close_seconds: float = 45.0) -> str:
-        """Close the agent's conversation ``closing`` and open a fresh one whose next message after its instructions is the text
-        ``compose()`` returns. Returns the fresh conversation's id. The callers are ``native_chat/compaction.py`` and
-        ``experience/runs.py`` (a scheduled workflow run starts in a fresh conversation).
+    def _with_briefing(self, text, agent_id) -> str:
+        return text + "\n\n" + briefing.wrap(briefing.compose(self.runtime, agent_id))
 
-        All of it runs under the agent's flight: no wake and no owner open can start a session between the close and the open,
-        which would resume the conversation just closed. They wait, and find the fresh one bound. ``compose`` is called once the
-        closed conversation can take nothing more, so its text can account for everything that reached it.
-
-        This is not an input source. An agent that is off or paused is refused (``agent_off``) and never turned on; nothing is
-        turned off (the host is asked to close gracefully, as an idle close does); a failure is neither paced nor counted in the
-        streak ``agents/unreachable.py`` reads. Only ``closing`` is ever closed: when another conversation already runs (an
-        earlier try got that far) it is only given the text. The fresh conversation becomes the selected one when it binds, as
-        any new conversation does; until then the closed one stays selected, so a replacement that fails before that leaves the
-        agent asleep and its next input resumes the conversation that was closed. ``DomainError`` when it was not replaced."""
-        agent_id, managed = profile["agent_id"], self.managed
-        if managed is None:
-            raise DomainError("managed_unavailable", "This agent's session is not open")
-        total, poll = self._limits()[:2]
-        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]):
+    @contextmanager
+    def _exchange(self, agent_id, replaces, close_seconds):
+        """Under the agent's flight: close the running conversation if ``replaces(id)``, and yield the id of one that still
+        runs. A failure is neither paced nor counted."""
+        with self._flight(agent_id, self._clock() + self._limits()[0], SESSION_OPENING[0]), self.admitted():
             self._require_on(agent_id)
             running = self._conversation(agent_id)
-            if running == "":
-                raise DomainError(*SESSION_OPENING, retryable=True)      # a host that has no conversation yet: not ours to close
-            if running == closing:
-                managed.close(agent_id, "graceful")
+            if running == "":  # a host without a conversation yet: not ours to close
+                raise DomainError(*SESSION_OPENING, retryable=True)
+            if running is not None and replaces(running):
+                self.managed.close(agent_id, "graceful")
                 gone = self._clock() + close_seconds
                 while self._conversation(agent_id) is not None:
                     if self._clock() >= gone:
                         raise DomainError("close_timeout", "The session did not close in time", retryable=True)
-                    self._sleep(poll)
-                self._require_on(agent_id)                               # the owner may have ended it while it closed
+                    self._sleep(self._limits()[1])
+                self._require_on(agent_id)  # the owner may have ended it meanwhile
                 running = None
+            yield running
+
+    def _bound_and_sent(self, profile, text, key, new_conversation, **options) -> str:
+        """``_bound``, giving ``text`` to a session that runs already, too."""
+        total = self._limits()[0]
+        return self._bound(profile, text, key, new_conversation, self._clock() + total, total, to_running=True, **options)
+
+    @_counted("replacement")
+    def replace(self, profile: dict, closing: str | None, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
+        """Open a fresh conversation in place of ``closing`` and return its id. ``compose()`` is called once the closed one can
+        take nothing more; another conversation that already runs is only given the text. ``handoff``: the text is the staged
+        handoff opening, which an ordinary replacement must not overtake."""
+        agent_id = profile["agent_id"]
+        self._require_managed()
+        with self._exchange(agent_id, lambda running: running == closing, close_seconds) as running:
             text = compose()
-            deadline = self._clock() + total
-            self._bound(profile, text, key, running is None, deadline, total)
-            # A fresh session that announced itself from its own role command was not given the text by ``_bound``; the host
-            # keeps one copy of this uuid, so giving it again is harmless.
-            managed.send_first(agent_id, text, managed.first_message_uuid(agent_id, key, text), deadline)
+            if running is None and not handoff:
+                text = self._with_briefing(text, agent_id)
+            self._bound_and_sent(profile, text, key, running is None, handoff=handoff)
             fresh = self._conversation(agent_id)
             if not fresh or fresh == closing:
                 raise DomainError("not_replaced", "The closed conversation was opened again", retryable=True)
             return fresh
 
-    def restart(self, profile: dict, text: str | None, key: str, *, between=None, close_seconds: float = 45.0) -> str:
-        """Close the agent's open session, run ``between()`` (a change that needs no session open, such as its client), and open it
-        again, resuming the conversation the agent's client can resume (a conversation of the other client cannot be: the
-        agent then starts a fresh one and is sent its role first). ``text`` is delivered to the new session as its first message
-        (None: nothing is sent); the host keeps one copy of a message uuid, so a retry with the same ``key`` sends it once.
-        Returns the new session's binding id.
+    RESTART_NOTICE = ("<qorqut-restart-notice>\nCarry on with what you were doing, and redo that step if it's still "
+                      "needed. This notice needs no other reply.\n</qorqut-restart-notice>")
 
-        The owner accepts that a restart interrupts the turn that runs (the close is graceful: it stops the turn and ends the
-        client). Used when the account of a product changed (``account_switch.py``). Like ``replace``: all of it runs under the
-        agent's flight, so no wake or owner open starts a session in between; an agent that is off or paused is refused
-        (``agent_off``) and never turned on; no failure is paced or counted. ``DomainError`` when the session was not restarted."""
-        agent_id, managed = profile["agent_id"], self.managed
-        if managed is None:
-            raise DomainError("managed_unavailable", "This agent's session is not open")
-        if mode.switching(self._paths()):
-            raise DomainError(*SWITCHING, retryable=True)
-        total, poll = self._limits()[:2]
-        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]):
-            self._require_on(agent_id)
-            running = self._conversation(agent_id)
-            if running == "":
-                raise DomainError(*SESSION_OPENING, retryable=True)      # a host that has no conversation yet: not ours to close
-            if running is not None:
-                managed.close(agent_id, "graceful")
-                gone = self._clock() + close_seconds
-                while self._conversation(agent_id) is not None:
-                    if self._clock() >= gone:
-                        raise DomainError("close_timeout", "The session did not close in time", retryable=True)
-                    self._sleep(poll)
-                self._require_on(agent_id)                               # the owner may have ended it while it closed
+    @_counted("restart")
+    def restart(self, profile: dict, text: str | None, key: str, *, between=None, close_seconds: float = 45.0) -> str:
+        """Close the session, interrupting its turn, run ``between()`` while none is open, and resume; returns the binding id."""
+        self._require_managed()
+        self._not_switching()
+        with self._exchange(profile["agent_id"], lambda running: True, close_seconds):
             if between is not None:
                 between()
-            deadline = self._clock() + total
-            binding = self._bound(profile, text, key, False, deadline, total)
-            if text is not None:
-                managed.send_first(agent_id, text, managed.first_message_uuid(agent_id, key, text), deadline)
-            return binding
+            return self._bound_and_sent(profile, self.RESTART_NOTICE + ("" if text is None else "\n" + text), key, False)
+
+    def admitted(self):
+        """One writer unit for a whole open, so a stop refuses it before anything is touched or lets it finish."""
+        admission = getattr(getattr(self.runtime, "application", None), "writer_admission", None)
+        return admission.writer() if admission is not None else nullcontext()
+
+    def _require_managed(self) -> None:
+        if self.managed is None:
+            raise DomainError("managed_unavailable", "This agent's session is not open")
 
     def _require_on(self, agent_id: str) -> None:
         if self.desired(agent_id) in NOT_WAKEABLE:
@@ -415,133 +407,148 @@ class SessionOpener:
             raise DomainError("agent_off", "This agent is not offered while Testing mode is off")
 
     def _conversation(self, agent_id: str) -> str | None:
-        """The conversation the agent's host runs: its id, "" while the host has none yet, None when no host runs."""
+        """What the agent's host runs: a conversation id, "" while it has none yet, None without a host."""
         try:
             host = self.managed.handle(agent_id)
         except DomainError:
             raise
-        except Exception:  # noqa: BLE001 - the manager's ``HostUnverified``: such a host is not known to be gone
+        except Exception:
             raise DomainError("host_unverified", "A session of this agent could not be verified", retryable=True) from None
         return None if host is None else str(host.record.get("session_id") or "")
 
-    # ----- the open itself --------------------------------------------------------------------------------------------
+    # ----- the open itself
 
-    def _bound(self, profile, text, key, new_conversation, deadline, total) -> str:
-        """Make the host ready, then wait for the session to bind; the first message goes to the host when the fresh session's own
-        ``/role`` did not make it announce itself within the grace (a resumed session is sent none). Raises the manager's error."""
-        agent_id = profile["agent_id"]
-        _, poll, grace, _ = self._limits()
-        found = self._live(profile)
+    def _bound(self, profile, text, key, new_conversation, deadline, total, *, handoff=False, owner_open=False,
+               briefed=False, to_running=False) -> str:
+        """The binding id of the live session, opened with ``text`` as its first message when there is none. ``briefed`` adds the
+        startup briefing to a new conversation; ``to_running`` gives ``text`` to a session that runs already, too."""
+        agent_id, found = profile["agent_id"], self._live(profile)
         if found is not None:
+            if to_running:
+                self.managed.send_first(agent_id, text, self.managed.first_message_uuid(agent_id, key, text), deadline)
             return found
-        opened = self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
-        message_uuid = self.managed.first_message_uuid(agent_id, key, text) if text is not None else None
-        role_pending = bool((opened or {}).get("role_pending"))
-        deliver_at, delivered = self._clock() + (grace if role_pending else 0.0), text is None      # no text: nothing to hand over
-        while True:
-            self._wake_backend()
-            try:
-                self._adopt(profile)
-            except Exception:  # noqa: BLE001 - the observer pass retries; adoption is not this call's failure
-                LOG.debug("Adoption of the new session of %s deferred", agent_id, exc_info=True)
-            found = self._live(profile)
-            if found is not None:
-                return found
-            now = self._clock()
-            if not delivered and now >= deliver_at:
+        starting = DomainError("session_starting", "The handoff is still opening this conversation", retryable=True)
+        if not handoff:
+            if not owner_open and self._compaction_replacing(agent_id):
+                self._wake_backend()
+                raise starting
+            workspace = profile["workspace"]
+            # A successor that waits for its handoff takes no other first message; only the owner's New conversation gives a
+            # paused opening up.
+            if compaction_opening.waiting(workspace, None) and not (
+                    owner_open and new_conversation and compaction_opening.discard_paused(workspace)):
+                if owner_open:
+                    if compaction_opening.paused_uncertain(workspace):
+                        raise DomainError("resume_failed", "The previous handoff opening could not be confirmed")
+                    compaction_opening.rearm(workspace)
+                    self._wake_backend()
+                raise starting
+        with self.admitted():
+            opened = self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
+            if briefed and not self._is_resumed(agent_id, opened, new_conversation):
+                text = self._with_briefing(text, agent_id)
+            delivered = text is None  # nothing to hand over
+            message_uuid = None if delivered else self.managed.first_message_uuid(agent_id, key, text)
+            # A session started here can be live without any message, so it is sent its text before anyone looks for it or is
+            # woken for it. One that ran already is sent it only while it is not live, unless ``to_running``.
+            if not delivered and (to_running or opened.get("started")):
                 self.managed.send_first(agent_id, text, message_uuid, deadline)
                 delivered = True
-            if now >= deadline:
-                raise DomainError("open_timeout", "The session did not become ready in time", retryable=True)
-            self._sleep(poll)
+            while True:
+                self._wake_backend()
+                try:
+                    self._adopt(profile)
+                except Exception:
+                    LOG.debug("Adoption of the new session of %s deferred", agent_id, exc_info=True)
+                found = self._live(profile)
+                if found is not None:
+                    context = getattr(getattr(self.runtime, "resolver", None), "startup_context", None)
+                    if delivered and text and context is not None:
+                        context.opened(agent_id, found, text)
+                    return found
+                now = self._clock()
+                if not delivered:
+                    self.managed.send_first(agent_id, text, message_uuid, deadline)
+                    delivered = True
+                if now >= deadline:
+                    raise DomainError("open_timeout", "The session did not become ready in time", retryable=True)
+                self._sleep(self._limits()[1])
+
+    def _is_resumed(self, agent_id, opened, new_conversation) -> bool:
+        if new_conversation:
+            return False
+        opened = opened if isinstance(opened, dict) else {}
+        if opened.get("resumed") is not None:
+            return bool(opened["resumed"])
+        with self.database.read() as uow:
+            chosen = selection.selected(uow.connection, agent_id)
+        return bool(chosen and chosen.conversation_id) and opened.get("session_id") in (None, "", chosen.conversation_id)
 
     def _live(self, profile) -> str | None:
-        """The binding id of the agent's session when it is bound with a transcript Chat can show, else None."""
+        """The binding id of a verified session whose transcript path is known, or not needed."""
         with self.locks(profile["agent_id"]):
             observed = self.probe.observe(profile)
             reconciled = self.registry.reconcile(profile, observed)
-        if reconciled.live and reconciled.session is not None:
-            capture = observed.observation is not None and observed.observation.capture_enabled
-            # The transcript path the session row carries is where the file will be, not a file that exists yet.
-            if reconciled.session["transcript_path"] or not capture:
-                return reconciled.session["id"]
-        return None
+        session, seen = reconciled.session, observed.observation
+        ready = reconciled.live and session is not None and (session["transcript_path"] or seen is None or not seen.capture_enabled)
+        return session["id"] if ready else None
 
-    # ----- one open at a time, pacing ---------------------------------------------------------------------------------
+    def _compaction_replacing(self, agent_id: str) -> bool:
+        controller = getattr(self.runtime, "compaction", None)
+        try:
+            return bool(controller is not None and controller.replacing(agent_id))
+        except Exception:
+            LOG.debug("The compaction of %s could not be read for a wake", agent_id, exc_info=True)
+            return False
+
+    # ----- one open at a time, pacing
+
+    def forget(self, agent_id: str) -> None:
+        with self._guard:
+            lock = self._flights.get(agent_id)
+            if lock is not None and not lock.locked():
+                del self._flights[agent_id]
+            for table in (self._cool, self._streak, self._episodes, self._opens):
+                table.pop(agent_id, None)
+        self.failures.opened(agent_id)
 
     def _lock(self, agent_id: str) -> threading.Lock:
         with self._guard:
             return self._flights.setdefault(agent_id, threading.Lock())
 
-    def _flight(self, agent_id: str, deadline: float, error: str):
-        opener = self
+    def busy(self, agent_id: str) -> bool:
+        return self._lock(agent_id).locked()
 
-        class Flight:
-            def __enter__(self):
-                lock = opener._lock(agent_id)
-                while not lock.acquire(blocking=False):
-                    if opener._clock() >= deadline:
-                        raise DomainError(error, "A session is being opened for this agent; try again in a moment", retryable=True)
-                    opener._sleep(opener._limits()[1])
-                self.lock = lock
-
-            def __exit__(self, *exc):
-                self.lock.release()
-        return Flight()
-
-    def _paced(self, agent_id: str) -> None:
-        with self._guard:
-            held = self._cool.get(agent_id)
-        if held is not None and self._clock() < held[0]:
-            raise DomainError(held[1], "This agent's session could not be opened a moment ago; it is tried again shortly", retryable=True)
+    @contextmanager
+    def _flight(self, agent_id: str, deadline: float, code: str):
+        lock = self._lock(agent_id)
+        while not lock.acquire(blocking=False):
+            if self._clock() >= deadline:
+                raise DomainError(code, SESSION_OPENING[1], retryable=True)
+            self._sleep(self._limits()[1])
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _failed(self, agent_id: str, error: DomainError) -> None:
         code = getattr(error, "code", "") or ""
-        if code in TRANSIENT:
-            delay = TRANSIENT_SECONDS
-        elif code in NOT_OPENABLE:
-            delay = MAX_BACKOFF_SECONDS
-        else:
-            with self._guard:
+        with self._guard:
+            delay = TRANSIENT_SECONDS if code in TRANSIENT else MAX_BACKOFF_SECONDS
+            if code not in TRANSIENT | NOT_OPENABLE:
                 step = self._streak.get(agent_id, 0)
                 self._streak[agent_id] = step + 1
-            delay = BACKOFF_SECONDS[step] if step < len(BACKOFF_SECONDS) else MAX_BACKOFF_SECONDS
-        with self._guard:
+                delay = (*BACKOFF_SECONDS, MAX_BACKOFF_SECONDS)[min(step, len(BACKOFF_SECONDS))]
             self._cool[agent_id] = (self._clock() + delay, code)
         if code not in NOT_OPENABLE:
             self.failures.failed(agent_id, code)
 
     def _opened(self, agent_id: str, *, space: bool = True) -> None:
-        """``space``: a wake that succeeded is not repeated within ``SPACING_SECONDS`` (an input that keeps closing its session again
-        cannot spin); the owner's own open is not a wake and starts no spacing."""
+        """``space`` keeps an input that closes its session again from waking it in a loop."""
         with self._guard:
             self._streak.pop(agent_id, None)
             self._episodes.pop(agent_id, None)
+            self._cool.pop(agent_id, None)
             if space:
                 self._cool[agent_id] = (self._clock() + SPACING_SECONDS, "session_starting")
-            else:
-                self._cool.pop(agent_id, None)
         self.failures.opened(agent_id)
-
-
-def request_wake(runtime, agent_id: str, source: str) -> bool:
-    """For a source that only has a runtime in hand (overseer, reminders): start waking this agent in the background when it is
-    asleep and on. Never raises, never blocks. True when a wake was requested."""
-    try:
-        native = getattr(runtime, "native_chat", None)
-        opener = getattr(native, "opener", None)
-        if opener is None or not opener.wakeable(agent_id):
-            return False
-        with runtime.database.read() as uow:
-            from . import store
-            profile = store.active_profile(uow.connection, agent_id, runtime.paths)
-        if profile is None:
-            return False
-        opener.wake_quietly(profile, source)
-        return True
-    except Exception:  # noqa: BLE001
-        LOG.debug("Wake request of %s for %s failed", agent_id, source, exc_info=True)
-        return False
-
-
-__all__ = ["FAILURES", "NOT_WAKEABLE", "OFF_STATES", "OpenFailures", "REPEATING", "SessionOpener", "WAKE_TEXT", "request_wake"]

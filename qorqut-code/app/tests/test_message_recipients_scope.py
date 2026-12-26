@@ -14,6 +14,7 @@ from qorqut_operations.inbox.messages import Messages
 ME = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 THIRD = "33333333-3333-4333-8333-333333333333"
+SESSION = "66666666-6666-4666-8666-666666666666"
 PROJECT = "44444444-4444-4444-8444-444444444444"
 SECOND_PROJECT = "55555555-5555-4555-8555-555555555555"
 
@@ -46,7 +47,7 @@ class Uow:
         profile = lambda role: json.dumps({"role": {"id": role}})
         self.connection = Rows([
             {"agent_id": ME, "name": "Me", "profile_json": profile("ordubashy")},
-            {"agent_id": OTHER, "name": "Worker", "profile_json": profile("global-worker")},
+            {"agent_id": OTHER, "name": "Worker", "profile_json": profile("dev")},
             {"agent_id": THIRD, "name": "Applier", "profile_json": profile("learning-applier")},
         ])
         self._projects = Projects(archived)
@@ -83,7 +84,7 @@ class RecipientsTests(unittest.TestCase):
         self.assertEqual(result["projects"], [{"project_id": None, "project_slug": None}])
 
     def test_the_role_filter_narrows_the_list(self):
-        result = build().recipients(Ctx(ME, None, frozenset()), {"role_id": "global-worker"}, None, Uow())
+        result = build().recipients(Ctx(ME, None, frozenset()), {"role_id": "dev"}, None, Uow())
         self.assertEqual([item["agent_id"] for item in result["items"]], [OTHER])
 
     def test_an_archived_selected_project_lists_nothing(self):
@@ -101,6 +102,15 @@ class RecipientsTests(unittest.TestCase):
         result = messages.recipients(Ctx(ME, None, frozenset()), {}, None, Uow())
         self.assertEqual([item["agent_id"] for item in result["items"]], [THIRD])
 
+    def test_sessions_are_hidden_from_direct_recipients(self):
+        uow = Uow()
+        uow.connection.rows.append({"agent_id": SESSION, "name": "Session", "profile_json": json.dumps({"role": {"id": "session"}})})
+        ctx = Ctx(ME, None, frozenset())
+        for args in ({}, {"role_id": "session"}):
+            direct = build().recipients(ctx, args, None, uow)["items"]
+            self.assertNotIn(SESSION, [item["agent_id"] for item in direct])
+        self.assertEqual({item["agent_id"] for item in build().recipients(ctx, {}, None, uow)["items"]}, {OTHER, THIRD})
+
 
 class SchemaTests(unittest.TestCase):
     def setUp(self):
@@ -117,7 +127,7 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(self.errors("agents_message_send", {"message": "hi", "to_agent_id": OTHER, "delivery": "inbox"}))
 
     def test_recipients_takes_scope_and_role_only(self):
-        self.assertEqual(self.errors("agents_message_recipients", {"scope": "global", "role_id": "global-worker"}), [])
+        self.assertEqual(self.errors("agents_message_recipients", {"scope": "global", "role_id": "dev"}), [])
         self.assertTrue(self.errors("agents_message_recipients", {"all_projects": True}))
 
 

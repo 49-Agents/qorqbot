@@ -14,7 +14,7 @@ from qorqut.inbox.attention import AttentionBoard
 from qorqut.inbox.focus import FocusService
 from qorqut.inbox.private_conversations import PrivateConversations
 from qorqut.native_chat.user_input import UserInput
-from qorqut.reminders.service import ReminderService
+from qorqut.schedules.operations import ScheduleOperations
 from qorqut_operations.contracts import InvocationOptions
 from qorqut_operations.records.references import Kind
 
@@ -26,7 +26,7 @@ class OwnerReferenceTests(Harness):
         super().setUp()
         app, registry = self.app, self.registry
         runtime = NS(application=app, registry=registry, paths=NS(runtime='/nonexistent'))
-        ReminderService(NS(application=app, inbox=NS(clock=None), selection=NS(extensions=()), focus=None)).register()
+        ScheduleOperations(NS(application=app, registry=registry), runs=NS(engine=None, zone='UTC')).register()
         Timeline(runtime).register()
         UserInput(runtime).register()
         PrivateConversations(NS(app=app, domains=NS(), clock=None)).register()
@@ -66,11 +66,12 @@ class OwnerReferenceTests(Harness):
     # -- reminders ---------------------------------------------------------------------------------------------------
 
     def test_a_reminder_link_names_its_record_by_type_and_id(self):
-        self.check_task('reminders_create', lambda link: {'text': 'Look at it', 'linked_item': link}, lambda a: a['linked_item'])
-        self.check_task('reminders_update', lambda link: {'reminder_id': str(uuid4()), 'revision': 1, 'linked_item': link},
-                        lambda a: a['linked_item'])
-        cleared = {'text': 'Look at it', 'linked_item': None}
-        self.assertEqual(self.completed('reminders_create', cleared), cleared)
+        base = {'shape': 'reminder', 'target': 'owner', 'text': 'Look at it', 'when': {'kind': 'once', 'at': '2030-01-01T00:00:00Z'}}
+        self.check_task('schedules_message_set', lambda link: {**base, 'linked_item': link}, lambda a: a['linked_item'])
+        self.check_task('schedules_message_set', lambda link: {**base, 'schedule_id': str(uuid4()), 'expected_revision': 1,
+                                                                'linked_item': link}, lambda a: a['linked_item'])
+        cleared = {**base, 'linked_item': None}
+        self.assertEqual(self.completed('schedules_message_set', cleared), cleared)
 
     # -- Focus -------------------------------------------------------------------------------------------------------
 
@@ -136,7 +137,7 @@ class OwnerReferenceTests(Harness):
             kinds = self.registry.get(operation).complete_references.kinds
             self.assertEqual(set(kinds), {'task', 'table', 'signoff', 'action', 'routine', 'entity', 'person', 'topic',
                                           'material', 'reminder'})
-            self.assertEqual(kinds['reminder'], Kind('reminders', 'owner_reminders_list'))
+            self.assertEqual(kinds['reminder'], Kind('reminders', 'schedules_get', scope_stated=False))
             self.assertIsNotNone(kinds['signoff'].visible)
         # An id that names no record of the kind reads as Global, which is what an explicit null states.
         for kind in ('action', 'reminder', 'material', 'person', 'topic', 'entity'):

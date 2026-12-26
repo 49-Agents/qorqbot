@@ -1,42 +1,33 @@
-"""The host's resource tables beside the Operations related-resource resolver: the authorized read of the configured-global
-agent profile.
-
-``HostResources`` is the ``ResourceHost`` of ``qorqut_operations.records.resources``. The active supported global's reach
-(never an agent membership) is the host's; resolving a resource grants nothing the caller's policy would not."""
-
 from qorqut_operations.application.plans import ref
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.records.resources import READ_OPERATIONS as RECORD_READ_OPERATIONS, RelatedResources
+from qorqut_operations.records.resources import READ_OPERATIONS, RelatedResources
 
 from qorqut.agents.global_scope import active_global, reaches_project
 
-# The read operation that authorizes each resource table: the neutral ones.
-READ_OPERATIONS = dict(RECORD_READ_OPERATIONS)
-
 
 class HostResources:
+    """The ``ResourceHost``: an agent is an active global that reaches the selected project, never a project member."""
+
     def __init__(self, application):
         self.application = application
 
     def read_special(self, ctx, uow, kind, identity, builder):
-        if kind == "agent_profiles":
-            # An agent is an active supported global, read without a home: in a selected project it needs only its
-            # derived reach to that active project. Its principal and profile are pinned, never a membership.
-            row = uow.repository(kind, project_id=None).get(identity, required=True)
-            principal = uow.repository("principals").get(identity)
-            if active_global(uow.connection, identity) is None or (
-                    ctx.project_id is not None and not reaches_project(uow.connection, identity, ctx.project_id)):
-                raise DomainError("invalid_assignee", "Assign an active agent in this project")
-            if builder:
-                builder.expect(ref("principals", identity, None), principal)
-                builder.expect(ref(kind, identity, None, "ecosystem" if ctx.project_id else None), row)
-            return row
-        return None
+        if kind != "agent_profiles":
+            return None
+        project_id, connection = ctx.project_id, uow.connection
+        profile = uow.repository(kind, project_id=None).get(identity, required=True)
+        principal = uow.repository("principals").get(identity)
+        if active_global(connection, identity) is None or not (
+                project_id is None or reaches_project(connection, identity, project_id)):
+            raise DomainError("invalid_assignee", "Assign an active agent in this project")
+        if builder:
+            builder.expect(ref("principals", identity, None), principal)
+            builder.expect(ref(kind, identity, None, "ecosystem" if project_id else None), profile)
+        return profile
 
     def project_special(self, kind, row):
         return None
 
 
 def build_related(application, documents) -> RelatedResources:
-    """The host's one related-resource resolver, over the actual Application and document service."""
-    return RelatedResources(application, documents, host=HostResources(application), read_operations=READ_OPERATIONS)
+    return RelatedResources(application, documents, host=HostResources(application), read_operations=dict(READ_OPERATIONS))

@@ -1,0 +1,165 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qorqbot · Focus design preview</title>
+<link rel="stylesheet" href="../../app.css">
+<link rel="stylesheet" href="../../css/agents.css">
+<link rel="stylesheet" href="../../css/agentpane.css">
+<link rel="stylesheet" href="../../css/agent-timeline.css">
+<link rel="stylesheet" href="../../css/overseer.css">
+<link rel="stylesheet" href="../../css/global-tasks.css">
+<link rel="stylesheet" href="../../css/search-field.css">
+<link rel="stylesheet" href="../../css/tasks.css">
+<link rel="stylesheet" href="../../css/conversation.css">
+<link rel="stylesheet" href="../../css/safe-links.css">
+<link rel="stylesheet" href="../../css/agent-focus.css">
+<link rel="stylesheet" href="../../css/writing.css">
+<link rel="stylesheet" href="../../css/status-ball.css">
+<link rel="stylesheet" href="../../css/notes.css">
+<link rel="stylesheet" href="../../css/work-groups.css">
+<link rel="stylesheet" href="../../css/editable-field.css">
+<link rel="stylesheet" href="../../css/record-panel.css">
+<link rel="stylesheet" href="../../css/record-workspace.css">
+<link rel="stylesheet" href="../../css/record-lists.css">
+<link rel="stylesheet" href="../../css/task-move.css">
+<link rel="stylesheet" href="../../css/signoffs.css">
+<link rel="stylesheet" href="../../css/context.css">
+<link rel="stylesheet" href="../../css/review-cards.css">
+<link rel="stylesheet" href="../../css/project-progress.css">
+<link rel="stylesheet" href="../../css/tables.css">
+<link rel="stylesheet" href="../../css/crm.css">
+<link rel="stylesheet" href="../../css/learning.css">
+<link rel="stylesheet" href="../../css/ctxmap.css">
+<link rel="stylesheet" href="../../css/context-source.css">
+<link rel="stylesheet" href="../../css/routines.css">
+<link rel="stylesheet" href="../../css/reminders.css">
+<link rel="stylesheet" href="../../css/global.css">
+<link rel="stylesheet" href="../../css/chat-view.css">
+<link rel="stylesheet" href="../../css/workflow-panel.css">
+<link rel="stylesheet" href="../../css/xterm.css">
+<link rel="stylesheet" href="../../css/global-chat.css">
+<link rel="stylesheet" href="../../css/managed-chat.css">
+<link rel="stylesheet" href="../../css/legacy-terminals.css">
+<link rel="stylesheet" href="../../css/global-progress.css">
+<link rel="stylesheet" href="../../css/agent-fleet.css">
+<link rel="stylesheet" href="../../css/global-calendar.css">
+<link rel="stylesheet" href="../../css/context-brain.css">
+<link rel="stylesheet" href="../../css/global-filing-costs.css">
+<link rel="stylesheet" href="../../css/global-costs.css">
+<link rel="stylesheet" href="../../css/actions.css">
+<link rel="stylesheet" href="../../css/ui-surfaces.css">
+<link rel="stylesheet" href="../../css/agent-workspace.css">
+<link rel="stylesheet" href="../../css/agent-files.css">
+<link rel="stylesheet" href="../../css/agent-explorer.css">
+<link rel="stylesheet" href="../../css/agent-work.css">
+<link rel="stylesheet" href="../../css/expert-agents.css">
+<link rel="stylesheet" href="../../css/onboarding.css">
+<link rel="stylesheet" href="../../css/account-gate.css">
+<link rel="stylesheet" href="../../css/agent-clients.css">
+<link rel="stylesheet" href="../../css/app-update.css">
+<link rel="stylesheet" href="../../css/agent-mode.css">
+<link rel="stylesheet" href="../../css/agent-options.css">
+<link rel="stylesheet" href="../../css/connectors.css">
+<link rel="stylesheet" href="../../css/settings.css">
+<link rel="stylesheet" href="../../css/theme-light.css">
+<link rel="stylesheet" href="../../css/attention-review.css">
+<link rel="stylesheet" href="../../css/phone-workspace.css">
+<link rel="stylesheet" href="../../css/phone-chat.css">
+<link rel="stylesheet" href="../../css/phone-pane.css">
+<link rel="stylesheet" href="review-design.css">
+<div class="agfocus agfocus-surface-open"><section class="agfocus-surface" aria-label="Report"><div class="agfocus-surface-bar"><button type="button" class="quiet agfocus-close" data-surface-close aria-label="Close"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span>Close</span></button><span class="agfocus-surface-title"></span></div><div class="agfocus-surface-body"></div></section></div>
+<script src="../../js/safe-links.js"></script>
+<script>
+const embeddedAgentPane = true; // Skip background notification polling in this fixture.
+const state = {agents:[],project:'demo',projects:[{id:'b1',slug:'demo',name:'Demo'}],session:null,scope:'global'};
+const esc = s => String(s ?? '').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
+let sequence=0;
+const newRequestId = () => 'request-'+(++sequence);
+const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', T_VIEW_ICON={signoffs:''};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
+const base = (id,input,title) => ({id,state:'pending',category:'input_request',operation_name:'signoffs_input_create',review_project_id:null,status_revision:1,proposal_revision:1,
+  payload_hash:'hash-'+id,actionable:true,title,created_at:'2026-11-12T12:00:00Z',input,input_kind:input.kind,attention:{notify:1,urgent:0,blocking:0},preview:{changes:[]}});
+const report = id => base(id,{title:'Daily report, 12 Nov',kind:'acknowledge',selection_mode:'none',choices:[],selection_required:false,notes_required:false,response_policy:'owner_only',
+  explanation:'## Forgotten\n\nNothing was dropped.\n\n## Done\n\n- Linden contract **sent** ([contract](/files/view?path=linden.pdf))\n- Invoice filed'},'Daily report, 12 Nov');
+const question = id => base(id,{title:'Choose a date',kind:'question',selection_mode:'none',choices:[],selection_required:false,notes_required:true,response_policy:'owner_only',
+  explanation:'Which date works?'},'Choose a date');
+const items={report:report('report'),card:report('card'),question:question('question'),note:report('note')};
+const api = async url => {
+  if(url === '/session') return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
+  if(url.startsWith('/root/signoffs?')) return {data:{items:['report','question','note'].map(id=>items[id]).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
+    review_project_id:null,counts:{pending:3},to_read:2,next_cursor:null}};
+  return {data:{signoff:structuredClone(items[url.split('/').pop()])}};
+};
+const posts=[];
+const post = async (url,body) => {
+  const id=url.split('/').at(-2); posts.push({id,action:url.split('/').at(-1),body:structuredClone(body)});
+  const s=items[id]; s.state='answered'; s.actionable=false; s.status_revision++; s.decision_state='acknowledged';
+  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:body.notes?'message-'+id:null,selected_choices:[]};
+  return {data:{signoff:structuredClone(s)}};
+};
+// The private conversation is its own component; this records how the card mounts it.
+const comments=[];
+function conversationMount(host,source,adapter) {
+  if(host._conversation) return host._conversation;
+  const record={source,adapter,expanded:false,disposed:false};comments.push(record);
+  host.innerHTML='<textarea class="comment-box" aria-label="'+esc(adapter.ariaLabel)+'" placeholder="'+esc(adapter.placeholder)+'"></textarea>';
+  return host._conversation={expand(){record.expanded=true;},refresh(){},dispose(){record.disposed=true;}};
+}
+</script>
+<script src="../../js/feedback.js"></script>
+<script src="../../js/chat-view.js"></script>
+<script src="../../js/relative-time.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
+<script src="../../js/signoffs.js"></script>
+<script>
+const SVG_X = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>`;
+const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2 4.8 8.5 9.5 3.5"/></svg>`;
+</script>
+<script src="../../js/signoff-attention.js"></script>
+<script>
+const title = 'Your active Northfield items (Dec 9)';
+items.report.title = items.report.input.title = title;
+items.report.input.explanation = `> what is active right now for me at Northfield?
+
+From the records now (Northfield, its website and its shop).
+
+**Needs you**
+
+- **Sign lease renewal** — Lease renewal for the workshop: sign and send
+- **Choose paint colour** — Samples: two greens and one grey for the front door
+- **Review build briefs** — Briefs: the bench build and the shelf build
+
+**Your work**
+
+- **Order spare parts** — Order the 3 spare parts for the lathe (by Jan 15)
+- **Review supplier list** — Supplier list: two entries have an old address
+- **Update price list** — Add the new oak and ash prices before printing
+- **Repair back window** — New glass for the back window (blocked)
+- **Hang the tool rack** — Tool rack: ten hooks beside the lathe
+- **Research glue types** — Notes: which wood glue holds up outdoors
+- **Sort the wood store** — Sort the wood store (long boards, short boards)
+- **Review safety sheet** — Safety sheet: the first page, the machines (saw guards, dust bags), first aid, a map of the exits
+- **Start stock count** — Stock count (from Dec 28)
+
+**Waiting**
+
+- **Timber delivery** — Timber delivery; read the delivery terms together
+- **School visit** — School visit for two classes
+- **Compare new saws** — Compare the three new saws (waits on your notes)
+- **Trade fair** — Trade fair stand; spare lamps; a table for the leaflets`;
+const panel=document.querySelector('.agfocus-surface');
+window.focusExpansion={open({mount}){
+  let before;
+  const dispose=mount(panel.querySelector('.agfocus-surface-body'),{
+    isCurrent:()=>!panel.hidden,setBeforeLeave:fn=>before=fn,
+    setTitle:t=>panel.querySelector('.agfocus-surface-title').textContent=t
+  });
+  panel.querySelector('button').onclick=async()=>{if(await before()){dispose();panel.hidden=true}};
+}};
+sgFocusOpen(title,{global:true,execution:true,workspace:()=> 'scope:global',item:()=>({id:'report',projectId:null})});
+</script>

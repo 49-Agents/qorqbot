@@ -6,8 +6,8 @@ approval or execution bindings. The shared application, SQLite, existing MCP,
 and dashboard HTTP transports remain authoritative.
 
 For editable content, use [Draft reviews](DRAFT-REVIEWS.md): the same input
-request lifecycle with owner-edited fields, saved versions and a returned draft.
-Returning a draft is separate from approval to execute an action.
+request lifecycle with owner-edited fields, saved versions, and Approve or Reject.
+Approving a draft is the owner's yes to its text; an action with its own approval card still needs that card.
 
 ## Agent operations
 
@@ -124,7 +124,10 @@ Active ecosystem Ordubashy may additionally reprioritize other agents' accessibl
 pending signoffs. This is attention-only authority; cancellation, answers,
 approvals and execution controls do not expand. Owner snoozes are preserved.
 The settings are `notify`, `urgent`, `blocking`, `reason`, and optional timezone-
-aware `deadline`. Urgent/blocking requires a reason. Deadline is explanatory
+aware `deadline`. Switching `notify` on sends one message within a minute; urgent and
+blocking ones repeat hourly. The result's `notification` says what is sent and when.
+A card that waits longer than a day is in the daily summary, also with `notify` off.
+Urgent/blocking requires a reason. Deadline is explanatory
 metadata; it does not silently escalate priority. Omitting attention on a
 repeat input creation preserves the existing settings.
 
@@ -150,9 +153,15 @@ the daily report is one. The engine enforces what makes it different:
 - `urgent` and `blocking` are refused. `notify` defaults to true and produces one
   individual delivery when the item is posted. It is not repeated and is not part of
   the daily summary. An owner snooze delivers it once more when the snooze ends.
-- The response is empty. `respond` refuses notes and choices; the item becomes
-  `answered` and reads as `decision_state: acknowledged`. The proposer receives the
-  usual `response_submitted` event.
+- The response has no choices. `respond` refuses choices but accepts one optional comment
+  (dashboard `body.notes`, stored as a Signoff note, `decision.message_id` and `decision.notes`);
+  the item becomes `answered` and reads as `decision_state: acknowledged` with or without it.
+  The proposer receives one `response_submitted` event, carrying the comment, not a second
+  `note_added` event. The event records the comment's note id (`response_note_id`, hinted as
+  `has_owner_note` in `inbox_list`); `inbox_acknowledge` then requires `note_refs` naming that
+  event and `decision.message_id` (or `reviewed_history: true` for an older event whose note
+  cannot be determined), checks the whole batch before clearing anything and leaves blank
+  acknowledgements, other events and already acknowledged deliveries as before.
 - Creating one with the `request_key` of a pending one and different content cancels
   the pending one and creates the new one in the same transaction; the new preview
   records `replaces_id`. Questions and draft reviews keep `request_conflict`.
@@ -199,8 +208,9 @@ as context, tasks, or Stories.
 Urgent OR blocking notified items deliver immediately and hourly until resolved.
 A pending blocking Signoff is framed in red in the dashboard: its chip in the
 Signoff queue and its row in every Signoffs list.
-There are no quiet hours. Ordinary notified items collect into one summary at
-08:00 `America/New_York` each day, including previously reported pending items.
+There are no quiet hours. Any other item is delivered once when its notification is
+switched on. One summary at 08:00 `America/New_York` each day lists the items that still
+wait: those with their notification on, and every one that has waited longer than a day.
 The zone handles daylight saving changes. Empty summaries are skipped. On restart,
 missed intervals coalesce into a current delivery rather than replaying a backlog.
 
@@ -208,7 +218,7 @@ The existing Signoff service worker checks notification scheduling every 15
 seconds, in short serialized database transactions. Assembly/imports do not start
 workers or create deliveries. Each delivery has a stable unique key. A new
 reminder replaces an older undismissed delivery for the same item/owner; a new
-summary replaces its previous summary. Delivery reads recheck ownership,
+summary replaces its previous summary and the older deliveries of the items it lists. Delivery reads recheck ownership,
 notification settings, pending status and snooze. Answered, cancelled, superseded,
 and inaccessible items disappear from pending deliveries without deleting history.
 
@@ -221,18 +231,25 @@ currently deliverable items. The same owner/scope checks apply to every read.
 `POST /api/me/attention/deliveries/<id>/dismiss` takes `{}` and acknowledges only
 that delivery, idempotently. `POST /api/me/attention/signoffs/<id>/snooze` takes an
 absolute timezone-aware `until` in the next 30 days. Retrying the same future
-value is safe. Snooze defers delivery, not resolution or red indicators. The UI
-provides a four-hour snooze shortcut; ordinary snoozes resume with a future daily
-summary. Normal hourly repetition is automatic and requires no snooze action.
+value is safe. Snooze defers delivery, not resolution or red indicators, and keeps
+the item out of the Signoff queue in Focus until its time. Every waiting card has a
+**Later** button with In 1 hour, Tomorrow 9:00, Next week and Pick a time, in the
+installation's time zone; the card stays `pending` and no agent is told. A card nobody
+set a notification for can be put off too, and nothing is sent when it returns. An item
+whose notification is on is delivered again when its snooze ends. Normal hourly repetition is automatic and requires no snooze action.
 
-The dashboard polls attention every 15 seconds and on window focus. Bell toasts
-appear bottom-right across workspaces, never navigate automatically, and provide
-explicit navigation, dismiss and snooze controls. Ordinary summaries contain
-clickable project rows. One toast is displayed at a time, prioritizing urgent/
-blocking individual deliveries. Project badges and the pane's urgent section
-include pending urgent/blocking items even when snoozed or notification is off.
+The dashboard polls attention every 15 seconds and on window focus. What waits is on
+the strip in Focus: each item says its name while the row has room and is an icon when
+it is full. No pop-up card announces a Signoff. An answer the server refuses says why
+where it was given: under its row in a list, or on its card, which opens again (an owner
+who is typing somewhere else by then gets one line with **Open** instead). A rejection
+that needs a reason puts the cursor in the reason box. On a touch screen one tap on a row
+decides only Approve, Acknowledge and Done; a question with real choices opens its card.
+Project badges include pending urgent/blocking items even when snoozed or notification is off.
 The configured [Telegram bridge](TELEGRAM-OWNER-BRIDGE.md) can also deliver Signoff
-notifications. Owner reminders and agent response-inbox delivery are separate.
+notifications, and only while Telegram is set up: its posts come from the bridge, which runs only while Telegram is ready and
+switched on for an agent: a card for each item with its notification on, and one message for the daily summary. So an
+installation that has not set it up gets no post and no notice, exactly as one that never had Telegram. Owner reminders and agent response-inbox delivery are separate.
 
 ## Installation and verification
 
@@ -244,5 +261,5 @@ change adopts no agent pin. Existing roles remain usable with explicit overrides
 Offline tests cover input/decision integrity, response races, scope,
 owner/task counts, reminders, snooze, summary timing, and HTTP/MCP. Dashboard
 browser tests exercise notes, fixed choice geometry, keyboard interaction,
-response history, badges, cross-project navigation and toast actions with
+response history, badges and cross-project navigation with
 synthetic data. No test uses production projects or provider credentials.

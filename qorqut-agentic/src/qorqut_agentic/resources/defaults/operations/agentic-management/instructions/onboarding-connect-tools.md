@@ -13,18 +13,17 @@ complete the step with an empty list.
 
 ## Connect each one
 
-The agent browser is the default path and works with both Claude Code and
-Codex. For each site, one at a time:
+This website setup opens Shared Chrome from Claude Code or Codex. For each site, one at a time:
 
 1. Call `website_sign_in` with action `open` and the site.
 2. Ask the owner to sign in as its result says: a browser-action Signoff shown
    with `request_user_input`, whose message, such as "Sign in to Gmail.", is
    the only text you write for it (without a tab reference in the result, tell
-   them in one line to sign in through your Browser tab). Then wait for their
+   them in one line to sign in through your Browser view). Then wait for their
    answer. Only if they cannot use it, ask for the password or code and type it
    yourself; never repeat it or write it anywhere else.
 3. Confirm it worked: `website_sign_in` with action `status` only shows that the
-   site left cookies, so open the site and check that the
+   site left cookies, so open the site in Shared Chrome and check that the
    owner's account is signed in. Read only; send, change or post nothing.
 4. Tell the owner in one line that the site is connected, or what went wrong.
 
@@ -54,17 +53,25 @@ Tell the owner plainly, once, and only for tools they asked about:
   Global Settings with `environment_set`.
 - **OpenRouter** (voice input) has its own step after this one. Do not offer it
   here.
-- **WhatsApp**: run `whatsapp_setup` with `start`, then ask the owner to scan
-  the code in Settings > Connections > WhatsApp with their phone. The code is
-  never shown in Chat. Sending always needs their approval in a Signoff.
+- **WhatsApp**: run `extensions_setup` with `start` for `whatsapp`, then ask
+  the owner to scan the code on the WhatsApp card (Settings, Connections) with
+  WhatsApp on their phone (Settings, Linked devices, Link a device). The code
+  is never shown in Chat, and you never ask for it. Sending always needs their
+  approval in a Signoff.
+- **iMessage** (only when Qorqbot runs on a Mac): run `extensions_setup` with
+  `start` for `imessage` while the owner is at that Mac, because macOS asks them
+  there. If it needs attention, tell them the one switch it names and start
+  again. Sending always needs their approval in a Signoff.
 - **Google** (Gmail, Google Calendar): run the Google set-up above. The owner
   approves it once on a card, and signs in to Google themselves in the live
   browser view; never ask for or type their Google password.
 - **Slack**: when the owner's chat tool is Slack, or they ask for Slack, read
   `agentic-management/set-up-slack` and follow it instead of a plain browser
-  sign-in. You do every step in the agent browser; the owner copies nothing.
-- **Telegram and Fastmail** are optional parts of the installation itself and
-  cannot be added from a conversation. Record the request as open.
+  sign-in. You do every step in the agent browser, then hand in the two tokens
+  (`app_token` and `user_token`) with `extensions_setup` `give`; the owner
+  copies nothing.
+- **Telegram**: Ordubashy sets it up with `telegram_setup`, and the owner
+  presses Start on the link the card shows.
 
 ## Completing
 

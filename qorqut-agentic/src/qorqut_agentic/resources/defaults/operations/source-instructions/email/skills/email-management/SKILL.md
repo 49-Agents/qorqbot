@@ -1,6 +1,6 @@
 ---
 name: qorqut-plugin-email-management
-description: Use for any email request - reading, searching, drafting, replying, forwarding, sending or organizing mail in Gmail or another mailbox; choosing which account, inbox or sender to use; and recording or changing the owner's saved mail instructions. Start from the owner's local mail instructions named in this skill.
+description: Use for any email request - reading, searching, drafting, replying, forwarding, sending or organizing mail in Gmail or another mailbox; choosing which account, inbox or sender to use; and recording the owner's accounts and how mail is reached. Start from the local mail instructions named in this skill.
 read_for: Email, whether reading, searching, drafting, sending or organizing mail
 ---
 
@@ -32,6 +32,7 @@ These hold even before you open the local files:
 - Outgoing mail through other access methods (new, reply, forward) waits for the owner's saved approval unless the local
   instructions explicitly say otherwise. A draft, a queued action or an unconfirmed send is never
   reported as delivered.
-- Record a new fact or preference in the local files, tell the owner what changed and where, and
-  never put passwords, tokens or codes in them. Do not write it into generated skill files or
-  package source.
+- Record a new fact about an account, address, alias or way of reaching mail in the local `inboxes/`
+  or `providers/` files, tell the owner what changed and where, and never put passwords, tokens or
+  codes in them. Do not write it into generated skill files or package source.
+- Relay the owner's recurring email preference to Ordubashy, who proposes it with preference_set for the owner to approve the diff. Apply current directions only to their stated work. Never edit local files to activate a rule.

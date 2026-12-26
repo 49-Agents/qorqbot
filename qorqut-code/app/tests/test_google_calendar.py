@@ -22,7 +22,7 @@ import httpx
 from qorqut.extension_private import PrivateFolder
 from qorqut_operations.contracts import DomainError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
 
 from qorqut_google import store  # noqa: E402
 from qorqut_google.calendar import CALENDAR_SCOPE, CONNECTION_ID, RECONNECT, Calendar, GoogleCalendar, Tokens  # noqa: E402
@@ -190,6 +190,7 @@ class SharedKeyTests(Base):
         with self.open() as provider:
             provider.calendars()
         self.google.keys["second-refresh-key"] = "second-client-id"
+        store.forget(self.folder)
         self.connect(email="second@example.com", client_id="second-client-id", refresh_token="second-refresh-key")
         with self.open() as provider:
             provider.calendars()
@@ -382,7 +383,8 @@ class AdapterTests(Base):
 
 
 class ConnectHelperTests(unittest.TestCase):
-    """``./qorqbot calendar-connect`` runs ``qorqut_google.calendar_connect``: it moved with the adapter and is unchanged."""
+    """``./qorqbot calendar-connect`` runs ``qorqut_google.calendar_connect`` with the folder's code on the import path; with the
+instance it also leaves the marker that makes Google ready for Calendar alone."""
 
     def test_the_helper_keeps_its_two_calendar_scopes_and_asks_for_no_gmail_access(self):
         from qorqut_google import calendar_connect
@@ -401,6 +403,45 @@ class ConnectHelperTests(unittest.TestCase):
                 calendar_connect.main(["--config", str(path), "--name", "main"])
             self.assertEqual(caught.exception.code, 2)
             self.assertFalse(path.exists())
+
+    def connect(self, directory, *extra, connected=False):
+        """Run the helper with a stand-in for Google's own steps; returns the instance folder."""
+        import json
+        import os
+        from unittest import mock
+        from qorqut.extension_private import PrivateFolder
+        from qorqut_google import calendar_connect, store
+        instance = Path(directory).resolve() / "instance"
+        (instance / "config").mkdir(parents=True, mode=0o700)
+        os.chmod(instance, 0o700)
+        if connected:
+            store.save(PrivateFolder(instance, "google"), {
+                "email": "owner@example.test", "client_id": "fake-client", "client_secret": "fake-secret", "refresh_token": "fake-refresh",
+                "scopes": ["https://www.googleapis.com/auth/calendar"], "agent_id": "agent-1", "connected_at": "2026-11-29T10:00:00Z"})
+        connection = {"provider": "google", "email": "owner@example.test", "client_id": "fake-client", "client_secret": "fake-secret",
+                      "refresh_token": "fake-refresh"}
+        arguments = ["--config", str(instance / "config" / "calendar.json"), "--name", "main", "--google-client", "client.json"]
+        with mock.patch.object(calendar_connect, "google", return_value=connection), contextlib.redirect_stdout(io.StringIO()):
+            calendar_connect.main([*arguments, *(item.format(instance=instance) for item in extra)])
+        saved = json.loads((instance / "config" / "calendar.json").read_text())["connections"]["main"]
+        self.assertEqual(saved["provider"], "google")
+        return PrivateFolder(instance, "google")
+
+    def test_with_an_instance_the_helper_leaves_the_marker_that_makes_google_ready_for_calendar_alone(self):
+        from qorqut_google import store
+        with tempfile.TemporaryDirectory() as directory:
+            folder = self.connect(directory, "--instance-root", "{instance}")
+            self.assertTrue(store.load_calendar_only(folder))
+            self.assertEqual(sorted(path.name for path in folder.path.iterdir()), [store.CALENDAR_ONLY])
+
+    def test_a_saved_key_needs_no_marker_and_a_run_without_an_instance_leaves_none(self):
+        from qorqut_google import store
+        with tempfile.TemporaryDirectory() as directory:
+            folder = self.connect(directory, "--instance-root", "{instance}", connected=True)
+            self.assertFalse(store.load_calendar_only(folder))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = self.connect(directory)
+            self.assertFalse(folder.path.exists())
 
 
 if __name__ == "__main__":

@@ -12,6 +12,30 @@ def at(moment):
 
 
 class RunQueueTests(ExperienceCase):
+    def setUp(self):
+        super().setUp()
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('flare',?,'x','open')", (self.lead,))
+
+    def test_no_open_flares_records_a_skipped_slot_without_starting(self):
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE flares SET state='closed'")
+        identity, = self.due()
+        run = self.row(identity)
+        self.assertEqual((run['state'], run['started_at'], run['finished_at'], run['result_json']),
+                         ('done', None, at(self.now), {'skipped': 'no open flares'}))
+        self.pass_(); self.pass_()
+        self.assertEqual(self.opener.opened, [])
+        self.assertEqual(self.due(), [])
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE flares SET state='open'")
+        self.assertEqual(self.due(), [])
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE flares SET state='closed'")
+        self.now = SUNDAY.replace(hour=6, minute=0, second=10)
+        review, = self.due()
+        self.assertEqual((self.row(review)['kind'], self.row(review)['state']), ('review', 'queued'))
+
     def due(self, force=True):
         with self.runtime.database.transaction() as uow:
             return self.runs.due(uow, force=force)
@@ -22,11 +46,7 @@ class RunQueueTests(ExperienceCase):
                 'SELECT id FROM experience_runs WHERE kind=COALESCE(?,kind) ORDER BY slot, id', (kind,))]
 
     def finish(self, run_id):
-        run = self.row(run_id)
-        more = {}
-        if run['kind'] == 'extraction':
-            more['conversations_end'] = self.ok('experience_conversations', {'run_id': run_id})['end_token']
-        return self.ok('experience_run_finish', {'run_id': run_id, 'summary': 'Done.', **more})['run']
+        return self.ok('experience_run_finish', {'run_id': run_id, 'summary': 'Done.'})['run']
 
     # ----- what is due -------------------------------------------------------------------------------------------------
 
@@ -75,6 +95,8 @@ class RunQueueTests(ExperienceCase):
         self.opener.wake = False                      # the agent is switched off: nothing starts
         first, = self.due()
         self.pass_()
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE flares SET state='closed'")
         self.now += timedelta(days=1)
         self.assertEqual(self.due(), [first])
         run, = self.runs_of()
@@ -124,12 +146,14 @@ class RunQueueTests(ExperienceCase):
         self.opener.conversation, self.opener.phase = 'yesterday', 'working'
         self.pass_()
         self.assertEqual((self.opener.opened, self.row(run)['state']), ([], 'queued'))
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("INSERT INTO flares(id,agent_id,raised_at,state) VALUES('another',?,'x','open')", (self.lead,))
         self.opener.phase = 'idle'
         self.pass_()
         opened, = self.opener.opened
         self.assertEqual((opened['closing'], opened['key']), ('yesterday', f'experience:{run}:1'))
         self.assertTrue(opened['text'].startswith('<qorqut-workflow>\nScheduled workflow: experience extraction.\nRun: ' + run))
-        self.assertIn('Period to read: 2026-11-21T03:00:00.000000Z to 2026-11-22T03:00:00.000000Z', opened['text'])
+        self.assertIn('Open flares to review: 2.', opened['text'])
         self.pass_()
         row = self.row(run)
         self.assertEqual((row['state'], row['conversation_id'], row['agent_id'], row['attempts']),
@@ -209,7 +233,7 @@ class RunQueueTests(ExperienceCase):
             """A run marked running whose conversation was never recorded, and the conversation the agent runs now."""
             run, = self.due()
             self.pass_()
-            self.runs._starting = None                # the service stopped before the open reported back
+            self.runs.driver._flows.clear()          # the service stopped before the open reported back
             with self.runtime.database.transaction() as uow:
                 uow.repository('experience_runs').update(run, {'conversation_id': None})
                 uow.connection.execute(

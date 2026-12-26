@@ -1,14 +1,3 @@
-"""The typed host metadata contribution of native-session Chat.
-
-Eight tables of durable *metadata*: session bindings, per-agent counters, capture/index cursors, input requests and their
-receipts, the append-only input event ledger, reply completions, owner read boundaries and the positions of the native user
-turns (``native_owner_turns``: where each one starts in the archive and when, never its text). None of them is a message-body
-authority: the transcript archive owns conversation content, an input row keeps its text only while the input is not yet
-visible in the native conversation, and a reply row keeps a derived notification preview that the archive can rebuild.
-
-The contribution is registered in ``composition.assembly``; the generated retained-domain schema is not touched.
-"""
-
 from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
@@ -16,271 +5,192 @@ from qorqut_operations.storage.specs import TableSpec
 
 OWNER = "native-chat"
 
-_SESSIONS_IMMUTABLE = frozenset({"id", "agent_id", "provider", "conversation_id", "generation", "transport", "process_pid",
-                                 "process_started", "owner", "observed_at"})
-_INPUTS_IMMUTABLE = frozenset({"id", "agent_id", "session_id", "origin", "input_type", "source_key", "attempt", "request_hash",
-                               "principal_id", "sensitive", "steer", "marker", "sequence", "created_at"})
-_CAPTURES_IMMUTABLE = frozenset({"agent_id", "provider", "conversation_id", "transcript_path", "created_at"})
-
-TABLE_SPECS = {
-    "native_agent_counters": TableSpec(("agent_id",), revision_column=None),
-    "native_sessions": TableSpec(("id",), revision_column=None),
-    "native_captures": TableSpec(("agent_id", "provider", "conversation_id"), revision_column=None),
-    "native_inputs": TableSpec(("id",), revision_column=None),
-    "native_input_events": TableSpec(("id",), mutable=False, revision_column=None),
-    "native_replies": TableSpec(("id",), mutable=False, revision_column=None),
-    "native_reads": TableSpec(("agent_id", "principal_id"), revision_column=None),
-    "native_owner_turns": TableSpec(("id",), mutable=False, revision_column=None),
+# Columns that never change, in the order of the guard triggers; a line break here is one in the trigger's text.
+_IDENTITY = {
+    "native_sessions": "id agent_id provider\nconversation_id generation\ntransport process_pid\nprocess_started owner",
+    "native_inputs": "id agent_id session_id\norigin input_type source_key\nattempt request_hash principal_id\n"
+                     "sensitive steer marker sequence\ncreated_at",
+    "native_held_inputs": "id agent_id principal_id\ncompaction_id source_key\nrequest_hash body sensitive\n"
+                          "metadata_json sequence created_at",
+    "native_captures": "agent_id provider conversation_id\ntranscript_path created_at",
 }
+IMMUTABLE_FIELDS = {table: frozenset(names.split()) for table, names in _IDENTITY.items()}
+IMMUTABLE_FIELDS["native_sessions"] |= {"observed_at"}
 
-IMMUTABLE_FIELDS = {
-    "native_sessions": _SESSIONS_IMMUTABLE,
-    "native_inputs": _INPUTS_IMMUTABLE,
-    "native_captures": _CAPTURES_IMMUTABLE,
-}
+_APPEND_ONLY = "native_input_events", "native_replies", "native_owner_turns"
+TABLE_SPECS = {table: TableSpec(tuple(keys.split()), mutable=table not in _APPEND_ONLY, revision_column=None) for table, keys in {
+    "native_agent_counters": "agent_id", "native_sessions": "id", "native_captures": "agent_id provider conversation_id",
+    "native_inputs": "id", "native_held_inputs": "id", "native_input_events": "id", "native_replies": "id",
+    "native_reads": "agent_id principal_id", "native_owner_turns": "id"}.items()}
+
+
+# The host compares every statement below with the stored text of an existing database, so each stays byte for byte.
+
+def _table(name, *columns):
+    return f"CREATE TABLE {name} (\n    " + ",\n    ".join(columns) + "\n) STRICT"
+
+
+def _trigger(table, suffix, event, message, when=""):
+    condition = f"WHEN {when}\n" if when else ""
+    return (f"CREATE TRIGGER {table}_{suffix} BEFORE {event} ON {table}\n{condition}"
+            f"BEGIN\n    SELECT RAISE(ABORT, '{message}');\nEND")
+
+
+def _keep(table, message, *events):
+    return [_trigger(table, f"no_{event.lower()}", event, message) for event in events or ("DELETE",)]
+
+
+def _changed(names):
+    return "\n  OR ".join(" OR ".join(f"NEW.{name} IS NOT OLD.{name}" for name in line.split()) for line in names.split("\n"))
+
+
+def _back(*names):
+    return " OR ".join(f"NEW.{name} < OLD.{name}" for name in names)
+
+
+def _in(values):
+    return "(" + ",".join(f"'{value}'" for value in values.split()) + ")"
+
+
+def _count(name):
+    return f"{name} INTEGER NOT NULL DEFAULT 0 CHECK({name} >= 0)"
+
+
+def _positive(name):
+    return f"{name} INTEGER NOT NULL CHECK({name} >= 1)"
+
+
+def _flag(name):
+    return f"{name} INTEGER NOT NULL DEFAULT 0 CHECK({name} IN (0,1))"
+
+
+def _json(name):
+    return f"{name} TEXT NOT NULL DEFAULT '{{}}' CHECK(json_valid({name}))"
+
+
+def _text(name, longest):
+    return f"{name} TEXT NOT NULL CHECK(length({name}) BETWEEN 1 AND {longest})"
+
+
+def _optional(name, longest):
+    return f"{name} TEXT CHECK({name} IS NULL OR length({name}) <= {longest})"
+
+
+def _choice(name, values, default=""):
+    return f"{name} TEXT NOT NULL {default}CHECK({name} IN {_in(values)})"
+
+
+def _principal(name):
+    return f"{name} TEXT NOT NULL REFERENCES principals(id)"
+
+
+_ID = "id TEXT PRIMARY KEY"
+_DIGEST_ID = "id TEXT PRIMARY KEY CHECK(length(id) = 64)"
+_AGENT, _PRINCIPAL = _principal("agent_id"), _principal("principal_id")
+_CONVERSATION = _choice("provider", "claude codex"), _text("conversation_id", 256)
+_SESSION = "session_id TEXT REFERENCES native_sessions(id)"
+_CREATED, _UPDATED, _SETTLED = "created_at TEXT NOT NULL", "updated_at TEXT NOT NULL", "settled_at TEXT"
+_REQUEST_HASH = "request_hash TEXT NOT NULL CHECK(length(request_hash) = 64)"
+_STATE = _choice("state", "waiting submitting submitted uncertain failed undelivered")
+_PRIVATE = "CHECK(sensitive = 0 OR body IS NULL)"
+_RECORD = (*_CONVERSATION, _text("archive_id", 400), _choice("identity_kind", "native_id raw_range"), _text("identity_key", 400))
+_POSITION = ("receipt_id TEXT NOT NULL", "raw_offset INTEGER NOT NULL CHECK(raw_offset >= 0)",
+             "raw_length INTEGER NOT NULL CHECK(raw_length > 0)")
+_ONE_PER_RECORD = "UNIQUE(agent_id, provider, conversation_id, archive_id, identity_kind, identity_key)"
+_READ_COMPLETION = "SELECT 1 FROM native_replies WHERE agent_id = NEW.agent_id AND completion_sequence = NEW.last_read_sequence)"
 
 SCHEMA = (
-    """CREATE TABLE native_agent_counters (
-    agent_id TEXT PRIMARY KEY REFERENCES principals(id),
-    session_generation INTEGER NOT NULL DEFAULT 0 CHECK(session_generation >= 0),
-    completion_sequence INTEGER NOT NULL DEFAULT 0 CHECK(completion_sequence >= 0),
-    input_sequence INTEGER NOT NULL DEFAULT 0 CHECK(input_sequence >= 0),
-    work_sequence INTEGER NOT NULL DEFAULT 0 CHECK(work_sequence >= 0),
-    user_sequence INTEGER NOT NULL DEFAULT 0 CHECK(user_sequence >= 0),
-    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
-    updated_at TEXT NOT NULL
-) STRICT""",
-    """CREATE TABLE native_sessions (
-    id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    provider TEXT NOT NULL CHECK(provider IN ('claude','codex')),
-    conversation_id TEXT NOT NULL CHECK(length(conversation_id) BETWEEN 1 AND 256),
-    generation INTEGER NOT NULL CHECK(generation >= 1),
-    transport TEXT NOT NULL CHECK(transport IN ('terminal','codex_queue','managed')),
-    process_pid INTEGER NOT NULL CHECK(process_pid > 0),
-    process_started TEXT NOT NULL CHECK(length(process_started) BETWEEN 1 AND 40),
-    owner TEXT CHECK(owner IS NULL OR length(owner) <= 200),
-    transcript_path TEXT CHECK(transcript_path IS NULL OR length(transcript_path) BETWEEN 1 AND 4096),
-    observed_at TEXT NOT NULL,
-    verified_at TEXT NOT NULL,
-    ended_at TEXT,
-    end_reason TEXT CHECK(end_reason IS NULL OR length(end_reason) <= 120),
-    final_captured_at TEXT,
-    UNIQUE(agent_id, generation)
-) STRICT""",
-    """CREATE TABLE native_captures (
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    provider TEXT NOT NULL CHECK(provider IN ('claude','codex')),
-    conversation_id TEXT NOT NULL CHECK(length(conversation_id) BETWEEN 1 AND 256),
-    transcript_path TEXT NOT NULL CHECK(length(transcript_path) BETWEEN 1 AND 4096),
-    session_id TEXT REFERENCES native_sessions(id),
-    receipt_id TEXT,
-    receipt_sequence INTEGER NOT NULL DEFAULT 0 CHECK(receipt_sequence >= 0),
-    captured_length INTEGER NOT NULL DEFAULT 0 CHECK(captured_length >= 0),
-    indexed_offset INTEGER NOT NULL DEFAULT 0 CHECK(indexed_offset >= 0),
-    index_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(index_state_json)),
-    complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1)),
-    finalized INTEGER NOT NULL DEFAULT 0 CHECK(finalized IN (0,1)),
-    error_code TEXT CHECK(error_code IS NULL OR length(error_code) <= 120),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(agent_id, provider, conversation_id)
-) STRICT""",
-    """CREATE TABLE native_inputs (
-    id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    session_id TEXT NOT NULL REFERENCES native_sessions(id),
-    origin TEXT NOT NULL CHECK(origin IN ('owner','system')),
-    input_type TEXT NOT NULL CHECK(input_type IN ('chat','telegram','broadcast','direct_message','inbox_nudge','bootstrap_recovery')),
-    source_key TEXT NOT NULL CHECK(length(source_key) BETWEEN 1 AND 200),
-    attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1),
-    request_hash TEXT NOT NULL CHECK(length(request_hash) = 64),
-    principal_id TEXT REFERENCES principals(id),
-    body TEXT CHECK(body IS NULL OR length(body) <= 70000),
-    sensitive INTEGER NOT NULL DEFAULT 0 CHECK(sensitive IN (0,1)),
-    steer INTEGER NOT NULL DEFAULT 0 CHECK(steer IN (0,1)),
-    marker TEXT CHECK(marker IS NULL OR length(marker) BETWEEN 8 AND 120),
-    metadata_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(metadata_json)),
-    state TEXT NOT NULL CHECK(state IN ('waiting','submitting','submitted','uncertain','failed','undelivered')),
-    reason TEXT CHECK(reason IS NULL OR length(reason) <= 200),
-    evidence_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(evidence_json)),
-    sequence INTEGER NOT NULL CHECK(sequence >= 1),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    settled_at TEXT,
-    CHECK((origin = 'system') = (input_type IN ('inbox_nudge','bootstrap_recovery'))),
-    CHECK(sensitive = 0 OR body IS NULL),
-    CHECK(marker IS NULL OR origin = 'system'),
-    UNIQUE(agent_id, source_key, attempt),
-    UNIQUE(agent_id, sequence)
-) STRICT""",
-    """CREATE UNIQUE INDEX native_inputs_marker ON native_inputs(marker) WHERE marker IS NOT NULL""",
-    """CREATE INDEX native_inputs_queue ON native_inputs(agent_id, state, sequence)""",
-    """CREATE INDEX native_inputs_session ON native_inputs(session_id, state)""",
-    """CREATE TABLE native_input_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    input_id TEXT NOT NULL REFERENCES native_inputs(id),
-    state TEXT NOT NULL CHECK(state IN ('waiting','submitting','submitted','uncertain','failed','undelivered')),
-    reason TEXT CHECK(reason IS NULL OR length(reason) <= 200),
-    evidence_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(evidence_json)),
-    created_at TEXT NOT NULL
-) STRICT""",
-    """CREATE INDEX native_input_events_input ON native_input_events(input_id, id)""",
-    """CREATE TABLE native_replies (
-    id TEXT PRIMARY KEY CHECK(length(id) = 64),
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    provider TEXT NOT NULL CHECK(provider IN ('claude','codex')),
-    conversation_id TEXT NOT NULL CHECK(length(conversation_id) BETWEEN 1 AND 256),
-    archive_id TEXT NOT NULL CHECK(length(archive_id) BETWEEN 1 AND 400),
-    identity_kind TEXT NOT NULL CHECK(identity_kind IN ('native_id','raw_range')),
-    identity_key TEXT NOT NULL CHECK(length(identity_key) BETWEEN 1 AND 400),
-    completion_sequence INTEGER NOT NULL CHECK(completion_sequence >= 1),
-    session_id TEXT REFERENCES native_sessions(id),
-    receipt_id TEXT NOT NULL,
-    raw_offset INTEGER NOT NULL CHECK(raw_offset >= 0),
-    raw_length INTEGER NOT NULL CHECK(raw_length > 0),
-    completed_at TEXT NOT NULL,
-    indexed_at TEXT NOT NULL,
-    preview TEXT NOT NULL CHECK(length(preview) <= 180),
-    origin TEXT NOT NULL DEFAULT 'unknown' CHECK(origin IN ('user','nudge','system','unknown')),
-    user_work INTEGER NOT NULL DEFAULT 0 CHECK(user_work IN (0,1)),
-    UNIQUE(agent_id, provider, conversation_id, archive_id, identity_kind, identity_key),
-    UNIQUE(agent_id, completion_sequence)
-) STRICT""",
-    """CREATE INDEX native_replies_agent ON native_replies(agent_id, completion_sequence)""",
-    """CREATE INDEX native_replies_position ON native_replies(agent_id, provider, conversation_id, raw_offset)""",
-    """CREATE TABLE native_reads (
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    principal_id TEXT NOT NULL REFERENCES principals(id),
-    last_read_sequence INTEGER NOT NULL DEFAULT 0 CHECK(last_read_sequence >= 0),
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(agent_id, principal_id)
-) STRICT""",
-    """CREATE TRIGGER native_agent_counters_forward BEFORE UPDATE ON native_agent_counters
-WHEN NEW.agent_id IS NOT OLD.agent_id OR NEW.session_generation < OLD.session_generation
-  OR NEW.completion_sequence < OLD.completion_sequence OR NEW.input_sequence < OLD.input_sequence
-  OR NEW.work_sequence < OLD.work_sequence OR NEW.user_sequence < OLD.user_sequence
-  OR NEW.revision < OLD.revision
-BEGIN
-    SELECT RAISE(ABORT, 'Native chat counters only move forward');
-END""",
-    """CREATE TRIGGER native_agent_counters_no_delete BEFORE DELETE ON native_agent_counters
-BEGIN
-    SELECT RAISE(ABORT, 'Native chat counters are never deleted');
-END""",
-    """CREATE TRIGGER native_sessions_identity BEFORE UPDATE ON native_sessions
-WHEN NEW.id IS NOT OLD.id OR NEW.agent_id IS NOT OLD.agent_id OR NEW.provider IS NOT OLD.provider
-  OR NEW.conversation_id IS NOT OLD.conversation_id OR NEW.generation IS NOT OLD.generation
-  OR NEW.transport IS NOT OLD.transport OR NEW.process_pid IS NOT OLD.process_pid
-  OR NEW.process_started IS NOT OLD.process_started OR NEW.owner IS NOT OLD.owner
-  OR (OLD.transcript_path IS NOT NULL AND NEW.transcript_path IS NOT OLD.transcript_path) OR NEW.observed_at IS NOT OLD.observed_at
-  OR (OLD.ended_at IS NOT NULL AND (NEW.ended_at IS NOT OLD.ended_at OR NEW.end_reason IS NOT OLD.end_reason))
-  OR (OLD.final_captured_at IS NOT NULL AND NEW.final_captured_at IS NOT OLD.final_captured_at)
-BEGIN
-    SELECT RAISE(ABORT, 'A native session binding keeps its identity and its end');
-END""",
-    """CREATE TRIGGER native_sessions_no_delete BEFORE DELETE ON native_sessions
-BEGIN
-    SELECT RAISE(ABORT, 'Native session bindings are never deleted');
-END""",
-    """CREATE TRIGGER native_captures_forward BEFORE UPDATE ON native_captures
-WHEN NEW.agent_id IS NOT OLD.agent_id OR NEW.provider IS NOT OLD.provider OR NEW.conversation_id IS NOT OLD.conversation_id
-  OR NEW.transcript_path IS NOT OLD.transcript_path OR NEW.created_at IS NOT OLD.created_at
-  OR NEW.receipt_sequence < OLD.receipt_sequence OR NEW.captured_length < OLD.captured_length
-  OR NEW.indexed_offset < OLD.indexed_offset OR (OLD.finalized = 1 AND NEW.finalized = 0)
-BEGIN
-    SELECT RAISE(ABORT, 'A native capture cursor only moves forward');
-END""",
-    """CREATE TRIGGER native_captures_no_delete BEFORE DELETE ON native_captures
-BEGIN
-    SELECT RAISE(ABORT, 'Native capture cursors are never deleted');
-END""",
-    """CREATE TRIGGER native_inputs_guard BEFORE UPDATE ON native_inputs
-WHEN NEW.id IS NOT OLD.id OR NEW.agent_id IS NOT OLD.agent_id OR NEW.session_id IS NOT OLD.session_id
-  OR NEW.origin IS NOT OLD.origin OR NEW.input_type IS NOT OLD.input_type OR NEW.source_key IS NOT OLD.source_key
-  OR NEW.attempt IS NOT OLD.attempt OR NEW.request_hash IS NOT OLD.request_hash OR NEW.principal_id IS NOT OLD.principal_id
-  OR NEW.sensitive IS NOT OLD.sensitive OR NEW.steer IS NOT OLD.steer OR NEW.marker IS NOT OLD.marker OR NEW.sequence IS NOT OLD.sequence
-  OR NEW.created_at IS NOT OLD.created_at
-  OR (OLD.state IN ('submitted','uncertain','failed','undelivered') AND NEW.state IS NOT OLD.state)
-  OR (OLD.state = 'waiting' AND NEW.state NOT IN ('waiting','submitting','failed','undelivered'))
-  OR (OLD.state = 'submitting' AND NEW.state = 'undelivered')
-BEGIN
-    SELECT RAISE(ABORT, 'A native input keeps its identity and never leaves a final state');
-END""",
-    """CREATE TRIGGER native_inputs_no_delete BEFORE DELETE ON native_inputs
-BEGIN
-    SELECT RAISE(ABORT, 'Native inputs are never deleted');
-END""",
-    """CREATE TRIGGER native_input_events_no_update BEFORE UPDATE ON native_input_events
-BEGIN
-    SELECT RAISE(ABORT, 'The native input ledger is append-only');
-END""",
-    """CREATE TRIGGER native_input_events_no_delete BEFORE DELETE ON native_input_events
-BEGIN
-    SELECT RAISE(ABORT, 'The native input ledger is append-only');
-END""",
-    """CREATE TRIGGER native_replies_no_update BEFORE UPDATE ON native_replies
-BEGIN
-    SELECT RAISE(ABORT, 'A reply completion is never changed');
-END""",
-    """CREATE TRIGGER native_replies_no_delete BEFORE DELETE ON native_replies
-BEGIN
-    SELECT RAISE(ABORT, 'A reply completion is never deleted');
-END""",
-    """CREATE TRIGGER native_reads_boundary_insert BEFORE INSERT ON native_reads
-WHEN NEW.last_read_sequence > 0 AND NOT EXISTS (
-    SELECT 1 FROM native_replies WHERE agent_id = NEW.agent_id AND completion_sequence = NEW.last_read_sequence)
-BEGIN
-    SELECT RAISE(ABORT, 'A read boundary must be an existing completion');
-END""",
-    """CREATE TRIGGER native_reads_boundary_update BEFORE UPDATE ON native_reads
-WHEN NEW.agent_id IS NOT OLD.agent_id OR NEW.principal_id IS NOT OLD.principal_id
-  OR NEW.last_read_sequence < OLD.last_read_sequence
-  OR (NEW.last_read_sequence > 0 AND NOT EXISTS (
-      SELECT 1 FROM native_replies WHERE agent_id = NEW.agent_id AND completion_sequence = NEW.last_read_sequence))
-BEGIN
-    SELECT RAISE(ABORT, 'A read boundary only moves forward to an existing completion');
-END""",
-    """CREATE TRIGGER native_reads_no_delete BEFORE DELETE ON native_reads
-BEGIN
-    SELECT RAISE(ABORT, 'Read boundaries are never deleted');
-END""",
-    # One row per native user turn: a pointer into the archive payload, its time and how it arrived. ``via`` is the type of the
-    # admitted input the turn was matched to, or ``typed`` when none matched (text typed in the agent's own terminal). A turn
-    # that may be a private input is ``redacted``: its length is not kept and its text is never read back.
-    """CREATE TABLE native_owner_turns (
-    id TEXT PRIMARY KEY CHECK(length(id) = 64),
-    agent_id TEXT NOT NULL REFERENCES principals(id),
-    provider TEXT NOT NULL CHECK(provider IN ('claude','codex')),
-    conversation_id TEXT NOT NULL CHECK(length(conversation_id) BETWEEN 1 AND 256),
-    archive_id TEXT NOT NULL CHECK(length(archive_id) BETWEEN 1 AND 400),
-    identity_kind TEXT NOT NULL CHECK(identity_kind IN ('native_id','raw_range')),
-    identity_key TEXT NOT NULL CHECK(length(identity_key) BETWEEN 1 AND 400),
-    session_id TEXT REFERENCES native_sessions(id),
-    receipt_id TEXT NOT NULL,
-    raw_offset INTEGER NOT NULL CHECK(raw_offset >= 0),
-    raw_length INTEGER NOT NULL CHECK(raw_length > 0),
-    occurred_at TEXT NOT NULL,
-    indexed_at TEXT NOT NULL,
-    chars INTEGER NOT NULL CHECK(chars >= 0),
-    input_id TEXT REFERENCES native_inputs(id),
-    via TEXT NOT NULL CHECK(via IN ('chat','telegram','broadcast','direct_message','typed')),
-    redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1)),
-    CHECK((via = 'typed') = (input_id IS NULL)),
-    CHECK(redacted = 0 OR (chars = 0 AND input_id IS NULL)),
-    UNIQUE(agent_id, provider, conversation_id, archive_id, identity_kind, identity_key)
-) STRICT""",
-    """CREATE INDEX native_owner_turns_time ON native_owner_turns(occurred_at, id)""",
-    """CREATE INDEX native_owner_turns_agent ON native_owner_turns(agent_id, occurred_at)""",
-    """CREATE UNIQUE INDEX native_owner_turns_input ON native_owner_turns(input_id) WHERE input_id IS NOT NULL""",
-    """CREATE TRIGGER native_owner_turns_no_update BEFORE UPDATE ON native_owner_turns
-BEGIN
-    SELECT RAISE(ABORT, 'A native user turn is never changed');
-END""",
-    """CREATE TRIGGER native_owner_turns_no_delete BEFORE DELETE ON native_owner_turns
-BEGIN
-    SELECT RAISE(ABORT, 'A native user turn is never deleted');
-END""",
+    _table("native_agent_counters", "agent_id TEXT PRIMARY KEY REFERENCES principals(id)",
+           *map(_count, ("session_generation", "completion_sequence", "input_sequence", "work_sequence", "user_sequence", "revision")),
+           _UPDATED),
+    _table("native_sessions", _ID, _AGENT, *_CONVERSATION, _positive("generation"),
+           _choice("transport", "terminal codex_queue managed"),
+           "process_pid INTEGER NOT NULL CHECK(process_pid > 0)", _text("process_started", 40), _optional("owner", 200),
+           "transcript_path TEXT CHECK(transcript_path IS NULL OR length(transcript_path) BETWEEN 1 AND 4096)",
+           "observed_at TEXT NOT NULL", "verified_at TEXT NOT NULL", "ended_at TEXT", _optional("end_reason", 120),
+           "final_captured_at TEXT", "UNIQUE(agent_id, generation)"),
+    _table("native_captures", _AGENT, *_CONVERSATION, _text("transcript_path", 4096), _SESSION, "receipt_id TEXT",
+           *map(_count, ("receipt_sequence", "captured_length", "indexed_offset")), _json("index_state_json"),
+           _flag("complete"), _flag("finalized"), _optional("error_code", 120), _CREATED, _UPDATED,
+           "PRIMARY KEY(agent_id, provider, conversation_id)"),
+    _table("native_inputs", _ID, _AGENT, "session_id TEXT NOT NULL REFERENCES native_sessions(id)",
+           _choice("origin", "owner system"),
+           _choice("input_type", "chat telegram broadcast direct_message inbox_nudge bootstrap_recovery"), _text("source_key", 200),
+           "attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1)", _REQUEST_HASH,
+           "principal_id TEXT REFERENCES principals(id)", _optional("body", 70000), _flag("sensitive"), _flag("steer"),
+           "marker TEXT CHECK(marker IS NULL OR length(marker) BETWEEN 8 AND 120)", _json("metadata_json"), _STATE,
+           _optional("reason", 200), _json("evidence_json"), _positive("sequence"), _CREATED, _UPDATED, _SETTLED,
+           "CHECK((origin = 'system') = (input_type IN ('inbox_nudge','bootstrap_recovery')))", _PRIVATE,
+           "CHECK(marker IS NULL OR origin = 'system')", "UNIQUE(agent_id, source_key, attempt)", "UNIQUE(agent_id, sequence)"),
+    "CREATE UNIQUE INDEX native_inputs_marker ON native_inputs(marker) WHERE marker IS NOT NULL",
+    "CREATE INDEX native_inputs_queue ON native_inputs(agent_id, state, sequence)",
+    "CREATE INDEX native_inputs_session ON native_inputs(session_id, state)",
+    _table("native_held_inputs", _ID, _AGENT, _PRINCIPAL, "compaction_id TEXT NOT NULL REFERENCES compactions(id)",
+           _text("source_key", 200), _REQUEST_HASH, _optional("body", 70000), _flag("sensitive"), _json("metadata_json"),
+           _positive("sequence"), _choice("state", "held released undelivered"), _optional("reason", 200),
+           "input_id TEXT REFERENCES native_inputs(id)", _CREATED, _SETTLED, _PRIVATE,
+           """CHECK((state = 'held' AND input_id IS NULL AND settled_at IS NULL AND reason IS NULL)
+       OR (state = 'released' AND input_id IS NOT NULL AND settled_at IS NOT NULL)
+       OR (state = 'undelivered' AND input_id IS NULL AND settled_at IS NOT NULL AND reason IS NOT NULL))""",
+           "UNIQUE(agent_id, source_key)", "UNIQUE(agent_id, sequence)"),
+    "CREATE INDEX native_held_inputs_queue ON native_held_inputs(agent_id, state, sequence)",
+    "CREATE INDEX native_held_inputs_compaction ON native_held_inputs(compaction_id, state, sequence)",
+    _trigger("native_held_inputs", "guard", "UPDATE", "A held native input keeps its identity and final state",
+             _changed(_IDENTITY["native_held_inputs"])
+             + "\n  OR (OLD.state IN ('released','undelivered') AND ("
+             + _changed("state reason\ninput_id settled_at").replace("\n", "\n    ")
+             + "))\n  OR (OLD.state = 'held' AND NEW.state NOT IN ('held','released','undelivered'))"),
+    *_keep("native_held_inputs", "Held native inputs are never deleted"),
+    _table("native_input_events", "id INTEGER PRIMARY KEY AUTOINCREMENT", "input_id TEXT NOT NULL REFERENCES native_inputs(id)",
+           _STATE, _optional("reason", 200), _json("evidence_json"), _CREATED),
+    "CREATE INDEX native_input_events_input ON native_input_events(input_id, id)",
+    _table("native_replies", _DIGEST_ID, _AGENT, *_RECORD, _positive("completion_sequence"), _SESSION, *_POSITION,
+           "completed_at TEXT NOT NULL", "indexed_at TEXT NOT NULL", "preview TEXT NOT NULL CHECK(length(preview) <= 180)",
+           _choice("origin", "user nudge system unknown", "DEFAULT 'unknown' "), _flag("user_work"), _ONE_PER_RECORD,
+           "UNIQUE(agent_id, completion_sequence)"),
+    "CREATE INDEX native_replies_agent ON native_replies(agent_id, completion_sequence)",
+    "CREATE INDEX native_replies_position ON native_replies(agent_id, provider, conversation_id, raw_offset)",
+    _table("native_reads", _AGENT, _PRINCIPAL, _count("last_read_sequence"), _UPDATED, "PRIMARY KEY(agent_id, principal_id)"),
+    _trigger("native_agent_counters", "forward", "UPDATE", "Native chat counters only move forward",
+             "\n  OR ".join((_changed("agent_id") + " OR " + _back("session_generation"), _back("completion_sequence", "input_sequence"),
+                             _back("work_sequence", "user_sequence"), _back("revision")))),
+    *_keep("native_agent_counters", "Native chat counters are never deleted"),
+    _trigger("native_sessions", "identity", "UPDATE", "A native session binding keeps its identity and its end",
+             _changed(_IDENTITY["native_sessions"])
+             + f"\n  OR (OLD.transcript_path IS NOT NULL AND {_changed('transcript_path')}) OR {_changed('observed_at')}"
+             + f"\n  OR (OLD.ended_at IS NOT NULL AND ({_changed('ended_at end_reason')}))"
+             + f"\n  OR (OLD.final_captured_at IS NOT NULL AND {_changed('final_captured_at')})"),
+    *_keep("native_sessions", "Native session bindings are never deleted"),
+    _trigger("native_captures", "forward", "UPDATE", "A native capture cursor only moves forward",
+             _changed(_IDENTITY["native_captures"]) + "\n  OR " + _back("receipt_sequence", "captured_length")
+             + "\n  OR " + _back("indexed_offset") + " OR (OLD.finalized = 1 AND NEW.finalized = 0)"),
+    *_keep("native_captures", "Native capture cursors are never deleted"),
+    _trigger("native_inputs", "guard", "UPDATE", "A native input keeps its identity and never leaves a final state",
+             _changed(_IDENTITY["native_inputs"])
+             + f"\n  OR (OLD.state IN ('submitted','uncertain','failed','undelivered') AND {_changed('state')})"
+             "\n  OR (OLD.state = 'waiting' AND NEW.state NOT IN ('waiting','submitting','failed','undelivered'))"
+             "\n  OR (OLD.state = 'submitting' AND NEW.state = 'undelivered')"),
+    *_keep("native_inputs", "Native inputs are never deleted"),
+    *_keep("native_input_events", "The native input ledger is append-only", "UPDATE", "DELETE"),
+    *_keep("native_replies", "A reply completion is never changed", "UPDATE"),
+    *_keep("native_replies", "A reply completion is never deleted"),
+    _trigger("native_reads", "boundary_insert", "INSERT", "A read boundary must be an existing completion",
+             f"NEW.last_read_sequence > 0 AND NOT EXISTS (\n    {_READ_COMPLETION}"),
+    _trigger("native_reads", "boundary_update", "UPDATE", "A read boundary only moves forward to an existing completion",
+             _changed("agent_id principal_id") + "\n  OR " + _back("last_read_sequence")
+             + f"\n  OR (NEW.last_read_sequence > 0 AND NOT EXISTS (\n      {_READ_COMPLETION})"),
+    *_keep("native_reads", "Read boundaries are never deleted"),
+    # ``via`` is the type of the input a user turn was matched to, or ``typed``; a ``redacted`` turn may be a private input.
+    _table("native_owner_turns", _DIGEST_ID, _AGENT, *_RECORD, _SESSION, *_POSITION, "occurred_at TEXT NOT NULL",
+           "indexed_at TEXT NOT NULL", "chars INTEGER NOT NULL CHECK(chars >= 0)", "input_id TEXT REFERENCES native_inputs(id)",
+           _choice("via", "chat telegram broadcast direct_message typed"), _flag("redacted"),
+           "CHECK((via = 'typed') = (input_id IS NULL))", "CHECK(redacted = 0 OR (chars = 0 AND input_id IS NULL))",
+           _ONE_PER_RECORD),
+    "CREATE INDEX native_owner_turns_time ON native_owner_turns(occurred_at, id)",
+    "CREATE INDEX native_owner_turns_agent ON native_owner_turns(agent_id, occurred_at)",
+    "CREATE UNIQUE INDEX native_owner_turns_input ON native_owner_turns(input_id) WHERE input_id IS NOT NULL",
+    *_keep("native_owner_turns", "A native user turn is never changed", "UPDATE"),
+    *_keep("native_owner_turns", "A native user turn is never deleted"),
 )
 
 

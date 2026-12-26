@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import json
 import unittest
+from unittest.mock import patch
 
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
@@ -39,7 +40,7 @@ class SignoffSourceTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # the temporary folder is behind a symbolic link on macOS
         self.feed = ChangeFeed()
         self.db = Database(self.root / 'state.sqlite', assembly=host_assembly(self.feed)).initialize_target()
         self.addCleanup(self.db.close)
@@ -179,6 +180,43 @@ class SignoffSourceTests(unittest.TestCase):
         repeated = self.invoke('signoffs_source_link', {'source': self.source, 'signoff_id': created['signoff']['id']})
         self.assertEqual(result, repeated)
 
+    def test_signoffs_list_answers_each_signoffs_sources(self):
+        # One Signoff opened from a Task, the same one linked to a second Task, and one opened from nothing.
+        linked = self.create('linked')['signoff']
+        project_source = {**self.source, 'id': 'project-work', 'project_id': self.project}
+        self.invoke('signoffs_source_link', {'source': project_source, 'signoff_id': linked['id']})
+        alone = self.create('alone', source=False)['signoff']
+        items = {item['id']: item for item in self.invoke('signoffs_list', {})['items']}
+        self.assertEqual({(source['type'], source['id'], source['project_id']) for source in items[linked['id']]['sources']},
+                         {('task', 'work', None), ('task', 'project-work', self.project)})
+        self.assertEqual(items[alone['id']]['sources'], [])
+        # Only the list gains the field: a detail read is unchanged.
+        result = self.app.invoke(self.ctx, 'signoffs_get', {'signoff_id': linked['id']}, {'idempotency_key': new_id()})
+        self.assertEqual(result.status, 'ok', result.error)
+        self.assertNotIn('sources', plain(result.data)['signoff'])
+
+    def test_a_task_read_returns_every_card_linked_to_it(self):
+        # Only the stored link says which Task a card belongs to; the report is reviewed in Global, its Task is in a project.
+        project_source = {**self.source, 'id': 'project-work', 'project_id': self.project}
+        raised = [self.create(f'card-{n}', source=project_source)['signoff']['id'] for n in range(21)]
+        report = self.create('report', source=False)['signoff']['id']
+        with self.db.transaction() as uow:
+            self.signoffs.reports.link(self.ctx, report, {'id': 'project-work', 'project_id': self.project}, uow)
+        self.create('elsewhere')
+        self.create('alone', source=False)
+
+        def read(ctx, item, uow):
+            return {'label': 'Card', 'state': self.signoffs._row(ctx, item['id'], uow)['state']}
+        with patch.object(type(self.tasks.associated), 'items', new=NS(kinds=('task', 'signoff'), resolve=read)):
+            found = self.invoke('tasks_associated_records', {'task_id': 'project-work', 'record_type': 'signoff'}, project=self.project)
+            shown = self.invoke('tasks_get', {'task_id': 'project-work', 'include': ['signoffs']}, project=self.project)
+        self.assertEqual({item['id'] for item in found['items']}, {*raised, report})
+        self.assertEqual({item['id']: item['project_id'] for item in found['items']}[report], None)
+        # A first page that is cut says how many there are and how to read on.
+        first = shown['task']['associated']['signoffs']
+        self.assertEqual((len(first['items']), first['total']), (20, 22))
+        self.assertIn('cursor=next_cursor', first['more'])
+
     def test_legacy_status_is_diagnostic_and_new_manual_status_is_refused(self):
         with self.db.transaction() as uow:
             uow.repository('tasks', project_id=None).update('work', {'status': 'needs_input'}, expected_revision=1)
@@ -232,12 +270,16 @@ class SignoffSourceTests(unittest.TestCase):
                                  {'idempotency_key': new_id()})
         self.assertEqual(result.error['code'], 'validation_error')
 
-    def test_project_review_can_wait_on_global_source(self):
-        result = self.invoke('signoffs_input_create', {'request_key': 'project', 'form': self.form, 'source': self.source}, project=self.project)
+    def test_global_source_rejects_a_conflicting_project_selection(self):
+        refused = self.app.invoke(replace(self.ctx, project_id=self.project, review_project_id=self.project),
+            'signoffs_input_create', {'request_key': 'project', 'form': self.form, 'source': self.source},
+            {'idempotency_key': new_id()})
+        self.assertEqual(refused.error['code'], 'validation_error')
+        result = self.create('project')
         self.assertTrue(self.task()['input_needed'])
         self.assertFalse(self.task(self.project)['input_needed'])
-        self.assertEqual(self.task()['input_requests'][0]['project_id'], self.project)
-        self.invoke('signoffs_input_cancel', {'signoff_id': result['signoff']['id']}, project=self.project)
+        self.assertIsNone(self.task()['input_requests'][0]['project_id'])
+        self.invoke('signoffs_input_cancel', {'signoff_id': result['signoff']['id']})
         self.assertFalse(self.task()['input_needed'])
 
     def test_source_link_requires_signoff_read_authority(self):
@@ -257,79 +299,10 @@ class SignoffSourceTests(unittest.TestCase):
         self.assertEqual(summary['input_requests'], task['input_requests'])
         self.assertEqual(summary['input_version'], task['input_version'])
 
-    def test_board_mode_leaves_out_tasks_in_an_archived_project(self):
-        # A project archived while its Tasks were still on a worker's board made every timed pass raise
-        # ``project_archived``, which discarded every agent's reminders. Those Tasks are retained, not current work.
-        from qorqut.agents.attention import Attention
-        from qorqut_operations.project_lifecycle import require_active_project
-        worker = new_id()
-        profile = {'status': 'active', 'role': {'id': 'global-worker'},
-                   'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}
-        with self.db.transaction() as uow:
-            uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'Example worker'})
-            uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
-                'name': 'example-worker', 'workspace': 'example-worker', 'profile_json': profile})
-            task = uow.repository('tasks', project_id=self.project).get('project-work')
-            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,'
-                'created_at) VALUES(?,?,?,?,?,?)', (new_id(), worker, self.project, 'project-work', task['created_at'], task['created_at']))
-            # A worker is reminded only of a Task that names it.
-            uow.connection.execute('UPDATE tasks SET worker_ids_json=? WHERE project_id=? AND id=?', (json.dumps([worker]), self.project, 'project-work'))
-        ctx = replace(self.ctx, principal=Principal(worker, 'agent'), source='mcp', profile_revision=1)
-        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
-            ctx if principal_id == worker else self.ctx, project_id=project_id, review_project_id=review_project_id)
-
-        def refresh(context, uow):
-            require_active_project(uow.connection, context.project_id)
-            return context
-        self.app.context_resolver = refresh
-        board = Attention(NS(application=self.app, focus=NS(inbox=NS())))
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'normal')
-        with self.db.transaction() as uow:
-            uow.connection.execute('UPDATE projects SET archived_at=? WHERE id=?', (task['created_at'], self.project))
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'empty')
-
-    def test_worker_creation_response_delivery_and_board_mode(self):
-        from qorqut.agents.attention import Attention
-        worker = new_id()
-        profile = {'status': 'active', 'role': {'id': 'global-worker'},
-                   'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}
-        with self.db.transaction() as uow:
-            uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'Example worker'})
-            uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
-                'name': 'example-worker', 'workspace': 'example-worker', 'profile_json': profile})
-            task = uow.repository('tasks', project_id=None).get('work')
-            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_id,task_created_at,created_at) VALUES(?,?,?,?,?)',
-                                   (new_id(), worker, 'work', task['created_at'], task['created_at']))
-            # A worker is reminded only of a Task that names it.
-            uow.connection.execute('UPDATE tasks SET worker_ids_json=? WHERE project_id IS NULL AND id=?', (json.dumps([worker]), 'work'))
-        ctx = replace(self.ctx, principal=Principal(worker, 'agent'), source='mcp', profile_revision=1)
-        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
-            ctx if principal_id == worker else self.ctx, project_id=project_id, review_project_id=review_project_id)
-        board = Attention(NS(application=self.app, focus=NS(inbox=NS())))
-        result = self.app.invoke(ctx, 'signoffs_input_create', {'scope': 'global', 'request_key': 'worker',
-            'form': self.form, 'source': self.source}, {'idempotency_key': new_id()})
-        self.assertEqual(result.status, 'ok', result.error)
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'reassess')
-        # Parked work snoozed to a later time asks for no reassessment; once the time has passed it does again.
-        for until, mode in (('2999-01-01T00:00:00.000000Z', 'empty'), ('2000-01-01T00:00:00.000000Z', 'reassess')):
-            with self.db.transaction() as uow:
-                uow.connection.execute("UPDATE tasks SET snoozed_until=? WHERE project_id IS NULL AND id='work'", (until,))
-            with self.db.read() as uow:
-                self.assertEqual(board.board_mode(uow, worker), mode)
-        self.answer(result.data['signoff'])
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'normal')
-            delivered = uow.connection.execute('SELECT e.event_type FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id '
-                'WHERE d.agent_id=? AND e.source_type=\'signoffs\' AND e.source_id=?', (worker, result.data['signoff']['id'])).fetchall()
-            self.assertTrue(any('response_submitted' in row[0] for row in delivered))
-
     def test_the_coordinator_unlinks_and_withdraws_another_agents_request_and_a_peer_cannot(self):
         worker, peer, coordinator = new_id(), new_id(), new_id()
         with self.db.transaction() as uow:
-            for identity, role in ((worker, 'global-worker'), (peer, 'global-worker'), (coordinator, 'ordubashy')):
+            for identity, role in ((worker, 'session'), (peer, 'session'), (coordinator, 'ordubashy')):
                 uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': role})
                 uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
                     'name': identity, 'workspace': identity, 'profile_json': {'status': 'active',
@@ -404,14 +377,14 @@ class SignoffSourceTests(unittest.TestCase):
         self.assertTrue(self.task()['input_needed'])
         self.assertTrue(self.task(self.project)['input_needed'])
 
-    def test_the_source_project_does_not_move_the_review_scope_of_the_signoff(self):
+    def test_the_source_project_sets_the_review_scope_of_the_signoff(self):
         created = self.create(source={'type': 'task', 'id': 'project-work'})
-        self.assertIsNone(created['signoff']['review_project_id'])
-        scoped = self.invoke('signoffs_input_create', {'request_key': 'in-project', 'form': self.form,
-                                                       'source': {'type': 'task', 'id': 'work'}}, project=self.project)
-        self.assertEqual(scoped['signoff']['review_project_id'], self.project)
-        self.assertEqual(self.links(), [('task', 'project-work', self.project, 'project:' + self.project),
-                                        ('task', 'work', None, 'global')])
+        self.assertEqual(created['signoff']['review_project_id'], self.project)
+        scoped = self.app.invoke(replace(self.ctx, project_id=self.project, review_project_id=self.project),
+            'signoffs_input_create', {'request_key': 'in-project', 'form': self.form,
+                                      'source': {'type': 'task', 'id': 'work'}}, {'idempotency_key': new_id()})
+        self.assertEqual(scoped.error['code'], 'validation_error')
+        self.assertEqual(self.links(), [('task', 'project-work', self.project, 'project:' + self.project)])
 
     def test_a_stated_project_or_global_is_checked_as_given(self):
         for source in ({'type': 'task', 'id': 'work', 'project_id': self.project},

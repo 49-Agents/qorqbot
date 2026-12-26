@@ -1,20 +1,3 @@
-"""ReminderDelivery: the one adapter between the shared reminder service and the existing durable delivery paths.
-
-The reminder service (``qorqut.reminders.service``) decides which occurrence is current and hands each due one to ``publish``
-inside its own write unit. Nothing here schedules, polls, restarts a client or calls a provider:
-
-* an agent recipient receives an ordinary inbox event of source ``reminders``. It is written as a system event (no actor), so a
-  reminder an agent created for itself is not dropped as an echo of its own change. The existing nudge backend announces it under
-  the existing Focused/Unfocused relevance policy, session availability and pacing;
-* the installation owner receives one text in the selected optional transport when configured. Without it the
-  occurrence stays unpublished and the service retries; the owner's due card never depends on a connector.
-
-What was queued is never trusted later. The service's ``current_occurrence`` (stale, snoozed, dismissed, cancelled, rescheduled or
-re-addressed occurrences are gone) is consulted when the transport dispatcher is about to send, and its ``visible_occurrence`` is
-consulted by the inbox for every read, nudge and acknowledgement, so an invalidated occurrence stops being announced or returned
-even though its event or outbox row was already written. Reading or acknowledging the event changes nothing on the reminder.
-
-The module also holds the few pure helpers ``HostInbox`` and ``Attention`` use to resolve a reminder event to its occurrence."""
 from dataclasses import replace
 import json
 
@@ -31,7 +14,6 @@ POINTER_FIELDS = ("reminder_id", "occurrence_id", "revision", "text", "due_at", 
 
 
 def event_occurrence(row):
-    """The occurrence id a reminder event carries in its visibility JSON, or None."""
     try:
         value = json.loads(row["visibility_json"] or "{}").get("occurrence_id")
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
@@ -40,15 +22,12 @@ def event_occurrence(row):
 
 
 def _own(payload, row, occurrence):
-    """Whether the service's payload is the one this exact event names: same occurrence, reminder and scope. A payload that
-    reports its link as withdrawn (``link_available`` false) is never treated as authorized."""
     return (isinstance(payload, dict) and payload.get("link_available") is not False and payload.get("occurrence_id") == occurrence
             and payload.get("reminder_id") == row["source_id"] and payload.get("project_id") == row["project_id"])
 
 
 def current_payload(app, uow, row):
-    """The canonical payload of the event's occurrence while it is still current, or None. A validity lookup only:
-    it grants no access, so callers still check who the recipient is."""
+    """The payload of the event's occurrence while current. Grants no access: the caller still checks the recipient."""
     service, occurrence = getattr(app, "reminders", None), event_occurrence(row)
     if service is None or occurrence is None:
         return None
@@ -57,11 +36,8 @@ def current_payload(app, uow, row):
 
 
 def visible_payload(app, ctx, row, uow):
-    """The occurrence's payload when ``ctx`` is the recipient, the occurrence is current and its link is readable by the
-    recipient now; otherwise None. Manager rights over another recipient never make the notice visible, and a delegated
-    assignment never receives its parent's reminders."""
     service, occurrence = getattr(app, "reminders", None), event_occurrence(row)
-    if service is None or occurrence is None or ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+    if service is None or occurrence is None or ctx.principal_kind != "agent":
         return None
     try:
         payload = service.visible_occurrence(ctx, uow, occurrence)
@@ -71,21 +47,16 @@ def visible_payload(app, ctx, row, uow):
 
 
 def pointer(payload):
-    """The safe fields an agent's inbox item shows for a reminder; never the linked record's own contents."""
     return {key: payload.get(key) for key in POINTER_FIELDS}
 
 
 class ReminderDelivery:
-    """``publish`` hands one current occurrence to the existing delivery path of its recipient and returns the durable receipt,
-    or None while no durable handoff exists (the service offers it again). It performs no network call."""
-
     def __init__(self, runtime, service):
         self.runtime, self.service = runtime, service
         self.app = runtime.application
 
-    # ----- handoff -----------------------------------------------------------------------------------------------
-
     def publish(self, uow, payload):
+        """The durable receipt, or None while there is no handoff (the service offers the occurrence again)."""
         uow.require_write()
         current = self.service.current_occurrence(uow, payload["occurrence_id"])
         if current is None:
@@ -98,12 +69,9 @@ class ReminderDelivery:
         installation = uow.repository("installation").get("service")
         if recipient["kind"] == "human" and installation and installation["owner_principal_id"] == current["recipient_id"]:
             return self.owner_receipt(uow, current)
-        # Another person has no delivery route here; the occurrence stays due on the reminder record.
         return None
 
     def recipient_context(self, uow, agent_id):
-        """The recipient's own inbox context, built as the nudge backend builds it, so the handoff check sees what the
-        inbox read will see. None when the agent cannot read its inbox now."""
         inbox = getattr(self.app, "inbox", None)
         if inbox is None or getattr(inbox, "resolver", None) is None:
             return None
@@ -127,23 +95,20 @@ class ReminderDelivery:
             return None
         event_id, stale = self.outstanding(uow, recipient, payload["reminder_id"], occurrence)
         if event_id is None:
-            # The compact inbox view keeps only the summary and the source ids, so the summary carries what the agent needs
-            # to recognise the reminder; the occurrence and its link are read from the reminder record.
-            summary = (("Time-critical reminder" if payload.get("time_critical") else "Reminder")
-                       + f" due {payload['due_at']}: {payload['text']}")
-            # actor_id=None is a system event: the creator stays on the reminder record, and a self-reminder is delivered.
+            urgency = "Time-critical reminder" if payload.get("time_critical") else "Reminder"
+            # No actor: a system event, so an agent's reminder to itself is not dropped as an echo.
             event_id = emit_event(uow, project_id=payload["project_id"], source_type=SOURCE_TYPE,
                                   source_id=payload["reminder_id"], source_revision=payload["revision"], actor_id=None,
-                                  event_type=EVENT_TYPE, summary=summary, required=[recipient],
+                                  event_type=EVENT_TYPE, summary=f"{urgency} due {payload['due_at']}: {payload['text']}",
+                                  required=[recipient],
                                   visibility={"occurrence_id": occurrence, "due_at": payload["due_at"]})
         if event_id is None:
-            return None  # nobody is eligible to receive it now (inactive or out-of-scope agent): retry later
+            return None
         self.retire(uow, recipient, stale)
         return {"kind": "inbox", "event_id": event_id}
 
     def outstanding(self, uow, recipient, reminder_id, occurrence):
-        """The recipient's unacknowledged event of this exact occurrence (a retried handoff reuses it), and the ids of its
-        unacknowledged events of occurrences that are no longer current. Bounded, through the pending-delivery index."""
+        """``(unacknowledged event of this occurrence or None, event ids of occurrences no longer current)``."""
         found, stale = None, []
         rows = uow.connection.execute(
             "SELECT e.id,e.visibility_json FROM inbox_events e JOIN inbox_deliveries d ON d.event_id=e.id "
@@ -159,20 +124,11 @@ class ReminderDelivery:
 
     @staticmethod
     def retire(uow, recipient, event_ids):
-        """Close the delivery of an event whose occurrence was superseded, so a recurring reminder never accumulates pending
-        rows. The event is already invisible to every read; this only keeps the agent's pending set small."""
         if event_ids:
             uow.connection.executemany(
                 "UPDATE inbox_deliveries SET acknowledged_at=?,outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL",
                 [(utc_now(), WITHDRAWN, recipient, event_id) for event_id in event_ids])
 
     def owner_receipt(self, uow, payload):
-        for extension in self.runtime.selection.extensions:
-            transport = extension.owner_notifications()
-            if transport is not None:
-                return transport.publish(uow, payload, self.service)
-        return None  # No selected transport: retain the due occurrence and retry after configuration.
-
-
-__all__ = ["EVENT_TYPE", "OUTBOX_SOURCE", "ReminderDelivery", "SOURCE_TYPE", "current_payload", "event_occurrence", "pointer",
-           "visible_payload"]
+        chosen = self.runtime.selection.owner_transport()
+        return None if chosen is None else chosen[1].publish(uow, payload, self.service)

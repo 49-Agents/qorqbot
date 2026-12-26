@@ -1,44 +1,307 @@
-"""Explicit, persistent workflow progress; no scheduler, inference or provider calls.
-
-Each run freezes its definition and referenced instruction bodies. SQLite write
-transactions serialize progress; verifier execution takes place outside them.
-The host remains responsible for authorization and human confirmation.
-
-A plan run has no catalog entry: the host hands over an ordered list of step
-instructions (``start_plan``). Its steps run one after another, a step may be
-added while it runs (``add_step``) and a step may be skipped with a recorded
-reason (``skip_step``). A skipped step counts as finished for the order of the
-steps and for the end of the run. A plan step may carry host-defined metadata,
-which is stored and returned but never read here, and it may be handed in for
-review (``submit_step``) and then confirmed or sent back (``review_step``).
-"""
 from __future__ import annotations
 
-import sqlite3
+from collections import defaultdict
+from contextlib import contextmanager
+from functools import cached_property
 from typing import Any
 
-from .catalog import Selection, load_catalog
+from .catalog import Selection
 from .changes import normalize_actor
 from .core import LayerContext
-from .errors import (AgenticError, InvalidRequestError, NotFoundError,
-                     OperationConflictError, StateConflictError, UnavailableError,
-                     ValidationFailedError, VerificationBlockedError)
-from .files import DiskSource
-from .schemas import validate_instance
+from .errors import (AgenticError, InvalidRequestError, NotFoundError, OperationConflictError, StateConflictError,
+                     UnavailableError, ValidationFailedError, VerificationBlockedError)
+from .schemas import TEXT_REF_KINDS, validate_instance
+from .steps import TOOL, ancestors, extra_ref_uses, tool_check, workflow_ref_uses
 from .tools import Tools
-from .util import check_operation_id, dumps, is_ref, json_digest, loads, new_id, sha256_hex
+from .util import check_operation_id, dumps, ensure, is_int, is_ref, json_digest, loads, new_id, sha256_hex, unpack
 
-RUN_STATES = {"waiting_arguments", "running", "paused", "completed", "cancelled"}
-# A step that needs no more work: done, or skipped with a recorded reason.
-FINISHED_STEP_STATES = ("completed", "skipped")
-# The ``workflow_ref`` of a plan run. It has no slash, so it can never name a catalog entry.
-PLAN_REF = "task-plan"
-PLAN_STEP_LIMIT = 50
-PLAN_TEXT_LIMIT = 4000
-# The longest serialized metadata object a plan step may carry.
-PLAN_META_LIMIT = 2000
-# ``run_steps.verification`` of a plan step whose submitted work waits for its reviewer.
+FINISHED = ("completed", "skipped")
 AWAITING_REVIEW = "awaiting_review"
+TEXT_LIMIT = 4000
+STEP_DATA_LIMIT = 64000
+# What the view of a step shows of its definition as it stands, where it is there.
+_STEP_FIELDS = ("id", "instructions", "instruction_ref", "instruction_revision", "verifier", "verifier_revision",
+                "verifier_code_revision")
+
+
+def _fingerprint(kind, actor, **request):
+    try:
+        return json_digest({"operation": kind, "actor": actor, **request})
+    except (TypeError, ValueError) as exc:
+        raise InvalidRequestError(f"request must contain JSON values: {exc}") from exc
+
+
+def _is_text(value):
+    return isinstance(value, str) and len(value) <= TEXT_LIMIT
+
+
+def _argument_records(snapshot, arguments, actor, defaults=False):
+    ensure(isinstance(arguments, dict), "arguments must map names to value/source records")
+    definitions = {arg["name"]: arg for arg in snapshot.get("arguments", [])}
+    unknown = set(arguments) - set(definitions)
+    ensure(not unknown, f"unknown argument names: {sorted(unknown)}")
+    records = {}
+    for name, arg in definitions.items():
+        if name not in arguments:
+            if defaults and arg["acquisition"] == "default":
+                records[name] = {"value": arg["default"], "source": "default", "supplied_by": None, "confirmed": False,
+                                 "note": None}
+            continue
+        what, mode, record = f"argument {name!r}", arg["acquisition"], arguments[name]
+        ensure(isinstance(record, dict) and {"value", "source"} <= set(record) <= {"value", "source", "note", "confirmed"},
+               f"{what} needs value/source and optional note/confirmed")
+        ensure(isinstance(record["source"], str) and record["source"].strip(), f"{what} source must be a nonempty string")
+        ensure(isinstance(record.get("note", ""), str), f"{what} note must be a string")
+        ensure(isinstance(record.get("confirmed", False), bool), f"{what} confirmed must be a boolean")
+        ensure(mode != "confirm_default" or record.get("confirmed"), f"{what} requires explicit confirmation",
+               ValidationFailedError)
+        ensure(mode != "derive" or record.get("note", "").strip(), f"{what} requires a derivation note",
+               ValidationFailedError)
+        try:
+            dumps(record["value"])
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequestError(f"{what} is not a JSON value") from exc
+        issues = validate_instance(record["value"], arg["schema"])
+        ensure(not issues, f"{what} violates its schema", ValidationFailedError, issues=issues)
+        records[name] = {**record, "supplied_by": actor, "confirmed": record.get("confirmed", False),
+                         "note": record.get("note")}
+    return records
+
+
+def _step_must(ok, step_id, problem):
+    ensure(ok, f"step {step_id!r} {problem}", StateConflictError, step_id=step_id)
+
+
+class _Run:
+    """One run in the transaction of ``conn``, for the operation ``op`` of ``actor``."""
+
+    def __init__(self, ctx, conn, run_id, actor=None, op=None):
+        self.ctx, self.conn, self.id, self.actor, self.op = ctx, conn, check_operation_id(run_id, "run_id"), actor, op
+        ensure(self.row, f"no workflow run {run_id!r}", NotFoundError)
+
+    def sql(self, statement, **values):
+        """``:run``, ``:actor``, ``:op`` and ``:now`` need not be given."""
+        if ":now" in statement:
+            values.setdefault("now", self.ctx.now())
+        return self.conn.execute(statement, {"run": self.id, "actor": dumps(self.actor), "op": self.op, **values})
+
+    @property
+    def row(self):
+        return self.sql("SELECT * FROM runs WHERE run_id = :run").fetchone()
+
+    @cached_property
+    def snapshot(self):
+        return loads(self.row["snapshot"])
+
+    def definition(self, step_id):
+        found = next((step for step in self.snapshot["steps"] if step["id"] == step_id), None)
+        ensure(found, f"no step {step_id!r}", NotFoundError)
+        return found
+
+    def step(self, step_id):
+        return self.sql("SELECT * FROM run_steps WHERE run_id = :run AND step_id = :step", step=step_id).fetchone()
+
+    def set_step(self, step_id, columns, **values):
+        self.sql(f"UPDATE run_steps SET {columns} WHERE run_id = :run AND step_id = :step", step=step_id, **values)
+
+    def activate(self, step_id, verification=None):
+        self.set_step(step_id, "state = 'active', started_at = COALESCE(started_at, :now), started_by = "
+                      "COALESCE(started_by, :actor), verification = COALESCE(:verification, verification)",
+                      verification=verification)
+
+    def attempt(self, where="operation_id = :op", **values):
+        return self.sql(f"SELECT * FROM run_attempts WHERE run_id = :run AND {where} ORDER BY attempt_id DESC", **values
+                        ).fetchone()
+
+    def add_attempt(self, step_id, note, output, status, details, invocation_id=None):
+        self.sql("INSERT INTO run_attempts(run_id, step_id, operation_id, at, updated_at, actor, note, output, status, "
+                 "invocation_id, details) VALUES (:run, :step, :op, :now, :now, :actor, :note, :output, :status, :id, :details)",
+                 step=step_id, note=note, output=dumps(output), status=status, id=invocation_id, details=dumps(details))
+
+    def event(self, kind, /, **payload):
+        self.sql("INSERT INTO run_events SELECT :run, COALESCE(MAX(ordinal), 0) + 1, :now, :kind, :actor, :payload "
+                 "FROM run_events WHERE run_id = :run", kind=kind, payload=dumps(payload))
+        self.sql("UPDATE runs SET updated_at = :now WHERE run_id = :run")
+
+    def did(self, kind, /, **payload):
+        self.event(kind, operation_id=self.op, **payload)
+
+    def write_arguments(self, records):
+        for name, record in records.items():
+            self.sql("INSERT OR REPLACE INTO run_arguments(run_id, name, value, source, note, confirmed, supplied_by, at) "
+                     "VALUES (:run, :name, :value, :source, :note, :confirmed, :supplied_by, :now)",
+                     **{**record, "name": name, "value": dumps(record["value"]), "supplied_by": dumps(record["supplied_by"])})
+
+    def must_be(self, states, consequence, before="run is "):
+        control = self.row["control"]
+        ensure(control in states, f"{before}{control}{consequence}", StateConflictError)
+
+    def progress(self, step_id):
+        self.must_be(("running",), "; progress is not allowed")
+        return self.definition(step_id)
+
+    def data_step(self, step_id):
+        self.must_be(("running", "completed"), "; nothing is recorded for its steps")
+        return self.definition(step_id)
+
+    def unfinished(self, step_id):
+        self.progress(step_id)
+        step = self.step(step_id)
+        _step_must(step["state"] not in FINISHED, step_id, f"is already {step['state']}")
+        return step
+
+    def ready(self, step_id):
+        """The view of the run, whose step must be ready; locks the arguments the step may now use."""
+        self.progress(step_id)
+        view = self.view()
+        _step_must(any(item["step_id"] == step_id for item in view["ready_steps"]), step_id, "is not ready")
+        for arg in self.snapshot.get("arguments", []):
+            if arg.get("step", step_id) == step_id:
+                self.sql("UPDATE run_arguments SET locked = 1 WHERE run_id = :run AND name = :name", name=arg["name"])
+        return view
+
+    def complete(self, step_id, note, output, verification):
+        now = self.ctx.now()
+        self.set_step(step_id, "state = 'completed', verification = :verification, completed_at = :now, "
+                      "completed_by = :actor, completion_note = :note, output = :output", verification=verification, now=now,
+                      note=note, output=dumps(output))
+        self.did("step_completed", step_id=step_id, verification=verification)
+        self.finish(now)
+
+    def finish(self, now):
+        if not self.sql(f"SELECT 1 FROM run_steps WHERE run_id = :run AND state NOT IN {FINISHED}").fetchone():
+            self.sql("UPDATE runs SET control = 'completed', completed_at = :now WHERE run_id = :run", now=now)
+            self.event("completed")
+
+    def generation(self):
+        """Moves when the run is paused, resumed or cancelled."""
+        return self.sql("SELECT COALESCE(MAX(ordinal), 0) FROM run_events WHERE run_id = :run "
+                        "AND type IN ('pause', 'resume', 'cancel')").fetchone()[0]
+
+    def unresolved(self, step_id):
+        """Whether a check of the step may have run its tool and nobody knows what came of it."""
+        return self.sql("SELECT 1 FROM run_attempts a JOIN invocations i ON i.invocation_id = a.invocation_id "
+                        "WHERE a.run_id = :run AND a.step_id = :step AND i.status IN ('in_flight', 'indeterminate')",
+                        step=step_id).fetchone() is not None
+
+    def answer(self, scope=None, blocked=None):
+        result = self.unanswered()
+        if blocked:
+            result = {"error": {"code": "verification_blocked", "message": f"verification blocked: {blocked}",
+                                "details": {**result, "reason": blocked, "attempt_recorded": True}}}
+        self.sql("UPDATE workflow_ops SET result = :result WHERE scope = :scope AND operation_id = :op",
+                 result=dumps(result), scope=scope or self.id)
+        return result
+
+    def unanswered(self):
+        return {"run": self.view(), "operation_id": self.op}
+
+    def view(self):
+        row, snapshot = self.row, self.snapshot
+        arguments = {item["name"]: {
+            **unpack(item, "value", "supplied_by", names=("value", "source", "note", "confirmed", "locked", "supplied_by", "at")),
+            "confirmed": bool(item["confirmed"]), "locked": bool(item["locked"])}
+                     for item in self.sql("SELECT * FROM run_arguments WHERE run_id = :run")}
+        events = [unpack(item, "actor", "payload", names=("ordinal", "at", "type", "actor", "payload"))
+                  for item in self.sql("SELECT * FROM run_events WHERE run_id = :run ORDER BY ordinal")]
+        data, attempts, recorded = defaultdict(list), defaultdict(list), {}
+        for event in events:
+            payload = event["payload"]
+            if event["type"] == "step_data":
+                data[payload["step_id"]].append({"kind": payload["kind"], "data": payload["data"], "at": event["at"],
+                                                 "actor": event["actor"]})
+            elif event["type"] == "output_recorded":
+                recorded = payload
+        for item in self.sql("SELECT * FROM run_attempts WHERE run_id = :run ORDER BY attempt_id"):
+            attempts[item["step_id"]].append(unpack(item, "actor", "output", "details"))
+        stored = {item["step_id"]: unpack(item, "started_by", "completed_by", "output", names=(
+            "state", "verification", "started_at", "started_by", "completed_at", "completed_by", "completion_note", "output"))
+                  for item in self.sql("SELECT * FROM run_steps WHERE run_id = :run")}
+        finished = {name for name, step in stored.items() if step["state"] in FINISHED}
+
+        def reached(definition):
+            return finished.issuperset(definition.get("depends_on", []))
+
+        missing = [arg for arg in snapshot.get("arguments", []) if arg["name"] not in arguments]
+        # Asked for before the start, an argument holds the whole run back even if it names a step.
+        local = [arg for arg in missing if "step" in arg and arg["acquisition"] != "ask_before_start"]
+        waiting, running = len(local) < len(missing), row["control"] == "running"
+        requests = [{**{key: arg.get(key) for key in ("name", "schema", "prompt", "acquisition", "step")},
+                     **({"proposed_default": arg["default"]} if "default" in arg else {})}
+                    for arg in missing if arg not in local or not waiting and reached(self.definition(arg["step"]))]
+        texts = snapshot.get("texts", {})
+        steps = {}
+        for definition in snapshot["steps"]:
+            name = definition["id"]
+            step = steps[name] = {
+                **stored[name], **{key: definition[key] for key in _STEP_FIELDS if key in definition},
+                "depends_on": definition.get("depends_on", []),
+                # A run of an older version has only the verifier of a step, not its check.
+                "check": definition.get("check") or (
+                    {"kind": "tool", "tool": definition["verifier"]} if "verifier" in definition else None),
+                "notify": definition.get("notify"), "context": definition.get("context", []),
+                "hooks": {event: [{**action, **({"text": texts[action["text_ref"]]["text"]} if "text_ref" in action else {})}
+                                  for action in actions] for event, actions in (definition.get("hooks") or {}).items()},
+                "data": data[name], "attempts": attempts[name]}
+            step["ready"] = (running and name not in finished and not waiting and reached(definition)
+                             and step["verification"] != AWAITING_REVIEW and all(arg["step"] != name for arg in local)
+                             and all(item["status"] != "verifying" for item in attempts[name]))
+        values = {name: item["value"] for name, item in arguments.items()}
+        block, output = snapshot.get("run") or {}, snapshot.get("output") or {}
+        added = {"add": texts[block["add_ref"]]["text"]} if "add_ref" in block else {}
+        return {
+            **unpack(row, names=("run_id", "workflow_ref", "workflow_revision")),
+            "state": "waiting_arguments" if running and waiting else row["control"],
+            **unpack(row, "actor", "selection", names=(
+                "actor", "selection", "created_at", "updated_at", "completed_at", "cancelled_at")),
+            "run": {"session": "current", **added, **block}, "output_schema": output.get("schema"),
+            "output_description": output.get("description"), "output": recorded.get("output"),
+            "output_summary": recorded.get("summary", ""), "arguments": arguments, "steps": list(steps.values()),
+            "ready_steps": [{"step_id": name, "instructions": step["instructions"], "arguments": values,
+                             "context": self._context(step, steps)} for name, step in steps.items() if step["ready"]],
+            "argument_requests": [] if row["control"] in ("completed", "cancelled") else requests, "events": events}
+
+    def _context(self, step, steps):
+        items = []
+        for index, item in enumerate(step["context"]):
+            if "ref" in item:
+                items.append({"source": "ref", "ref": item["ref"], "text": self.snapshot["texts"][item["ref"]]["text"]})
+            elif "from_step" in item:
+                source = steps[item["from_step"]]
+                items.append({"source": "step", "step_id": source["id"], "note": source["completion_note"],
+                              "output": source["output"]})
+            else:
+                answers = [record["data"] for record in step["data"]
+                           if record["kind"] == "context" and record["data"].get("index") == index]
+                answer = ({"state": "pending"} if not answers
+                          else {"state": "failed", "error": answers[-1]["error"]} if "error" in answers[-1]
+                          else {"state": "recorded", "value": answers[-1].get("value")})
+                items.append({"source": "tool", "tool": item["tool"], **answer})
+        return items
+
+    def tool_input(self, step_id, purpose, event):
+        rows = {row["step_id"]: row for row in self.sql("SELECT * FROM run_steps WHERE run_id = :run")}
+        before = ancestors({step["id"]: step.get("depends_on", []) for step in self.snapshot["steps"]}, step_id)
+        given = {"run_id": self.id, "step_id": step_id, "purpose": purpose, **({"event": event} if event else {}),
+                 "arguments": {name: loads(value) for name, value in self.sql(
+                     "SELECT name, value FROM run_arguments WHERE run_id = :run ORDER BY name")}}
+        output = loads(rows[step_id]["output"]) if rows[step_id]["state"] == "completed" else None
+        if output is None and (last := self.attempt("step_id = :step", step=step_id)):
+            output = loads(last["output"])
+        if output is not None:
+            given["output"] = output
+        given["outputs"] = {step["id"]: loads(rows[step["id"]]["output"]) for step in self.snapshot["steps"]
+                            if step["id"] in before and rows[step["id"]]["state"] in FINISHED}
+        return given
+
+
+def _known(conn, scope, operation_id, fingerprint=None):
+    """The stored operation; its result is ``None`` while it is only reserved."""
+    check_operation_id(operation_id)
+    row = conn.execute("SELECT * FROM workflow_ops WHERE scope = ? AND operation_id = ?", (scope, operation_id)).fetchone()
+    ensure(row is None or fingerprint in (None, row["fingerprint"]),
+           "operation ID was already used for a different request", OperationConflictError, operation_id=operation_id)
+    return row
 
 
 class Workflows:
@@ -47,816 +310,421 @@ class Workflows:
         self.tools = tools
 
     def _snapshot(self, ref, selection):
-        if not is_ref(ref):
-            raise InvalidRequestError("ref must be package-id/entry-id")
-        with self.ctx.store.lock(exclusive=False):
-            self.ctx.require_no_recovery()
-            catalog = load_catalog(DiskSource(self.ctx.tree))
+        """``(revision, definition)`` with the texts and the revisions of the tools it names frozen into it."""
+        ensure(is_ref(ref), "ref must be package-id/entry-id")
+        with self.ctx.reading() as catalog:
             entry = catalog.get(ref)
-            if entry is None:
-                raise NotFoundError(f"no valid workflow entry {ref!r}", details={"ref": ref})
-            if entry.kind != "workflow":
-                raise InvalidRequestError(f"{ref} is not a workflow")
-            available, diagnostics = catalog.availability(entry, selection)
-            if not available:
-                raise UnavailableError(f"workflow {ref} is unavailable", details={"diagnostics": diagnostics})
-            definition = loads(dumps(entry.definition))
-            for step in definition["steps"]:
+            ensure(entry, f"no valid workflow entry {ref!r}", NotFoundError, ref=ref)
+            ensure(entry.kind == "workflow", f"{ref} is not a workflow")
+            available, problems = catalog.availability(entry, selection)
+            ensure(available, f"workflow {ref} is unavailable", UnavailableError, diagnostics=problems)
+            snapshot = loads(dumps(entry.definition))
+
+            def read(target):
+                data = catalog.source.read(target.root_path)
+                ensure(sha256_hex(data) == target.revision, "instruction changed while taking workflow snapshot",
+                       StateConflictError)
+                try:
+                    return data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise InvalidRequestError(f"{target.ref} is not text", details={"ref": target.ref}) from exc
+
+            for step in snapshot["steps"]:
                 if "instruction_ref" in step:
-                    instruction = catalog.get(step["instruction_ref"])
-                    data = catalog.source.read(instruction.root_path)
-                    if data is None or sha256_hex(data) != instruction.revision:
-                        raise StateConflictError("instruction changed while taking workflow snapshot")
-                    step["instructions"] = data.decode("utf-8")
-                    step["instruction_revision"] = instruction.revision
-                if "verifier" in step:
-                    tool = self.tools.locate(catalog, step["verifier"], selection)
-                    step["verifier_revision"] = tool.revision
-                    step["verifier_code_revision"] = tool.code_revision
-            return entry.revision, definition
+                    text = catalog.get(step["instruction_ref"])
+                    step.update(instructions=read(text), instruction_revision=text.revision)
+                if tool := tool_check(step):
+                    pinned = self.tools.locate(catalog, tool, selection)
+                    step.update(verifier=tool, check={"kind": "tool", "tool": tool}, verifier_revision=pinned.revision,
+                                verifier_code_revision=pinned.code_revision)
+            frozen: dict[str, dict[str, Any]] = {"texts": {}, "tools": {}}
+            for name, expected, _ in workflow_ref_uses(snapshot, extra_ref_uses):
+                if expected == TOOL:
+                    pinned = self.tools.locate(catalog, name, selection)
+                    frozen["tools"][name] = {"revision": pinned.revision, "code_revision": pinned.code_revision}
+                else:
+                    text = catalog.get(name)
+                    ensure(text, f"no valid catalog entry {name!r}", NotFoundError, ref=name)
+                    ensure(text.kind in TEXT_REF_KINDS, f"{name} is a {text.kind}, not a text entry", ref=name)
+                    catalog.require_available(text, selection)
+                    frozen["texts"][name] = {"revision": text.revision, "text": read(text)}
+            return entry.revision, {**snapshot, **{key: found for key, found in frozen.items() if found}}
 
-    @staticmethod
-    def _run(conn, run_id):
-        check_operation_id(run_id, "run_id")
-        row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        if row is None:
-            raise NotFoundError(f"no workflow run {run_id!r}")
-        return row
-
-    @staticmethod
-    def _step(snapshot, step_id):
-        for step in snapshot["steps"]:
-            if step["id"] == step_id:
-                return step
-        raise NotFoundError(f"no step {step_id!r}")
-
-    def _event(self, conn, run_id, kind, actor, payload):
-        ordinal = conn.execute("SELECT COALESCE(MAX(ordinal), 0) + 1 FROM run_events WHERE run_id = ?",
-                               (run_id,)).fetchone()[0]
-        conn.execute("INSERT INTO run_events VALUES (?, ?, ?, ?, ?, ?)",
-                     (run_id, ordinal, self.ctx.now(), kind, dumps(actor), dumps(payload)))
-        conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (self.ctx.now(), run_id))
-
-    @staticmethod
-    def _fingerprint(kind, actor, **kwargs):
-        try:
-            return json_digest({"operation": kind, "actor": actor, **kwargs})
-        except (TypeError, ValueError) as exc:
-            raise InvalidRequestError(f"request must contain JSON values: {exc}") from exc
-
-    @staticmethod
-    def _op(conn, scope, operation_id, fingerprint):
-        check_operation_id(operation_id)
-        row = conn.execute("SELECT * FROM workflow_ops WHERE scope = ? AND operation_id = ?",
-                           (scope, operation_id)).fetchone()
-        if row is not None and row["fingerprint"] != fingerprint:
-            raise OperationConflictError("operation ID was already used for a different request",
-                                         details={"operation_id": operation_id})
-        return row
+    @contextmanager
+    def _writing(self, run_id, actor, operation_id, uncertain=False):
+        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
+            self.ctx.guard_overseer_admission(conn, run_id=run_id, allow_uncertain_control=uncertain)
+            yield _Run(self.ctx, conn, run_id, actor, operation_id)
 
     def _reserve(self, conn, scope, operation_id, fingerprint):
         conn.execute("INSERT INTO workflow_ops(scope, operation_id, fingerprint, created_at) VALUES (?, ?, ?, ?)",
                      (scope, operation_id, fingerprint, self.ctx.now()))
 
-    def _result(self, conn, run_id, scope, operation_id):
-        result = {"run": self._view(conn, run_id), "operation_id": operation_id}
-        conn.execute("UPDATE workflow_ops SET result = ? WHERE scope = ? AND operation_id = ?",
-                     (dumps(result), scope, operation_id))
-        return result
-
-    def _view(self, conn, run_id):
-        row = self._run(conn, run_id)
-        snapshot = loads(row["snapshot"])
-        arguments = {}
-        for argument in conn.execute("SELECT * FROM run_arguments WHERE run_id = ?", (run_id,)):
-            arguments[argument["name"]] = {
-                "value": loads(argument["value"]), "source": argument["source"], "note": argument["note"],
-                "confirmed": bool(argument["confirmed"]), "locked": bool(argument["locked"]),
-                "supplied_by": loads(argument["supplied_by"]), "at": argument["at"]}
-        values = {name: item["value"] for name, item in arguments.items()}
-        states = {step["step_id"]: dict(step) for step in
-                  conn.execute("SELECT * FROM run_steps WHERE run_id = ?", (run_id,))}
-        # ask_before_start always gates the whole run, even if its field names a step.
-        missing_global = [arg for arg in snapshot.get("arguments", []) if arg["name"] not in arguments
-                          and ("step" not in arg or arg["acquisition"] == "ask_before_start")]
-        requests = []
-        for arg in snapshot.get("arguments", []):
-            if arg["name"] in arguments:
-                continue
-            if "step" in arg and arg["acquisition"] != "ask_before_start":
-                step = self._step(snapshot, arg["step"])
-                if not all(states[dep]["state"] in FINISHED_STEP_STATES for dep in step.get("depends_on", [])):
-                    continue
-                if missing_global:
-                    continue
-            request = {"name": arg["name"], "schema": arg["schema"], "prompt": arg["prompt"],
-                       "acquisition": arg["acquisition"], "step": arg.get("step")}
-            if "default" in arg:
-                request["proposed_default"] = arg["default"]
-            requests.append(request)
-        steps, ready = [], []
-        for definition in snapshot["steps"]:
-            step = states[definition["id"]]
-            step["id"] = step.pop("step_id")
-            step.pop("run_id")
-            for field in ("started_by", "completed_by", "output"):
-                step[field] = loads(step[field])
-            step["instructions"] = definition["instructions"]
-            for field in ("instruction_ref", "instruction_revision", "verifier", "verifier_revision",
-                          "verifier_code_revision"):
-                if field in definition:
-                    step[field] = definition[field]
-            step["depends_on"] = definition.get("depends_on", [])
-            if definition.get("added"):
-                step["added"] = True
-            if snapshot.get("plan") is True and "meta" in definition:
-                step["meta"] = definition["meta"]
-            step["attempts"] = []
-            for attempt in conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND step_id = ? ORDER BY attempt_id",
-                                        (run_id, step["id"])):
-                item = dict(attempt)
-                for field in ("actor", "output", "details"):
-                    item[field] = loads(item[field])
-                step["attempts"].append(item)
-            dependencies_ready = all(states[dep]["state"] in FINISHED_STEP_STATES
-                                     for dep in definition.get("depends_on", []))
-            missing_local = any(arg["name"] not in arguments and arg.get("step") == step["id"]
-                                for arg in snapshot.get("arguments", []))
-            step["ready"] = (row["control"] == "running" and step["state"] not in FINISHED_STEP_STATES
-                             and not missing_global and not missing_local and dependencies_ready
-                             and step["verification"] != AWAITING_REVIEW
-                             and not any(a["status"] == "verifying" for a in step["attempts"]))
-            if step["ready"]:
-                ready.append({"step_id": step["id"], "instructions": step["instructions"], "arguments": values})
-            steps.append(step)
-        state = row["control"]
-        if state == "running" and missing_global:
-            state = "waiting_arguments"
-        return {"run_id": row["run_id"], "workflow_ref": row["workflow_ref"],
-                "workflow_revision": row["workflow_revision"], "state": state, "actor": loads(row["actor"]),
-                "selection": loads(row["selection"]),
-                "created_at": row["created_at"], "updated_at": row["updated_at"],
-                "completed_at": row["completed_at"], "cancelled_at": row["cancelled_at"],
-                "arguments": arguments, "steps": steps, "ready_steps": ready,
-                "argument_requests": requests if state not in {"completed", "cancelled"} else [],
-                "events": [{"ordinal": event["ordinal"], "at": event["at"], "type": event["type"],
-                            "actor": loads(event["actor"]), "payload": loads(event["payload"])}
-                           for event in conn.execute("SELECT * FROM run_events WHERE run_id = ? ORDER BY ordinal", (run_id,))]}
+    def _operate(self, kind, run_id, actor, operation_id, work, uncertain=False, **request):
+        """Do ``work(run)`` once for the operation id; what it raises undoes everything."""
+        actor = normalize_actor(actor)
+        fingerprint = _fingerprint(kind, actor, run_id=run_id, **request)
+        with self._writing(run_id, actor, operation_id, uncertain) as run:
+            if known := _known(run.conn, run_id, operation_id, fingerprint):
+                return loads(known["result"])
+            self._reserve(run.conn, run_id, operation_id, fingerprint)
+            work(run)
+            return run.answer()
 
     def get(self, run_id):
         with self.ctx.store.reader() as conn:
             conn.execute("BEGIN")
-            return {"run": self._view(conn, run_id)}
+            return {"run": _Run(self.ctx, conn, run_id).view()}
 
     def list(self, state=None, limit=100, offset=0, *, actor=None):
-        """List run histories, optionally restricted to their creator before pagination.
-
-        With no actor this preserves the standalone API's unrestricted behavior.
-        Hosts derive the optional actor from their authenticated identity.
-        """
-        if state is not None and (not isinstance(state, str) or state not in RUN_STATES):
-            raise InvalidRequestError("unknown workflow state")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
-            raise InvalidRequestError("limit must be an integer between 1 and 1000")
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise InvalidRequestError("offset must be a nonnegative integer")
-        creator = normalize_actor(actor) if actor is not None else None
+        ensure(state is None or isinstance(state, str) and state in (
+            "waiting_arguments", "running", "paused", "completed", "cancelled"), "unknown workflow state")
+        ensure(is_int(limit, 1, 1000), "limit must be an integer between 1 and 1000")
+        ensure(is_int(offset, 0), "offset must be a nonnegative integer")
+        creator = None if actor is None else dumps(normalize_actor(actor))
         with self.ctx.store.reader() as conn:
             conn.execute("BEGIN")
-            query = "SELECT run_id FROM runs"
-            parameters = ()
-            if creator is not None:
-                query += " WHERE actor = ?"
-                parameters = (dumps(creator),)
-            runs = [self._view(conn, row["run_id"]) for row in conn.execute(
-                query + " ORDER BY created_at, run_id", parameters)]
-            if state is not None:
-                runs = [run for run in runs if run["state"] == state]
-            return {"runs": runs[offset:offset + limit], "total": len(runs)}
-
-    @staticmethod
-    def _argument_records(snapshot, arguments, actor, defaults=False):
-        if arguments is None and defaults:
-            arguments = {}
-        if not isinstance(arguments, dict):
-            raise InvalidRequestError("arguments must map names to value/source records")
-        definitions = {arg["name"]: arg for arg in snapshot.get("arguments", [])}
-        unknown = set(arguments) - set(definitions)
-        if unknown:
-            raise InvalidRequestError(f"unknown argument names: {sorted(unknown)}")
-        records = {}
-        for name, arg in definitions.items():
-            if name in arguments:
-                record = arguments[name]
-                if (not isinstance(record, dict) or not {"value", "source"} <= set(record)
-                        or set(record) - {"value", "source", "note", "confirmed"}):
-                    raise InvalidRequestError(f"argument {name!r} needs value/source and optional note/confirmed")
-                record = dict(record)
-                if not isinstance(record["source"], str) or not record["source"].strip():
-                    raise InvalidRequestError(f"argument {name!r} source must be a nonempty string")
-                if "note" in record and not isinstance(record["note"], str):
-                    raise InvalidRequestError(f"argument {name!r} note must be a string")
-                if "confirmed" in record and not isinstance(record["confirmed"], bool):
-                    raise InvalidRequestError(f"argument {name!r} confirmed must be a boolean")
-                if arg["acquisition"] == "confirm_default" and record.get("confirmed") is not True:
-                    raise ValidationFailedError(f"argument {name!r} requires explicit confirmation")
-                if arg["acquisition"] == "derive" and not record.get("note", "").strip():
-                    raise ValidationFailedError(f"argument {name!r} requires a derivation note")
-                record["supplied_by"] = actor
-            elif defaults and arg["acquisition"] == "default":
-                record = {"value": arg["default"], "source": "default", "supplied_by": None}
-            else:
-                continue
-            try:
-                dumps(record["value"])
-            except (TypeError, ValueError) as exc:
-                raise InvalidRequestError(f"argument {name!r} is not a JSON value") from exc
-            issues = validate_instance(record["value"], arg["schema"])
-            if issues:
-                raise ValidationFailedError(f"argument {name!r} violates its schema", details={"issues": issues})
-            record.setdefault("confirmed", False)
-            record.setdefault("note", None)
-            records[name] = record
-        return records
+            runs = [_Run(self.ctx, conn, row[0]).view() for row in conn.execute(
+                "SELECT run_id FROM runs WHERE :actor IS NULL OR actor = :actor ORDER BY created_at, run_id",
+                {"actor": creator}).fetchall()]
+        runs = [run for run in runs if state in (None, run["state"])]
+        return {"runs": runs[offset:offset + limit], "total": len(runs)}
 
     def start(self, ref, actor, arguments=None, selection=None, operation_id=None):
         actor = normalize_actor(actor)
-        chosen = Selection.from_value(selection)
+        selection = Selection.from_value(selection)
         operation_id = new_id("op") if operation_id is None else operation_id
-        fingerprint = self._fingerprint("start", actor, ref=ref, arguments=arguments,
-                                        selection=chosen.to_dict())
+        fingerprint = _fingerprint("start", actor, ref=ref, arguments=arguments, selection=selection.to_dict())
         with self.ctx.store.reader() as conn:
-            existing = self._op(conn, "start", operation_id, fingerprint)
-            if existing is not None:
-                return loads(existing["result"])
-        revision, snapshot = self._snapshot(ref, chosen)
-        records = self._argument_records(snapshot, arguments, actor, defaults=True)
+            if known := _known(conn, "start", operation_id, fingerprint):
+                return loads(known["result"])
+        revision, snapshot = self._snapshot(ref, selection)
+        records = _argument_records(snapshot, {} if arguments is None else arguments, actor, defaults=True)
         run_id, now = new_id("run"), self.ctx.now()
         self.ctx.require_no_check_mutation()
         with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            existing = self._op(conn, "start", operation_id, fingerprint)
-            if existing is not None:
-                return loads(existing["result"])
+            if known := _known(conn, "start", operation_id, fingerprint):
+                return loads(known["result"])
             self._reserve(conn, "start", operation_id, fingerprint)
-            conn.execute("INSERT INTO runs(run_id, workflow_ref, workflow_revision, created_at, updated_at, actor, "
-                         "control, selection, snapshot) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-                         (run_id, ref, revision, now, now, dumps(actor), dumps(chosen.to_dict()), dumps(snapshot)))
-            for step in snapshot["steps"]:
-                conn.execute("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
-                             (run_id, step["id"]))
-            self._write_arguments(conn, run_id, records)
-            self._event(conn, run_id, "started", actor, {"operation_id": operation_id, "arguments": records})
-            return self._result(conn, run_id, "start", operation_id)
+            conn.execute("INSERT INTO runs(run_id, workflow_ref, workflow_revision, created_at, updated_at, actor, control, "
+                         "selection, snapshot) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                         (run_id, ref, revision, now, now, dumps(actor), dumps(selection.to_dict()), dumps(snapshot)))
+            conn.executemany("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
+                             [(run_id, step["id"]) for step in snapshot["steps"]])
+            run = _Run(self.ctx, conn, run_id, actor, operation_id)
+            run.write_arguments(records)
+            run.did("started", arguments=records)
+            return run.answer("start")
 
-    # -- plan runs ---------------------------------------------------------------
-
-    @staticmethod
-    def _plan_text(value, field):
-        if not isinstance(value, str) or not value.strip() or len(value) > PLAN_TEXT_LIMIT:
-            raise InvalidRequestError(f"{field} must be text of 1-{PLAN_TEXT_LIMIT} characters", details={"field": field})
-        return value.strip()
-
-    @staticmethod
-    def _plan_meta(value):
-        """A step's metadata as stored, or ``None`` for none. It is the host's own; only its shape and size are checked."""
-        if value is None:
-            return None
-        if not isinstance(value, dict):
-            raise InvalidRequestError("meta must be an object", details={"field": "meta"})
-        try:
-            text = dumps(value)
-        except (TypeError, ValueError) as exc:
-            raise InvalidRequestError(f"meta must contain JSON values: {exc}", details={"field": "meta"}) from exc
-        if len(text) > PLAN_META_LIMIT:
-            raise InvalidRequestError(f"meta must serialize to at most {PLAN_META_LIMIT} characters",
-                                      details={"field": "meta"})
-        return loads(text) or None
-
-    def _plan_item(self, item):
-        """One entry of ``start_plan``: the instruction text alone, or ``{instructions, meta}``."""
-        if isinstance(item, dict):
-            if "instructions" not in item or set(item) - {"instructions", "meta"}:
-                raise InvalidRequestError("a step is text or {instructions, meta}", details={"field": "steps"})
-            return self._plan_text(item["instructions"], "steps"), self._plan_meta(item.get("meta"))
-        return self._plan_text(item, "steps"), None
-
-    def plan_template(self, ref, selection=None):
-        """A saved workflow as an ordered list of step instructions, for a host that hands it over as a plan.
-
-        Only a workflow that a plan can carry qualifies: it takes no arguments, no step has a verifier, and every
-        step's instructions fit a plan step. The steps come in an order that respects their dependencies, keeping the
-        authored order wherever it allows. Nothing is started and nothing is written.
-        """
-        revision, definition = self._snapshot(ref, Selection.from_value(selection))
-        if definition.get("arguments"):
-            raise InvalidRequestError(f"{ref} takes arguments, which a plan cannot carry", details={"ref": ref})
-        pending, done, texts = list(definition["steps"]), set(), []
-        while pending:
-            step = next((item for item in pending if set(item.get("depends_on", ())) <= done), None)
-            if step is None:
-                raise InvalidRequestError(f"the steps of {ref} cannot be put in order", details={"ref": ref})
-            if "verifier" in step:
-                raise InvalidRequestError(f"step {step['id']} of {ref} has a verifier, which a plan cannot run",
-                                          details={"ref": ref, "step_id": step["id"]})
-            pending.remove(step)
-            done.add(step["id"])
-            texts.append(self._plan_text(step.get("instructions"), f"step {step['id']} of {ref}"))
-        if len(texts) > PLAN_STEP_LIMIT:
-            raise InvalidRequestError(f"{ref} has more than {PLAN_STEP_LIMIT} steps", details={"ref": ref})
-        return {"ref": ref, "revision": revision, "steps": texts}
-
-    def start_plan(self, steps, actor, origin, operation_id):
-        """Start a run from an ordered list of step instructions; each step waits for the one before it.
-
-        A step is its instruction text, or ``{"instructions": text, "meta": object}`` to carry host-defined metadata.
-        ``origin`` names what the plan belongs to (the host's record) and is only stored. The operation ID is the
-        host's key for the run: a repeated call with the same steps returns the same run.
-        """
-        actor = normalize_actor(actor)
-        check_operation_id(operation_id)
-        if not isinstance(origin, str) or not 1 <= len(origin) <= 500:
-            raise InvalidRequestError("origin must be a string of 1-500 characters", details={"field": "origin"})
-        if not isinstance(steps, list) or not 1 <= len(steps) <= PLAN_STEP_LIMIT:
-            raise InvalidRequestError(f"a plan holds 1-{PLAN_STEP_LIMIT} steps", details={"field": "steps"})
-        items = [self._plan_item(item) for item in steps]
-        texts, metas = [text for text, _ in items], [meta for _, meta in items]
-        definition = {"plan": True, "origin": origin, "steps": [
-            {"id": f"s{number}", "instructions": text, **({"depends_on": [f"s{number - 1}"]} if number > 1 else {}),
-             **({"meta": meta} if meta else {})}
-            for number, (text, meta) in enumerate(items, 1)]}
-        # A plan without metadata keeps the fingerprint and revision it had before steps could carry any.
-        fingerprint = self._fingerprint("start_plan", actor, origin=origin, steps=texts,
-                                        **({"meta": metas} if any(metas) else {}))
-        with self.ctx.store.reader() as conn:
-            existing = self._op(conn, "start", operation_id, fingerprint)
-            if existing is not None:
-                return loads(existing["result"])
-        run_id, now = new_id("run"), self.ctx.now()
-        self.ctx.require_no_check_mutation()
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            existing = self._op(conn, "start", operation_id, fingerprint)
-            if existing is not None:
-                return loads(existing["result"])
-            self._reserve(conn, "start", operation_id, fingerprint)
-            conn.execute("INSERT INTO runs(run_id, workflow_ref, workflow_revision, created_at, updated_at, actor, "
-                         "control, selection, snapshot) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
-                         (run_id, PLAN_REF, json_digest(definition), now, now, dumps(actor),
-                          dumps(Selection.from_value(None).to_dict()), dumps(definition)))
-            for step in definition["steps"]:
-                conn.execute("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
-                             (run_id, step["id"]))
-            self._event(conn, run_id, "started", actor, {"operation_id": operation_id, "origin": origin})
-            return self._result(conn, run_id, "start", operation_id)
-
-    def plan_run(self, operation_id):
-        """The current state of the plan run started under this operation ID, or ``None`` before it was started."""
-        check_operation_id(operation_id)
-        with self.ctx.store.reader() as conn:
-            conn.execute("BEGIN")
-            row = conn.execute("SELECT result FROM workflow_ops WHERE scope = 'start' AND operation_id = ?",
-                               (operation_id,)).fetchone()
-            if row is None or row["result"] is None:
-                return None
-            return {"run": self._view(conn, loads(row["result"])["run"]["run_id"])}
-
-    @staticmethod
-    def _plan_snapshot(run):
-        snapshot = loads(run["snapshot"])
-        if snapshot.get("plan") is not True:
-            raise StateConflictError("only a plan run takes added, skipped, submitted or reviewed steps")
-        return snapshot
-
-    def add_step(self, run_id, instructions, actor, operation_id, after=None, meta=None):
-        """Add one step to a running plan, right after ``after`` (default: after the last step).
-
-        The step that followed ``after`` now follows the new one, so it must not have started yet. ``meta`` is the
-        step's host-defined metadata, as in ``start_plan``.
-        """
-        actor = normalize_actor(actor)
-        text = self._plan_text(instructions, "instructions")
-        if after is not None and not isinstance(after, str):
-            raise InvalidRequestError("after must name a step", details={"field": "after"})
-        meta = self._plan_meta(meta)
-        fingerprint = self._fingerprint("add_step", actor, run_id=run_id, instructions=text, after=after,
-                                        **({"meta": meta} if meta else {}))
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._progress_allowed(run)
-            snapshot = self._plan_snapshot(run)
-            steps = snapshot["steps"]
-            if len(steps) >= PLAN_STEP_LIMIT:
-                raise StateConflictError(f"a plan holds at most {PLAN_STEP_LIMIT} steps")
-            ids = [step["id"] for step in steps]
-            anchor = ids[-1] if after is None else after
-            if anchor not in ids:
-                raise NotFoundError(f"no step {anchor!r}")
-            index = ids.index(anchor)
-            follower = steps[index + 1] if index + 1 < len(steps) else None
-            if follower is not None:
-                state = conn.execute("SELECT state FROM run_steps WHERE run_id = ? AND step_id = ?",
-                                     (run_id, follower["id"])).fetchone()["state"]
-                if state != "pending":
-                    raise StateConflictError("a step can only be added before work that has not started",
-                                             details={"step_id": follower["id"]})
-            # Step IDs are never reused: the next number is one more than every step the run has ever held.
-            new = {"id": f"s{len(steps) + 1}", "instructions": text, "depends_on": [anchor], "added": True,
-                   **({"meta": meta} if meta else {})}
-            if follower is not None:
-                follower["depends_on"] = [new["id"]]
-            steps.insert(index + 1, new)
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            conn.execute("UPDATE runs SET snapshot = ? WHERE run_id = ?", (dumps(snapshot), run_id))
-            conn.execute("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
-                         (run_id, new["id"]))
-            self._event(conn, run_id, "step_added", actor,
-                        {"operation_id": operation_id, "step_id": new["id"], "after": anchor})
-            return self._result(conn, run_id, run_id, operation_id)
-
-    def skip_step(self, run_id, step_id, actor, operation_id, reason):
-        """Close one unfinished step of a running plan without doing it; the reason and who decided are recorded."""
-        actor = normalize_actor(actor)
-        text = self._plan_text(reason, "reason")
-        fingerprint = self._fingerprint("skip_step", actor, run_id=run_id, step_id=step_id, reason=text)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
-            state, verification = conn.execute("SELECT state, verification FROM run_steps WHERE run_id = ? AND step_id = ?",
-                                               (run_id, step_id)).fetchone()
-            if state in FINISHED_STEP_STATES:
-                raise StateConflictError(f"step {step_id!r} is already {state}", details={"step_id": step_id})
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            now = self.ctx.now()
-            # Work that waited for review is withdrawn with the step; nothing is left to review.
-            conn.execute("UPDATE run_attempts SET status = 'withdrawn', updated_at = ? "
-                         "WHERE run_id = ? AND step_id = ? AND status = 'submitted'", (now, run_id, step_id))
-            conn.execute("UPDATE run_steps SET state = 'skipped', completed_at = ?, completed_by = ?, completion_note = ?, "
-                         "verification = CASE WHEN verification = ? THEN 'none' ELSE verification END "
-                         "WHERE run_id = ? AND step_id = ?", (now, dumps(actor), text, AWAITING_REVIEW, run_id, step_id))
-            # ``withdrawn`` is recorded only for a step that waited for review, so its submitter can be told.
-            self._event(conn, run_id, "step_skipped", actor,
-                        {"operation_id": operation_id, "step_id": step_id, "reason": text,
-                         **({"withdrawn": True} if verification == AWAITING_REVIEW else {})})
-            self._finish_if_done(conn, run_id, actor, now)
-            return self._result(conn, run_id, run_id, operation_id)
-
-    def submit_step(self, run_id, step_id, actor, operation_id, note="", output=None):
-        """Hand in one step of a running plan for review. The step stays unfinished until ``review_step`` passes it.
-
-        The note and output are kept on an attempt with status ``submitted``; who may submit is the host's decision.
-        """
-        actor = normalize_actor(actor)
-        if not isinstance(note, str):
-            raise InvalidRequestError("note must be a string", details={"field": "note"})
-        fingerprint = self._fingerprint("submit_step", actor, run_id=run_id, step_id=step_id, note=note, output=output)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
-            step = conn.execute("SELECT state, verification FROM run_steps WHERE run_id = ? AND step_id = ?",
-                                (run_id, step_id)).fetchone()
-            if step["state"] in FINISHED_STEP_STATES:
-                raise StateConflictError(f"step {step_id!r} is already {step['state']}", details={"step_id": step_id})
-            if step["verification"] == AWAITING_REVIEW:
-                raise StateConflictError(f"step {step_id!r} already awaits review", details={"step_id": step_id})
-            self._ready_step(conn, run_id, step_id)
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            now = self.ctx.now()
-            conn.execute("INSERT INTO run_attempts(run_id, step_id, operation_id, at, updated_at, actor, note, "
-                         "output, status, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?)",
-                         (run_id, step_id, operation_id, now, now, dumps(actor), note, dumps(output), dumps({})))
-            conn.execute("UPDATE run_steps SET state = 'active', started_at = COALESCE(started_at, ?), "
-                         "started_by = COALESCE(started_by, ?), verification = ? WHERE run_id = ? AND step_id = ?",
-                         (now, dumps(actor), AWAITING_REVIEW, run_id, step_id))
-            self._event(conn, run_id, "step_submitted", actor, {"operation_id": operation_id, "step_id": step_id})
-            return self._result(conn, run_id, run_id, operation_id)
-
-    def review_step(self, run_id, step_id, actor, operation_id, passed, feedback=""):
-        """Decide on a submitted plan step: pass it, which completes it, or send it back with feedback.
-
-        A passed step is completed with the submitted note and output, by the reviewer; the submitter stays on the
-        attempt. A step sent back is unfinished and ready again. Who may review is the host's decision.
-        """
-        actor = normalize_actor(actor)
-        if type(passed) is not bool:
-            raise InvalidRequestError("passed must be true or false", details={"field": "passed"})
-        if not isinstance(feedback, str) or len(feedback) > PLAN_TEXT_LIMIT:
-            raise InvalidRequestError(f"feedback must be text of at most {PLAN_TEXT_LIMIT} characters",
-                                      details={"field": "feedback"})
-        feedback = feedback.strip()
-        if not passed and not feedback:
-            raise InvalidRequestError("a step is sent back with feedback", details={"field": "feedback"})
-        fingerprint = self._fingerprint("review_step", actor, run_id=run_id, step_id=step_id, passed=passed,
-                                        feedback=feedback)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
-            attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND step_id = ? AND status = 'submitted' "
-                                   "ORDER BY attempt_id DESC LIMIT 1", (run_id, step_id)).fetchone()
-            verification = conn.execute("SELECT verification FROM run_steps WHERE run_id = ? AND step_id = ?",
-                                        (run_id, step_id)).fetchone()["verification"]
-            if verification != AWAITING_REVIEW or attempt is None:
-                raise StateConflictError(f"step {step_id!r} does not await review", details={"step_id": step_id})
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            now = self.ctx.now()
-            details = {**(loads(attempt["details"]) or {}), "reviewed_by": actor, "reviewed_at": now,
-                       "review_operation_id": operation_id}
-            conn.execute("UPDATE run_attempts SET status = ?, feedback = ?, details = ?, updated_at = ? "
-                         "WHERE attempt_id = ?",
-                         ("approved" if passed else "rejected", feedback or None, dumps(details), now,
-                          attempt["attempt_id"]))
-            self._event(conn, run_id, "step_reviewed", actor,
-                        {"operation_id": operation_id, "step_id": step_id, "passed": passed,
-                         "submission_operation_id": attempt["operation_id"]})
-            if passed:
-                self._complete(conn, run_id, step_id, actor, attempt["note"], loads(attempt["output"]), "reviewed",
-                               operation_id)
-            else:
-                conn.execute("UPDATE run_steps SET verification = 'rejected' WHERE run_id = ? AND step_id = ?",
-                             (run_id, step_id))
-            return self._result(conn, run_id, run_id, operation_id)
-
-    def _write_arguments(self, conn, run_id, records):
-        for name, record in records.items():
-            conn.execute("INSERT INTO run_arguments(run_id, name, value, source, note, confirmed, supplied_by, at) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, name) DO UPDATE SET "
-                         "value=excluded.value, source=excluded.source, note=excluded.note, "
-                         "confirmed=excluded.confirmed, supplied_by=excluded.supplied_by, at=excluded.at",
-                         (run_id, name, dumps(record["value"]), record["source"], record["note"],
-                          record["confirmed"], dumps(record["supplied_by"]), self.ctx.now()))
-
-    @staticmethod
-    def _progress_allowed(run):
-        if run["control"] != "running":
-            raise StateConflictError(f"run is {run['control']}; progress is not allowed")
-
-    def _control(self, run_id, actor, operation_id, action):
-        actor = normalize_actor(actor)
-        fingerprint = self._fingerprint(action, actor, run_id=run_id)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id, allow_uncertain_control=True)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            allowed = {"pause": {"running"}, "resume": {"paused"}, "cancel": {"running", "paused"}}
-            if run["control"] not in allowed[action]:
-                raise StateConflictError(f"cannot {action} a {run['control']} run")
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            target = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
-            conn.execute("UPDATE runs SET control = ?, cancelled_at = ? WHERE run_id = ?",
-                         (target, self.ctx.now() if action == "cancel" else None, run_id))
-            self._event(conn, run_id, action, actor, {"operation_id": operation_id})
-            return self._result(conn, run_id, run_id, operation_id)
+    def _control(self, run_id, actor, operation_id, action, allowed, target):
+        def work(run):
+            run.must_be(allowed, " run", f"cannot {action} a ")
+            run.sql(f"UPDATE runs SET control = :target, cancelled_at = {':now' if action == 'cancel' else 'NULL'} "
+                    "WHERE run_id = :run", target=target)
+            run.did(action)
+        return self._operate(action, run_id, actor, operation_id, work, uncertain=True)
 
     def pause(self, run_id, actor, operation_id):
-        return self._control(run_id, actor, operation_id, "pause")
+        return self._control(run_id, actor, operation_id, "pause", ("running",), "paused")
 
     def resume(self, run_id, actor, operation_id):
-        return self._control(run_id, actor, operation_id, "resume")
+        return self._control(run_id, actor, operation_id, "resume", ("paused",), "running")
 
     def cancel(self, run_id, actor, operation_id):
-        return self._control(run_id, actor, operation_id, "cancel")
+        return self._control(run_id, actor, operation_id, "cancel", ("running", "paused"), "cancelled")
 
     def supply_arguments(self, run_id, arguments, actor, operation_id):
-        actor = normalize_actor(actor)
-        fingerprint = self._fingerprint("supply_arguments", actor, run_id=run_id, arguments=arguments)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._progress_allowed(run)
-            records = self._argument_records(loads(run["snapshot"]), arguments, actor)
-            for name, record in list(records.items()):
-                existing = conn.execute("SELECT * FROM run_arguments WHERE run_id = ? AND name = ?",
-                                        (run_id, name)).fetchone()
-                if existing is not None and existing["locked"]:
-                    if json_digest(loads(existing["value"])) != json_digest(record["value"]):
-                        raise StateConflictError(f"argument {name!r} has already been consumed and is locked")
-                    del records[name]  # identical values keep the original provenance
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            self._write_arguments(conn, run_id, records)
-            self._event(conn, run_id, "arguments_supplied", actor,
-                        {"operation_id": operation_id, "arguments": records})
-            return self._result(conn, run_id, run_id, operation_id)
-
-    @staticmethod
-    def _lock_arguments(conn, run_id, step_id, snapshot):
-        for arg in snapshot.get("arguments", []):
-            if "step" not in arg or arg["step"] == step_id:
-                conn.execute("UPDATE run_arguments SET locked = 1 WHERE run_id = ? AND name = ?",
-                             (run_id, arg["name"]))
-
-    def _ready_step(self, conn, run_id, step_id):
-        run = self._run(conn, run_id)
-        self._progress_allowed(run)
-        snapshot = loads(run["snapshot"])
-        definition = self._step(snapshot, step_id)
-        view = self._view(conn, run_id)
-        if not any(s["step_id"] == step_id for s in view["ready_steps"]):
-            raise StateConflictError(f"step {step_id!r} is not ready", details={"step_id": step_id})
-        self._lock_arguments(conn, run_id, step_id, snapshot)
-        return run, definition, view
+        def work(run):
+            run.must_be(("running",), "; progress is not allowed")
+            records = _argument_records(run.snapshot, arguments, run.actor)
+            locked = {name: loads(value) for name, value in run.sql(
+                "SELECT name, value FROM run_arguments WHERE run_id = :run AND locked")}
+            for name in [name for name in records if name in locked]:
+                ensure(json_digest(locked[name]) == json_digest(records[name]["value"]),
+                       f"argument {name!r} has already been consumed and is locked", StateConflictError)
+                del records[name]  # the same value again leaves its first source on record
+            run.write_arguments(records)
+            run.did("arguments_supplied", arguments=records)
+        return self._operate("supply_arguments", run_id, actor, operation_id, work, arguments=arguments)
 
     def start_step(self, run_id, step_id, actor, operation_id):
-        actor = normalize_actor(actor)
-        fingerprint = self._fingerprint("start_step", actor, run_id=run_id, step_id=step_id)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                return loads(op["result"])
-            self._ready_step(conn, run_id, step_id)
-            step = conn.execute("SELECT state FROM run_steps WHERE run_id = ? AND step_id = ?",
-                                (run_id, step_id)).fetchone()
-            if step["state"] != "pending":
-                raise StateConflictError("step has already started")
-            self._reserve(conn, run_id, operation_id, fingerprint)
-            conn.execute("UPDATE run_steps SET state = 'active', started_at = ?, started_by = ? "
-                         "WHERE run_id = ? AND step_id = ?", (self.ctx.now(), dumps(actor), run_id, step_id))
-            self._event(conn, run_id, "step_started", actor,
-                        {"operation_id": operation_id, "step_id": step_id})
-            return self._result(conn, run_id, run_id, operation_id)
+        def work(run):
+            run.ready(step_id)
+            ensure(run.step(step_id)["state"] == "pending", "step has already started", StateConflictError)
+            run.activate(step_id)
+            run.did("step_started", step_id=step_id)
+        return self._operate("start_step", run_id, actor, operation_id, work, step_id=step_id)
 
-    @staticmethod
-    def _control_generation(conn, run_id):
-        return conn.execute("SELECT COALESCE(MAX(ordinal), 0) FROM run_events "
-                            "WHERE run_id = ? AND type IN ('pause', 'resume', 'cancel')", (run_id,)).fetchone()[0]
+    def submit_step(self, run_id, step_id, actor, operation_id, note="", output=None):
+        actor = normalize_actor(actor)
+        ensure(isinstance(note, str), "note must be a string", field="note")
+
+        def work(run):
+            _step_must(run.unfinished(step_id)["verification"] != AWAITING_REVIEW, step_id, "already awaits review")
+            run.ready(step_id)
+            run.add_attempt(step_id, note, output, "submitted", {})
+            run.activate(step_id, AWAITING_REVIEW)
+            run.did("step_submitted", step_id=step_id)
+        return self._operate("submit_step", run_id, actor, operation_id, work, step_id=step_id, note=note, output=output)
+
+    def review_step(self, run_id, step_id, actor, operation_id, passed, feedback=""):
+        actor = normalize_actor(actor)
+        ensure(type(passed) is bool, "passed must be true or false", field="passed")
+        ensure(_is_text(feedback), f"feedback must be text of at most {TEXT_LIMIT} characters", field="feedback")
+        feedback = feedback.strip()
+        ensure(passed or feedback, "a step is sent back with feedback", field="feedback")
+
+        def work(run):
+            run.progress(step_id)
+            attempt = run.attempt("step_id = :step AND status = 'submitted'", step=step_id)
+            _step_must(attempt and run.step(step_id)["verification"] == AWAITING_REVIEW, step_id, "does not await review")
+            now = self.ctx.now()
+            run.sql("UPDATE run_attempts SET status = :status, feedback = :feedback, details = :details, updated_at = :now "
+                    "WHERE attempt_id = :id", id=attempt["attempt_id"], status="approved" if passed else "rejected", now=now,
+                    feedback=feedback or None, details=dumps({
+                        **(loads(attempt["details"]) or {}), "reviewed_by": actor, "reviewed_at": now,
+                        "review_operation_id": operation_id}))
+            run.did("step_reviewed", step_id=step_id, passed=passed, submission_operation_id=attempt["operation_id"])
+            if passed:
+                run.complete(step_id, attempt["note"], loads(attempt["output"]), "reviewed")
+            else:
+                run.set_step(step_id, "verification = 'rejected'")
+        return self._operate("review_step", run_id, actor, operation_id, work, step_id=step_id, passed=passed,
+                             feedback=feedback)
+
+    def skip_step(self, run_id, step_id, actor, operation_id, reason):
+        """A check that was cut off is closed with the step as ``blocked`` and never starts its tool afterwards."""
+        actor = normalize_actor(actor)
+        ensure(_is_text(reason) and reason.strip(), f"reason must be text of 1-{TEXT_LIMIT} characters", field="reason")
+        reason = reason.strip()
+        with self.ctx.store.reader() as conn:
+            checks = conn.execute("SELECT invocation_id FROM run_attempts WHERE run_id = ? AND step_id = ? "
+                                  "AND status = 'verifying'", (run_id, step_id)).fetchall()
+        for check in checks:
+            self._stored_receipt(check[0])  # settles that of a process that is gone
+
+        def work(run):
+            verification = run.unfinished(step_id)["verification"]
+            # Without a receipt the tool has not started, and ``admit`` in _complete_step keeps it from starting later.
+            attempt = run.attempt("step_id = :step AND status = 'verifying'", step=step_id)
+            receipt = attempt and self.tools.recorded(run.conn, attempt["invocation_id"])
+            _step_must(not receipt or receipt["status"] != "in_flight", step_id,
+                       "is being verified; it can be skipped once its check has ended")
+            now, withdrawn = self.ctx.now(), verification == AWAITING_REVIEW
+            run.sql("UPDATE run_attempts SET status = 'withdrawn', updated_at = :now WHERE run_id = :run AND step_id = :step "
+                    "AND status = 'submitted'", now=now, step=step_id)
+            run.set_step(step_id, "state = 'skipped', completed_at = :now, completed_by = :actor, completion_note = :reason, "
+                         "verification = :verification", now=now, reason=reason,
+                         verification="none" if withdrawn else "blocked" if attempt else verification)
+            run.did("step_skipped", step_id=step_id, reason=reason, **({"withdrawn": True} if withdrawn else {}),
+                    **({"unresolved": True} if run.unresolved(step_id) else {}))
+            if attempt:
+                self._record_check(
+                    _Run(self.ctx, run.conn, run_id, loads(attempt["actor"]), attempt["operation_id"]), step_id, receipt,
+                    None if receipt else {"code": "step_skipped", "details": {},
+                                          "message": "the step was skipped before its check ran"})
+            run.finish(now)
+        return self._operate("skip_step", run_id, actor, operation_id, work, step_id=step_id, reason=reason)
+
+    def record_step_data(self, run_id, step_id, actor, operation_id, kind, data):
+        actor = normalize_actor(actor)
+        ensure(kind in ("context", "hook"), "kind must be one of ['context', 'hook']", field="kind")
+        ensure(isinstance(data, dict), "data must be an object", field="data")
+        try:
+            size = len(dumps(data))
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequestError(f"data must contain JSON values: {exc}", details={"field": "data"}) from exc
+        ensure(size <= STEP_DATA_LIMIT, f"data must serialize to at most {STEP_DATA_LIMIT} characters", field="data")
+
+        def work(run):
+            run.data_step(step_id)
+            run.did("step_data", step_id=step_id, kind=kind, data=data)
+        return self._operate("record_step_data", run_id, actor, operation_id, work, step_id=step_id, data_kind=kind,
+                             data=data)
+
+    def set_output(self, run_id, actor, operation_id, output, summary=""):
+        actor = normalize_actor(actor)
+        ensure(_is_text(summary), f"summary must be text of at most {TEXT_LIMIT} characters", field="summary")
+
+        def work(run):
+            run.must_be(("completed",), "; its output is recorded when it is completed")
+            ensure(not run.sql("SELECT 1 FROM run_events WHERE run_id = :run AND type = 'output_recorded'").fetchone(),
+                   "the output of this run is already recorded", StateConflictError)
+            problems = validate_instance(output, run.snapshot["output"]["schema"]) if "output" in run.snapshot else []
+            ensure(not problems, f"output does not match the workflow's output schema: {''.join(problems[:1])}",
+                   field="output", issues=problems)
+            run.did("output_recorded", output=output, summary=summary)
+        return self._operate("set_output", run_id, actor, operation_id, work, output=output, summary=summary)
+
+    def _stored_receipt(self, invocation_id, actor=None, selection=None):
+        try:
+            return self.tools.receipt(invocation_id, actor=actor, selection=selection)["receipt"]
+        except NotFoundError:
+            return None
+
+    def run_step_tool(self, run_id, step_id, actor, operation_id, where):
+        actor = normalize_actor(actor)
+        in_context = isinstance(where, dict) and set(where) == {"context"}
+        ensure(in_context or isinstance(where, dict) and set(where) == {"hook", "action"} and isinstance(where["hook"], str),
+               "where is {context: index} or {hook: event, action: index}", field="where")
+        purpose, index = ("context", where["context"]) if in_context else ("hook", where["action"])
+        ensure(is_int(index, 0), "an index is a nonnegative integer", field="where")
+        fingerprint = _fingerprint("run_step_tool", actor, run_id=run_id, step_id=step_id, where=where)
+        with self._writing(run_id, actor, operation_id) as run:
+            known = _known(run.conn, run_id, operation_id, fingerprint)
+            if known and known["result"]:
+                return loads(known["result"])
+            step = run.data_step(step_id)
+            items = step.get("context", []) if in_context else (step.get("hooks") or {}).get(where["hook"], [])
+            ensure(index < len(items) and "tool" in items[index], "where does not name a tool of the step", field="where")
+            ref = items[index]["tool"]
+            pinned = run.snapshot.get("tools", {}).get(ref)
+            ensure(pinned, f"the run holds no pinned tool {ref!r}", StateConflictError, ref=ref)
+            given, selection = run.tool_input(step_id, purpose, where.get("hook")), loads(run.row["selection"])
+            if not known:
+                self._reserve(run.conn, run_id, operation_id, fingerprint)
+        invocation_id = "wt-" + json_digest([run_id, operation_id])
+        receipt = None
+        try:
+            # A retry looks for the receipt first: its input may have moved on, but the tool must not run again.
+            receipt = self._stored_receipt(invocation_id, actor, selection) or self.tools.invoke(
+                ref, given, invocation_id, actor, selection, pinned["revision"], pinned["code_revision"])["receipt"]
+            answer = {"value": receipt["output"]} if receipt["status"] == "succeeded" else {
+                "error": dict(zip(("code", "message"), _failure(receipt, "tool")))}
+        except AgenticError as exc:
+            answer = {"error": {"code": exc.code, "message": exc.message}}
+        with self._writing(run_id, actor, operation_id) as run:
+            if result := _known(run.conn, run_id, operation_id)["result"]:
+                return loads(result)
+            if receipt and receipt["status"] == "in_flight":  # an identical call is at it and will record it
+                return run.unanswered()
+            run.data_step(step_id)
+            data = {**({"index": index} if in_context else {"event": where["hook"], "action": index}), "tool": ref}
+            if len(dumps({**data, **answer})) > STEP_DATA_LIMIT:
+                answer = {"error": {"code": "limit_exceeded",
+                                    "message": f"the tool's answer exceeds {STEP_DATA_LIMIT} characters"}}
+            run.did("step_data", step_id=step_id, kind=purpose, data={**data, **answer})
+            return run.answer()
 
     def complete_step(self, run_id, step_id, actor, operation_id, completion_note="", output=None):
-        # All transactions have committed before surfacing a blocked outcome.
-        result = self._complete_step(run_id, step_id, actor, operation_id, completion_note, output)
-        if "error" in result:
-            error = result["error"]
-            raise VerificationBlockedError(error["message"], details=error["details"])
+        result = self._complete_step(run_id, step_id, normalize_actor(actor), operation_id, completion_note, output)
+        if "error" in result:  # raised only here, when everything has been recorded
+            raise VerificationBlockedError(result["error"]["message"], details=result["error"]["details"])
         return result
 
-    def _complete_step(self, run_id, step_id, actor, operation_id, completion_note, output):
-        actor = normalize_actor(actor)
-        if not isinstance(completion_note, str):
-            raise InvalidRequestError("completion_note must be a string")
-        fingerprint = self._fingerprint("complete_step", actor, run_id=run_id, step_id=step_id,
-                                        completion_note=completion_note, output=output)
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = self._op(conn, run_id, operation_id, fingerprint)
-            if op is not None:
-                if op["result"] is not None:
-                    return loads(op["result"])
-                # A reserved verifier is resumed from its receipt, never redispatched
-                # while the original owner may still be executing it.
-                attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND operation_id = ?",
-                                       (run_id, operation_id)).fetchone()
-                definition = self._step(loads(run["snapshot"]), step_id)
-                retry = True
-            else:
-                waiting = conn.execute("SELECT 1 FROM run_steps WHERE run_id = ? AND step_id = ? AND verification = ?",
-                                       (run_id, step_id, AWAITING_REVIEW)).fetchone()
-                if waiting is not None and run["control"] == "running":
-                    raise StateConflictError(f"step {step_id!r} awaits review; it is completed by its review",
-                                             details={"step_id": step_id})
-                run, definition, view = self._ready_step(conn, run_id, step_id)
-                self._reserve(conn, run_id, operation_id, fingerprint)
-                invocation_id = ("wf-" + json_digest([run_id, operation_id])) if "verifier" in definition else None
-                details = {"control_generation": self._control_generation(conn, run_id),
-                           "arguments": {name: record["value"] for name, record in view["arguments"].items()}}
-                now = self.ctx.now()
-                conn.execute("INSERT INTO run_attempts(run_id, step_id, operation_id, at, updated_at, actor, note, "
-                             "output, status, invocation_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                             (run_id, step_id, operation_id, now, now, dumps(actor), completion_note, dumps(output),
-                              "verifying" if invocation_id else "declared", invocation_id, dumps(details)))
-                conn.execute("UPDATE run_steps SET state = 'active', started_at = COALESCE(started_at, ?), "
-                             "started_by = COALESCE(started_by, ?), verification = ? WHERE run_id = ? AND step_id = ?",
-                             (now, dumps(actor), "pending" if invocation_id else "declared", run_id, step_id))
-                self._event(conn, run_id, "completion_attempted", actor,
-                            {"operation_id": operation_id, "step_id": step_id, "invocation_id": invocation_id})
-                attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND operation_id = ?",
-                                       (run_id, operation_id)).fetchone()
-                retry = False
+    def _complete_step(self, run_id, step_id, actor, operation_id, note, output):
+        ensure(isinstance(note, str), "completion_note must be a string")
+        fingerprint = _fingerprint("complete_step", actor, run_id=run_id, step_id=step_id, completion_note=note,
+                                   output=output)
+        with self._writing(run_id, actor, operation_id) as run:
+            known = _known(run.conn, run_id, operation_id, fingerprint)
+            if not known:
+                self._open_check(run, step_id, note, output)
+                self._reserve(run.conn, run_id, operation_id, fingerprint)
+            elif known["result"]:
+                return loads(known["result"])
+            definition = run.definition(step_id)
             if "verifier" not in definition:
-                self._complete(conn, run_id, step_id, actor, completion_note, output, "declared", operation_id)
-                return self._result(conn, run_id, run_id, operation_id)
-            selection = loads(run["selection"])
-            details = loads(attempt["details"])
+                run.complete(step_id, note, output, "declared")
+                return run.answer()
+            selection, attempt = loads(run.row["selection"]), run.attempt()
+        invocation_id, details = attempt["invocation_id"], loads(attempt["details"])
         self.ctx.hook("after_workflow_attempt_recorded", run_id=run_id, operation_id=operation_id)
-        verifier_input = {"run_id": run_id, "step_id": step_id, "arguments": details["arguments"],
-                          "output": output, "completion_note": completion_note}
-        receipt, error = None, None
+        started = False
+
+        def admit(conn):
+            """Refuses when the run was controlled, the step skipped or the attempt closed since it was recorded."""
+            run = _Run(self.ctx, conn, run_id, op=operation_id)
+            ensure(run.row["control"] == "running" and run.generation() == details["control_generation"],
+                   "control changed before verifier dispatch", AgenticError, code="control_changed")
+            ensure(run.step(step_id)["state"] != "skipped", "the step was skipped before verifier dispatch", AgenticError,
+                   code="step_skipped")
+            ensure(run.attempt()["status"] == "verifying", "the check was closed before verifier dispatch",
+                   StateConflictError, step_id=step_id)
+
+        def start(conn):
+            nonlocal started
+            admit(conn)
+            # A receipt that is there already is that of an identical call, and then this one starts nothing.
+            started = self.tools.recorded(conn, invocation_id) is None
+
+        receipt = error = None
         try:
-            if retry:
-                try:
-                    receipt = self.tools.receipt(attempt["invocation_id"], actor=actor,
-                                                 selection=selection)["receipt"]
-                except NotFoundError:
-                    # There is no receipt: no runtime effect has been dispatched.
-                    receipt = None
+            if known:
+                receipt = self._stored_receipt(invocation_id, actor, selection)
             if receipt is None:
                 with self.ctx.store.reader() as conn:
-                    current = self._run(conn, run_id)
-                    changed = (current["control"] != "running" or
-                               self._control_generation(conn, run_id) != details["control_generation"])
-                if changed:
-                    error = {"code": "control_changed", "message": "control changed before verifier dispatch", "details": {}}
-                else:
-                    receipt = self.tools.invoke(definition["verifier"], verifier_input, attempt["invocation_id"],
-                                                actor, selection,
-                                                expected_definition_revision=definition["verifier_revision"],
-                                                expected_code_revision=definition["verifier_code_revision"])["receipt"]
+                    admit(conn)
+                receipt = self.tools.invoke(
+                    definition["verifier"], {"run_id": run_id, "step_id": step_id, "arguments": details["arguments"],
+                                             "output": output, "completion_note": note}, invocation_id, actor, selection,
+                    definition["verifier_revision"], definition["verifier_code_revision"], start)["receipt"]
         except AgenticError as exc:
             error = exc.to_dict()
-        return self._finish_verification(run_id, step_id, actor, operation_id, receipt, error)
+        with self._writing(run_id, actor, operation_id) as run:
+            if result := _known(run.conn, run_id, operation_id)["result"]:
+                return loads(result)
+            if receipt is None:
+                # An identical call may have started the tool meanwhile. Its receipt counts, and while the tool runs the check
+                # stays open; only the call that started the tool closes the check over a receipt that is still open.
+                found = self.tools.recorded(run.conn, invocation_id)
+                if found and found["actor"] == actor and not (started and found["status"] == "in_flight"):
+                    receipt, error = found, None
+            return self._record_check(run, step_id, receipt, error)
 
-    def _complete(self, conn, run_id, step_id, actor, note, output, verification, operation_id):
-        now = self.ctx.now()
-        conn.execute("UPDATE run_steps SET state = 'completed', verification = ?, completed_at = ?, completed_by = ?, "
-                     "completion_note = ?, output = ? WHERE run_id = ? AND step_id = ?",
-                     (verification, now, dumps(actor), note, dumps(output), run_id, step_id))
-        self._event(conn, run_id, "step_completed", actor,
-                    {"operation_id": operation_id, "step_id": step_id, "verification": verification})
-        self._finish_if_done(conn, run_id, actor, now)
+    @staticmethod
+    def _open_check(run, step_id, note, output):
+        step = run.step(step_id)
+        _step_must(not step or step["verification"] != AWAITING_REVIEW or run.row["control"] != "running", step_id,
+                   "awaits review; it is completed by its review")
+        view = run.ready(step_id)
+        _step_must(not run.unresolved(step_id), step_id, "has an earlier check whose outcome is unknown; its receipt needs "
+                   "reconciliation before the step can be checked again, or the step is skipped")
+        checked = "verifier" in run.definition(step_id)
+        invocation_id = "wf-" + json_digest([run.id, run.op]) if checked else None
+        run.add_attempt(step_id, note, output, "verifying" if checked else "declared", {
+            "control_generation": run.generation(),
+            "arguments": {name: item["value"] for name, item in view["arguments"].items()}}, invocation_id)
+        run.activate(step_id, "pending" if checked else "declared")
+        run.did("completion_attempted", step_id=step_id, invocation_id=invocation_id)
 
-    def _finish_if_done(self, conn, run_id, actor, now):
-        incomplete = conn.execute("SELECT 1 FROM run_steps WHERE run_id = ? AND state NOT IN ('completed', 'skipped')",
-                                  (run_id,)).fetchone()
-        if incomplete is None:
-            conn.execute("UPDATE runs SET control = 'completed', completed_at = ? WHERE run_id = ?", (now, run_id))
-            self._event(conn, run_id, "completed", actor, {})
+    @staticmethod
+    def _record_check(run, step_id, receipt, error):
+        if receipt and receipt["status"] == "in_flight":  # an identical call is at it and will record it
+            return run.unanswered()
+        attempt = run.attempt()
+        details, verdict, block = loads(attempt["details"]), None, None
+        if error:
+            block, feedback, details["error"] = error["code"], error["message"], error
+        elif receipt["status"] != "succeeded":
+            block, feedback = _failure(receipt, "verifier")
+        else:
+            answer = receipt["output"] if isinstance(receipt["output"], dict) else {}
+            verdict, feedback = answer.get("passed"), answer.get("feedback")
+            if type(verdict) is not bool or not isinstance(feedback, str):
+                verdict, block = None, "invalid_verdict"
+                feedback = "verifier must return {passed: bool, feedback: string}"
+        details.update(verdict=verdict, receipt=receipt, verifier_block_reason=block)
+        if run.unresolved(step_id):
+            details["unresolved"] = True
+        control, skipped = run.row["control"], run.step(step_id)["state"] == "skipped"
+        if control != "running" or run.generation() != details["control_generation"]:
+            block, details["control_state"] = "control_changed", control
+        elif skipped:
+            block = "step_skipped"
+        status = "blocked" if block else "verified" if verdict else "failed"
+        run.sql("UPDATE run_attempts SET status = :status, feedback = :feedback, block_reason = :block, details = :details, "
+                "updated_at = :now WHERE attempt_id = :id", status=status, feedback=feedback, block=block,
+                details=dumps(details), id=attempt["attempt_id"])
+        if status == "verified":
+            run.complete(step_id, attempt["note"], loads(attempt["output"]), "verified")
+        else:
+            if not skipped:
+                run.set_step(step_id, "verification = :status", status=status)
+            run.did("verification_" + status, step_id=step_id, feedback=feedback, block_reason=block)
+        return run.answer(blocked=block)
 
-    def _finish_verification(self, run_id, step_id, actor, operation_id, receipt, error):
-        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
-            self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
-            op = conn.execute("SELECT * FROM workflow_ops WHERE scope = ? AND operation_id = ?",
-                              (run_id, operation_id)).fetchone()
-            if op["result"] is not None:
-                return loads(op["result"])
-            attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND operation_id = ?",
-                                   (run_id, operation_id)).fetchone()
-            details = loads(attempt["details"])
-            if receipt is not None and receipt["status"] == "in_flight":
-                # Another completion call still owns this invocation; keep its reservation.
-                return {"run": self._view(conn, run_id), "operation_id": operation_id}
-            verdict = None
-            feedback, block = None, None
-            if error:
-                block = error["code"]
-                feedback = error["message"]
-                details["error"] = error
-            elif receipt["status"] == "succeeded":
-                output = receipt["output"]
-                if (not isinstance(output, dict) or type(output.get("passed")) is not bool
-                        or not isinstance(output.get("feedback"), str)):
-                    block, feedback = "invalid_verdict", "verifier must return {passed: bool, feedback: string}"
-                else:
-                    verdict, feedback = output["passed"], output["feedback"]
-            else:
-                block = receipt["failure_code"] or receipt["status"]
-                feedback = (receipt.get("diagnostics") or {}).get("message") or f"verifier receipt is {receipt['status']}"
-            details["verdict"] = verdict
-            details["receipt"] = receipt
-            details["verifier_block_reason"] = block
-            if (run["control"] != "running"
-                    or self._control_generation(conn, run_id) != details["control_generation"]):
-                block = "control_changed"
-                details["control_state"] = run["control"]
-            status = "blocked" if block else ("verified" if verdict else "failed")
-            conn.execute("UPDATE run_attempts SET status = ?, feedback = ?, block_reason = ?, details = ?, updated_at = ? "
-                         "WHERE run_id = ? AND operation_id = ?",
-                         (status, feedback, block, dumps(details), self.ctx.now(), run_id, operation_id))
-            if status == "verified":
-                self._complete(conn, run_id, step_id, actor, attempt["note"], loads(attempt["output"]), "verified", operation_id)
-            else:
-                conn.execute("UPDATE run_steps SET verification = ? WHERE run_id = ? AND step_id = ?",
-                             (status, run_id, step_id))
-                self._event(conn, run_id, "verification_" + status, actor,
-                            {"operation_id": operation_id, "step_id": step_id, "feedback": feedback, "block_reason": block})
-            result = self._result(conn, run_id, run_id, operation_id)
-            if status == "blocked":
-                result = {"error": {
-                    "code": "verification_blocked", "message": f"verification blocked: {block}",
-                    "details": {**result, "reason": block, "attempt_recorded": True},
-                }}
-                conn.execute("UPDATE workflow_ops SET result = ? WHERE scope = ? AND operation_id = ?",
-                             (dumps(result), run_id, operation_id))
-            return result
+
+def _failure(receipt, what):
+    return (receipt["failure_code"] or receipt["status"],
+            (receipt["diagnostics"] or {}).get("message") or f"{what} receipt is {receipt['status']}")

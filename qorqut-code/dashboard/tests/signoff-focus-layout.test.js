@@ -37,9 +37,11 @@ browserTest('Focus signoff keeps its decision footer visible and preserves guard
     await page.setViewportSize({width:360,height:700});await page.evaluate(()=>document.querySelector('.agfocus').style.width='300px');
     assert(await page.evaluate(()=>{const footer=document.querySelector('.sg-detail-footer').getBoundingClientRect();return [...document.querySelectorAll('.sg-detail-footer button,.sg-detail-footer textarea')].every(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.left>=footer.left&&r.right<=footer.right})}));
     await page.setViewportSize({width:800,height:700});await page.evaluate(()=>document.querySelector('.agfocus').style.width='560px');
-    await ready('short');await page.focus('[data-sg-edit-field="body"]');await page.fill('[data-sg-edit-field="body"]','Unfinished edit');await page.click('.agfocus-close');
-    assert(await page.locator('.sg-focus').count());assert.match(await page.locator('.agfocus-expansion-content > .sg-notice').textContent(),/Save or discard/);
-    await page.click('[data-sg="cancel-message"]');await page.click('.agfocus-close');assert.equal(await page.locator('.agfocus-signoff-open').count(),0);
+    await ready('long');await page.focus('[data-sg-edit-field="body"]');await page.fill('[data-sg-edit-field="body"]','Unfinished edit');await page.click('.agfocus-close');
+    // Leaving with an edit open saves it first, then leaves.
+    await page.waitForFunction(()=>!document.querySelector('.agfocus-signoff-open'));
+    assert.deepEqual(await page.evaluate(()=>testHarness.calls.filter(c=>c.url.endsWith('/amend')).map(c=>c.body.changes)),[{body:'Unfinished edit'}]);
+    await page.evaluate(()=>{testHarness.calls.length=0;});
     await page.evaluate(()=>testHarness.openGeneric());
     const generic=await page.evaluate(()=>{const s=document.querySelector('.agfocus-surface'),b=s.querySelector('.agfocus-surface-body'),c=s.querySelector('.agfocus-expansion-content'),t=s.querySelector('.agfocus-surface-title');return {title:t.textContent,visible:getComputedStyle(t).display!=='none',background:getComputedStyle(b).backgroundColor,padding:getComputedStyle(c).paddingLeft,border:getComputedStyle(b).borderTopWidth}});
     assert.equal(generic.title,'Reminder');assert(generic.visible);assert.notEqual(generic.background,'rgba(0, 0, 0, 0)');assert.equal(generic.padding,'24px');assert.equal(generic.border,'1px');
@@ -84,37 +86,76 @@ browserTest('a note keeps the button names and moves the shortcut from Approve t
 });
 
 
-browserTest('attention selection survives refresh and advances only after a confirmed decision',async()=>{
+// The strip of waiting Signoffs, mounted above the open one.
+async function mountQueue(page) {
+  await page.addScriptTag({path:path.join(__dirname,'../js/attention-queue.js')});
+  await page.evaluate(()=>{const host=document.createElement('div');host.className='focus-signoff-queue';document.querySelector('.agfocus').prepend(host);attentionQueue.mountSignoffs(host);});
+}
+
+browserTest('rows of a Focus list keep their own look, not the one of every Focus button',async()=>{
   const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
   try {
     const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
     await page.goto(fixture);
-    await page.addScriptTag({path:path.join(__dirname,'../js/attention-queue.js')});
-    await page.evaluate(()=>{const host=document.createElement('div');host.className='focus-signoff-queue';document.querySelector('.agfocus').prepend(host);attentionQueue.mountSignoffs(host);});
-    const chip=id=>page.locator(`[data-signoff-key="${id}"]`);
-    await chip('short').click();
-    await page.waitForSelector('.sg-detail-footer [data-sg="approve"]:not([disabled])');
-    assert.equal(await chip('short').getAttribute('aria-current'),'true');
+    await mountQueue(page);
+    await page.locator('[data-signoff-group="email"]').click();
+    await page.waitForSelector('.focus-queue-row[data-queue-id="long"]');
+    // The plain button's own height and weight (app.css) do not reach them.
+    const look=await page.locator('.focus-queue-row').first().evaluate(row=>{const probe=document.createElement('span');probe.style.color='var(--fg)';row.parentNode.append(probe);
+      const fg=getComputedStyle(probe).color;probe.remove();const s=getComputedStyle(row);return {color:s.color,fg,height:s.height,weight:s.fontWeight};});
+    assert.equal(look.color,look.fg);assert.equal(look.height,'48px');assert.equal(look.weight,'300');
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();}
+});
+
+browserTest('attention selection survives refresh and advances at once on a decision, before the server answers',async()=>{
+  const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
+  try {
+    const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(fixture);
+    await mountQueue(page);
+    const chip=id=>page.locator(id==='email'?'[data-signoff-group="email"]':`[data-signoff-key="${id}"]`);
+    assert.equal(await chip('email').locator('.focus-group-count').textContent(),'2');
+    await chip('email').click();
+    // The chip opens the list of emails; a row opens that Signoff.
+    await page.waitForSelector('.focus-queue-row[data-queue-id="long"]');
+    assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Emails · 2');
+    assert.deepEqual(await page.locator('.focus-queue-row').evaluateAll(rows=>rows.map(r=>r.dataset.queueId)),['long','short']);
+    // The list sits straight on the board: the Close bar is hidden and the body has no frame, fill or inset.
+    const board=await page.evaluate(()=>{const b=getComputedStyle(document.querySelector('.agfocus-surface-body')),c=getComputedStyle(document.querySelector('.agfocus-expansion-content'));
+      return {bar:getComputedStyle(document.querySelector('.agfocus-surface-bar')).display,border:b.borderTopWidth,fill:b.backgroundColor,pad:c.paddingTop+' '+c.paddingLeft};});
+    assert.deepEqual(board,{bar:'none',border:'0px',fill:'rgba(0, 0, 0, 0)',pad:'0px 0px'});
+    assert.equal(await chip('email').getAttribute('aria-current'),'true');
+    await page.locator('.focus-queue-row[data-queue-id="long"]').click();
+    assert.equal(await page.locator('.agfocus-surface-action').textContent(),'Emails');
+    assert.notEqual(await page.locator('.agfocus-surface-bar').evaluate(e=>getComputedStyle(e).display),'none');
+    await page.waitForSelector('.sg-row[data-id="long"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
+    assert.equal(await chip('email').getAttribute('aria-current'),'true');
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Send email to Ada');
     await page.evaluate(()=>attentionQueue.refreshSignoffs());
-    assert.equal(await chip('short').getAttribute('aria-current'),'true');
+    assert.equal(await chip('email').getAttribute('aria-current'),'true');
     await page.focus('[data-sg-edit-field="body"]');
     await page.fill('[data-sg-edit-field="body"]','Keep this unsaved text');
-    await chip('action').click();
-    assert.equal(await chip('short').getAttribute('aria-current'),'true');
-    assert.equal(await page.inputValue('[data-sg-edit-field="body"]'),'Keep this unsaved text');
     const editor=await page.locator('[data-sg-edit-field="body"]').evaluate(e=>{e.focus();const s=getComputedStyle(e);return {edge:s.borderLeftWidth,color:s.borderLeftColor,fg:s.color,padding:s.paddingLeft}});
     assert.equal(editor.edge,'2px');assert.equal(editor.color,editor.fg);assert.equal(editor.padding,'12px');
     await page.click('[data-sg="cancel-message"]');
     await page.click('.sg-detail-footer [data-sg="approve"]');
-    assert.equal(await chip('short').getAttribute('aria-current'),'true');
-    assert.equal(await page.locator('.sg-row[data-id="short"]').count(),1);
+    assert.equal(await chip('email').getAttribute('aria-current'),'true');
+    // The decision leaves at once and the next email opens straight away (not the list), while the write is still open.
+    await page.waitForSelector('.sg-row[data-id="short"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
+    assert.equal(await page.locator('.sg-row[data-id="long"]').count(),0);
+    assert.equal(await chip('email').getAttribute('aria-current'),'true');
     await page.evaluate(()=>testHarness.releaseWrite());
-    await page.waitForSelector('[data-signoff-key="action"][aria-current="true"]');
-    await page.waitForSelector('.sg-row[data-id="action"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
-    assert.equal(await chip('short').count(),0);
-    await page.click('.agfocus-close');
+    // The back button still leads to the list of what is left.
+    await page.click('.agfocus-surface-action');
+    await page.waitForSelector('.focus-queue-row[data-queue-id="short"]');
+    assert.equal(await page.locator('.focus-queue-row').count(),1);
+    assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Emails · 1');
+    // The list has no Close button: its chip closes it.
+    await chip('email').click();
+    assert.equal(await page.locator('.focus-queue-row').count(),0);
     assert.equal(await page.locator('[aria-current="true"]').count(),0);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
@@ -134,6 +175,30 @@ browserTest('an editable message refits when the pane narrows without a window r
     await page.evaluate(()=>document.querySelector('.agfocus').style.width='340px');
     await page.waitForFunction(f=>{const e=document.querySelector(f);return e.offsetHeight>0;},field);await page.waitForTimeout(100);
     const narrow=await fit();assert(narrow.width<wide.width);assert(narrow.needed>wide.needed);assert.equal(narrow.set,narrow.needed);
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();}
+});
+
+browserTest('opening another Signoff with an edit open saves the edit first, and a refused save keeps the edit and the card',async()=>{
+  const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
+  try {
+    const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(fixture);
+    await page.evaluate(()=>openItem('short'));await page.waitForSelector('.sg-detail-footer [data-sg="approve"]:not([disabled])');
+    await page.focus('[data-sg-edit-field="body"]');await page.fill('[data-sg-edit-field="body"]','Saved on the way out');
+    await page.evaluate(()=>openItem('action'));
+    // The edit is saved as the next revision, then the other Signoff opens.
+    await page.waitForFunction(()=>testHarness.calls.some(c=>c.url.endsWith('/amend')));
+    await page.waitForSelector('.sg-row[data-id="action"]');
+    assert.deepEqual(await page.evaluate(()=>testHarness.calls.filter(c=>c.url.endsWith('/amend')).map(c=>c.body.changes)),[{body:'Saved on the way out'}]);
+    // A save the server refuses keeps the card, the text and the reason.
+    await page.evaluate(()=>{testHarness.failAmend();openItem('long');});
+    await page.waitForSelector('.sg-row[data-id="long"] [data-sg-edit-field="body"]');
+    await page.focus('[data-sg-edit-field="body"]');await page.fill('[data-sg-edit-field="body"]','Refused text');await page.click('.agfocus-close');
+    await page.waitForFunction(()=>/could not be saved/.test(document.querySelector('.agfocus-expansion-content > .sg-notice')?.textContent||''));
+    assert.equal(await page.inputValue('[data-sg-edit-field="body"]'),'Refused text');
+    assert.equal(await page.locator('.agfocus-signoff-open').count(),1);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
 });

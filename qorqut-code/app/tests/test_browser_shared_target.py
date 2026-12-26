@@ -121,7 +121,22 @@ class PinnedCommandTest(unittest.TestCase):
     def test_a_pinned_command_keeps_the_session_on_its_tab(self):
         command = self.command(["click", "e3"], pinned=True)
         self.assertEqual(command[command.index("--session"):],
-                         ["--session", "session", "--pin-tab", "--cdp", "http://cdp", "click", "@e3"])
+                         ["--session", "session", "--pin-tab", "--idle-timeout", "30m", "--cdp", "http://cdp", "click", "@e3"])
+
+    def test_every_helper_ends_after_the_time_an_idle_tab_is_unloaded(self):
+        self.assertEqual(agent_browser.HELPER_IDLE_LIMIT, f"{idle_tabs.IDLE_LIMIT // 60}m")
+        with mock.patch.object(browser, "runtime_executable", return_value=Path("/runtime/agent-browser")):
+            for pinned in (True, False):
+                self.save(**({"shared": True} if pinned else {}))
+                for args in (["click", "e3"], ["observe", "overview"]):
+                    with self.subTest(pinned=pinned, args=args):
+                        command = self.ran(args)
+                        self.assertEqual(command[command.index("--idle-timeout") + 1], agent_browser.HELPER_IDLE_LIMIT)
+
+    def test_a_caller_cannot_change_the_helpers_limit(self):
+        for option in ("--idle-timeout", "--idle-timeout=0"):
+            with self.subTest(option=option), self.assertRaises((ValueError, browser.BrowserError)):
+                browser.validate_arguments(["click", "e3", option])
 
     def test_a_caller_cannot_pin_or_unpin_through_arguments(self):
         for option in ("--pin-tab", "--no-pin-tab"):

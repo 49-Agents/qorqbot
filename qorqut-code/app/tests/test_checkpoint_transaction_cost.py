@@ -62,8 +62,7 @@ class CheckpointTests(unittest.TestCase):
             clock=lambda: datetime(2026, 11, 10, tzinfo=timezone.utc))
         self.native = {'turn_id': self.turn, 'root_turn_id': self.turn, 'dirty_sequence': 1}
         for target, value in [('qorqut.agents.checkpoints.native_checkpoint', self.native),
-                              ('qorqut.management.identity.configured_ordubashy', 'coordinator'),
-                              ('qorqut.agents.checkpoints.is_worker', False)]:
+                              ('qorqut.management.identity.configured_ordubashy', 'coordinator')]:
             patcher = patch(target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)

@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut_context.claude_runner import ClaudeRunner, runner_for
 from qorqut_context.runner import AppServerRunner, RunnerConfig, RunnerError
@@ -40,7 +41,7 @@ print(json.dumps({"type": "system", "subtype": "init", "session_id": "session-1"
                   "tools": offered, "mcp_servers": [{"name": "context", "status": "connected"}] if config else [],
                   "claude_code_version": "fixture"}), flush=True)
 print(json.dumps({"type": "user", "message": {"content": results}}), flush=True)
-final = {"type": "result", "subtype": "success", "is_error": IS_ERROR, "result": "plain answer",
+final = {"type": "result", "subtype": "success", "is_error": IS_ERROR, "result": IS_ERROR or "plain answer",
          "session_id": "session-1", "total_cost_usd": 0.01,
          "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 0, "output_tokens": 5}}
 if value("--json-schema"):
@@ -92,6 +93,12 @@ class ClaudeRunnerTests(unittest.TestCase):
         log = (root / "run" / "protocol.jsonl").read_text()
         self.assertIn('"tool_call"', log)
 
+    def test_a_cli_that_already_exited_keeps_its_result(self):
+        """macOS refuses the clean-up signal for a process that has exited but is not reaped."""
+        run, _, _ = self.run_fixture(tools=Tools())
+        with mock.patch("qorqut_system.processes.terminate_process_group", side_effect=PermissionError):
+            self.assertEqual(run().status, "completed")
+
     def test_usage_reaches_the_call_receipt_as_native_evidence(self):
         _, root, _ = self.run_fixture(tools=Tools(), schema={"type": "object"})
         runner = ClaudeRunner(RunnerConfig(executable=str(root / "bin" / "claude"), model="sonnet", effort="max",
@@ -135,9 +142,11 @@ class ClaudeRunnerTests(unittest.TestCase):
             run()
 
     def test_a_model_error_is_reported_with_usage_kept(self):
-        run, _, usage = self.run_fixture(tools=Tools(), is_error=True)
-        with self.assertRaisesRegex(RunnerError, "model error"):
+        limit = "You've hit your weekly limit · resets 11pm"
+        run, _, usage = self.run_fixture(tools=Tools(), is_error=limit + " sk-proj-LIMITSECRET99\nmore")
+        with self.assertRaises(RunnerError) as refused:
             run()
+        self.assertEqual(f"Claude reported a model error: {limit} [removed]; see private diagnostics", str(refused.exception))
         self.assertEqual(usage[-1].output_tokens, 5)
 
     def test_tool_call_limit_fails_the_turn(self):

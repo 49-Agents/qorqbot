@@ -56,8 +56,11 @@ Never ask for a key, password or code in Chat, and never repeat one.
 
 ## Things that need the owner
 
-- Signing in to Claude Code, Codex or OpenRouter happens on that service's own
-  page: you start it, the owner finishes it in the window it opens.
+- Signing in to Claude Code or Codex happens on that service's own page: you
+  start it, the owner finishes it in the window it opens. Signing in to
+  OpenRouter is the owner's, on the OpenRouter card in Settings, Connections;
+  you set OpenRouter up with the key (`extensions_setup` `give`, or
+  `settings_set` `extension_key`).
 - Desktop alerts need the owner to allow notifications once in each browser.
   If an alert stays off, tell them to turn it on in Settings, Notifications.
 - `agent_run_mode` ends every agent's session, yours included. Switch only when

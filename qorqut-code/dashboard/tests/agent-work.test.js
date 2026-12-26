@@ -20,7 +20,8 @@ test('Work is Ordubashy’s tab, just before the Explorer, with its assets after
     context.testingModeSetState(testing);
     const views = context.agentPaneViews('global', 'ordubashy');
     assert.ok(views.includes('work'));
-    assert.equal(views.indexOf('work'), views.indexOf('explorer') - 1);
+    // The Explorer itself shows only in Testing mode.
+    if (testing) assert.equal(views.indexOf('work'), views.indexOf('explorer') - 1);
   }
   for (const role of ['global-worker', 'learning-applier', null]) {
     assert.ok(!context.agentPaneViews('global', role, ['work']).includes('work'));
@@ -46,21 +47,36 @@ test('the pairing and leave guards cover Work', () => {
   assert.match(agents, /\['focus', 'explorer', 'work'\]\.includes\(_agpad\?\.view\)/);
 });
 
+test('agentWorkCompare sorts by due date then title and ignores legacy queue_rank', () => {
+  const context = vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, agentFilesIcon: () => ''});
+  vm.runInContext(read('js/agent-work.js'), context);
+  const rows = [
+    {task: {title: 'Zed', due: null, queue_rank: 0}},
+    {task: {title: 'Beta task', due: null}},
+    {task: {title: 'Due later', due: '2026-02-01', queue_rank: 9}},
+    {task: {title: 'Due early', due: '2026-01-01'}},
+    {task: {title: 'Global chore', due: null}},
+  ];
+  assert.deepEqual(rows.sort(context.agentWorkCompare).map(row => row.task.title),
+    ['Due early', 'Due later', 'Beta task', 'Global chore', 'Zed']);
+});
+
 // A synthetic layer: Global and two projects. Alpha holds every kind of row; Beta can be made to fail.
 async function fixture(browser, {paired = false} = {}) {
   const page = await browser.newPage({viewport: {width: 900, height: 700}});
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.setContent('<body style="margin:0"><aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:700px;width:900px"><div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div></aside></body>');
-  for (const file of ['app.css', 'css/search-field.css', 'css/tasks.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/agent-work.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
+  for (const file of ['app.css', 'css/shared.css', 'css/search-field.css', 'css/tasks.css', 'css/routines.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/agent-work.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
     await page.addStyleTag({path: path.join(root, file)});
   await page.evaluate(paired => {
     window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     window.$ = (selector, host = document) => host.querySelector(selector);
-    window.coreData = value => value; window.toast = message => { (window.toasts ||= []).push(message); };
+    window.coreData = value => value; window.dataChanges = 0; window.dataChangedSince = () => false; window.cloneJson = value => structuredClone(value); window.newRequestId = () => 'request';
     window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {tasks: '<svg data-icon="tasks"></svg>', signoffs: '', timeline: '<svg data-icon="timeline"></svg>', routines: '<svg data-icon="routines"></svg>'};
     window.AICONS = {globe: '<circle cx="12" cy="12" r="10"/>'};
     window.T_LABEL = {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled'};
+    window.T_STATES = Object.keys(T_LABEL); window.tDotHtml = state => `<span class="sdot ${state}"></span>`;
     window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.taskShowsState = task => !['story', 'customer', 'email'].includes(task?.task_type);
     window.taskTypeIcon = type => !type || type === 'task' ? '' : `<span class="task-type-icon task-type-icon-${type}"></span>`;
@@ -77,24 +93,24 @@ async function fixture(browser, {paired = false} = {}) {
     window.conversationMount = host => { host.textContent = 'Thread'; return {expand() {}, collapse() {}, refresh() {}, canLeave: () => true, dispose() { host.replaceChildren(); }}; };
     window.menu = null;
     window.dropdown = (anchor, items, onPick, current) => { window.menu = {items, current, pick: onPick}; };
-    const task = (id, title, status = 'open', extra = {}) => ({id, title, status, task_type: 'task', due: null, queue_rank: null, worker_ids: [], workers: [], children: [], children_has_more: false, ...extra});
+    const task = (id, title, status = 'open', extra = {}) => ({id, title, status, task_type: 'task', due: null, worker_ids: [], workers: [], children: [], children_has_more: false, ...extra});
     const agent = {id: 'w1', kind: 'agent', display_name: 'Worker One', name: 'worker-one'};
     window.LAYER = {
       '': [task('g1', 'Global chore'), task('g2', 'Acme Ltd', 'open', {task_type: 'customer'}), task('g3', 'Reply to mail', 'open', {task_type: 'email'})],
       alpha: [
         task('a1', 'Launch plan', 'working', {task_type: 'story', status_line: 'On track', worker_ids: ['w1'], workers: [agent],
           children: [{id: 'a1a', title: 'Write copy', status: 'open', task_type: 'task'}, {id: 'a1b', title: 'Old draft', status: 'done', task_type: 'task'}, {id: 'a1c', title: 'Ship it', status: 'working', task_type: 'task'}]}),
-        task('a2', 'Fix billing', 'blocked', {queue_rank: 1}), task('a3', 'Sign the form', 'needs_input'),
+        task('a2', 'Fix billing', 'blocked'), task('a3', 'Sign the form', 'needs_input'),
         task('a4', 'Wait for vendor', 'waiting', {status_line: 'Vendor replies Monday'}),
         task('a5', 'Later thing', 'open', {snoozed_until: '2099-01-01T00:00:00Z'}),
         task('a6', 'Acme customer', 'open', {task_type: 'customer'}),
-        task('a7', 'Due early', 'open', {due: '2026-01-01'}), task('a8', 'Zed', 'open', {queue_rank: 2}),
+        task('a7', 'Due early', 'open', {due: '2026-01-01'}), task('a8', 'Zed', 'open', {queue_rank: 0}), // legacy queue_rank is ignored when sorting
       ],
       beta: [task('b1', 'Beta task')],
     };
     window.ROUTINES = {
-      '/root/routines': [{name: 'Weekly review', scope: 'global', status: 'active', next: '2099-01-01T00:00:00Z'}, {name: 'Not global', scope: 'project', status: 'active'}],
-      '/project/alpha/routines': [{name: 'Alpha paused', scope: 'project', status: 'paused'}, {name: 'Needs a key', scope: 'project', status: 'active', scheduling_available: false, scheduling_unavailable_reason: 'Scheduling needs a key'}, {name: 'Global leak', scope: 'global', status: 'active'}],
+      '/root/routines': [{id: 'r1', name: 'Weekly review', scope: 'global', status: 'active', next: '2099-01-01T00:00:00Z'}, {id: 'r2', name: 'Not global', scope: 'project', status: 'active'}],
+      '/project/alpha/routines': [{id: 'r3', name: 'Alpha paused', scope: 'project', status: 'paused'}, {id: 'r4', name: 'Needs a key', scope: 'project', status: 'active', scheduling_available: false, scheduling_unavailable_reason: 'Scheduling needs a key'}, {id: 'r5', name: 'Global leak', scope: 'global', status: 'active'}],
       '/project/beta/routines': [],
     };
     window.INVENTORY = {
@@ -108,6 +124,13 @@ async function fixture(browser, {paired = false} = {}) {
     window.calls = [];
     window.api = async url => {
       calls.push([url, null]);
+      // Without WORK this is a server that does not have the one read, as every test above the ones about it.
+      if (url.startsWith('/root/work')) {
+        if (!window.WORK) return Object.defineProperty({status: 'error', error: 'Endpoint is not registered'}, 'httpStatus', {value: 404});
+        const answer = structuredClone(WORK(url.includes('?') ? [new URLSearchParams(url.split('?')[1]).get('project')] : ['', 'alpha', 'beta']));
+        await window.workGate;
+        return answer;
+      }
       if (routineFail.has(url)) throw new Error('routines down');
       if (routineGate && url === '/root/routines') await routineGate;
       return {routines: ROUTINES[url] || []};
@@ -124,14 +147,14 @@ async function fixture(browser, {paired = false} = {}) {
       if (!match) throw new Error('unexpected ' + url);
       const scope = match[2] || '';
       if (fail.has(scope)) throw new Error('down');
-      return {tasks: (LAYER[scope] || []).map(row => ({...row})), next_cursor: null};
+      return {tasks: (LAYER[scope] || []).filter(row => !body.statuses || body.statuses.includes(row.status)).map(row => ({...row})), next_cursor: null};
     };
     if (paired) {
       window.agfocusLeftChatReady = () => true;
       window.agfocusPairedSource = () => true;
     }
   }, paired);
-  for (const file of ['search-field', 'agent-files', 'agent-work', 'timeline-panel', 'record-workspace']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'store', 'task-state', 'search-field', 'agent-files', 'agent-work', 'timeline-panel', 'record-workspace']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   return {page, errors};
 }
 const mount = async (page, workState) => {
@@ -141,7 +164,8 @@ const mount = async (page, workState) => {
   }, workState || null);
 };
 const titles = (page, group) => page.evaluate(group => [...document.querySelectorAll(`[data-group="${group}"] .agwork-row .ttl, [data-group="${group}"] .agwork-card .ttl`)].map(node => node.textContent), group);
-const groups = page => page.evaluate(() => [...document.querySelectorAll('.agwork-body > [data-group]')].map(node => `${node.dataset.group}:${node.querySelector('.tsh .c').textContent}`));
+// The Finished group is always last and folded, and its count is not known before it is opened.
+const groups = page => page.evaluate(() => [...document.querySelectorAll('.agwork-body > [data-group]:not([data-group="finished"])')].map(node => `${node.dataset.group}:${node.querySelector('.tsh .c').textContent}`));
 const withBrowser = fn => async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try { await fn(browser); } finally { await browser.close(); }
@@ -153,25 +177,29 @@ test('groups, order, counts, leftovers and the second line', {skip: !available},
   await page.locator('[data-group="routines"]').waitFor();
   // Customer and email rows never show; waiting or snoozed rows only sit in the folded group.
   assert.deepEqual(await groups(page), ['needs_input:1', 'working:1', 'blocked:1', 'open:4', 'parked:2', 'routines:3']);
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Zed']);
   assert.equal(await page.locator('[data-group="parked"] .agwork-row').count(), 0);
   assert.equal(await page.locator('text=Acme Ltd').count() + await page.locator('text=Acme customer').count() + await page.locator('text=Reply to mail').count(), 0);
   assert.equal(await page.locator('.agwork-scope-name').textContent(), 'All projects');
   await page.click('[data-fold]');
   assert.deepEqual(await titles(page, 'parked'), ['Later thing', 'Wait for vendor']);
   assert.equal(await page.locator('[data-fold]').textContent(), 'Hide');
-  // A row is its title; only a snoozed one has a second line. The project sits at the right, the status line is the tooltip.
+  // A row is its title; only a snoozed one has a second line (the status line shows as one only without a pointer). The project
+  // sits at the right, the status line is the tooltip.
   const lines = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('.agwork-row')].map(row => [row.querySelector('.ttl').textContent,
-    [row.querySelector('.agwork-line')?.textContent ?? null, row.querySelector('.agwork-tail .agwork-project')?.textContent ?? null, row.getAttribute('title')]])));
+    [row.querySelector('.agwork-line:not(.agwork-said)')?.textContent ?? null, row.querySelector('.agwork-where .agwork-project')?.textContent ?? null, row.getAttribute('title')]])));
   assert.deepEqual(lines['Launch plan'], [null, 'Alpha', 'On track']);
   assert.deepEqual(lines['Later thing'], ['Snoozed until 2099-01-01', 'Alpha', null]);
   assert.deepEqual(lines['Global chore'], [null, 'Global', null]);
   assert.equal(await page.locator('[data-task="alpha:a1"] .task-workers .identity-avatar').count(), 1);
   assert.equal(await page.locator('[data-task="alpha:a7"] .tdl').count(), 1);
-  // A Story shows its type marker; a Task shows the status ball (a span, not a button).
+  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-said').isVisible(), false);
+  // A Story shows its type marker; a Task shows its status circle, a button that opens the status menu.
+  await page.click('[data-task="alpha:a2"] button.ball');
+  assert.deepEqual(await page.evaluate(() => [menu.items.map(item => item.value), menu.current]), [['open', 'working', 'blocked', 'waiting', 'done', 'cancelled'], 'blocked']);
   assert.equal(await page.locator('[data-task="alpha:a1"] .task-type-marker').count(), 1);
   assert.equal(await page.locator('[data-task="alpha:a1"] .ball').count(), 0);
-  assert.equal(await page.locator('span.ball.blocked[role=img][data-task], [data-task="alpha:a2"] span.ball.blocked[role=img]').count(), 1);
+  assert.equal(await page.locator('[data-task="alpha:a2"] button.ball.blocked').count(), 1);
   await page.click('[data-fold]');
   assert.equal(await page.locator('[data-group="parked"] .agwork-row').count(), 0);
   // Tasks and routines were read once, 4 at a time at most; nothing is read again by layout or search.
@@ -200,7 +228,11 @@ test('the subtasks chip counts active children and opens them; search filters ev
   assert.equal(await page.locator('.agwork-children .record-child-row').count(), 2);
   await page.click('[data-task="alpha:a1"] [data-children]');
   assert.equal(await page.locator('.agwork-children').count(), 0);
-  // Search: titles, status lines and project names; the parked group opens while a search is typed; routine names too.
+  // A subtask's title finds its parent and opens it.
+  await page.fill('.agwork input[type=search]', 'write copy');
+  assert.deepEqual(await groups(page), ['working:1']);
+  assert.equal(await page.locator('.agwork-children [data-task="alpha:a1a"]').count(), 1);
+  // Search: titles and project names; the parked group opens while a search is typed; routine names too.
   await page.fill('.agwork input[type=search]', 'vendor');
   assert.deepEqual(await groups(page), ['parked:1']);
   assert.deepEqual(await titles(page, 'parked'), ['Wait for vendor']);
@@ -209,7 +241,7 @@ test('the subtasks chip counts active children and opens them; search filters ev
   await page.fill('.agwork input[type=search]', 'paused');
   assert.deepEqual(await groups(page), ['routines:1']);
   await page.fill('.agwork input[type=search]', 'nothing matches');
-  assert.equal((await page.locator('.agwork-body').textContent()).trim(), 'Nothing matches.');
+  assert.equal((await page.locator('.agwork-body .state-block').textContent()).trim(), 'Nothing matches.');
   assert.deepEqual(errors, []);
 }));
 
@@ -220,7 +252,7 @@ test('a finished row is left out, an unknown status counts as Open, and one proj
   });
   await mount(page);
   await page.locator('[data-group="routines"]').waitFor();
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore', 'Odd one']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Odd one', 'Zed']);
   assert.equal(await page.locator('text=Closed one').count(), 0);
   await page.click('[data-layout="board"]');
   assert.equal(await page.locator('.agwork-column[data-group="open"] .c').textContent(), '5');
@@ -234,7 +266,7 @@ test('a finished row is left out, an unknown status counts as Open, and one proj
   // A project with nothing active says so, once its routines have answered too.
   await page.evaluate(() => { LAYER.beta = []; menu.pick('alpha'); menu.pick('beta'); });
   await page.fill('.agwork input[type=search]', '');
-  await page.waitForFunction(() => document.querySelector('.agwork-body').textContent.trim() === 'No active work here.');
+  await page.waitForFunction(() => document.querySelector('.agwork-body .state-block')?.textContent === 'No active work here.');
   assert.deepEqual(errors, []);
 }));
 
@@ -248,8 +280,8 @@ test('the scope menu limits to one project and drops the project name from the s
   await page.evaluate(() => { calls.length = 0; menu.pick('alpha'); });
   await page.waitForFunction(() => document.querySelector('.agwork-scope-name').textContent === 'Alpha');
   await page.locator('[data-group="routines"]').waitFor();
-  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0]).sort()), ['/project/alpha/operations/tasks_list', '/project/alpha/routines']);
-  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-line, [data-task="alpha:a1"] .agwork-project').count(), 0);
+  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0]).sort()), ['/project/alpha/operations/tasks_list', '/project/alpha/routines', '/root/work?project=alpha']);
+  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-line:not(.agwork-said), [data-task="alpha:a1"] .agwork-project').count(), 0);
   assert.equal(await page.locator('[data-task="beta:b1"]').count(), 0);
   // Routines of one project: its own, never Global's; no project name in their line.
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Needs a key', 'Alpha paused']);
@@ -285,7 +317,7 @@ test('the Board shows four columns with the same tasks, then the parked group an
   await page.click('[data-layout="board"]');
   assert.equal(await page.locator('[data-layout="board"]').getAttribute('aria-pressed'), 'true');
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.agwork-column')].map(node => `${node.dataset.group}:${node.querySelector('.c').textContent}`)), ['needs_input:1', 'working:1', 'blocked:1', 'open:4']);
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Zed']);
   assert.equal(await page.locator('.agwork-card').count(), 7);
   assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-card-foot .task-chip').evaluate(node => node.tagName), 'SPAN');
   assert.equal(await page.locator('[data-group="parked"]').count(), 1);
@@ -295,7 +327,7 @@ test('the Board shows four columns with the same tasks, then the parked group an
   await page.click('[data-scope]');
   await page.evaluate(() => menu.pick('alpha'));
   await page.waitForFunction(() => document.querySelector('[data-group="blocked"] .c')?.textContent === '0');
-  assert.match(await page.locator('.agwork-column[data-group="blocked"]').textContent(), /Nothing here\./);
+  assert.match(await page.locator('.agwork-column[data-group="blocked"]').textContent(), /No tasks\./);
   assert.deepEqual(errors, []);
 }));
 
@@ -317,8 +349,8 @@ test('a row opens the record reader in place of the list; closing it brings the 
   await page.waitForFunction(() => calls.some(([url]) => url.endsWith('/tasks_list')));
   assert.equal(await page.evaluate(() => window.sawLoading), false);
   assert.equal(await page.evaluate(() => p.workWorkspace), null);
-  // A quiet re-read that fails keeps the rows it could not refresh, with no notice.
-  await page.evaluate(() => { fail.add('alpha'); routineFail.add('/project/alpha/routines'); });
+  // A quiet re-read that fails keeps the rows it could not refresh, with no notice, and rows that did not change are not rebuilt.
+  await page.evaluate(() => { window.row = document.querySelector('[data-task=":g1"]'); fail.add('alpha'); routineFail.add('/project/alpha/routines'); });
   await page.click('[data-task=":g1"]');
   await page.waitForFunction(() => document.querySelector('.agwork-record:not([hidden]) .rw-title')?.textContent === 'Global chore');
   await page.evaluate(() => { calls.length = 0; });
@@ -328,12 +360,13 @@ test('a row opens the record reader in place of the list; closing it brings the 
   await page.waitForTimeout(50);
   assert.equal(await page.locator('[data-task="alpha:a1"]').count(), 1);
   assert.equal(await page.locator('[role=alert]').count(), 0);
+  assert.equal(await page.evaluate(() => row.isConnected), true);
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Weekly review', 'Needs a key', 'Alpha paused']);
   await page.evaluate(() => { fail.clear(); routineFail.clear(); });
   // The state survives leaving the tab.
   await page.click('[data-layout="board"]');
   await page.evaluate(() => p.workspaceDispose());
-  assert.deepEqual(await page.evaluate(() => p.workState), {scope: '*', layout: 'board', parkedOpen: false, expanded: []});
+  assert.deepEqual(await page.evaluate(() => p.workState), {scope: '*', layout: 'board', parkedOpen: false, expanded: [], search: '', scroll: 0});
   assert.deepEqual(errors, []);
 }));
 
@@ -359,7 +392,7 @@ test('a project that fails shows a notice; the rest stays, and Try again reads a
   assert.deepEqual(errors, []);
 }));
 
-test('routine reads never delay the task list: a late answer still shows up and a failed one changes nothing', {skip: !available}, withBrowser(async browser => {
+test('routine reads never delay the task list: a late answer still shows up and a failed one says so under the Routines', {skip: !available}, withBrowser(async browser => {
   const {page, errors} = await fixture(browser);
   await page.evaluate(() => { window.routineFail.add('/project/alpha/routines'); window.routineGate = new Promise(resolve => { window.releaseRoutines = resolve; }); });
   await mount(page);
@@ -370,13 +403,70 @@ test('routine reads never delay the task list: a late answer still shows up and 
   const before = await groups(page);
   await page.evaluate(() => releaseRoutines());
   await page.locator('[data-group="routines"]').waitFor();
-  // Alpha's read failed silently; Global's late answer is there.
+  // Global's late answer is there; Alpha's failed read is named, with a way to try again.
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Weekly review']);
   assert.deepEqual((await groups(page)).slice(0, -1), before);
-  assert.equal(await page.locator('[role=alert]').count(), 0);
+  assert.match(await page.locator('[data-group="routines"] [role=alert]').textContent(), /Some routines could not be loaded\. Try again/);
   // Every Task read was sent before the first Routine read.
   const order = await page.evaluate(() => calls.map(([url]) => url.endsWith('/tasks_list') ? 't' : url.endsWith('/routines') ? 'r' : '').join(''));
   assert.match(order, /^t{3}r{3}$/);
+  assert.deepEqual(errors, []);
+}));
+
+// A server with the one read of every scope: `WORK(scopes)` answers it from the same layer.
+const withWork = page => page.evaluate(() => {
+  window.WORK = scopes => ({scopes: scopes.map(scope => ({project: scope || null,
+    tasks: fail.has(scope) ? {status: 'error', error: {code: 'internal_error'}} : {status: 'ok', rows: LAYER[scope]},
+    routines: {status: 'ok', rows: ROUTINES[scope ? `/project/${scope}/routines` : '/root/routines']}}))});
+});
+
+test('one read brings every scope: a failed one is named, and going back paints before the next answer', {skip: !available}, withBrowser(async browser => {
+  const {page, errors} = await fixture(browser);
+  await withWork(page);
+  await page.evaluate(() => { fail.add('beta'); });
+  await mount(page);
+  await page.locator('[data-group="routines"]').waitFor();
+  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0])), ['/root/work']);
+  assert.deepEqual(await groups(page), ['needs_input:1', 'working:1', 'blocked:1', 'open:3', 'parked:2', 'routines:3']);
+  assert.match(await page.locator('[role=alert]').textContent(), /One project could not be loaded\. Try again/);
+  await page.evaluate(() => { fail.clear(); });
+  await page.click('[data-retry]');
+  await page.locator('[data-task="beta:b1"]').waitFor();
+  assert.equal(await page.locator('[role=alert]').count(), 0);
+  // The whole read failing is never "nothing here": what was shown stays.
+  await page.evaluate(() => { window.good = WORK; window.WORK = () => { throw new Error('down'); }; p.workspaceDispose(); agentWorkMount(p); });
+  await page.waitForTimeout(50);
+  assert.equal(await page.locator('[data-task="alpha:a1"]').count(), 1);
+  // Opened again: the rows are there in the same turn, and an answer that is the same rebuilds nothing.
+  const same = await page.evaluate(async () => {
+    window.WORK = good; window.workGate = new Promise(resolve => { window.release = resolve; }); calls.length = 0;
+    p.workspaceDispose(); agentWorkMount(p);
+    const row = document.querySelector('[data-task="alpha:a1"]'), routine = document.querySelector('[data-routine]');
+    release(); await new Promise(resolve => setTimeout(resolve, 50));
+    return [!!row, !!routine, row.isConnected, calls.map(call => call[0])];
+  });
+  assert.deepEqual(same, [true, true, true, ['/root/work']]);
+  assert.deepEqual(errors, []);
+}));
+
+test('a status changed during the one read stays when the older answer arrives', {skip: !available}, withBrowser(async browser => {
+  const {page, errors} = await fixture(browser);
+  await withWork(page);
+  await page.evaluate(() => { for (const row of Object.values(LAYER).flat()) row.revision = 1; });
+  await mount(page);
+  await page.locator('[data-task="alpha:a2"]').waitFor();
+  await page.evaluate(() => {
+    const reads = post;
+    window.post = async (url, body) => url.endsWith('/tasks_update') ? {task: {...LAYER.alpha.find(row => row.id === body.task_id), ...body.changes, revision: 2}} : reads(url, body);
+    window.workGate = new Promise(resolve => { window.release = resolve; });
+    storeNotify('tasks', null);
+  });
+  await page.waitForFunction(() => calls.filter(call => call[0] === '/root/work').length === 2);
+  await page.click('[data-task="alpha:a2"] button.ball');
+  await page.evaluate(() => menu.pick('working'));
+  await page.locator('[data-group="working"] [data-task="alpha:a2"]').waitFor();
+  await page.evaluate(async () => { release(); await new Promise(resolve => setTimeout(resolve, 50)); });
+  assert.equal(await page.locator('[data-group="working"] [data-task="alpha:a2"]').count(), 1);
   assert.deepEqual(errors, []);
 }));
 
@@ -400,10 +490,10 @@ test('a Project record has a Tasks tab after its page tab and before Chat; a Tas
   assert.equal(await page.getAttribute('.rw-tab[data-rw-tab="tasks"]', 'aria-label'), 'Tasks');
   assert.equal(await page.getAttribute('.rw-tab[data-rw-tab="tasks"]', 'title'), 'Tasks');
   assert.equal(await page.locator('.rw-tab[data-rw-tab="tasks"] svg path').first().getAttribute('d'), 'm3 6 1 1 2-2m-3 8 1 1 2-2m-3 8 1 1 2-2M10 6h11M10 13h11M10 20h11');
-  // The project's open work, grouped, with search and the List/Board toggle, but no project picker.
+  // The project's open work, grouped, with search and the List/Board switch, but no project picker and no "New task".
   await page.click('.rw-tab[data-rw-tab="tasks"]');
   await page.locator('.rw-tasks [data-task="alpha:a2"]').waitFor();
-  assert.equal(await page.locator('.rw-tasks button[data-scope]').count(), 0);
+  assert.equal(await page.locator('.rw-tasks button[data-scope], .rw-tasks [data-new]').count(), 0);
   assert.equal(await page.locator('.rw-tasks [data-layout]').count(), 2);
   assert.equal(await page.locator('.rw-tasks input[type=search]').count(), 1);
   assert.equal(await page.locator('.rw-tasks [data-task^="beta:"], .rw-tasks [data-task^=":"]').count(), 0);
@@ -505,4 +595,21 @@ test('a Task record keeps its timeline default and has no Actions or Signoffs ro
   assert.equal(await page.locator('.rw-timeline [data-tl-open]').count(), 0);
   assert.equal(await page.evaluate(() => calls.filter(([url]) => url.endsWith('/project_items_list')).length), 0);
   assert.deepEqual(errors, []);
+}));
+
+test('on a touch screen the status circle is level with the title, also with a line under it', {skip: !available}, withBrowser(async browser => {
+  const newPage = browser.newPage.bind(browser);
+  browser.newPage = options => newPage({...options, hasTouch: true, isMobile: true});
+  const {page} = await fixture(browser);
+  await page.evaluate(() => { LAYER.beta.push({...LAYER.beta[0], id: 'b2', title: 'Two lines', status: 'working', status_line: 'What it is doing'}); });
+  await mount(page);
+  for (const width of [900, 390]) {
+    await page.evaluate(width => { document.querySelector('#agpad').style.width = width + 'px'; }, width);
+    const rows = await page.evaluate(() => [...document.querySelectorAll('.agwork-row:has(.ball)')].map(row => {
+      const middle = node => { const box = node.getBoundingClientRect(); return box.top + box.height / 2; };
+      return {title: row.querySelector('.ttl').textContent, off: middle(row.querySelector('.core')) - middle(row.querySelector('.ttl'))};
+    }));
+    assert.ok(rows.some(row => row.title === 'Two lines'));
+    for (const row of rows) assert.ok(Math.abs(row.off) <= 1, `${width}: ${JSON.stringify(row)}`);
+  }
 }));

@@ -15,11 +15,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from private_thread_runtime import build_runtime, invoke  # noqa: E402
-from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id  # noqa: E402
+from qorqut_operations.contracts import DomainError, new_id  # noqa: E402
 
 from qorqut.extensions import SourceHandlers  # noqa: E402
 from qorqut.inbox.service import InboxService  # noqa: E402
+from qorqut.transport.mcp_presentation import present  # noqa: E402
 from qorqut.mail_engine import arrivals as arrivals_module  # noqa: E402
 from qorqut.mail_engine.arrivals import CURSOR_FILE, EVENT_TYPE, SOURCE_TYPE, Arrivals, source_handler  # noqa: E402
 
@@ -54,6 +56,7 @@ class MailArrivalsCase(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.tmp = Path(self.directory.name)
         self.runtime = build_runtime(self.tmp)
+        self.addCleanup(self.runtime.database.close)      # before the folder goes: Windows keeps an open file
         self.runtime.paths.instance_root = self.tmp / "instance"
         self.source = FakeSource()
         self.now = [START]
@@ -77,7 +80,7 @@ class MailArrivalsCase(unittest.TestCase):
         return invoke(self.runtime, "inbox_list", {"consumer_id": self.consumer}, ctx=ctx)["items"]
 
     def file(self):
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         return json.loads(path.read_text()) if path.exists() else None
 
     def cursors(self):
@@ -96,11 +99,25 @@ class MailArrivalsCase(unittest.TestCase):
     def later(self, seconds):
         self.now[0] += seconds
 
-    def delegated(self):
-        ctx = self.runtime.coordinator
-        return InvocationContext(Principal(ctx.principal_id, "agent"), source="mcp", profile_revision=1,
-                                 global_capabilities=ctx.global_capabilities, delegation_assignment_id=new_id(),
-                                 delegation_binding_id=new_id(), delegation_generation=1)
+
+class RefusedAccounts(MailArrivalsCase):
+    def test_the_cards_are_brought_up_to_date_only_when_a_refusal_begins_or_ends(self):
+        states, kept = ["ready"], []
+        def accounts():
+            if states[0] is None:
+                raise DomainError("operation_unavailable", "The mail engine is not running")
+            return [{"account_id": "g1", "state": states[0]}]
+        mailbox, other = (SimpleNamespace(id=name, mail_accounts=lambda found=found: found)
+                          for name, found in (("google", ({"kind": "gmail"},)), ("other", ())))
+        runtime = SimpleNamespace(extension_setups=SimpleNamespace(kept=kept.append),
+                                  selection=SimpleNamespace(extensions=(mailbox, other), ready=lambda ext_id: True))
+        arrivals = Arrivals(runtime, engine=SimpleNamespace(accounts=accounts))
+        seen = []
+        for state in ("ready", "ready", "reconnect_required", "reconnect_required", None, "reconnect_required", "ready"):
+            states[0] = state
+            arrivals.look_at_accounts()
+            seen.append(len(kept))
+        self.assertEqual((seen, set(kept)), ([1, 1, 2, 2, 2, 2, 3], {"google"}))
 
 
 class FirstSeen(MailArrivalsCase):
@@ -115,7 +132,7 @@ class FirstSeen(MailArrivalsCase):
     def test_the_cursor_file_is_private_and_holds_only_counts_and_the_note_time(self):
         self.source.add()
         self.first_pass()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
@@ -125,7 +142,7 @@ class FirstSeen(MailArrivalsCase):
     def test_a_missing_or_damaged_cursor_file_is_no_cursors_and_notes_nothing(self):
         self.source.add()
         self.first_pass()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         self.source.add(subject="While the file is damaged")
         path.write_text("{ not json")
         self.assertEqual(self.arrivals.run_once(), 0)
@@ -394,7 +411,7 @@ class Throttle(MailArrivalsCase):
         self.started()
         self.source.add()
         self.arrivals.run_once()
-        path = self.runtime.paths.instance_root / "private" / "mail-engine" / CURSOR_FILE
+        path = self.runtime.paths.instance_root / "private" / "extensions" / "mail" / CURSOR_FILE
         for bad in ("yesterday", -5, True, None, [1]):
             data = json.loads(path.read_text())
             data["last_note_at"] = bad
@@ -484,6 +501,8 @@ class InboxVisibility(MailArrivalsCase):
         self.assertEqual((item["event_type"], item["summary"]), (EVENT_TYPE, "1 new mail"))
         self.assertEqual(item["mail"]["mailboxes"], [{"address": "me@example.com", "count": 1, "messages": [
             {"sender": "Ann <ann@example.com>", "subject": "Lunch?"}]}])
+        compact = present("inbox_list", {"status": "ok", "data": {"items": [item]}})
+        self.assertEqual(compact["data"]["items"][0]["mail"], item["mail"])
         self.assertNotIn("visibility_json", item)
         self.assertIsNone(item["project_id"])
 
@@ -498,12 +517,11 @@ class InboxVisibility(MailArrivalsCase):
             deliveries = {r["agent_id"] for r in uow.connection.execute("SELECT agent_id FROM inbox_deliveries WHERE event_id=?", (row["id"],))}
         self.assertEqual(deliveries, {self.runtime.coordinator.principal_id})
 
-    def test_a_delegated_or_project_context_of_ordubashy_is_not_listed_it_either(self):
+    def test_a_project_context_of_ordubashy_is_not_listed_it_either(self):
         self.written()
         with self.runtime.database.read() as uow:
             row = uow.connection.execute("SELECT * FROM inbox_events WHERE source_type=?", (SOURCE_TYPE,)).fetchone()
             self.assertTrue(self.inbox.event_visible(self.runtime.application.current_context(self.runtime.coordinator, uow), row, uow))
-            self.assertFalse(self.inbox.event_visible(self.delegated(), row, uow))
             self.assertFalse(self.inbox.event_visible(dataclasses.replace(self.runtime.coordinator, project_id=new_id()), row, uow))
 
     def test_an_ordubashy_who_is_no_longer_the_configured_one_is_not_listed_it(self):

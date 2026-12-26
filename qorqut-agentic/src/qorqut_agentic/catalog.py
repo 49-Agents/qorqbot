@@ -1,35 +1,21 @@
-"""Catalog model, loader and validator.
-
-``load_catalog`` builds an immutable view from any file source (the disk or a
-disk-plus-pending-changes overlay), so the same validation judges the current
-tree and a projected batch. Only valid entries appear in ``Catalog.entries``;
-every problem is reported as an :class:`Issue`.
-"""
-
 from __future__ import annotations
 
+import os
 import posixpath
+import threading
+from collections import Counter, OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
 
-from .errors import InvalidRequestError, UnsafePathError
+from .errors import UnavailableError, UnsafePathError
 from .files import FileEntry, split_path
-from .layout import AREAS
-from .schemas import (
-    ACQUISITION_MODES,
-    DEFAULT_TOOL_LIMITS,
-    MANIFEST_SCHEMA,
-    TEXT_REF_KINDS,
-    TOOL_DEFINITION_SCHEMA,
-    WORKFLOW_SCHEMA,
-    check_embedded_schema,
-    schema_issues,
-    validate_instance,
-)
-from .util import is_id, load_yaml, sha256_hex, split_frontmatter
+from .layout import AREAS, package_of, place
+from .schemas import (ACQUISITION_MODES, DEFAULT_TOOL_LIMITS, MANIFEST_SCHEMA, TEXT_REF_KINDS, TOOL_DEFINITION_SCHEMA,
+                      WORKFLOW_SCHEMA, check_embedded_schema, schema_issues, validate_instance)
+from .steps import TOOL, ancestors, postorder, step_issues, workflow_ref_uses
+from .util import ensure, is_id, load_cache_enabled, load_yaml, remember, sha256_hex, split_frontmatter
 
-PACKAGES_DIR = "packages"
 MANIFEST_NAME = "agentic.yaml"
 
 
@@ -51,28 +37,22 @@ class Issue:
     path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "severity": self.severity,
-            "message": self.message,
-            "package_id": self.package_id,
-            "entry_ref": self.entry_ref,
-            "path": self.path,
-        }
+        return {"code": self.code, "severity": self.severity, **vars(self)}
 
     def key(self) -> tuple[str, str, str | None, str | None, str | None]:
-        return (self.severity, self.code, self.package_id, self.entry_ref, self.message)
+        return self.severity, self.code, self.package_id, self.entry_ref, self.message
 
 
+# ``path`` is relative to the package and ``root_path`` to the authoring root, here and in Entry.
 @dataclass(frozen=True)
 class ResourceInfo:
-    path: str  # package-relative
+    path: str
     root_path: str
     sha256: str
     size: int
 
     def to_dict(self) -> dict[str, Any]:
-        return {"path": self.path, "root_path": self.root_path, "sha256": self.sha256, "size": self.size}
+        return dict(vars(self))
 
 
 @dataclass
@@ -80,7 +60,7 @@ class Package:
     id: str
     name: str
     description: str
-    dir: str  # root-relative physical package directory
+    dir: str
     manifest_path: str
     manifest_sha256: str
     source: dict[str, Any] | None
@@ -96,27 +76,31 @@ class Entry:
     kind: str
     description: str
     when_to_use: str
-    path: str  # package-relative
+    path: str
     root_path: str
     declared_requires: tuple[str, ...]
-    requires: tuple[str, ...]  # declared plus references made inside a workflow definition
+    requires: tuple[str, ...]  # also what a workflow's definition names
     work_types: tuple[str, ...]
     project_ids: tuple[str, ...]
     native: dict[str, Any] | None
     revision: str
     bundle_revision: str
     resources: tuple[ResourceInfo, ...]
-    definition: dict[str, Any] | None = None  # parsed tool/workflow definition
-    code_revision: str | None = None  # tools: digest of code and resources
+    definition: dict[str, Any] | None = None
+    code_revision: str | None = None
 
     @property
     def scope(self) -> str:
-        return "scoped" if (self.work_types or self.project_ids) else "global"
+        return "scoped" if self.work_types or self.project_ids else "global"
+
+    @property
+    def file_paths(self) -> set[str]:
+        return {self.root_path, *(item.root_path for item in self.resources)}
 
 
 @dataclass(frozen=True)
 class Selection:
-    """What the caller may see. ``None`` fields mean "not restricted/unspecified"."""
+    """What a caller may see; ``None`` restricts nothing."""
 
     package_ids: frozenset[str] | None = None
     project_id: str | None = None
@@ -124,39 +108,35 @@ class Selection:
 
     @classmethod
     def from_value(cls, value: "Selection | dict[str, Any] | None") -> "Selection":
-        if value is None:
-            return cls()
         if isinstance(value, Selection):
             return value
-        if not isinstance(value, dict):
-            raise InvalidRequestError("selection must be an object")
+        value = {} if value is None else value
+        ensure(isinstance(value, dict), "selection must be an object")
         unknown = set(value) - {"package_ids", "project_id", "work_type"}
-        if unknown:
-            raise InvalidRequestError(f"unknown selection field(s): {sorted(unknown)}")
-        package_ids = value.get("package_ids")
-        if package_ids is not None:
-            if not isinstance(package_ids, (list, tuple, set, frozenset)) or not all(
-                isinstance(item, str) for item in package_ids
-            ):
-                raise InvalidRequestError("selection.package_ids must be a list of strings")
-            package_ids = frozenset(package_ids)
+        ensure(not unknown, f"unknown selection field(s): {sorted(unknown)}")
+        chosen = dict(value)
+        ids = chosen.get("package_ids")
+        if ids is not None:
+            ensure(isinstance(ids, (list, tuple, set, frozenset)) and all(isinstance(item, str) for item in ids),
+                   "selection.package_ids must be a list of strings")
+            chosen["package_ids"] = frozenset(ids)
         for key in ("project_id", "work_type"):
-            if value.get(key) is not None and not isinstance(value[key], str):
-                raise InvalidRequestError(f"selection.{key} must be a string")
-        return cls(package_ids=package_ids, project_id=value.get("project_id"), work_type=value.get("work_type"))
+            ensure(isinstance(chosen.get(key), str | None), f"selection.{key} must be a string")
+        return cls(**chosen)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "package_ids": None if self.package_ids is None else sorted(self.package_ids),
-            "project_id": self.project_id,
-            "work_type": self.work_type,
-        }
+        return {**vars(self), "package_ids": None if self.package_ids is None else sorted(self.package_ids)}
+
+    def enables(self, package_id: str) -> bool:
+        return self.package_ids is None or package_id in self.package_ids
 
 
 def bundle_digest(parts: Iterable[tuple[str, str]]) -> str:
-    """Digest of ``(path, sha256)`` pairs, independent of order."""
-    text = "".join(f"{path}\0{sha}\n" for path, sha in sorted(set(parts)))
-    return sha256_hex(text.encode("utf-8"))
+    return sha256_hex("".join(f"{path}\0{sha}\n" for path, sha in sorted(set(parts))).encode("utf-8"))
+
+
+def source_revision(source: Source) -> str:
+    return bundle_digest((rel, entry.sha256) for rel, entry in source.files.items() if rel.split("/", 1)[0] in AREAS)
 
 
 class Catalog:
@@ -165,174 +145,156 @@ class Catalog:
         self.packages: dict[str, Package] = {}
         self.entries: dict[str, Entry] = {}
         self.issues: list[Issue] = []
-        self.revision = bundle_digest((rel, entry.sha256) for rel, entry in source.files.items() if rel.split("/", 1)[0] in AREAS)
+        self.revision = source_revision(source)
 
-    # -- lookups ---------------------------------------------------------------
     def get(self, ref: str) -> Entry | None:
         return self.entries.get(ref)
 
     def errors(self) -> list[Issue]:
         return [issue for issue in self.issues if issue.severity == "error"]
 
+    def issues_of(self, ref: str) -> list[dict[str, Any]]:
+        return [issue.to_dict() for issue in self.issues if issue.entry_ref == ref][:20]
+
     def read_text(self, rel: str) -> str:
         return self.source.read(rel).decode("utf-8")
 
     def dependency_closure(self, ref: str) -> list[str]:
-        """Transitive requirements of ``ref``, dependencies before dependents."""
-        order: list[str] = []
-        seen: set[str] = set()
+        return postorder(lambda name: self.entries[name].requires if name in self.entries else (), [ref])[:-1]
 
-        def visit(current: str) -> None:
-            entry = self.entries.get(current)
-            if entry is None:
-                return
-            for req in entry.requires:
-                if req not in seen:
-                    seen.add(req)
-                    visit(req)
-                    order.append(req)
-
-        seen.add(ref)
-        visit(ref)
-        return order
-
-    # -- selection -------------------------------------------------------------
     def availability(self, entry: Entry, selection: Selection) -> tuple[bool, list[str]]:
-        """Whether ``entry`` and its dependencies are enabled for the selection."""
-        diagnostics: list[str] = []
-        if selection.package_ids is not None and entry.package_id not in selection.package_ids:
+        if not selection.enables(entry.package_id):
             return False, [f"package {entry.package_id!r} is not enabled for this selection"]
-        for req in self.dependency_closure(entry.ref):
-            target = self.entries.get(req)
+        problems = []
+        for ref in self.dependency_closure(entry.ref):
+            target = self.entries.get(ref)
             if target is None:
-                diagnostics.append(f"dependency {req} is not available")
-            elif selection.package_ids is not None and target.package_id not in selection.package_ids:
-                diagnostics.append(f"dependency {req} is unavailable: package {target.package_id!r} is not enabled")
-        return (not diagnostics), diagnostics
+                problems.append(f"dependency {ref} is not available")
+            elif not selection.enables(target.package_id):
+                problems.append(f"dependency {ref} is unavailable: package {target.package_id!r} is not enabled")
+        return not problems, problems
+
+    def require_available(self, entry: Entry, selection: Selection, label: str = "") -> Entry:
+        available, problems = self.availability(entry, selection)
+        ensure(available, f"{label}{entry.ref} is unavailable: {'; '.join(problems)}", UnavailableError, ref=entry.ref,
+               diagnostics=problems)
+        return entry
 
     @staticmethod
     def applicability(entry: Entry, selection: Selection) -> tuple[bool, list[str]]:
-        reasons: list[str] = []
-        if selection.work_type is not None and entry.work_types and selection.work_type not in entry.work_types:
-            reasons.append(f"applies to work types {list(entry.work_types)}, not {selection.work_type!r}")
-        if selection.project_id is not None and entry.project_ids and selection.project_id not in entry.project_ids:
-            reasons.append(f"applies to projects {list(entry.project_ids)}, not {selection.project_id!r}")
-        return (not reasons), reasons
+        reasons = [f"applies to {what} {list(allowed)}, not {chosen!r}" for what, allowed, chosen in (
+            ("work types", entry.work_types, selection.work_type), ("projects", entry.project_ids, selection.project_id))
+            if chosen is not None and allowed and chosen not in allowed]
+        return not reasons, reasons
 
     def describe(self, entry: Entry, selection: Selection) -> dict[str, Any]:
         available, unavailable = self.availability(entry, selection)
         applicable, inapplicable = self.applicability(entry, selection)
         package = self.packages[entry.package_id]
-        return {
-            "ref": entry.ref,
-            "package_id": entry.package_id,
-            "entry_id": entry.entry_id,
-            "kind": entry.kind,
-            "description": entry.description,
-            "when_to_use": entry.when_to_use,
-            "path": entry.path,
-            "root_path": entry.root_path,
-            "area": package.dir.split("/", 1)[0],
-            "editable": package.dir.split("/", 1)[0] in ("plugins", "user-preferences"),
-            "scope": entry.scope,
-            "applicability": {"work_types": list(entry.work_types), "project_ids": list(entry.project_ids)},
-            "requires": list(entry.requires),
-            "source": deepcopy(package.source),
-            "revision": entry.revision,
-            "bundle_revision": entry.bundle_revision,
-            "code_revision": entry.code_revision,
-            "available": available,
-            "applicable": applicable,
-            "diagnostics": unavailable + inapplicable,
-        }
 
-    def search(
-        self,
-        selection: Selection,
-        *,
-        query: str | None = None,
-        kinds: Iterable[str] | None = None,
-        package_ids: Iterable[str] | None = None,
-        include_unavailable: bool = False,
-        include_inapplicable: bool = False,
-    ) -> list[dict[str, Any]]:
-        kind_filter = set(kinds) if kinds else None
-        package_filter = set(package_ids) if package_ids else None
-        tokens = [token for token in (query or "").lower().split() if token]
+        def fields(*names):
+            return {name: getattr(entry, name) for name in names}
+
+        return {**fields("ref", "package_id", "entry_id", "kind", "description", "when_to_use", "path", "root_path"),
+                **place(package.dir), "scope": entry.scope,
+                "applicability": {"work_types": list(entry.work_types), "project_ids": list(entry.project_ids)},
+                "requires": list(entry.requires), "source": deepcopy(package.source),
+                **fields("revision", "bundle_revision", "code_revision"), "available": available,
+                "applicable": applicable, "diagnostics": unavailable + inapplicable}
+
+    def search(self, selection: Selection, *, query: str | None = None, kinds: Iterable[str] | None = None,
+               package_ids: Iterable[str] | None = None, include_unavailable: bool = False,
+               include_inapplicable: bool = False) -> list[dict[str, Any]]:
+        kinds, package_ids = set(kinds or ()), set(package_ids or ())
+        words = (query or "").lower().split()
         results = []
-        for ref in sorted(self.entries):
-            entry = self.entries[ref]
-            if kind_filter is not None and entry.kind not in kind_filter:
+        for ref, entry in sorted(self.entries.items()):
+            if kinds and entry.kind not in kinds or package_ids and entry.package_id not in package_ids:
                 continue
-            if package_filter is not None and entry.package_id not in package_filter:
-                continue
-            described = self.describe(entry, selection)
-            if not described["available"] and not include_unavailable:
-                continue
-            if not described["applicable"] and not include_inapplicable:
-                continue
-            if tokens:
-                package = self.packages[entry.package_id]
-                haystack = " ".join(
-                    [
-                        entry.ref,
-                        entry.kind,
-                        entry.description,
-                        entry.when_to_use,
-                        package.name,
-                        package.description,
-                        *entry.work_types,
-                        *entry.project_ids,
-                    ]
-                ).lower()
-                if not all(token in haystack for token in tokens):
-                    continue
-            results.append(described)
+            package = self.packages[entry.package_id]
+            text = " ".join([ref, entry.kind, entry.description, entry.when_to_use, package.name, package.description,
+                             *entry.work_types, *entry.project_ids]).lower()
+            if all(word in text for word in words):
+                found = self.describe(entry, selection)
+                if (found["available"] or include_unavailable) and (found["applicable"] or include_inapplicable):
+                    results.append(found)
         return results
 
 
-def _package_of(rel: str) -> str | None:
-    parts = rel.split("/")
-    if parts[0] == "user-preferences":
-        return "user-preferences"
-    return parts[1] if len(parts) >= 3 and parts[0] in AREAS else None
+CATALOG_CACHE_LIMIT = 8
+# The parsed state of trees by their exact content, never by times; hits and misses copy it, so nobody shares it.
+_CATALOGS: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_CATALOGS_LOCK = threading.Lock()
+_CATALOGS_PID = os.getpid()
+
+
+def _content_key(source: Source) -> tuple:
+    return (frozenset(source.files.items()), frozenset(source.special.items()),
+            bool(getattr(source, "legacy_nonempty", False)))
 
 
 def load_catalog(source: Source) -> Catalog:
+    cache = (globals(), "_CATALOGS", CATALOG_CACHE_LIMIT, _content_key(source)) if load_cache_enabled() else None
+    parsed = remember(*cache) if cache else None
+    if parsed is None:
+        catalog = _parse_catalog(source)
+        if cache:
+            remember(*cache, deepcopy({name: value for name, value in vars(catalog).items() if name != "source"}))
+        return catalog
+    catalog = Catalog.__new__(Catalog)
+    vars(catalog).update(deepcopy(parsed), source=source)
+    return catalog
+
+
+class _Invalid(Exception):
+    def __init__(self, code: str, messages: str | list[str], path: str | None = None):
+        self.code, self.path = code, path
+        self.messages = [messages] if isinstance(messages, str) else messages
+
+
+def _parse_file(data, schema, code, path):
+    try:
+        value = load_yaml(data if isinstance(data, str) else data.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise _Invalid(code, f"{MANIFEST_NAME} is not UTF-8", path) from None
+    except ValueError as exc:
+        raise _Invalid(code, str(exc), path) from exc
+    if problems := schema_issues(value, schema):
+        raise _Invalid(code, problems, path)
+    return value
+
+
+def _parse_catalog(source: Source) -> Catalog:
     catalog = Catalog(source)
     issues = catalog.issues
     if getattr(source, "legacy_nonempty", False):
         issues.append(Issue("layout_migration_required", "legacy packages/ requires layout migration", path="packages"))
-    by_dir: set[str] = set()
-    for rel in sorted(set(source.files) | set(source.special)):
-        parts = rel.split("/")
-        area = parts[0]
-        if area == "packages":
-            continue
-        if area not in AREAS:
-            continue
+    folders = set()
+    for rel in sorted({*source.files, *source.special}):
+        area, *rest = rel.split("/")
         if area == "user-preferences":
-            by_dir.add(area)
-        elif len(parts) >= 3:
-            by_dir.add("/".join(parts[:2]))
-        elif len(parts) == 2:
+            folders.add(area)
+        elif area in AREAS and len(rest) > 1:
+            folders.add(f"{area}/{rest[0]}")
+        elif area in AREAS and rest:
             issues.append(Issue("stray_file", f"file directly under {area}/ is ignored: {rel}", "warning", path=rel))
     for rel, kind in sorted(source.special.items()):
         issues.append(Issue("symlink_not_allowed" if kind == "symlink" else "special_file_not_allowed",
-                            f"{kind} in the catalog tree is not allowed: {rel}", package_id=_package_of(rel), path=rel))
-    counts: dict[str, int] = {}
-    for directory in by_dir:
-        name = directory.rsplit("/", 1)[-1]
-        counts[name] = counts.get(name, 0) + 1
-    built: dict[str, Entry] = {}
-    declared: dict[str, str] = {}
-    for directory in sorted(by_dir):
-        name = directory.rsplit("/", 1)[-1]
-        if counts[name] > 1:
-            issues.append(Issue("duplicate_package_id", f"package id {name!r} occurs in multiple areas", package_id=name, path=directory))
+                            f"{kind} in the catalog tree is not allowed: {rel}", package_id=package_of(rel), path=rel))
+    names = Counter(posixpath.basename(folder) for folder in folders)
+    valid: dict[str, Entry] = {}
+    declared: set[str] = set()
+    for folder in sorted(folders):
+        name = posixpath.basename(folder)
+        if names[name] > 1:
+            issues.append(Issue("duplicate_package_id", f"package id {name!r} occurs in multiple areas", package_id=name,
+                                path=folder))
             continue
-        _load_package(catalog, directory, built, declared)
-    valid = dict(built)
+        try:
+            _load_package(catalog, folder, name, valid, declared)
+        except _Invalid as bad:
+            issues += [Issue(bad.code, message, package_id=name if is_id(name) else None, path=bad.path or folder)
+                       for message in bad.messages]
     _prune_unresolvable(catalog, valid, declared)
     _prune_cycles(catalog, valid)
     _prune_unresolvable(catalog, valid, declared)
@@ -342,418 +304,227 @@ def load_catalog(source: Source) -> Catalog:
     return catalog
 
 
-def _load_package(catalog: Catalog, dir_name: str, built: dict[str, Entry], declared: dict[str, str]) -> None:
-    source, issues = catalog.source, catalog.issues
-    pkg_dir = dir_name
-    dir_name = pkg_dir.rsplit("/", 1)[-1]
-    if dir_name == "user-preferences" and pkg_dir != "user-preferences":
-        issues.append(Issue("invalid_package_dir", "user-preferences is reserved for the singleton area", package_id=dir_name, path=pkg_dir))
-        return
-    if not is_id(dir_name):
-        issues.append(Issue("invalid_package_dir", f"package directory name is not a valid ID: {dir_name!r}",
-                            path=pkg_dir))
-        return
-    manifest_path = f"{pkg_dir}/{MANIFEST_NAME}"
-    if manifest_path not in source.files:
-        issues.append(Issue("missing_manifest", f"package {dir_name!r} has no {MANIFEST_NAME}", package_id=dir_name, path=manifest_path))
-        return
-    raw_bytes = source.read(manifest_path)
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        issues.append(Issue("invalid_manifest", f"{MANIFEST_NAME} is not UTF-8", package_id=dir_name, path=manifest_path))
-        return
-    try:
-        manifest = load_yaml(text)
-    except ValueError as exc:
-        issues.append(Issue("invalid_manifest", str(exc), package_id=dir_name, path=manifest_path))
-        return
-    problems = schema_issues(manifest, MANIFEST_SCHEMA)
-    if problems:
-        for problem in problems:
-            issues.append(Issue("invalid_manifest", problem, package_id=dir_name, path=manifest_path))
-        return
-    if manifest["id"] != dir_name:
-        issues.append(Issue("package_id_mismatch",
-                            f"manifest id {manifest['id']!r} must equal its directory name {dir_name!r}",
-                            package_id=dir_name, path=manifest_path))
-        return
-    package = Package(
-        id=dir_name,
-        name=manifest["name"],
-        description=manifest["description"],
-        dir=pkg_dir,
-        manifest_path=manifest_path,
-        manifest_sha256=sha256_hex(raw_bytes),
-        source=manifest.get("source"),
-        native=manifest.get("native"),
-    )
-    catalog.packages[dir_name] = package
-    seen: set[str] = set()
+def _load_package(catalog, folder, name, built, declared):
+    if name == "user-preferences" != folder:
+        raise _Invalid("invalid_package_dir", "user-preferences is reserved for the singleton area")
+    if not is_id(name):
+        raise _Invalid("invalid_package_dir", f"package directory name is not a valid ID: {name!r}")
+    path = f"{folder}/{MANIFEST_NAME}"
+    if path not in catalog.source.files:
+        raise _Invalid("missing_manifest", f"package {name!r} has no {MANIFEST_NAME}", path)
+    data = catalog.source.read(path)
+    manifest = _parse_file(data, MANIFEST_SCHEMA, "invalid_manifest", path)
+    if manifest["id"] != name:
+        raise _Invalid("package_id_mismatch",
+                       f"manifest id {manifest['id']!r} must equal its directory name {name!r}", path)
+    package = catalog.packages[name] = Package(
+        name, manifest["name"], manifest["description"], folder, path, sha256_hex(data), manifest.get("source"),
+        manifest.get("native"))
     for raw in manifest["entries"]:
-        ref = f"{dir_name}/{raw['id']}"
-        if raw["id"] in seen:
-            issues.append(Issue("duplicate_entry_id", f"duplicate entry id {raw['id']!r}", package_id=dir_name,
-                                entry_ref=ref, path=manifest_path))
-            built.pop(ref, None)
-            continue
-        seen.add(raw["id"])
-        declared[ref] = "present"
-        entry = _build_entry(catalog, package, raw)
-        if entry is not None:
-            built[ref] = entry
+        ref = f"{name}/{raw['id']}"
+        try:
+            if ref in declared:
+                built.pop(ref, None)
+                raise _Invalid("duplicate_entry_id", f"duplicate entry id {raw['id']!r}")
+            declared.add(ref)
+            built[ref] = _build_entry(catalog, package, ref, raw)
+        except _Invalid as bad:
+            catalog.issues += [Issue(bad.code, message, package_id=name, entry_ref=ref, path=bad.path or path)
+                               for message in bad.messages]
 
 
-def _files_under(source: Source, prefix: str) -> list[str]:
-    return sorted(rel for rel in source.files if rel.startswith(prefix + "/"))
+def _resources(source, package, paths):
+    return [ResourceInfo(rel[len(package.dir) + 1:], rel, source.files[rel].sha256, source.files[rel].size)
+            for rel in paths]
 
 
-def _build_entry(catalog: Catalog, package: Package, raw: dict[str, Any]) -> Entry | None:
-    source, issues = catalog.source, catalog.issues
-    ref = f"{package.id}/{raw['id']}"
-    kind = raw["kind"]
+def _files_under(source, folder):
+    return sorted(rel for rel in source.files if rel.startswith(folder + "/"))
 
-    def problem(code: str, message: str, path: str | None = None) -> None:
-        issues.append(Issue(code, message, package_id=package.id, entry_ref=ref, path=path or package.manifest_path))
 
+def _build_entry(catalog, package, ref, raw):
+    source, kind = catalog.source, raw["kind"]
     try:
         split_path(raw["path"], field="entry path")
     except UnsafePathError as exc:
-        problem("unsafe_entry_path", exc.message)
-        return None
-    root_path = f"{package.dir}/{raw['path']}"
-    if root_path in source.special:
-        problem("symlink_not_allowed", f"entry file is a {source.special[root_path]}: {root_path}", root_path)
-        return None
-    if root_path not in source.files:
-        problem("missing_entry_file", f"entry file does not exist: {root_path}", root_path)
-        return None
-    data = source.read(root_path)
-    text: str | None = None
+        raise _Invalid("unsafe_entry_path", exc.message) from exc
+    path = f"{package.dir}/{raw['path']}"
+    if path in source.special:
+        raise _Invalid("symlink_not_allowed", f"entry file is a {source.special[path]}: {path}", path)
+    if path not in source.files:
+        raise _Invalid("missing_entry_file", f"entry file does not exist: {path}", path)
+    data = source.read(path)
+    text = ""
     if kind != "template":
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            problem("invalid_encoding", f"{kind} file is not UTF-8: {root_path}", root_path)
-            return None
-
+            raise _Invalid("invalid_encoding", f"{kind} file is not UTF-8: {path}", path) from None
     resources: list[ResourceInfo] = []
-    definition: dict[str, Any] | None = None
-    implied: list[str] = []
-    code_revision: str | None = None
-    rel_dir = posixpath.dirname(raw["path"])
-
+    definition = code_revision = None
+    named: list[str] = []
     if kind == "skill":
-        if posixpath.basename(raw["path"]) != "SKILL.md":
-            problem("invalid_skill_path", f"skill entry path must end in SKILL.md: {raw['path']}", root_path)
-            return None
-        _, frontmatter_error = split_frontmatter(text or "")
-        if frontmatter_error:
-            problem("invalid_frontmatter", f"SKILL.md frontmatter: {frontmatter_error}", root_path)
-            return None
-        base = f"{package.dir}/{rel_dir}" if rel_dir else package.dir
-        for rel in _files_under(source, base):
-            if rel == root_path or rel == package.manifest_path:
-                continue
-            resources.append(_resource(package, rel, source.files[rel]))
+        if posixpath.basename(path) != "SKILL.md":
+            raise _Invalid("invalid_skill_path", f"skill entry path must end in SKILL.md: {raw['path']}", path)
+        problem = split_frontmatter(text)[1]
+        if problem:
+            raise _Invalid("invalid_frontmatter", f"SKILL.md frontmatter: {problem}", path)
+        resources = _resources(source, package, (rel for rel in _files_under(source, posixpath.dirname(path))
+                                                 if rel not in (path, package.manifest_path)))
     elif kind == "tool":
-        definition = _build_tool_definition(catalog, package, ref, raw, text or "", root_path, problem)
-        if definition is None:
-            return None
-        resources = definition.pop("_resources")
-        code_revision = definition.pop("_code_revision")
+        definition = _parse_file(text, TOOL_DEFINITION_SCHEMA, "invalid_tool_definition", path)
+        for key in ("input_schema", "output_schema"):
+            if bad := check_embedded_schema(definition[key]):
+                raise _Invalid("invalid_tool_definition", f"{key} is not a usable JSON Schema: {bad}", path)
+        resources = _resources(source, package, _tool_files(source, package, definition, path))
+        code_revision = bundle_digest((item.root_path, item.sha256) for item in resources)
+        definition["limits"] = {**DEFAULT_TOOL_LIMITS, **definition.get("limits", {})}
     elif kind == "workflow":
-        definition = _build_workflow_definition(raw, text or "", root_path, problem)
-        if definition is None:
-            return None
+        definition = _parse_file(text, WORKFLOW_SCHEMA, "invalid_workflow", path)
+        messages = workflow_semantic_issues(definition)
+        if definition["id"] != raw["id"]:
+            messages.append(f"workflow id {definition['id']!r} must equal its entry id {raw['id']!r}")
+        if messages:
+            raise _Invalid("invalid_workflow", messages, path)
+        definition.setdefault("arguments", [])
         for step in definition["steps"]:
-            if "instruction_ref" in step:
-                implied.append(step["instruction_ref"])
-            if "verifier" in step:
-                implied.append(step["verifier"])
-
-    applicability = raw.get("applicability", {})
-    declared_requires = tuple(raw.get("requires", ()))
-    for target in declared_requires:
-        if target == ref:
-            problem("dependency_cycle", f"{ref} requires itself", root_path)
-            return None
-    requires = tuple(dict.fromkeys([*declared_requires, *implied]))
+            step.setdefault("depends_on", [])
+        named = [use[0] for use in workflow_ref_uses(definition)]
+    requires = tuple(raw.get("requires", ()))
+    if ref in requires:
+        raise _Invalid("dependency_cycle", f"{ref} requires itself", path)
     revision = sha256_hex(data)
-    bundle = bundle_digest([(root_path, revision), *((r.root_path, r.sha256) for r in resources)])
+    scope = raw.get("applicability", {})
     return Entry(
-        ref=ref,
-        package_id=package.id,
-        entry_id=raw["id"],
-        kind=kind,
-        description=raw["description"],
-        when_to_use=raw["when_to_use"],
-        path=raw["path"],
-        root_path=root_path,
-        declared_requires=declared_requires,
-        requires=requires,
-        work_types=tuple(applicability.get("work_types", ())),
-        project_ids=tuple(applicability.get("project_ids", ())),
-        native=raw.get("native"),
-        revision=revision,
-        bundle_revision=bundle,
-        resources=tuple(resources),
-        definition=definition,
-        code_revision=code_revision,
-    )
+        ref, package.id, raw["id"], kind, raw["description"], raw["when_to_use"], raw["path"], path, requires,
+        tuple(dict.fromkeys([*requires, *named])), tuple(scope.get("work_types", ())), tuple(scope.get("project_ids", ())),
+        raw.get("native"), revision, bundle_digest([(path, revision), *((r.root_path, r.sha256) for r in resources)]),
+        tuple(resources), definition, code_revision)
 
 
-def _resource(package: Package, rel: str, info: FileEntry) -> ResourceInfo:
-    return ResourceInfo(path=rel[len(package.dir) + 1 :], root_path=rel, sha256=info.sha256, size=info.size)
-
-
-def _build_tool_definition(catalog: Catalog, package: Package, ref: str, raw: dict[str, Any], text: str,
-                           root_path: str, problem) -> dict[str, Any] | None:
-    source = catalog.source
-    try:
-        definition = load_yaml(text)
-    except ValueError as exc:
-        problem("invalid_tool_definition", str(exc), root_path)
-        return None
-    found = schema_issues(definition, TOOL_DEFINITION_SCHEMA)
-    if found:
-        for item in found:
-            problem("invalid_tool_definition", item, root_path)
-        return None
-    for key in ("input_schema", "output_schema"):
-        bad = check_embedded_schema(definition[key])
-        if bad:
-            problem("invalid_tool_definition", f"{key} is not a usable JSON Schema: {bad}", root_path)
-            return None
-    resources: dict[str, ResourceInfo] = {}
-
-    def add_path(declared_path: str, what: str, *, directory_ok: bool) -> bool:
+def _tool_files(source, package, definition, path):
+    """The files a tool is staged with, its code first."""
+    code = f"{package.dir}/{definition['code']}"
+    found: set[str] = set()
+    for what, declared in [("tool code", definition["code"]),
+                           *(("tool resource", item) for item in definition.get("resources", ()))]:
         try:
-            split_path(declared_path, field=what)
+            split_path(declared, field=what)
         except UnsafePathError as exc:
-            problem("unsafe_tool_path", exc.message, root_path)
-            return False
-        full = f"{package.dir}/{declared_path}"
+            raise _Invalid("unsafe_tool_path", exc.message, path) from exc
+        full = f"{package.dir}/{declared}"
         if full in source.special:
-            problem("symlink_not_allowed", f"{what} is a {source.special[full]}: {full}", full)
-            return False
-        if full in source.files:
-            resources[full] = _resource(package, full, source.files[full])
-            return True
-        nested = _files_under(source, full)
-        if nested and directory_ok:
-            for rel in nested:
-                resources[rel] = _resource(package, rel, source.files[rel])
-            return True
-        problem("missing_tool_resource", f"{what} does not exist: {full}", full)
-        return False
-
-    if not add_path(definition["code"], "tool code", directory_ok=False):
-        return None
-    code_full = f"{package.dir}/{definition['code']}"
-    for extra in definition.get("resources", ()):
-        if not add_path(extra, "tool resource", directory_ok=True):
-            return None
-    ordered = [resources[code_full]] + [r for key, r in sorted(resources.items()) if key != code_full]
-    normalized = dict(definition)
-    normalized["limits"] = {**DEFAULT_TOOL_LIMITS, **definition.get("limits", {})}
-    normalized["_resources"] = ordered
-    normalized["_code_revision"] = bundle_digest((r.root_path, r.sha256) for r in ordered)
-    return normalized
-
-
-def _build_workflow_definition(raw: dict[str, Any], text: str, root_path: str, problem) -> dict[str, Any] | None:
-    try:
-        definition = load_yaml(text)
-    except ValueError as exc:
-        problem("invalid_workflow", str(exc), root_path)
-        return None
-    found = schema_issues(definition, WORKFLOW_SCHEMA)
-    if found:
-        for item in found:
-            problem("invalid_workflow", item, root_path)
-        return None
-    messages = workflow_semantic_issues(definition)
-    if definition["id"] != raw["id"]:
-        messages.append(f"workflow id {definition['id']!r} must equal its entry id {raw['id']!r}")
-    if messages:
-        for item in messages:
-            problem("invalid_workflow", item, root_path)
-        return None
-    definition.setdefault("arguments", [])
-    for step in definition["steps"]:
-        step.setdefault("depends_on", [])
-    return definition
+            raise _Invalid("symlink_not_allowed", f"{what} is a {source.special[full]}: {full}", full)
+        files = [full] if full in source.files else _files_under(source, full) if what == "tool resource" else []
+        if not files:
+            raise _Invalid("missing_tool_resource", f"{what} does not exist: {full}", full)
+        found.update(files)
+    return [code, *sorted(found - {code})]
 
 
 def workflow_semantic_issues(definition: dict[str, Any]) -> list[str]:
-    """Checks JSON Schema cannot express: references, cycles, argument rules."""
-    messages: list[str] = []
-    step_ids: list[str] = [step["id"] for step in definition["steps"]]
-    for step_id in sorted({s for s in step_ids if step_ids.count(s) > 1}):
-        messages.append(f"duplicate step id {step_id!r}")
-    known = set(step_ids)
-    graph: dict[str, list[str]] = {}
-    for step in definition["steps"]:
-        deps = step.get("depends_on", [])
-        graph[step["id"]] = list(deps)
-        for dep in deps:
+    steps = definition["steps"]
+    messages = [f"duplicate step id {name!r}" for name, count in sorted(Counter(step["id"] for step in steps).items())
+                if count > 1]
+    graph = {step["id"]: list(step.get("depends_on", [])) for step in steps}
+    for step in steps:
+        for dep in step.get("depends_on", []):
             if dep == step["id"]:
-                messages.append(f"step {step['id']!r} depends on itself")
-            elif dep not in known:
+                messages.append(f"step {dep!r} depends on itself")
+            elif dep not in graph:
                 messages.append(f"step {step['id']!r} depends on unknown step {dep!r}")
-    cycle = _find_cycle(graph)
-    if cycle:
+    if cycle := _find_cycle(graph):
         messages.append("step dependency cycle: " + " -> ".join(cycle))
-    seen_args: set[str] = set()
+    for step in steps:
+        messages += step_issues(step["id"], step, ancestors(graph, step["id"]))
+    if "output" in definition and (bad := check_embedded_schema(definition["output"]["schema"])):
+        messages.append(f"output schema is not a usable JSON Schema: {bad}")
+    seen = set()
     for argument in definition.get("arguments", []):
-        name = argument["name"]
-        if name in seen_args:
-            messages.append(f"duplicate argument {name!r}")
-        seen_args.add(name)
-        bad = check_embedded_schema(argument["schema"])
-        if bad:
-            messages.append(f"argument {name!r} schema is not a usable JSON Schema: {bad}")
+        what, mode, has_default = f"argument {argument['name']!r}", argument["acquisition"], "default" in argument
+        if what in seen:
+            messages.append(f"duplicate {what}")
+        seen.add(what)
+        if bad := check_embedded_schema(argument["schema"]):
+            messages.append(f"{what} schema is not a usable JSON Schema: {bad}")
             continue
-        mode = argument["acquisition"]
-        if mode not in ACQUISITION_MODES:  # pragma: no cover - guarded by the schema
-            messages.append(f"argument {name!r} has unknown acquisition mode {mode!r}")
-        if "step" in argument and argument["step"] not in known:
-            messages.append(f"argument {name!r} names unknown step {argument['step']!r}")
-        if mode == "ask_at_step" and "step" not in argument:
-            messages.append(f"argument {name!r} uses ask_at_step and must name its step")
-        if mode in ("default", "confirm_default") and "default" not in argument:
-            messages.append(f"argument {name!r} uses {mode} and must define a default")
-        if "default" in argument:
-            default_problems = validate_instance(argument["default"], argument["schema"], limit=3)
-            if default_problems:
-                messages.append(f"argument {name!r} default violates its schema: {default_problems[0]}")
+        if mode not in ACQUISITION_MODES:
+            messages.append(f"{what} has unknown acquisition mode {mode!r}")
+        if "step" not in argument:
+            if mode == "ask_at_step":
+                messages.append(f"{what} uses ask_at_step and must name its step")
+        elif argument["step"] not in graph:
+            messages.append(f"{what} names unknown step {argument['step']!r}")
+        if mode in ("default", "confirm_default") and not has_default:
+            messages.append(f"{what} uses {mode} and must define a default")
+        if has_default and (problems := validate_instance(argument["default"], argument["schema"], limit=3)):
+            messages.append(f"{what} default violates its schema: {problems[0]}")
     return messages
 
 
-def _find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
-    """Return one cycle as a path ``[a, b, ..., a]`` or ``None`` (iterative DFS)."""
-    state: dict[str, int] = {}
-    for start in sorted(graph):
-        if state.get(start):
-            continue
-        stack: list[tuple[str, Iterable[str]]] = [(start, iter(sorted(graph.get(start, ()))))]
-        path = [start]
-        state[start] = 1
-        while stack:
-            node, children = stack[-1]
-            advanced = False
-            for child in children:
-                if child not in graph:
-                    continue
-                if state.get(child) == 1:
-                    return path[path.index(child):] + [child]
-                if not state.get(child):
-                    state[child] = 1
-                    path.append(child)
-                    stack.append((child, iter(sorted(graph.get(child, ())))))
-                    advanced = True
-                    break
-            if not advanced:
-                state[node] = 2
-                stack.pop()
-                path.pop()
+def _find_cycle(graph):
+    done: set[str] = set()
+    path: list[str] = []
+    pending = [iter(sorted(graph))]
+    while pending:
+        node = next(pending[-1], None)
+        if node is None:
+            pending.pop()
+            if path:
+                done.add(path.pop())
+        elif node in path:
+            return [*path[path.index(node):], node]
+        elif node in graph and node not in done:
+            path.append(node)
+            pending.append(iter(sorted(graph[node])))
     return None
 
 
-def _prune_unresolvable(catalog: Catalog, valid: dict[str, Entry], declared: dict[str, str]) -> None:
-    changed = True
-    while changed:
-        changed = False
-        for ref in sorted(valid):
-            entry = valid[ref]
-            for target in entry.requires:
-                reason = None
-                if target not in valid:
-                    target_package = target.split("/", 1)[0]
-                    if target_package not in catalog.packages:
-                        reason = f"package {target_package!r} is not in the catalog"
-                    elif target not in declared:
-                        reason = "no such entry"
-                    else:
-                        reason = "that entry is invalid"
-                else:
-                    wanted = valid[target]
-                    reason = _kind_problem(entry, ref, wanted)
-                if reason:
-                    catalog.issues.append(Issue("broken_reference", f"{ref} requires {target}: {reason}",
-                                                package_id=entry.package_id, entry_ref=ref, path=entry.root_path))
-                    del valid[ref]
-                    changed = True
-                    break
+def _prune_unresolvable(catalog, valid, declared):
+    def problem(entry: Entry, target: str) -> str | None:
+        if target in valid:
+            return _kind_problem(entry, valid[target])
+        package_id = target.split("/", 1)[0]
+        if package_id not in catalog.packages:
+            return f"package {package_id!r} is not in the catalog"
+        return "that entry is invalid" if target in declared else "no such entry"
+
+    before = None
+    while before != len(valid):
+        before = len(valid)
+        for ref, entry in sorted(valid.items()):
+            found = next(((target, bad) for target in entry.requires if (bad := problem(entry, target))), None)
+            if found:
+                catalog.issues.append(Issue("broken_reference", f"{ref} requires {found[0]}: {found[1]}",
+                                            package_id=entry.package_id, entry_ref=ref, path=entry.root_path))
+                del valid[ref]
 
 
-def _kind_problem(entry: Entry, ref: str, target: Entry) -> str | None:
-    if entry.kind != "workflow":
-        return None
-    for step in (entry.definition or {}).get("steps", ()):
-        if step.get("verifier") == target.ref and target.kind != "tool":
-            return f"verifier must be a tool entry, found {target.kind}"
-        if step.get("instruction_ref") == target.ref and target.kind not in TEXT_REF_KINDS:
-            return f"instruction_ref must be one of {list(TEXT_REF_KINDS)}, found {target.kind}"
+def _kind_problem(entry, target):
+    for ref, expected, what in workflow_ref_uses(entry.definition) if entry.kind == "workflow" else ():
+        if ref == target.ref:
+            if expected == TOOL and target.kind != "tool":
+                return f"{what} must be a tool entry, found {target.kind}"
+            if expected != TOOL and target.kind not in TEXT_REF_KINDS:
+                return f"{what} must be one of {list(TEXT_REF_KINDS)}, found {target.kind}"
     return None
 
 
-def _prune_cycles(catalog: Catalog, valid: dict[str, Entry]) -> None:
-    graph = {ref: [t for t in entry.requires if t in valid] for ref, entry in valid.items()}
-    for component in _strongly_connected(graph):
-        if len(component) == 1 and component[0] not in graph[component[0]]:
-            continue
-        members = sorted(component)
-        first = valid[members[0]]
-        catalog.issues.append(Issue("dependency_cycle", "dependency cycle among: " + ", ".join(members),
-                                    package_id=first.package_id, entry_ref=members[0], path=first.root_path))
-        for member in members:
-            valid.pop(member, None)
-
-
-def _strongly_connected(graph: dict[str, list[str]]) -> list[list[str]]:
-    """Tarjan's algorithm, iterative."""
-    index: dict[str, int] = {}
-    low: dict[str, int] = {}
-    on_stack: set[str] = set()
-    stack: list[str] = []
-    result: list[list[str]] = []
-    counter = 0
-    for root in sorted(graph):
-        if root in index:
-            continue
-        work: list[tuple[str, int]] = [(root, 0)]
-        while work:
-            node, child_index = work.pop()
-            if child_index == 0:
-                index[node] = low[node] = counter
-                counter += 1
-                stack.append(node)
-                on_stack.add(node)
-            children = graph.get(node, [])
-            recurse = False
-            for position in range(child_index, len(children)):
-                child = children[position]
-                if child not in index:
-                    work.append((node, position + 1))
-                    work.append((child, 0))
-                    recurse = True
-                    break
-                if child in on_stack:
-                    low[node] = min(low[node], index[child])
-            if recurse:
-                continue
-            if low[node] == index[node]:
-                component = []
-                while True:
-                    member = stack.pop()
-                    on_stack.discard(member)
-                    component.append(member)
-                    if member == node:
-                        break
-                result.append(component)
-            if work:
-                parent = work[-1][0]
-                low[parent] = min(low[parent], low[node])
-    return result
+def _prune_cycles(catalog, valid):
+    """Drop the strongly connected entries (Kosaraju), reporting a component after those it depends on."""
+    graph = {ref: [target for target in valid[ref].requires if target in valid] for ref in sorted(valid)}
+    dependents: dict[str, list[str]] = {ref: [] for ref in graph}
+    for ref, targets in graph.items():
+        for target in targets:
+            dependents[target].append(ref)
+    seen: set[str] = set()
+    components = [sorted(postorder(dependents.__getitem__, [ref], seen))
+                  for ref in reversed(postorder(graph.__getitem__, graph)) if ref not in seen]
+    for members in reversed(components):
+        first = members[0]
+        if len(members) > 1 or first in graph[first]:
+            entry = valid[first]
+            catalog.issues.append(Issue("dependency_cycle", "dependency cycle among: " + ", ".join(members),
+                                        package_id=entry.package_id, entry_ref=first, path=entry.root_path))
+            for member in members:
+                del valid[member]

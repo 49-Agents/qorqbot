@@ -23,7 +23,7 @@ Permissions: the owner is never asked. A ``permission_request`` from the driver 
 allow when ``launch.json`` says ``permission_mode`` ``bypass`` (the manager reads the agent's prepared settings), deny for anything
 else, including a missing or unknown mode. It is logged (``permission_request`` without its input, then ``permission_answered``) and never
 stored as pending, so ``pending`` only ever holds questions (``kind`` ``question``). ``launch.json`` also names the ``client`` (``claude``
-or ``codex``; default ``claude``), which picks the default role command and is published in ``hello`` and ``host.json``.
+or ``codex``; default ``claude``), which is published in ``hello`` and ``host.json``.
 
 Exit codes follow the browser supervisor: 0 stopped (closed on request, idle, or Claude ended cleanly), 1 failed, 75 already
 supervised, 78 invalid configuration. ``host.json`` records ``exit{code, reason}``: reasons are ``requested``, ``idle``,
@@ -44,396 +44,459 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from qorqut_system import channel, locks, private_files, processes
 from qorqut_system.errors import PrivateFileError
 
-from . import clients as table
-from . import protocol, state as layout
-from .state import (EXIT_BUSY, EXIT_CONFIG, EXIT_FAILED, EXIT_STOPPED, HOST_FILE, LAUNCH_FILE, LOCK_FILE, TOKEN_FILE)
+from . import clients, protocol, state as layout
+from .state import EXIT_BUSY, EXIT_CONFIG, EXIT_FAILED, EXIT_STOPPED
 
 TICK = 0.1
 CONNECTION_TIMEOUT = 30.0
 MAX_CONNECTIONS = 32
 MAX_EVENT_BYTES = 64 * 1024
-DEFAULT_IDLE_SECONDS = 900
-DEFAULT_EVENT_LIMIT = 2000
-DEFAULT_CLOSE_SECONDS = 20.0
+# While background commands or helpers run, a quiet session is closed only after this long: their end wakes it, and closing
+# ends them. Some take a good part of an hour; a server left running does not keep the process for ever.
+BACKGROUND_IDLE_SECONDS = 3600
 DEFAULT_READY_SECONDS = 0.4
-LEDGER_LIMIT = 5000
 MAX_PENDING = 50
-MAX_PENDING_ITEM_BYTES = 32 * 1024       # one pending request in status: input (16 KiB) + suggestions (8 KiB) + short fields
-MAX_STATUS_BYTES = 1024 * 1024            # the whole status reply stays far under protocol.MAX_LINE (4 MiB)
-MAX_OUTCOMES = 50
-EVENT_DROP_KEYS = {                       # fields the event log (memory and events.jsonl) does not keep; status has what the UI needs
+MAX_PENDING_ITEM_BYTES = 32 * 1024
+MAX_STATUS_BYTES = 1024 * 1024      # far below protocol.MAX_LINE
+ENDING = ("closing", "closed", "failed")
+_NOT_LOGGED = {
     "turn_finished": ("result_text",),
     "permission_request": ("input", "suggestions"),
     "permission_answered": ("input",),
     "question": ("input", "questions"),
 }
-RESERVED_EVENT_KEYS = ("seq", "ts", "type")
-# What a client is told when a permission request is refused, according to the agent's prepared settings.
-DENY_MESSAGE = "Qorqbot does not allow this action for this agent."
 
 
 def log(message: str) -> None:
-    """A diagnostic line on stderr (``host.log``). Never a token, an environment value or message text."""
-    print("%s managed host: %s" % (layout.now_iso(), message), file=sys.stderr, flush=True)
+    """To host.log: never a token, an environment value or message text."""
+    print(f"{layout.now_iso()} managed host: {message}", file=sys.stderr, flush=True)
 
 
 def load_driver(path: str):
     module, _, name = str(path).partition(":")
-    if not module or not name:
-        raise ValueError("driver must be module:Class")
-    return getattr(importlib.import_module(module), name)
+    if module and name:
+        return getattr(importlib.import_module(module), name)
+    raise ValueError("driver must be module:Class")
 
 
-class EventLog:
-    """The bounded event log: the newest ``limit`` events in memory, mirrored to ``events.jsonl``, which is rewritten from memory
-    whenever it grows past twice the limit."""
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _strings(values):
+    return [value for value in values or () if isinstance(value, str)]
+
+
+class _Mirrored:
+    """Bounded records in memory and their JSON-lines file, which is rewritten once it has over twice the limit."""
 
     def __init__(self, path: Path, limit: int):
-        self.path, self.limit = path, max(1, int(limit))
-        self.seq = 0
-        self.items: collections.deque = collections.deque(maxlen=self.limit)
+        self.path, self.limit = path, limit
         self._lines = 0
-        self._stream = self._open("wb")
+        self._stream = private_files.open_private_file(path.parent, path.name)
 
-    def _open(self, mode):
-        return private_files.open_private_file(self.path.parent, self.path.name, append=mode != "wb")
+    def _records(self):
+        raise NotImplementedError
 
-    def append(self, kind: str, fields: dict) -> dict:
-        self.seq += 1
-        entry = {"seq": self.seq, "ts": layout.now_iso(), "type": kind}
-        entry.update({key: value for key, value in fields.items() if key not in RESERVED_EVENT_KEYS})
-        encoded = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)
-        if len(encoded) > MAX_EVENT_BYTES:
-            entry = self._shrink(entry)
-            encoded = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str)
-        self.items.append(entry)
-        try:
-            self._stream.write(encoded.encode("utf-8") + b"\n")
+    def _write(self, line):
+        with suppress(OSError):
+            self._stream.write(line.encode() + b"\n")
             self._stream.flush()
             self._lines += 1
             if self._lines > 2 * self.limit:
-                self._compact()
-        except OSError:
-            pass
+                self._rewrite()
+
+    def _rewrite(self):
+        records, fresh = self._records(), self.path.with_name(self.path.name + ".tmp")
+        with private_files.open_private_file(fresh.parent, fresh.name) as stream:
+            stream.writelines(_json(record).encode() + b"\n" for record in records)
+        self._stream.close()        # first: Windows does not replace a file that is open
+        try:
+            os.replace(fresh, self.path)
+        finally:
+            self._stream = private_files.open_private_file(self.path.parent, self.path.name, append=True)
+            self._lines = len(records)
+
+    def close(self):
+        with suppress(OSError):
+            self._stream.close()
+
+
+class EventLog(_Mirrored):
+    def __init__(self, path: Path, limit: int):
+        super().__init__(path, max(1, int(limit)))
+        self.seq = 0
+        self.items: collections.deque = collections.deque(maxlen=self.limit)
+
+    def _records(self):
+        return self.items
+
+    def append(self, kind: str, fields: dict) -> dict:
+        self.seq += 1
+        head = {"seq": self.seq, "ts": layout.now_iso(), "type": kind}
+        entry = {**head, **{name: value for name, value in fields.items() if name not in head}}
+        line = _json(entry)
+        if len(line) > MAX_EVENT_BYTES:
+            entry = self._shortened(head, entry)
+            line = _json(entry)
+        self.items.append(entry)
+        self._write(line)
         return entry
 
     @staticmethod
-    def _shrink(entry: dict) -> dict:
-        """An oversized event reduced to its short scalar fields (ids, status, reasons), so ``request_id`` and ``message_uuid``
-        survive; lists and objects are dropped."""
-        kept = {"seq": entry["seq"], "ts": entry["ts"], "type": entry["type"], "truncated": True}
-        for key, value in entry.items():
-            if key in kept:
+    def _shortened(head, entry):
+        kept = {**head, "truncated": True}
+        for name, value in entry.items():
+            if name in kept:
                 continue
-            if isinstance(value, str) and len(value) <= 300 or isinstance(value, (bool, int, float)) or value is None:
-                kept[key] = value
-            elif isinstance(value, str):
-                kept[key] = value[:300]
-            elif isinstance(value, list) and key.endswith("uuids") and all(isinstance(item, str) and len(item) <= 64 for item in value):
-                kept[key] = value[:20]
-        if len(json.dumps(kept, ensure_ascii=False, default=str)) > MAX_EVENT_BYTES // 2:
-            kept = {key: kept[key] for key in ("seq", "ts", "type", "truncated", "request_id", "message_uuid") if key in kept}
+            if isinstance(value, str):
+                kept[name] = value[:300]
+            elif value is None or isinstance(value, (int, float)):
+                kept[name] = value
+            elif isinstance(value, list) and name.endswith("uuids") and all(
+                    isinstance(item, str) and len(item) <= 64 for item in value):
+                kept[name] = value[:20]
+        if _size(kept) > MAX_EVENT_BYTES // 2:
+            kept = {name: kept[name] for name in (*head, "truncated", "request_id", "message_uuid") if name in kept}
         return kept
 
-    def _compact(self):
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        with private_files.open_private_file(temporary.parent, temporary.name) as stream:
-            for entry in self.items:
-                stream.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n")
-        # The stream is closed first: a system that will not replace a file its holder still has open (Windows) would
-        # leave every old line in place, and ``append`` swallows that failure.
-        self._stream.close()
-        try:
-            os.replace(temporary, self.path)
-        finally:
-            self._stream = self._open("ab")
-            self._lines = len(self.items)
-
     def since(self, seq: int, limit: int) -> dict:
+        """``next`` is the seq to ask from next; ``gap``: events after ``seq`` are no longer held."""
         oldest = self.items[0]["seq"] if self.items else self.seq + 1
         events = [entry for entry in self.items if entry["seq"] > seq][:limit]
-        last = events[-1]["seq"] if events else seq
-        return {"events": events, "next": last, "seq": self.seq, "oldest": oldest, "gap": seq + 1 < oldest and self.seq > seq}
-
-    def close(self):
-        try:
-            self._stream.close()
-        except OSError:
-            pass
+        return {"events": events, "next": events[-1]["seq"] if events else seq, "seq": self.seq, "oldest": oldest,
+                "gap": seq < self.seq and seq + 1 < oldest}
 
 
-class Ledger:
-    """The uuid ledger: every accepted message uuid (``sent``) and every fenced one, bounded, mirrored to ``sent.jsonl``."""
+class _Ledger(_Mirrored):
+    def __init__(self, path: Path):
+        super().__init__(path, 5000)
+        self.entries: dict = {}
 
-    def __init__(self, path: Path, limit: int = LEDGER_LIMIT):
-        self.path, self.limit = path, limit
-        self.entries: collections.OrderedDict = collections.OrderedDict()
-        self._lines = 0
-        self._stream = private_files.open_private_file(path.parent, path.name)
+    @staticmethod
+    def _record(message_uuid, entry):
+        return {"uuid": message_uuid, "state": entry["state"], "mode": entry.get("mode"), "at": entry["at"]}
+
+    def _records(self):
+        return [self._record(*item) for item in self.entries.items()]
 
     def get(self, message_uuid):
         return self.entries.get(message_uuid)
 
-    def add(self, message_uuid: str, state: str, **extra) -> dict:
+    def add(self, message_uuid, state, **extra):
         entry = {"state": state, "turn_started": False, "finished": False, "outcome": None, "at": layout.now_iso(), **extra}
         self.entries[message_uuid] = entry
-        while len(self.entries) > self.limit:
-            self.entries.popitem(last=False)
-        self._write(message_uuid, entry)
+        if len(self.entries) > self.limit:
+            del self.entries[next(iter(self.entries))]
+        self._write(_json(self._record(message_uuid, entry)))
         return entry
 
-    def _write(self, message_uuid, entry):
-        record = {"uuid": message_uuid, "state": entry["state"], "mode": entry.get("mode"), "at": entry["at"]}
-        try:
-            self._stream.write(json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n")
-            self._stream.flush()
-            self._lines += 1
-            if self._lines > 2 * self.limit:
-                self._stream.seek(0)
-                self._stream.truncate()
-                for key, value in self.entries.items():
-                    self._stream.write(json.dumps({"uuid": key, "state": value["state"], "mode": value.get("mode"),
-                                                   "at": value["at"]}, separators=(",", ":")).encode("utf-8") + b"\n")
-                self._stream.flush()
-                self._lines = len(self.entries)
-        except OSError:
-            pass
 
-    def close(self):
-        try:
-            self._stream.close()
-        except OSError:
-            pass
+def _bounded_pending(item):
+    """Drops the least useful parts of an oversized question first; ``input_truncated`` says when its input is not whole."""
+    def oversized():
+        return _size(item) > MAX_PENDING_ITEM_BYTES
+
+    if not oversized():
+        return item
+    item.pop("suggestions", None)
+    if oversized() and isinstance(item.get("questions"), list):     # they repeat the input
+        item.update(input=None, input_truncated=True)
+    needed = ("request_id", "kind", "tool", "tool_use_id", "input", "questions", "input_truncated", "decision_reason",
+              "blocked_path")
+    for name in [name for name in item if name not in needed]:
+        if oversized():
+            del item[name]
+    if oversized():
+        item.pop("questions", None)
+        item.update(input=None, input_truncated=True)
+        for name in ("decision_reason", "blocked_path", "tool_use_id", "tool"):
+            if isinstance(item.get(name), str):
+                item[name] = item[name][:200]
+    return item
+
+
+def _context_usage(reported):
+    """``{tokens, window, at}``: what the context holds after the latest model request and the model's limit, if known."""
+    def count(source, name):
+        value = source.get(name) if isinstance(source, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    tokens = count(reported.get("last"), "totalTokens") if isinstance(reported, dict) else None
+    return tokens and {"tokens": tokens, "window": count(reported, "contextWindow"), "at": layout.now_iso()}
+
+
+def _ticks(identity):
+    return layout.process_ticks(identity) if identity else None
 
 
 class ManagedHost:
-    """The host's state machine and control server. ``run`` blocks until the session is over and returns the exit code."""
-
     def __init__(self, state, *, driver_class=None, peer_credentials=None):
         self.state_dir = Path(state)
-        self._driver_class = driver_class
-        self._peer_credentials = peer_credentials
+        self.launch: dict = {}
+        self.record: dict = {}              # what host.json says
+        self.events: EventLog | None = None
+        self.ledger: _Ledger | None = None
+
+        self.phase_state = "starting"       # starting, ready, closing, closed, failed
+        self.session_id = self.transcript_path = None
+        self.claude_pid = self.claude_identity = None
+        self.activity = self.turn_started_at = None
+        self.background = 0                 # commands and helpers the client says are running
+        self.pending = collections.OrderedDict()    # questions, by request id
+        self.inflight = collections.OrderedDict()   # uuid -> "queued" or "started"
+        self.last_turn: dict | None = None
+        self.usage: dict | None = None
+        self.last_error = None
+        self.client_compacted: dict | None = None       # {count, at} of the compactions the client made unasked
+        self._touch()
+
+        self._driver_class, self._peer_credentials = driver_class, peer_credentials
+        self._driver = None
+        self._driver_exit = None            # (code, unexpected)
+        self._session_confirmed = False     # the client announced the session, or a message was accepted
+        self._ready_since = 0.0
+        self._stop: threading.Event | None = None
+        self._close_request = None          # (mode, reason)
+        self._close_after_turn = False
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
+        self._command = threading.Lock()    # held while a message is handed to the driver
         self._publish_lock = threading.Lock()
         self._version = self._written = 0
-        self._ever_ready = False
-        self._session_confirmed = False             # the CLI announced the session, or a message was accepted
-        self._command = threading.Lock()           # held while a message is handed to the driver
-        self._stop: threading.Event | None = None
         self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        self._server: socket.socket | None = None
+        self._server = None
         self._serving = False
-        self._driver = None
-        self._close_request = None                  # (mode, reason)
-        self._driver_exit = None                    # (code, unexpected)
-        self._ready_since = None
-        # published record
-        self.record: dict = {}
-        self.phase_state = "starting"
-        # session facts
-        self.session_id = self.transcript_path = self.claude_pid = self.claude_identity = None
-        self.activity = self.turn_started_at = None
-        self.pending: collections.OrderedDict = collections.OrderedDict()
-        self.inflight: collections.OrderedDict = collections.OrderedDict()
-        self.last_turn: dict | None = None
-        self.usage: dict | None = None      # what the session's context holds, as the driver last reported it (see ``_usage``)
-        self.last_error = None
-        # How often the client compacted this conversation by itself, and when last: ``{"count", "at"}`` (Codex only, see
-        # ``_event_compacted``); None while it has not.
-        self.client_compacted: dict | None = None
-        self.last_activity_mono = time.monotonic()
-        self.last_activity_at = layout.now_iso()
-        self.events: EventLog | None = None
-        self.ledger: Ledger | None = None
-        self.launch: dict = {}
         self._token = ""
         self._socket_path: Path | None = None
+        self._socket_identity = None
         self._managed_host_file: Path | None = None
 
-    # -- entry --------------------------------------------------------------------------------------------------------------
     def run(self, stop: threading.Event) -> int:
-        state = self.state_dir
         try:
-            private_files.require_private_directory(state)
-            handle = locks.open_lock(state, LOCK_FILE)
+            private_files.require_private_directory(self.state_dir)
+            handle = locks.open_lock(self.state_dir, layout.LOCK_FILE)
         except (OSError, ValueError, PrivateFileError):
             log("invalid state directory; nothing was started")
             return EXIT_CONFIG
-        if not layout.acquire_lock(handle.descriptor):
-            handle.close()
-            return EXIT_BUSY
         try:
-            return self._run_locked(stop)
+            if not layout.acquire_lock(handle.descriptor):
+                return EXIT_BUSY
+            self._stop = stop
+            return self._run_locked()
         finally:
             handle.close()
 
-    def _run_locked(self, stop):
-        self._stop = stop
-        state = self.state_dir
+    def _run_locked(self):
         try:
-            self.launch = self._load_launch()
+            self.launch = launch = self._load_launch()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             log("launch.json is missing or invalid; nothing was started")
-            self._publish_failure("invalid_launch", EXIT_CONFIG)
-            return EXIT_CONFIG
-        self._token = self.launch["token"]
-        launch = self.launch
+            return self._not_started("invalid_launch", EXIT_CONFIG)
+        self._token = launch["token"]
         try:
             identity = layout.process_identity(os.getpid())
         except (OSError, ValueError, IndexError):
             identity = None
         try:
-            self.events = EventLog(state / layout.EVENTS_FILE, launch["event_limit"])
-            self.ledger = Ledger(state / layout.SENT_FILE)
-            layout.write_private(state / TOKEN_FILE, self._token.encode("ascii"))
-            self._socket_path, fallback = (Path(launch["socket_path"]), True) if launch.get("socket_path") else layout.socket_path_for(state)
-            self._bind(self._socket_path)
+            self.events = EventLog(self.state_dir / layout.EVENTS_FILE, launch["event_limit"])
+            self.ledger = _Ledger(self.state_dir / layout.SENT_FILE)
+            layout.write_private(self.state_dir / layout.TOKEN_FILE, self._token.encode("ascii"))
+            if launch.get("socket_path"):
+                self._socket_path, fallback = Path(launch["socket_path"]), True
+            else:
+                self._socket_path, fallback = layout.socket_path_for(self.state_dir, launch["instance"])
+            if not layout.socket_fits(self._socket_path):
+                raise RuntimeError("socket path too long")
+            self._server = channel.listen(self._socket_path, backlog=16, mode=0o600, timeout=0.25)
+            self._socket_identity = layout.socket_identity(self._socket_path)
         except (OSError, RuntimeError, ValueError) as error:
             log("could not set up the control socket: " + type(error).__name__)
-            self._publish_failure("host_error", EXIT_FAILED)
-            return EXIT_FAILED
-        self.record = {"schema_version": layout.SCHEMA_VERSION, "agent_id": launch["agent_id"], "instance": launch["instance"],
-                       "host_pid": os.getpid(), "host_identity": identity, "protocol": layout.PROTOCOL,
-                       "state": "starting", "started_at": layout.now_iso(), "session_id": None, "transcript_path": None,
-                       "claude_pid": None, "claude_identity": None, "last_activity_at": self.last_activity_at,
-                       "socket_path": str(self._socket_path), "socket_fallback": fallback, "exit": None,
-                       "client": launch.get("client") or table.CLAUDE}
-        self._write_managed_host_file(identity)
+            return self._not_started("host_error", EXIT_FAILED)
+        self.record = self._new_record(instance=launch["instance"], host_identity=identity, client=launch["client"],
+                                       socket_path=str(self._socket_path), socket_fallback=fallback, resumed=self._resumed())
+        self._write_managed_host_file()
         self._publish()
         self._serving = True
         threading.Thread(target=self._accept_loop, name="managed-host-accept", daemon=True).start()
-        code, reason, detail = EXIT_FAILED, "host_error", None
+        ending = EXIT_FAILED, "host_error", None
         try:
-            code, reason, detail = self._lifecycle()
-        except Exception as error:   # the host must always record how it ended
+            ending = self._lifecycle()
+        except Exception as error:
             log("unexpected failure: " + type(error).__name__)
-            detail = type(error).__name__
+            ending = EXIT_FAILED, "host_error", type(error).__name__
         finally:
-            self._finish(code, reason, detail)
+            self._finish(*ending)
+        return ending[0]
+
+    def _resumed(self):
+        return bool(self.launch.get("resume_session_id"))
+
+    def _load_launch(self) -> dict:
+        path = self.state_dir / layout.LAUNCH_FILE
+        try:
+            launch = json.loads(layout.read_private(path, layout.LAUNCH_LIMIT))
+        finally:
+            path.unlink(missing_ok=True)        # it holds secrets
+        agent_id, token, folder = launch["agent_id"], launch["token"], launch["folder"]
+        args, env, host_env = launch.get("args") or [], launch.get("env") or {}, launch.get("host_env") or {}
+        client, path = launch.get("client"), launch.get("socket_path")
+        if not (launch.get("schema_version") == layout.SCHEMA_VERSION
+                and str(uuid.UUID(agent_id)) == agent_id == self.state_dir.name
+                and isinstance(token, str) and 16 <= len(token) <= 200 and token.isascii() and token.isprintable()
+                and isinstance(folder, str) and os.path.isabs(folder)
+                and launch["executable"] and isinstance(launch["executable"], str)
+                and isinstance(args, list) and all(isinstance(item, str) for item in args)
+                and all(isinstance(item, (str, type(None))) for item in env.values())
+                and "" not in host_env and all(isinstance(item, str) for item in host_env.values())
+                and isinstance(launch.get("resume_session_id"), (str, type(None)))
+                and (client is None or clients.known(client))
+                and (path is None or isinstance(path, str) and os.path.isabs(path))):
+            raise ValueError("launch")
+
+        def number(name, default):
+            return float(default if launch.get(name) is None else launch[name])
+
+        bypass = launch.get("permission_mode") == clients.BYPASS
+        return {**launch, "client": client or clients.CLAUDE, "args": args, "env": env, "host_env": host_env,
+                "permission_mode": clients.BYPASS if bypass else clients.DENY,
+                "instance": str(launch.get("instance") or uuid.uuid4()),
+                "driver": str(launch.get("driver") or clients.driver(clients.CLAUDE)),
+                "idle_seconds": number("idle_seconds", 900), "close_seconds": number("close_seconds", 20),
+                "ready_seconds": number("ready_seconds", DEFAULT_READY_SECONDS),
+                "event_limit": int(number("event_limit", 2000))}
+
+    def _new_record(self, **fields):
+        now = layout.now_iso()
+        return {"schema_version": layout.SCHEMA_VERSION, "agent_id": self.state_dir.name, "instance": None,
+                "host_pid": os.getpid(), "host_identity": None, "protocol": layout.PROTOCOL, "state": self.phase_state,
+                "started_at": now, "session_id": None, "transcript_path": None, "claude_pid": None, "claude_identity": None,
+                "last_activity_at": now, "socket_path": None, "socket_fallback": False, "exit": None, **fields}
+
+    def _not_started(self, reason, code):
+        with suppress(OSError):
+            layout.write_json_private(self.state_dir / layout.HOST_FILE,
+                                      self._new_record(state="failed", exit={"code": code, "reason": reason}))
         return code
 
-    # -- configuration -------------------------------------------------------------------------------------------------------
-    def _load_launch(self) -> dict:
-        path = self.state_dir / LAUNCH_FILE
-        try:
-            raw = layout.read_private(path, layout.LAUNCH_LIMIT)
-        finally:
+    def _publish(self):
+        with self._lock:
+            for name in ("session_id", "transcript_path", "claude_pid", "claude_identity", "last_activity_at"):
+                self.record[name] = getattr(self, name)
+            self.record["state"] = self.phase_state
+            self._version += 1
+            version, snapshot = self._version, dict(self.record)
+        with self._publish_lock:        # never takes the state lock, which a caller may hold
+            if version < self._written:
+                return
+            self._written = version
             try:
-                path.unlink()                  # the environment inside is secret: gone as soon as it was read (or unreadable)
-            except FileNotFoundError:
-                pass
-        launch = json.loads(raw)
-        if not isinstance(launch, dict) or launch.get("schema_version") != layout.SCHEMA_VERSION:
-            raise ValueError("schema")
-        agent_id = launch["agent_id"]
-        if str(uuid.UUID(agent_id)) != agent_id or agent_id != self.state_dir.name:
-            raise ValueError("agent")
-        token = launch["token"]
-        if not isinstance(token, str) or not 16 <= len(token) <= 200 or not token.isascii() or not token.isprintable():
-            raise ValueError("token")
-        folder, executable = launch["folder"], launch["executable"]
-        if not (isinstance(folder, str) and os.path.isabs(folder) and isinstance(executable, str) and executable):
-            raise ValueError("paths")
-        args = launch.get("args") or []
-        env = launch.get("env") or {}
-        if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
-            raise ValueError("args")
-        if not isinstance(env, dict) or not all(isinstance(key, str) and (value is None or isinstance(value, str))
-                                                for key, value in env.items()):
-            raise ValueError("env")
-        host_env = launch.get("host_env") or {}
-        if not isinstance(host_env, dict) or not all(isinstance(key, str) and key and isinstance(value, str)
-                                                     for key, value in host_env.items()):
-            raise ValueError("host_env")
-        resume = launch.get("resume_session_id")
-        if resume is not None and not isinstance(resume, str):
-            raise ValueError("resume")
-        role = launch.get("send_role", False)
-        if not isinstance(role, (bool, str)):
-            raise ValueError("send_role")
-        number = lambda key, default: float(launch[key]) if launch.get(key) is not None else float(default)
-        client = launch.get("client")
-        if client is not None and not table.known(client):
-            raise ValueError("client")
-        # How permission requests are answered here. Anything but an explicit ``bypass`` is ``deny``: a launch that says nothing,
-        # or something unrecognised, never allows a tool.
-        permission_mode = table.BYPASS if launch.get("permission_mode") == table.BYPASS else table.DENY
-        launch.update(client=client or table.CLAUDE, permission_mode=permission_mode, args=args, env=env, host_env=host_env, instance=str(launch.get("instance") or uuid.uuid4()),
-                      idle_seconds=number("idle_seconds", DEFAULT_IDLE_SECONDS), close_seconds=number("close_seconds", DEFAULT_CLOSE_SECONDS),
-                      ready_seconds=number("ready_seconds", DEFAULT_READY_SECONDS),
-                      event_limit=int(number("event_limit", DEFAULT_EVENT_LIMIT)), send_role=role,
-                      driver=str(launch.get("driver") or layout.DEFAULT_DRIVER))
-        if launch.get("socket_path") is not None and not (isinstance(launch["socket_path"], str) and os.path.isabs(launch["socket_path"])):
-            raise ValueError("socket_path")
-        return launch
+                layout.write_json_private(self.state_dir / layout.HOST_FILE, snapshot)
+            except OSError:
+                log("could not write host.json")
 
-    # -- socket ---------------------------------------------------------------------------------------------------------------
-    def _bind(self, path: Path) -> None:
-        if not layout.socket_fits(path):
-            raise RuntimeError("socket path too long")
-        self._server = channel.listen(path, backlog=16, mode=0o600, timeout=0.25)
+    def _write_managed_host_file(self):
+        """In the workspace: lets the hook side recognise a headless client by its ancestor, this host."""
+        path = Path(self.launch["folder"], ".qorqut", "managed-host.json")
+        instance = self.launch["instance"]
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            layout.write_json_private(path, {
+                "schema_version": layout.SCHEMA_VERSION, "agent_id": self.launch["agent_id"], "host_id": instance,
+                "instance": instance, "host_pid": os.getpid(), "host_ticks": _ticks(self.record["host_identity"])})
+            self._managed_host_file = path
+        except OSError:
+            log("could not write managed-host.json")
+
+    def _identity(self) -> dict:
+        try:
+            transcript_exists = bool(self.transcript_path) and os.path.isfile(self.transcript_path)
+        except (OSError, ValueError):
+            transcript_exists = False
+        host_identity = self.record.get("host_identity")
+        return {"agent_id": self.launch["agent_id"], "instance": self.launch["instance"], "host_pid": os.getpid(),
+                "client": self.launch.get("client") or clients.CLAUDE, "host_identity": host_identity,
+                "host_ticks": _ticks(host_identity), "state": self.phase_state, "protocol": layout.PROTOCOL,
+                "session_id": self.session_id, "transcript_path": self.transcript_path, "transcript_exists": transcript_exists,
+                "claude_pid": self.claude_pid, "claude_identity": self.claude_identity,
+                "claude_ticks": _ticks(self.claude_identity), "resumed": self._resumed()}
+
+    def _phase(self) -> str:
+        if self.phase_state != "ready":
+            return "starting" if self.phase_state == "starting" else "closing"
+        return "blocked" if self.pending else "working" if self.inflight else "idle"
+
+    def _status(self) -> dict:
+        status = {**self._identity(), "phase": self._phase(), "activity": self.activity,
+                  "turn_started_at": self.turn_started_at, "pending": [dict(item) for item in self.pending.values()],
+                  "last_turn_status": (self.last_turn or {}).get("status"), "last_turn": self.last_turn, "usage": self.usage,
+                  "client_compacted": self.client_compacted, "background": self.background,
+                  "inflight": list(self.inflight)[:20], "seq": self.events.seq, "last_activity_at": self.last_activity_at,
+                  "idle_seconds": self.launch["idle_seconds"], "last_error": self.last_error}
+        if _size(status) > MAX_STATUS_BYTES:        # keep every request answerable, drop what decorates it
+            kept = ("request_id", "kind", "tool", "tool_use_id", "input_truncated", "decision_reason", "blocked_path",
+                    "title", "description")
+            status["pending"] = [{**{name: value for name, value in item.items() if name in kept},
+                                  "input": None, "input_truncated": True} for item in status["pending"]]
+            status["status_truncated"] = True
+        return status
 
     def _accept_loop(self):
         while self._serving:
             try:
-                connection, _ = self._server.accept()
+                connection = self._server.accept()[0]
             except socket.timeout:
                 continue
             except OSError:
                 return
-            if not self._connections.acquire(blocking=False):
+            if self._connections.acquire(blocking=False):
+                threading.Thread(target=self._connection, args=(connection,), name="managed-host-connection",
+                                 daemon=True).start()
+            else:
                 connection.close()
-                continue
-            threading.Thread(target=self._connection, args=(connection,), name="managed-host-connection", daemon=True).start()
 
     def _connection(self, connection):
         try:
             with connection:
                 connection.settimeout(CONNECTION_TIMEOUT)
-                if not channel.check_caller(connection, read_peer=self._peer_credentials):
-                    return                     # not this user (or the platform cannot say): not even an answer
-                reader = protocol.LineReader(connection)
-                while self._serving:
-                    try:
-                        line = reader.readline()
-                    except protocol.ProtocolError as error:
-                        self._reply(connection, protocol.error(None, error.code, str(error)))
-                        return
-                    except (OSError, socket.timeout):
-                        return
-                    if line is None:
-                        return
-                    try:
-                        message = protocol.decode(line)
-                    except protocol.ProtocolError as error:
-                        self._reply(connection, protocol.error(None, error.code, str(error)))
-                        return
-                    reply = self._handle(message)
-                    if not self._reply(connection, reply) or reply.get("error") == protocol.ERROR_UNAUTHORIZED:
-                        return
-        except OSError:
-            return
+                if channel.check_caller(connection, read_peer=self._peer_credentials):      # else not even an answer
+                    self._converse(connection)
+        except (OSError, protocol.ProtocolError):
+            pass
         finally:
             self._connections.release()
 
-    @staticmethod
-    def _reply(connection, message) -> bool:
-        try:
-            connection.sendall(protocol.encode(message))
-            return True
-        except (OSError, protocol.ProtocolError):
-            return False
+    def _converse(self, connection):
+        reader = protocol.LineReader(connection)
+        while self._serving:
+            try:
+                line = reader.readline()
+                message = None if line is None else protocol.decode(line)
+            except protocol.ProtocolError as error:
+                connection.sendall(protocol.encode(protocol.error(None, error.code, str(error))))
+                return
+            if message is None:
+                return
+            reply = self._handle(message)
+            connection.sendall(protocol.encode(reply))
+            if reply.get("error") == protocol.ERROR_UNAUTHORIZED:
+                return
 
     def _handle(self, message: dict) -> dict:
-        request_id = message.get("id") if isinstance(message.get("id"), (str, int)) else None
-        token = message.get("token")
-        if not channel.token_matches(self._token, token):
+        request_id = message.get("id")
+        if not isinstance(request_id, (str, int)):
+            request_id = None
+        if not channel.token_matches(self._token, message.get("token")):
             return protocol.error(request_id, protocol.ERROR_UNAUTHORIZED)
         try:
             request_id, op, arguments = protocol.validate_request(message)
@@ -442,119 +505,15 @@ class ManagedHost:
         try:
             return getattr(self, "_op_" + op)(request_id, arguments)
         except Exception as error:
-            log("operation %s failed: %s" % (op, type(error).__name__))
+            log(f"operation {op} failed: {type(error).__name__}")
             return protocol.error(request_id, protocol.ERROR_INTERNAL, "the host could not carry out the request")
 
-    # -- state ----------------------------------------------------------------------------------------------------------------
-    def _phase(self) -> str:
-        if self.phase_state in ("closing", "closed", "failed"):
-            return "closing"
-        if self.phase_state == "starting":
-            return "starting"
-        if self.pending:
-            return "blocked"
-        return "working" if self.inflight else "idle"
+    # The session's life. Methods whose name starts with _enter, _read, _become or _mark run under the lock.
 
-    def _identity(self) -> dict:
-        return {"agent_id": self.launch["agent_id"], "instance": self.launch["instance"], "host_pid": os.getpid(),
-                "client": self.launch.get("client") or table.CLAUDE,
-                "host_identity": self.record.get("host_identity"), "host_ticks": self._ticks(self.record.get("host_identity")),
-                "state": self.phase_state, "protocol": layout.PROTOCOL,
-                "session_id": self.session_id, "transcript_path": self.transcript_path,
-                "transcript_exists": self._transcript_exists(), "claude_pid": self.claude_pid,
-                "claude_identity": self.claude_identity, "claude_ticks": self._ticks(self.claude_identity)}
-
-    def _transcript_exists(self) -> bool:
-        """The transcript file is only created once a message was processed; its path is reported before that."""
-        try:
-            return bool(self.transcript_path) and os.path.isfile(self.transcript_path)
-        except (OSError, ValueError):
-            return False
-
-    @staticmethod
-    def _ticks(identity):
-        return layout.process_ticks(identity) if identity else None
-
-    def _status(self) -> dict:
-        pending = [dict(item) for item in self.pending.values()]
-        status = {**self._identity(), "phase": self._phase(), "activity": self.activity, "turn_started_at": self.turn_started_at,
-                  "pending": pending, "last_turn_status": (self.last_turn or {}).get("status"), "last_turn": self.last_turn,
-                  "usage": self.usage, "client_compacted": self.client_compacted,
-                  "inflight": list(self.inflight)[:20], "seq": self.events.seq, "last_activity_at": self.last_activity_at,
-                  "idle_seconds": self.launch["idle_seconds"], "last_error": self.last_error}
-        if len(json.dumps(status, ensure_ascii=False, default=str)) > MAX_STATUS_BYTES:
-            # never let the answer outgrow the frame (the session would be unreadable): keep every request id and the way to
-            # answer it, drop what only decorates it
-            status["pending"] = [{key: value for key, value in item.items()
-                                  if key in ("request_id", "kind", "tool", "tool_use_id", "input_truncated", "decision_reason",
-                                             "blocked_path", "title", "description")} | {"input": None, "input_truncated": True}
-                                 for item in pending]
-            status["status_truncated"] = True
-        return status
-
-    def _touch(self):
-        self.last_activity_mono = time.monotonic()
-        self.last_activity_at = layout.now_iso()
-
-    def _publish(self, **fields):
-        with self._lock:
-            self.record.update(state=self.phase_state, session_id=self.session_id, transcript_path=self.transcript_path,
-                               claude_pid=self.claude_pid, claude_identity=self.claude_identity,
-                               last_activity_at=self.last_activity_at, **fields)
-            self._version += 1
-            version, snapshot = self._version, dict(self.record)
-        with self._publish_lock:        # never takes the state lock, so a caller may hold it; a stale snapshot is skipped
-            if version < self._written:
-                return
-            self._written = version
-            try:
-                layout.write_json_private(self.state_dir / HOST_FILE, snapshot)
-            except OSError:
-                log("could not write host.json")
-
-    def _publish_failure(self, reason, code):
-        """Before the host has a record of its own: leave one that says why nothing started."""
-        if self.record:
-            return
-        try:
-            layout.write_json_private(self.state_dir / HOST_FILE, {
-                "schema_version": layout.SCHEMA_VERSION, "agent_id": self.state_dir.name, "instance": None,
-                "host_pid": os.getpid(), "host_identity": None, "protocol": layout.PROTOCOL, "state": "failed",
-                "started_at": layout.now_iso(), "session_id": None, "transcript_path": None, "claude_pid": None,
-                "claude_identity": None, "last_activity_at": layout.now_iso(), "socket_path": None,
-                "socket_fallback": False, "exit": {"code": code, "reason": reason}})
-        except OSError:
-            pass
-
-    def _set_state(self, value: str):
-        with self._lock:
-            if self.phase_state == value:
-                return
-            self.phase_state = value
-            self.events.append("host_state", {"state": value})
-            self._cond.notify_all()
-        self._publish()
-
-    def _write_managed_host_file(self, identity):
-        """``<workspace>/.qorqut/managed-host.json``: what the hook side needs to accept a headless claude whose ancestor is
-        this host."""
-        try:
-            directory = Path(self.launch["folder"]) / ".qorqut"
-            directory.mkdir(mode=0o700, exist_ok=True)
-            path = directory / "managed-host.json"
-            layout.write_json_private(path, {
-                "schema_version": layout.SCHEMA_VERSION, "host_id": self.launch["instance"],
-                "host_pid": os.getpid(), "host_ticks": layout.process_ticks(identity) if identity else None,
-                "agent_id": self.launch["agent_id"], "instance": self.launch["instance"]})
-            self._managed_host_file = path
-        except OSError:
-            log("could not write managed-host.json")
-
-    # -- the session ----------------------------------------------------------------------------------------------------------
     def _lifecycle(self):
+        """``(exit status, reason, detail)``."""
         launch = self.launch
-        for key, value in launch["host_env"].items():
-            os.environ[key] = value     # credential-bearing variables (proxy URLs) travel in launch.json, not in argv; claude inherits them
+        os.environ.update(launch["host_env"])
         try:
             driver_class = self._driver_class or load_driver(launch["driver"])
         except (ImportError, AttributeError, ValueError):
@@ -567,360 +526,268 @@ class ManagedHost:
             self._record_error("The launch arguments were refused by the driver.")
             return EXIT_CONFIG, "invalid_launch", "driver_refused_arguments"
         except Exception as error:
-            self._record_error("The session could not be started (%s)." % type(error).__name__)
+            self._record_error(f"The session could not be started ({type(error).__name__}).")
             return EXIT_FAILED, "driver_unavailable", "cli_start_failed"
         with self._lock:
-            self.claude_pid = getattr(self._driver, "pid", None)
-            self._read_claude_identity()
+            self._read_claude()
         self._ready_since = time.monotonic()
         self._publish()
-        stop = self._stop
         while True:
-            stop.wait(TICK)
+            self._stop.wait(TICK)
             with self._lock:
                 if self._driver_exit is not None:
-                    code, unexpected = self._driver_exit
-                    if self._close_request is not None or not unexpected:
-                        reason = self._close_request[1] if self._close_request else "claude_ended"
-                        return EXIT_STOPPED, reason, None
-                    if self.launch.get("resume_session_id") and not self._session_confirmed:
-                        return EXIT_FAILED, "resume_failed", self.last_error     # never silently a fresh conversation
-                    return EXIT_FAILED, "claude_exited", self.last_error
-                if self._close_request is not None:
-                    mode, reason = self._close_request
-                elif stop.is_set():
-                    mode, reason = "graceful", "signal"
-                elif self._idle_due():
-                    mode, reason = "graceful", "idle"
-                else:
-                    if self.phase_state == "starting" and launch["ready_seconds"] > 0 and \
-                            time.monotonic() - self._ready_since >= launch["ready_seconds"] and self._claude_running():
-                        self._become_ready()      # the CLI is up and stayed up; it announces its session only after a message
-                    continue
-                self._mark_closing(mode, reason)  # decided and marked in one critical section: a send cannot slip in between
-            self._close_session(mode, reason)
-            return EXIT_STOPPED, reason, None
+                    return self._client_ended()
+                closing = self._due_close()
+                if closing:     # marked in the same critical section, so that no send slips in between
+                    self._mark_closing(*closing)
+                elif self._stayed_up():
+                    self._become_ready()
+            if closing:
+                self._close_session(*closing)
+                return EXIT_STOPPED, closing[1], None
 
-    def _claude_running(self) -> bool:
-        """Under the lock: the Claude process this host started is still there (or its pid/identity cannot be checked)."""
-        if self._driver_exit is not None:
+    def _client_ended(self):
+        if self._close_request is not None:
+            return EXIT_STOPPED, self._close_request[1], None
+        if not self._driver_exit[1]:
+            return EXIT_STOPPED, "claude_ended", None
+        lost = self._resumed() and not self._session_confirmed
+        return EXIT_FAILED, "resume_failed" if lost else "claude_exited", self.last_error
+
+    def _due_close(self):
+        if self._close_request is not None:
+            return self._close_request
+        if self._stop.is_set():
+            return "graceful", "signal"
+        if self.phase_state != "ready" or self.inflight or self.pending:
+            return None
+        if self._close_after_turn and not self.activity:        # activity: a turn the client started by itself
+            return "graceful", "after_turn"
+        idle = self.launch["idle_seconds"]
+        if idle > 0 and self.background:
+            idle = max(idle, BACKGROUND_IDLE_SECONDS)
+        return ("graceful", "idle") if 0 < idle <= time.monotonic() - self.last_activity_mono else None
+
+    def _stayed_up(self) -> bool:
+        """The CLI announces its session only after a first message: until then, having stayed up has to do."""
+        wait = self.launch["ready_seconds"]
+        if self.phase_state != "starting" or not 0 < wait <= time.monotonic() - self._ready_since or self.claude_pid is None:
             return False
-        if self.claude_pid is None or self.claude_identity is None:
-            return self.claude_pid is not None
-        return layout.process_alive(self.claude_pid, self.claude_identity)
+        return self.claude_identity is None or layout.process_alive(self.claude_pid, self.claude_identity)
 
-    def _read_claude_identity(self):
+    def _read_claude(self):
+        self.claude_pid = getattr(self._driver, "pid", None) or self.claude_pid
         if self.claude_pid is not None and self.claude_identity is None:
-            try:
+            with suppress(OSError, ValueError, IndexError):
                 self.claude_identity = layout.process_identity(self.claude_pid)
-            except (OSError, ValueError, IndexError):
-                pass
 
-    def _idle_due(self) -> bool:
-        seconds = self.launch["idle_seconds"]
-        return (seconds > 0 and self.phase_state == "ready" and not self.inflight and not self.pending
-                and time.monotonic() - self.last_activity_mono >= seconds)
+    def _touch(self):
+        self.last_activity_mono = time.monotonic()
+        self.last_activity_at = layout.now_iso()
+
+    def _enter(self, state, **fields):
+        self.phase_state = state
+        self.events.append("host_state", {"state": state, **fields})
+        self._cond.notify_all()
 
     def _become_ready(self):
-        """Under the lock. The session exists: accept messages, and give a fresh session its role as the first one."""
         if self.phase_state != "starting":
             return
-        driver = self._driver
-        self.session_id = self.session_id or getattr(driver, "session_id", None)
-        self.transcript_path = self.transcript_path or getattr(driver, "transcript_path", None)
-        self.claude_pid = self.claude_pid or getattr(driver, "pid", None)
-        self._read_claude_identity()
+        self.session_id = self.session_id or getattr(self._driver, "session_id", None)
+        self.transcript_path = self.transcript_path or getattr(self._driver, "transcript_path", None)
+        self._read_claude()
         self._touch()
-        self.phase_state = "ready"
-        self._ever_ready = True
-        self.events.append("host_state", {"state": "ready"})
-        role = self.launch["send_role"]
-        if role and not self.launch.get("resume_session_id"):
-            self._send_role(role if isinstance(role, str) else table.role_command(self.launch.get("client") or table.CLAUDE))
-        self._cond.notify_all()
+        self._enter("ready")
         self._publish()
 
-    def _send_role(self, text: str):
-        message_uuid = str(uuid.uuid4())
-        entry = self.ledger.add(message_uuid, "sent", mode="started", role=True)
-        self.inflight[message_uuid] = "queued"
-        try:
-            self._driver.send(text, message_uuid)
-        except Exception as error:
-            self.inflight.pop(message_uuid, None)
-            self.ledger.entries.pop(message_uuid, None)
-            self._record_error("The role message could not be sent (%s)." % type(error).__name__)
-            return
-        entry["mode"] = "started"
-        self.events.append("role_sent", {"message_uuid": message_uuid})
+    def _mark_closing(self, mode, reason):
+        self._close_request = self._close_request or (mode, reason)
+        if self.phase_state not in ENDING:
+            self._enter("closing", reason=reason)
 
     def _record_error(self, text):
         self.last_error = text[:300]
-        if self.events is not None:
-            self.events.append("error", {"message": self.last_error, "kind": "host"})
-
-    def _mark_closing(self, mode, reason):
-        """Under the lock. From here on every send, answer and interrupt is rejected as closing. Idempotent."""
-        self._close_request = self._close_request or (mode, reason)
-        if self.phase_state in ("closing", "closed", "failed"):
-            return
-        self.phase_state = "closing"
-        self.events.append("host_state", {"state": "closing", "reason": reason})
-        self._cond.notify_all()
+        self.events.append("error", {"message": self.last_error, "kind": "host"})
 
     def _close_session(self, mode, reason):
-        """Reject new sends, close the driver, and wait for the end of the Claude process, escalating on the exact process."""
         with self._lock:
             self._mark_closing(mode, reason)
         self._publish()
-        driver = self._driver
-        runner = threading.Thread(target=self._close_driver, args=(driver, mode), name="managed-host-close", daemon=True)
-        runner.start()
+        closer = threading.Thread(target=self._close_driver, args=(mode,), name="managed-host-close", daemon=True)
+        closer.start()
         deadline = time.monotonic() + self.launch["close_seconds"]
-        while time.monotonic() < deadline:
-            with self._lock:
-                if self._driver_exit is not None:
-                    break
-            runner.join(0.05)
-        self._escalate()
+        while self._driver_exit is None and time.monotonic() < deadline:
+            closer.join(0.05)
+            if not closer.is_alive():
+                time.sleep(0.01)
+        self._stop_claude()
 
-    @staticmethod
-    def _close_driver(driver, mode):
+    def _close_driver(self, mode):
         try:
-            if mode == "now":
-                try:
-                    driver.close(timeout=0.0)
-                except TypeError:
-                    driver.close()
-            else:
-                driver.close()
+            if mode != "now":
+                self._driver.close()
+                return
+            try:
+                self._driver.close(timeout=0.0)
+            except TypeError:
+                self._driver.close()
         except Exception as error:
             log("driver.close failed: " + type(error).__name__)
 
-    def _escalate(self):
-        """The Claude process this host started is still there after the wait: terminate, then kill, its own process group. Only
-        that exact pid (identity checked), never a name or a port."""
+    def _stop_claude(self):
         processes.stop_identified_process(self.claude_pid, self.claude_identity)
 
     def _finish(self, code, reason, detail):
-        """Record how this host ended, stop serving, remove what must not outlive it. The lock is released by the caller."""
+        ending = {"code": code, "reason": reason}
+        if detail:
+            ending["detail"] = str(detail)[:300]
         with self._lock:
-            self.phase_state = "closed" if code == EXIT_STOPPED else "failed"
-            exit_record = {"code": code, "reason": reason}
-            if detail:
-                exit_record["detail"] = str(detail)[:300]
-            self.record["exit"] = exit_record
-            if self.events is not None:
-                self.events.append("host_state", {"state": self.phase_state, "reason": reason})
-            self._cond.notify_all()
+            self.record["exit"] = ending
+            self._enter("closed" if code == EXIT_STOPPED else "failed", reason=reason)
         if self._driver is not None and self._driver_exit is None:
-            self._escalate()
+            self._stop_claude()
         self._publish()
         self._serving = False
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-        for path in (self._socket_path, self.state_dir / TOKEN_FILE, self._managed_host_file):
-            if path is None:
-                continue
-            try:
-                if path.name == "managed-host.json":
-                    mine = layout.read_json(path) or {}
-                    if mine.get("host_pid") != os.getpid():
-                        continue
-                path.unlink()
-            except OSError:
-                pass
-        if self.record.get("socket_fallback") and self._socket_path is not None:
-            try:
+        with suppress(OSError):
+            self._server.close()
+        # Only what is still this host's: another one may have taken the place by now.
+        path = self._managed_host_file
+        for mine, left in ((self._socket_identity and layout.socket_identity(self._socket_path) == self._socket_identity,
+                            self._socket_path),
+                           (True, self.state_dir / layout.TOKEN_FILE),
+                           (path and (layout.read_json(path) or {}).get("host_pid") == os.getpid(), path)):
+            if mine:
+                with suppress(OSError):
+                    left.unlink()
+        if self.record["socket_fallback"]:
+            with suppress(OSError):
                 self._socket_path.parent.rmdir()
-            except OSError:
-                pass
-        for item in (self.events, self.ledger):
-            if item is not None:
-                item.close()
+        self.events.close()
+        self.ledger.close()
 
-    # -- driver events --------------------------------------------------------------------------------------------------------
+    # The driver's events: _event_<type> runs under the lock
+
     def _on_event(self, event: dict):
         if not isinstance(event, dict):
             return
         kind = str(event.get("type") or "event")
         with self._lock:
-            handler = getattr(self, "_event_" + kind, None)
-            if handler is not None:
-                handler(event)
-            dropped = EVENT_DROP_KEYS.get(kind, ())
-            self.events.append(kind, {key: value for key, value in event.items() if key != "type" and key not in dropped})
+            getattr(self, "_event_" + kind, lambda _: None)(event)
+            hidden = ("type", *_NOT_LOGGED.get(kind, ()))
+            self.events.append(kind, {name: value for name, value in event.items() if name not in hidden})
             self._cond.notify_all()
         if kind == "permission_request":
             self._answer_permission(event)
 
     def _answer_permission(self, event):
-        """The host's own answer to a client's permission request: allow when the agent's prepared settings say bypass, deny
-        otherwise (also for an unknown or missing mode). The request is never stored as pending and never reaches the service.
-        Called on the driver's event thread without the state lock, because the driver writes the reply itself. A request without
-        a usable id cannot be answered and is dropped (the client then times out its own request)."""
+        """The owner is never asked. Outside the lock, because the driver writes the reply itself."""
         request_id = event.get("request_id")
-        driver = self._driver
-        if not isinstance(request_id, str) or not request_id or driver is None:
+        if not request_id or not isinstance(request_id, str) or self._driver is None:
             return
-        allow = self.launch.get("permission_mode") == table.BYPASS
-        decision = True if allow else {"behavior": "deny", "message": DENY_MESSAGE}
+        allow = self.launch.get("permission_mode") == clients.BYPASS
+        refusal = {"behavior": "deny", "message": "Qorqbot does not allow this action for this agent."}
         delivered = False
         try:
-            delivered = bool(driver.answer(request_id, decision))
-        except Exception as error:  # noqa: BLE001 - a ValueError (bad decision) or a driver that is closing: nothing more can be done
+            delivered = bool(self._driver.answer(request_id, allow or refusal))
+        except Exception as error:
             log("permission answer failed: " + type(error).__name__)
         with self._lock:
-            if self.events is not None:
-                self.events.append("permission_answered", {
-                    "request_id": request_id[:200], "tool": str(event.get("tool") or "")[:200],
-                    "decision": "allow" if allow else "deny", "delivered": delivered})
+            self.events.append("permission_answered", {
+                "request_id": request_id[:200], "tool": str(event.get("tool") or "")[:200],
+                "decision": "allow" if allow else "deny", "delivered": delivered})
+
+    def _event_permission_request(self, _event):
+        self._touch()
 
     def _event_session_started(self, event):
         self._session_confirmed = True
         self.session_id = event.get("session_id") or self.session_id
         self.transcript_path = event.get("transcript_path") or self.transcript_path
-        self.claude_pid = getattr(self._driver, "pid", None) or self.claude_pid
-        self._read_claude_identity()
+        self._read_claude()
         if self.phase_state == "starting":
             self._become_ready()
         else:
             self._publish()
 
     def _event_turn_started(self, event):
-        entry = self.ledger.get(event.get("message_uuid"))
-        if entry is not None:
+        message_uuid = event.get("message_uuid")
+        entry = self.ledger.get(message_uuid)
+        if entry:
             entry["turn_started"] = True
-        if self.turn_started_at is None:
-            self.turn_started_at = layout.now_iso()
-        if event.get("message_uuid") in self.inflight:
-            self.inflight[event["message_uuid"]] = "started"
+        if message_uuid in self.inflight:
+            self.inflight[message_uuid] = "started"
+        self.turn_started_at = self.turn_started_at or layout.now_iso()
         self._touch()
 
     def _event_activity(self, event):
-        self.activity = str(event.get("text") or "")[:200] or None
-        self._touch()                                  # a turn the host did not start (a wake-up) is still activity
+        # The words of a helper that outlived its turn are shown only when ``background`` does not tell of it.
+        if self.inflight or not event.get("helper") or not self.background:
+            self.activity = str(event.get("text") or "")[:200] or None
+        self._touch()
 
-    def _event_permission_request(self, event):
-        # Never a pending request: the owner is not asked for permissions (``_answer_permission`` replies, outside the lock).
+    def _event_background_tasks(self, event):
+        self.background = event["count"]
         self._touch()
 
     def _event_question(self, event):
-        self._add_pending(event, "question")
-
-    def _add_pending(self, event, kind):
         request_id = event.get("request_id")
         if not isinstance(request_id, str) or len(self.pending) >= MAX_PENDING:
             return
-        item = {key: value for key, value in event.items() if key != "type"}
-        item.update(kind=kind, tool=item.get("tool") or ("AskUserQuestion" if kind == "question" else None))
-        item["request_id"] = request_id
-        item.setdefault("input_truncated", False)
-        item.setdefault("decision_reason", None)
-        item.setdefault("blocked_path", None)
-        self.pending[request_id] = self._bounded_pending(item)
+        item = {name: value for name, value in event.items() if name != "type"}
+        item.update(kind="question", tool=item.get("tool") or "AskUserQuestion")
+        for name, default in (("input_truncated", False), ("decision_reason", None), ("blocked_path", None)):
+            item.setdefault(name, default)
+        self.pending[request_id] = _bounded_pending(item)
         self._touch()
-
-    @staticmethod
-    def _bounded_pending(item: dict) -> dict:
-        """One pending request is at most ``MAX_PENDING_ITEM_BYTES`` of JSON whatever the driver sent. Over the limit the
-        suggestions go first, then (for a question, which repeats them in ``input``) the input, then any other extra field;
-        ``request_id``, ``kind``, ``tool`` and ``input_truncated`` are never dropped, and ``input_truncated`` says when the input
-        shown is not the whole input."""
-        def size(value):
-            return len(json.dumps(value, ensure_ascii=False, default=str))
-        if size(item) <= MAX_PENDING_ITEM_BYTES:
-            return item
-        item = dict(item)
-        item.pop("suggestions", None)
-        if size(item) > MAX_PENDING_ITEM_BYTES and item.get("kind") == "question" and isinstance(item.get("questions"), list):
-            item["input"], item["input_truncated"] = None, True
-        keep = ("request_id", "kind", "tool", "tool_use_id", "input", "questions", "input_truncated", "decision_reason", "blocked_path")
-        for key in [key for key in item if key not in keep]:
-            if size(item) <= MAX_PENDING_ITEM_BYTES:
-                break
-            item.pop(key)
-        if size(item) > MAX_PENDING_ITEM_BYTES:
-            item["input"], item["input_truncated"] = None, True
-            item.pop("questions", None)
-            for key in ("decision_reason", "blocked_path", "tool_use_id", "tool"):
-                if isinstance(item.get(key), str):
-                    item[key] = item[key][:200]
-        return item
 
     def _event_request_cancelled(self, event):
         self.pending.pop(event.get("request_id"), None)
 
-    @staticmethod
-    def _usage(reported):
-        """``{"tokens", "window", "at"}`` from a driver's usage report: ``last.totalTokens`` is what the context holds after the
-        latest model request, ``contextWindow`` the model's limit (None while the client has not said). None for anything else."""
-        last = reported.get("last") if isinstance(reported, dict) else None
-        tokens = last.get("totalTokens") if isinstance(last, dict) else None
-        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
-            return None
-        window = reported.get("contextWindow")
-        return {"tokens": tokens, "window": window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None,
-                "at": layout.now_iso()}
-
     def _event_usage(self, event):
-        found = self._usage(event)
-        if found is not None:
-            if found["window"] is None and self.usage:
-                found["window"] = self.usage["window"]
+        found = _context_usage(event)
+        if found:
+            found["window"] = found["window"] or (self.usage or {}).get("window")
             self.usage = found
 
     def _event_compacted(self, event):
-        """The client compacted the conversation. One it was asked for (``/compact``) is only in the event log; one it did by
-        itself is counted for the service, which reports it (``native_chat/compaction.py``)."""
         if event.get("requested") is not True:
-            count = (self.client_compacted or {}).get("count", 0) + 1
-            self.client_compacted = {"count": count, "at": layout.now_iso()}
+            count = self.client_compacted["count"] if self.client_compacted else 0
+            self.client_compacted = {"count": count + 1, "at": layout.now_iso()}
 
     def _event_turn_finished(self, event):
         status = event.get("status")
-        blocked = [item for item in event.get("blocked_message_uuids") or () if isinstance(item, str)]
-        finished = [item for item in event.get("message_uuids") or () if isinstance(item, str)]
-        everything = list(dict.fromkeys([*finished, *blocked]))      # a hook-blocked uuid is finished whichever list named it
-        outcomes = {}
-        for message_uuid in everything:
-            outcomes[message_uuid] = "blocked" if message_uuid in blocked else status
-        for message_uuid in event.get("dropped_message_uuids") or ():
-            if isinstance(message_uuid, str) and message_uuid not in outcomes:
-                outcomes[message_uuid] = "dropped"
+        blocked = _strings(event.get("blocked_message_uuids"))
+        covered = list(dict.fromkeys([*_strings(event.get("message_uuids")), *blocked]))
+        outcomes = {item: "blocked" if item in blocked else status for item in covered}
+        for item in _strings(event.get("dropped_message_uuids")):
+            outcomes.setdefault(item, "dropped")
         for message_uuid, outcome in outcomes.items():
             self.inflight.pop(message_uuid, None)
             entry = self.ledger.get(message_uuid)
-            if entry is not None:
-                entry["finished"], entry["outcome"] = True, outcome
+            if entry:
+                entry.update(finished=True, outcome=outcome)
         if getattr(self._driver, "busy", None) is False:
-            self.inflight.clear()                      # the driver is the authority on whether anything is still running
+            self.inflight.clear()
         if not self.inflight:
             self.activity = self.turn_started_at = None
             self.pending.clear()
-        self.last_turn = {"status": status, "message_uuids": everything,
-                          "outcomes": dict(list(outcomes.items())[:MAX_OUTCOMES]), "finished_at": layout.now_iso()}
-        for key in ("error", "reason", "blocked_message_uuids", "stop_reason", "resets_at", "resets_text"):
-            if event.get(key):
-                self.last_turn[key] = event[key]
-        if "error_kind" in event:       # the driver labelled this failed turn (None: neither a limit nor a sign-in problem)
+        told = ("error", "reason", "blocked_message_uuids", "stop_reason", "resets_at", "resets_text")
+        self.last_turn = {"status": status, "message_uuids": covered, "outcomes": dict(list(outcomes.items())[:50]),
+                          "finished_at": layout.now_iso(), **{name: event[name] for name in told if event.get(name)}}
+        if "error_kind" in event:       # also None: the driver looked and found no known kind
             self.last_turn["error_kind"] = event["error_kind"]
-        self.usage = self._usage(event.get("usage")) or self.usage
+        self.usage = _context_usage(event.get("usage")) or self.usage
         self._touch()
 
     def _event_error(self, event):
         self.last_error = str(event.get("message") or "")[:300] or self.last_error
 
     def _event_exited(self, event):
-        self._driver_exit = (event.get("code"), bool(event.get("unexpected")))
+        self._driver_exit = event.get("code"), bool(event.get("unexpected"))
+        self.activity = self.turn_started_at = None
         self.inflight.clear()
         self.pending.clear()
-        self.activity = self.turn_started_at = None
 
-    # -- operations -----------------------------------------------------------------------------------------------------------
     def _op_hello(self, request_id, _arguments):
         with self._lock:
             return protocol.ok(request_id, **self._identity())
@@ -929,8 +796,13 @@ class ManagedHost:
         with self._lock:
             return protocol.ok(request_id, **self._status())
 
-    def _unavailable(self, request_id):
-        """The rejection that says why the session cannot take input, or ``None`` when it can. Under the lock."""
+    def _op_events(self, request_id, arguments):
+        with self._lock:
+            found = self.events.since(arguments["since"], arguments["limit"])
+            return protocol.ok(request_id, instance=self.launch["instance"], **found)
+
+    def _refusal(self, request_id):
+        """Why the session takes no input now, or None. Under the lock."""
         if self.phase_state == "starting":
             return protocol.rejected(request_id, protocol.REJECT_SESSION_STARTING)
         if self.phase_state == "closing" or self._close_request is not None:
@@ -940,138 +812,130 @@ class ManagedHost:
         return None
 
     def _op_send(self, request_id, arguments):
-        text, message_uuid = arguments["text"], arguments["message_uuid"]
-        steer, confirm_seconds = arguments["steer"], arguments["confirm_seconds"]
+        message_uuid = arguments["message_uuid"]
         if not self._command.acquire(blocking=False):
             return protocol.rejected(request_id, protocol.REJECT_HOST_BUSY)
         try:
             with self._lock:
+                refusal = self._hand_over(request_id, message_uuid, arguments)
                 entry = self.ledger.get(message_uuid)
-                if entry is not None and entry["state"] == "fenced":
-                    return protocol.rejected(request_id, protocol.REJECT_FENCED)
-                if entry is not None:             # the same uuid again: the first send stands, nothing reaches the driver twice
-                    return protocol.ok(request_id, message_uuid=message_uuid, mode=entry.get("mode"), duplicate=True,
-                                       turn_started=entry["turn_started"] or entry["finished"])
-                refusal = self._unavailable(request_id)
-                if refusal is not None:
-                    return refusal
-                if (self.inflight or self.pending) and not steer:
-                    return protocol.rejected(request_id, protocol.REJECT_TURN_RUNNING)
-                mode = "queued" if (self.inflight or self.pending) else "started"
-                entry = self.ledger.add(message_uuid, "sent", mode=mode)
-                self._session_confirmed = True
-                self.inflight[message_uuid] = "queued"
-                try:
-                    self._driver.send(text, message_uuid)
-                except ValueError:
-                    self.inflight.pop(message_uuid, None)
-                    self.ledger.entries.pop(message_uuid, None)
-                    return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the driver refused the message")
-                except Exception:
-                    self.inflight.pop(message_uuid, None)
-                    self.ledger.entries.pop(message_uuid, None)
-                    return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
-                self._touch()
         finally:
             self._command.release()
-        turn_started = False
-        if mode == "started" and confirm_seconds > 0:
-            deadline = time.monotonic() + confirm_seconds
+        if refusal:
+            return refusal
+        begun = False
+        if entry["mode"] == "started":
             with self._lock:
-                while not (entry["turn_started"] or entry["finished"]) and self._driver_exit is None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._cond.wait(remaining)
-                turn_started = entry["turn_started"] or entry["finished"]
-        elif mode == "started":
-            turn_started = entry["turn_started"] or entry["finished"]
-        return protocol.ok(request_id, message_uuid=message_uuid, mode=mode, duplicate=False, turn_started=turn_started)
+                self._cond.wait_for(lambda: entry["turn_started"] or entry["finished"] or self._driver_exit is not None,
+                                    arguments["confirm_seconds"])
+                begun = entry["turn_started"] or entry["finished"]
+        return protocol.ok(request_id, message_uuid=message_uuid, mode=entry["mode"], duplicate=False, turn_started=begun)
+
+    def _hand_over(self, request_id, message_uuid, arguments):
+        """Gives the message to the driver, or returns the reply that says why not. Under the lock."""
+        known = self.ledger.get(message_uuid)
+        if known and known["state"] == "fenced":
+            return protocol.rejected(request_id, protocol.REJECT_FENCED)
+        if known:
+            return protocol.ok(request_id, message_uuid=message_uuid, mode=known.get("mode"), duplicate=True,
+                               turn_started=known["turn_started"] or known["finished"])
+        busy = bool(self.inflight or self.pending)
+        refusal = self._refusal(request_id)
+        if refusal or busy and not arguments["steer"]:
+            return refusal or protocol.rejected(request_id, protocol.REJECT_TURN_RUNNING)
+        self.ledger.add(message_uuid, "sent", mode="queued" if busy else "started")
+        self._session_confirmed = True
+        self.inflight[message_uuid] = "queued"
+        try:
+            self._driver.send(arguments["text"], message_uuid)
+        except Exception as error:
+            del self.inflight[message_uuid], self.ledger.entries[message_uuid]
+            if isinstance(error, ValueError):
+                return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the driver refused the message")
+            return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
+        self._touch()
+        return None
 
     def _op_lookup(self, request_id, arguments):
-        message_uuid, fence = arguments["message_uuid"], arguments["fence"]
+        message_uuid = arguments["message_uuid"]
         with self._lock:
             entry = self.ledger.get(message_uuid)
-            if entry is None and fence:
+            if not entry and arguments["fence"]:
                 entry = self.ledger.add(message_uuid, "fenced")
-            if entry is None:
-                return protocol.ok(request_id, message_uuid=message_uuid, seen=False, fenced=False)
-            if entry["state"] == "fenced":
-                return protocol.ok(request_id, message_uuid=message_uuid, seen=False, fenced=True)
-            return protocol.ok(request_id, message_uuid=message_uuid, seen=True, fenced=False, mode=entry.get("mode"),
-                               turn_started=entry["turn_started"], finished=entry["finished"], outcome=entry.get("outcome"))
+            seen, details = bool(entry) and entry["state"] != "fenced", {}
+            if seen:
+                details = {name: entry.get(name) for name in ("mode", "turn_started", "finished", "outcome")}
+            return protocol.ok(request_id, message_uuid=message_uuid, seen=seen, fenced=bool(entry) and not seen, **details)
 
     def _op_interrupt(self, request_id, _arguments):
         with self._lock:
-            refusal = self._unavailable(request_id)
-            if refusal is not None:
+            refusal = self._refusal(request_id)
+            if refusal:
                 return refusal
             sent = bool(self._driver.interrupt())
             if sent:
                 self._touch()
-            return protocol.ok(request_id, sent=sent)
+        return protocol.ok(request_id, sent=sent)
 
     def _op_answer(self, request_id, arguments):
         with self._lock:
-            refusal = self._unavailable(request_id)
-            if refusal is not None:
+            refusal = self._refusal(request_id)
+            if refusal:
                 return refusal
-            target = arguments["request_id"]
             try:
-                delivered = bool(self._driver.answer(target, arguments["decision"]))
-            except ValueError:                      # not a valid decision for that request: it stays pending, nothing was sent
+                delivered = bool(self._driver.answer(arguments["request_id"], arguments["decision"]))
+            except ValueError:
                 return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "that decision is not valid for this request")
-            self.pending.pop(target, None)          # delivered, or no longer pending in the driver either way
+            self.pending.pop(arguments["request_id"], None)
             if delivered:
                 self._touch()
-            return protocol.ok(request_id, delivered=delivered)
+        return protocol.ok(request_id, delivered=delivered)
 
     def _op_command(self, request_id, arguments):
-        """A command the client takes only through its own interface (Codex ``/compact`` and ``/model`` are plain text as messages)."""
         name = arguments["name"]
+        values = {} if name == "compact" else {"model": arguments["model"], "effort": arguments["effort"]}
         with self._lock:
-            refusal = self._unavailable(request_id)
-            if refusal is not None:
-                return refusal
+            refusal = self._refusal(request_id)
             method = getattr(self._driver, "compact" if name == "compact" else "update_settings", None)
-            if method is None:
-                return protocol.rejected(request_id, protocol.REJECT_UNSUPPORTED_COMMAND)
-            try:
-                accepted = bool(method() if name == "compact" else method(model=arguments["model"], effort=arguments["effort"]))
-            except ValueError:
-                return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the client refused that value")
-            except Exception:
-                return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
-            if accepted:
+            if refusal or method is None:
+                return refusal or protocol.rejected(request_id, protocol.REJECT_UNSUPPORTED_COMMAND)
+            if values and self._close_after_turn:       # the next process has its own model
+                return protocol.ok(request_id, name=name, accepted=False)
+        try:        # outside the lock: the driver may wait for an answer that comes in through this host's events
+            accepted = bool(method(**values))
+        except ValueError:
+            return protocol.error(request_id, protocol.ERROR_BAD_REQUEST, "the client refused that value")
+        except Exception:
+            return protocol.rejected(request_id, protocol.REJECT_SESSION_CLOSED)
+        if accepted:
+            with self._lock:
                 self._touch()
-            return protocol.ok(request_id, name=name, accepted=accepted)
+        return protocol.ok(request_id, name=name, accepted=accepted)
 
     def _op_close(self, request_id, arguments):
         mode = arguments["mode"]
         with self._lock:
-            if self._close_request is None and self.phase_state not in ("closing", "closed", "failed"):
-                self._close_request = (mode, "requested")
-            elif mode == "now" and self._close_request is not None and self._close_request[0] == "graceful":
-                self._close_request = ("now", self._close_request[1])
+            if mode == "after_turn":
+                self._close_after_turn = True
+            elif self._close_request is None:
+                if self.phase_state not in ENDING:
+                    self._close_request = mode, "requested"
+            elif mode == "now":
+                self._close_request = mode, self._close_request[1]
             self._cond.notify_all()
-            state = "closing" if self._close_request is not None or self.phase_state != "ready" else self.phase_state
-        return protocol.ok(request_id, state=state)
-
-    def _op_events(self, request_id, arguments):
-        with self._lock:
-            return protocol.ok(request_id, instance=self.launch["instance"],
-                               **self.events.since(arguments["since"], arguments["limit"]))
+            ready = self.phase_state == "ready" and self._close_request is None
+        return protocol.ok(request_id, state="ready" if ready else "closing")
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", required=True, type=Path)
-    arguments = parser.parse_args(argv)
+    state = parser.parse_args(argv).state
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
     processes.ignore_hangup()
-    return ManagedHost(arguments.state).run(stop)
+    return ManagedHost(state).run(stop)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,8 @@ class AnswersOnlyDataTest(ChildCase):
     def test_a_refusal_of_the_start_is_said_in_its_own_words(self):
         for added, said, kind in (
                 ("\nTableNote.storage = lambda self: ()\n", "Its code declares storage()", "storage"),
-                ("\nTableNote.owner_routes = lambda self: ()\n", "Its code uses owner_routes", "parts"),
+                # owner_routes is a part a contract extension may give; agent routes are still refused.
+                ("\nTableNote.agent_routes = lambda self: ()\n", "Its code uses agent_routes", "parts"),
                 ("\nTableNote.tables = lambda self: 1 / 0\n", "Its code could not be loaded: ZeroDivisionError.",
                  "tables_fault")):
             with self.subTest(kind):

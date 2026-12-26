@@ -117,6 +117,7 @@ class ServiceExitTest(unittest.TestCase):
 
         with mock.patch.object(service_main, "instance_paths_from_arguments", return_value=SimpleNamespace(runtime=None, database=None)), \
                 mock.patch.object(extension_install, "require_complete", side_effect=lambda paths: order.append("complete")), \
+                mock.patch.object(service_main, "carry_over_converted", side_effect=lambda paths, config: order.append("carry")), \
                 mock.patch.object(extension_change, "apply_pending", side_effect=lambda paths, selection: order.append("pending")), \
                 mock.patch.object(extensions, "installed_selection", side_effect=selection), \
                 mock.patch.object(assembly, "host_assembly"), mock.patch.object(assembly, "open_database"), \
@@ -134,9 +135,10 @@ class ServiceExitTest(unittest.TestCase):
         self.assertEqual(status, 0)
 
     def test_the_pending_change_comes_before_the_selection(self):
-        # An unfinished install of today's extensions is looked at first, before a pending change is applied.
+        # An unfinished install of today's extensions is looked at first; converted extensions are carried over next,
+        # and only then is a pending change applied.
         _, order = self.run_service(lambda: None)
-        self.assertEqual(order, ["complete", "pending", "selection"])
+        self.assertEqual(order, ["complete", "carry", "pending", "selection"])
 
 
 if __name__ == "__main__":

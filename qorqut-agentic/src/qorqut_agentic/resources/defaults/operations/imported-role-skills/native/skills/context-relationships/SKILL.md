@@ -53,7 +53,18 @@ existing grants.
 
 Exact source input enters through the existing authorized operations: upload, note,
 journal (the owner's `journal_upload_to_filer` action keeps that historical name) or
-accepted learning. Use `context_upload` for exact new evidence. For a concrete,
+accepted learning. Use `context_upload` for exact new evidence.
+
+A call or meeting transcript the owner shares, pasted, as a file or as a link, goes
+into Context whole: fetch a linked one first, then upload the complete transcript text
+with `context_upload` and `transcript: true`. Never upload a summary, excerpt or your
+own notes in its place, and a copy in your workspace does not count as filed. One
+transcript per upload; if one is over the size limit, upload it in consecutive parts
+whose titles say "part N of M". Your own notes on the call may go in a separate,
+untagged upload. If you cannot call `context_upload`, save the complete transcript and
+ask Ordubashy to upload that file's full text with `transcript: true` (a session asks in a `session_report`).
+
+For a concrete,
 source-backed correction use `context_instruct` with the exact text, the people involved
 and the rationale. Keep it focused and within the selected scope (a project, or Global);
 do not use it for hypotheses, tasks, approvals or broad extraction. These operations
@@ -110,14 +121,16 @@ retrying in a loop.
 
 ### A blocked input is the coordinator's, and the owner's when it stays blocked
 
-When an input fails for a reason that may pass (a model or network hiccup, an interrupted
-attempt), the queue retries it by itself, up to three times, a few minutes apart; nothing
-else is processed while such a retry is waiting. After that, or at once for a failure a
-retry cannot fix, the input is blocked and Ordubashy receives a required
-`context.input_blocked` notice, and owns it. Later inputs go on; only inputs for the same
-source (the same file, or the same Action) wait behind the blocked one until it is retried
-or discarded. A worker that finds `queue_blocked` reports it to Ordubashy and does not
-retry another scope's input.
+When an input fails for a reason that may pass (a usage limit, a model or network hiccup,
+an interrupted attempt), the queue retries it by itself: three times within about twenty
+minutes, while nothing else is processed, then every hour for a day while later inputs go
+on. Such an input shows `automatic_retry` with its next `due_at` in its error: leave it
+alone. If the day did not clear it, or at once for a failure a retry cannot fix, Ordubashy
+receives a required `context.input_blocked` notice, and owns it; the queue still tries a
+passing failure once a day. Only inputs for the same source (the same file, or the same
+Action; all daily action digests count as one source) wait behind the blocked one until it
+publishes or is discarded. A worker that finds `queue_blocked` reports it to Ordubashy and
+does not retry another scope's input.
 
 As Ordubashy, when the notice arrives or you find the queue blocked:
 
@@ -127,9 +140,10 @@ As Ordubashy, when the notice arrives or you find the queue blocked:
 3. If it published, nothing more is needed. If it is blocked again, or the error is one a
    retry cannot fix (the model command is not signed in or not installed, a refused
    edit, a missing source), stop retrying and raise it to the owner as a blocking Signoff.
+   Say the reason the error gives, for example a usage limit and when it resets.
    A sign-in or install error names the client Context filing uses (Claude Code or Codex):
    the owner signs it in, or picks the other client for Context filing, under
-   Settings > Model/Provider; say which, in those words.
+   Settings > Agents; say which, in those words.
 
 The blocking Signoff is one `signoffs_input_create` in the input's scope (`scope: global`
 for a Global input): request key `context-blocked-<input id>`, `response_policy:
@@ -139,7 +153,8 @@ this is resolved. Title it "Context is
 blocked". Its explanation says in plain words what was being filed, what went wrong and
 what you already tried, without internal IDs. Offer the choices that fit: `retry` (try
 again, after the owner has fixed what the error names), `discard` (drop this one input;
-say what will then be missing from Context) and `wait` (leave it while you look further).
+say what will then be missing from Context) and `wait` (leave it blocked: the queue keeps
+trying a passing failure once a day; for any other failure, say when you will look again).
 The same request key keeps one Signoff per blocked input; do not open another for a later
 attempt of the same input.
 
@@ -148,7 +163,7 @@ waiting. When the owner answers, do exactly that: a retry is `context_queue_retr
 discard is `context_queue_discard` under its own approval, only after the owner chose
 it, and if that tool is not offered to you say so and leave the input blocked. When the
 input publishes or is discarded before the owner answers, withdraw the Signoff with
-`signoffs_input_cancel`.
+`signoffs_input_cancel`; a `context.input_unblocked` notice says that it published later.
 
 Report success only with a confirmed published result: a published input, or a direct
 edit receipt with its event and commit, plus a readback of the changed objects. Keep the

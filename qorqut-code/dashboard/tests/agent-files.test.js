@@ -88,18 +88,22 @@ async function fixture() {
       return route.fulfill({json:{status:'ok', data:{path:selected, entries:entries.slice(offset, offset + 100), total:entries.length,
         project:selected.startsWith('projects/example') ? project : null, next_cursor:entries.length > offset + 100 ? 'next' : null}}});
     }
+    if (url.pathname === '/api/root/files/search') {
+      const text = url.searchParams.get('q').toLowerCase();
+      return route.fulfill({json:{status:'ok', data:{query:text, truncated:false, entries:Object.values(folders).flat().filter(entry => entry.name.toLowerCase().includes(text))}}});
+    }
     if (url.pathname === '/api/root/files/metadata') return route.fulfill({json:{status:'ok', data:{name:'notes.md', path:'projects/example/research/notes.md', size:200,
       modified_at:'2026-01-01T00:00:00Z', current:true, managed:null, binary:false, preview_kind:'markdown', urls:{view:'/files/view?path=projects/example/research/notes.md', download:'/api/root/files/download?path=projects/example/research/notes.md', copy:'/files/view?path=projects/example/research/notes.md'}}}});
     if (url.pathname === '/api/root/files/content') return route.fulfill({json:{status:'ok', data:{kind:'markdown', size:200, truncated:false,
       html:'<h1>Project notes</h1><p>Readable preview.</p><script>parent.alert(1)</script><img src=x onerror=parent.alert(1)><a href="javascript:alert(1)">unsafe</a>', text:'# Project notes\n\nReadable preview.'}}});
     if (url.pathname === '/') return route.fulfill({contentType:'text/html', body:`<!doctype html><html data-theme="dark"><head><meta charset="utf-8">
-      <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/css/search-field.css"><link rel="stylesheet" href="/css/tasks.css"><link rel="stylesheet" href="/css/agent-workspace.css"><link rel="stylesheet" href="/css/agent-files.css">
+      <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/css/shared.css"><link rel="stylesheet" href="/css/search-field.css"><link rel="stylesheet" href="/css/tasks.css"><link rel="stylesheet" href="/css/agent-workspace.css"><link rel="stylesheet" href="/css/agent-files.css">
       <style>.agpad{width:100%;height:100vh;min-height:0} .agfiles-host{height:100%}</style></head><body class="agent-workspace-app">
       <div class="agpad tasks"><div class="tbody" id="agpad-body"></div></div><script>
       window.T_VIEW_LABEL={};window.T_VIEW_ICON={};window.$=(s,r=document)=>r.querySelector(s);
       window.esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-      window.toast=()=>{};window.p={el:document.querySelector('.agpad'),workspaceRole:'ordubashy'};
-      </script><script src="/js/testing-mode.js"></script><script src="/js/agentpane.js"></script><script src="/js/search-field.js"></script><script src="/js/agent-files.js"></script><script>testingModeSetState(true);agentFilesMount(p);</script></body></html>`});
+      window.p={el:document.querySelector('.agpad'),workspaceRole:'ordubashy'};
+      </script><script src="/js/feedback.js"></script><script src="/js/testing-mode.js"></script><script src="/js/agentpane.js"></script><script src="/js/search-field.js"></script><script src="/js/agent-files.js"></script><script>testingModeSetState(true);agentFilesMount(p);</script></body></html>`});
     const relative = url.pathname === '/files/view' ? 'file-viewer.html' : url.pathname.slice(1);
     const target = path.join(dashboard, relative);
     if (target.startsWith(dashboard + path.sep) && fs.existsSync(target)) return route.fulfill({path:target});
@@ -110,7 +114,7 @@ async function fixture() {
   return {browser, page, errors, requests};
 }
 
-browserTest('tree expands real directory responses, paginates, filters and handles keyboard navigation', async () => {
+browserTest('tree expands real directory responses, paginates, searches the server and handles keyboard navigation', async () => {
   const h = await fixture();
   try {
     const {page} = h;
@@ -129,10 +133,15 @@ browserTest('tree expands real directory responses, paginates, filters and handl
     await page.locator('.agfiles-detail [data-select="projects/example/code/file-104.txt"]').waitFor();
     assert.equal(await page.locator('.agfiles-detail [data-more="projects/example/code"]').count(), 0);
     const search = page.getByRole('searchbox');
-    await search.fill('file-104');
-    assert.equal(await page.locator('.agfiles-tree [data-row]').count(), 0);
-    await search.fill('research');
+    // The search asks the server, so it finds what no opened folder has shown; a match names its folder.
+    await search.fill('notes.md');
+    await page.locator('.agfiles-tree [data-row="projects/example/research/notes.md"]').waitFor();
     assert.equal(await page.locator('.agfiles-tree [data-row]').count(), 1);
+    assert.equal(await page.locator('.agfiles-tree [data-row] small').innerText(), 'projects/example/research');
+    // System files stay out even if an answer held them.
+    await search.fill('claude');
+    await page.locator('.agfiles-tree .agfiles-status').filter({hasText:'No file or folder matches.'}).waitFor();
+    assert.ok(h.requests.filter(request => request.path.endsWith('/search')).every(request => request.query.endsWith('hidden=0')));
     await search.fill('');
     const project = page.locator('[data-row="projects/example"]');
     await project.focus(); await page.keyboard.press('ArrowLeft');

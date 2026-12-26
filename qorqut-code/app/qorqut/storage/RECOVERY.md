@@ -82,7 +82,7 @@ bootstrap files and scoped credentials, owned project folders and shared
 authored context. Root and registered project `.qorqut/legacy/` retirement archives
 are included completely as private historical bytes, including nested private
 files; they are never traversed by exports or Git versioning. Project `code`
-siblings, Git internals, generated exports and
+siblings, a project's own `.git`, generated exports and
 cache/dependency directories are not captured. Private full backups include the
 operational DB's exact signoff plans, job results, and file-apply receipts; the
 prepared file bytes needed for recovery already live in those durable records.
@@ -99,10 +99,21 @@ self-contained capture (`qorqut_context.recovery`; see `CORE_CONTRACTS.md`, "Rec
 restore"): the published graph, source and event history with the full Git object closure, the pending draft
 and its input, execution attempts and usage receipts. The location is `paths.context` / `paths.context_runtime`
 and `generation.json` records the capture's manifest digest, identities and cutoffs under `context`
-(generation `schema_version` 2). The Context checkout is not walked as authored files, wherever the instance
+(generation `schema_version` 2 and later). The Context checkout is not walked as authored files, wherever the instance
 places it. The queue driver's empty advisory lock file in the runtime is held while it exists and is not
 captured. Any other file the capture cannot classify fails it; nothing is silently dropped. The former ContextBase
 `contextbase.sqlite3` and `costs.sqlite3` captures no longer exist.
+
+### The rest of the installation
+
+Since generation `schema_version` 3, `installation/` holds everything else that a start needs or that cannot be made
+again: the agents' instructions with their history and state, the settings in `config/`, the history of changes, the
+extensions, the work of expert agents, the Context questions, the Overseer archive, the dashboard preferences and the
+WhatsApp chat privacy choices. `installation_parts.py` has one table of every stored place: what is saved, what is left
+out on purpose and why. `generation.json` names the saved parts (`contents`), the parts left out (`left_out`), places that
+the table does not know (`not_recognised`) and files that could not be read (`not_saved`). A missing part without which a
+start fails rejects the generation. A generation of an older `schema_version` has none of this; it can be checked and
+rehearsed, and cannot bring a lost installation back by itself.
 
 Backup directories are mode 0700 and archives/databases are mode 0600. They contain
 secrets and must stay private; they are never Git inputs.
@@ -118,9 +129,17 @@ parity rehearsal, not a relocation feature. The Context pair is restored last, a
 the rehearsal root (its two ownership markers name those paths; events and provenance are unchanged), and
 `.runtime/restore-incomplete.json` marks the root incomplete until the restored pair passes the library's
 ownership, format and event-integrity checks. A partial restore stays incomplete and unusable, keeps the
-library's phase journal beside the repository and resumes only for the same capture and targets. No services,
-jobs, model calls, queue replays or approvals are started. Activation
-belongs to the reviewed recovery runbook at the original registered root.
+library's phase journal beside the repository and resumes only for the same capture and targets. Only the unchanged
+marker that restore wrote is cleared; with any other entry at its name the restore fails as `restore_incomplete` and
+keeps that entry. To clear it, restore first moves it to `restore-incomplete.json.held-<random>` in the same folder and
+checks it again. A held file that remains means the restore stopped or could not move the entry back: treat that
+root as incomplete and inspect the file, which may be another writer's. No services,
+jobs, model calls, queue replays or approvals are started.
+
+To bring a lost installation back at its own path, use the restore command: `./qorqbot restore`, or
+`python -m qorqut.storage.restore` from a source installation. It rebuilds the operations folder the same way, places the
+other parts, checks them as a start does, turns the agents off, and leaves the gate closed for `./qorqbot reopen`. The
+owner's steps are in [Backup and restore](../../../docs/BACKUP-AND-RESTORE.md).
 
 ## Exports And History
 
@@ -181,8 +200,8 @@ remain durable with their reason visible and ordinary parent inbox handling
 usable.
 Rollback pauses dispatch, revokes active worker bindings and reconciles
 uncertain action receipts while retaining assignments and unhandled events.
-Do not downgrade the schema or delete this history as a shortcut; use the
-reviewed backup/recovery runbook and a separately approved activation plan.
+Do not downgrade the schema or delete this history as a shortcut; restore a backup
+that was made before, with the release that made it.
 
 Enabled Git versioning requires the root's existing repository; it never runs
 `git init`. History lives only on `refs/heads/qorqut-history`, seeded once from

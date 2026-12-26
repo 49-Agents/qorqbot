@@ -44,10 +44,12 @@ class WorkingMemoryRemovedTests(unittest.TestCase):
         with mock.patch('qorqut.domains.startup_inventory.StartupInventory') as inventory:
             inventory.return_value.page.return_value = {'attention': []}
             result = context.bootstrap(SimpleNamespace(), config)
+            with_material = context.bootstrap(SimpleNamespace(), config, include_material=True)
         self.assertTrue(result['rendered'])
         text = result['rendered'].lower()
         self.assertNotIn('memory', text)
         self.assertEqual(set(json.loads(result['rendered'].split('\n', 1)[1])), {'agent_id', 'project_id', 'startup_inventory', 'context_hash'})
+        self.assertEqual(with_material['material']['startup_inventory'], {'attention': []})
 
 
 if __name__ == '__main__':

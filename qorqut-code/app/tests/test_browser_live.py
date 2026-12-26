@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
-from qorqut.browser import agent_browsers, idle_tabs, live, setup, sign_in
+from qorqut.browser import agent_browsers, control, idle_tabs, live, setup, sign_in
 
 AGENT = "11111111-1111-4111-8111-111111111111"
 TAB = "C3016B049B49B2E2FBC864793BBCF652"
@@ -399,12 +399,12 @@ class BrowserTest(unittest.TestCase):
                   {"id": "7E29CAF178D33DB378FD303FE03F6A31", "type": "background_page", "url": "chrome-extension://x/"},
                   {"id": "../../json/close", "type": "page", "url": "https://x.example/"}, "junk",
                   {"id": "B61A88157A879FBF6E4EFFB3355F8F17", "type": "page"}]
-        with mock.patch.object(sign_in, "_get_json", return_value=listed):
+        with mock.patch.object(control, "devtools_json", return_value=listed):
             self.assertEqual(live.tabs(20400), [{"id": TAB, "title": "Inbox", "url": "https://mail.example/"},
                                                 {"id": "B61A88157A879FBF6E4EFFB3355F8F17", "title": "", "url": ""}])
 
     def test_a_browser_that_does_not_answer_is_not_ready(self):
-        with mock.patch.object(sign_in, "_get_json", side_effect=OSError("refused")), self.assertRaises(DomainError) as refused:
+        with mock.patch.object(control, "devtools_json", side_effect=OSError("refused")), self.assertRaises(DomainError) as refused:
             live.tabs(20400)
         self.assertEqual(refused.exception.code, "browser_not_ready")
 

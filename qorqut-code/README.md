@@ -23,7 +23,7 @@ Contracts that apply to the retained product are collected in [docs/v1.2](docs/v
 qorqut-code/
   app/                        host application (distribution qorqut-core)
     qorqut/                 host package and retained domain integrations (package resources included)
-    tests/  scripts/  tools/  templates/  plugins/  pyproject.toml  service-constraints.txt  package-sources.json
+    tests/  scripts/  tools/  templates/  plugins/  pyproject.toml  requirements.txt  package-sources.json
   tools/                      committed export, environment preparation and native distribution tools
   qorqut-operations/          Operations engine component
   qorqut-context/             shared Context engine component
@@ -58,10 +58,12 @@ The host composes the following retained capabilities. Each links to its contrac
   through `/api/root/notes`.
 - **Operations.** [Tasks and work groups](docs/v1.2/PARENT_TASKS_HOST.md) (a work group is a parent Task),
   [Global tasks](docs/GLOBAL-TASKS.md), [personal taskbox](docs/PERSONAL-TASKBOX.md), [task snoozing](docs/TASK-SNOOZING.md),
+  [workflow runs](docs/WORKFLOW-RUNS.md) (a saved workflow worked by an agent, in its conversation or a fresh one,
+  through the host's step runner),
   [completed Actions](docs/ACTIONS.md) (operational time is America/Puerto_Rico, labelled "San Juan time"),
-  [broadcasts](docs/BROADCASTS.md) and [shared reminders](docs/REMINDERS.md): one-off and recurring reminders for the owner,
-  Ordubashy and other registered agents through the `reminders_*` operations (the `owner_reminder` tool remains as an
-  owner-targeted alias).
+  [broadcasts](docs/BROADCASTS.md) and [shared reminders](docs/REMINDERS.md): one-off and recurring reminders for the owner
+  and registered agents, set by Ordubashy and the owner as message schedules (`schedules_message_set` with
+  `shape: "reminder"`) and snoozed or dismissed with `schedules_message_snooze` / `schedules_message_dismiss`.
 - **Authorization, Signoffs and routines.** Owner review of prepared plans, input requests and routines,
   [Signoff input notifications](docs/SIGNOFF-INPUT-NOTIFICATIONS.md),
   [Global review routing](docs/agent-platform/05-GLOBAL-SCOPE-AND-REVIEW.md) and
@@ -98,12 +100,13 @@ The host composes the following retained capabilities. Each links to its contrac
   [agent browser backend](docs/AGENT-BROWSER-BACKEND.md), [command recovery](docs/BROWSER-COMMAND-RECOVERY.md),
   and [owner-directed code sessions](docs/OWNER-DIRECTED-CODE-SESSIONS.md).
 - **Everyday integrations.** [Email ownership](docs/EMAIL-OWNERSHIP.md) (the core has no mailbox model; Email Management
-  is guidance and the optional Fastmail provider is a separate package); [Calendar](docs/CALENDAR.md) (Google Calendar, plus
-  Fastmail CalDAV through the optional extension;
+  is guidance and Fastmail mail is a built-in extension under the built-in email engine); [Calendar](docs/CALENDAR.md) (Google Calendar, plus
+  Fastmail CalDAV through the built-in Fastmail extension;
   the owner's personal event labels are private dashboard notes that never change a provider event);
-  [Telegram](docs/TELEGRAM-OWNER-BRIDGE.md) (optional, disabled by default, three topics: Ordubashy, Signoffs and
-  urgent); and WhatsApp ([signoffs](docs/v1.2/WHATSAPP_SIGNOFFS.md), [personal tools](app/tools/whatsapp-personal/README.md)).
-- **Optional extensions.** Paper (email outreach), content creation and the Fastmail provider are installed independently of the core;
+  [Telegram](docs/TELEGRAM-OWNER-BRIDGE.md) (built in and dormant until it is set up: one private chat then carries
+  Ordubashy, Signoffs and urgent notices, and an older installation keeps its three topics); and WhatsApp
+  ([signoffs](docs/v1.2/WHATSAPP_SIGNOFFS.md), [personal tools](app/tools/whatsapp-personal/README.md)).
+- **Optional extensions.** Paper (email outreach) is installed independently of the core;
   see [Repository ownership](docs/REPOSITORIES.md).
 
 ## Packaging and checks (`app/`)
@@ -132,33 +135,93 @@ The release worker and its installation contract are in the [release guide](docs
 ## Development
 
 Python 3.12 or later, with the ordinary component directories described above. Run host commands from `app/` and install from its own declarations and constraints
-(`app/pyproject.toml`, `app/service-constraints.txt`):
+(`app/pyproject.toml`, `app/requirements.txt`):
 
 ```sh
 cd app
 python3 -m venv .venv
 # First-party wheels come from a prepared output (docs/INSTALLATION.md): by file path, not from an index or Git URL.
 .venv/bin/python -m pip install --no-deps /absolute/prepared/wheels/qorqut_{operations,context,docs_versioning,agentic}-*.whl
-.venv/bin/python -m pip install -c service-constraints.txt -e '.[service,test]'
+.venv/bin/python -m pip install -r ../tools/requirements.txt
+.venv/bin/python -m pip install --no-deps -r requirements.txt
+.venv/bin/python -m pip install --no-build-isolation --no-deps -e '.[service]'
 ```
 
 Keep the code checkout and interpreter as explicit absolute paths; do not reuse a live interpreter.
 
 ### Running tests
 
-Current tests live in `app/tests` and `dashboard/tests`. With the current
-first-party packages and service dependencies installed in a development venv,
-run from the repository root:
+The test suites are `app/tests` (the default), `qorqut-system/tests`, `tools/tests`,
+`tools/distribution/tests`, `qorqut-context/tests`, `tools/ci/tests` and the dashboard's
+Node `--test` files. Create the test environment once; it builds a venv under
+`~/.cache/qorqut-tests` with this checkout's first-party packages and test dependencies,
+and the runner finds it by itself:
 
 ```sh
-python -I -B -m unittest discover -s qorqut-code/app/tests
-node --test --test-concurrency=2 qorqut-code/dashboard/tests/*.test.js
+python3 qorqut-code/tools/test_env.py create
 ```
 
-Backend tests also need `psutil` for mocked macOS process adapters on Linux.
-Browser-dependent Node checks report skips when their optional browser is absent.
-The migration, managed-witness and staging-preflight tests exercise upgrade
-boundaries. Startup does not implicitly migrate an old installation.
+Daily work runs only the test files affected by the diff against `origin/dev` (the
+branch's commits plus the working tree). `--list` prints that selection and the reason
+for each file without running anything:
+
+```sh
+python3 qorqut-code/tools/run_tests.py --changed
+python3 qorqut-code/tools/run_tests.py --changed --list
+```
+
+Run every suite once before merging:
+
+```sh
+python3 qorqut-code/tools/run_tests.py --suite all
+```
+
+Options:
+
+- `--suite app|system|tools|distribution|context|ci|email|telegram|dashboard|all` selects the suite (default: app).
+- `--jobs N` shards the suite's files over N worker processes (default `max(1, min(6, cpu_count - 2))`), scheduled slowest first from the timing cache.
+- `--changed [BASE]` runs only the test files affected by the diff against BASE (default `origin/dev`).
+- `--list` prints the selection and the reason for each file and runs nothing.
+- `-k PATTERN` filters the selected files.
+- `--serial` runs the whole suite in one process.
+- `--per-file` runs one process per file (isolation).
+- `--python PATH` chooses the interpreter; otherwise `$QORQUT_TEST_PYTHON`, the venv created above, or the current interpreter.
+- `--installed` runs the tests against the installed first-party packages, as CI does.
+- `--no-cache` runs the child processes with `-B` instead of the compile cache.
+
+The runner shards a suite's files over a few long-lived worker processes instead of one
+process per file, so per-process work (imports, catalog loading, schema builds) is paid
+once per worker and in-process caches stay warm. Children run
+`<python> -X pycache_prefix=~/.cache/qorqut-tests/pycache -m unittest ...` with
+`PYTHONPATH` set to this checkout's source directories and every other `PYTHON*`
+variable cleared. The compiled-bytecode cache under `~/.cache/qorqut-tests/pycache` is
+reused across runs; the prefix is passed with `-X` rather than `-B` (which writes no
+bytecode to reuse) or the `PYTHONPYCACHEPREFIX` variable (which `-I` ignores together
+with every other `PYTHON*` variable).
+
+Three test-side caches can be switched off to compare behaviour with a cold path:
+`QORQUT_TEST_NO_TEMPLATE=1` (seeded-instance template), `QORQUT_TEST_NO_DB_TEMPLATE=1`
+(database template) and `QORQUT_DISABLE_LOAD_CACHE=1` (catalog/schema caches).
+
+Every run writes its logs to `~/.cache/qorqut-tests/runs/<UTC timestamp>/`, prints a
+summary and exits non-zero on any failure. The per-file times used for scheduling are
+kept in `~/.cache/qorqut-tests/times.json`.
+
+On a machine you share with other work, start long runs with `nice -n 10` and keep `--jobs`
+small.
+
+How long a full run of the app suite takes depends on the machine. As one process, the caches above (`--serial`)
+save about half the time; four workers (`--jobs 4`) bring what is left down to about a third. Tests known to fail on `dev` are listed in
+[Known failing app tests](docs/KNOWN-TEST-FAILURES.md); a failure not on that list is new.
+
+Dashboard Node checks are part of the same runner:
+`python3 qorqut-code/tools/run_tests.py --suite dashboard`; browser-dependent checks
+report skips when their optional browser is absent. With `--require-browser` the run fails
+when Playwright's Chromium or a command-line Chrome is missing, or when a case was skipped
+for lack of one. Backend tests also need `psutil`
+for mocked macOS process adapters on Linux. The migration, managed-witness and
+staging-preflight tests exercise upgrade boundaries. Startup does not implicitly
+migrate an old installation.
 
 [CI and release preparation](docs/CI-AND-RELEASES.md) describes the automatic
 change selection. The [download runbook](docs/distribution/RELEASE-RUNBOOK.md)

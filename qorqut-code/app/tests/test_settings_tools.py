@@ -1,34 +1,20 @@
 """The owner's Settings page as tools: the coordinator reads and changes it through the functions behind the owner's routes."""
-from dataclasses import replace
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 from qorqut.composition.policy import resolve_operation_policy
 from qorqut.dashboard_preferences import display, testing_mode
-from qorqut.domains.settings_tools import SETTINGS, SHAPES, SettingsTools, check_value
+from qorqut import connectors
+from qorqut.domains.settings_tools import KEY_FROM_SETTINGS, SETTINGS, SHAPES, SettingsTools, check_value
 from qorqut.service.changes import GLOBAL_ONLY_KINDS, _coarse_kinds_for_operation
 
 from private_thread_runtime import build_runtime, invoke
-
-
-class Keyed:
-    """A keyed extension as ``qorqut_openrouter`` declares one."""
-    def __init__(self, identity):
-        self.id, self.saved, self.refuse = identity, None, False
-
-    def status(self):
-        return "connected" if self.saved else "not_set_up"
-
-    def change_key(self, change):
-        if change["key"] is not None and self.refuse:
-            raise DomainError("openrouter_key_refused", "OpenRouter did not accept this key")
-        self.saved = change["key"]
-        return {"status": self.status()}
 
 
 class Switch:
@@ -50,8 +36,7 @@ class SettingsToolsTests(unittest.TestCase):
         self.runtime = runtime = build_runtime(Path(directory.name))
         self.addCleanup(runtime.database.close)
         runtime.registry = runtime.application.registry
-        self.openrouter = Keyed("openrouter")
-        runtime.selection = SimpleNamespace(extensions=(self.openrouter,))
+        runtime.selection = SimpleNamespace(extensions=())
         runtime.runtime_switch = self.switch = Switch()
         self.environment = {"OPENROUTER_API_KEY": "sk-or-v1-" + "a" * 40}
         self.tools = SettingsTools(runtime, environment=self.environment.get).register()
@@ -70,12 +55,6 @@ class SettingsToolsTests(unittest.TestCase):
         for ctx in (self.runtime.worker, self.runtime.owner):
             self.assertEqual(self.refused(ctx, "settings_get", {}), "forbidden")
             self.assertEqual(self.refused(ctx, "settings_set", change), "forbidden")
-        delegated = replace(self.runtime.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.runtime.database.read() as uow:
-            with self.assertRaises(DomainError) as refusal:
-                self.tools.caller(delegated, uow)
-        self.assertEqual(refusal.exception.code, "forbidden")
         self.assertEqual(testing_mode(self.runtime.paths.runtime, self.owner), {"enabled": False})
 
     def test_among_agents_only_the_ordubashy_role_is_given_the_tools(self):
@@ -84,31 +63,18 @@ class SettingsToolsTests(unittest.TestCase):
             decide = lambda role, overrides=None: resolve_operation_policy(      # noqa: E731
                 name, {}, overrides or {}, registry, role_id=role, scope="global")
             self.assertEqual((decide("ordubashy").mode, decide("ordubashy", {name: "deny"}).mode), ("allow", "deny"))
-            for role in ("global-worker", "learning-applier", None):
+            for role in ("session", "learning-applier", None):
                 self.assertEqual((decide(role).mode, decide(role).provenance), ("deny", "owner_settings_ordubashy_only"), role)
                 self.assertEqual(decide(role, {name: "allow"}).mode, "deny", role)
 
-    def test_an_extension_is_connected_with_the_key_a_settings_variable_holds(self):
-        done = self.change("extension_key", {"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
-        self.assertEqual(done, {"setting": "extension_key", "result": {"status": "connected"}})
-        self.assertEqual(self.openrouter.saved, self.environment["OPENROUTER_API_KEY"])
-        # The key is in no argument and no result; a receipt replay returns the same answer without it.
-        self.assertNotIn("sk-or-", str(done))
-        self.assertEqual(self.change("extension_key", {"extension": "openrouter", "remove": True})["result"], {"status": "not_set_up"})
-        self.assertIsNone(self.openrouter.saved)
-
-    def test_a_missing_variable_a_refused_key_and_an_absent_extension_change_nothing(self):
+    def test_a_key_itself_and_an_extension_outside_the_allow_list_are_never_accepted(self):
         args = lambda value: {"setting": "extension_key", "value": value}   # noqa: E731
         lead = self.runtime.coordinator
-        self.assertEqual(self.refused(lead, "settings_set", args({"extension": "openrouter", "environment_key": "NO_SUCH"})), "not_found")
-        self.openrouter.refuse = True
-        self.assertEqual(self.refused(lead, "settings_set", args({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})),
-                         "openrouter_key_refused")
-        self.assertIsNone(self.openrouter.saved)
-        # treg is under the extension contract: its key is set up on its own card or with extensions_setup, not here.
-        self.assertEqual(self.refused(lead, "settings_set", args({"extension": "treg", "environment_key": "OPENROUTER_API_KEY"})),
-                         "validation_error")
+        # Only an extension of KEY_FROM_SETTINGS may take its key from Global Settings; whatsapp and treg are set up elsewhere.
+        self.assertEqual(KEY_FROM_SETTINGS, frozenset({"openrouter"}))
+        self.assertFalse(hasattr(connectors, "KEYED"))
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "whatsapp", "environment_key": "X"})), "validation_error")
+        self.assertEqual(self.refused(lead, "settings_set", args({"extension": "treg", "environment_key": "X"})), "validation_error")
         # A key itself is never an accepted value.
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "openrouter", "key": "sk-or-v1-abc"})), "validation_error")
 
@@ -186,6 +152,26 @@ class SettingsToolsTests(unittest.TestCase):
         self.assertEqual((read["about"]["version"], read["about"]["account"]), ("1.6.0", {"signed_in": True}))
         self.assertIn("environment_set", read["environment"])
 
+    def test_the_agent_rows_carry_the_default_that_applies_when_nothing_is_stored(self):
+        from contextlib import contextmanager
+        import json
+        from qorqut.managed_runtime import options
+
+        @contextmanager
+        def read():
+            yield SimpleNamespace()
+        roles = {"a1": "ordubashy", "a2": "session", "a3": "dev"}
+        self.runtime.native_chat = SimpleNamespace(
+            database=SimpleNamespace(read=read), managed=None,
+            _target=lambda uow, principal, agent: {"agent_id": agent, "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": roles[agent]}})})
+        options.write(self.runtime.paths, "a2", effort="low")
+        with patch.object(SettingsTools, "_roster", return_value=[("a1", "Ordubashy"), ("a2", "Worker"), ("a3", "Dev")]), \
+                patch("qorqut.managed_runtime.options.clients_ready", return_value={"claude": {"ready": True}, "codex": {"ready": False}}), \
+                patch("qorqut.owner_settings.agent_clients_view", return_value={}):
+            rows = invoke(self.runtime, "settings_get", ctx=self.runtime.coordinator)["agents"]["agents"]
+        self.assertEqual([(row["name"], row["model"], row["effort"], row["default_model"], row["default_effort"]) for row in rows],
+                         [("Ordubashy", None, None, "opus", "medium"), ("Worker", None, "low", "sonnet", "high"), ("Dev", None, None, None, None)])
+
     def test_values_are_checked_before_anything_runs(self):
         self.assertEqual(set(SHAPES), set(SETTINGS))
         for setting, value in (("testing_mode", {"enabled": "yes"}), ("testing_mode", {}), ("appearance", {}),
@@ -216,6 +202,127 @@ class SettingsToolsTests(unittest.TestCase):
         self.assertEqual(_coarse_kinds_for_operation("settings_set"), {"owner_settings"})
         self.assertIn("owner_settings", GLOBAL_ONLY_KINDS)
         self.assertEqual(_coarse_kinds_for_operation("settings_get"), set())
+
+
+class ContractSetups:
+    """``ExtensionSetups`` as the tool sees it: what it is given, and the answer it is told to give."""
+
+    def __init__(self):
+        self.accepted, self.disconnected = [], []
+        self.answer = SimpleNamespace(status="ready", note=None)
+        self.refuse = None
+
+    def accept(self, ext_id, values, *, keep_ready=False):
+        assert keep_ready is True       # a key from Global Settings leaves a ready extension as it was when it is refused
+        self.accepted.append((ext_id, dict(values)))
+        if self.refuse is not None:
+            raise self.refuse
+        return self.answer
+
+    def disconnect(self, ext_id):
+        self.disconnected.append(ext_id)
+        return SimpleNamespace(status="not_set_up", note=None)
+
+
+class ContractRegistry:
+    """The loaded extensions of the registry: id -> the set-up kind and fields of its manifest."""
+
+    def __init__(self, **extensions):
+        self.extensions = extensions
+        self.loaded = frozenset(extensions)
+
+    def get(self, ext_id):
+        kind, fields = self.extensions[ext_id]
+        return SimpleNamespace(id=ext_id, manifest=SimpleNamespace(
+            setup_kind=kind, setup_fields=tuple(SimpleNamespace(id=name, label=name, secret=secret) for name, secret in fields)))
+
+
+class ContractKeyTests(unittest.TestCase):
+    """``extension_key`` for an extension that follows the extension contract: the value of the Global Settings variable
+    goes to ``ExtensionSetups.accept`` under the one secret field of its manifest."""
+
+    KEY = "sk-or-v1-" + "b" * 40
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.addCleanup(runtime.database.close)
+        runtime.registry = runtime.application.registry
+        runtime.selection = SimpleNamespace(extensions=())
+        self.setups = runtime.extension_setups = ContractSetups()
+        self.install(openrouter=("key", [("key", True)]), treg=("key", [("key", True)]))
+        self.tools = SettingsTools(runtime, environment={"OPENROUTER_API_KEY": self.KEY}.get).register()
+
+    def install(self, **extensions):
+        self.runtime.extension_registry = ContractRegistry(**extensions)
+
+    def change(self, value):
+        return invoke(self.runtime, "settings_set", {"setting": "extension_key", "value": value}, ctx=self.runtime.coordinator)
+
+    def refused(self, value):
+        result = self.runtime.application.invoke(
+            self.runtime.coordinator, "settings_set", {"scope": "global", "setting": "extension_key", "value": value},
+            InvocationOptions(idempotency_key=new_id()))
+        self.assertNotEqual(result.status, "ok")
+        return plain(result.error)
+
+    def test_the_value_of_the_variable_goes_to_accept_under_the_field_of_the_manifest(self):
+        done = self.change({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual(done, {"setting": "extension_key", "result": {"status": "ready"}})
+        self.assertEqual(self.setups.accepted, [("openrouter", {"key": self.KEY})])
+        self.assertNotIn(self.KEY, str(done))
+
+    def test_the_one_secret_field_may_have_any_id(self):
+        self.install(openrouter=("key", [("api_key", True)]))
+        self.change({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual(self.setups.accepted, [("openrouter", {"api_key": self.KEY})])
+
+    def test_a_key_that_is_refused_raises_the_note_and_a_ready_extension_keeps_its_key(self):
+        # Not ready before: the handler answers needs_attention with the check's note.
+        self.setups.answer = SimpleNamespace(status="needs_attention", note="OpenRouter did not accept this key.")
+        refused = self.refused({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual((refused["code"], refused["message"]), ("extension_key_refused", "OpenRouter did not accept this key."))
+        # Ready before: ``accept`` itself refuses and nothing is changed.
+        self.setups.refuse = DomainError("extension_key_refused", "OpenRouter did not accept this key.")
+        refused = self.refused({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual((refused["code"], refused["message"]), ("extension_key_refused", "OpenRouter did not accept this key."))
+        self.assertNotIn(self.KEY, str(refused))
+
+    def test_a_missing_variable_changes_nothing(self):
+        refused = self.refused({"extension": "openrouter", "environment_key": "NO_SUCH"})
+        self.assertEqual(refused["code"], "not_found")
+        self.assertEqual(self.setups.accepted, [])
+
+    def test_remove_disconnects_the_extension(self):
+        self.assertEqual(self.change({"extension": "openrouter", "remove": True})["result"], {"status": "not_set_up"})
+        self.assertEqual((self.setups.disconnected, self.setups.accepted), (["openrouter"], []))
+
+    def test_the_allow_list_is_not_widened_by_the_contract(self):
+        refused = self.refused({"extension": "treg", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual(refused["code"], "validation_error")
+        self.assertEqual(self.setups.accepted, [])
+
+    def test_only_a_key_set_up_with_exactly_one_secret_field_takes_the_value(self):
+        for kind, fields in (("none", []), ("pairing", []), ("sign-in", []), ("key", [("key", False)]),
+                             ("key", [("key", True), ("token", True)]), ("key", [("key", True), ("site", False)])):
+            with self.subTest(kind=kind, fields=fields):
+                self.install(openrouter=(kind, fields))
+                refused = self.refused({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+                self.assertEqual(refused["code"], "operation_unavailable")
+        self.assertEqual(self.setups.accepted, [])
+
+    def test_an_object_with_change_key_is_not_used_any_more_and_an_extension_that_is_not_loaded_is_not_part_of_the_installation(self):
+        legacy = SimpleNamespace(id="openrouter", saved=None, change_key=lambda change: self.fail("the object's change_key is gone"))
+        self.runtime.selection = SimpleNamespace(extensions=(legacy,))
+        self.runtime.extension_registry = None
+        refused = self.refused({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})
+        self.assertEqual(refused["code"], "operation_unavailable")
+        self.assertEqual(self.refused({"extension": "openrouter", "remove": True})["code"], "operation_unavailable")
+        self.install()                                # nothing loaded under the contract
+        self.assertEqual(self.refused({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})["code"],
+                         "operation_unavailable")
+        self.assertEqual(self.setups.accepted, [])
 
 
 class DisplayPreferenceTests(unittest.TestCase):

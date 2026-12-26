@@ -1,75 +1,49 @@
-"""Project settings: ``project_config_get``, ``project_config_update`` and ``project_config_patch`` over the project's
-configuration row (``projects.config_json``).
+"""The configuration of a project. ``host`` knows the sections and rules of its own:
 
-The generic part is the engine's: reading the row with its revision, the replacement and the recursive patch
-(``merge_settings``), the revision check, the project name, alias and registered-identity validation, the
-registration of the three operations and the plan that records the change. A project's configuration also holds host state
-(owner and workspace paths, engineering and owner-session sections) with host authority rules; those
-come in through the required ``SettingsHost``, each method called at one fixed point of the flow below. Nothing is discovered
-by attribute or module and the host cannot replace the revision check or the generic validation."""
+* ``require_patch_authority(ctx, uow)`` refuses a caller who may not patch;
+* ``prepare(ctx, value, before_config, args, operation, uow)`` checks the new configuration ``value`` and may change it in place;
+* ``validate_targets(ctx, plan, uow)`` checks a plan again in the transaction that applies it."""
 
 from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
-from collections.abc import Mapping
-from typing import Any, Protocol
-
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, schema, utc_clock
-from qorqut_operations.contracts import ChangeSet, DomainError, InvocationContext, plain
+from qorqut_operations.contracts import plain
+from qorqut_operations.errors import require
 from qorqut_operations.documents.operations import DocumentSources
-from qorqut_operations.projects.settings import merge_settings
+from .settings import merge_settings
 
+EXPOSURE = frozenset({"mcp", "dashboard", "worker"})
 MUTATIONS = {
-    "project_config_update": ({"config": {"type": "object"}}, ("config",)),
-    "project_config_patch": ({"changes": {"type": "object", "minProperties": 1}}, ("changes",)),
+    "project_config_update": ({"config": {"type": "object"}}, ("config",),
+                              "settings-operations-replace-editable-settings-in-the-selected-project"),
+    "project_config_patch": ({"changes": {"type": "object", "minProperties": 1}}, ("changes",),
+                             "settings-operations-patch-editable-settings-in-the-selected-project"),
 }
-DESCRIPTIONS = {
-    "project_config_patch": instruction_text('settings-operations-patch-editable-settings-in-the-selected-project'),
-    "project_config_update": instruction_text('settings-operations-replace-editable-settings-in-the-selected-project'),
-}
-OPERATIONS = ("project_config_get", *MUTATIONS)
-# The registered identity and paths a settings change may not edit.
 PROTECTED_KEYS = ("id", "slug", "workspace", "owner_principal_id")
 
 
-class SettingsHost(Protocol):
-    """The host's knowledge of the settings sections it owns, each consulted at one fixed point.
-
-    ``require_patch_authority(ctx, uow)`` refuses (``DomainError``) a
-    patch the caller may not make; it runs after the revision check and before the merge, for a patch only (an update is a
-    replacement). ``prepare(ctx, value, before_config, args, operation, uow)`` applies the host's protection and
-    normalization rules to the proposed configuration ``value`` *in place*, before the generic validation and the plan.
-    ``validate_targets(ctx, plan, uow)`` is the whole of the host's check inside the writing transaction that applies the
-    plan: fresh authority, protected sections against the row as it is now and the host sections' applied-state rules."""
-
-    def require_patch_authority(self, ctx: InvocationContext, uow) -> None: ...
-
-    def prepare(self, ctx: InvocationContext, value: dict[str, Any], before_config: Mapping[str, Any],
-                args: Mapping[str, Any], operation: str, uow) -> None: ...
-
-    def validate_targets(self, ctx: InvocationContext, plan: ChangeSet, uow) -> None: ...
+def _valid_aliases(aliases):
+    return isinstance(aliases, list) and len(aliases) <= 20 and all(
+        isinstance(alias, str) and alias.strip() and len(alias) <= 60 for alias in aliases)
 
 
 class ProjectConfigOperations:
-    """``host`` is the required ``SettingsHost``."""
-
     def __init__(self, *, host, clock=utc_clock):
         if host is None:
             raise ValueError("Project settings need the settings host")
         self.host, self.clock = host, clock
 
     def register(self, registry):
-        registry.register(OperationDescriptor("project_config_get", schema({}), effect_kind="read", supports_signoff=False,
-            scope_kinds={"project"}, exposure=frozenset({"mcp", "dashboard", "worker"}),
-            read=lambda ctx, args, options, uow: self.read(ctx, args, uow)))
-        for name, (properties, required) in MUTATIONS.items():
-            registry.register(DocumentSources.mutation_descriptor(name, properties, required,
-                prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
-                apply=self.apply, validate_targets=self.validate_targets, description=DESCRIPTIONS[name],
-                scope_kinds={"project"}, resolve_namespace=None, global_capability=None,
-                exposure={"mcp", "dashboard", "worker"}))
+        registry.register(OperationDescriptor("project_config_get", schema(), effect_kind="read", supports_signoff=False, exposure=EXPOSURE,
+                                              read=lambda ctx, args, options, uow: self.read(ctx, args, uow)))
+        for name, (properties, required, description) in MUTATIONS.items():
+            registry.register(DocumentSources.mutation_descriptor(
+                name, properties, required, prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
+                apply=self.apply, validate_targets=self.validate_targets, description=instruction_text(description),
+                scope_kinds={"project"}, resolve_namespace=None, global_capability=None, exposure=EXPOSURE))
         return self
 
     def read(self, ctx, args, uow):
@@ -77,27 +51,21 @@ class ProjectConfigOperations:
         return {"config": row["config_json"], "revision": row["revision"]}
 
     def prepare(self, operation, ctx, args, options, uow):
-        builder = PlanBuilder(ctx, operation, args, operation.replace("_", " ").title(), clock=self.clock,
-                              namespace="project:" + ctx.project_id, affected_scope={"kind": "project", "project_id": ctx.project_id})
+        builder = PlanBuilder(ctx, operation, args, operation.replace("_", " ").title(), clock=self.clock)
         before = uow.repository("projects").get(ctx.project_id, required=True)
+        old = before["config_json"]
         require_revision(before, options.expected_revision)
         if operation == "project_config_patch":
             self.host.require_patch_authority(ctx, uow)
-            value = merge_settings(before["config_json"], plain(args["changes"]))
+            value = merge_settings(old, plain(args["changes"]))
         else:
             value = plain(args["config"])
-        self.host.prepare(ctx, value, before["config_json"], args, operation, uow)
+        self.host.prepare(ctx, value, old, args, operation, uow)
         name = value.get("name", before["name"])
-        if not isinstance(name, str) or not name.strip():
-            raise DomainError("validation_error", "Project name must be nonempty text")
-        aliases = value.get("aliases", [])
-        if (not isinstance(aliases, list) or len(aliases) > 20
-                or any(not isinstance(item, str) or not item.strip() or len(item) > 60 for item in aliases)):
-            raise DomainError("validation_error", "Project aliases must be a list of at most 20 names of 1-60 characters")
-        if any(key in value or key in before["config_json"] for key in PROTECTED_KEYS):
-            old = before["config_json"]
-            if any(value.get(key) != old.get(key) for key in PROTECTED_KEYS):
-                raise DomainError("validation_error", "Registered identity, owner, and paths are not editable project settings")
+        require(isinstance(name, str) and name.strip(), "Project name must be nonempty text")
+        require(_valid_aliases(value.get("aliases", [])), "Project aliases must be a list of at most 20 names of 1-60 characters")
+        require(not any(value.get(key) != old.get(key) for key in PROTECTED_KEYS),
+                "Registered identity, owner, and paths are not editable project settings")
         builder.record("projects", ctx.project_id, before, {"config_json": value, "name": name})
         return builder.build()
 

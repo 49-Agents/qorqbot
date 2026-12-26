@@ -1,116 +1,103 @@
-"""Owner-bound Outlook web sending; project reads stay in Fastmail.
-
-The operational tables contain identifiers and recovery state only. Full provider
-snapshots and MIME are appended to the independent encrypted history before use.
-"""
 import base64
 import fcntl
-import hashlib
 import json
 import re
 import subprocess
 import threading
-from datetime import datetime, timedelta, timezone
-from email.parser import BytesParser
-from email.policy import default
 from email.utils import getaddresses
 from pathlib import Path
 
-from .fastmail import Fastmail, ProviderError, internet_message_id
-from .models import MAX_MESSAGE_BYTES, Outgoing
-from .outlook_collection import OutlookCollection, timestamp
-from .store import now
+from ._message_shape import internet_message_id
+from .fastmail import Fastmail, ProviderError
+from .models import Outgoing, digest_of
+from .outlook_collection import PROVIDER, OutlookCollection, mime_bytes, parse, sole_message_id, timestamp, update
+from .store import day_before, find, insert, now
+from .verification import recipients
 
-PROVIDER = "outlook-web"
+SENDS = "outlook_web_sends"
 
 
-def native_item(raw, *, after_cutover=False, is_sent=False):
+def native_item(raw, *, is_sent):
+    mime = raw.get("MimeContent", {})
     return {"id": raw.get("ItemId", {}).get("Id"),
-        "raw": {**raw, "MimeContent": {key: value for key, value in raw.get("MimeContent", {}).items() if key != "Value"}},
-        "mime_base64": raw.get("MimeContent", {}).get("Value"),
-        "is_sent": is_sent, "is_read": raw.get("IsRead") is True,
+        "raw": {**raw, "MimeContent": {key: value for key, value in mime.items() if key != "Value"}},
+        "mime_base64": mime.get("Value"), "is_sent": is_sent, "is_read": raw.get("IsRead") is True,
         "sent_at": raw.get("DateTimeSent"), "received_at": raw.get("DateTimeReceived"),
-        "created_at": raw.get("DateTimeCreated"), "changed_at": raw.get("LastModifiedTime"),
-        "after_cutover": after_cutover}
+        "created_at": raw.get("DateTimeCreated"), "changed_at": raw.get("LastModifiedTime"), "after_cutover": True}
 
 
 def decode_message(raw):
+    """(MIME bytes, parsed message)"""
     try:
-        content = base64.b64decode(raw["MimeContent"]["Value"], validate=True)
-        if not content or len(content) > MAX_MESSAGE_BYTES:
-            raise ValueError()
-        mail = BytesParser(policy=default).parsebytes(content)
+        content = mime_bytes(raw["MimeContent"]["Value"])
+        mail = parse(content)
         if mail.defects:
-            raise ValueError()
+            raise ValueError
     except (ValueError, TypeError, KeyError):
         raise ProviderError("outlook_complete_mime_unavailable") from None
     return content, mail
 
 
 def normalize(raw):
+    """(message, attachment bytes by id); an attachment's id is its place in the walk through the MIME parts."""
     _, mail = decode_message(raw)
-    def addresses(header):
-        return [{"emailAddress": {"address": addr.lower(), "name": name}}
-            for name, addr in getaddresses([str(value) for value in mail.get_all(header, [])])]
-    parts, attachments = {}, []
-    body = mail.get_body(preferencelist=("plain", "html"))
-    if (body is None or body.get_content_type() != "text/plain"
-            or any(part is not body and not part.is_multipart()
-                and part.get_content_disposition() != "attachment" and not part.get_filename()
-                for part in mail.walk())):
+    body, attachments, files = mail.get_body(preferencelist=("plain", "html")), [], {}
+    if body is None or body.get_content_type() != "text/plain":
         raise ProviderError("outlook_unapproved_body_part")
     for index, part in enumerate(mail.walk()):
-        if part.is_multipart() or part is body:
+        if part is body or part.is_multipart():
             continue
-        if part.get_content_disposition() == "attachment" or part.get_filename():
-            identity = str(index)
-            content = part.get_payload(decode=True) or b""
-            parts[identity] = content
-            attachments.append({"id": identity, "name": part.get_filename() or "attachment",
-                "contentType": part.get_content_type(), "size": len(content),
-                "isInline": part.get_content_disposition() == "inline"})
+        name, placed = part.get_filename(), part.get_content_disposition()
+        if placed != "attachment" and not name:
+            raise ProviderError("outlook_unapproved_body_part")
+        files[str(index)] = content = part.get_payload(decode=True) or b""
+        attachments.append({"id": str(index), "name": name or "attachment", "contentType": part.get_content_type(),
+            "size": len(content), "isInline": placed == "inline"})
     try:
-        body_value = body.get_content() if body is not None else ""
+        text = body.get_content()
     except (UnicodeError, LookupError):
         raise ProviderError("outlook_body_encoding_invalid") from None
-    if not isinstance(body_value, str):
-        raise ProviderError("outlook_body_invalid")
-    extract = lambda key: [value.strip("<>") for line in mail.get_all(key, [])
-        for value in re.findall(r"<[^<>\s]+>", str(line))]
-    identifiers = mail.get_all("Message-ID", [])
-    request_ids = mail.get_all("X-Qorqut-Request", [])
-    senders = addresses("From")
-    if len(senders) != 1 or len(identifiers) != 1 or len(request_ids) > 1:
+
+    def values(header):
+        return [str(value) for value in mail.get_all(header, [])]
+
+    def people(header):
+        return [{"emailAddress": {"address": email.lower(), "name": name}} for name, email in getaddresses(values(header))]
+
+    def ids(header):
+        return [identity for line in values(header) for identity in re.findall(r"<([^<>\s]+)>", line)]
+
+    senders, requests = people("From"), values("X-Qorqut-Request")
+    if len(senders) != 1 or len(values("Message-ID")) != 1 or len(requests) > 1:
         raise ProviderError("outlook_message_headers_invalid")
     result = {"id": raw.get("ItemId", {}).get("Id"), "conversationId": raw.get("ConversationId", {}).get("Id"),
-        "subject": str(mail.get("Subject", "")), "from": senders[0],
-        **{key: addresses(header) for key, header in (("toRecipients", "To"), ("ccRecipients", "Cc"),
-            ("bccRecipients", "Bcc"), ("replyTo", "Reply-To"))},
-        "body": {"contentType": "Text" if body is None or body.get_content_subtype() == "plain" else "HTML", "content": body_value},
-        "bodyTruncated": False, "requestId": str(request_ids[0]) if request_ids else None,
-        "isDraft": raw.get("IsDraft") is True, "isRead": raw.get("IsRead") is True,
-        "hasAttachments": bool(attachments), "attachments": attachments,
-        "internetMessageId": internet_message_id(str(identifiers[0])),
-        "references": extract("References"), "inReplyTo": extract("In-Reply-To"),
+        "subject": str(mail.get("Subject", "")), "from": senders[0], "toRecipients": people("To"),
+        "ccRecipients": people("Cc"), "bccRecipients": people("Bcc"), "replyTo": people("Reply-To"),
+        "body": {"contentType": "Text", "content": text}, "bodyTruncated": False,
+        "requestId": requests[0] if requests else None, "isDraft": raw.get("IsDraft") is True,
+        "isRead": raw.get("IsRead") is True, "hasAttachments": bool(attachments), "attachments": attachments,
+        "internetMessageId": sole_message_id(mail), "references": ids("References"), "inReplyTo": ids("In-Reply-To"),
         "receivedDateTime": raw.get("DateTimeReceived"), "sentDateTime": raw.get("DateTimeSent"),
         "webLink": raw.get("WebClientReadFormQueryString")}
-    if not result["id"] or not result["conversationId"] or not result["internetMessageId"]:
+    if not (result["id"] and result["conversationId"] and result["internetMessageId"]):
         raise ProviderError("outlook_message_identifiers_missing")
-    return result, parts
+    return result, files
 
 
 class OutlookWeb:
     def __init__(self, config, *, store, history, fastmail, bridge=None):
+        """bridge(command, args) stands in for the Node process."""
         if history is None:
             raise ValueError("Outlook requires private history")
         self.config, self.store, self.history, self.fastmail = config, store, history, fastmail
-        self._bridge_override, self._lock, self._cache = bridge, threading.RLock(), {}
+        self._bridge, self._lock = bridge or self._run_node, threading.RLock()
+        self._cache = {}  # request id: (raw item, normalized message, attachment bytes by id)
         self._status = {"available": False, "error": None, "last_checked": None}
         with store.connect() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS outlook_web_sends (
+            db.execute(f"""CREATE TABLE IF NOT EXISTS {SENDS} (
                 request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mailbox TEXT NOT NULL,
-                internet_message_id TEXT NOT NULL UNIQUE, draft_id TEXT, native_id TEXT,
-                copy_state TEXT NOT NULL, fastmail_id TEXT, fastmail_thread_id TEXT)""")
+                internet_message_id TEXT NOT NULL UNIQUE, draft_id TEXT, native_id TEXT, copy_state TEXT NOT NULL,
+                fastmail_id TEXT, fastmail_thread_id TEXT)""")
         self.collector = OutlookCollection(store, account_address=config.address, start_at=config.start_at,
             account_ref=config.account_ref, capture=lambda cursor: self._call("capture", cursor=cursor),
             retrieve=self._retrieve, archive=history, fastmail=fastmail, mailboxes=lambda: fastmail.settings.mailboxes)
@@ -118,51 +105,54 @@ class OutlookWeb:
     def close(self):
         self._cache.clear()
 
+    # Bridge
+
     def _call(self, command, **args):
         try:
             with self._lock:
-                if self._bridge_override:
-                    result = self._bridge_override(command, args)
-                else:
-                    # Serializes independent collector/HTTP processes using this ledger.
-                    lock_path = self.store.path.with_name(self.store.path.name + ".outlook.lock")
-                    with lock_path.open("a+b") as lock:
-                        lock_path.chmod(0o600)
-                        fcntl.flock(lock, fcntl.LOCK_EX)
-                        request = json.dumps({"config": self.config.model_dump(), "command": command, "args": args})
-                        try:
-                            process = subprocess.run(["node", str(Path(__file__).with_name("outlook_bridge.mjs"))],
-                                input=request.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=self.config.timeout_seconds + 60, check=False)
-                        except (OSError, subprocess.TimeoutExpired):
-                            raise ProviderError("outlook_bridge_unavailable", uncertain=command in {"create", "send"}) from None
-                        try:
-                            response = json.loads(process.stdout)
-                            if not isinstance(response, dict):
-                                raise ValueError()
-                        except (ValueError, UnicodeError):
-                            raise ProviderError("outlook_bridge_response_invalid", uncertain=command in {"create", "send"}) from None
-                        if response.get("ok") is not True:
-                            code = response.get("error", "")
-                            if not isinstance(code, str) or not re.fullmatch(r"outlook_[a-z_]{1,80}", code):
-                                code = "outlook_bridge_failed"
-                            raise ProviderError(code, uncertain=bool(response.get("uncertain")))
-                        result = response.get("result")
-            self._status = {"available": True, "error": None, "last_checked": now()}
-            return result
+                result = self._bridge(command, args)
         except ProviderError as exc:
             self._status = {"available": False, "error": exc.code, "last_checked": now()}
             raise
+        self._status = {"available": True, "error": None, "last_checked": now()}
+        return result
+
+    def _run_node(self, command, args):
+        writes = command in {"create", "send"}
+        path = self.store.path.with_name(self.store.path.name + ".outlook.lock")
+        with path.open("a+b") as lock:  # Other processes on this ledger and the watchdog wait for the same file.
+            path.chmod(0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                process = subprocess.run(["node", str(Path(__file__).with_name("outlook_bridge.mjs"))], check=False,
+                    input=json.dumps({"config": self.config.model_dump(), "command": command, "args": args}).encode(),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=self.config.timeout_seconds + 60)
+            except (OSError, subprocess.TimeoutExpired):
+                raise ProviderError("outlook_bridge_unavailable", uncertain=writes) from None
+        try:
+            answer = json.loads(process.stdout)
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise ProviderError("outlook_bridge_response_invalid", uncertain=writes)
+        if answer.get("ok") is not True:
+            code = answer.get("error")
+            known = isinstance(code, str) and re.fullmatch("outlook_[a-z_]{1,80}", code)
+            raise ProviderError(code if known else "outlook_bridge_failed", uncertain=bool(answer.get("uncertain")))
+        return answer.get("result")
+
+    def _retrieve(self, identities):
+        if len(identities) > 10:
+            raise ProviderError("outlook_retrieve_limit")
+        return self._call("retrieve", ids=identities)
 
     def status(self):
         return {**self._status, "collector": self.collector.status()}
 
-    def check_status(self):
-        result = self._call("status")
-        if result.get("account_address") != self.config.address or result.get("available") is not True:
-            self._status.update(available=False, error="outlook_account_changed")
-            raise ProviderError("outlook_account_changed")
-        return self.status()
+    # History
+
+    def _archive(self, identity, snapshot, **options):
+        self.history.external_observation(PROVIDER, self.config.address, identity, snapshot, **options)
 
     def collect_history(self, archive):
         if archive is not self.history:
@@ -170,97 +160,92 @@ class OutlookWeb:
         return self.collector.run()
 
     def refresh_quota(self):
-        # The rolling window can start before the body-capture cutover. Read only
-        # native Sent metadata to seed those earlier sends before reserving a slot.
-        since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        """Counts what the account sent elsewhere in the last 24 hours, also before the collection cutover."""
+        since = day_before(now())
         page = self._call("quota", since=since)
-        if (not isinstance(page, dict) or page.get("complete") is not True
-                or page.get("account_address") != self.config.address or timestamp(page.get("since")) != timestamp(since)
-                or not isinstance(page.get("items"), list)):
-            raise ProviderError("outlook_quota_response_invalid")
-        observations = []
+        invalid = ProviderError("outlook_quota_response_invalid")
+        if (not isinstance(page, dict) or page.get("complete") is not True or page.get("account_address") != self.config.address
+                or timestamp(page.get("since")) != since or not isinstance(page.get("items"), list)):
+            raise invalid
+        observed = []
         for raw in page["items"]:
             try:
-                native_id = raw["ItemId"]["Id"]
+                native_id, sent_at = raw["ItemId"]["Id"], timestamp(raw["DateTimeSent"])
                 message_id = internet_message_id(raw["InternetMessageId"])
-                sent_at = timestamp(raw["DateTimeSent"])
-                valid = (raw.get("IsDraft") is False and bool(native_id) and bool(message_id)
-                    and raw["From"]["Mailbox"]["EmailAddress"].lower() == self.config.address
-                    and datetime.fromisoformat(sent_at) >= datetime.fromisoformat(since)
-                    and "MimeContent" not in raw and "Body" not in raw)
+                if (raw.get("IsDraft") is not False or not native_id or not message_id or sent_at < since
+                        or raw["From"]["Mailbox"]["EmailAddress"].lower() != self.config.address or {"MimeContent", "Body"} & set(raw)):
+                    raise invalid
             except (KeyError, TypeError, AttributeError):
-                valid = False
-            if not valid:
-                raise ProviderError("outlook_quota_response_invalid")
-            observations.append((native_id, message_id, sent_at))
-        self.history.external_observation(PROVIDER, self.config.address, since, page,
-            kind="provider.quota_observation", provenance={"scope": "sent_metadata_only", "rolling_hours": 24})
-        for native_id, message_id, sent_at in observations:
-            self.store.observe_external_send(self.config.account_ref, native_id, message_id, sent_at)
-        return {"observed": len(observations), "since": since}
+                raise invalid from None
+            observed.append((native_id, message_id, sent_at))
+        self._archive(since, page, kind="provider.quota_observation",
+            provenance={"scope": "sent_metadata_only", "rolling_hours": 24})
+        for values in observed:
+            self.store.observe_external_send(self.config.account_ref, *values)
+        return {"observed": len(observed), "since": since}
 
-    def _retrieve(self, identities):
-        if len(identities) > 10:
-            raise ProviderError("outlook_retrieve_limit")
-        return self._call("retrieve", ids=identities)
+    # Approved sends
 
     def _binding(self, mailbox, *, identity=None, request_id=None):
+        """The saved send that a native item id or a request id belongs to, or None."""
         with self.store.connect() as db:
             if request_id:
-                row = db.execute("SELECT * FROM outlook_web_sends WHERE request_id=?", (request_id,)).fetchone()
+                row = find(db, SENDS, request_id=request_id)
             else:
-                row = db.execute("SELECT * FROM outlook_web_sends WHERE draft_id=? OR native_id=?", (identity, identity)).fetchone()
-        if row and (row["project_id"] != mailbox.project_id or row["mailbox"] != mailbox.ref):
+                row = db.execute(f"SELECT * FROM {SENDS} WHERE draft_id=? OR native_id=?", (identity, identity)).fetchone()
+        if row and (row["project_id"], row["mailbox"]) != (mailbox.project_id, mailbox.ref):
             raise ProviderError("message_outside_project", status=404)
         return row
 
     def _approved(self, mailbox, message):
         row = self.store.send(message.request_id)
-        if (row is None or row["digest"] != message.digest() or row["transport"] != "outlook_web"
-                or row["project_id"] != mailbox.project_id or row["mailbox"] != mailbox.ref
+        if (row is None or (row["digest"], row["transport"], row["project_id"], row["mailbox"])
+                != (message.digest(), "outlook_web", mailbox.project_id, mailbox.ref)
                 or message.from_address != self.config.address):
             raise ProviderError("outlook_approved_send_missing")
-        return row
+
+    def _save(self, row, **values):
+        with self.store.connect() as db:
+            update(db, SENDS, values, request_id=row["request_id"])
 
     def _observe(self, raw, row, *, sent=False):
-        result, attachments = normalize(raw)
-        # Exchange removes our custom X header on submission and resolves display
-        # names from its directory. The digest-based RFC ID survives. A missing
-        # X header is allowed only in Sent Items after checking the saved payload.
-        request_matches = result["requestId"] == row["request_id"] or sent and result["requestId"] is None
-        if (result["internetMessageId"] != row["internet_message_id"] or not request_matches
+        """Proves that an item is the saved send, archives it and keeps its files for the reads that follow."""
+        result, files = normalize(raw)
+        # Exchange drops our request header when it sends; the Message-ID, made from the approval's digest, survives.
+        known = {row["request_id"], None} if sent else {row["request_id"]}
+        if (result["internetMessageId"] != row["internet_message_id"] or result["requestId"] not in known
                 or result["from"]["emailAddress"]["address"] != self.config.address
                 or raw.get("From", {}).get("Mailbox", {}).get("EmailAddress", "").lower() != self.config.address):
             raise ProviderError("outlook_message_identity_changed")
         if sent:
-            self._verify_sent_content(row, result, attachments)
-        snapshot = native_item(raw, after_cutover=True, is_sent=sent)
-        self.history.external_observation(PROVIDER, self.config.address, result["id"], snapshot,
-            provenance={"request_id": row["request_id"], "project_id": row["project_id"], "mailbox": row["mailbox"]})
+            self._check_sent(row, result, files)
+        self._archive(result["id"], native_item(raw, is_sent=sent),
+            provenance={key: row[key] for key in ("request_id", "project_id", "mailbox")})
         with self.store.connect() as db:
-            db.execute("UPDATE outlook_web_sends SET native_id=?,draft_id=COALESCE(draft_id,?) WHERE request_id=?",
+            db.execute(f"UPDATE {SENDS} SET native_id=?,draft_id=COALESCE(draft_id,?) WHERE request_id=?",
                 (result["id"], result["id"] if result["isDraft"] else None, row["request_id"]))
-        self._cache[row["request_id"]] = (raw, result, attachments)
+        self._cache[row["request_id"]] = raw, result, files
         return result
 
-    def _verify_sent_content(self, row, result, attachments):
+    def _check_sent(self, row, result, files):
         saved = self.store.send(row["request_id"])
-        if saved is None or saved["transport"] != "outlook_web" or saved["state"] not in {"sending", "accepted", "uncertain", "sent"}:
+        if (saved is None or saved["transport"] != "outlook_web"
+                or saved["state"] not in {"sending", "accepted", "uncertain", "sent"}):
             raise ProviderError("outlook_sent_approval_missing", uncertain=True)
         approved = Outgoing.model_validate_json(saved["payload"])
-        normalize_body = lambda value: value.replace("\r\n", "\n").rstrip("\n")
-        recipients = lambda key: sorted(value["emailAddress"]["address"] for value in result[key])
-        # Exchange can prefix the sent MIME Subject with one folding tab.
-        # Accept only that observed formatting difference, after sent identity proof.
-        subject_matches = result["subject"] in (approved.subject, "\t" + approved.subject)
-        if (not subject_matches or normalize_body(result["body"]["content"]) != normalize_body(approved.body)
-                or result["bodyTruncated"] or recipients("replyTo") != ([approved.reply_to] if approved.reply_to else [])
-                or any(recipients(key) != sorted(getattr(approved, field)) for key, field in
-                    (("toRecipients", "to"), ("ccRecipients", "cc"), ("bccRecipients", "bcc")))):
+
+        def text(value):
+            return value.replace("\r\n", "\n").rstrip("\n")
+
+        # Exchange may put one folding tab in front of the subject.
+        if (result["subject"] not in {approved.subject, "\t" + approved.subject}
+                or text(result["body"]["content"]) != text(approved.body)
+                or any(recipients(result, name) != sorted(values) for name, values in (("toRecipients", approved.to),
+                    ("ccRecipients", approved.cc), ("bccRecipients", approved.bcc),
+                    ("replyTo", [approved.reply_to] if approved.reply_to else [])))):
             raise ProviderError("outlook_sent_content_changed", uncertain=True)
-        actual = sorted((item["name"], item["contentType"], hashlib.sha256(attachments[item["id"]]).hexdigest()) for item in result["attachments"])
-        expected = sorted((item.filename, item.content_type, item.sha256) for item in approved.attachments)
-        if actual != expected:
+        found = sorted((item["name"], item["contentType"], digest_of(files[item["id"]])) for item in result["attachments"])
+        if found != sorted((item.filename, item.content_type, item.sha256) for item in approved.attachments):
             raise ProviderError("outlook_sent_attachments_changed", uncertain=True)
 
     def create_draft(self, mailbox, message):
@@ -268,15 +253,14 @@ class OutlookWeb:
         self.fastmail.folders()
         parent = self.fastmail.get_message(mailbox, message.reply_message_id) if message.reply_message_id else None
         content = Fastmail.mime(message, parent)
-        message_id = str(BytesParser(policy=default).parsebytes(content)["Message-ID"])
+        message_id = str(parse(content)["Message-ID"])
         with self.store.connect() as db:
-            db.execute("INSERT OR IGNORE INTO outlook_web_sends(request_id,project_id,mailbox,internet_message_id,copy_state) VALUES(?,?,?,?,'pending')",
-                (message.request_id, mailbox.project_id, mailbox.ref, message_id))
+            insert(db, SENDS, {"request_id": message.request_id, "project_id": mailbox.project_id, "mailbox": mailbox.ref,
+                "internet_message_id": message_id, "copy_state": "pending"}, "INSERT OR IGNORE")
         row = self._binding(mailbox, request_id=message.request_id)
         if row["internet_message_id"] != message_id:
             raise ProviderError("outlook_saved_message_changed")
-        raw = self._call("create", mime_base64=base64.b64encode(content).decode())
-        return self._observe(raw, row)
+        return self._observe(self._call("create", mime_base64=base64.b64encode(content).decode()), row)
 
     def find_draft(self, mailbox, request_id):
         row = self._binding(mailbox, request_id=request_id)
@@ -286,15 +270,16 @@ class OutlookWeb:
         return self._observe(raw, row) if raw else None
 
     def _sent(self, row):
+        """The verified item from Sent Items, or None while there is none."""
         raw = self._call("find", internet_message_id=row["internet_message_id"], sent_only=True)
-        if raw is None:
-            return None
-        if raw.get("IsDraft") is True or not raw.get("DateTimeSent"):
-            raise ProviderError("outlook_sent_evidence_missing", uncertain=True)
-        self._observe(raw, row, sent=True)
+        if raw is not None:
+            if raw.get("IsDraft") is True or not raw.get("DateTimeSent"):
+                raise ProviderError("outlook_sent_evidence_missing", uncertain=True)
+            self._observe(raw, row, sent=True)
         return raw
 
     def get_message(self, mailbox, identity):
+        """The native draft or, once it is sent, the project's copy in Fastmail, which this call makes when it is missing."""
         row = self._binding(mailbox, identity=identity)
         if row is None:
             return self.fastmail.get_message(mailbox, identity)
@@ -318,39 +303,28 @@ class OutlookWeb:
         try:
             found = self.fastmail.find_observed_mime(mailbox, row["internet_message_id"], content)
         except ProviderError as exc:
+            # A recipient's own copy elsewhere in the account is not ours: it stays untouched and the project gets its own.
             if exc.code != "outlook_import_conflicting_owner":
                 raise
-            # A recipient's existing Inbox copy is not our project archive.
-            # _sent() already verified this native sent MIME against the bound
-            # send. Import that authorized source separately, without reading,
-            # moving or relabelling the foreign copy. The durable import gate
-            # below still refuses another import after an uncertain result.
             found = None
         if found is None:
             if row["copy_state"] in {"importing", "uncertain", "imported"}:
                 raise ProviderError("outlook_import_unconfirmed", uncertain=True)
-            with self.store.connect() as db:
-                db.execute("UPDATE outlook_web_sends SET copy_state='importing' WHERE request_id=?", (row["request_id"],))
+            self._save(row, copy_state="importing")
             try:
-                found = self.fastmail.import_observed_mime(mailbox, content,
-                    message_id=row["internet_message_id"], received_at=timestamp(raw["DateTimeSent"]), is_read=True)
+                found = self.fastmail.import_observed_mime(mailbox, content, message_id=row["internet_message_id"],
+                    received_at=timestamp(raw["DateTimeSent"]), is_read=True)
             except ProviderError as exc:
-                with self.store.connect() as db:
-                    db.execute("UPDATE outlook_web_sends SET copy_state=? WHERE request_id=?",
-                        ("uncertain" if exc.uncertain else "pending", row["request_id"]))
+                self._save(row, copy_state="uncertain" if exc.uncertain else "pending")
                 raise
         if not found.get("id") or not found.get("conversationId"):
             raise ProviderError("outlook_import_result_invalid", uncertain=True)
-        with self.store.connect() as db:
-            db.execute("UPDATE outlook_web_sends SET copy_state='imported',fastmail_id=?,fastmail_thread_id=? WHERE request_id=?",
-                (found["id"], found["conversationId"], row["request_id"]))
-        evidence = {"outlookMessageId": raw["ItemId"]["Id"],
-            "outlookConversationId": raw.get("ConversationId", {}).get("Id"),
+        self._save(row, copy_state="imported", fastmail_id=found["id"], fastmail_thread_id=found["conversationId"])
+        evidence = {"outlookMessageId": raw["ItemId"]["Id"], "outlookConversationId": raw.get("ConversationId", {}).get("Id"),
             "nativeInternetMessageId": row["internet_message_id"]}
-        self.history.external_observation(PROVIDER, self.config.address, row["request_id"],
-            {"request_id": row["request_id"], "project_id": mailbox.project_id, "mailbox": mailbox.ref,
-                "fastmail_message_id": found["id"], "fastmail_thread_id": found["conversationId"], **evidence},
-            kind="provider.project_copy")
+        self._archive(row["request_id"], {"request_id": row["request_id"], "project_id": mailbox.project_id,
+            "mailbox": mailbox.ref, "fastmail_message_id": found["id"], "fastmail_thread_id": found["conversationId"],
+            **evidence}, kind="provider.project_copy")
         return {**found, **evidence}
 
     def attachments(self, mailbox, message_id):
@@ -373,19 +347,16 @@ class OutlookWeb:
 
     def send_draft(self, mailbox, draft_id, message):
         self._approved(mailbox, message)
-        row = self._binding(mailbox, identity=draft_id)
-        cached = self._cache.get(message.request_id)
+        row, cached = self._binding(mailbox, identity=draft_id), self._cache.get(message.request_id)
         if row is None or row["request_id"] != message.request_id or cached is None:
             raise ProviderError("outlook_verified_draft_missing")
         raw = cached[0]
-        content, _ = decode_message(raw)
         result = self._call("send", id=draft_id, internet_message_id=row["internet_message_id"],
-            change_key=raw["ItemId"].get("ChangeKey"), mime_sha256=hashlib.sha256(content).hexdigest(), subject=message.subject)
+            change_key=raw["ItemId"].get("ChangeKey"), mime_sha256=digest_of(decode_message(raw)[0]), subject=message.subject)
         if not isinstance(result, dict) or result.get("accepted") is not True:
             raise ProviderError("outlook_submission_unconfirmed", uncertain=True)
         if result.get("provider_response") is not None:
-            self.history.external_observation(PROVIDER, self.config.address, message.request_id,
-                result["provider_response"], kind="provider.submission_result")
+            self._archive(message.request_id, result["provider_response"], kind="provider.submission_result")
         return {"id": "outlook-web:" + message.request_id, "undoStatus": "pending"}
 
     def submission(self, mailbox, draft_id, message):
@@ -393,6 +364,5 @@ class OutlookWeb:
         if row is None or row["request_id"] != message.request_id:
             raise ProviderError("outlook_saved_message_missing")
         raw = self._sent(row)
-        if raw is None:
-            return None
-        return {"id": "outlook-web:" + message.request_id, "undoStatus": "final", "sendAt": timestamp(raw["DateTimeSent"])}
+        return raw and {"id": "outlook-web:" + message.request_id, "undoStatus": "final",
+            "sendAt": timestamp(raw["DateTimeSent"])}

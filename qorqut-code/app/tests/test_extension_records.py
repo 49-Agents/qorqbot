@@ -121,6 +121,7 @@ class ExtensionRecordTypeTests(StoreCase):
         self.switch(True)
         copy = self.layer.root / 'plugins' / 'network' / 'records.yaml'
         copy.write_text(copy.read_text().replace('type: date', 'type: moment'))
+        self.layer.changes.scan()  # as the running service does every few seconds
         told = []
         self.found.subscribe(told.append)
         with mock.patch.object(self.found, 'refuse', wraps=self.found.refuse) as refuse, \
@@ -148,6 +149,7 @@ class ExtensionRecordTypeTests(StoreCase):
         self.switch(True)
         copy = self.layer.root / 'plugins' / 'network' / 'records.yaml'
         copy.write_text(copy.read_text().replace('type: date', 'type: moment'))
+        self.layer.changes.scan()  # as the running service does every few seconds
         with mock.patch.object(self.found, 'refuse', side_effect=RuntimeError('store')), \
                 self.assertLogs('qorqut.extension_records', 'WARNING') as logged:
             self.assertEqual(self.types(provider), ((), ()))
@@ -167,6 +169,7 @@ class ExtensionRecordTypeTests(StoreCase):
         self.assertEqual(self.types(provider), (('contact', 'connection'), ('contact', 'connection')))  # in the registry's order
         copy = self.layer.root / 'plugins' / 'contacts' / 'records.yaml'
         copy.write_text(copy.read_text().replace('id: contact', 'id: connection'))
+        self.layer.changes.scan()  # as the running service does every few seconds
         with self.assertLogs('qorqut.extension_records', 'WARNING') as logged:
             self.assertEqual(self.types(provider), ((), ()))
             self.assertEqual(self.types(provider), ((), ()))

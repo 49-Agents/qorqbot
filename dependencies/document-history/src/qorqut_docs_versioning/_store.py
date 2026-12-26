@@ -1,21 +1,36 @@
-"""Document version history and project activity on a caller-owned SQLite connection."""
-
 from __future__ import annotations
 
 import difflib
 import hashlib
 import json
 import math
+import re
 import sqlite3
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Any
 
 MAX_PAGE_LIMIT = 200
 
-_SCHEMA = (
-    """
-    CREATE TABLE IF NOT EXISTS qdv_document_versions (
+__all__ = [
+    "MAX_PAGE_LIMIT", "ProjectEvent", "DocumentVersion", "DocumentVersionInfo", "EventConflict", "EventPage",
+    "HistoryError", "HistoryStore", "ImportConflict", "NotFound", "TransactionRequired", "VersionConflict",
+    "VersionPage", "initialize_schema",
+]
+
+
+def _immutable(table):
+    return [f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action.lower()}
+    BEFORE {action} ON {table}
+    BEGIN
+        SELECT RAISE(ABORT, '{table} rows are immutable');
+    END""" for action in ("UPDATE", "DELETE")]
+
+
+# SQLite keeps this text, inner whitespace included, in databases that installations already hold.
+_SCHEMA = tuple(f"\n    {statement}\n    " for statement in (
+    """CREATE TABLE IF NOT EXISTS qdv_document_versions (
         namespace TEXT NOT NULL,
         document_id TEXT NOT NULL,
         version INTEGER NOT NULL CHECK (version >= 1),
@@ -26,24 +41,9 @@ _SCHEMA = (
         reason TEXT NOT NULL,
         restored_from_version INTEGER,
         PRIMARY KEY (namespace, document_id, version)
-    )
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS qdv_document_versions_no_update
-    BEFORE UPDATE ON qdv_document_versions
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_document_versions rows are immutable');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS qdv_document_versions_no_delete
-    BEFORE DELETE ON qdv_document_versions
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_document_versions rows are immutable');
-    END
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS qdv_project_events (
+    )""",
+    *_immutable("qdv_document_versions"),
+    """CREATE TABLE IF NOT EXISTS qdv_project_events (
         sequence INTEGER PRIMARY KEY,
         project_id TEXT NOT NULL,
         event_id TEXT NOT NULL,
@@ -55,92 +55,56 @@ _SCHEMA = (
         data_json TEXT NOT NULL,
         occurred_at TEXT NOT NULL,
         recorded_at TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS qdv_project_events_identity
-    ON qdv_project_events (project_id, event_id)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS qdv_project_events_project_sequence
-    ON qdv_project_events (project_id, sequence)
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS qdv_project_events_no_update
-    BEFORE UPDATE ON qdv_project_events
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_project_events rows are immutable');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS qdv_project_events_no_delete
-    BEFORE DELETE ON qdv_project_events
-    BEGIN
-        SELECT RAISE(ABORT, 'qdv_project_events rows are immutable');
-    END
-    """,
-)
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS qdv_project_events_identity
+    ON qdv_project_events (project_id, event_id)""",
+    """CREATE INDEX IF NOT EXISTS qdv_project_events_project_sequence
+    ON qdv_project_events (project_id, sequence)""",
+    *_immutable("qdv_project_events"),
+))
 
 
 class HistoryError(Exception):
-    """Base class for errors raised by this package."""
+    pass
 
 
 class TransactionRequired(HistoryError):
-    """A schema or mutation call was made without an active caller-owned transaction."""
+    pass
 
 
 class NotFound(HistoryError, LookupError):
-    """The requested document, version or event does not exist in its scope."""
+    pass
 
 
 class VersionConflict(HistoryError):
-    """expected_version did not match the document's current version."""
-
     def __init__(self, namespace: str, document_id: str, expected_version: int, current_version: int):
-        self.namespace = namespace
-        self.document_id = document_id
-        self.expected_version = expected_version
-        self.current_version = current_version
-        super().__init__(
-            f"document {document_id!r} in namespace {namespace!r} is at version "
-            f"{current_version}, not expected version {expected_version}"
-        )
+        self.namespace, self.document_id = namespace, document_id
+        self.expected_version, self.current_version = expected_version, current_version
+        super().__init__(f"document {document_id!r} in namespace {namespace!r} is at version "
+                         f"{current_version}, not expected version {expected_version}")
 
 
 class ImportConflict(HistoryError):
-    """An imported version would leave a gap or differs from the stored version with that number."""
+    """An imported version leaves a gap (existing is None) or differs from the stored one."""
 
     def __init__(self, namespace: str, document_id: str, version: int, current_version: int,
                  existing: DocumentVersion | None):
-        self.namespace = namespace
-        self.document_id = document_id
-        self.version = version
-        self.current_version = current_version
-        self.existing = existing
-        problem = ("differs from the stored version" if existing is not None
-                   else f"is not the next version after {current_version}")
-        super().__init__(
-            f"imported version {version} of document {document_id!r} in namespace {namespace!r} {problem}"
-        )
+        self.namespace, self.document_id, self.version = namespace, document_id, version
+        self.current_version, self.existing = current_version, existing
+        problem = (f"is not the next version after {current_version}" if existing is None
+                   else "differs from the stored version")
+        super().__init__(f"imported version {version} of document {document_id!r} "
+                         f"in namespace {namespace!r} {problem}")
 
 
 class EventConflict(HistoryError):
-    """An event with this (project_id, event_id) already exists with different contents."""
-
     def __init__(self, project_id: str, event_id: str, existing: ProjectEvent):
-        self.project_id = project_id
-        self.event_id = event_id
-        self.existing = existing
-        super().__init__(
-            f"event {event_id!r} in project {project_id!r} already exists with different contents"
-        )
+        self.project_id, self.event_id, self.existing = project_id, event_id, existing
+        super().__init__(f"event {event_id!r} in project {project_id!r} already exists with different contents")
 
 
 @dataclass(frozen=True)
 class DocumentVersionInfo:
-    """Metadata of one saved document version (no content)."""
-
     namespace: str
     document_id: str
     version: int
@@ -153,8 +117,6 @@ class DocumentVersionInfo:
 
 @dataclass(frozen=True)
 class DocumentVersion:
-    """One immutable full snapshot of a document."""
-
     namespace: str
     document_id: str
     version: int
@@ -168,7 +130,7 @@ class DocumentVersion:
 
 @dataclass(frozen=True)
 class VersionPage:
-    """Newest-first page of version metadata; pass next_before_version to continue."""
+    """Newest first; next_before_version is None on the last page."""
 
     versions: tuple[DocumentVersionInfo, ...]
     next_before_version: int | None
@@ -176,8 +138,6 @@ class VersionPage:
 
 @dataclass(frozen=True)
 class ProjectEvent:
-    """One immutable project activity fact."""
-
     sequence: int
     project_id: str
     event_id: str
@@ -193,40 +153,27 @@ class ProjectEvent:
 
 @dataclass(frozen=True)
 class EventPage:
-    """Newest-appended-first page of events; pass next_before_sequence to continue."""
+    """Newest appended first; next_before_sequence is None on the last page."""
 
     events: tuple[ProjectEvent, ...]
     next_before_sequence: int | None
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create the package tables, indexes and triggers if absent.
-
-    Repeatable. Must run inside the caller's active transaction and is committed
-    or rolled back with it.
-    """
+    """Idempotent; runs inside the caller's transaction."""
     _require_transaction(connection)
-    cursor = connection.cursor()
-    try:
+    with closing(connection.cursor()) as cursor:
         for statement in _SCHEMA:
             cursor.execute(statement)
-    finally:
-        cursor.close()
 
 
 class HistoryStore:
-    """Document versions and project events stored through a caller-owned connection.
-
-    Construction performs no database access. Mutations require an active
-    transaction that the caller commits or rolls back.
-    """
+    """Writes need a transaction that the caller begins and commits."""
 
     def __init__(self, connection: sqlite3.Connection):
         if not isinstance(connection, sqlite3.Connection):
             raise TypeError("connection must be a sqlite3.Connection")
         self._connection = connection
-
-    # Documents
 
     def save_document(
         self,
@@ -238,18 +185,14 @@ class HistoryStore:
         expected_version: int,
         reason: str = "",
     ) -> DocumentVersion:
-        """Append a full snapshot as the next version of the document."""
         _require_transaction(self._connection)
-        _require_name("namespace", namespace)
-        _require_name("document_id", document_id)
+        _require_names(namespace=namespace, document_id=document_id)
         _require_text("content", content)
-        _require_name("author_id", author_id)
-        _require_version_number("expected_version", expected_version, minimum=0)
+        _require_names(author_id=author_id)
+        _require_int("expected_version", expected_version, 0)
         _require_text("reason", reason)
-        current = self._current_version(namespace, document_id)
-        if expected_version != current:
-            raise VersionConflict(namespace, document_id, expected_version, current)
-        return self._append_version(namespace, document_id, current + 1, content, author_id, reason, None)
+        version = self._next_version(namespace, document_id, expected_version)
+        return self._append_version(namespace, document_id, version, content, author_id, reason)
 
     def restore_document(
         self,
@@ -261,21 +204,15 @@ class HistoryStore:
         expected_version: int,
         reason: str = "",
     ) -> DocumentVersion:
-        """Append the content of source_version as the next version."""
         _require_transaction(self._connection)
-        _require_name("namespace", namespace)
-        _require_name("document_id", document_id)
-        _require_version_number("source_version", source_version, minimum=1)
-        _require_name("author_id", author_id)
-        _require_version_number("expected_version", expected_version, minimum=0)
+        _require_names(namespace=namespace, document_id=document_id)
+        _require_int("source_version", source_version, 1)
+        _require_names(author_id=author_id)
+        _require_int("expected_version", expected_version, 0)
         _require_text("reason", reason)
-        current = self._current_version(namespace, document_id)
-        if expected_version != current:
-            raise VersionConflict(namespace, document_id, expected_version, current)
-        source = self.get_document(namespace, document_id, version=source_version)
-        return self._append_version(
-            namespace, document_id, current + 1, source.content, author_id, reason, source_version
-        )
+        version = self._next_version(namespace, document_id, expected_version)
+        content = self.get_document(namespace, document_id, version=source_version).content
+        return self._append_version(namespace, document_id, version, content, author_id, reason, source_version)
 
     def import_document_version(
         self,
@@ -289,68 +226,44 @@ class HistoryStore:
         reason: str = "",
         restored_from_version: int | None = None,
     ) -> DocumentVersion:
-        """Trusted maintenance: append an existing version with its original author and time.
-
-        The version must be the next contiguous one (1 for an empty document).
-        Re-importing an identical stored version returns it unchanged; a different
-        stored version or a gap raises ImportConflict. History is never replaced.
-        """
+        """Keeps the original author and time; an identical stored version is returned unchanged."""
         _require_transaction(self._connection)
-        _require_name("namespace", namespace)
-        _require_name("document_id", document_id)
-        _require_version_number("version", version, minimum=1)
+        _require_names(namespace=namespace, document_id=document_id)
+        _require_int("version", version, 1)
         _require_text("content", content)
-        _require_name("author_id", author_id)
+        _require_names(author_id=author_id)
         created = _normalize_timestamp(created_at, "created_at")
         _require_text("reason", reason)
         if restored_from_version is not None:
-            _require_version_number("restored_from_version", restored_from_version, minimum=1)
+            _require_int("restored_from_version", restored_from_version, 1)
             if restored_from_version >= version:
                 raise ValueError("restored_from_version must be an earlier version")
         current = self._current_version(namespace, document_id)
         if version <= current:
             existing = self.get_document(namespace, document_id, version=version)
-            same = (
-                existing.content == content
-                and existing.author_id == author_id
-                and existing.created_at == created
-                and existing.reason == reason
-                and existing.restored_from_version == restored_from_version
-            )
-            if not same:
+            given = dict(content=content, author_id=author_id, created_at=created, reason=reason,
+                         restored_from_version=restored_from_version)
+            if any(getattr(existing, name) != value for name, value in given.items()):
                 raise ImportConflict(namespace, document_id, version, current, existing)
             return existing
         if version != current + 1:
             raise ImportConflict(namespace, document_id, version, current, None)
-        return self._append_version(
-            namespace, document_id, version, content, author_id, reason, restored_from_version, created_at=created
-        )
+        return self._append_version(namespace, document_id, version, content, author_id, reason,
+                                    restored_from_version, created)
 
     def get_document(self, namespace: str, document_id: str, *, version: int | None = None) -> DocumentVersion:
-        """Return the latest version, or the selected version when given."""
-        _require_name("namespace", namespace)
-        _require_name("document_id", document_id)
-        columns = (
-            "namespace, document_id, version, content, content_sha256, author_id, "
-            "created_at, reason, restored_from_version"
-        )
+        _require_names(namespace=namespace, document_id=document_id)
+        where, params = "namespace = ? AND document_id = ?", (namespace, document_id)
         if version is None:
-            row = self._fetchone(
-                f"SELECT {columns} FROM qdv_document_versions WHERE namespace = ? AND document_id = ? "
-                "ORDER BY version DESC LIMIT 1",
-                (namespace, document_id),
-            )
+            where, target = f"{where} ORDER BY version DESC LIMIT 1", "document"
         else:
-            _require_version_number("version", version, minimum=1)
-            row = self._fetchone(
-                f"SELECT {columns} FROM qdv_document_versions "
-                "WHERE namespace = ? AND document_id = ? AND version = ?",
-                (namespace, document_id, version),
-            )
-        if row is None:
-            target = "document" if version is None else f"version {version} of document"
+            _require_int("version", version, 1)
+            where, params = f"{where} AND version = ?", (*params, version)
+            target = f"version {version} of document"
+        found, _ = self._select(DocumentVersion, where, params)
+        if not found:
             raise NotFound(f"{target} {document_id!r} in namespace {namespace!r} not found")
-        return DocumentVersion(*row)
+        return found[0]
 
     def list_versions(
         self,
@@ -360,52 +273,23 @@ class HistoryStore:
         before_version: int | None = None,
         limit: int = 50,
     ) -> VersionPage:
-        """Return newest-first version metadata, optionally below before_version (exclusive)."""
-        _require_name("namespace", namespace)
-        _require_name("document_id", document_id)
-        _require_limit(limit)
-        columns = (
-            "namespace, document_id, version, content_sha256, author_id, "
-            "created_at, reason, restored_from_version"
-        )
-        if before_version is None:
-            rows = self._fetchall(
-                f"SELECT {columns} FROM qdv_document_versions WHERE namespace = ? AND document_id = ? "
-                "ORDER BY version DESC LIMIT ?",
-                (namespace, document_id, limit + 1),
-            )
-        else:
-            _require_version_number("before_version", before_version, minimum=1)
-            rows = self._fetchall(
-                f"SELECT {columns} FROM qdv_document_versions "
-                "WHERE namespace = ? AND document_id = ? AND version < ? "
-                "ORDER BY version DESC LIMIT ?",
-                (namespace, document_id, before_version, limit + 1),
-            )
-        versions = tuple(DocumentVersionInfo(*row) for row in rows[:limit])
-        next_before = versions[-1].version if len(rows) > limit else None
-        return VersionPage(versions, next_before)
+        """before_version is exclusive."""
+        _require_names(namespace=namespace, document_id=document_id)
+        return VersionPage(*self._page(DocumentVersionInfo, "namespace = ? AND document_id = ?",
+                                       (namespace, document_id), "version", before_version, limit))
 
     def diff_document(self, namespace: str, document_id: str, from_version: int, to_version: int) -> str:
-        """Return a unified diff between two saved versions; empty when contents are equal."""
-        _require_version_number("from_version", from_version, minimum=1)
-        _require_version_number("to_version", to_version, minimum=1)
-        old = self.get_document(namespace, document_id, version=from_version)
-        new = self.get_document(namespace, document_id, version=to_version)
-        lines = difflib.unified_diff(
-            _split_lines(old.content),
-            _split_lines(new.content),
-            fromfile=f"{namespace} {document_id} version {from_version}",
-            tofile=f"{namespace} {document_id} version {to_version}",
-        )
-        output = []
-        for line in lines:
-            output.append(line)
-            if not line.endswith("\n"):
-                output.append("\n\\ No newline at end of file\n")
-        return "".join(output)
-
-    # Project events
+        """Unified diff; empty when the contents are equal."""
+        _require_int("from_version", from_version, 1)
+        _require_int("to_version", to_version, 1)
+        # Lines end only at "\n", so that other Unicode line separators stay inside their line.
+        old, new = [
+            re.findall(".*\n|.+", self.get_document(namespace, document_id, version=number).content)
+            for number in (from_version, to_version)
+        ]
+        label = f"{namespace} {document_id} version "
+        lines = difflib.unified_diff(old, new, f"{label}{from_version}", f"{label}{to_version}")
+        return "".join(line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in lines)
 
     def append_event(
         self,
@@ -420,212 +304,134 @@ class HistoryStore:
         occurred_at: str,
         data: dict[str, Any] | None = None,
     ) -> ProjectEvent:
-        """Record one project activity fact, or return the identical earlier record."""
+        """An identical event already stored under this identity is returned unchanged."""
         _require_transaction(self._connection)
-        _require_name("project_id", project_id)
-        _require_name("event_id", event_id)
-        _require_name("kind", kind)
-        _require_name("actor_id", actor_id)
+        _require_names(project_id=project_id, event_id=event_id, kind=kind, actor_id=actor_id)
         _require_text("summary", summary)
-        _require_name("subject_type", subject_type)
-        _require_name("subject_id", subject_id)
-        occurred = _normalize_timestamp(occurred_at, "occurred_at")
+        _require_names(subject_type=subject_type, subject_id=subject_id)
+        given = dict(kind=kind, actor_id=actor_id, summary=summary, subject_type=subject_type,
+                     subject_id=subject_id, occurred_at=_normalize_timestamp(occurred_at, "occurred_at"))
         data_json = _canonical_json(data)
         try:
             existing = self.get_event(project_id, event_id)
         except NotFound:
-            existing = None
-        if existing is not None:
-            same = (
-                existing.kind == kind
-                and existing.actor_id == actor_id
-                and existing.summary == summary
-                and existing.subject_type == subject_type
-                and existing.subject_id == subject_id
-                and existing.occurred_at == occurred
-                and _canonical_json(existing.data) == data_json
-            )
-            if not same:
+            pass
+        else:
+            if (any(getattr(existing, name) != value for name, value in given.items())
+                    or _canonical_json(existing.data) != data_json):
                 raise EventConflict(project_id, event_id, existing)
             return existing
-        recorded = _utc_now()
-        cursor = self._connection.cursor()
-        try:
-            cursor.execute(
-                "INSERT INTO qdv_project_events (project_id, event_id, kind, actor_id, summary, "
-                "subject_type, subject_id, data_json, occurred_at, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (project_id, event_id, kind, actor_id, summary, subject_type, subject_id,
-                 data_json, occurred, recorded),
-            )
-            sequence = cursor.lastrowid
-        finally:
-            cursor.close()
-        return ProjectEvent(
-            sequence, project_id, event_id, kind, actor_id, summary, subject_type, subject_id,
-            json.loads(data_json), occurred, recorded,
-        )
+        row = dict(given, project_id=project_id, event_id=event_id, data_json=data_json, recorded_at=_utc_now())
+        sequence = self._insert("qdv_project_events", row)
+        return ProjectEvent(sequence=sequence, data=json.loads(row.pop("data_json")), **row)
 
     def get_event(self, project_id: str, event_id: str) -> ProjectEvent:
-        """Return the event with this identity in this project."""
-        _require_name("project_id", project_id)
-        _require_name("event_id", event_id)
-        row = self._fetchone(
-            f"SELECT {_EVENT_COLUMNS} FROM qdv_project_events WHERE project_id = ? AND event_id = ?",
-            (project_id, event_id),
-        )
-        if row is None:
+        _require_names(project_id=project_id, event_id=event_id)
+        found, _ = self._select(ProjectEvent, "project_id = ? AND event_id = ?", (project_id, event_id))
+        if not found:
             raise NotFound(f"event {event_id!r} in project {project_id!r} not found")
-        return _event_from_row(row)
+        return found[0]
 
     def list_events(self, project_id: str, *, before_sequence: int | None = None, limit: int = 50) -> EventPage:
-        """Return the project's events newest-appended first, below before_sequence (exclusive)."""
-        _require_name("project_id", project_id)
-        _require_limit(limit)
-        if before_sequence is None:
-            rows = self._fetchall(
-                f"SELECT {_EVENT_COLUMNS} FROM qdv_project_events WHERE project_id = ? "
-                "ORDER BY sequence DESC LIMIT ?",
-                (project_id, limit + 1),
-            )
-        else:
-            _require_version_number("before_sequence", before_sequence, minimum=1)
-            rows = self._fetchall(
-                f"SELECT {_EVENT_COLUMNS} FROM qdv_project_events WHERE project_id = ? AND sequence < ? "
-                "ORDER BY sequence DESC LIMIT ?",
-                (project_id, before_sequence, limit + 1),
-            )
-        events = tuple(_event_from_row(row) for row in rows[:limit])
-        next_before = events[-1].sequence if len(rows) > limit else None
-        return EventPage(events, next_before)
+        """before_sequence is exclusive."""
+        _require_names(project_id=project_id)
+        return EventPage(*self._page(ProjectEvent, "project_id = ?", (project_id,), "sequence",
+                                     before_sequence, limit))
 
-    # Internals
+    def _execute(self, sql, params):
+        with closing(self._connection.cursor()) as cursor:
+            cursor.row_factory = None  # (rows, lastrowid), rows plain tuples whatever the caller set on the connection
+            return cursor.execute(sql, params).fetchall(), cursor.lastrowid
 
-    def _current_version(self, namespace: str, document_id: str) -> int:
-        row = self._fetchone(
+    def _insert(self, table, row):
+        marks = ", ".join("?" * len(row))
+        return self._execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({marks})", tuple(row.values()))[1]
+
+    def _select(self, cls, where, params, limit=1):
+        """At most limit records of cls, and whether the query found more."""
+        event = cls is ProjectEvent
+        columns = ", ".join("data_json" if field.name == "data" else field.name for field in fields(cls))
+        table = "qdv_project_events" if event else "qdv_document_versions"
+        rows = self._execute(f"SELECT {columns} FROM {table} WHERE {where}", params)[0]
+        records = tuple(cls(*row[:8], json.loads(row[8]), *row[9:]) if event else cls(*row) for row in rows[:limit])
+        return records, len(rows) > limit
+
+    def _page(self, cls, where, params, key, before, limit):
+        _require_int("limit", limit)
+        if not 1 <= limit <= MAX_PAGE_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_PAGE_LIMIT}")
+        if before is not None:
+            _require_int(f"before_{key}", before, 1)
+            where, params = f"{where} AND {key} < ?", (*params, before)
+        records, more = self._select(cls, f"{where} ORDER BY {key} DESC LIMIT ?", (*params, limit + 1), limit)
+        return records, getattr(records[-1], key) if more else None
+
+    def _current_version(self, namespace, document_id):
+        return self._execute(
             "SELECT COALESCE(MAX(version), 0) FROM qdv_document_versions WHERE namespace = ? AND document_id = ?",
             (namespace, document_id),
-        )
-        return row[0]
+        )[0][0][0]
 
-    def _append_version(
-        self,
-        namespace: str,
-        document_id: str,
-        version: int,
-        content: str,
-        author_id: str,
-        reason: str,
-        restored_from_version: int | None,
-        *,
-        created_at: str | None = None,
-    ) -> DocumentVersion:
+    def _next_version(self, namespace, document_id, expected_version):
+        current = self._current_version(namespace, document_id)
+        if expected_version != current:
+            raise VersionConflict(namespace, document_id, expected_version, current)
+        return current + 1
+
+    def _append_version(self, namespace, document_id, version, content, author_id, reason,
+                        restored_from_version=None, created_at=None):
         record = DocumentVersion(
-            namespace=namespace,
-            document_id=document_id,
-            version=version,
-            content=content,
-            content_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            author_id=author_id,
-            created_at=created_at or _utc_now(),
-            reason=reason,
-            restored_from_version=restored_from_version,
+            namespace, document_id, version, content, hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            author_id, created_at or _utc_now(), reason, restored_from_version,
         )
-        cursor = self._connection.cursor()
-        try:
-            cursor.execute(
-                "INSERT INTO qdv_document_versions (namespace, document_id, version, content, content_sha256, "
-                "author_id, created_at, reason, restored_from_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (record.namespace, record.document_id, record.version, record.content, record.content_sha256,
-                 record.author_id, record.created_at, record.reason, record.restored_from_version),
-            )
-        finally:
-            cursor.close()
+        self._insert("qdv_document_versions", vars(record))
         return record
 
-    def _cursor(self) -> sqlite3.Cursor:
-        # A per-cursor row_factory keeps plain tuples without touching the caller's connection setting.
-        cursor = self._connection.cursor()
-        cursor.row_factory = None
-        return cursor
 
-    def _fetchone(self, sql: str, params: tuple) -> tuple | None:
-        cursor = self._cursor()
-        try:
-            return cursor.execute(sql, params).fetchone()
-        finally:
-            cursor.close()
-
-    def _fetchall(self, sql: str, params: tuple) -> list[tuple]:
-        cursor = self._cursor()
-        try:
-            return cursor.execute(sql, params).fetchall()
-        finally:
-            cursor.close()
-
-
-_EVENT_COLUMNS = (
-    "sequence, project_id, event_id, kind, actor_id, summary, subject_type, subject_id, "
-    "data_json, occurred_at, recorded_at"
-)
-
-
-def _event_from_row(row: tuple) -> ProjectEvent:
-    values = list(row)
-    values[8] = json.loads(values[8])
-    return ProjectEvent(*values)
-
-
-def _require_transaction(connection: sqlite3.Connection) -> None:
+def _require_transaction(connection):
     if not connection.in_transaction:
         raise TransactionRequired(
             "an active caller-owned transaction is required; run BEGIN (BEGIN IMMEDIATE for writers) first"
         )
 
 
-def _require_text(field: str, value: object) -> None:
+def _require_text(field, value):
     if not isinstance(value, str):
         raise TypeError(f"{field} must be a string")
-    value.encode("utf-8")
+    value.encode("utf-8")  # rejects lone surrogates
 
 
-def _require_name(field: str, value: object) -> None:
-    _require_text(field, value)
-    if not value.strip():
-        raise ValueError(f"{field} must be a nonblank string")
+def _require_names(**values):
+    for field, value in values.items():
+        _require_text(field, value)
+        if not value.strip():
+            raise ValueError(f"{field} must be a nonblank string")
 
 
-def _require_version_number(field: str, value: object, *, minimum: int) -> None:
+def _require_int(field, value, minimum=None):
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{field} must be an integer")
-    if value < minimum:
+    if minimum is not None and value < minimum:
         raise ValueError(f"{field} must be at least {minimum}")
 
 
-def _require_limit(limit: object) -> None:
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise TypeError("limit must be an integer")
-    if not 1 <= limit <= MAX_PAGE_LIMIT:
-        raise ValueError(f"limit must be between 1 and {MAX_PAGE_LIMIT}")
-
-
-def _utc_now() -> str:
+def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _normalize_timestamp(value: object, field: str) -> str:
+def _normalize_timestamp(value, field):
     if not isinstance(value, str):
         raise TypeError(f"{field} must be an ISO-8601 string")
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         raise ValueError(f"{field} is not an ISO-8601 timestamp: {value!r}") from None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
+    if parsed.utcoffset() is None:
         raise ValueError(f"{field} must include a timezone")
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _canonical_json(data: object) -> str:
+def _canonical_json(data):
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -636,30 +442,17 @@ def _canonical_json(data: object) -> str:
     return text
 
 
-def _check_json_value(value: object, path: str) -> None:
-    if value is None or isinstance(value, (bool, int, str)):
-        return
+def _check_json_value(value, path):
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"{path} contains a non-finite number")
-        return
-    if isinstance(value, list):
+    elif isinstance(value, list):
         for index, item in enumerate(value):
             _check_json_value(item, f"{path}[{index}]")
-        return
-    if isinstance(value, dict):
+    elif isinstance(value, dict):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError(f"{path} has a non-string object key {key!r}")
             _check_json_value(item, f"{path}.{key}")
-        return
-    raise TypeError(f"{path} contains a non-JSON value of type {type(value).__name__}")
-
-
-def _split_lines(text: str) -> list[str]:
-    # Split only on "\n" so Unicode line separators stay inside their line.
-    parts = text.split("\n")
-    lines = [part + "\n" for part in parts[:-1]]
-    if parts[-1]:
-        lines.append(parts[-1])
-    return lines
+    elif not (value is None or isinstance(value, (int, str))):
+        raise TypeError(f"{path} contains a non-JSON value of type {type(value).__name__}")

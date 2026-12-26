@@ -26,7 +26,7 @@ async function stripPage(page, linked, testing = false) {
     window.agfocusDesktopTab = () => {};
     if (linked !== undefined) { window.calendarLinked = linked; window.calendarConnection = {connected: () => window.calendarLinked}; }
   }, {icon, linked, testing});
-  await page.addScriptTag({path: path.join(root, 'js/agent-viewbox.js')});
+  await page.addScriptTag({path: path.join(root, 'js/agent-focus-surfaces.js')});
 }
 
 browserTest('the Focus strip is one row with the queue after a divider that shows only while the queue does', async () => {
@@ -37,7 +37,7 @@ browserTest('the Focus strip is one row with the queue after a divider that show
     await stripPage(page, true, true);
     const result = await page.evaluate(() => {
       const host = document.getElementById('queue');
-      const strip = agviewboxSurfacesMount({agentId: 'a', workspaceScope: 'project', workspaceRole: 'ordubashy', views: ['focus', 'calendar']}, host);
+      const strip = agfocusSurfacesMount({agentId: 'a', workspaceScope: 'project', workspaceRole: 'ordubashy', views: ['focus', 'calendar']}, host);
       const stack = host.querySelector('.agfocus-surfaces'), queue = strip.signoffHost, divider = host.querySelector('.agfocus-divider');
       const shown = el => getComputedStyle(el).display !== 'none';
       const out = {
@@ -84,7 +84,7 @@ browserTest('the Calendar launcher shows only while a calendar is connected, and
       await page.evaluate(() => {
         // Before the check has answered the pane has no Calendar view (agentPaneViewAllowed), so `views` lacks it.
         window.pane = {agentId: 'a', workspaceScope: 'project', workspaceRole: 'ordubashy', views: ['focus']};
-        window.strip = agviewboxSurfacesMount(window.pane, document.getElementById('queue'));
+        window.strip = agfocusSurfacesMount(window.pane, document.getElementById('queue'));
       });
       assert.deepEqual(await read(), {visible: ['Notes', 'Browser'], enabled: false, group: 'Notes and Browser',
         host: 'Notes, Browser and attention queue'}, label);
@@ -113,7 +113,7 @@ browserTest('the Desktop launcher shows only in Testing mode, and follows Testin
       return {visible: [...host.querySelectorAll('.agfocus-fixed > button')].filter(b => getComputedStyle(b).display !== 'none').map(b => b.textContent.trim()),
         desktopDisabled: chip.getAttribute('aria-disabled') === 'true', group: host.querySelector('.agfocus-fixed').getAttribute('aria-label')};
     });
-    await page.evaluate(() => { window.strip = agviewboxSurfacesMount({agentId: 'a', workspaceScope: 'project', workspaceRole: 'ordubashy', views: ['focus']}, document.getElementById('queue')); });
+    await page.evaluate(() => { window.strip = agfocusSurfacesMount({agentId: 'a', workspaceScope: 'project', workspaceRole: 'ordubashy', views: ['focus']}, document.getElementById('queue')); });
     assert.deepEqual(await read(), {visible: ['Notes', 'Browser'], desktopDisabled: true, group: 'Notes and Browser'});
     await page.evaluate(() => setTesting(true));
     assert.deepEqual((await read()).visible, ['Notes', 'Browser', 'Desktop']);

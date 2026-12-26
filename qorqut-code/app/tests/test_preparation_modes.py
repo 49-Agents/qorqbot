@@ -21,6 +21,10 @@ from unittest import mock
 
 from qorqut.bootstrap import preparation
 from qorqut.managed_runtime import mode
+from qorqut_agentic.behavior.instructions import from_catalog
+
+INSTRUCTIONS = (Path(__file__).resolve().parents[3]
+                / "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/runtime-instructions")
 
 SHELL_FILES = (".qorqut/agent-shell.bash", ".qorqut/zsh/.zshenv", ".qorqut/zsh/.zshrc")
 
@@ -68,11 +72,13 @@ class Fixture(unittest.TestCase):
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("CREATE TABLE projects (id TEXT, slug TEXT, archived_at TEXT)")
         self.connection.execute("CREATE TABLE agent_profiles (agent_id TEXT)")
+        self.connection.execute("CREATE TABLE sessions (id TEXT, task_ids_json TEXT)")
 
         @contextmanager
         def read():
             yield SimpleNamespace(connection=self.connection)
-        view = SimpleNamespace(runtime_instructions=lambda: SimpleNamespace(bytes=lambda: b"snapshot"))
+        instructions = from_catalog(lambda path: (INSTRUCTIONS / path).read_text(encoding="utf-8"))
+        view = SimpleNamespace(runtime_instructions=lambda: instructions)
         self.resolver = SimpleNamespace(
             paths=self.paths, database=SimpleNamespace(read=read), native_connections={}, registry=SimpleNamespace(entries=lambda: []),
             require_agentic_view=lambda: view, native_guidance_digest=lambda data: data["native_guidance_digest"],
@@ -86,7 +92,7 @@ class Fixture(unittest.TestCase):
         self.config = SimpleNamespace(to_dict=lambda: self.data)
         for target, replacement in (
                 ("qorqut.bootstrap.preparation.external_connections", lambda resolver, data: []),
-                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data: ({}, {})),
+                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data, originals=None: ({}, {})),
                 ("qorqut.agentic.text.render", lambda view, *names: "boundary"),
                 ("qorqut_agentic.behavior.workspace.documents", lambda *a, **k: {"CLAUDE.md": b"c", "AGENTS.md": b"a"})):
             patch = mock.patch(target, replacement)
@@ -150,14 +156,14 @@ class TerminalProjection(Fixture):
         for name in SHELL_FILES:
             self.assertEqual(projection.metadata["files"][name], preparation.content_hash(projection.files[name]))
 
-    def test_the_wrapper_passes_the_settings_file_and_the_role_rule_and_has_no_codex(self):
+    def test_the_wrapper_passes_the_settings_file_and_adds_no_role_prompt_and_has_no_codex(self):
         projection = self.build(True)
         settings = str(self.workspace / ".qorqut/claude-launch-settings.json")
         for name in SHELL_FILES[:1] + SHELL_FILES[2:]:
             text = projection.files[name].decode()
             self.assertIn("--settings " + shlex.quote(settings), text)
-            self.assertIn("set -- /role", text)
-            self.assertIn("QORQBOT_ROLE_SENT", text)
+            self.assertNotIn("/role", text)
+            self.assertNotIn("QORQBOT_ROLE_SENT", text)
             self.assertIn("QORQBOT_MANAGED_CLAUDE", text)
             self.assertIn(shlex.quote(str(self.runtime / "agent-trust.json")), text)
             self.assertIn("qorqut.agent_trust ensure", text)
@@ -194,10 +200,29 @@ class TerminalProjection(Fixture):
                 self.assertEqual(json.loads(self.build(terminal).files[name])["permissions"], {
                     "defaultMode": "bypassPermissions", "deny": [*everyone, "ListAgents", "ReportFindings", "ScheduleWakeup"]})
 
+    def test_claude_compaction_window_is_prepared_for_both_modes(self):
+        for terminal in (False, True):
+            settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+            self.assertEqual(settings["autoCompactWindow"], 460_000)
+        for role in ("session", "learning-applier", "watcher"):
+            self.data["role"] = {"id": role}
+            for terminal in (False, True):
+                settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+                self.assertEqual(settings["autoCompactWindow"], 460_000, (role, terminal))
+        self.data["role"] = {"id": "ordubashy"}
+        with mock.patch("qorqut.management.identity.configured_ordubashy", lambda uow: "agent-1"):
+            for terminal in (False, True):
+                settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+                self.assertEqual(settings["autoCompactWindow"], 580_000, terminal)
+
     def test_the_launch_settings_switch_claude_codes_own_memory_off(self):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])
         self.assertIs(settings["autoMemoryEnabled"], False)
+        self.assertIs(settings["disableClaudeAiConnectors"], True)
         self.assertIn(settings["permissions"]["defaultMode"], ("bypassPermissions", "dontAsk"))
+        # Thinking summaries are a launch argument of the managed session (managed_runtime.clients.thinking_arguments); the settings
+        # key did not make the client keep them in that way of running.
+        self.assertNotIn("showThinkingSummaries", settings)
 
 
 if __name__ == "__main__":

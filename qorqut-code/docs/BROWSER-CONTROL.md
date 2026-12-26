@@ -1,8 +1,8 @@
 # Explicit Chrome control
 
-Global agents whose role selects the `browser-control` procedure (Ordubashy, Learning
-Applier and the permanent workers) use it; browser use itself needs an authorized `browser_turn`
-operation, which a permanent worker has only when Ordubashy grants it. Its short native
+Global agents whose role selects the `browser-control` procedure (Ordubashy and the Learning
+Applier) use it; browser use itself needs an authorized `browser_turn`
+operation, which a session has only when Ordubashy's toolkit grant includes it. Its short native
 skill description is discoverable in Claude Code and Codex; the body is read only
 for an explicit owner request to use Chrome/the qocaat browser. A URL, ordinary
 research or a single web request is insufficient. This is a semantic instruction,
@@ -31,7 +31,7 @@ registered agent workspace. It uses the installation's prepared Python runtime,
 so no shell activation or global CLI installation is needed. Re-preparation after
 removing the skill/role removes the managed launcher and both native skill copies.
 
-The launcher reads `.qorqut/browser.json` in that exact agent workspace. For Ordubashy and the permanent workers
+The launcher reads `.qorqut/browser.json` in that exact agent workspace. For Ordubashy and sessions
 `agent_browser_manage` writes it, naming the Shared browser, and replaces a hand-written one
 ([BROWSER-MANAGEMENT.md](BROWSER-MANAGEMENT.md)); for any other agent the operator supplies it:
 
@@ -124,7 +124,8 @@ that cannot run is refused before it starts, on every path that calls it.
 
 | Sent | Becomes |
 | --- | --- |
-| `read` | A batch of `get url`, `get title` and the tool's `read` of the page the tab shows. The reply is `Address:`, `Title:` and the readable text, in at most 4,000 characters in all; `--budget=N` takes 1,000 to 24,000. `--filter <text>` and `--outline` pass through. When the text is cut, the reply says by how much and how to get more. |
+| `read` | A batch of `get url`, `get title` and an `eval` that returns the text the page shows; `read --all` uses the tool's `read` and adds the text a page hides. The reply is `Address:`, `Title:` and that text, in at most 4,000 characters in all; `--budget=N` takes 1,000 to 24,000. `--filter <text>` and `--outline` work on the text the reply carries; with `--all` they pass to the tool. When the text is cut, the reply says by how much and how to get more. |
+| `resize <width> <height> [scale]` | `set viewport <width> <height> [scale]`, kept inside the 1920x1080 screen the browser reports: a larger size is clamped (height 960, which leaves room for the browser's own window frame), so the window is never larger than the screen, and the reply names the size actually set. |
 | `open <url>`, `goto <url>` | `open <url>` |
 | `type <text>`, `keyboard type <text>` | `keyboard type <text>`: one argument, typed into the focused field |
 | `tab`, `tab list`, `tab new [url]`, `tab close [id]`, `tab <id>` | `tab-list`, `tab-new`, `tab-close`, `tab-select`, which are the same commands |
@@ -148,7 +149,7 @@ ref given there is refused with that sentence instead of waiting for it.
 A refusal says what to send instead. A word near a supported command names it ("Did you mean 'click'?"). A command of
 the tool that is closed on purpose is called that: browser start and stop (`launch`, `quit`, `kill`, `install`),
 `connect` and `close` (use `attach` and `detach`, which leave Chrome running), `cookies`, `storage`, `network`, `set`
-(use `resize <width> <height>`), `mouse`, `clipboard`, `download` and `wait --download`. Also closed: `get cdp-url`,
+(use `resize <width> <height>`), `mouse`, `clipboard` and `wait --download`. Also closed: `get cdp-url`,
 which would hand out the browser's connection address; `get html`, `box` and `styles` (use `eval`); and `read <url>`,
 because a read by address is fetched over HTTP outside the browser's own session (send `goto <url>`, then `read`).
 
@@ -162,6 +163,16 @@ the launcher sends every `--option=value` as `--option value`.
 Two refusals protect against a silent wrong result. `type` takes one text argument: the tool's own `type <selector>
 <text>` would type "e5 text" into whatever has focus. `find <locator> <value>` needs an action, because the tool would
 click.
+
+Downloads. `download` is run by the server, like `captcha` and `tab-reference`, and goes in a call of its own. With no
+argument it saves the document shown in the session's tab: the page fetches its own address with its cookies, and the
+server reads the bytes out over DevTools straight into the file. With a ref it clicks that element (as `click` does)
+after telling Chrome, with `Browser.setDownloadBehavior`, to put downloads in a staging folder of the agent's workspace,
+given by its `outside_private_mounts` path; it waits for that download to complete and sets the behaviour back to
+default. The file lands in `work/downloads/` of the agent's workspace under the site's file name, made safe; an
+existing file is never overwritten (` (2)` is added). The reply gives `saved`, `bytes`, `name`, `type` and
+`starts_with`, or `reason` and `next` when nothing was saved. The live view cannot save files: the managed Chrome is
+headless and cancels Ctrl+S.
 
 Uploads. The tool gives Chrome the path of each file, not its content, and Chrome opens the file itself. Chrome accepts
 a path it cannot open: the page then gets a file of that name with 0 bytes whose reading fails (`NotFoundError`), and

@@ -1,6 +1,8 @@
-"""Slack setup without a terminal: dormancy, connect, failed checks, disconnect, the tool's access rule, the keys never
-leaving, the owner routes. Fake Slack clients and a fake listener stand in for Slack; nothing contacts it."""
-import asyncio
+"""Slack's set-up under the extension contract, without Qorqbot's card or registry: the check of the two keys, what is saved
+after them, replacing and disconnecting, the status, the keys never leaving, and the host steps (the configured Ordubashy,
+the program worker, the owner's grant, showing Slack as needing attention). Fake Slack clients, a fake listener and a fake host
+stand in for Slack and the installation; nothing contacts Slack. The folder as Qorqbot loads it, with the real registry, is
+``test_slack_contract.py``."""
 import json
 import logging
 import os
@@ -10,13 +12,15 @@ import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 
-from qorqut_slack import listener as listener_module, routes, setup, store  # noqa: E402
-from qorqut_slack.extension import Slack, create  # noqa: E402
+from qorqut.extension_private import PrivateFolder  # noqa: E402
+from qorqut.extension_setup import SET_UP_AGAIN  # noqa: E402
+from qorqut_slack import manifest, setup, store  # noqa: E402
 from qorqut_slack.operations import OPERATION, SlackSendOperations  # noqa: E402
 
 AGENT = "6f0d8a52-3f4e-4f43-9a0e-2a1f6c1c9b01"
@@ -52,11 +56,11 @@ class FakeSlack:
 
 class FakeHost:
     def __init__(self):
-        self.workers, self.grants, self.ready = 0, [], True
+        self.workers, self.grants, self.agent = 0, [], AGENT
         self.worker_failure = None
 
     def coordinator(self):
-        return AGENT
+        return self.agent
 
     def register_worker(self):
         if self.worker_failure:
@@ -67,13 +71,10 @@ class FakeHost:
         self.grants.append(agent_id)
         return True
 
-    def send_ready(self, agent_id):
-        return self.ready
-
 
 class FakeListener:
     def __init__(self):
-        self.events, self.alive, self.error = [], False, None
+        self.events, self.alive = [], False
 
     def start(self):
         self.events.append("start")
@@ -86,29 +87,11 @@ class FakeListener:
     def running(self):
         return self.alive
 
-    def state(self):
-        return {"connected": self.alive, "last_error": self.error, "since": None}
-
 
 def no_key(test, value):
     text = json.dumps(value, default=str)
     for key in KEYS:
         test.assertNotIn(key, text)
-
-
-class SqlGrantHost(setup.RuntimeHost):
-    """The fixture has no ``permissions_set`` operation (the full host does), so the owner's grant is written to the profile
-    directly; ``RuntimeHost.grant``'s own early returns (a decision already there) still run."""
-
-    def grant(self, agent_id):
-        with self.runtime.database.read() as uow:
-            _, overrides = self._profile(uow, agent_id)
-        if setup.OPERATION in overrides:
-            return super().grant(agent_id)
-        with self.runtime.database.transaction() as uow:
-            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.tool_policy',json(?)) "
-                                   "WHERE agent_id=?", (json.dumps({"overrides": {**overrides, setup.OPERATION: "signoff"}}), agent_id))
-        return True
 
 
 class Base(unittest.TestCase):
@@ -117,18 +100,20 @@ class Base(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "instance"
         self.root.mkdir(mode=0o700)
-        self.paths = NS(instance_root=self.root)
         FakeSlack.identity, FakeSlack.failure, FakeSlack.revoke_failure, FakeSlack.calls = dict(IDENTITY), None, None, []
-        self.opened = []
+        self.opened, self.open_failure = [], None
         self.host, self.listener = FakeHost(), FakeListener()
-        self.setup = setup.Setup(self.paths, self.listener, self.host, client_factory=FakeSlack, open_url=self.open_url)
-        self.open_failure = None
+        self.setup = setup.SlackSetup(PrivateFolder(self.root, "slack"), setup.FIELDS, host=self.host, listener=self.listener,
+                                      root=self.root, client_factory=FakeSlack, open_url=self.open_url)
 
     def open_url(self, token):
         self.opened.append(token)
         if self.open_failure:
             raise self.open_failure
         return "wss://example.invalid/link"
+
+    def give(self, app=APP, user=USER):
+        return self.setup.accept({"app_token": app, "user_token": user})
 
     def record(self):
         return store.load(self.root)
@@ -138,226 +123,193 @@ class Base(unittest.TestCase):
 
 
 class DormantTest(Base):
-    def test_with_no_record_nothing_runs_and_nothing_is_contacted(self):
-        self.assertEqual(self.setup.status()["state"], "not_set_up")
-        self.assertIsNone(self.record())
-        self.assertEqual((FakeSlack.calls, self.opened, self.host.workers), ([], [], 0))
+    def test_with_no_record_nothing_runs_and_nothing_is_contacted_or_made(self):
+        self.assertEqual(self.setup.status().state, "not_set_up")
+        self.assertEqual((FakeSlack.calls, self.opened, self.listener.events), ([], [], []))
+        self.assertFalse((self.root / "private").exists())
 
-    def test_the_real_listener_is_dormant_without_a_record(self):
-        def refuse(*_):
-            raise AssertionError("a dormant listener contacted Slack")
-        real = listener_module.Listener(self.paths, lambda event: None, open_url=refuse, connect=refuse)
-        service = setup.Setup(self.paths, real, self.host, client_factory=FakeSlack, open_url=refuse)
-        service.start()
-        self.assertFalse(service.running())
-        service.stop(1)
+    def test_the_two_fields_are_secret_and_named_as_the_manifest_names_them(self):
+        self.assertEqual([(field.id, field.secret) for field in setup.FIELDS], [("app_token", True), ("user_token", True)])
+        self.assertEqual(self.setup.fields, ("app_token", "user_token"))
 
-    def test_start_returns_the_manifest_and_what_to_bring_back_and_changes_nothing(self):
-        answer = self.setup.begin()
-        manifest = json.loads(answer["manifest"])
-        self.assertEqual(manifest["display_information"]["name"], "Qorqbot")
-        self.assertEqual(answer["state"], "not_set_up")
-        self.assertEqual(len(answer["bring_back"]), 2)
-        self.assertIn("xapp-", answer["bring_back"][0])
-        self.assertIn("connections:write", answer["bring_back"][0])
-        self.assertIn("xoxp-", answer["bring_back"][0])
-        self.assertIsNone(self.record())
-        self.assertEqual(self.listener.events, [])
+    def test_the_app_manifest_the_guide_carries_is_the_one_this_code_makes(self):
+        self.assertIn('"socket_mode_enabled": true', manifest.text())
 
 
-class ConnectTest(Base):
-    def test_connect_checks_both_keys_saves_and_starts_the_listener(self):
-        view = self.setup.connect(AGENT, APP, USER)
-        self.assertEqual((view["state"], view["workspace"], view["user"]), ("connected", "Acme", "owner"))
-        self.assertTrue(view["sending_through_approval"])
-        self.assertNoKey(view)
+class AcceptTest(Base):
+    def test_both_keys_are_checked_then_saved_with_the_identity_and_nothing_else_starts(self):
+        status = self.give()
+        self.assertEqual((status.state, status.note), ("ready", ""))
         self.assertEqual(FakeSlack.calls, [("auth_test", USER)])
         self.assertEqual(self.opened, [APP])
-        saved = self.record()
-        self.assertEqual((saved["agent_id"], saved["team_id"], saved["user_id"], saved["app_token"], saved["user_token"]),
-                         (AGENT, "T1", "U1", APP, USER))
+        record = self.record()
+        self.assertEqual((record["app_token"], record["user_token"], record["agent_id"]), (APP, USER, AGENT))
+        self.assertEqual((record["team_id"], record["team_name"], record["user_id"], record["user_name"]),
+                         ("T1", "Acme", "U1", "owner"))
+        self.assertTrue(record["connected_at"].endswith("Z"))
         self.assertEqual((self.host.workers, self.host.grants), (1, [AGENT]))
-        self.assertEqual(self.listener.events, ["stop", "start"])
-        path = store.directory(self.root) / store.FILE
-        self.assertEqual((path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        self.assertEqual(self.listener.events, [])            # the listener is Qorqbot's to start, while Slack is on
+        self.assertNoKey(status.__dict__)
 
-    def test_a_failed_check_saves_nothing(self):
-        for bad in ((None, USER), (APP, None), ("xoxp-" + "a" * 20, USER), (APP, "xapp-" + "a" * 20), ("", ""), (APP, USER + "x" * 600)):
-            with self.assertRaises(DomainError) as caught:
-                self.setup.connect(AGENT, *bad)
-            self.assertEqual(caught.exception.code, "validation_error")
-            self.assertNoKey({"m": caught.exception.message, "f": caught.exception.field_errors})
-        FakeSlack.failure = DomainError("slack_reconnect_required", "Slack no longer accepts the saved keys. Connect Slack again.")
-        with self.assertRaises(DomainError) as caught:
-            self.setup.connect(AGENT, APP, USER)
-        self.assertEqual(caught.exception.code, "slack_reconnect_required")
-        FakeSlack.failure = None
-        self.open_failure = DomainError("slack_reconnect_required", "Slack no longer accepts the saved keys. Connect Slack again.")
-        with self.assertRaises(DomainError):
-            self.setup.connect(AGENT, APP, USER)
-        self.open_failure = RuntimeError("boom with " + APP)
-        with self.assertRaises(DomainError) as caught:
-            self.setup.connect(AGENT, APP, USER)
-        self.assertEqual(caught.exception.code, "operation_unavailable")
-        self.assertNoKey(caught.exception.message)
-        FakeSlack.identity = {**IDENTITY, "team_id": None}
-        self.open_failure = None
-        with self.assertRaises(DomainError):
-            self.setup.connect(AGENT, APP, USER)
-        self.host.worker_failure = DomainError("operation_unavailable", "Background programs are not installed")
-        FakeSlack.identity = dict(IDENTITY)
-        with self.assertRaises(DomainError):
-            self.setup.connect(AGENT, APP, USER)
+    def test_the_identity_is_bound_to_the_ordubashy_configured_at_that_moment(self):
+        self.host.agent = OTHER
+        self.give()
+        self.assertEqual(self.record()["agent_id"], OTHER)
+        self.assertEqual(self.host.grants, [OTHER])
+
+    def test_a_failed_check_saves_nothing_and_registers_nothing(self):
+        cases = (({"app": USER, "user": APP}, None, None), ({"app": "xapp-"}, None, None), ({"user": "xoxp-" + "x" * 600}, None, None),
+                 ({}, DomainError("slack_reconnect_required", "Slack no longer accepts the saved keys. Connect Slack again."), None),
+                 ({}, DomainError("slack_missing_scope", "The Slack app lacks a permission this needs. Recreate it from the manifest."), None),
+                 ({}, RuntimeError(USER), None), ({}, None, DomainError("slack_reconnect_required", "x")),
+                 ({}, None, RuntimeError(APP)), ({}, DomainError("operation_unavailable", "x", retryable=True), None))
+        for given, user_failure, open_failure in cases:
+            with self.subTest(given=sorted(given), user=type(user_failure).__name__, app=type(open_failure).__name__):
+                FakeSlack.failure, self.open_failure = user_failure, open_failure
+                status = self.give(**given)
+                self.assertEqual(status.state, "needs_attention")
+                self.assertTrue(status.note)
+                self.assertNoKey(status.__dict__)
+                self.assertIsNone(self.record())
+                self.assertEqual((self.host.workers, self.host.grants), (0, []))
+        FakeSlack.failure = self.open_failure = None
+
+    def test_an_answer_with_no_workspace_or_person_is_refused(self):
+        for key in ("team_id", "team_name", "user_id", "user_name"):
+            FakeSlack.identity = {**IDENTITY, key: ""}
+            self.assertEqual(self.give().state, "needs_attention", key)
         self.assertIsNone(self.record())
-        self.assertEqual((self.host.grants, self.listener.events), ([], []))
+
+    def test_without_an_ordubashy_there_is_nothing_to_connect_it_for(self):
+        self.host.agent = None
+        status = self.give()
+        self.assertEqual((status.state, status.note), ("needs_attention", setup.NO_ORDUBASHY))
+        self.assertIsNone(self.record())
+
+    def test_a_failure_in_the_worker_step_leaves_an_existing_connection_untouched(self):
+        self.give()
+        before = self.record()
+        self.host.worker_failure = DomainError("operation_unavailable", "Background programs are not installed")
+        status = self.give(APP2, USER2)
+        self.assertEqual((status.state, status.note), ("needs_attention", "Background programs are not installed"))
+        self.assertEqual(self.record(), before)
 
     def test_a_failed_check_keeps_an_existing_connection_untouched(self):
-        self.setup.connect(AGENT, APP, USER)
-        before = (store.directory(self.root) / store.FILE).read_bytes()
-        self.listener.events.clear()
-        FakeSlack.failure = DomainError("operation_unavailable", "Slack could not be reached. Try again in a moment.", retryable=True)
-        with self.assertRaises(DomainError):
-            self.setup.connect(AGENT, APP2, USER2)
-        self.assertEqual((store.directory(self.root) / store.FILE).read_bytes(), before)
-        self.assertEqual((self.setup.status()["state"], self.listener.events), ("connected", []))
+        self.give()
+        before, calls = self.record(), len(self.listener.events)
+        FakeSlack.failure = DomainError("slack_reconnect_required", "x")
+        self.assertEqual(self.give(APP2, USER2).state, "needs_attention")
+        self.assertEqual(self.record(), before)
+        self.assertNotIn(("revoke", USER), FakeSlack.calls)
+        self.assertEqual(len(self.listener.events), calls)
 
-    def test_connecting_again_replaces_the_record_and_restarts_the_listener(self):
-        self.setup.connect(AGENT, APP, USER)
-        FakeSlack.identity = {**IDENTITY, "team_id": "T2", "team_name": "Other"}
-        self.setup.connect(AGENT, APP2, USER2)
-        saved = self.record()
-        self.assertEqual((saved["team_id"], saved["user_token"], saved["app_token"]), ("T2", USER2, APP2))
-        self.assertEqual(self.listener.events, ["stop", "start", "stop", "start"])
-        self.assertEqual([call for call in FakeSlack.calls if call[0] == "revoke"], [("revoke", USER)])   # the replaced key
+    def test_a_replacement_restarts_a_running_listener_and_ends_the_replaced_user_key(self):
+        self.give()
+        self.listener.alive = True
+        self.assertEqual(self.give(APP2, USER2).state, "ready")
+        self.assertEqual(self.listener.events, ["stop", "start"])
+        self.assertEqual((self.record()["app_token"], self.record()["user_token"]), (APP2, USER2))
+        self.assertEqual([call for call in FakeSlack.calls if call[0] == "revoke"], [("revoke", USER)])
 
-    def test_connecting_again_with_the_same_key_revokes_nothing(self):
-        self.setup.connect(AGENT, APP, USER)
-        self.setup.connect(AGENT, APP2, USER)
+    def test_a_replacement_does_not_start_a_listener_that_is_not_running(self):
+        self.give()
+        self.give(APP2, USER2)
+        self.assertEqual(self.listener.events, [])
+
+    def test_giving_the_same_user_key_again_revokes_nothing(self):
+        self.give()
+        self.give(APP2, USER)
         self.assertEqual([call for call in FakeSlack.calls if call[0] == "revoke"], [])
-        FakeSlack.revoke_failure = DomainError("operation_unavailable", "Slack could not be reached. Try again in a moment.")
-        self.assertEqual(self.setup.connect(AGENT, APP2, USER2)["state"], "connected")                  # best effort only
+        self.assertEqual(self.record()["app_token"], APP2)
+
+    def test_a_revocation_slack_does_not_confirm_does_not_undo_the_replacement(self):
+        self.give()
+        FakeSlack.revoke_failure = DomainError("operation_unavailable", "x")
+        self.assertEqual(self.give(APP2, USER2).state, "ready")
         self.assertEqual(self.record()["user_token"], USER2)
+
+    def test_values_that_are_not_the_two_fields_are_refused_before_anything_is_asked(self):
+        for values in ({"app_token": APP}, {"app_token": APP, "user_token": USER, "key": USER}, {"app_token": APP, "user_token": ""}, []):
+            with self.assertRaises(DomainError):
+                self.setup.accept(values)
+        self.assertEqual((FakeSlack.calls, self.opened), ([], []))
 
     def test_nothing_logs_or_echoes_a_key(self):
         with self.assertLogs("qorqut_slack", level=logging.DEBUG) as logged:
-            self.setup.connect(AGENT, APP, USER)
+            self.give()
+            FakeSlack.failure = RuntimeError(USER)
+            self.give(APP2, USER2)
+            FakeSlack.failure = None
             self.setup.disconnect()
             logging.getLogger("qorqut_slack").info("end")
-        self.assertNoKey(logged.output)
+        text = "\n".join(logged.output)
+        for key in KEYS:
+            self.assertNotIn(key, text)
+        self.assertIn("Slack connected", text)
+        self.assertIn("Slack disconnected", text)
 
 
 class StatusTest(Base):
     def test_states(self):
-        self.setup.connect(AGENT, APP, USER)
-        self.assertEqual(self.setup.status()["state"], "connected")
-        self.listener.error = "rate_limited"
-        self.assertEqual(self.setup.status()["state"], "connected")      # transient: the listener backs off by itself
-        self.listener.error = "reconnect_required"
-        view = self.setup.status()
-        self.assertEqual((view["state"], view["reason"]), ("needs_attention", "reconnect_required"))
-        self.listener.error, self.listener.alive = None, False
-        self.assertEqual(self.setup.status()["reason"], "stopped")
-        self.assertNoKey(view)
+        self.assertEqual(self.setup.status().state, "not_set_up")
+        self.give()
+        self.assertEqual(self.setup.status().state, "ready")
+        os.unlink(self.root / "private/extensions/slack/connection.json")
+        status = self.setup.status()
+        self.assertEqual((status.state, status.note), ("needs_attention", SET_UP_AGAIN))
+        self.give()
+        os.unlink(self.root / "private/extensions/slack/setup.json")
+        self.assertEqual(self.setup.status().state, "needs_attention")
 
-    def test_an_unsafe_record_file_is_needs_attention_and_never_read(self):
-        self.setup.connect(AGENT, APP, USER)
-        os.chmod(store.directory(self.root) / store.FILE, 0o644)
-        view = self.setup.status()
-        self.assertEqual((view["state"], view["reason"]), ("needs_attention", "store_refused"))
-        self.assertNoKey(view)
+    def test_an_unsafe_file_is_needs_attention_and_never_read(self):
+        self.give()
+        os.chmod(self.root / "private/extensions/slack/setup.json", 0o644)
+        status = self.setup.status()
+        self.assertEqual((status.state, status.note), ("needs_attention", SET_UP_AGAIN))
+        self.assertNoKey(status.__dict__)
+
+    def test_the_status_contacts_nobody(self):
+        self.give()
+        calls, opened = list(FakeSlack.calls), list(self.opened)
+        self.setup.status()
+        self.assertEqual((FakeSlack.calls, self.opened), (calls, opened))
 
 
 class DisconnectTest(Base):
-    def test_disconnect_revokes_stops_and_deletes(self):
-        self.setup.connect(AGENT, APP, USER)
-        self.listener.events.clear()
-        view = self.setup.disconnect()
-        self.assertEqual(view["state"], "not_set_up")
-        self.assertIn(("revoke", USER), FakeSlack.calls)
+    def test_disconnect_revokes_stops_and_deletes_both_files(self):
+        self.give()
+        self.listener.alive = True
+        self.assertEqual(self.setup.disconnect().state, "not_set_up")
         self.assertEqual(self.listener.events, ["stop"])
+        self.assertIn(("revoke", USER), FakeSlack.calls)
         self.assertIsNone(self.record())
-        self.assertFalse((store.directory(self.root) / store.FILE).exists())
+        self.assertEqual(store.present(self.root), (False, False))
 
-    def test_a_revocation_slack_does_not_confirm_still_removes_the_record(self):
-        self.setup.connect(AGENT, APP, USER)
-        FakeSlack.revoke_failure = DomainError("operation_unavailable", "Slack could not be reached. Try again in a moment.")
-        self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+    def test_a_revocation_slack_does_not_confirm_still_removes_the_connection(self):
+        self.give()
+        FakeSlack.revoke_failure = DomainError("operation_unavailable", "x")
+        self.assertEqual(self.setup.disconnect().state, "not_set_up")
         self.assertIsNone(self.record())
 
     def test_disconnecting_when_not_connected_is_harmless(self):
-        self.assertEqual(self.setup.disconnect()["state"], "not_set_up")
+        self.assertEqual(self.setup.disconnect().state, "not_set_up")
+        self.assertEqual(self.setup.disconnect().state, "not_set_up")
         self.assertEqual(FakeSlack.calls, [])
 
-
-class _Unit:
-    def __enter__(self):
-        return NS(connection=None)
-
-    def __exit__(self, *_):
-        return False
-
-
-class AccessTest(unittest.TestCase):
-    def tool(self):
-        app = NS(current_context=lambda ctx, uow: ctx, database=NS(read=lambda: _Unit()))
-        return setup.SetupTool(app, NS())
-
-    def caller(self, ctx, coordinator=AGENT):
-        from unittest import mock
-        with mock.patch("qorqut.management.identity.configured_ordubashy", return_value=coordinator):
-            return self.tool().caller(ctx, NS())
-
-    def test_only_the_configured_global_ordubashy_in_person(self):
-        from dataclasses import replace
-        from qorqut_operations.contracts import InvocationContext, Principal
-        agent = InvocationContext(Principal(AGENT, "agent"), source="mcp")
-        self.assertEqual(self.caller(agent), AGENT)
-        for refused in (InvocationContext(Principal(OTHER, "agent"), source="mcp"),
-                        replace(agent, delegation_assignment_id=OTHER, delegation_binding_id=OTHER, delegation_generation=1),
-                        InvocationContext(Principal(AGENT, "human"), source="dashboard")):
-            with self.assertRaises(DomainError) as caught:
-                self.caller(refused)
-            self.assertEqual(caught.exception.code, "forbidden")
-        with self.assertRaises(DomainError):
-            self.caller(agent, coordinator=None)
-
-    def test_the_arguments_are_checked_by_action_with_fixed_messages(self):
-        check = setup.SetupTool.check
-        check({"action": "status"})
-        check({"action": "connect", "app_token": APP, "user_token": USER})
-        for bad in ({"action": "connect"}, {"action": "connect", "app_token": APP},
-                    {"action": "status", "user_token": USER}, {"action": "start", "app_token": APP}):
-            with self.assertRaises(DomainError) as caught:
-                check(bad)
-            no_key(self, caught.exception.message)
-
-    def test_policy_offers_the_tool_to_ordubashy_only(self):
-        from qorqut.composition.catalog import builtin_registry
-        from qorqut.composition.policy import resolve_operation_policy
-        from qorqut.extensions import ExtensionSet
-        from qorqut_operations.background import ProgramRegistry
-        extension = create()
-        registry = builtin_registry(ExtensionSet((extension,)))
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        extension.install(NS(paths=NS(instance_root=Path(folder.name)), registry=registry, programs=ProgramRegistry(),
-                             application=NS(database=None), database=None))
-        descriptor = registry.get(setup.TOOL)
-        self.assertEqual((descriptor.effect_kind, descriptor.supports_signoff, set(descriptor.exposure)), ("records", False, {"mcp"}))
-        for role, mode in (("ordubashy", "allow"), ("global-worker", "deny"), ("learning-applier", "deny")):
-            self.assertEqual(resolve_operation_policy(setup.TOOL, {}, {}, registry, role_id=role).mode, mode, role)
-        self.assertEqual(resolve_operation_policy(setup.TOOL, {}, {setup.TOOL: "deny"}, registry, role_id="ordubashy").mode, "deny")
-        self.assertIn("agentic-management/set-up-slack", descriptor.description)
-        for action in ("status", "start", "connect", "disconnect"):
-            self.assertIn(action, descriptor.description)
-        self.assertLess(len(descriptor.description), 400)
-        self.assertEqual(set(descriptor.input_schema["properties"]) if hasattr(descriptor, "input_schema") else {"action", "app_token", "user_token"},
-                         {"action", "app_token", "user_token"})
+    def test_an_unreadable_connection_is_removed_without_being_revoked(self):
+        self.give()
+        os.chmod(self.root / "private/extensions/slack/setup.json", 0o644)
+        self.assertEqual(self.setup.disconnect().state, "not_set_up")
+        self.assertEqual(store.present(self.root), (False, False))
+        self.assertNotIn(("revoke", USER), FakeSlack.calls)
 
 
-class InstalledTest(unittest.TestCase):
-    """The tool and the host steps against a real store: the engine's own prepare, external and apply path, the program
-    worker registration, the owner's grant, and where the keys could end up."""
+from qorqut_operations.background import ProgramRegistry  # noqa: E402
+
+
+class HostTest(unittest.TestCase):
+    """The host steps against a real store: the configured Ordubashy, the program worker registration, the owner's grant, and
+    showing Slack as needing attention."""
 
     def setUp(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -373,144 +325,71 @@ class InstalledTest(unittest.TestCase):
         os.chmod(directory.name, 0o700)
         operations = SlackSendOperations(self.runtime.application, self.runtime.paths, self.runtime.programs)
         register_program(self.runtime.programs, operations)
-        BackgroundAuthority(self.runtime.database, self.runtime.programs)
-        self.host = SqlGrantHost(self.runtime)
-        FakeSlack.identity, FakeSlack.failure, FakeSlack.revoke_failure, FakeSlack.calls = dict(IDENTITY), None, None, []
-        self.listener = FakeListener()
-        self.service = setup.Setup(self.runtime.paths, self.listener, self.host, client_factory=FakeSlack,
-                                   open_url=lambda token: "wss://example.invalid/link")
-        setup.SetupTool(self.runtime.application, self.service).register(self.runtime.application.registry)
+        self.authority = BackgroundAuthority(self.runtime.database, self.runtime.programs)
+        self.statuses = []
+        self.runtime.extension_registry = NS(set_status=lambda ext_id, status, note, *, uow: self.statuses.append((ext_id, status, note)))
+        self.host = setup.RuntimeHost(self.runtime)
+        self.coordinator = self.runtime.coordinator.principal_id
 
-    def call(self, ctx, **args):
-        from qorqut_operations.contracts import InvocationOptions, new_id, plain
-        result = self.runtime.application.invoke(ctx, setup.TOOL, args, InvocationOptions(idempotency_key=new_id()))
-        return plain(result.data) if result.status == "ok" else plain(result.error)
-
-    def test_the_coordinator_runs_every_action_and_everyone_else_is_refused(self):
-        coordinator, ordubashy = self.runtime.coordinator.principal_id, self.runtime.coordinator
-        self.assertEqual(self.call(ordubashy, action="status")["state"], "not_set_up")
-        started = self.call(ordubashy, action="start")
-        self.assertEqual(set(started), {"state", "note", "manifest", "bring_back"})
-        for ctx in (self.runtime.worker, self.runtime.owner):
-            self.assertEqual(self.call(ctx, action="start")["code"], "forbidden")
-            self.assertEqual(self.call(ctx, action="connect", app_token=APP, user_token=USER)["code"], "forbidden")
-        self.assertIsNone(store.load(self.runtime.paths.instance_root))
-        answer = self.call(ordubashy, action="connect", app_token=APP, user_token=USER)
-        self.assertEqual((answer["state"], answer["workspace"], answer["sending_through_approval"]), ("connected", "Acme", True))
-        self.assertIn("approve", answer["next"])
-        self.assertNoKeyIn(answer)
-        self.assertEqual(store.load(self.runtime.paths.instance_root)["agent_id"], coordinator)
-        self.assertEqual(self.call(ordubashy, action="status")["state"], "connected")
-        self.assertEqual(self.call(ordubashy, action="disconnect")["state"], "not_set_up")
-        self.assertIsNone(store.load(self.runtime.paths.instance_root))
-
-    def assertNoKeyIn(self, value):
-        no_key(self, value)
-
-    def test_a_refused_call_never_echoes_a_key_and_saves_nothing(self):
-        ordubashy = self.runtime.coordinator
-        for args in ({"action": "connect", "app_token": USER, "user_token": APP}, {"action": "connect", "app_token": APP},
-                     {"action": "connect", "app_token": APP, "user_token": USER, "extra": USER},
-                     {"action": "connect", "app_token": 7, "user_token": USER}, {"action": "status", "app_token": APP}):
-            answer = self.call(ordubashy, **args)
-            self.assertIn("code", answer)
-            self.assertNoKeyIn(answer)
-        self.assertIsNone(store.load(self.runtime.paths.instance_root))
-
-    def test_the_keys_are_not_stored_by_the_engine(self):
-        """A non-Signoff tool without file effects keeps its arguments only in the running call's memory: after a connect no
-        table of the operations store (idempotency receipts, action logs, signoffs, apply receipts, inbox) holds a key."""
-        self.call(self.runtime.coordinator, action="connect", app_token=APP, user_token=USER)
-
+    def overrides(self):
         with self.runtime.database.read() as uow:
-            tables = [row[0] for row in uow.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-            for table in tables:
-                for row in uow.connection.execute(f'SELECT * FROM "{table}"'):
-                    for value in tuple(row):
-                        if isinstance(value, (str, bytes)):
-                            text = value if isinstance(value, str) else value.decode("utf-8", "ignore")
-                            for key in KEYS:
-                                self.assertNotIn(key, text, table)
+            return setup.RuntimeHost._profile(uow, self.coordinator)[1]
 
+    def worker_registered(self):
+        from qorqut_slack.operations import PROGRAM
+        with self.runtime.database.read() as uow:
+            try:
+                self.authority.require_worker(self.authority.worker_id(PROGRAM, uow), None, uow)
+            except DomainError:
+                return False
+        return True
 
-    def test_the_worker_is_registered_once_and_sending_needs_the_grant(self):
-        coordinator = self.runtime.coordinator.principal_id
-        self.assertFalse(self.host.send_ready(coordinator))
+    def test_the_configured_ordubashy_is_the_installations_coordinator(self):
+        self.assertEqual(self.host.coordinator(), self.coordinator)
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE principals SET active=0 WHERE id=?", (self.coordinator,))
+        self.assertIsNone(self.host.coordinator())              # one that cannot act is none
+
+    def test_the_worker_is_registered_once_and_the_grant_keeps_an_owners_decision(self):
+        self.assertFalse(self.worker_registered())
         self.host.register_worker()
         self.host.register_worker()
-        self.assertFalse(self.host.send_ready(coordinator))
-        self.assertTrue(self.host.grant(coordinator))
-        self.assertTrue(self.host.send_ready(coordinator))
-        self.assertTrue(setup.RuntimeHost(self.runtime).grant(coordinator))      # already granted: nothing is changed
+        self.assertTrue(self.worker_registered())
+        self.assertNotIn(OPERATION, self.overrides())
+
+        class Granting(setup.RuntimeHost):
+            """The fixture has no ``permissions_set`` operation (the full host does), so the owner's grant is written to the
+            profile directly; ``RuntimeHost.grant``'s own early returns (a decision already there) still run."""
+
+            def grant(self, agent_id):
+                with self.runtime.database.read() as uow:
+                    _, overrides = self._profile(uow, agent_id)
+                if OPERATION in overrides:
+                    return super().grant(agent_id)
+                with self.runtime.database.transaction() as uow:
+                    uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.tool_policy',json(?)) "
+                                           "WHERE agent_id=?", (json.dumps({"overrides": {**overrides, OPERATION: "signoff"}}), agent_id))
+                return True
+        self.assertTrue(Granting(self.runtime).grant(self.coordinator))
+        self.assertEqual(self.overrides()[OPERATION], "signoff")
+        self.assertTrue(self.host.grant(self.coordinator))                   # already granted: nothing is changed
         with self.runtime.database.transaction() as uow:
             uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.tool_policy',json(?)) "
-                                   "WHERE agent_id=?", (json.dumps({"overrides": {OPERATION: "deny"}}), coordinator))
-        self.assertFalse(setup.RuntimeHost(self.runtime).grant(coordinator))     # the owner's deny is kept
-        self.assertFalse(self.host.send_ready(coordinator))
+                                   "WHERE agent_id=?", (json.dumps({"overrides": {OPERATION: "deny"}}), self.coordinator))
+        self.assertFalse(self.host.grant(self.coordinator))                  # the owner's deny is kept
 
+    def test_without_background_programs_the_worker_step_is_refused(self):
+        self.runtime.programs = ProgramRegistry()
+        with self.assertRaises(DomainError) as refused:
+            self.host.register_worker()
+        self.assertEqual(refused.exception.code, "operation_unavailable")
 
-class Request:
-    def __init__(self, body=None, headers=None):
-        self.body = json.dumps(body).encode() if body is not None else b""
-        self.headers = {"content-type": "application/json", "content-length": str(len(self.body)), **(headers or {})}
-
-    async def stream(self):
-        yield self.body
-
-
-class RoutesTest(Base):
-    def setUp(self):
-        super().setUp()
-        self.extension = Slack()
-        self.extension.setup = self.setup
-        self.handlers = {(route.method, route.path[-1]): route.handler for route in routes.owner_routes(self.extension)}
-
-    def api(self, principal_kind="human", principal_id="owner-1"):
-        installation = {"owner_principal_id": "owner-1"}
-        unit = NS(repository=lambda name: NS(get=lambda key: installation))
-
-        class Read:
-            def __enter__(self):
-                return unit
-
-            def __exit__(self, *_):
-                return False
-        return NS(context=lambda actor: (NS(principal_kind=principal_kind, principal_id=principal_id), None),
-                  runtime=NS(database=NS(read=Read)), statuses={})
-
-    def call(self, method, request=None, api=None):
-        try:
-            return asyncio.run(self.handlers[(method, "setup")](api or self.api(), request or Request(), object(), "request-1"))
-        except DomainError as problem:
-            return problem
-
-    def test_only_status_and_disconnect_are_declared(self):
-        self.assertEqual(set(self.handlers), {("GET", "setup"), ("POST", "setup")})
-        for route in routes.owner_routes(self.extension):
-            self.assertEqual(route.path, ("root", "extensions", "slack", "setup"))
-
-    def test_the_owner_reads_the_state_and_disconnects(self):
-        answer = self.call("GET")
-        self.assertEqual(answer.headers["cache-control"], "private, no-store")
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "not_set_up")
-        self.setup.connect(AGENT, APP, USER)
-        answer = self.call("GET")
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "connected")
-        self.assertNoKey(answer.body.decode())
-        answer = self.call("POST", Request({"action": "disconnect"}))
-        self.assertEqual(json.loads(answer.body)["data"]["state"], "not_set_up")
-        self.assertIsNone(self.record())
-        self.assertIn(("revoke", USER), FakeSlack.calls)
-
-    def test_anyone_but_the_owners_dashboard_is_refused(self):
-        self.setup.connect(AGENT, APP, USER)
-        self.assertEqual(self.call("GET", api=self.api("agent", AGENT)).code, "forbidden")
-        self.assertEqual(self.call("GET", api=self.api("human", "someone-else")).code, "forbidden")
-        self.assertEqual(self.call("GET", Request(headers={"authorization": "Bearer x"})).code, "forbidden")
-        self.assertEqual(self.call("POST", Request({"action": "connect"})).code, "validation_error")
-        self.assertEqual(self.call("POST", Request({"action": "disconnect", "x": 1})).code, "validation_error")
-        self.assertEqual(self.call("POST", Request({"action": "disconnect"}), api=self.api("agent", AGENT)).code, "forbidden")
-        self.assertEqual(self.setup.status()["state"], "connected")
+    def test_attention_writes_the_status_slack_shows(self):
+        self.host.attention(setup.RECONNECT_NOTE)
+        self.assertEqual(self.statuses, [("slack", "needs_attention", setup.RECONNECT_NOTE)])
+        self.assertNotIn("xapp", setup.RECONNECT_NOTE)
+        self.runtime.extension_registry = None
+        self.host.attention("whatever")                                      # no registry in this composition: nothing happens
 
 
 if __name__ == "__main__":

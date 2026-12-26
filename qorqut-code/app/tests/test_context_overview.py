@@ -11,6 +11,7 @@ from unittest import mock
 
 from jsonschema import Draft202012Validator
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_agentic.behavior.tool_help import defaults as instruction_defaults
 from qorqut_context import Pipeline
 from qorqut_context.engine import Context
@@ -178,7 +179,7 @@ class OwnerOnlyTests(unittest.TestCase):
         self.assertNotIn(reading_operations.DESCRIPTIONS["context_overview"], instruction_defaults().values())
         registry = builtin_registry()
         self.assertTrue(registry.metadata("context_overview").owner_only)
-        for agent in ("ordubashy", "global-worker", "learning-applier"):
+        for agent in ("ordubashy", "session", "learning-applier"):
             for scope in ("global", "project"):
                 decision = resolve_operation_policy("context_overview", {}, {}, registry, role_id=agent, scope=scope)
                 self.assertNotEqual(decision.mode, "allow", (agent, scope))
@@ -186,8 +187,9 @@ class OwnerOnlyTests(unittest.TestCase):
     def test_the_handler_refuses_anyone_but_a_human(self):
         absent = Path(tempfile.gettempdir()) / "nonexistent"
         operations = reading_operations.SharedContextOperations(SharedContextReader(absent / "c", absent / "r"))
+        overview, = [item for item in operations.descriptors() if item.name == "context_overview"]
         with self.assertRaises(DomainError) as refused:
-            operations._overview(SimpleNamespace(principal_kind="agent"), {})
+            overview.read(SimpleNamespace(principal_kind="agent"), {}, None, None)
         self.assertEqual(refused.exception.code, "forbidden")
 
 
@@ -213,7 +215,7 @@ class ThroughTheApplicationTests(unittest.TestCase):
         self.assertEqual(result.status, "ok", plain(result.error))
         self.assertEqual(plain(result.data), self.reader.overview())
         lead = replace(self.runtime.coordinator, role_artifact_ref=role("ordubashy"))
-        worker = replace(self.runtime.worker, role_artifact_ref=role("global-worker"))
+        worker = replace(self.runtime.worker, role_artifact_ref=role("session"))
         for agent in (lead, worker, replace(worker, source="worker"), replace(worker, source="dashboard")):
             result = self.call(agent)
             self.assertEqual(result.status, "error", agent.source)

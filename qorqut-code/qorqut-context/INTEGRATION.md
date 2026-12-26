@@ -42,7 +42,7 @@ the old-to-new path map for anyone migrating code or notes that still use the fo
 | `qorqut_operations.context_usage` | `qorqut_context.integration.usage` (ledger, collector, operations) |
 | host `shared_context` driver, loop, reader, service | `qorqut_context.integration.driver`, `.loop`, `.reading`, `.service` |
 | host question store and operations | `qorqut_context.integration.questions` |
-| the four storage contributions and their authority, delegation, history and policy declarations | `qorqut_context.integration.registration` |
+| the four storage contributions and their authority, history and policy declarations | `qorqut_context.integration.registration` |
 
 The host composes `qorqut_context.integration.service.compose_context(application, locations, settings, *, instruct_roles,
 coordinator)` and `ContextServices`, supplies explicit `ContextLocations`, and remains the only owner that starts and stops the
@@ -115,7 +115,10 @@ reference IDs remain intact. Namespace-local Task IDs prefer the Action's owning
 its associated projects and Global within the caller's grants. No comments, external URLs or models are read.
 Removals do not capture fresh excerpts. The queue freezes observations once: processing, retry and recovery use those
 same bytes, and existing queued or published filings are not rewritten. An input queued before `action_metadata`
-existed has none and submits exactly as before.
+existed has none and submits exactly as before. An early version stored `action_metadata` inside `provenance`, which is
+published. The driver blocks such an input before any attempt, not retryable and with the reason, and `context_queue_get`
+shows its payload without the metadata; it stays until it is discarded. In the same way the driver blocks an old Action
+input once a published daily digest carries a later revision of that Action, so the old text never becomes current again.
 
 The driver uses `transitions` with the active `system` principal
 only: `order`, `get`, `head`, `used_event_ids`, `request_automatic_retry`, `start_attempt(context_event_id)`,
@@ -134,8 +137,11 @@ control requested by the driver's system principal with `request_evidence.automa
 `start_attempt` consumes like an explicit one. The driver allows three automatic retries per input, after 1, 5 and 15
 minutes (`AUTOMATIC_RETRY_DELAYS`, `ContextSettings.retry_delays`). A refusal (Context's validation of the input such as its
 size, a missing prior source or an identical edit; an ownership refusal; a graph-edit refusal; a published event that is not
-this input) is never retried automatically. Once no automatic retry is left the input stays `blocked`, the coordinator gets
-its one `context.input_blocked` notice, and the input steps aside: later inputs go on, except one for the same source (the
+this input) is never retried automatically and its notice goes out at once. When the three are used up the input steps aside
+and the driver goes on by itself (`LATER_RETRY_DELAYS`, `ContextSettings.later_retry_delays`): every hour for a day, then
+once a day until it publishes or is discarded. Such a plan says `aside: true`; `order` lists it under `aside`. The coordinator
+gets its one `context.input_blocked` notice when that first day is over (`notify`), then one for each explicit retry that
+fails, and `context.input_unblocked` when the input publishes after such a notice. Once an input has stepped aside, later inputs go on, except one for the same source (the
 same `path` for a GENERAL input, the same Action for an Action input, as `context_filing.sources` binds them), which waits
 behind every earlier unfinished input of that source. Context keeps one unpublished draft at a time, so before another input
 begins the driver mechanically discards a draft a blocked input left behind (its retry stages it again from the frozen
@@ -210,8 +216,9 @@ and scope from storage and only accepts the bound job's own claimed worker (`run
 worker and active project); a presented receipt of another job, a cancelled or stopped job, a revoked worker or a changed
 definition is `forbidden` and stays unapplied. `completion.applied_marker(builder, uow, receipt, application)` is the
 fresh-row compare-and-set the host adds to the same prepared plan as its own source bookkeeping.
-`completion.verify_pending(uow, driver_id=, programs=)` marks an unapplied receipt `conflict` (`binding_changed`) when its job
-is gone or its frozen program definition is no longer registered, and returns it to `pending` when it matches again.
+`completion.verify_pending(uow, driver_id=, programs=, receipt_id=)` checks one unapplied receipt in its own unit of work:
+it marks it `conflict` (`binding_changed`) when its job is gone or its frozen program definition is no longer registered, and
+returns it to `pending` when it matches again.
 `completion.reconcile_stopped(uow, driver_id=, outcomes=)` is the cancellation seam: for unfinished bound inputs whose job is
 `cancel_requested`/`cancelled` it uses the queue's own controls with a system-principal request and the job, its state and
 its recorded error as the stored reason evidence (an unstarted input is discarded at once and its receipt recorded; a blocked
@@ -250,13 +257,11 @@ is the selected owning namespace; nothing is authority here (not the path, the m
   max_content_bytes=None) -> Admission(input_id, reserved_event_id, plan_digest, expected_revision)` prepares the binding first and
   its input second as two records of the host adapter's plan (one transaction; the deferred FK closes the pair). It refuses text that
   is not exactly the JSON plan, a digest that is not the SHA-256 of the text's UTF-8 bytes, a base that is not the plan's
-  `expected_revision`, attribution that does not name the builder's caller or that carries a delegation other than the caller's
-  own authenticated one, a namespace other than the caller's selected scope and a
+  `expected_revision`, attribution that does not name the builder's caller or that carries a delegation (delegation is gone), a namespace other than the caller's selected scope and a
   reserved event ID any queue input, attempt or other reservation holds (`conflict`).
-* The attribution's `delegation` value is closed and required: `null` for a direct caller, otherwise exactly `{binding_id,
-  assignment_id, generation}` (two canonical UUIDs and a positive integer, on an agent principal) copied from the authenticated
-  `InvocationContext` by `delegation_of(ctx)`; no credential, hash, lease or decision is ever part of it. `admit`, the database
-  (a binding trigger) and every `load` enforce the shape, and `admit` also requires it to equal the builder's context.
+* The attribution's `delegation` value is required and is `null`: durable delegation is gone, and the key stays because the
+  stored shape (a binding trigger and every `load`) still checks it. A binding stored earlier with a delegation object still
+  reads, and its edit is refused when it is rechecked. `admit` refuses any other value.
 * The database refuses: a reserved-path input without its matching binding (the path, `add`, fixed metadata with exactly three
   fields, exactly five payload fields, the same submitter as the attribution, a null event ID and attempt zero); a binding for an
   input that already exists or for a non-GENERAL input; a reservation of an event ID some input or attempt used; an attempt or input

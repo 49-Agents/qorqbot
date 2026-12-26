@@ -51,7 +51,7 @@ test('a browser action chip wears the browser icon, says Browser and leaves othe
   assert.equal(q.askKind({input: {kind: 'draft_review'}}), null);
 });
 
-browserTest('the chip opens the browser action panel: heading, live view, note and two answers, no radios', async () => {
+browserTest('the chip opens the browser action panel: heading, live view, note, Later and two answers, no radios', async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable, args: ['--allow-file-access-from-files']});
   try {
     const page = await browser.newPage({viewport: {width: 800, height: 700}}), errors = [];
@@ -59,12 +59,13 @@ browserTest('the chip opens the browser action panel: heading, live view, note a
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    const chipEl = page.locator('[data-signoff-key="browser"]');
+    const chipEl = page.locator('[data-signoff-group="browser"]');
     await chipEl.waitFor();
-    assert.equal(await chipEl.getAttribute('aria-label'), 'Browser action Sign in to Mercury');
+    assert.equal(await chipEl.getAttribute('aria-label'), 'Browser actions · 3');
+    assert.equal(await chipEl.locator('.focus-group-count').textContent(), '3');
     assert.equal(await chipEl.locator('.attention-signoff').getAttribute('data-signoff-kind'), 'browser');
     assert.equal(await chipEl.locator('svg').count(), 1);
-    await chipEl.click();
+    await chipEl.click();await page.locator('.focus-queue-row[data-queue-id="browser"]').click();
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
     const panel = await page.evaluate(() => {
       const row = document.querySelector('.sg-row[data-id="browser"]'), live = row.querySelector('.sg-browser-tab .aglive');
@@ -83,7 +84,7 @@ browserTest('the chip opens the browser action panel: heading, live view, note a
     assert.equal(panel.live, true); assert.equal(panel.chip, 0);
     assert.deepEqual(panel.mounts, [[AGENT, TAB, false]]);
     assert.equal(panel.injected, 0); assert.equal(panel.pwned, false);
-    assert.deepEqual(panel.buttons, [['Could not do it', 'respond', 'not_done', false], ['Done', 'respond', 'done', true]]);
+    assert.deepEqual(panel.buttons, [['Later', 'later', undefined, false], ['Could not do it', 'respond', 'not_done', false], ['Done', 'respond', 'done', true]]);
     assert.equal(panel.note, 'Add a note (optional)'); assert.equal(panel.noteLabel, 'Note (optional)');
     assert.equal(panel.asks, true); assert.equal(panel.overflow, false);
     // A repaint keeps the same live view (no remount) and the typed note.
@@ -141,7 +142,7 @@ browserTest('a tab that closes while the panel is open swaps the live view for t
     await page.goto(fixture);
     await page.evaluate(() => openItem('browser'));
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-browser-tab .aglive');
-    await page.evaluate(() => { items.browser.__tab = tabs.closed; return sgRefresh(); });
+    await page.evaluate(() => { items.browser.__tab = tabs.closed; return Promise.all([...sgViews].map(v => v.refresh())); });
     await page.waitForFunction(() => document.querySelector('.sg-row[data-id="browser"] .sg-browser-tab')?.textContent === 'This tab is no longer open.');
     assert.equal(await page.locator('.sg-browser-tab .aglive').count(), 0);
     assert.equal(await page.evaluate(() => liveMounts[0].disposed), true);
@@ -157,7 +158,7 @@ browserTest('the card\'s live view offers full screen: the tab moves to a window
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    await page.locator('[data-signoff-key="browser"]').click();
+    await page.locator('[data-signoff-group="browser"]').click();await page.locator('.focus-queue-row[data-queue-id="browser"]').click();
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
     assert.equal(await page.evaluate(() => typeof liveMounts[0].expand), 'function', 'the live view is given the full-screen callback');
     // Pressing the button: the picked tab goes full screen, the card's own view is closed, the card says so.

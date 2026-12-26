@@ -18,7 +18,8 @@ function rig() {
   const timers = new Map(), handlers = {back:[], change:[]}, listeners = {}, calendarChanges = new Set(), toasts = [];
   const reads = {signoffs:0,reminders:0,calendar:0}, active = {signoffs:0,reminders:0,calendar:0}, maxActive = {signoffs:0,reminders:0,calendar:0};
   const holds = new Set(), gates = {signoffs:[],reminders:[],calendar:[]}, fail = new Set();
-  const data = {signoffs:[{id:'s1',title:'One',state:'pending',operation_name:'x',proposal_revision:1,payload_hash:'h'}]};
+  const data = {signoffs:[{id:'s1',title:'One',state:'pending',operation_name:'x',proposal_revision:1,payload_hash:'h'}], reminders:[]};
+  let queueReads = 0, reminderHooks = null;
   let maxTimers = 0;
   async function read(name, result) {
     reads[name]++; active[name]++; maxActive[name] = Math.max(maxActive[name], active[name]);
@@ -31,9 +32,10 @@ function rig() {
   class FakeDate extends Date { static now() { return now; } }
   const context = {Date:FakeDate, Promise, Map, Set, URLSearchParams, AbortController, JSON, Intl, esc:value => String(value ?? '').replace(/"/g,'&quot;'),
     coreData:x => x, accessLost:() => false, document:{hidden:false, addEventListener(){}}, window:{addEventListener(){}}, T_VIEW_ICON:{calendar:''},
-    api:async url => url.startsWith('/root/signoffs') ? read('signoffs', () => ({items:data.signoffs.map(s => ({...s})), next_cursor:null})) : {items:[]},
+    api:async url => url.startsWith('/root/signoffs') ? read('signoffs', () => ({items:data.signoffs.map(s => ({...s})), next_cursor:null})) : (url === '/root/attention-queue' && queueReads++, {items:[]}),
     post:async () => ({items:[]}), calendarChanges, remVerifiedOwner:async () => 'owner', remAttempts:new Map(), toast:text => toasts.push(text),
-    remindersOwnerDue:() => read('reminders', () => []),
+    remindersOwnerDue:() => read('reminders', () => data.reminders.map(item => ({...item}))),
+    remindersOpenDetail:(item, hooks) => { reminderHooks = hooks; return {isCurrent:() => true, close:async () => {}, onDispose(){}}; },
     calendarQueueLoad:() => read('calendar', () => ({items:[],calendars:[],errors:[]})),
     setTimeout:(fn, ms) => { timers.set(++seq, {fn, at:now + ms}); maxTimers = Math.max(maxTimers, timers.size); return seq; },
     clearTimeout:id => timers.delete(id), onTabBack:fn => handlers.back.push(fn), onChange:(kinds, scope, fn) => handlers.change.push({kinds, fn}), tabHiddenFor:() => false};
@@ -51,33 +53,36 @@ function rig() {
   };
   const release = name => { gates[name].splice(0).forEach(resolve => resolve()); };
   return {context, host, advance, release, holds, fail, data, reads, active, maxActive, handlers, listeners, calendarChanges, toasts, timers,
-    get maxTimers() { return maxTimers; },
+    get maxTimers() { return maxTimers; }, get queueReads() { return queueReads; }, get reminderHooks() { return reminderHooks; },
+    reminderChip: key => ({dataset:{reminderKey:key}, closest(selector){ return selector.includes('[data-reminder-key]') ? this : null; }}),
     changeSignoffs: () => handlers.change.filter(h => h.kinds.includes('signoffs')).forEach(h => h.fn()),
     tabBack: () => handlers.back.forEach(fn => fn()),
-    chip: key => ({dataset:{signoffKey:key}, closest(selector){ return selector.split(',').some(part => part.trim() === '[data-signoff-key]') ? this : null; }}),
+    chip: kind => ({dataset:{signoffGroup:kind}, closest(selector){ return selector.split(',').some(part => part.trim() === '[data-signoff-group]') ? this : null; }}),
     button: attribute => ({dataset:{}, closest(selector){ return selector.split(',').some(part => part.trim() === attribute) ? this : null; }})};
 }
 const counts = r => NAMES.map(name => r.reads[name]);
+
+// The plain approvals share one chip: how many it counts.
+const stacked = host => Number(host.innerHTML.match(/data-signoff-group="approval"[\s\S]*?focus-group-count">(\d+)</)?.[1] || 0);
 
 // ---------------------------------------------------------------- behaviour that must not change
 test('Signoff chips are painted from a completed Signoff read', async () => {
   const r = rig(), host = r.host();
   r.context.queue.mountSignoffs(host); await flush();
-  assert.match(host.innerHTML, /data-signoff-key="s1"/);
+  assert.equal(stacked(host), 1);
   assert.equal(host.hidden, false);
 });
 
-test('a failed source shows its retry button and the button reads again', async () => {
-  for (const [name, attribute, pattern] of [['signoffs','data-signoffs-retry',/data-signoffs-retry/],['reminders','data-reminders-retry',/data-reminders-retry/],['calendar','data-calendar-retry',/data-calendar-retry/]]) {
+test('a failed source shows no retry button and reads again on its own', async () => {
+  for (const name of ['signoffs', 'reminders']) {
     const r = rig(), host = r.host();
     r.fail.add(name);
     r.context.queue.mountSignoffs(host); await flush();
-    assert.match(host.innerHTML, pattern, name);
+    assert.doesNotMatch(host.innerHTML, /retry/i, name);
     const before = r.reads[name];
     r.fail.delete(name);
-    r.listeners.click({target:r.button('[' + attribute + ']'), currentTarget:host}); await flush();
-    assert.equal(r.reads[name], before + 1, name);
-    assert.doesNotMatch(host.innerHTML, pattern, name);
+    await r.advance(70000); await flush();
+    assert.ok(r.reads[name] > before, name + ' reads again by itself');
   }
 });
 
@@ -128,11 +133,11 @@ test('a new Signoff is read and painted while the calendar read is still open', 
   const r = rig(), host = r.host();
   r.holds.add('calendar');
   r.context.queue.mountSignoffs(host); await flush();
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s2"/);
+  assert.equal(stacked(host), 1);
   r.data.signoffs.push(second);
   r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/, 'painted before the calendar is released');
+  assert.equal(stacked(host), 2, 'painted before the calendar is released');
   assert.equal(r.reads.calendar, 1);
   r.holds.clear(); r.release('calendar'); await flush();
   assert.equal(r.reads.calendar, 1);
@@ -145,7 +150,7 @@ test('a new Signoff is read and painted while the reminders read is still open',
   r.data.signoffs.push(second);
   r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/);
+  assert.equal(stacked(host), 2);
   assert.equal(r.reads.reminders, 1);
 });
 
@@ -164,33 +169,50 @@ test('a Signoff change reads Signoffs only', async () => {
   assert.deepEqual(counts(r), [2,1,1]);
 });
 
-test('tab return and retry buttons read all three sources, each once', async () => {
+test('tab return reads all three sources, each once', async () => {
   const r = rig(), host = r.host();
   r.context.queue.mountSignoffs(host); await flush();
   r.tabBack(); await flush();
   assert.deepEqual(counts(r), [2,2,2]);
-  r.listeners.click({target:r.button('[data-signoffs-retry]'), currentTarget:host}); await flush();
-  assert.deepEqual(counts(r), [3,3,3]);
 });
 
-test('a decision in the row re-reads Signoffs while the calendar is held, and the decided chip leaves at once', async () => {
+test('a decision in the row leaves its chip at once and reads nothing itself; the change it announces reads Signoffs once', async () => {
   const r = rig(), host = r.host();
   r.data.signoffs.push(second);
   let hooks;
   const handle = {isCurrent:() => true, close:async () => {}, onDispose(){}};
   r.holds.add('calendar');
   r.context.queue.mountSignoffs(host, undefined, (item, h) => { hooks = h; return handle; }); await flush();
-  assert.match(host.innerHTML, /data-signoff-key="s1"/);
-  r.listeners.click({target:r.chip('s1'), currentTarget:host}); await flush();
+  assert.equal(stacked(host), 2);
+  assert.equal(r.context.queue.openSignoff('s1'), true); await flush();
   assert.ok(hooks, 'the Signoff opened');
   r.data.signoffs.splice(0, 1);                       // the server has decided it
   hooks.onResolved();
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s1"/, 'gone before any read ends');
+  assert.equal(stacked(host), 1, 'gone before any read ends');
   await flush();
+  assert.equal(r.reads.signoffs, 1, 'the decision itself reads nothing: the change event it announces does');
+  r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/);
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s1"/);
+  assert.equal(stacked(host), 1);
   assert.equal(r.reads.calendar, 1, 'the calendar is still the first read');
+});
+
+test('resolving a reminder reads the reminders and the attention queue again once, as it always did', async () => {
+  const r = rig(), host = r.host();
+  r.data.reminders.push({reminder_id:'rem1', text:'Call Ada', due_at:'2026-01-01T00:00:00Z', state:'due', occurrence_id:'o1', revision:1});
+  r.context.queue.mountSignoffs(host); await flush();
+  assert.match(host.innerHTML, /data-reminder-group="reminders"/);
+  // A bell chip with one reminder opens that reminder at once; with several it opens their list.
+  r.listeners.click({target:{dataset:{reminderGroup:'reminders'}, closest:s => s.includes('[data-reminder-group]') ? {dataset:{reminderGroup:'reminders'}} : null}, currentTarget:host}); await flush();
+  assert.ok(r.reminderHooks, 'the reminder opened');
+  const before = {reminders:r.reads.reminders, queue:r.queueReads};
+  // The reminder is read as no longer due (done elsewhere): the open card resolves, and nothing else reads the reminders for it.
+  r.data.reminders.length = 0;
+  r.reminderHooks.onChange({reminder_id:'rem1', state:'done', occurrence_id:'o1'}, 'schedules_get'); await flush();
+  assert.equal(r.reads.reminders - before.reminders, 1);
+  assert.equal(r.queueReads - before.queue, 1);
+  assert.doesNotMatch(host.innerHTML, /data-reminder-group/);
+  assert.equal(r.reads.signoffs, 1, 'a reminder does not read the Signoffs');
 });
 
 test('a calendar read that never ends does not stop the Signoff and reminder reads every 60 seconds', async () => {
@@ -207,18 +229,18 @@ test('over five minutes with nothing happening each source is read once per 60 s
   assert.deepEqual(counts(r), [1,1,1]);
   await r.advance(300000);
   assert.deepEqual(counts(r), [6,6,6]);
-  // The three source timers and the Focus queue's own timer; never one per trigger.
-  assert.ok(r.maxTimers <= 4, 'most timers pending at once: ' + r.maxTimers);
-  assert.ok(r.timers.size <= 4);
+  // The three source timers, the Focus queue's own timer and the minute repaint timer; never one per trigger.
+  assert.ok(r.maxTimers <= 5, 'most timers pending at once: ' + r.maxTimers);
+  assert.ok(r.timers.size <= 5);
   for (let i = 0; i < 20; i++) { r.changeSignoffs(); r.tabBack(); r.calendarChanges.forEach(fn => fn()); await flush(); r.tabBack(); }
-  assert.ok(r.timers.size <= 4, 'still at most four after many triggers: ' + r.timers.size);
+  assert.ok(r.timers.size <= 5, 'still at most five after many triggers: ' + r.timers.size);
 });
 
 test('no source has two reads at once, and a storm of triggers gives one trailing read per source', async () => {
   const r = rig(), host = r.host();
   NAMES.forEach(name => r.holds.add(name));
   r.context.queue.mountSignoffs(host); await flush();
-  for (let i = 0; i < 5; i++) { r.changeSignoffs(); r.calendarChanges.forEach(fn => fn()); r.listeners.click({target:r.button('[data-calendar-retry]'), currentTarget:host}); }
+  for (let i = 0; i < 5; i++) { r.changeSignoffs(); r.calendarChanges.forEach(fn => fn()); r.tabBack(); }
   await flush();
   assert.deepEqual(counts(r), [1,1,1]);
   r.holds.clear(); NAMES.forEach(name => r.release(name)); await flush();

@@ -20,6 +20,8 @@ IDENTITY = ("-c", "user.name=Another process", "-c", "user.email=other@example.i
 def remove_tree(path):
     """Remove a tree: Windows keeps the read-only mark Git gives the object files of a repository."""
     def clear(function, name, error):
+        if os.name != "nt":      # elsewhere this mark does not prevent a removal, and the new mode would lock a folder
+            raise error
         os.chmod(name, stat.S_IWRITE)
         function(name)
     shutil.rmtree(path, onexc=clear)

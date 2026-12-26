@@ -23,8 +23,11 @@ types into an agent.
 | `GET  chat?limit=&before=&conversation=&provider=` | Current state (below). `limit` 1–100 (default 50). `before` is an entry `position` cursor (older page). `conversation` **and** `provider` together select another captured conversation of the same agent as a view-only archive; a default request omits both. |
 | `GET  chat/history?before=&limit=&conversation=&provider=` | Older entries only: `{entries, older, rendered_boundary}`. `before` is required; `conversation` + `provider` select the conversation as above. |
 | `GET  chat/events?cursor=` | Server-sent events (below). `Last-Event-ID` resumes. |
-| `POST chat/messages` `{text, idempotency_key, expected_binding}` | Admit one owner message for the pinned session (below). All three fields are required. Returns at once. |
-| `POST chat/attachments` raw bytes | Owner-only copy to the selected agent's downloads; headers `Idempotency-Key`, percent-encoded UTF-8 `X-File-Name`, and `X-Chat-Binding`. Returns `{id,name,size,path,url,reference}`. |
+| `GET chat/commands?client=claude\|codex` | Built-in slash commands plus the owner's and agent's Claude commands. Managed `/compact` and `/clear` have `where:"qorqbot"`; the Terminals catalog is unchanged. |
+| `POST chat/messages` `{text, idempotency_key, expected_binding?}` | Admit one owner message for the pinned session, or hold it during a managed compaction (below). The pin may be omitted during compaction. Returns at once. |
+| `POST chat/compact` `{expected_binding?, note?}` | Ask Qorqbot to file a handoff and continue in a fresh conversation. Returns `{compaction, started, waits_for_session}`. `note`, when non-empty, is trimmed and 1–2000 characters. |
+| `POST chat/clear` `{idempotency_key, expected_binding?}` | Close the conversation and start fresh with only the clear notice. Returns `{cleared:{id,closed,session}}`; repeating the key returns the first result. |
+| `POST chat/attachments` raw bytes | Owner-only copy to the selected agent's downloads; headers `Idempotency-Key`, percent-encoded UTF-8 `X-File-Name`, and `X-Chat-Binding` (optional during a managed compaction). Returns `{id,name,size,path,url,reference,binding_id,held?}`. |
 | `POST /api/root/thread-attachments` raw bytes | Owner-only Task-thread file copy to the configured Ordubashy's downloads, also while offline. Headers `Idempotency-Key` and percent-encoded UTF-8 `X-File-Name`; the same result shape and 25 MB bound. Saving sends no message. Normal Task/private-channel authorization still applies when posting the returned reference. |
 | `POST chat/read` `{sequence}` | Move the owner's read boundary to a completed reply: `{last_read_sequence, newest_sequence}`. |
 
@@ -35,9 +38,10 @@ File selection stays in the browser until Send. The client first uploads each fi
 returned local-file Markdown reference in its normal `chat/messages` text. Claude/Codex receives the local path, never file
 bytes. The owner sees a reference card using the existing file viewer. Files live in the recipient's
 `downloads/<upload-id>/` so matching names never overwrite each other; retrying the same upload key and bytes returns the
-same file. Uploads require the exact live captured binding and normal write admission. A failed upload admits no message;
+same file. Uploads require the exact live captured binding and normal write admission, except during a managed compaction when
+the receipt is bound to that compaction. A failed upload admits no message;
 a later failed message leaves its saved files available for an explicit resend. Files are not automatically deleted.
-No schema, transcript format, runtime input adapter or agent lifecycle change is required.
+No transcript format, runtime input adapter or agent lifecycle change is required.
 
 ## State (`GET chat`)
 
@@ -52,15 +56,17 @@ No schema, transcript format, runtime input adapter or agent lifecycle change is
              provider: "claude" | "codex" | null, conversation_id: string | null,
              transport: "terminal" | "codex_queue" | null,
              binding: SessionBinding | null,  // the exact open binding a fresh observation matches; see below
-             detail: string },          // owner-readable status line
+             detail: string,
+             compaction: null | { id, reason: "context" | "owner", stage: "asking" | "replacing", requested_at: iso } },
   revision: int, cursor: int,           // durable visible-change counter; the same number is the event-stream position
   conversation: { conversation_id, provider, complete, finalized, error: string | null, captured_length,
-                  continues: { conversation_id, provider, at: iso } | null } | null,  // the conversation before a compaction; see below
+                  continues: { conversation_id, provider, at: iso, reason: "context" | "owner" | "clear" } | null } | null,
   conversations: [ { conversation_id, provider, updated_at, current: bool } ],  // current = the default conversation, never the selected one
   entries: [ Entry ],                   // oldest first, at most `limit`
   older: int | null,                    // pass as `before` for the next older page; null = start of the conversation
   rendered_boundary: int,               // newest completion sequence among the completed assistant entries this page returns (0 = none); acknowledge THIS
   inputs: [ Input ],                    // the agent's 30 most recent application inputs, descending by sequence (newest first)
+  held: [ HeldInput ],                  // up to the 30 newest held or undelivered owner messages, in send order
   last_read_sequence: int,              // owner read boundary
   newest_sequence: int                  // newest completed reply of the whole agent: informational only, never an acknowledgement
 }
@@ -81,9 +87,13 @@ stays view-only. A native conversation id alone is ambiguous across providers, s
 is `validation_error`, as is a provider other than `claude`/`codex`), and a pair this agent never captured is `not_found`; it
 never falls back to another conversation.
 
-`conversation.continues` is always present. It names the conversation that Qorqut's own compaction closed to open this one
-(`docs/COMPACTION.md`): its `conversation_id`, its `provider` (the same as this conversation's) and `at`, when this conversation
-was opened. It is `null` for a conversation no compaction opened, and when the earlier conversation was not captured for this
+`session.compaction` is `null` unless a context or owner compaction row is waiting to open. It reports that row; `stage` is
+`replacing` after the handoff is filed or the controller gives up, and `asking` before then. A clear row is already opened and
+never counts as waiting.
+
+`conversation.continues` is always present. It names the conversation that Qorqut closed to open this one
+(`docs/COMPACTION.md`): its `conversation_id`, its `provider` (the same as this conversation's), `at`, and `reason` (`context`,
+`owner` or `clear`). It is `null` for a conversation no recorded replacement opened, and when the earlier conversation was not captured for this
 agent under the same provider. A client shows the earlier conversation above this one by reading it as a selected archive:
 its newest page with `GET chat?conversation=&provider=` and older pages with `chat/history`. The earlier conversation has a
 `continues` of its own when a compaction opened it too. The link is recorded a moment after the fresh conversation becomes
@@ -164,24 +174,25 @@ conversation is starting and enable itself when `reason` becomes `live`.
   input_type: "chat" | "telegram" | "broadcast" | "direct_message" | "inbox_nudge" | "bootstrap_recovery",
   state: "waiting" | "submitting" | "submitted" | "uncertain" | "failed" | "undelivered",
   reason: string | null, body: string | null, session_id,
-  binding: SessionBinding | null,       // the session this input was admitted for; kept after that session ends
+  binding: SessionBinding | null,       // the session this input was admitted for; kept after that session ends (waiting: the open one)
   idempotency_key: string | null,       // the key the owner sent; only for origin "owner" + input_type "chat", else null
   evidence: object, created_at, settled_at }
 ```
 
 * `binding` is resolved from the input's immutable session reference, so a fresh page load still names the exact conversation and
-  generation an old receipt belongs to, whether or not that session is still open. An input is never moved to a replacement
-  session. A client shows or offers anything about a receipt only for the provider/conversation of its `binding`, never by a
+  generation an old receipt belongs to, whether or not that session is still open. Only an owner Chat message that still waits
+  goes to the agent's next session; while one is open, its `binding` names that session. A client shows or offers anything about a receipt only for the provider/conversation of its `binding`, never by a
   remembered mapping and never by treating an unknown binding as the current one.
 * `idempotency_key` lets the page that sent a Chat message find its own receipt. It is receipt metadata (there is no second
   message store); the source keys of Telegram, broadcast, direct-message and inbox inputs are internal and always `null` here.
 
-* `waiting` — admitted, nothing typed; it is typed into **the conversation it was admitted for** when that composer is ready (the
-  owner's draft is never touched). `submitting` — the claim before typing. `submitted` — the submit key was sent (the transcript,
+* `waiting` — admitted, nothing typed; it is typed when the agent's composer is ready (the owner's draft is never touched). An
+  owner Chat message stays `waiting` when its session ends and is delivered once, in order, to the agent's next one; an agent
+  that is asleep and on is opened for it. Every other input is only for the session it was admitted for. `submitting` — the claim before typing. `submitted` — the submit key was sent (the transcript,
   not this record, is the confirmation; processing is not confirmed). `uncertain` — it may have reached the session; it is
   **never retyped** (show "may not have been delivered; check the conversation", offer no automatic resend). `failed` — definitely
-  not typed (refused by the transport). `undelivered` — definitely not typed because the session ended or a different
-  conversation took over; the composer may offer to resend the text (the application keeps `body` for a waiting input only).
+  not typed (refused by the transport). `undelivered` — definitely not typed and no longer due: another input than an owner
+  Chat message whose session ended, `/exit`, a restored copy, or an agent that is no longer active; the composer may offer to resend the text (the application keeps `body` for a waiting input only).
 * `body` is the text the application still holds only while the native conversation certainly does not hold the message
   (`waiting`, and `failed`/`undelivered` so the composer can show or resend it, and `uncertain` so the owner can compare); it is
   cleared once `submitted`, and a private payload (Telegram relay) is never stored at all. There is no writable normalized
@@ -192,10 +203,25 @@ conversation is starting and enable itself when `reason` becomes `live`.
   `undelivered` may be offered for resend; an `uncertain` one is never resent, and a system or relayed input is never presented
   as an owner Chat message.
 
+### Held input
+
+```
+{ id, kind: "held", sequence: int, origin: "owner", input_type: "chat",
+  state: "held" | "undelivered", reason: string | null, body: string | null,
+  idempotency_key: string, compaction_id, created_at, settled_at }
+```
+
+`held` includes the newest 30 held and undelivered rows in oldest-first send order. A released row leaves `held` and appears as
+an ordinary `Input` in `inputs` with the same `idempotency_key`. A held send returns `{input: HeldInput, binding: null, created,
+held: true}`; the pin is ignored, and an exact retry returns the same held row. If the same key was released, a retry returns its
+ordinary input response. An undelivered row remains visible until it leaves the 30-row window and can be resent with a new key.
+An upload during a managed compaction returns the saved file fields with `binding_id: null, held: true`; its saved receipt uses
+`binding: "compaction:<compaction_id>"`. The file reference is sent with the held message.
+
 ## Send (`POST chat/messages`)
 
-Body `{ "text": 1–17000 chars, "idempotency_key": 8–120 chars, "expected_binding": <binding_id> }`; all three are required and
-there is no unpinned form. `expected_binding` is the `session.binding.binding_id` the page last saw (the opaque id of an exact
+Body `{ "text": 1–17000 chars, "idempotency_key": 8–120 chars, "expected_binding"?: <binding_id> }`. The pin is required except
+while a managed compaction is waiting to open. `expected_binding` is the `session.binding.binding_id` the page last saw (the opaque id of an exact
 native session), not a new authority. Response `{ input: Input, binding: SessionBinding, created: bool }`; `binding` is the
 input's own, equal to `input.binding`.
 
@@ -214,10 +240,17 @@ input's own, equal to `input.binding`.
 * Refusals (no input stored; all 422 unless noted): `terminal_offline` (no verified live session — Chat never starts one),
   `capture_disabled`, `capture_not_ready` (retry once the session publishes its transcript), `operation_unavailable` (503;
   sandbox/remote target), `unsupported_runtime`, `terminal_changed`,
+  `session_command` (`/compact` or `/clear`: use the dedicated composer action; it is never sent to the agent),
   `terminal_required` (a Codex built-in slash command sent to a shared Codex server, which takes plain text and cannot run it;
   decided for a new request only, after the pin check and before anything is stored; other text such as `/tmp/foo` is not affected),
   `not_found` (404), `forbidden` (403), `validation_error` (empty/oversized/control characters/bad key or missing/malformed pin),
   `idempotency_conflict` (409).
+
+The compact route returns a row shaped as `{id, reason:"owner", stage, requested_at}`. `started:false` means a context or owner
+compaction was already waiting; `waits_for_session:true` means the agent had no open session and is being woken. In Terminals mode
+both owner actions return `not_managed`. Other route refusals are `compaction_off` (`/compact` while Qorqbot's compaction is off)
+and `compaction_running` (`/clear` while a compaction or staged opening is under way). `/clear` rows use reason `clear`, record
+the idempotency key, and have `opened_at` immediately because no handoff is filed.
 
 ## Events (`GET chat/events`)
 

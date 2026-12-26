@@ -1,86 +1,43 @@
-"""Generic writer barrier for full-installation recovery.
-
-The caller must supply concrete writer controllers.  SQLite claims are only a last check: they do not identify
-arbitrary processes which can still write a project checkout or persistent home.
-
-This module owns the barrier's ordering and its refusal rules. The order is: refuse new mutations (waiting for
-nothing), drain every writer controller so already admitted work finishes its receipts with the resources it owns,
-and only then take the installation exclusive lock, wait for the admitted units to leave, close the database
-maintenance gate and freeze the host and container writers. Closing the gate or taking the lock first would make
-an admitted receipt unable to complete behind the maintenance state it was admitted before. Each controller
-yields one verified ``QuiescenceProof``; a void ``stop`` is proof only by its documented stop/join contract and
-any other result is none. An unverified or failed drain/thaw leaves both the gate and admission closed. The
-writer inventory is complete or the barrier refuses: every required writer class has a concrete controller or a
-``KnownZeroWriters`` whose emptiness is verified when the barrier runs, and a missing one is never read as zero.
-Process inventory and its freeze/thaw implementation are a host controller passed in as ``host_writers``; a host
-that also runs writers it can only pause (containers) passes their controller as the optional ``container_writers``.
-Constructing a quiescer starts and stops nothing.
-
-A window yields one ``RecoveryBarrierProof``, issued only after every drain and freeze succeeded, the maintenance and
-admission boundary is closed, the claims are clear and the exclusive installation lock is held. The proof is not a
-flag: it is the issuing quiescer's one current active generation, bound to the creating process and thread and to the
-frozen source database's canonical path and file identity, and it is revoked before anything is thawed, resumed or
-unlocked, on every exit. A recovery capture presents it (``verify_active``, ``require_database``) wherever it must prove
-that the installation is still quiescent. It coordinates trusted code in this process; it is not isolation from code
-running as the same operating-system user.
-"""
+"""The writer barrier around a copy of the whole installation. A window is undone however it ends; what cannot be proven stopped, or
+a stored gate that the disk does not let open, keeps this process refusing writes until ``settle`` succeeds."""
 
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 import logging
 import os
-from pathlib import Path
 import threading
 from time import monotonic
-from typing import Protocol
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import ChangeSet, DomainError
+
 from .admission import RecoveryAdmission
+from .database import DatabaseIdentity, could_not_write
+from .queue_indexes import HALF_DONE
+from .receipts import stays_inside
 from .recovery_gate import DatabaseMaintenanceGate
 
 LOGGER = logging.getLogger(__name__)
-# The writer classes every installation of the engine has; a composition declares more through ``required``.
-CORE_WRITERS = ("background", "signoffs", "browser")
+
+
+def _refusal(message, **more):
+    return DomainError("recovery_not_quiescent", message, **more)
 
 
 class UnprovenStop(TimeoutError):
-    """A stop returned (or reported) without positive evidence that the worker stopped; it is a failed drain like a
-    join timeout, never a stop."""
+    """Counts as a drain that did not end in time."""
 
 
 @dataclass(frozen=True)
 class QuiescenceProof:
-    """A controller's observed, bounded drain or freeze outcome."""
     controller: str
     state: str
 
 
-@dataclass(frozen=True)
-class DatabaseIdentity:
-    """A database file as the operating system identifies it: canonical path, device and inode."""
-    path: Path
-    device: int
-    inode: int
-
-    @classmethod
-    def of(cls, path):
-        try:
-            resolved = Path(path).resolve(strict=True)
-            info = resolved.stat()
-        except (OSError, TypeError, ValueError):
-            raise DomainError("recovery_not_quiescent", "Recovery database identity is unavailable") from None
-        return cls(resolved, info.st_dev, info.st_ino)
-
-
 @dataclass(frozen=True, eq=False)
 class RecoveryBarrierProof:
-    """The active proof that a ``RecoveryQuiescer`` window is established, yielded by ``quiesce`` and by nothing else.
-
-    It has no switch a caller can set: it is active only while it is the issuing quiescer's current proof, in the
-    process and thread that created it, with the database file it froze. ``controllers`` (the verified drain and freeze
-    proofs) and ``source`` are read-only evidence, never authorization by themselves."""
     generation: int
     process_id: int
     thread_id: int
@@ -89,43 +46,23 @@ class RecoveryBarrierProof:
     issuer: object = field(repr=False)
 
     def verify_active(self):
-        """Raise ``recovery_not_quiescent`` unless this exact proof is the issuing barrier's current window."""
-        issuer = self.issuer
-        if issuer._active is not self or issuer._generation != self.generation:
-            raise DomainError("recovery_not_quiescent", "The recovery barrier proof is not the active window")
-        if (os.getpid(), threading.get_ident()) != (self.process_id, self.thread_id):
-            raise DomainError("recovery_not_quiescent", "The recovery barrier proof belongs to another process or thread")
-        if not getattr(issuer.admission, "refusing", False):
-            raise DomainError("recovery_not_quiescent", "Write admission is no longer closed for the recovery window")
-        if DatabaseIdentity.of(self.source.path) != self.source:
-            raise DomainError("recovery_not_quiescent", "The frozen database file was replaced during the recovery window")
+        if self.issuer._active is not self or self.issuer._generation != self.generation:
+            raise _refusal("The recovery barrier proof is not the active window")
+        if (self.process_id, self.thread_id) != (os.getpid(), threading.get_ident()):
+            raise _refusal("The recovery barrier proof belongs to another process or thread")
+        if not getattr(self.issuer.admission, "refusing", False):
+            raise _refusal("Write admission is no longer closed for the recovery window")
+        if self.source.replaced():
+            raise _refusal("The frozen database file was replaced during the recovery window")
 
     def require_database(self, database):
-        """Verify the window, then that ``database`` is the very file it froze (canonical path and file identity)."""
         self.verify_active()
         if DatabaseIdentity.of(getattr(database, "path", None)) != self.source:
-            raise DomainError("recovery_not_quiescent", "The database is not the one this recovery barrier froze")
-
-
-class DrainController(Protocol):
-    """A writer that can be drained and later resumed (a service with ``stop``/``start`` via ``BoundedWriter``,
-    or a host controller such as the browser leases)."""
-
-    def drain(self, *, timeout) -> "QuiescenceProof": ...
-
-    def resume(self) -> None: ...
-
-
-class FreezeController(Protocol):
-    """A host controller that freezes writers it can only pause (host terminals, containers) and thaws them.
-    ``host_writers`` provides ``inventory_and_freeze``; the optional ``container_writers`` provides ``freeze``."""
-
-    def thaw(self) -> None: ...
+            raise _refusal("The database is not the one this recovery barrier froze")
 
 
 def void_stop(writer, timeout):
-    """The documented contract of a void-return service: ``stop(timeout=...)`` joins its worker, raises
-    ``TimeoutError`` if the worker survived and otherwise returns ``None``. Any other result is not stop evidence."""
+    """For a service whose ``stop`` raises TimeoutError when its worker survives and returns None otherwise."""
     result = writer.stop(timeout=timeout)
     if result is not None:
         raise UnprovenStop(f"{type(writer).__name__}.stop returned {type(result).__name__}, not the void stop evidence")
@@ -137,213 +74,346 @@ def worker_alive(writer):
 
 
 class BoundedWriter:
-    """Adapt a known stop/join service to the recovery controller contract.
-
-    ``stop`` is the service's explicit stop adapter: ``stop(writer, timeout)`` returns normally only once the worker
-    has positively stopped and raises (``TimeoutError``, including ``UnprovenStop``) otherwise; the default is the
-    void contract above. ``running`` says whether the service was running before the barrier, so only work that was
-    actually running is restarted by ``start(writer)``, and only after the capture is complete and thawed."""
+    """``stop(writer, timeout)`` returns only once the worker has stopped. Only a service that ran is started again."""
 
     def __init__(self, writer, name, *, stop=void_stop, running=worker_alive, start=lambda writer: writer.start()):
-        self.writer, self.name, self._stop, self._running, self._start = writer, name, stop, running, start
-        self._resume_required = None
+        self.writer, self.name = writer, name
+        self._stop, self._running, self._start = stop, running, start
+        self._was_running = None
 
     def drain(self, *, timeout):
-        if self._resume_required is None:
-            self._resume_required = bool(self._running(self.writer))
+        if self._was_running is None:
+            self._was_running = bool(self._running(self.writer))
         self._stop(self.writer, timeout)
         return QuiescenceProof(self.name, "drained")
 
     def resume(self):
-        if self._resume_required:
+        if self._was_running:
             self._start(self.writer)
-        self._resume_required = None
+        self._was_running = None
 
 
 class KnownZeroWriters:
-    """Explicit inventory result for a writer class that has no writer in this composition.
-
-    ``verify`` is evaluated every time the barrier drains, so the claim is checked against the composition's actual
-    state when it matters and a writer that has since appeared is a refusal rather than an unexamined zero."""
+    """A writer class that this composition does not have; ``verify()`` must still return True at every drain."""
 
     def __init__(self, name, verify=None):
         self.name, self.verify = name, verify
 
     def drain(self, *, timeout):
         if self.verify is not None and self.verify() is not True:
-            raise DomainError("recovery_not_quiescent", f"The {self.name} writer inventory is no longer empty")
+            raise _refusal(f"The {self.name} writer inventory is no longer empty")
         return QuiescenceProof(self.name, "drained")
 
     def resume(self):
         return None
 
 
+@dataclass(eq=False)
+class _Window:
+    gate: object
+    source: DatabaseIdentity
+    closure: object = None
+    # The drain not proven yet: (name, ask, writer); ``ask(timeout)`` returns only with the proof.
+    asked: tuple | None = None
+    drained: list = field(default_factory=list)
+    frozen: list = field(default_factory=list)
+    # What ``settle`` still has to do: (name, ask) pairs to prove, then writers to start.
+    missing: list = field(default_factory=list)
+    resume: list = field(default_factory=list)
+    handed_over: bool = False
+
+
 @dataclass
 class RecoveryQuiescer:
-    """Yield only after concrete writers have stopped or frozen for recovery.
+    """Controllers have ``drain(timeout=)``, which returns a ``drained`` QuiescenceProof, and ``resume()``. ``host_writers`` has
+    ``inventory_and_freeze(timeout=)`` and ``container_writers`` ``freeze(timeout=)``, both with ``thaw()`` and a ``frozen`` proof."""
 
-    The browser controller must drain its single-writer leases before returning from ``drain``.
-    ``host_writers`` is mandatory whenever inventory finds legacy host writers: this barrier never treats resource
-    claims or PID labels as proof that such terminals are harmless. ``writers`` holds the composition's further
-    named controllers (registered through ``register_writer``) and ``required`` the further writer classes whose
-    controller must exist; a required class without one, or with an object that cannot drain and resume, refuses
-    the barrier before anything is stopped.
-    """
     database: object
     admission: RecoveryAdmission | None = None
     background: object | None = None
     signoffs: object | None = None
-    # Optional writers of the engine's own inventory: they become required when the composition names them.
     telegram: object | None = None
     browser_writers: object | None = None
-    container_writers: object | None = None  # optional: frozen with the host writers when the composition has any
+    container_writers: object | None = None
     host_writers: object | None = None
     installation_lock: object | None = None
     maintenance_gate: object | None = None
+    # More controllers by name, and more names that must have one.
     writers: dict = field(default_factory=dict)
     required: tuple = ()
-    # One window at a time per quiescer: ``_barrier`` refuses a second attempt before it touches anything, ``_generation``
-    # numbers the windows and ``_active`` is the issued proof of the current one (None outside a verified window).
     _barrier: object = field(default_factory=threading.Lock, init=False, repr=False)
     _generation: int = field(default=0, init=False, repr=False)
     _active: object = field(default=None, init=False, repr=False)
+    _waiting: object = field(default=None, init=False, repr=False)
+    _settling: object = field(default_factory=threading.Lock, init=False, repr=False)
+    _unstarted: list = field(default_factory=list, init=False, repr=False)
+    # Why this process refuses writes outside a window: waiting (for ``paused_by`` to stop), not_started (``paused_by`` did not start
+    # again), replaced (the database file), unwritable (the disk does not take the opening of the gate) or closed (it failed).
+    paused: str | None = field(default=None, init=False)
+    paused_by: str | None = field(default=None, init=False)
+
+    def _engine_writers(self):
+        return {"background": self.background, "signoffs": self.signoffs, "telegram": self.telegram, "browser": self.browser_writers}
 
     def register_writer(self, name, controller):
-        """Add one named controller to the inventory; a name is registered once."""
-        named = {"background", "signoffs", "telegram", "browser"}
-        if not isinstance(name, str) or not name or name in named or name in self.writers:
+        if not isinstance(name, str) or not name or name in self._engine_writers() or name in self.writers:
             raise DomainError("invalid_configuration", f"Recovery writer {name!r} is invalid or already registered")
         self.writers[name] = controller
         return controller
 
     def inventory(self):
-        """The ordered ``(name, controller)`` drains, or a refusal that names every missing or unusable class.
-
-        The composition's registered writers drain first (in registration order, the host's own stop order); the
-        engine's classes follow. Nothing is stopped by asking."""
-        named = (("background", self.background), ("signoffs", self.signoffs), ("telegram", self.telegram),
-                 ("browser", self.browser_writers))
-        engine = {name: controller for name, controller in named if controller is not None}
-        controllers = {**self.writers, **engine}
-        required = dict.fromkeys((*CORE_WRITERS, *self.required))
-        problems = [name for name in required if controllers.get(name) is None]
-        problems += [name for name, controller in controllers.items()
-                     if not (callable(getattr(controller, "drain", None)) and callable(getattr(controller, "resume", None)))]
-        if problems:
-            raise DomainError("recovery_not_quiescent", "Recovery writer inventory is incomplete: " + ", ".join(sorted(set(problems))))
+        """In the order of the drains: the composition's own writers, then the engine's."""
+        controllers = {**self.writers, **{name: writer for name, writer in self._engine_writers().items() if writer is not None}}
+        unusable = {name for name in ("background", "signoffs", "browser", *self.required, *controllers)
+                    if not all(callable(getattr(controllers.get(name), method, None)) for method in ("drain", "resume"))}
+        if unusable:
+            raise _refusal("Recovery writer inventory is incomplete: " + ", ".join(sorted(unusable)))
         return tuple(controllers.items())
 
-    def _claims_clear(self):
+    def _require_clear_claims(self):
         with self.database.read() as uow:
-            return not uow.connection.execute("SELECT 1 FROM resource_claims LIMIT 1").fetchone()
+            if not uow.connection.execute("SELECT 1 FROM resource_claims LIMIT 1").fetchone():
+                return
+            half_done = uow.connection.execute(HALF_DONE).fetchall()
+
+        def finished_by_a_start(content, digest, category):
+            try:
+                plan = ChangeSet.from_bytes(content, expected_hash=digest)
+            except DomainError:
+                return False
+            return category is None or category == "internal_change" and stays_inside(plan)
+
+        details = None
+        if half_done:
+            message = "An earlier change is only half finished, so no backup can be made."
+            if all(finished_by_a_start(*row) for row in half_done):
+                message += " Restart Qorqbot to clear this."
+            details = {"owner_message": message}
+        raise _refusal("Durable file effects remain in progress", details=details)
 
     @staticmethod
-    def _proof(value, expected):
-        if not isinstance(value, QuiescenceProof) or value.state != expected:
-            raise DomainError("recovery_not_quiescent", "Recovery controller returned no verified quiescence proof")
-        return value
+    def _proven(proof, state):
+        if not isinstance(proof, QuiescenceProof) or proof.state != state:
+            raise _refusal("Recovery controller returned no verified quiescence proof")
+        return proof
+
+    def _drain(self, writer, timeout):
+        return self._proven(writer.drain(timeout=timeout), "drained")
+
+    def _enter_barrier(self):
+        if not self._barrier.acquire(blocking=False):
+            raise _refusal("Another recovery barrier is in progress", retryable=True)
+
+    def refuse_replaced(self, *, timeout=30):
+        """Raises, with writes refused for good and the services stopped, when another file took the place of the served one."""
+        served = getattr(self.database, "served", None)
+        if self.paused == "replaced" or served is None or not served.replaced():
+            return
+        self._enter_barrier()
+        try:
+            self.admission.refuse_new()
+            self._pause("replaced")
+            LOGGER.warning("The database file was replaced while Qorqbot was running; writes stay refused")
+            deadline = monotonic() + timeout
+            for name, writer in self.inventory():
+                try:
+                    writer.drain(timeout=max(1, int(deadline - monotonic())))
+                except Exception as exc:
+                    LOGGER.warning("%s did not stop after the database file was replaced: %r", name, exc)
+        finally:
+            self._barrier.release()
+        raise DomainError("database_replaced", "The database file was replaced; writes stay refused")
+
+    def _check_ready(self, timeout):
+        if self.installation_lock is None:
+            raise _refusal("Recovery installation lock is not installed")
+        if type(timeout) is not int or not 0 < timeout <= 600:
+            raise DomainError("validation_error", "Recovery quiescence timeout must be bounded")
+        if self.admission is None:
+            raise _refusal("Recovery mutation admission is not installed")
+        if getattr(self.admission, "sealed", False):
+            raise _refusal("Write admission is sealed for shutdown")
+        if getattr(self.admission, "shutting_down", False):
+            raise _refusal("Shutdown has begun; no recovery window can start")
+        if self.paused in ("replaced", "closed"):
+            raise _refusal("This process cannot open writes again; Qorqbot must be restarted first")
+        if self.host_writers is None:
+            raise _refusal("Recovery legacy-writer inventory is not installed")
 
     @contextmanager
     def quiesce(self, *, timeout=30):
-        if self.installation_lock is None:
-            raise DomainError("recovery_not_quiescent", "Recovery installation lock is not installed")
-        if type(timeout) is not int or not 1 <= timeout <= 600:
-            raise DomainError("validation_error", "Recovery quiescence timeout must be bounded")
-        if self.admission is None:
-            raise DomainError("recovery_not_quiescent", "Recovery mutation admission is not installed")
-        if getattr(self.admission, "sealed", False):
-            raise DomainError("recovery_not_quiescent", "Write admission is sealed for shutdown")
-        if getattr(self.admission, "shutting_down", False):
-            raise DomainError("recovery_not_quiescent", "Shutdown has begun; no recovery window can start")
-        # A full installation can contain legacy host terminals. The caller must provide a controller that
-        # inventories them; no flag can claim that they do not exist.
-        if self.host_writers is None:
-            raise DomainError("recovery_not_quiescent", "Recovery legacy-writer inventory is not installed")
+        self._check_ready(timeout)
         controllers = self.inventory()
         gate = self.maintenance_gate or DatabaseMaintenanceGate(self.database)
-        source = DatabaseIdentity.of(getattr(self.database, "path", None))
-        deadline = monotonic() + timeout
-        drained, frozen, evidence = [], [], []
-        closure, verified, reopenable = None, False, False
-
-        def remaining():
-            value = deadline - monotonic()
-            if value <= 0:
-                raise TimeoutError("recovery writer deadline elapsed")
-            return max(1, int(value))
-
-        # A second window in this process is refused at once and touches nothing: it could otherwise resume the services
-        # or reopen admission beneath the window that is running.
-        if not self._barrier.acquire(blocking=False):
-            raise DomainError("recovery_not_quiescent", "Another recovery barrier is in progress", retryable=True)
+        self.refuse_replaced(timeout=timeout)
+        source = getattr(self.database, "served", None) or DatabaseIdentity.of(getattr(self.database, "path", None))
+        window, deadline, ended = _Window(gate, source), monotonic() + timeout, False
+        self._enter_barrier()
         self._generation += 1
         generation = self._generation
-        with ExitStack() as locks:
-            locks.callback(self._barrier.release)
-            try:
-                # New external work is refused first and nothing waits on it; admitted work keeps its admission and
-                # settles while the controllers drain, because neither the lock nor the gate exists yet.
-                self.admission.refuse_new()
-                for _name, writer in controllers:
-                    evidence.append(self._proof(writer.drain(timeout=remaining()), "drained"))
-                    drained.append(writer)
+        try:
+            with ExitStack() as locks:
                 try:
-                    locks.enter_context(self.installation_lock.exclusive(timeout=remaining()))
+                    evidence = self._establish(window, controllers, locks, deadline)
+                    self._active = proof = RecoveryBarrierProof(
+                        generation, os.getpid(), threading.get_ident(), source, evidence, self)
+                    yield proof
+                    ended = True
                 except TimeoutError as exc:
-                    # Every drain is proved and nothing durable has changed: this refusal can be undone.
-                    reopenable = True
-                    raise DomainError("recovery_not_quiescent", "Admitted work or another process still holds the installation lock",
-                                      retryable=True) from exc
-                # The exclusive lock drained managed file writers. Closing SQLite admission also rejects
-                # independent SQL-only callers. Neither transaction remains open while a controller is stopped.
-                self.admission.close_and_wait(timeout=remaining())
-                closure = gate.close()
-                evidence.append(self._proof(self.host_writers.inventory_and_freeze(timeout=remaining()), "frozen"))
-                frozen.append(self.host_writers)
-                if self.container_writers is not None:
-                    evidence.append(self._proof(self.container_writers.freeze(timeout=remaining()), "frozen"))
-                    frozen.append(self.container_writers)
-                if not self._claims_clear():
-                    raise DomainError("recovery_not_quiescent", "Durable file effects remain in progress")
-                if DatabaseIdentity.of(source.path) != source:
-                    raise DomainError("recovery_not_quiescent", "The database file was replaced while the barrier was established")
-                verified = True
-                # Issued only here: every drain and freeze is proved, the boundary is closed, claims are clear and the
-                # exclusive lock is held.
-                proof = RecoveryBarrierProof(generation, os.getpid(), threading.get_ident(), source, tuple(evidence), self)
-                self._active = proof
-                yield proof
-            except TimeoutError as exc:
-                raise DomainError("recovery_not_quiescent", "A writer did not drain before recovery", retryable=True) from exc
-            finally:
-                # Revoked first, before anything is thawed, resumed or unlocked, on every exit.
-                self._active = None
-                resume_error = None
-                for writer in reversed(frozen):
-                    try:
-                        writer.thaw()
-                    except (DomainError, TimeoutError, OSError) as exc:
-                        resume_error = resume_error or exc
-                # Unknown drain/thaw outcomes retain maintenance and local admission.
-                # Reopening after a timeout would advertise a recovery we did not prove.
-                if (verified or reopenable) and resume_error is None:
-                    try:
-                        # Workers may start their loops while admission is closed;
-                        # none can claim work until every restart has succeeded.
-                        for writer in reversed(drained):
-                            writer.resume()
-                        if verified:
-                            gate.restore(closure)
-                    except (DomainError, OSError, TimeoutError, RuntimeError) as exc:
-                        resume_error = exc
-                    else:
-                        self.admission.open()
-                elif not verified:
-                    self.admission.refuse_new()
-                    if closure is None:
-                        try:
-                            gate.close()
-                        except Exception as exc:  # noqa: BLE001 - the in-process boundary is already closed
-                            LOGGER.warning("The maintenance gate could not be closed after an unproven barrier: %r", exc)
-                if resume_error is not None:
-                    raise resume_error
+                    raise _refusal("A writer did not drain before recovery", retryable=True,
+                                   details={"part": window.asked[0]} if window.asked else None) from exc
+                finally:
+                    self._active = None  # before anything is thawed, started or unlocked
+                    problem = self._leave(window)
+                    if problem is not None:
+                        if ended:
+                            raise problem
+                        LOGGER.warning("A recovery window that had failed could not be left cleanly: %r", problem)
+        finally:
+            if not window.handed_over:  # else ``settle`` releases it, and may already have
+                self._barrier.release()
+
+    def _establish(self, window, controllers, locks, deadline):
+        """Admitted work must still finish its receipts, so the lock and the gate follow only after every drain."""
+        def remaining():
+            left = deadline - monotonic()
+            if left <= 0:
+                raise TimeoutError("recovery writer deadline elapsed")
+            return max(1, int(left))
+
+        def prove(name, ask, writer=None):
+            limit = remaining()
+            # The refusal of a class without writers is an answer, not a missing proof.
+            window.asked = None if isinstance(writer, KnownZeroWriters) else (name, ask, writer)
+            proof = ask(limit)
+            window.asked = None
+            return proof
+
+        evidence = []
+        self.admission.refuse_new()
+        for name, writer in controllers:
+            evidence.append(prove(name, partial(self._drain, writer), writer))
+            window.drained.append(writer)
+        try:
+            locks.enter_context(self.installation_lock.exclusive(timeout=remaining()))
+        except TimeoutError as exc:
+            raise _refusal("Admitted work or another process still holds the installation lock", retryable=True) from exc
+        prove("write admission", lambda limit: self.admission.close_and_wait(timeout=limit))
+        try:
+            window.closure = window.gate.close()
+        except BaseException:  # it may have been saved all the same
+            window.closure = getattr(window.gate, "begun", None)
+            raise
+        for writer, method in ((self.host_writers, "inventory_and_freeze"), (self.container_writers, "freeze")):
+            if writer is not None:
+                evidence.append(self._proven(getattr(writer, method)(timeout=remaining()), "frozen"))
+                window.frozen.append(writer)
+        self._require_clear_claims()
+        if window.source.replaced():
+            raise _refusal("The database file was replaced while the barrier was established")
+        window.gate.established(window.closure)
+        return tuple(evidence)
+
+    def _leave(self, window):
+        """The first thing that went wrong in undoing the window, or None."""
+        problem, missing = None, window.missing
+        for writer in reversed(window.frozen):
+            try:
+                writer.thaw()
+            except Exception as exc:
+                problem = problem or exc
+                missing.append((type(writer).__name__, lambda _, writer=writer: writer.thaw()))
+        if window.asked:
+            name, ask, writer = window.asked
+            missing.append((name, ask))
+            if writer is not None:
+                window.drained.append(writer)
+        if window.closure is not None and window.source.replaced():
+            self._pause("replaced")  # the state of the other file is not this window's to change
+            raise problem or _refusal("The database file was replaced; writes stay refused")
+        window.resume = [*(writer for writer in self._unstarted if writer not in window.drained), *reversed(window.drained)]
+        # Workers may start while admission is still closed: they can claim nothing until all of them have started.
+        unstarted = None if missing else self._resume(window.resume)
+        unopened = self._open_gate(window)
+        if missing:
+            self._pause("waiting", missing[0][0])
+            LOGGER.warning("Writes stay refused until it is proved that this has stopped: %s", ", ".join(name for name, _ in missing))
+        elif unstarted is None:
+            if unopened is None:
+                self._reopen()
+            else:
+                self._gate_stays_closed(unopened, "unwritable" if could_not_write(unopened) else "closed")
+        if missing or self.paused == "unwritable":
+            window.handed_over = True
+            self._waiting = window
+        return problem or unstarted or unopened
+
+    @staticmethod
+    def _open_gate(window):
+        if window.closure is not None:
+            try:
+                window.gate.restore(window.closure)
+            except Exception as exc:
+                return exc
+            window.closure = None
+        return None
+
+    def _gate_stays_closed(self, error, reason):
+        LOGGER.warning("The saved maintenance gate could not be opened; writes stay refused: %r", error)
+        self._pause(reason)
+
+    def _resume(self, writers, cancelled=lambda: False):
+        """The first failure, or None; writers that started are taken off the list."""
+        while writers and not cancelled():
+            try:
+                writers[0].resume()
+            except Exception as exc:
+                self._unstarted = list(writers)
+                self._pause("not_started", getattr(writers[0], "name", type(writers[0]).__name__))
+                LOGGER.warning("A service did not start again after a recovery window; writes stay refused: %r", exc)
+                return exc
+            del writers[0]
+        if not writers:
+            self._unstarted = []
+        return None
+
+    def _pause(self, reason, part=None):
+        self.paused, self.paused_by = reason, part
+
+    def _reopen(self):
+        self._pause(None)
+        self.admission.open()
+
+    def settle(self, *, timeout=1, cancelled=lambda: False):
+        """Asks again for what an ended window is missing and then brings everything back; call it until it returns True.
+        Once ``cancelled()`` holds, no writer is started and admission stays closed."""
+        with self._settling:
+            window = self._waiting
+            if window is None:
+                return True
+            while window.missing:
+                if cancelled():
+                    return False
+                name, ask = window.missing[0]
+                try:
+                    ask(timeout)
+                except Exception as exc:
+                    LOGGER.debug("%s is still not proved stopped: %r", name, exc)
+                    return False
+                del window.missing[0]
+                if window.missing:
+                    self._pause("waiting", window.missing[0][0])
+            problem = self._resume(window.resume, cancelled)
+            if cancelled():
+                return False
+            unopened = self._open_gate(window)
+            if problem is None and unopened is not None:
+                if could_not_write(unopened):
+                    self._pause("unwritable")
+                    return False
+                self._gate_stays_closed(unopened, "replaced" if window.source.replaced() else "closed")
+            self._waiting = None
+            if problem is None and unopened is None:
+                self._reopen()
+            self._barrier.release()
+            return True

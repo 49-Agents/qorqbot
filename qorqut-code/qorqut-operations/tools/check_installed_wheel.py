@@ -11,7 +11,7 @@ script is run from an unrelated working directory with a clean ``sys.path``. The
 * a trusted assembly freezes, a store initializes in a temporary path and an operation applies with its idempotent
   replay, using only the installed package,
 * a second script runs a small actual Signoff slice (a restricted agent's proposal is approved by the owner and
-  applied once, through typed ``SignoffPorts``) and a registered-program slice (a manual routine run executes a
+  applied once, through typed ``SignoffPorts``) and a registered-program slice (a queued routine run executes a
   synthetic program whose frozen output is applied under its worker identity), again with no ``qorqut``,
 * a third script runs one neutral-item/relationship slice over two synthetic item kinds: an authorized link versus
   a denied endpoint, a read that acknowledges nothing, and an explicit review committed with a same-item edit,
@@ -126,8 +126,8 @@ from qorqut_operations.background import BackgroundAuthority, BackgroundService,
 from qorqut_operations.contracts import InvocationContext, Principal
 from qorqut_operations.global_agents import effective_project_ids
 from qorqut_operations.policy import AgentPolicyBasis, PolicyResolver, PolicyRules
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
-from qorqut_operations.routines import RoutineOperations
+from qorqut_operations.roles import SESSION_ROLE
+from qorqut_operations.routines import runs as routine_runs
 from qorqut_operations.signoffs import ABSENT, ReferenceTarget, SignoffPorts, SignoffService
 from qorqut_operations.storage import (AssemblyBuilder, Database, FileEffectContribution, LockPaths,
                                        RecordEffectContribution, StorageContribution, TableSpec)
@@ -147,6 +147,7 @@ class Execution:
     execution_states = ("not_started", "applied")
     def execution_state(self, row, uow=None): return "applied" if row["state"] == "applied" else "not_started"
     def execution_sql(self, alias): return "'not_started'"
+    def job_state(self, job): return "completed"
 class Peers:
     def configured_ordubashy(self, uow): return None
 class Tasks:
@@ -161,7 +162,7 @@ class Agents:
         return replace(ctx, profile_revision=row[0],
                        allowed_project_ids=effective_project_ids(uow.connection, ctx.principal_id))
     def policy_basis(self, ctx, uow):
-        return AgentPolicyBasis({"things_create": "signoff"}, {}, {"id": GLOBAL_WORKER_ROLE, "version": "1"}, 1)
+        return AgentPolicyBasis({"things_create": "signoff"}, {}, {"id": SESSION_ROLE, "version": "1"}, 1)
     def plugin_declares(self, ctx, basis, descriptor, uow): return True
 
 THINGS = ("CREATE TABLE things (project_id TEXT NOT NULL REFERENCES projects(id), id TEXT NOT NULL, "
@@ -211,13 +212,11 @@ with tempfile.TemporaryDirectory(prefix="qops-wheel-slice-") as directory:
     assert golden.definition["digest"] == "7d74ddc1664bd2e51e2edf3c9ab4479707e4623299d13b55d0d99de8c6c301f3"
     authority = BackgroundAuthority(database, programs)
     programs.freeze()
-    operations = RoutineOperations(programs, authority)
     entry = CatalogEntry("things_create", True, "records")
     descriptor = OperationDescriptor("things_create", {"type": "object", "required": ["id", "title"], "properties": {
         "id": {"type": "string"}, "title": {"type": "string"}}}, prepare=prepare,
         apply=lambda ctx, plan, uow: {"rows": apply_records(ctx, plan, uow)})
-    catalog = compose_catalog([CatalogContribution("probe", (entry,), (descriptor,)), service.contribution(),
-                               operations.contribution()], include_batch=False)
+    catalog = compose_catalog([CatalogContribution("probe", (entry,), (descriptor,)), service.contribution()], include_batch=False)
     policy = PolicyResolver(catalog.registry, Agents(), rules=PolicyRules(), worker_profiles=authority.worker_profiles,
         job_consequence_verifier=authority.verify_consequence, job_plan_validator=authority.validate_plan)
     app = Application(database, catalog.registry, policy=policy, signoffs=service, writer_admission=RecoveryAdmission())
@@ -230,7 +229,7 @@ with tempfile.TemporaryDirectory(prefix="qops-wheel-slice-") as directory:
         uow.connection.execute("INSERT INTO agent_profiles(agent_id, principal_id, name, "
             "workspace, profile_json, created_at, updated_at) VALUES (?,?,?,?,?, 'now', 'now')",
             (AGENT, AGENT, "proposer", directory + "/agent",
-             json.dumps({"status": "active", "role": {"id": GLOBAL_WORKER_ROLE}, "scope": {"kind": "ecosystem"}})))
+             json.dumps({"status": "active", "role": {"id": SESSION_ROLE}, "scope": {"kind": "ecosystem"}})))
         workers = authority.register_workers(uow)
 
     # Signoff slice: a restricted global agent selects the project and stages, the owner approves the reviewed binding,
@@ -259,14 +258,16 @@ with tempfile.TemporaryDirectory(prefix="qops-wheel-slice-") as directory:
     assert replay.data["replayed"] is True
 
     # Registered-program slice: a manual routine run executes the program; its frozen output is applied by its worker.
-    created = app.invoke(owner, "routines_create", {"definition": {"name": "Probe", "schedule": "0 3 * * *",
-        "timezone": "UTC", "status": "active", "program": "probe.report", "arguments": {"label": "L"}, "target": "project"}},
-        {"idempotency_key": "routine"})
-    assert created.status == "ok", created
-    routine = next(row for row in created.data["records"] if "job_kind" in row)
-    ran = app.invoke(owner, "routines_run", {"routine_id": routine["id"]},
-                     {"idempotency_key": "run", "expected_revision": routine["revision"]})
-    assert ran.status == "ok", ran
+    # The routine's timing belongs to the host's schedule engine; the engine wheel keeps the definition and queues one run the way
+    # the engine's script handler does (``routines.runs.add_run``).
+    routine_id = "00000000-0000-4000-8000-0000000000a1"
+    with database.transaction() as uow:
+        stored = uow.repository("routines", project_id=PROJECT).insert({"namespace": PROJECT, "id": routine_id,
+            "project_id": PROJECT, "name": "Probe", "scope": "project", "target": "project", "job_kind": "probe.report",
+            "arguments_json": {"label": "L"}, "timeout_seconds": 60, "metadata_json": {}})
+        builder = PlanBuilder(owner, "probe_run", {}, "Run routine", namespace="project:" + PROJECT)
+        routine_runs.add_run(programs, builder, {**stored, "revision": 1, "timezone": "UTC"}, PROJECT, uow)
+        apply_records(owner, builder.build(), uow)
     background_service = BackgroundService(app, programs, authority, locks=locks)
     outcome = background_service.run_one()
     assert outcome["state"] == "succeeded" and background_service.run_one() is None, outcome

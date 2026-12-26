@@ -15,6 +15,8 @@ Use plain scripts and the existing safe-links helpers. No new framework.
   caret if text is unchanged. `getDraft()` returns current text.
 - `focusComposer()`; `getScrollState()`; `setScrollState(saved)`; `layout()`;
   `scrollToBottom()`; `isAtBottom()`; `getVisibleKeys()`; `dispose()`.
+- `say(text, {error, stay, actions})`: puts a line of the view's own, or of the page around it, in the
+  message line (see "Message line") and returns what takes it away again.
 - `root`: view DOM root. `elements`: stable named DOM nodes `scroll`, `log`,
   `pending`, `composer`, `input`, `send`, `older`, `jump`, `banner`, `empty`.
   Controllers may read these for existing integration; view owns their rendering
@@ -52,11 +54,16 @@ Options:
   OpenRouter extension is part of the installation, a microphone button sits beside Send. It records, sends the recording
   to the extension's own route and inserts the returned text at the cursor as an ordinary `input` event; nothing is sent
   as a message. Ctrl+Shift+Space starts and stops it, Escape discards a recording, and `composer.inputDisabled` or a
-  hidden composer locks it.
+  hidden composer locks it. What it has to say goes in the chat's message line; a microphone outside a chat (the notes,
+  the Journal) shows it beside its button. A recording that could not be transcribed, or whose words do not fit, is kept
+  behind "Try again" and "Discard" until one is pressed, another recording starts or the chat closes. Without an
+  OpenRouter key the line offers "Open Connections".
 - `onDraft(text)`, `onSubmit(text)`, `onOlder()`, `onViewportChange()`,
   `onReference(value, entryKey)`, `onEntryAction(actionKey, entryKey)`,
   `onPendingAction(actionKey, pendingKey)`, `onEmptyAction(actionKey)`.
-  The view does not await or interpret transport results. Controllers catch errors.
+  The view does not interpret transport results, and controllers catch errors. One exception: when `onReference` or
+  `onTask` throws, rejects or answers `false`, the view says in the message line that the link or task could not be
+  opened. An opener that has said so itself answers anything else.
   onReference receives references[i].value itself, not the descriptor containing
   value. No callback after dispose. Hidden/disconnected feed reports no visible keys.
 
@@ -104,10 +111,23 @@ replies. Refresh still fetches Chat state.
     maxLength: 20000
   },
   older: {visible: false, disabled: false, label: 'Load older messages'},
-  banner: {text: '', role: 'status'},   // role may be alert for thread errors
+  banner: {text: '', role: 'status', actions: [{label, run}], brief: false},  // the message line; role 'alert' for errors
   empty: {text: '', action: null}      // optional action {key,label}
 }
 ```
+
+### Message line
+
+One line per chat carries every sentence about that chat: what failed, what to do about it, and the result of what the
+owner just did. Nothing about a chat is said anywhere else on the page.
+
+- `actions` are real buttons beside the words ("Try again"). A button is disabled while the promise its `run` returns is
+  pending. A retry of a send reuses the request key of that send. Words never tell the owner to press a button that is not there.
+- Every line has a × (`Close message`). A line the owner closed stays away until its words change or the controller has
+  cleared it.
+- `brief: true` is for a result ("Conversation cleared."): it goes after a few seconds, or at the next change in the composer.
+- The view's own lines (a failed copy, a link that cannot open, the microphone, `say`) use the same place. The newest line
+  is shown; closing it brings back the one below. Repainting the same words keeps their buttons and focus.
 
 Entry:
 
@@ -125,7 +145,7 @@ Entry:
   title: 'meaningful non-default title', // optional
   notice: {label: 'Inbox nudge', verified: true, inputType: 'inbox_nudge', markerOnly: true},
   references: [{key:'ref0', label:'Task', disabled:false, value: opaqueReference}],
-  actions: [{key:'parent', label:'About an earlier entry', disabled:false}],
+  actions: [{key:'retry', label:'Try again', disabled:false}],
   typedReferences: [TypedReference],  // optional; agent entries only (see below)
   referenceRow: 'task' | 'action',    // optional controller provenance for a referenceOnly row
   activity: {preview, author, time, dateTime, attribution} // optional canonical progress note; never a message bubble
@@ -203,7 +223,10 @@ locally generated glyph markup, never a server-authored HTML fragment.
 User text remains plain/pre-wrap. Agent text uses the extracted current main Chat
 markdown renderer and safe references/previews, with partial entry chips deferred
 until complete. Notice text remains plain. Every valid timestamp uses the same
-browser-local format above the first entry of a run; gaps below one hour between consecutive entries suppress repeated times regardless of speaker. Missing/invalid times render nothing and break the run. Grouping is recomputed after history prepends and edits. Message copy controls copy original text only, with a fallback for the private HTTP host. Titles and authors
+browser-local format. A time is shown when an hour or more has passed since the last time shown, whoever spoke, and a day
+line ("Today", "Yesterday" or the date) where the date changes. The exact time of every message is beside its Copy button.
+Missing or invalid times render nothing. All of it is recomputed after history prepends and edits. Message copy controls copy
+original text only, with a fallback for the private HTTP host; a copy that fails is said in the message line. Titles and authors
 are optional shared primitives. No grouping container with alternate body styles.
 Keys preserve nodes/focus when identical entries replay; changing an entry updates
 its contents. View does not sort or infer an entry's authority from its author name.
@@ -245,7 +268,8 @@ redesign the outer Focus pane/dock to mask overflow.
 
 - `render(...,{scroll:'auto'})` follows bottom only when already there (first view
   defaults to bottom); otherwise preserve visible anchor and show new-message jump
-  for new appended entries. Updating partial text is not a new appended message.
+  for new appended entries. Updating partial text is not a new appended message. With nothing new, the same
+  button is a plain "↓" while the reader is more than a screen above the end. The feed draws no scrollbar.
 - `scroll:'preserve'` retains current position; `'prepend'` retains keyed visible
   anchor/offset when loading older; `'bottom'` moves to latest explicitly.
 - getScrollState returns opaque `{top, atBottom, anchorKey, anchorOffset}`.
@@ -256,12 +280,16 @@ redesign the outer Focus pane/dock to mask overflow.
   connected, shown and not inert. Native controller combines this with its existing
   document/modal/bottom guard and completion sequence. It owns its visibility
   observer. Threads retain existing ack policy; do not wire this callback to ack.
-- View owns form submission and keyboard. Enter sends; Shift+Enter is newline;
+- View owns form submission and keyboard. Enter sends; Shift+Enter is newline. On a touch device without a mouse
+  Enter is a newline and the round button sends.
   Ctrl/Meta+Enter also sends, including with Shift; IME composing never submits.
   inputDisabled locks editing; it does not forbid an enabled Retry Send button.
   Form submission is blocked by hidden/sendDisabled, independently of inputDisabled.
   Honor independent inputDisabled/sendDisabled and hidden states. Controller owns
-  whitespace validation, draft storage and pending request semantics.
+  whitespace validation, draft storage and pending request semantics. Main Chat, threads and On-call keep the unsent
+  text in this browser (`draftStore`, js/feedback.js) and clear it when the message is sent. Main Chat and threads also keep
+  the request key of a send whose answer never came, with its exact text, so that sending it again after a reload is
+  the same request. Chosen files do not outlive a reload.
 - Read-only view hides the entire form, never a disabled invitation to write. Hidden
   form DOM may remain for lifecycle consistency. Acceptance checks assert no visible
   composer and no dispatch from a hidden form, not absence of every hidden textarea.
@@ -273,12 +301,16 @@ redesign the outer Focus pane/dock to mask overflow.
 ## Wrapper preservation
 
 Thread wrapper retains its channels and conversationMount public API, source key,
-peer pinning, state Map, sibling mounts and load-driven ack. Preserve the optional
-openParent affordance only when its existing callback exists. Keep non-chat uses of
-messagePreview/conversationAge/name/glyph helpers. Thread errors use fixed text
-(Couldn't load. Try again; Couldn't confirm delivery. Retry Send; Conversation
-changed. Review it before sending again; Can't send here) selected by existing error
-codes; keep exact recovery semantics. Do not expose raw error messages in this UI.
+peer pinning, state Map, sibling mounts and load-driven ack. Keep non-chat uses of
+messagePreview/conversationAge/name/glyph helpers. Thread errors use the fixed texts of
+`CONVERSATION_TEXT`, selected by existing error codes. Do not expose raw error messages in this
+UI; for a refused file the line names the file and gives the explained reason (`coreData`).
+
+A thread locks its text and files only from the moment the comment itself is sent. A file that is refused,
+or a comment that is too long, comes before that: nothing was sent, so both can be changed again, and files
+already uploaded are not uploaded twice. After that moment an unknown outcome keeps the lock, the exact text and the
+request key, also over a reload, until the server confirms it or refuses it because the record changed. `say` on the mounted
+thread puts the words of the page around it in this thread's line.
 
 Action wrapper preserves revision selector, Follow, read-only notice and exact
 thread cursor. Shared author label includes existing recorder attribution. Register

@@ -1,30 +1,19 @@
-"""Enroll registered agents in browser cleanup once; never undo reminder edits.
-
-Runs only inside the owned inbox writer, not during runtime construction. The
-enrollment survives cancellation, readdressing and text/link edits. This is a
-reminder to the agent, not browser automation or permission to launch a session.
-
-The coordinator's daily occurrence is also its daily reconcile of open work and
-the trigger of its daily report to the owner. Its core rules hold both procedures
-and say so whatever the reminder text is, so an already enrolled coordinator
-needs no change here; a newly enrolled one gets a text that names them.
-"""
 import logging
 import time
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.global_agents import current_global_row
-from qorqut_operations.roles import ORDUBASHY_ROLE
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
+from qorqut.agents.roles import SESSION_ROLE, is_watcher
 from qorqut.management.identity import is_active_installation_owner
 from . import timing
-from .service import CREATE, savepoint
+from .service import savepoint
 
 LOG = logging.getLogger(__name__)
-OWNER = "host-browser-cleanup-defaults"
 TABLE = "browser_cleanup_enrollments"
 BATCH = 10
 SECONDS = 0.25
@@ -48,16 +37,15 @@ SCHEMA = (
 
 
 def storage_contribution():
-    return StorageContribution(OWNER, {TABLE: TableSpec(("agent_id",), None, mutable=False, revision_column=None)},
-                              {TABLE: frozenset({"agent_id", "reminder_id", "created_at"})}, SCHEMA)
+    return StorageContribution("host-browser-cleanup-defaults",
+                               {TABLE: TableSpec(("agent_id",), None, mutable=False, revision_column=None)},
+                               {TABLE: frozenset({"agent_id", "reminder_id", "created_at"})}, SCHEMA)
 
 
 class BrowserCleanupDefaults:
     def __init__(self, reminders):
         self.reminders = reminders
-        # A cursor bounds work and gives malformed/denied registrations no power
-        # to starve later agents. Correctness lives in the enrollment rows.
-        self.after = ""
+        self.after = ""  # cursor over agent ids, so a failing registration cannot starve the later ones
 
     def reconcile(self, uow):
         uow.require_write()
@@ -77,21 +65,24 @@ class BrowserCleanupDefaults:
         for row in rows:
             if time.monotonic() - started >= SECONDS:
                 break
-            self.after = row["agent_id"]
+            agent = self.after = row["agent_id"]
             profile = current_global_row(row)
             if profile is None:
                 continue
-            coordinator = (profile.get("role") or {}).get("id") == ORDUBASHY_ROLE
+            role = (profile.get("role") or {}).get("id")
+            # These have no daily browser work, and the Watcher refuses reminders.
+            if role == LEARNING_APPLIER_ROLE or is_watcher(uow.connection, agent) or role == SESSION_ROLE:
+                continue
             try:
                 with savepoint(uow, "browser_cleanup_default"):
-                    self.enroll(uow, installation, row["agent_id"], coordinator=coordinator)
+                    self.enroll(uow, installation, agent, coordinator=role == ORDUBASHY_ROLE)
                 enrolled += 1
             except DomainError as error:
                 if error.code in {"authority_invalid", "maintenance"}:
                     raise
-                LOG.warning("Browser cleanup enrollment deferred for %s: %s", row["agent_id"], error.code)
+                LOG.warning("Browser cleanup enrollment deferred for %s: %s", agent, error.code)
             except Exception:
-                LOG.exception("Browser cleanup enrollment deferred for %s", row["agent_id"])
+                LOG.exception("Browser cleanup enrollment deferred for %s", agent)
         if not rows or (self.after == rows[-1]["agent_id"] and len(rows) < BATCH):
             self.after = ""
         return enrolled
@@ -99,13 +90,8 @@ class BrowserCleanupDefaults:
     def enroll(self, uow, installation, agent_id, *, coordinator=False):
         service = self.reminders
         owner = installation["owner_principal_id"]
-        # Recover the registered owner's current policy, rather than inventing
-        # an agent identity or widening the recipient's browser/tool grants.
         ctx = service.app.policy.context_for(owner, project_id=None, review_project_id=None, uow=uow)
-        service.authorize_operation(ctx, CREATE, uow)
-        access = service.caller(ctx, uow)
-        # Adopt the previously owner-configured series, including cancelled or
-        # snoozed series, without rewriting its schedule, link or provenance.
+        # A series the owner set up earlier is adopted as it is, cancelled or snoozed ones included.
         existing = uow.connection.execute(
             "SELECT r.id FROM reminders r JOIN tasks t "
             "ON t.id=json_extract(r.linked_item_json,'$.id') AND t.project_id IS NULL "
@@ -120,12 +106,9 @@ class BrowserCleanupDefaults:
         if existing:
             identity = existing[0]["id"]
         else:
-            # UTC gives an actual 24-hour interval; a stable minute spreads load
-            # without moving existing agents when someone joins or retires.
-            args = {"recipient_id": agent_id, "text": COORDINATOR_TEXT if coordinator else TEXT,
-                    "recurrence": {"schedule": f"{UUID(agent_id).int % 60} 4 * * *", "timezone": "UTC"}}
-            # Keep new agents on the installation's existing shared cleanup
-            # instructions when there is one unambiguous, readable task.
+            payload = {"recipient_id": agent_id, "text": COORDINATOR_TEXT if coordinator else TEXT}
+            # A stable per-agent minute spreads the load and keeps a true 24 hour interval.
+            when = {"kind": "cron", "cron": f"{UUID(agent_id).int % 60} 4 * * *", "timezone": "UTC"}
             tasks = uow.connection.execute(
                 "SELECT id FROM tasks WHERE project_id IS NULL AND title=? AND created_by=? "
                 "AND archived=0 AND status NOT IN ('done','cancelled') ORDER BY created_at,id LIMIT 2",
@@ -135,9 +118,7 @@ class BrowserCleanupDefaults:
                 peer = service.principal_context(uow, agent_id)
                 if (peer is not None and service.read_link(ctx, link, uow) is not None
                         and service.read_link(peer, link, uow) is not None):
-                    args["linked_item"] = link
-            reminder = service.new_row(access, args, now, uow)
-            service.insert(uow, reminder)
-            identity = reminder["id"]
+                    payload["linked_item"] = link
+            identity = service.create(uow, ctx, payload, when)
         uow.connection.execute("INSERT INTO browser_cleanup_enrollments(agent_id,reminder_id,created_at) VALUES(?,?,?)",
                                (agent_id, identity, timing.stamp(now)))

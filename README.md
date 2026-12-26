@@ -1,9 +1,11 @@
 # qorqbot
-**proactive agent for business work**
+**the business harness for AI**
 
-![Qorqbot: a provider-agnostic business agent with chat, agents, and a work panel](docs/images/qorqbot-overview.png)
+![Qorqbot, the business harness for AI: chat, agents and a work panel](docs/images/qorqbot-overview.png)
 
-Qorqbot is a provider-agnostic proactive agent for business workflows and complex, long-running tasks.
+Qorqbot is a proactive agent for business work. Free for personal use, private and provider-agnostic.
+
+Built for founders and operators of small and mid-size businesses who already pay for Claude or ChatGPT.
 
 Early access. Built and used daily to run real operations.
 
@@ -11,25 +13,23 @@ Early access. Built and used daily to run real operations.
 
 ## Powered by the AI subscriptions you already pay for
 
-Qorqbot runs on your machine, powered by the AI subscriptions you already pay for—Codex, Claude Code, and more.
+Qorqbot runs on your machine, powered by the AI subscriptions you already pay for: Codex, Claude Code and more.
 
-It works around your existing agent harness, adding shared context, operational tools, and an interface for working together.
+It is the harness your AI works in: shared context, operational tools and one interface for you and your agents.
 
 ## Carries work forward in the background
 
-Qorqbot carries business workflows and complex, long-running tasks forward in the background.
+Qorqbot carries business and operational work forward in the background.
 
-Its operational layer provides an interface for you and the agent to work with clients, CRMs, tables, and communications.
+It runs your operations: CRM, tables, tasks and messages live in one place the AI can work in.
 
 ## Brings you the decisions that need your attention
 
-Signoffs gate sensitive actions and decisions, pending your approval.
+It asks before it acts: every email, payment or post waits for your one-click OK.
 
 ## Learns how you work
 
-It learns your processes, hierarchy, context, and the way you like things done.
-
-Its self-learning system adapts to your needs, preferences, and culture as you work with Qorqbot.
+It fits your business: it learns your rules and preferences and gets tailored to how you work.
 
 ## Skills, workflows, and tools
 
@@ -55,12 +55,12 @@ Needs an Apple silicon Mac (M1 or newer) on macOS 14 or newer.
    and [Codex](https://github.com/openai/codex) itself. Choose the one you use
    (you can use both) and sign in to your account on the page that opens in your
    browser. You can do this later in **Settings**. Nothing is typed in Terminal.
-5. The walkthrough starts by itself. It tours the workspace chapter by chapter
-   and ends in Chat, where you say hello. That starts Ordubashy, your lead
+5. The walkthrough starts by itself: three short cards that end in Chat,
+   where you say hello. That starts Ordubashy, your lead
    agent, and he sets you up: a few questions about you, then the tools you
    want him to use. Agents start when you message them or when there is work
    for them. Skipped or finished, take it again from
-   **Settings > Walkthrough** or **Help > Show Walkthrough**.
+   **Settings > About & privacy** or **Help > Show Walkthrough**.
 
 Details: [Mac guide](qorqut-code/docs/distribution/MACOS.md).
 

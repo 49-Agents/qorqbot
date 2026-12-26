@@ -19,9 +19,10 @@ from qorqut_operations.tasks.schema import CLOSED_STATES, PAUSED_STATES, STATES
 from qorqut_operations.tasks.types import attributes, custom_fields
 from qorqut_operations.tasks.workers import project_workers
 
-from tests import test_task_change_records as records
+import test_task_change_records as records
 
-ADDED = ("project_name", "assignees", "blockers")
+# Fields the listing gained after the reference was written: the verified outcomes.
+ADDED = ("project_name", "assignees", "blockers", "outcomes")
 
 
 def legacy_view(ctx, task, uow, now):
@@ -202,7 +203,7 @@ class TaskListBatchTests(unittest.TestCase):
 
     def test_overview_rows_name_their_project(self):
         self.create(title='Held', worker_ids=[self.agent])
-        overview = TaskOverview(NS(clock=self.tasks.clock, project_input=lambda ctx, tasks, uow: tasks), NS(authorize=lambda *a, **k: None))
+        overview = TaskOverview(NS(clock=self.tasks.clock, project_input=lambda ctx, tasks, uow: tasks), NS(authorize=lambda *a, **k: None, registry=NS(get=lambda name: None)))
         with self.db.read() as uow:
             holders = overview.holders(self.worker, {}, uow, None, uow.repository('principals').get(self.owner))['holders']
         self.assertEqual({task['project_name'] for group in holders for task in group['tasks']}, {'Global'})

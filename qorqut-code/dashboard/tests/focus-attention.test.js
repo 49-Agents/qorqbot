@@ -5,6 +5,12 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
+// A schedule view as schedules_get / snooze / dismiss return it, built from the flat fields these tests use.
+const sched=(r,over={})=>({id:r.reminder_id,revision:(r.revision||1)+1,status:over.status||'active',next_at:over.next_at??null,
+  when:r.recurrence?{kind:'cron',cron:r.recurrence.schedule,timezone:'UTC'}:{kind:'once',at:r.at||'2099-01-01T10:00:00Z',timezone:'UTC'},
+  reminder:{reminder_id:r.reminder_id,recipient_id:r.recipient_id,project_id:r.project_id??null,text:r.text,time_critical:false,linked_item:null,
+    due:over.due??false,due_at:over.due?r.due_at||null:null,occurrence_id:over.due?r.occurrence_id:null}});
+
 test('record notifications mount the exact thread in Focus and protect sends', async () => {
   let spec, source, disposed = false, expanded = false, guard, refreshed = 0;
   const conversation = {state:{sending:false}, expand(){expanded=true;}, dispose(){disposed=true;}};
@@ -37,19 +43,19 @@ test('reminder opening only reads and dismissal uses the exact due occurrence', 
   const calls=[], reminder={reminder_id:'rem-1',revision:7,state:'due',occurrence_id:'occ-2',text:'Test',recurrence:{schedule:'0 9 * * *',timezone:'UTC'}};
   let finishDismiss;
   const context={document:{createElement:tag=>new Node(tag),dispatchEvent(){},addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},Event:class{},loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),embeddedAgentPane:true,state:{session:{principal_id:'owner'},projects:[]},
-    post:async (_url,args)=>{calls.push(args); if(args.occurrence_id) return await new Promise(resolve=>{finishDismiss=resolve;}); return {reminder};},
+    post:async (_url,args)=>{calls.push(args); if(args.occurrence_id) return await new Promise(resolve=>{finishDismiss=resolve;}); return {schedule:sched(reminder,{due:true})};},
     coreData:x=>x, accessLost:()=>false,sourceGone:()=>false,uiFailure:()=>'',newRequestId:()=> 'key-1',Intl,Date};
   vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));
-  vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
   const host=new Node('div'), view=context.mount(host,reminder);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(calls.length,1); assert.equal(calls[0].reminder_id,'rem-1');
+  assert.equal(calls.length,1); assert.equal(calls[0].schedule_id,'rem-1');
   const find=(node,text)=>node.textContent===text ? node : node.children.map(child=>find(child,text)).find(Boolean);
-  find(host,'Dismiss').onclick();
+  find(host,'Done').onclick();
   assert.equal(view.isBusy(),true);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(calls[1].occurrence_id,'occ-2'); assert.equal(calls[1].revision,7);
-  finishDismiss({reminder:{...reminder,state:'dismissed'}});
+  assert.equal(calls[1].occurrence_id,'occ-2'); assert.equal(calls[1].reminder_id,'rem-1'); assert.equal(calls[1].revision,undefined);
+  finishDismiss({schedule:sched(reminder,{status:'ended'})});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(view.isBusy(),false); view.dispose();
 });
@@ -109,7 +115,7 @@ test('attention overflow opens without acknowledging unrelated unread entries', 
   const host={isConnected:true,addEventListener(type,fn){handlers[type]=fn;},removeEventListener(){},innerHTML:''};
   const context={document:{addEventListener(){},hidden:false},window:{addEventListener(){},focusExpansion:{async open(s){spec=s;return {};}}},
     api:async()=>({items:rows}),post:async(_path,body)=>{calls.push(body);return {items:rows};},coreData:x=>x,
-    setTimeout:()=>0,clearTimeout(){},esc:String,AbortController,URLSearchParams,Date,toast(){},accessLost:()=>false};
+    setTimeout:()=>0,clearTimeout(){},esc:String,AbortController,URLSearchParams,Date,say(){},accessLost:()=>false};
   vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
   const dispose=context.queue.mount(host); await new Promise(resolve=>setImmediate(resolve));
   const more={hasAttribute:name=>name==='data-attention-more',closest:()=>more};handlers.click({target:more});
@@ -123,25 +129,25 @@ test('reminder Focus opening and disposal do not dismiss the reminder', async ()
   const calls=[]; let spec, guard;
   const reminder={reminder_id:'r',revision:2,state:'due',occurrence_id:'o',text:'Due'};
   const context={document:{createElement:()=>new Node(),dispatchEvent(){},addEventListener(){},removeEventListener(){}},window:{focusExpansion:{async open(s){spec=s;return {};}},addEventListener(){},removeEventListener(){}},Event:class{},loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),embeddedAgentPane:true,
-    state:{session:{principal_id:'owner'},projects:[]},post:async(_path,args)=>{calls.push(args);return {reminder};},coreData:x=>x,
+    state:{session:{principal_id:'owner'},projects:[]},post:async(_path,args)=>{calls.push(args);return {schedule:sched(reminder,{due:true})};},coreData:x=>x,
     accessLost:()=>false,sourceGone:()=>false,uiFailure:()=>'',Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.open=remindersOpenDetail;',context);
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.open=remindersOpenDetail;',context);
   await context.open(reminder);
   assert.equal(calls.length,0);
   const dispose=spec.mount(new Node(),{setTitle(){},setBeforeLeave(fn){guard=fn;}});
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(await guard(),true);assert.equal(calls.length,1);assert.equal(calls[0].reminder_id,'r');
+  assert.equal(await guard(),true);assert.equal(calls.length,1);assert.equal(calls[0].schedule_id,'r');
   dispose();assert.equal(calls.length,1);
 });
 
 test('the Focus reminder is a Signoff card whose actions snooze or dismiss the due occurrence', async () => {
   class Node { constructor(tag){this.tag=tag;this.children=[];this.isConnected=true;this.dataset={};this.className='';} closest(){return null;} prepend(...n){this.children.unshift(...n);} append(...n){this.children.push(...n);} replaceChildren(...n){this.children=n;} contains(node){return node===this || this.children.some(child=>child.contains?.(node));} remove(){this.isConnected=false;} setAttribute(){} getClientRects(){return [];} }
   const writes=[], reminder={reminder_id:'r',revision:2,state:'due',occurrence_id:'o',text:'Text Fares.',recipient_id:'owner',due_at:new Date(Date.now()-5*3600000).toISOString(),recurrence:{schedule:'0 9 * * 1',timezone:'UTC'}};
-  let serial=0, served=reminder;
+  let serial=0, served=reminder, putOff=null;
   const context={document:{createElement:tag=>new Node(tag),dispatchEvent(){},addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},Event:class{},loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),embeddedAgentPane:true,
-    state:{session:{principal_id:'owner'},projects:[]},post:async(path,args)=>{if(path.endsWith('reminders_get'))return {reminder:served};writes.push({path,args:{...args}});return {reminder:{...reminder,state:'scheduled',occurrence_id:null}};},coreData:x=>x,
-    accessLost:()=>false,sourceGone:()=>false,uiFailure:()=>'',newRequestId:()=>'key-'+(++serial),Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
+    state:{session:{principal_id:'owner'},projects:[]},post:async(path,args)=>{if(path.endsWith('schedules_get'))return {schedule:sched(served,{due:served.state==='due',next_at:served.at})};writes.push({path,args:{...args}});return {schedule:sched(reminder)};},coreData:x=>x,
+    accessLost:()=>false,sourceGone:()=>false,uiFailure:()=>'',newRequestId:()=>'key-'+(++serial),laterMenu:(button,choose)=>{putOff=choose;},Intl,Date};
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
   const all=(node,test,out=[])=>{if(test(node))out.push(node);node.children.forEach(child=>all(child,test,out));return out;};
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   let host=new Node('div'),view=context.mount(host,reminder,{reviewLayout:true});await flush();
@@ -149,25 +155,18 @@ test('the Focus reminder is a Signoff card whose actions snooze or dismiss the d
   assert.equal(notice.textContent,'Reminder · due 5 hours ago · repeats every Monday at 09:00 (UTC)');
   assert.equal(all(host,n=>n.className==='rem-text' || n.tag==='h2').length,0);
   const buttons=()=>all(host,n=>n.tag==='button');
-  assert.deepEqual(buttons().map(b=>b.textContent),['Cancel reminder','Edit','Tomorrow 9 AM','In 1 hour','Done']);
+  assert.deepEqual(buttons().map(b=>b.textContent),['Later','Done']);
   assert.match(buttons().at(-1).className,/sg-primary-action/);
   const before=writes.length;
-  buttons().find(b=>b.textContent==='In 1 hour').onclick();await flush();await flush();
-  assert.equal(writes.length,before+1);assert.match(writes.at(-1).path,/reminders_snooze$/);
-  const hour=Date.parse(writes.at(-1).args.at)-Date.now();assert.ok(hour>3500000 && hour<3700000);
-  view.dispose();
-  host=new Node('div');view=context.mount(host,reminder,{reviewLayout:true});await flush();
-  buttons().find(b=>b.textContent==='Tomorrow 9 AM').onclick();await flush();await flush();
-  assert.match(writes.at(-1).path,/reminders_snooze$/);const tomorrow=new Date(writes.at(-1).args.at);assert.equal(tomorrow.getHours(),9);assert.ok(tomorrow>new Date());
+  buttons().find(b=>b.textContent==='Later').onclick({currentTarget:null});assert.equal(writes.length,before,'opening the menu writes nothing');putOff(new Date(Date.now()+3600000));await flush();await flush();
+  assert.equal(writes.length,before+1);assert.match(writes.at(-1).path,/schedules_message_snooze$/);assert.equal(writes.at(-1).args.revision,undefined);assert.ok(writes.at(-1).args.occurrence_id);
+  const hour=Date.parse(writes.at(-1).args.until)-Date.now();assert.ok(hour>3500000 && hour<3700000);
   view.dispose();
   host=new Node('div');view=context.mount(host,reminder,{reviewLayout:true});await flush();
   buttons().find(b=>b.textContent==='Done').onclick();await flush();await flush();
-  assert.match(writes.at(-1).path,/reminders_dismiss$/);assert.equal(writes.at(-1).args.occurrence_id,'o');
-  // Cancel reminder keeps its confirm step.
-  view.dispose();
-  host=new Node('div');view=context.mount(host,reminder,{reviewLayout:true});await flush();
-  const count=writes.length;buttons().find(b=>b.textContent==='Cancel reminder').onclick();
-  assert.equal(writes.length,count);assert.ok(buttons().some(b=>b.textContent==='Confirm cancel'));
+  assert.match(writes.at(-1).path,/schedules_message_dismiss$/);assert.equal(writes.at(-1).args.occurrence_id,'o');assert.equal(writes.at(-1).args.revision,undefined);
+  // No Edit, no Cancel reminder: the owner asks Ordubashy for those.
+  assert.equal(buttons().some(b=>/Edit|Cancel/.test(b.textContent)),false);
   view.dispose();
   // A scheduled reminder shows its state and time without Done.
   served={...reminder,state:'scheduled',occurrence_id:null,due_at:null,at:new Date(Date.now()+3*3600000).toISOString(),recurrence:null};
@@ -195,44 +194,34 @@ test('uncertain reminder dismissal remains retryable after disposal with identic
   const reminder={reminder_id:'r',project_id:'b',revision:7,state:'due',occurrence_id:'occ-1',text:'Due'};
   const writes=[];let tries=0;
   const context={document:{createElement:()=>new Node(),dispatchEvent(){},addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},Event:class{},loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),embeddedAgentPane:true,state:{session:{principal_id:'owner'},projects:[{id:'b',slug:'project'}]},
-    post:async(path,args)=>{if(path.endsWith('reminders_get'))return {reminder};writes.push({path,args:{...args}});if(!tries++)throw new Error('lost');return {reminder:{...reminder,state:'dismissed'}};},
+    post:async(path,args)=>{if(path.endsWith('schedules_get'))return {schedule:sched(reminder,{due:true})};writes.push({path,args:{...args}});if(!tries++)throw new Error('lost');return {schedule:sched(reminder,{status:'ended'})};},
     coreData:x=>x,accessLost:()=>false,sourceGone:()=>false,uiFailure:()=> 'unknown',newRequestId:()=> 'original-key',Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
   const find=(node,text)=>node.textContent===text ? node : node.children.map(child=>find(child,text)).find(Boolean);
   let host=new Node(),view=context.mount(host,reminder);await new Promise(resolve=>setImmediate(resolve));
-  find(host,'Dismiss').onclick();await new Promise(resolve=>setImmediate(resolve));view.dispose();
+  find(host,'Done').onclick();await new Promise(resolve=>setImmediate(resolve));view.dispose();
   host=new Node();view=context.mount(host,reminder);await new Promise(resolve=>setImmediate(resolve));assert.equal(writes.length,1);
-  find(host,'Dismiss').onclick();await new Promise(resolve=>setImmediate(resolve));assert.equal(writes.length,1);
+  find(host,'Done').onclick();await new Promise(resolve=>setImmediate(resolve));assert.equal(writes.length,1);
   find(host,'Retry same request').onclick();await new Promise(resolve=>setImmediate(resolve));
   assert.equal(writes.length,2);assert.deepEqual(writes[1],writes[0]);assert.equal(writes[0].args.occurrence_id,'occ-1');view.dispose();
 });
 
-test('create and update uncertain requests retain scope and keys independently', async () => {
+test('uncertain snooze and dismiss requests retain scope and keys independently', async () => {
   const calls=[];let serial=0,fail=true;
   const context={document:{dispatchEvent(){}},Event:class{},embeddedAgentPane:true,state:{session:{principal_id:'owner'},projects:[{id:'b',slug:'p'}]},
     post:async(path,args)=>{calls.push({path,args:{...args}});if(fail)throw new Error('lost');return {};},coreData:x=>x,newRequestId:()=>`key-${++serial}`,Intl,Date};
   context.loadSession=async()=>({principal_id:context.state.session.principal_id,principal_kind:'human',is_owner:true});
   vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.make=remAttempt;this.submit=remSubmitAttempt;this.pending=remPending;',context);
-  const create=await context.make(null,'p','editor','reminders_create',{text:'one',at:'time'});
+  const create=await context.make(null,'p','detail','schedules_message_snooze',{until:'time'});
   await assert.rejects(()=>context.submit(create));
-  assert.equal(context.pending(context.state.session.principal_id,null,'p','editor').length,1);assert.equal(context.pending(context.state.session.principal_id,null,'q','editor').length,0);
-  const different=await context.make(null,'p','editor','reminders_create',{text:'two',at:'time'});assert.notEqual(create.args.idempotency_key,different.args.idempotency_key);
+  assert.equal(context.pending(context.state.session.principal_id,null,'p','detail').length,1);assert.equal(context.pending(context.state.session.principal_id,null,'q','detail').length,0);
+  const different=await context.make(null,'p','detail','schedules_message_snooze',{until:'later'});assert.notEqual(create.args.idempotency_key,different.args.idempotency_key);
   const reminder={reminder_id:'r',project_id:'b',occurrence_id:'o'};
-  const update=await context.make(reminder,'p','editor','reminders_update',{reminder_id:'r',revision:2,text:'new'});
-  await assert.rejects(()=>context.submit(update));assert.equal(context.pending(context.state.session.principal_id,reminder,'p','editor').length,1);
-  context.state.session.principal_id='other';assert.equal(context.pending(context.state.session.principal_id,reminder,'p','editor').length,0);
-  context.state.session.principal_id='owner';fail=false;await context.submit(context.pending(context.state.session.principal_id,null,'p','editor')[0]);
-  assert.deepEqual(calls[2],calls[0]);assert.equal(context.pending(context.state.session.principal_id,null,'p','editor').length,0);
-});
-
-test('duplicate editor leave requests keep one discard prompt and do not discard the draft', async () => {
-  const source=fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8');
-  const start=source.indexOf('  const guard = async () => {',source.indexOf('function remindersEditor'));
-  const end=source.indexOf("  confirmBox.querySelector('[data-stay]')",start);
-  const box={hidden:true}, construct=new Function('confirmBox',`let busy=false,initial='original',pendingConfirm=null,pendingPromise=null; const snapshot=()=> 'edited'; ${source.slice(start,end)}; return {guard,answer,baseline:()=>initial};`);
-  const state=construct(box),first=state.guard(),second=state.guard();
-  assert.equal(box.hidden,false);assert.equal(state.baseline(),'original');
-  state.answer(false);assert.equal(await first,false);assert.equal(await second,false);assert.equal(state.baseline(),'original');
+  const update=await context.make(reminder,'p','detail','schedules_message_dismiss',{reminder_id:'r',occurrence_id:'o'});
+  await assert.rejects(()=>context.submit(update));assert.equal(context.pending(context.state.session.principal_id,reminder,'p','detail').length,1);
+  context.state.session.principal_id='other';assert.equal(context.pending(context.state.session.principal_id,reminder,'p','detail').length,0);
+  context.state.session.principal_id='owner';fail=false;await context.submit(context.pending(context.state.session.principal_id,null,'p','detail')[0]);
+  assert.deepEqual(calls[2],calls[0]);assert.equal(context.pending(context.state.session.principal_id,null,'p','detail').length,0);
 });
 
 test('reminder attempts require a fresh human owner and retain uncertain timeout and rate-limit keys', async () => {
@@ -241,17 +230,17 @@ test('reminder attempts require a fresh human owner and retain uncertain timeout
     loadSession:async(force)=>{assert.equal(force,true);return session;},newRequestId:()=>String(++key),
     post:async()=>{writes++;throw failure;},coreData:x=>x,Intl,Date};
   vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.make=remAttempt;this.submit=remSubmitAttempt;this.pending=remPending;',context);
-  await assert.rejects(()=>context.make(null,null,'editor','reminders_create',{text:'x'}));assert.equal(writes,0);
+  await assert.rejects(()=>context.make(null,null,'detail','schedules_message_snooze',{until:'x'}));assert.equal(writes,0);
   session={principal_id:'owner',principal_kind:'human',is_owner:true};
-  const a=await context.make(null,null,'editor','reminders_create',{text:'x'});
-  const b=await context.make(null,null,'editor','reminders_create',{text:'x'});assert.notEqual(a.args.idempotency_key,b.args.idempotency_key);
-  await assert.rejects(()=>context.submit(b));assert.equal(context.pending('owner',null,null,'editor').length,1);
+  const a=await context.make(null,null,'detail','schedules_message_snooze',{until:'x'});
+  const b=await context.make(null,null,'detail','schedules_message_snooze',{until:'x'});assert.notEqual(a.args.idempotency_key,b.args.idempotency_key);
+  await assert.rejects(()=>context.submit(b));assert.equal(context.pending('owner',null,null,'detail').length,1);
   for(const problem of [{httpStatus:408,code:'timeout'},{httpStatus:429,code:'rate_limit'},{code:'request_timeout'},{code:'invalid_response'},{httpStatus:503,code:'server_error'},{}]){
-    failure=problem;await assert.rejects(()=>context.submit(a));assert.equal(context.pending('owner',null,null,'editor').length,2);
+    failure=problem;await assert.rejects(()=>context.submit(a));assert.equal(context.pending('owner',null,null,'detail').length,2);
   }
-  session=null;await assert.rejects(()=>context.submit(a));assert.equal(context.pending('owner',null,null,'editor').length,2);
+  session=null;await assert.rejects(()=>context.submit(a));assert.equal(context.pending('owner',null,null,'detail').length,2);
   session={principal_id:'other',principal_kind:'human',is_owner:true};await assert.rejects(()=>context.submit(a));
-  assert.equal(context.pending('other',null,null,'editor').length,0);assert.equal(writes,7);
+  assert.equal(context.pending('other',null,null,'detail').length,0);assert.equal(writes,7);
 });
 
 test('unconfirmed list recovers a disappeared reminder without writes on open', async () => {
@@ -261,8 +250,8 @@ test('unconfirmed list recovers a disappeared reminder without writes on open', 
     window:{focusExpansion:{async open(s){spec=s;return {}; }},addEventListener(){},removeEventListener(){}},
     state:{session:{principal_id:'owner'},projects:[]},loadSession:async()=>session,newRequestId:()=> 'saved-key',
     post:async(path,args)=>{writes.push({path,args:{...args}});if(fail)throw new Error('lost');return {};},coreData:x=>x,Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.make=remAttempt;this.submit=remSubmitAttempt;this.open=remindersOpenUnconfirmed;',context);
-  const attempt=await context.make({reminder_id:'gone',occurrence_id:'occ',text:'Due'},null,'detail','reminders_dismiss',{reminder_id:'gone',revision:1,occurrence_id:'occ'});
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.make=remAttempt;this.submit=remSubmitAttempt;this.open=remindersOpenUnconfirmed;',context);
+  const attempt=await context.make({reminder_id:'gone',occurrence_id:'occ',text:'Due'},null,'detail','schedules_message_dismiss',{reminder_id:'gone',occurrence_id:'occ'});
   await assert.rejects(()=>context.submit(attempt));await context.open();
   let host=new Node(),dispose=spec.mount(host,{isCurrent:()=>true,setBeforeLeave(){}});await new Promise(resolve=>setImmediate(resolve));
   assert.equal(writes.length,1);dispose();host=new Node();dispose=spec.mount(host,{isCurrent:()=>true,setBeforeLeave(){}});await new Promise(resolve=>setImmediate(resolve));
@@ -275,18 +264,6 @@ test('unconfirmed list recovers a disappeared reminder without writes on open', 
   dispose=spec.mount(host,{isCurrent:()=>true,setBeforeLeave(){}});await new Promise(resolve=>setImmediate(resolve));
   fail=false;await find(host,'Retry same request').onclick();
   assert.deepEqual(writes[1],writes[0]);dispose();
-});
-
-test('retrying an older editor request leaves a different current draft untouched', async () => {
-  const source=fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8');
-  const start=source.indexOf('  async function submitAttempt(attempt, isRetry = false)');
-  const end=source.indexOf('  async function refreshPending()',start);
-  const part=source.slice(start,end),message={hidden:true},button={disabled:false},form={inert:false,isConnected:true,querySelector:()=>message};
-  let savedCalls=0;
-  const make=new Function('el','form','opts','remSubmitAttempt','refreshPending','paintPending',`let busy=false,initial='original';const snapshot=()=> 'different draft';const editing=true;const remNormalize=x=>x;${part};return {submitAttempt,baseline:()=>initial};`);
-  const view=make({querySelector:()=>button},form,{onSaved:()=>savedCalls++},async()=>({reminder:{id:'old'}}),async()=>{},()=>{});
-  await view.submitAttempt({args:{text:'older'}},true);
-  assert.equal(view.baseline(),'original');assert.equal(savedCalls,0);assert.match(message.textContent,/current draft is unchanged/);
 });
 
 test('Focus exposes recovery when the due reminder is gone and rechecks owner on entry', async () => {
@@ -314,7 +291,7 @@ test('the strip host and a fallback host share one read, paint the same chips an
   const dispose=context.queue.mountSignoffs(strip);
   const disposeFallback=context.queue.mountSignoffs(fallback);
   await new Promise(resolve=>setImmediate(resolve));
-  for(const host of [strip,fallback]){assert.match(host.innerHTML,/data-reminder-key="r"/);assert.match(host.innerHTML,/data-signoff-key="s"/);assert.equal(host.hidden,false);}
+  for(const host of [strip,fallback]){assert.match(host.innerHTML,/data-reminder-group="reminders"/);assert.match(host.innerHTML,/focus-group-count">1</);assert.match(host.innerHTML,/data-signoff-group="approval"/);assert.equal(host.hidden,false);}
   assert.equal(reads,1);
   // An old server answer that still lists side chats or pins draws nothing for them.
   rows={items:[],side_chats:[{id:'chat',title:'Chat',preview:'Hello',unread:true}]};await context.queue.refresh();
@@ -322,61 +299,18 @@ test('the strip host and a fallback host share one read, paint the same chips an
   dispose();disposeFallback();assert.equal(strip.listeners.click,undefined);assert.equal(strip.listeners.contextmenu,undefined);assert.equal(fallback.listeners.click,undefined);
 });
 
-test('ordinary reminder Create prompts for retry or deliberate separate creation after an uncertain result', async () => {
-  class Node {
-    constructor(){this.children=[];this.isConnected=true;this.hidden=false;this.disabled=false;}
-    closest(){return null;} prepend(...n){this.children.unshift(...n);} append(...n){this.children.push(...n);} replaceChildren(...n){this.children=n;} setAttribute(){} focus(){}
-  }
-  const makeHost=()=>{
-    const host=new Node(),form=new Node(),message=new Node(),pending=new Node(),confirm=new Node(),save=new Node(),cancel=new Node(),stay=new Node(),discard=new Node();
-    const fields=[['text','same'],['repeat','once'],['at','2099-01-01T10:00'],['weekday','0'],['time','09:00'],['cron',''],['timezone','UTC'],['critical',''],['linktype',''],['linkid','']].map(([name,value])=>({name,value,type:name==='critical'?'checkbox':'text',checked:false}));
-    for(const f of fields)fields[f.name]=f;form.elements=fields;form.querySelector=()=>message;form.querySelectorAll=()=>[];
-    confirm.querySelector=selector=>selector==='[data-stay]'?stay:discard;
-    const nodes={'.rem-form':form,'.rem-editor-confirm':confirm,'.rem-editor-pending':pending,'.rem-editor-save':save,'.rem-editor-cancel':cancel};
-    host.querySelector=selector=>nodes[selector];return {host,form,pending,save};
-  };
-  let key=0, fail=true, focusHandler;const writes=[];
-  const context={document:{createElement:()=>new Node(),dispatchEvent(){}},Event:class{},embeddedAgentPane:true,
-    window:{addEventListener(type,fn){if(type==='focus')focusHandler=fn;},removeEventListener(){}},state:{session:{principal_id:'owner'},projects:[]},
-    loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>`key-${++key}`,
-    post:async(path,args)=>{writes.push({path,args:{...args}});if(fail)throw new Error('lost');return {reminder:{id:'created'}};},
-    coreData:x=>x,esc:String,uiFailure:()=> 'retry',Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.editor=remindersEditor;',context);
-  const session={setTitle(){},setBeforeLeave(){},onDispose(){},isCurrent:()=>true};
-  const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  let h=makeHost();context.editor(null,{host:h.host,session,onCancel(){},onSaved(){}});await flush();
-  h.save.onclick();await flush();assert.equal(writes.length,1);
-  h=makeHost();context.editor(null,{host:h.host,session,onCancel(){},onSaved(){}});await flush();assert.equal(writes.length,1);
-  h.save.onclick();await flush();assert.equal(writes.length,1);
-  const find=(node,text)=>node.textContent===text ? node : node.children.map(child=>find(child,text)).find(Boolean);
-  fail=false;find(h.pending,'Retry same request').onclick();await flush();assert.deepEqual(writes[1],writes[0]);
-  fail=true;h.save.onclick();await flush();assert.equal(writes.length,3);
-  h.save.onclick();await flush();assert.equal(writes.length,3);
-  fail=false;find(h.pending,'Create separate').onclick();await flush();
-  assert.equal(writes.length,4);assert.notEqual(writes[2].args.idempotency_key,writes[3].args.idempotency_key);
-  assert.equal(writes[2].args.text,writes[3].args.text);
-  let resolveWrite, saved=0;
-  context.post=()=>new Promise(resolve=>{resolveWrite=resolve;});
-  h=makeHost();h.form.elements.text.value='draft during pending';
-  context.editor(null,{host:h.host,session,onCancel(){},onSaved(){saved++;}});await flush();
-  h.save.onclick();await flush();assert.equal(h.form.inert,true);
-  focusHandler();assert.equal(h.form.inert,true);assert.equal(h.form.elements.text.value,'draft during pending');
-  resolveWrite({reminder:{id:'created'}});await flush();
-  assert.equal(saved,1);assert.equal(h.form.inert,false);assert.equal(h.form.elements.text.value,'draft during pending');
-});
-
 test('ordinary dismissal of a different recurring occurrence uses a separate request', async () => {
   class Node {constructor(){this.children=[];this.isConnected=true;this.dataset={};} closest(){return null;} prepend(...n){this.children.unshift(...n);} append(...n){this.children.push(...n);} replaceChildren(...n){this.children=n;} contains(node){return node===this || this.children.some(child=>child.contains?.(node));} remove(){this.isConnected=false;} setAttribute(){} getClientRects(){return [];}}
   let current={reminder_id:'r',revision:4,state:'due',occurrence_id:'one',text:'Repeat'}, key=0;const writes=[];
   const context={document:{createElement:()=>new Node(),dispatchEvent(){},addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},Event:class{},embeddedAgentPane:true,
     state:{session:{principal_id:'owner'},projects:[]},loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>`key-${++key}`,
-    post:async(path,args)=>{if(path.endsWith('reminders_get'))return {reminder:current};writes.push({...args});throw new Error('lost');},
+    post:async(path,args)=>{if(path.endsWith('schedules_get'))return {schedule:sched(current,{due:true})};writes.push({...args});throw new Error('lost');},
     coreData:x=>x,accessLost:()=>false,sourceGone:()=>false,uiFailure:()=> 'retry',Intl,Date};
-  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/san-juan-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/relative-time.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/feedback.js'),'utf8')+fs.readFileSync(path.join(__dirname,'../js/reminders.js'),'utf8')+'\nthis.mount=remindersDetailMount;',context);
   const find=(n,t)=>n.textContent===t?n:n.children.map(c=>find(c,t)).find(Boolean),flush=()=>new Promise(resolve=>setImmediate(resolve));
-  let host=new Node(),view=context.mount(host,current);await flush();find(host,'Dismiss').onclick();await flush();view.dispose();
+  let host=new Node(),view=context.mount(host,current);await flush();find(host,'Done').onclick();await flush();view.dispose();
   current={...current,occurrence_id:'two'};host=new Node();view=context.mount(host,current);await flush();
-  find(host,'Dismiss').onclick();await flush();assert.equal(writes.length,2);
+  find(host,'Done').onclick();await flush();assert.equal(writes.length,2);
   assert.equal(writes[0].occurrence_id,'one');assert.equal(writes[1].occurrence_id,'two');assert.notEqual(writes[0].idempotency_key,writes[1].idempotency_key);view.dispose();
 });
 

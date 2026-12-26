@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from qorqut.bootstrap.bridge_binding import BridgeBinding
 from qorqut.bootstrap.native_binding import NativeBindingAdapter
-from qorqut.bootstrap.supervisor import Supervisor
+from qorqut.bootstrap.handoff_worker import HandoffWork
 from qorqut.native_chat.chat import NativeChat
 from qorqut_operations.contracts import DomainError
 
@@ -97,7 +97,7 @@ class SessionBindingTests(unittest.TestCase):
         profile = {'agent_id': self.registration['agent_id'], 'workspace': str(self.workspace)}
         adapter = NativeBindingAdapter(NS())
         with patch('qorqut.bootstrap.codex_session.owner_alive', return_value=True), \
-                patch('qorqut.bootstrap.supervisor.register') as publish:
+                patch('qorqut.bootstrap.binding.register') as publish:
             selected = NS(binding={**self.native, 'execution_target': 'remote'}, generation=38, desired_state='running')
             self.assertFalse(adapter.publish_local(profile, selected))
             selected.binding = {**self.native, 'session_id': str(uuid4())}
@@ -112,11 +112,11 @@ class SessionBindingTests(unittest.TestCase):
                 'registration_path': str(self.local / 'registration.json')}
         (directory / 'a-obsolete.json').write_text(json.dumps(bad))
         (directory / 'b-current.json').write_text(json.dumps(good))
-        with patch('qorqut.bootstrap.supervisor.ThreadPoolExecutor') as pool, \
-                patch('qorqut.bootstrap.supervisor.load_registration',
+        with patch('qorqut.bootstrap.handoff_worker.ThreadPoolExecutor') as pool, \
+                patch('qorqut.bootstrap.handoff_worker.load_registration',
                       side_effect=DomainError('registration_conflict', 'Legacy registration')):
-            supervisor = Supervisor({'root': str(self.root)}, alive=lambda _: True)
-            supervisor.context_check_at = supervisor.reference_check_at = float('inf')
+            supervisor = HandoffWork({'root': str(self.root)}, alive=lambda _: True)
+            supervisor.context_check_at = supervisor.reference_check_at = supervisor.sweep_at = float('inf')
             supervisor.tick()
         pool.return_value.submit.assert_called_once_with(supervisor.recover, good)
 

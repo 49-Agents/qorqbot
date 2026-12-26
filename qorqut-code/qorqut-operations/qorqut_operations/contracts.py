@@ -1,5 +1,3 @@
-"""Transport-independent values shared by application, domains, and adapters."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -10,78 +8,84 @@ import json
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Literal
-from uuid import UUID, uuid4
+from typing import Any, Literal, get_args
+from uuid import uuid4
 
-# Defined on its own so that a module needing only the error can import it without this vocabulary.
 from .errors import DomainError
 
 Mode = Literal["allow", "signoff", "deny"]
 PrincipalKind = Literal["human", "agent", "system", "integration"]
 Source = Literal["mcp", "dashboard", "worker"]
 OPERATION_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+CANONICAL_UUID = re.compile("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 HASH = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+REASON_LIMIT = 500
+
+
+def utc_text(value):
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return utc_text(datetime.now(timezone.utc))
 
 
 def new_id() -> str:
     return str(uuid4())
 
 
-def plain(value: Any) -> Any:
-    """Make a fresh JSON value; reject values whose canonical meaning is unclear."""
+def _json(value, mapping, sequence):
+    kind = type(value)
+    if value is None or kind in (str, int, bool) or kind is float and math.isfinite(value):
+        return value
     if is_dataclass(value) and not isinstance(value, type):
-        return {f.name: plain(getattr(value, f.name)) for f in fields(value) if not f.name.startswith("_")}
+        value = {item.name: getattr(value, item.name) for item in fields(value) if not item.name.startswith("_")}
     if isinstance(value, Mapping):
-        if any(not isinstance(k, str) for k in value):
+        if not all(isinstance(key, str) for key in value):
             raise ValueError("JSON object keys must be strings")
-        return {k: plain(v) for k, v in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [plain(v) for v in value]
-    if value is None or type(value) in (str, bool, int):
-        return value
-    if type(value) is float and math.isfinite(value):
-        return value
-    raise ValueError(f"Unsupported JSON value: {type(value).__name__}")
+        return mapping({key: _json(item, mapping, sequence) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return sequence([_json(item, mapping, sequence) for item in value])
+    raise ValueError(f"Unsupported JSON value: {kind.__name__}")
+
+
+def plain(value: Any) -> Any:
+    return _json(value, dict, list)
+
+
+def freeze(value: Any) -> Any:
+    return _json(value, MappingProxyType, tuple)
 
 
 def canonical_bytes(value: Any) -> bytes:
-    return json.dumps(plain(value), sort_keys=True, ensure_ascii=False,
-                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+    text = json.dumps(plain(value), ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return text.encode()
 
 
 def canonical_hash(value: Any) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def freeze(value: Any) -> Any:
-    if is_dataclass(value) and not isinstance(value, type):
-        return MappingProxyType({f.name: freeze(getattr(value, f.name)) for f in fields(value)
-                                 if not f.name.startswith("_")})
-    if isinstance(value, Mapping):
-        if any(not isinstance(k, str) for k in value):
-            raise ValueError("JSON object keys must be strings")
-        return MappingProxyType({k: freeze(v) for k, v in value.items()})
-    if isinstance(value, (tuple, list)):
-        return tuple(freeze(v) for v in value)
-    if value is None or type(value) in (str, bool, int):
-        return value
-    if type(value) is float and math.isfinite(value):
-        return value
-    raise ValueError(f"Unsupported JSON value: {type(value).__name__}")
+def is_canonical_uuid(value) -> bool:
+    return isinstance(value, str) and CANONICAL_UUID.fullmatch(value) is not None
 
 
-def _uuid(value: str | None, name: str) -> None:
-    if value is None:
-        return
-    try:
-        if not isinstance(value, str) or str(UUID(value)) != value:
-            raise ValueError
-    except (ValueError, AttributeError, TypeError) as exc:
-        raise ValueError(f"{name} must be a canonical UUID") from exc
+def _check(valid, message):
+    if not valid:
+        raise ValueError(message)
+
+
+def _check_uuid(value, name):
+    _check(value is None or is_canonical_uuid(value), f"{name} must be a canonical UUID")
+
+
+def _optional_revision(value):
+    return value is None or type(value) is int and value > 0
+
+
+def _convert(instance, convert, *names):
+    for name in names:
+        object.__setattr__(instance, name, convert(getattr(instance, name)))
 
 
 @dataclass(frozen=True)
@@ -92,10 +96,9 @@ class ArtifactRef:
     kind: str = "role"
 
     def __post_init__(self):
-        if not self.id or not self.version or not HASH.fullmatch(self.digest):
-            raise ValueError("Artifact references require ID, version, and SHA-256 digest")
-        if self.kind not in ("role", "plugin", "foundation", "scope"):
-            raise ValueError("Unknown artifact kind")
+        _check(self.id and self.version and HASH.fullmatch(self.digest),
+               "Artifact references require ID, version, and SHA-256 digest")
+        _check(self.kind in ("role", "plugin", "foundation", "scope"), "Unknown artifact kind")
 
 
 @dataclass(frozen=True)
@@ -106,11 +109,9 @@ class Principal:
     active: bool = True
 
     def __post_init__(self):
-        if not isinstance(self.id, str):
-            raise ValueError("principal.id is required")
-        _uuid(self.id, "principal.id")
-        if self.kind not in ("human", "agent", "system", "integration") or type(self.active) is not bool:
-            raise ValueError("Invalid principal")
+        _check(isinstance(self.id, str), "principal.id is required")
+        _check_uuid(self.id, "principal.id")
+        _check(self.kind in get_args(PrincipalKind) and type(self.active) is bool, "Invalid principal")
 
 
 @dataclass(frozen=True)
@@ -133,44 +134,25 @@ class InvocationContext:
     configuration_revision: str | None = None
     context_refresh_required: bool = False
     job_id: str | None = None
-    # Trusted provenance set by the owner-session transport from credential
-    # metadata. It is never populated from operation arguments or options.
+    # Set only by the owner-session transport, never from arguments or options.
     owner_session_project_id: str | None = None
-    # Trusted subordinate identity, populated only from an authenticated
-    # server-side assignment binding. Caller arguments never set these fields.
-    delegation_binding_id: str | None = None
-    delegation_assignment_id: str | None = None
-    delegation_generation: int | None = None
 
     def __post_init__(self):
-        if not isinstance(self.principal, Principal):
-            raise ValueError("Context requires an authenticated Principal")
-        for name in ("project_id", "review_project_id", "initiated_by_principal_id", "job_id",
-                     "owner_session_project_id",
-                     "delegation_binding_id", "delegation_assignment_id"):
-            _uuid(getattr(self, name), name)
-        object.__setattr__(self, "allowed_project_ids", frozenset(self.allowed_project_ids))
-        object.__setattr__(self, "global_capabilities", frozenset(self.global_capabilities))
-        object.__setattr__(self, "enabled_plugin_refs", tuple(self.enabled_plugin_refs))
-        for value in self.allowed_project_ids:
-            _uuid(value, "allowed_project_ids")
-        if self.source not in ("mcp", "dashboard", "worker"):
-            raise ValueError("Unknown invocation source")
-        if self.owner_session_project_id is not None and (
-                self.principal.kind != "human" or self.source != "mcp"):
-            raise ValueError("Owner-session provenance requires the authenticated human MCP route")
-        if self.job_id is not None and (self.source != "worker" or self.principal.kind != "system"):
-            raise ValueError("Only authenticated system worker invocations may carry a registered job ID")
-        delegation_values = (self.delegation_binding_id, self.delegation_assignment_id, self.delegation_generation)
-        if any(value is not None for value in delegation_values):
-            if (self.principal.kind != "agent" or self.source not in ("mcp", "worker")
-                    or any(value is None for value in delegation_values)
-                    or type(self.delegation_generation) is not int or self.delegation_generation < 1):
-                raise ValueError("Delegation context requires a bound agent, assignment, and positive generation")
+        _check(isinstance(self.principal, Principal), "Context requires an authenticated Principal")
+        for name in ("project_id", "review_project_id", "initiated_by_principal_id", "job_id", "owner_session_project_id"):
+            _check_uuid(getattr(self, name), name)
+        _convert(self, frozenset, "allowed_project_ids", "global_capabilities")
+        _convert(self, tuple, "enabled_plugin_refs")
+        for project_id in self.allowed_project_ids:
+            _check_uuid(project_id, "allowed_project_ids")
+        _check(self.source in get_args(Source), "Unknown invocation source")
+        route = self.principal.kind, self.source
+        _check(self.owner_session_project_id is None or route == ("human", "mcp"),
+               "Owner-session provenance requires the authenticated human MCP route")
+        _check(self.job_id is None or route == ("system", "worker"),
+               "Only authenticated system worker invocations may carry a registered job ID")
         for name in ("profile_revision", "policy_revision"):
-            value = getattr(self, name)
-            if value is not None and (type(value) is not int or value < 1):
-                raise ValueError(f"{name} must be a positive integer")
+            _check(_optional_revision(getattr(self, name)), f"{name} must be a positive integer")
 
     @property
     def principal_id(self) -> str:
@@ -182,13 +164,13 @@ class InvocationContext:
 
     @property
     def agent_id(self) -> str | None:
-        return self.principal.id if self.principal.kind == "agent" else None
+        return self.principal_id if self.principal_kind == "agent" else None
 
     def select_project(self, project_id: str | None) -> InvocationContext:
-        target = project_id if project_id is not None else self.project_id
-        if target is not None and target not in self.allowed_project_ids:
-            raise DomainError("forbidden", "Project is outside the principal's scope")
-        return replace(self, project_id=target)
+        chosen = self.project_id if project_id is None else project_id
+        if chosen is None or chosen in self.allowed_project_ids:
+            return replace(self, project_id=chosen)
+        raise DomainError("forbidden", "Project is outside the principal's scope")
 
 
 @dataclass(frozen=True)
@@ -199,37 +181,54 @@ class InvocationOptions:
     review_project_id: str | None = None
     supersedes_signoff_id: str | None = None
     expected_superseded_status_revision: int | None = None
-    # Transport-internal read projection hint. It is deliberately absent from
-    # public option schemas: callers select it through MCP response_detail.
+    # Shown to the owner: "" when a tool call gave no reason, None without a tool call. Not part of the input hash.
+    reason: str | None = None
+    # Earliest moment to send a message; given with any offset, kept in UTC.
+    not_before: str | None = None
+    # The Tasks the card of this call is about (``signoffs.about``): None when the call says nothing, empty for no Task.
+    about_tasks: tuple[str, ...] | None = None
+    # For the transport only; absent from the public option schemas.
     omit_work_briefing: bool = False
 
     def __post_init__(self):
+        try:
+            self._validate()
+        except ValueError as exc:
+            raise DomainError("validation_error", str(exc)) from exc
+
+    def _validate(self):
         for name in ("expected_revision", "expected_superseded_status_revision"):
-            value = getattr(self, name)
-            if value is not None and (type(value) is not int or value < 1):
-                raise DomainError("validation_error", f"{name} must be a positive integer")
-        if type(self.omit_work_briefing) is not bool:
-            raise DomainError("validation_error", "omit_work_briefing must be a boolean")
-        if self.idempotency_key is not None and (
-                not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip()
-                or len(self.idempotency_key) > 200 or "\0" in self.idempotency_key):
-            raise DomainError("validation_error", "idempotency_key must contain 1-200 characters")
-        if bool(self.supersedes_signoff_id) != (self.expected_superseded_status_revision is not None):
-            raise DomainError("validation_error", "Signoff replacement requires its ID and current status revision")
-        for name in ("project_id", "review_project_id", "supersedes_signoff_id"):
+            _check(_optional_revision(getattr(self, name)), f"{name} must be a positive integer")
+        if self.not_before is not None:
             try:
-                _uuid(getattr(self, name), name)
-            except ValueError as exc:
-                raise DomainError("validation_error", str(exc)) from exc
+                moment = datetime.fromisoformat(self.not_before)
+            except (TypeError, ValueError):
+                moment = None
+            _check(moment and moment.tzinfo, "not_before must be a time with its offset, for example 2026-12-22T09:00:00-04:00")
+            _convert(self, lambda _: utc_text(moment), "not_before")
+        _check(type(self.omit_work_briefing) is bool, "omit_work_briefing must be a boolean")
+        about = self.about_tasks
+        if about is not None:
+            _check(isinstance(about, (list, tuple)) and all(isinstance(task, str) and 0 < len(task) <= 300 for task in about),
+                   "about_tasks is a list of Task ids, empty for no Task")
+            _convert(self, tuple, "about_tasks")
+        key, reason = self.idempotency_key, self.reason
+        _check(key is None or isinstance(key, str) and key.strip() and len(key) <= 200 and "\0" not in key,
+               "idempotency_key must contain 1-200 characters")
+        _check(reason is None or isinstance(reason, str) and len(reason) <= REASON_LIMIT and "\0" not in reason,
+               f"reason must be text of at most {REASON_LIMIT} characters")
+        _check(bool(self.supersedes_signoff_id) == (self.expected_superseded_status_revision is not None),
+               "Signoff replacement requires its ID and current status revision")
+        for name in ("project_id", "review_project_id", "supersedes_signoff_id"):
+            _check_uuid(getattr(self, name), name)
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any] | None) -> InvocationOptions:
-        values = dict(values or {})
-        unknown = values.keys() - {f.name for f in fields(cls)}
+        given = dict(values or {})
+        unknown = sorted(given.keys() - {item.name for item in fields(cls)})
         if unknown:
-            raise DomainError("validation_error", "Unknown invocation options",
-                              field_errors={key: "unknown field" for key in sorted(unknown)})
-        return cls(**values)
+            raise DomainError("validation_error", "Unknown invocation options", field_errors=dict.fromkeys(unknown, "unknown field"))
+        return cls(**given)
 
 
 @dataclass(frozen=True)
@@ -240,10 +239,9 @@ class ResourceRef:
     namespace: str | None = None
 
     def __post_init__(self):
-        if (not isinstance(self.resource_type, str) or not OPERATION_NAME.fullmatch(self.resource_type)
-                or not isinstance(self.resource_id, str) or not self.resource_id):
-            raise ValueError("Invalid resource reference")
-        _uuid(self.project_id, "resource.project_id")
+        _check(isinstance(self.resource_type, str) and OPERATION_NAME.fullmatch(self.resource_type)
+               and isinstance(self.resource_id, str) and self.resource_id, "Invalid resource reference")
+        _check_uuid(self.project_id, "resource.project_id")
 
 
 @dataclass(frozen=True)
@@ -254,16 +252,12 @@ class ExpectedTarget:
     exists: bool = True
 
     def __post_init__(self):
-        if not isinstance(self.resource, ResourceRef):
-            raise ValueError("Expected target requires a resource reference")
-        if type(self.exists) is not bool:
-            raise ValueError("Expected existence must be a boolean")
-        if self.revision is not None and (type(self.revision) is not int or self.revision < 1):
-            raise ValueError("Expected revision must be positive")
-        if self.content_hash is not None and not HASH.fullmatch(self.content_hash):
-            raise ValueError("Expected content hash must be SHA-256")
-        if not self.exists and (self.revision is not None or self.content_hash is not None):
-            raise ValueError("An absent resource cannot have an expected revision or hash")
+        _check(isinstance(self.resource, ResourceRef), "Expected target requires a resource reference")
+        _check(type(self.exists) is bool, "Expected existence must be a boolean")
+        _check(_optional_revision(self.revision), "Expected revision must be positive")
+        _check(self.content_hash is None or HASH.fullmatch(self.content_hash), "Expected content hash must be SHA-256")
+        _check(self.exists or self.revision is self.content_hash is None,
+               "An absent resource cannot have an expected revision or hash")
 
 
 @dataclass(frozen=True)
@@ -275,13 +269,10 @@ class PreparedChange:
     operation_name: str | None = None
 
     def __post_init__(self):
-        if not isinstance(self.resource, ResourceRef):
-            raise ValueError("Prepared change requires a resource reference")
-        if self.kind not in ("record", "file", "job") or not self.action:
-            raise ValueError("Invalid prepared change")
-        if self.operation_name is not None and not OPERATION_NAME.fullmatch(self.operation_name):
-            raise ValueError("Invalid effect operation name")
-        object.__setattr__(self, "values", freeze(self.values))
+        _check(isinstance(self.resource, ResourceRef), "Prepared change requires a resource reference")
+        _check(self.kind in ("record", "file", "job") and self.action, "Invalid prepared change")
+        _check(self.operation_name is None or OPERATION_NAME.fullmatch(self.operation_name), "Invalid effect operation name")
+        _convert(self, freeze, "values")
 
 
 @dataclass(frozen=True)
@@ -298,8 +289,7 @@ class FieldChange:
     after: Any
 
     def __post_init__(self):
-        object.__setattr__(self, "before", freeze(self.before))
-        object.__setattr__(self, "after", freeze(self.after))
+        _convert(self, freeze, "before", "after")
 
 
 @dataclass(frozen=True)
@@ -309,7 +299,7 @@ class StructuredPreview:
     kind: Literal["structured"] = field(default="structured", init=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "fields", tuple(sorted(self.fields, key=lambda item: item.path)))
+        _convert(self, lambda changes: tuple(sorted(changes, key=lambda change: change.path)), "fields")
 
 
 @dataclass(frozen=True)
@@ -329,11 +319,12 @@ class ChangePreview:
     resources: tuple[PreviewResource, ...]
     changes: tuple[StructuredPreview | TextPreview, ...]
     effects: tuple[str, ...] = ()
+    # {"label", "text"} and, for a past event, its instant "at".
+    facts: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self):
-        object.__setattr__(self, "affected_scope", freeze(self.affected_scope))
-        for name in ("resources", "changes", "effects"):
-            object.__setattr__(self, name, tuple(getattr(self, name)))
+        _convert(self, freeze, "affected_scope")
+        _convert(self, tuple, "resources", "changes", "effects", "facts")
 
 
 @dataclass(frozen=True)
@@ -352,41 +343,33 @@ class ChangeSet:
     proposer_agent_id: str | None = None
     initiated_by_principal_id: str | None = None
     review_scope: Mapping[str, Any] | None = None
+    # The canonical bytes of the legacy encoding 1 leave out this field and review_scope.
     encoding_version: int = 1
     _canonical: bytes = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if not OPERATION_NAME.fullmatch(self.operation_name):
-            raise ValueError("Invalid operation name")
-        if not isinstance(self.principal_id, str):
-            raise ValueError("Prepared changes require a principal ID")
-        if type(self.operation_version) is not int or self.operation_version < 1 or not self.target_namespace:
-            raise ValueError("Invalid operation version/namespace")
+        _check(OPERATION_NAME.fullmatch(self.operation_name), "Invalid operation name")
+        _check(isinstance(self.principal_id, str), "Prepared changes require a principal ID")
+        _check(type(self.operation_version) is int and self.operation_version > 0 and self.target_namespace,
+               "Invalid operation version/namespace")
         for name in ("principal_id", "review_project_id", "proposer_agent_id", "initiated_by_principal_id"):
-            _uuid(getattr(self, name), name)
-        for name in ("arguments", "affected_scope", "policy_binding", "preview"):
-            object.__setattr__(self, name, freeze(getattr(self, name)))
-        object.__setattr__(self, "expected_targets", tuple(self.expected_targets))
-        object.__setattr__(self, "changes", tuple(self.changes))
-        if any(not isinstance(value, ExpectedTarget) for value in self.expected_targets):
-            raise ValueError("Expected targets must use the typed target contract")
-        if any(not isinstance(value, PreparedChange) for value in self.changes):
-            raise ValueError("Changes must use the typed effect contract")
-        value = plain(self)
+            _check_uuid(getattr(self, name), name)
+        _convert(self, freeze, "arguments", "affected_scope", "policy_binding", "preview")
+        _convert(self, tuple, "expected_targets", "changes")
+        _check(all(isinstance(target, ExpectedTarget) for target in self.expected_targets),
+               "Expected targets must use the typed target contract")
+        _check(all(isinstance(change, PreparedChange) for change in self.changes), "Changes must use the typed effect contract")
+        encoded = plain(self)
         if self.encoding_version == 1:
-            if self.review_scope is not None:
-                raise ValueError("Legacy plans cannot carry a review scope")
-            value.pop("review_scope")
-            value.pop("encoding_version")
-        elif self.encoding_version == 2:
-            expected = ({"kind": "project", "project_id": self.review_project_id}
-                        if self.review_project_id else {"kind": "global"})
-            if self.review_scope != expected:
-                raise ValueError("Prepared review scope is invalid")
-            object.__setattr__(self, "review_scope", freeze(self.review_scope))
+            _check(self.review_scope is None, "Legacy plans cannot carry a review scope")
+            del encoded["review_scope"], encoded["encoding_version"]
         else:
-            raise ValueError("Unsupported prepared plan encoding")
-        object.__setattr__(self, "_canonical", canonical_bytes(value))
+            _check(self.encoding_version == 2, "Unsupported prepared plan encoding")
+            project = self.review_project_id
+            _check(self.review_scope == ({"kind": "project", "project_id": project} if project else {"kind": "global"}),
+                   "Prepared review scope is invalid")
+            _convert(self, freeze, "review_scope")
+        object.__setattr__(self, "_canonical", canonical_bytes(encoded))
 
     @property
     def canonical(self) -> bytes:
@@ -394,29 +377,24 @@ class ChangeSet:
 
     @property
     def payload_hash(self) -> str:
-        return hashlib.sha256(self._canonical).hexdigest()
+        return hashlib.sha256(self.canonical).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
-        return json.loads(self._canonical)
+        return json.loads(self.canonical)
 
     @classmethod
     def from_bytes(cls, value: bytes, *, expected_hash: str | None = None) -> ChangeSet:
         try:
-            row = json.loads(value)
-            expected = tuple(ExpectedTarget(resource=ResourceRef(**x["resource"]),
-                                           **{k: v for k, v in x.items() if k != "resource"})
-                             for x in row.pop("expected_targets"))
-            changes = tuple(PreparedChange(resource=ResourceRef(**x["resource"]),
-                                           **{k: v for k, v in x.items() if k != "resource"})
-                            for x in row.pop("changes"))
-            result = cls(**row, expected_targets=expected, changes=changes)
-            if result.canonical != value:
-                raise ValueError("Stored plan is not canonical")
-            if expected_hash is not None and result.payload_hash != expected_hash.removeprefix("sha256:"):
-                raise ValueError("Stored plan hash does not match")
-            return result
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
+            stored = json.loads(value)
+            for name, kind in (("expected_targets", ExpectedTarget), ("changes", PreparedChange)):
+                stored[name] = [kind(**{**item, "resource": ResourceRef(**item["resource"])}) for item in stored[name]]
+            plan = cls(**stored)
+            _check(plan.canonical == value, "Stored plan is not canonical")
+            _check(expected_hash is None or plan.payload_hash == expected_hash.removeprefix("sha256:"),
+                   "Stored plan hash does not match")
+        except (ValueError, KeyError, TypeError) as exc:
             raise DomainError("invalid_plan", "Stored prepared change is invalid") from exc
+        return plan
 
 
 @dataclass(frozen=True)
@@ -426,9 +404,8 @@ class PolicyDecision:
     binding: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        if self.mode not in ("allow", "signoff", "deny"):
-            raise ValueError("Invalid policy mode")
-        object.__setattr__(self, "binding", freeze(self.binding))
+        _check(self.mode in get_args(Mode), "Invalid policy mode")
+        _convert(self, freeze, "binding")
 
 
 @dataclass(frozen=True)
@@ -442,35 +419,29 @@ class OperationResult:
     warnings: tuple[str, ...] = ()
     configuration_revision: str | None = None
     context_refresh_required: bool | None = None
+    # The public id of a proof write; attached to the answer, never saved with it.
+    receipt_id: str | None = None
 
     def __post_init__(self):
-        if self.status not in ("ok", "signoff_required", "accepted", "error"):
-            raise ValueError("Invalid operation result status")
-        if (self.status == "error") != (self.error is not None):
-            raise ValueError("Error status requires an error, success forbids one")
-        if self.status == "signoff_required" and self.signoff is None:
-            raise ValueError("Signoff result requires a proposal reference")
-        for name in ("data", "signoff", "job", "error"):
-            object.__setattr__(self, name, freeze(getattr(self, name)))
-        object.__setattr__(self, "warnings", tuple(self.warnings))
+        _check(self.status in ("ok", "signoff_required", "accepted", "error"), "Invalid operation result status")
+        _check((self.status == "error") == (self.error is not None), "Error status requires an error, success forbids one")
+        _check(self.status != "signoff_required" or self.signoff is not None, "Signoff result requires a proposal reference")
+        _convert(self, freeze, "data", "signoff", "job", "error")
+        _convert(self, tuple, "warnings")
 
     def to_dict(self) -> dict[str, Any]:
-        result = {"request_id": self.request_id, "status": self.status}
-        for name in ("data", "signoff", "job", "error", "configuration_revision", "context_refresh_required"):
-            value = getattr(self, name)
-            if value is not None:
-                result[name] = plain(value)
-        if self.status != "error":
-            result["warnings"] = list(self.warnings)
-        return result
+        result = plain(self)
+        warnings = result.pop("warnings")
+        result = {name: value for name, value in result.items() if value is not None or name == "request_id"}
+        return result if self.status == "error" else {**result, "warnings": warnings}
 
     @classmethod
     def ok(cls, data: Any, *, request_id: str = "", warnings=()) -> OperationResult:
-        return cls(request_id=request_id, status="ok", data=data, warnings=tuple(warnings))
+        return cls(request_id, "ok", data, warnings=warnings)
 
     @classmethod
     def failure(cls, error: DomainError, *, request_id: str = "") -> OperationResult:
-        return cls(request_id=request_id, status="error", error=error.to_dict())
+        return cls(request_id, "error", error=error.to_dict())
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> OperationResult:

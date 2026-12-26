@@ -30,7 +30,7 @@ test('Connections renders browser readiness and the extensions, with treg set up
         offers: []});
       window.api = async url => url === '/root/browser-setup' ? window.browserState : url === '/root/browser-accounts' ? {sites: []} :
         {platform: 'linux', clients: [],
-          connectors: [window.tregEntry(), {id: 'whatsapp', kind: 'extension', status: 'not_installed'}]};
+          connectors: [window.tregEntry()]};
       window.post = async (url, body) => {
         window.sent.push({url, body});
         if (url === '/root/browser-setup' && body.action === 'retry') {
@@ -48,9 +48,9 @@ test('Connections renders browser readiness and the extensions, with treg set up
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await assert.doesNotReject(() => page.locator('[data-cx-browser-status]').getByText('Setup needed').waitFor());
-    assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['treg', 'whatsapp']);
+    assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['treg']);
     assert.equal(await page.locator('[data-cx-extensions]').isVisible(), true);
     assert.equal(await page.locator('details.cx-direct, [data-cx-progress], [data-cx-refresh]').count(), 0);
     assert.doesNotMatch(await page.locator('#panel').textContent(), /claude\.ai|Claude connectors|Gmail/);
@@ -72,7 +72,6 @@ test('Connections renders browser readiness and the extensions, with treg set up
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),
       {url: '/root/connections/treg', body: {action: 'accept', values: {key: 'made-up-treg-key-for-tests'}}});
     assert.equal(await tregCard.locator('[data-ext-form]').count(), 0, 'a ready key set-up keeps no form');
-    assert.equal(await page.locator('[data-cx-card="whatsapp"] [data-cx-action]').count(), 0);
     assert.equal(await page.locator('[data-cx-browser]').evaluate(element => element.scrollWidth <= element.clientWidth), true);
     if (process.env.CONNECTIONS_SCREENSHOT_DIR)
       await page.screenshot({path: path.join(process.env.CONNECTIONS_SCREENSHOT_DIR, 'connections-desktop.png'), fullPage: true});
@@ -83,107 +82,143 @@ test('Connections renders browser readiness and the extensions, with treg set up
   } finally { await browser.close(); }
 });
 
-test('the WhatsApp card links a phone: code and steps while linking, refreshed until connected', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+// A 1 x 1 PNG: what the image route of a pairing card answers.
+const CODE = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64');
+
+// A pairing card (WhatsApp is one) in a real page: its requests and its code image are answered here, and the clock is the
+// test's, so the five seconds between two reads pass at once.
+async function pairingPage(browser, first) {
+  const page = await browser.newPage({viewport: {width: 1120, height: 900}});
+  const server = {up: true, images: 0};
+  await page.route('**/api/root/connections/linked/image', route => {
+    server.images += 1;
+    if (server.up) route.fulfill({contentType: 'image/png', body: CODE}); else route.fulfill({status: 404, body: ''});
+  });
+  // A real origin, so the code image's relative address is requested (and answered here) instead of failing to load.
+  await page.route('http://qorqbot.test/', route => route.fulfill({contentType: 'text/html', body: '<main id="panel"></main>'}));
+  await page.clock.install();
+  await page.goto('http://qorqbot.test/');
+  await page.addStyleTag({path: path.join(__dirname, '../css/connectors.css')});
+  await page.evaluate(first => {
+    window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+    window.coreData = value => value;
+    window.paired = {id: 'linked', kind: 'contract', name: 'Linked', summary: 'Pairs with a phone by a code.', version: '1.0.0', delivery: 'built-in',
+      status: first, note: null, can_set_up: true, setup: {kind: 'pairing', fields: []}, agents: [], offers: [], result: null, restarting: false};
+    window.sent = [];
+    window.api = async url => url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []}
+      : url === '/root/browser-accounts' ? {sites: []} : {platform: 'linux', clients: [], connectors: [structuredClone(window.paired)]};
+    window.post = async (url, body) => {
+      window.sent.push({url, body});
+      if (body.action === 'start') window.paired = {...window.paired, status: 'setting_up', note: null};
+      if (body.action === 'cancel' || body.action === 'disconnect') window.paired = {...window.paired, status: 'not_set_up', note: null};
+      return structuredClone(window.paired);
+    };
+    window.refreshes = () => window.sent.filter(item => item.body.action === 'refresh').length;
+  }, first);
+  await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
+  await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
+  await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
+  // Lets five seconds pass, again and again until the page says `condition` is true.
+  const advance = async condition => {
+    for (let step = 0; step < 12; step += 1) {
+      if (await page.evaluate(condition)) return;
+      await page.clock.fastForward(5000);
+      await page.waitForTimeout(50);
+    }
+    assert.fail(`never became true: ${condition}`);
+  };
+  return {page, server, advance, card: page.locator('[data-cx-card="linked"]')};
+}
+
+test('a pairing card links a phone: its code and a refresh every five seconds while setting up, then Linked by itself', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {
-    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
-    const codes = [];
-    await page.route('**/api/root/extensions/whatsapp/qr*', route => { codes.push(route.request().url()); route.fulfill({status: 404, body: ''}); });
-    // A real origin, so the code image's relative address is requested (and answered here) instead of failing to load.
-    await page.route('http://qorqbot.test/', route => route.fulfill({contentType: 'text/html', body: '<main id="panel"></main>'}));
-    await page.goto('http://qorqbot.test/');
-    await page.addStyleTag({path: path.join(__dirname, '../css/connectors.css')});
-    await page.evaluate(() => {
-      window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
-      window.coreData = value => value;
-      window.setup = {state: 'not_set_up', note: '', qr: false, send_ready: false};
-      window.sent = [];
-      window.reads = 0;
-      window.api = async url => {
-        if (url === '/root/browser-setup') return {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []};
-        if (url === '/root/browser-accounts') return {sites: []};
-        if (url === '/root/extensions/whatsapp/setup') { window.reads += 1; return window.setup; }
-        return {platform: 'linux', clients: [], connectors: [{id: 'whatsapp', kind: 'extension', status: window.setup.state}]};
-      };
-      window.post = async (url, body) => {
-        window.sent.push({url, body});
-        window.setup = body.action === 'link' ? {state: 'linking', note: '', qr: true, send_ready: false} : {state: 'not_set_up', note: '', qr: false, send_ready: false};
-        return window.setup;
-      };
-    });
-    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
-    const card = page.locator('[data-cx-card="whatsapp"]');
-    await card.getByRole('button', {name: 'Link phone'}).click();
-    await card.locator('img[data-cx-wa-code]').waitFor();
-    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/extensions/whatsapp/setup', body: {action: 'link'}});
-    assert.match(await card.locator('[data-cx-wa-link] ol').textContent(), /Linked devices/);
-    // The code is read again while linking; the same image element takes the new address.
-    const image = await card.locator('img[data-cx-wa-code]').elementHandle();
-    await page.waitForFunction(() => window.reads >= 1, null, {timeout: 8000});
-    await page.waitForFunction(element => /v=[1-9]/.test(element.getAttribute('src')) && element.isConnected, image, {timeout: 8000});
-    assert.ok(codes.length >= 1);
-    await page.evaluate(() => { window.setup = {state: 'connected', note: '', qr: false, send_ready: true}; });
-    await card.locator('.cx-status').getByText('Connected').waitFor({timeout: 8000});
-    assert.equal(await card.locator('[data-cx-wa-link]').count(), 0);
-    const settled = await page.evaluate(() => window.reads);
-    await page.waitForTimeout(3500);
-    assert.equal(await page.evaluate(() => window.reads), settled, 'no reading once connected');
+    const {page, server, advance, card} = await pairingPage(browser, 'not_set_up');
+    await card.locator('.cx-status').getByText('Not set up').waitFor();
+    assert.equal(await card.getByRole('button', {name: 'Link a phone'}).isVisible(), true);
+    assert.doesNotMatch(await card.textContent(), /not available yet/);
+    assert.equal(await card.locator('img').count(), 0);
+    assert.equal(await page.evaluate(() => window.refreshes()), 0, 'nothing is read while it is not set up');
+    // Link a phone sends start; the card then asks for its status at once and reads its code.
+    await card.getByRole('button', {name: 'Link a phone'}).click();
+    await card.locator('.cx-status').getByText('Setting up').waitFor();
+    const image = await card.locator('img[data-ext-pair-image]').elementHandle();
+    await page.waitForFunction(element => element.complete && element.naturalWidth > 0 && element.src.startsWith('blob:'), image);
+    assert.deepEqual(await page.evaluate(() => window.sent.slice(0, 2)), [
+      {url: '/root/connections/linked', body: {action: 'start'}}, {url: '/root/connections/linked', body: {action: 'refresh'}}]);
+    assert.equal(await card.getByRole('button', {name: 'Cancel'}).isVisible(), true);
+    assert.equal(await card.getByText('Waiting for the code…').count(), 0);
+    // Five seconds later both are read again; an answer that changes nothing leaves the image element alone.
+    await advance(() => window.refreshes() >= 2);
+    await page.waitForFunction(() => window.refreshes() >= 2);
+    assert.ok(server.images >= 2);
+    assert.equal(await image.evaluate(element => element.isConnected), true);
+    // No code right now: no image at all, only the line, and the status stays Setting up.
+    server.up = false;
+    await advance(() => !document.querySelector('img[data-ext-pair-image]'));
+    await card.getByText('Waiting for the code…').waitFor();
+    assert.equal(await card.locator('.cx-status').textContent(), 'Setting up');
+    assert.equal(await card.locator('img').count(), 0);
+    server.up = true;
+    await advance(() => !!document.querySelector('img[data-ext-pair-image]'));
+    await card.locator('img[data-ext-pair-image]').waitFor();
+    assert.equal(await card.getByText('Waiting for the code…').count(), 0);
+    // The phone is linked: the answer repaints the card as Linked, with Disconnect and no code.
+    await page.evaluate(() => { window.paired = {...window.paired, status: 'ready'}; });
+    await advance(() => !!document.querySelector('[data-ext-linked]'));
+    assert.equal(await card.locator('[data-ext-linked]').textContent(), 'Linked');
+    assert.equal(await card.locator('.cx-status').textContent(), 'Ready');
+    assert.equal(await card.locator('img').count(), 0);
+    assert.equal(await card.getByRole('button', {name: 'Disconnect'}).isVisible(), true);
+    assert.equal(await card.getByRole('button', {name: 'Link a phone'}).count(), 0);
+    // Nothing is read once it is linked.
+    const [refreshed, read] = [await page.evaluate(() => window.refreshes()), server.images];
+    for (let step = 0; step < 3; step += 1) { await page.clock.fastForward(5000); await page.waitForTimeout(50); }
+    assert.equal(await page.evaluate(() => window.refreshes()), refreshed);
+    assert.equal(server.images, read);
+    // Disconnect forgets the pairing and offers to link again.
+    await card.getByRole('button', {name: 'Disconnect'}).click();
+    assert.notEqual(await page.evaluate(() => window.sent.at(-1).body.action), 'disconnect', 'the card asks first');
+    await card.locator('[data-ext-ask="disconnect"]').getByRole('button', {name: 'Disconnect'}).click();
+    await card.getByRole('button', {name: 'Link a phone'}).waitFor();
+    assert.equal(await page.evaluate(() => window.sent.at(-1).body.action), 'disconnect');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   } finally { await browser.close(); }
 });
 
-test('the Slack card has no connect button; when connected it names the workspace and Disconnect posts the disconnect', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+test('a code that is not scanned in time: the card goes back to not set up with its note, shows no code and stops reading', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {
-    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
-    await page.setContent('<main id="panel"></main>');
-    await page.addStyleTag({path: path.join(__dirname, '../css/connectors.css')});
+    // The card is already setting up when the page opens: its status is asked for once at once, and the code is read.
+    const {page, server, advance, card} = await pairingPage(browser, 'setting_up');
+    await card.locator('img[data-ext-pair-image]').waitFor();
+    await page.waitForFunction(() => window.refreshes() >= 1);
+    assert.deepEqual(await page.evaluate(() => window.sent[0]), {url: '/root/connections/linked', body: {action: 'refresh'}});
+    // A page that is not visible reads nothing; it reads again when it is visible again.
+    await page.evaluate(() => Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'}));
+    const hidden = await page.evaluate(() => window.refreshes());
+    for (let step = 0; step < 3; step += 1) { await page.clock.fastForward(5000); await page.waitForTimeout(50); }
+    assert.equal(await page.evaluate(() => window.refreshes()), hidden);
     await page.evaluate(() => {
-      window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
-      window.coreData = value => value;
-      window.slack = {id: 'slack', kind: 'extension', status: 'connected', workspace: 'Acme', user: 'Ana'};
-      window.sent = [];
-      window.api = async url => url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []}
-        : url === '/root/browser-accounts' ? {sites: []} : {platform: 'linux', clients: [], connectors: [window.slack]};
-      window.post = async (url, body) => { window.sent.push({url, body}); window.slack = {id: 'slack', kind: 'extension', status: 'not_set_up'}; return {}; };
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'visible'});
+      document.dispatchEvent(new Event('visibilitychange'));
     });
-    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
-    const card = page.locator('[data-cx-card="slack"]');
-    await card.getByText('Connected to Acme as Ana.').waitFor();
-    assert.equal(await card.locator('[data-cx-action]').count(), 1);
-    await card.getByRole('button', {name: 'Disconnect'}).click();
-    await card.getByText(/connect my Slack/).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.sent), [{url: '/root/extensions/slack/setup', body: {action: 'disconnect'}}]);
-    assert.equal(await card.locator('[data-cx-action]').count(), 0, 'no connect button when not set up');
-  } finally { await browser.close(); }
-});
-
-test('the Google card has no connect button; when connected it names the account and Disconnect posts the disconnect', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
-  const browser = await chromium.launch({headless: true});
-  try {
-    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
-    await page.setContent('<main id="panel"></main>');
-    await page.addStyleTag({path: path.join(__dirname, '../css/connectors.css')});
-    await page.evaluate(() => {
-      window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
-      window.coreData = value => value;
-      window.google = {id: 'google', kind: 'extension', status: 'connected', email: 'owner@example.com'};
-      window.sent = [];
-      window.api = async url => url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []}
-        : url === '/root/browser-accounts' ? {sites: []} : {platform: 'linux', clients: [], connectors: [window.google]};
-      window.post = async (url, body) => { window.sent.push({url, body}); window.google = {id: 'google', kind: 'extension', status: 'not_set_up'}; return {}; };
-    });
-    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
-    const card = page.locator('[data-cx-card="google"]');
-    await card.getByText('Connected as owner@example.com.').waitFor();
-    assert.equal(await card.locator('[data-cx-action]').count(), 1);
-    await card.getByRole('button', {name: 'Disconnect'}).click();
-    await card.getByText(/connect my Gmail/).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.sent), [{url: '/root/extensions/google/setup', body: {action: 'disconnect'}}]);
-    assert.equal(await card.locator('[data-cx-action]').count(), 0, 'no connect button when not set up');
+    await page.waitForFunction(count => window.refreshes() > count, hidden);
+    // The code expires: the answer is not set up with a note, and the image route has no code any more.
+    server.up = false;
+    await page.evaluate(() => { window.paired = {...window.paired, status: 'not_set_up', note: 'The code was not scanned in time. Link the phone again.'}; });
+    await advance(() => document.querySelector('[data-cx-card="linked"] .cx-status').textContent === 'Not set up');
+    await card.getByText('The code was not scanned in time. Link the phone again.').waitFor();
+    assert.equal(await card.locator('img').count(), 0, 'no image of the code that is gone');
+    assert.equal(await card.getByText('Waiting for the code…').count(), 0);
+    assert.equal(await card.getByRole('button', {name: 'Link a phone'}).isVisible(), true);
+    assert.equal(await card.getByRole('button', {name: 'Cancel'}).count(), 0);
+    assert.doesNotMatch(await card.textContent(), /not available yet/);
+    // And it reads no more.
+    const [refreshed, read] = [await page.evaluate(() => window.refreshes()), server.images];
+    for (let step = 0; step < 3; step += 1) { await page.clock.fastForward(5000); await page.waitForTimeout(50); }
+    assert.equal(await page.evaluate(() => window.refreshes()), refreshed);
+    assert.equal(server.images, read);
   } finally { await browser.close(); }
 });
 
@@ -205,16 +240,13 @@ test('without an installed Chrome the card follows the download of Qorqbot’s o
       window.post = async (url, body) => { window.sent.push({url, body}); return window.browserState; };
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const status = page.locator('[data-cx-browser-status]'), detail = page.locator('[data-cx-browser-detail]');
     await status.getByText('Downloading').waitFor();
     assert.match(await detail.textContent(), /downloading its own browser/);
     assert.doesNotMatch(await detail.textContent(), /Install/);
     // The owner's words for a failure replace the old "install Chrome" dead end, and Retry setup is offered.
-    const painted = () => page.evaluate(() => new Promise(done => document.querySelector('#panel').addEventListener('browser-setup-painted', done, {once: true})));
-    let next = painted();
     await page.evaluate(() => { window.browserState = window.setup({state: 'failed', explanation: 'Qorqbot couldn’t download its own browser. Check this computer’s internet connection.'}); });
-    await next;
     await status.getByText('Download failed').waitFor();
     assert.match(await detail.textContent(), /internet connection/);
     assert.equal(await page.locator('[data-cx-browser-retry]').isEnabled(), true);
@@ -233,7 +265,7 @@ test('without an installed Chrome the card follows the download of Qorqbot’s o
   } finally { await browser.close(); }
 });
 
-test('website sign-ins are led by Ordubashy and Settings only lists and signs out', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+test('website sign-ins are led by Ordubashy; Settings lists them, writes the request in Chat and asks before signing out', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {
     const page = await browser.newPage({viewport: {width: 1120, height: 900}});
@@ -242,27 +274,48 @@ test('website sign-ins are led by Ordubashy and Settings only lists and signs ou
     await page.evaluate(() => {
       window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
       window.coreData = value => value;
-      window.sent = [];
+      window.sent = []; window.refuse = true; window.opened = [];
       window.accounts = {sites: [{site: 'slack.com', session_saved: true}, {site: 'notion.so', session_saved: false}]};
+      window.globalRosterAgent = () => true;
+      window.loadGlobalAgentProfiles = async () => [{agent_id: 'lead', role: {id: 'ordubashy'}}];
+      window.selectGlobal = async () => { window.opened.push('agents'); };
+      window.globalAgentsNavigate = async (id, options) => {
+        window.opened.push([id, options]);
+        document.body.insertAdjacentHTML('beforeend', '<div id="global-agent-chat"><form class="gchat-composer"><textarea>half a message</textarea></form></div>');
+        return true;
+      };
       window.api = async url => url === '/root/browser-accounts' ? window.accounts : url === '/root/browser-setup'
         ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', agents: [{name: 'Ordubashy', connected: true}]}
-        : {platform: 'linux', clients: [], connectors: [{id: 'treg', kind: 'extension', status: 'not_set_up'}]};
+        : {platform: 'linux', clients: [], connectors: []};
       window.post = async (url, body) => {
         window.sent.push(body);
+        if (window.refuse) { window.refuse = false; throw new Error('The browser is busy.'); }
         window.accounts = {sites: window.accounts.sites.filter(item => item.site !== body.site)};
         return window.accounts;
       };
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await page.locator('[data-cx-site="slack.com"]').getByText('Session saved', {exact: true}).waitFor();
-    assert.equal(await page.locator('[data-cx-accounts] input, [data-cx-accounts] form').count(), 0, 'Settings cannot start a sign-in');
-    assert.match(await page.locator('[data-cx-accounts]').textContent(), /ask Ordubashy in Chat/);
     assert.match(await page.locator('[data-cx-accounts]').textContent(), /can’t block those actions in code/);
-    assert.equal(await page.locator('[data-cx-site="notion.so"] [data-cx-site-action]').textContent(), 'Remove');
-    await page.locator('[data-cx-site="slack.com"] [data-cx-site-action]').click();
-    await page.locator('[data-cx-site="slack.com"]').waitFor({state: 'detached'});
-    assert.deepEqual(await page.evaluate(() => window.sent[0]), {action: 'sign_out', site: 'slack.com'});
+    assert.equal(await page.locator('[data-cx-site="notion.so"] [data-cx-site-choose]').textContent(), 'Remove');
+    // Signing out asks in the row; a refusal is said there, with the question still open.
+    const slack = page.locator('[data-cx-site="slack.com"]');
+    await slack.locator('[data-cx-site-choose]').click();
+    await slack.getByText('Sign out of slack.com? Your agents can’t use it until you sign in again.').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.sent), [], 'nothing is sent before the answer');
+    await slack.getByRole('button', {name: 'Sign out'}).click();
+    await slack.locator('[data-cx-site-error]').getByText('The browser is busy.').waitFor();
+    await slack.getByRole('button', {name: 'Sign out'}).click();
+    await slack.waitFor({state: 'detached'});
+    assert.deepEqual(await page.evaluate(() => window.sent), Array(2).fill({action: 'sign_out', site: 'slack.com'}));
+    // Connect a website writes the request in Ordubashy's chat, under text already waiting there, and sends nothing.
+    await page.locator('[data-cx-connect]').click();
+    await page.locator('[data-cx-connect-form] input[name="site"]').fill('Slack');
+    await page.getByRole('button', {name: 'Open Chat'}).click();
+    await page.waitForFunction(() => document.querySelector('#global-agent-chat textarea')?.value === 'half a message\nconnect my Slack');
+    assert.deepEqual(await page.evaluate(() => window.opened), ['agents', ['lead', {chat: true}]]);
+    assert.equal(await page.evaluate(() => window.sent.length), 2);
   } finally { await browser.close(); }
 });
 
@@ -283,7 +336,7 @@ test('every agent uses the one Shared browser, so Settings offers no browser cho
       window.post = async () => window.browserState;
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await page.locator('[data-cx-browser-status]').getByText('Ready').waitFor();
     assert.match(await page.locator('[data-cx-browser]').innerText(), /share one private browser/);
     assert.equal(await page.locator('#panel select').count(), 0);
@@ -309,7 +362,7 @@ test('a contract extension gets the generic card: the key is posted once, the fo
       window.sent = [];
       window.api = async url => url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []}
         : url === '/root/browser-accounts' ? {sites: []}
-        : {platform: 'linux', clients: [], connectors: [{id: 'whatsapp', kind: 'extension', status: 'not_installed'}, window.keyed, window.paired]};
+        : {platform: 'linux', clients: [], connectors: [window.keyed, window.paired]};
       window.post = async (url, body) => {
         window.sent.push({url, body});
         if (body.action === 'accept') {
@@ -323,10 +376,10 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="keyed"]');
     await card.locator('.cx-status').getByText('Not set up').waitFor();
-    assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['whatsapp', 'keyed', 'linked']);
+    assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['keyed', 'linked']);
     assert.match(await card.textContent(), /On once it is ready/);
     // Set up is not offered again while its form is open; Close brings it back.
     await card.getByRole('button', {name: 'Set up'}).click();
@@ -334,12 +387,12 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     assert.equal(await card.getByRole('button', {name: 'Set up'}).isVisible(), false);
     await card.getByRole('button', {name: 'Close'}).click();
     assert.equal(await card.getByRole('button', {name: 'Set up'}).isVisible(), true);
-    // A refused token: the card says why and offers Try again.
+    // A refused token: the card says why, and the form stays open with what was typed.
     await card.getByRole('button', {name: 'Set up'}).click();
     await card.locator('input[name="token"]').fill('wrong');
     await card.getByRole('button', {name: 'Save'}).click();
     await card.locator('.cx-note').getByText('Keyed did not accept this token.').waitFor();
-    await card.getByRole('button', {name: 'Try again'}).click();
+    assert.equal(await card.locator('input[name="token"]').inputValue(), 'wrong');
     await card.locator('input[name="token"]').fill('  keyed-test-token  ');
     await card.getByRole('button', {name: 'Save'}).click();
     await card.locator('.cx-status').getByText('Ready').waitFor();
@@ -353,6 +406,7 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     await page.waitForFunction(() => window.sent.at(-1).body.action === 'switch');
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/connections/keyed', body: {action: 'switch', agent_id: 'agent-1', on: false}});
     await card.getByRole('button', {name: 'Disconnect'}).click();
+    await card.locator('[data-ext-ask="disconnect"]').getByRole('button', {name: 'Disconnect'}).click();
     await card.locator('.cx-status').getByText('Not set up').waitFor();
     // A refused code part: the note with its backticked word as code, and nothing to click that would do nothing.
     await page.evaluate(() => {
@@ -363,10 +417,11 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     await card.locator('.cx-status').getByText('Needs attention').waitFor();
     assert.equal(await card.locator('.cx-note code').textContent(), 'keyed_');
     assert.equal(await card.locator('button, input, form').count(), 0);
-    // Pairing is not set up here yet: status and the sentence, no button and no image.
+    // Pairing is set up by a button on its card: Link a phone, and no image until a code is being shown.
     const linked = page.locator('[data-cx-card="linked"]');
-    assert.match(await linked.textContent(), /Setting this up from Qorqbot is not available yet\./);
-    assert.equal(await linked.locator('button, img').count(), 0);
+    assert.doesNotMatch(await linked.textContent(), /not available yet/);
+    assert.deepEqual(await linked.locator('button').allTextContents(), ['Link a phone']);
+    assert.equal(await linked.locator('img').count(), 0);
     await page.setViewportSize({width: 390, height: 850});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   } finally { await browser.close(); }
@@ -406,7 +461,7 @@ test('the owner installs and removes a downloadable extension on its card, and s
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="network"]');
     await card.locator('.cx-status').getByText('Not installed').waitFor();
     await card.getByRole('button', {name: 'Install'}).click();
@@ -416,7 +471,7 @@ test('the owner installs and removes a downloadable extension on its card, and s
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/connections/network', body: {action: 'install', version: '1.0.0'}});
     // Remove opens the same two choices as the card for Ordubashy's ask.
     await card.getByRole('button', {name: 'Remove', exact: true}).click();
-    const choices = card.locator('[data-ext-remove]');
+    const choices = card.locator('[data-ext-ask="remove"]');
     await choices.getByText('Qorqbot restarts once. Projects, tables and records it created stay.').waitFor();
     // Pressing one of the two choices disables both until the answer is back.
     await page.evaluate(() => { window.gate = new Promise(resolve => { window.answer = resolve; }); });
@@ -456,13 +511,13 @@ test('a refused change shows its sentence on the card, no answer says so and is 
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="keyed"]');
     await card.locator('.cx-status').getByText('Ready').waitFor();
     // The removal choices open in place of the card's own Remove.
     await card.getByRole('button', {name: 'Remove', exact: true}).click();
     assert.equal(await card.locator('[data-ext-action="remove-choose"]').isVisible(), false);
-    await card.locator('[data-ext-remove-cancel]').click();
+    await card.locator('[data-ext-ask="remove"] [data-ext-ask-cancel]').click();
     assert.equal(await card.locator('[data-ext-action="remove-choose"]').isVisible(), true);
     // A change refused before the restart is an ordinary answer: its sentence on the card, as a warning.
     await page.evaluate(() => { window.answer = async () => ({...window.listed[0], failed: true,
@@ -510,7 +565,7 @@ test('lines saying Qorqbot does not answer go once it answers, and a change that
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     // Opened while Qorqbot restarts: the page and the website sign-ins say it does not answer.
     await page.locator('[data-cx-error]').getByText("Qorqbot isn't responding.").waitFor();
     // (The sign-ins line is checked by its text and its own hidden flag: its section waits for a first list.)
@@ -555,7 +610,7 @@ test('a refused sign-ins list is not read again, and an older answer never paint
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => { window.panel = connectorsPanel.mount(document.querySelector('#panel'), {rows: true}); window.panel.reload(); });
+    await page.evaluate(() => { connectorsPanel.mount(document.querySelector('#panel')); window.dispatchEvent(new Event('focus')); });
     const result = page.locator('[data-cx-card="network"] [data-ext-result]');
     await result.getByText('Newer answer.').waitFor();
     await page.waitForTimeout(6500);
@@ -563,5 +618,41 @@ test('a refused sign-ins list is not read again, and an older answer never paint
     // Qorqbot answered with a refusal: its sentence stays, and the list is not asked for again.
     assert.equal(await page.evaluate(() => window.reads.accounts), 1);
     assert.equal(await page.evaluate(() => document.querySelector('[data-cx-accounts-error]').textContent), 'Only the owner can see website sign-ins.');
+  } finally { await browser.close(); }
+});
+
+test('the sign-ins list is asked for only while it is on the screen, and at once when it is shown again', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
+    await page.clock.install();
+    await page.setContent('<section id="panel" hidden></section>');
+    await page.evaluate(() => {
+      window.esc = String; window.coreData = value => value; window.reads = 0; window.tabHidden = false;
+      Object.defineProperty(document, 'hidden', {get: () => window.tabHidden});
+      window.setTab = hidden => { window.tabHidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
+      window.api = async url => url === '/root/browser-accounts' ? (window.reads++, {sites: []})
+        : url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, agents: []} : {connectors: []};
+    });
+    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
+    const reads = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(window.reads)))));
+    const show = shown => page.evaluate(shown => { document.querySelector('#panel').hidden = !shown; }, shown);
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
+    await page.clock.runFor(20000);
+    assert.equal(await reads(), 0, 'another section of Settings is open');
+    await show(true); await page.clock.runFor(100);
+    assert.equal(await reads(), 1, 'shown: at once');
+    await page.clock.runFor(10000);
+    assert.equal(await reads(), 3, 'one timer, every five seconds');
+    await show(false); await page.clock.runFor(20000);
+    assert.equal(await reads(), 3);
+    await show(true); await page.clock.runFor(100);
+    assert.equal(await reads(), 4);
+    await page.evaluate(() => setTab(true)); await page.clock.runFor(20000);
+    assert.equal(await reads(), 4, 'a hidden tab asks nothing');
+    await page.evaluate(() => { setTab(false); setTab(true); setTab(false); }); await page.clock.runFor(100);
+    const back = await reads();
+    await page.clock.runFor(5000);
+    assert.equal(await reads(), back + 1, 'quick changes leave one timer');
   } finally { await browser.close(); }
 });

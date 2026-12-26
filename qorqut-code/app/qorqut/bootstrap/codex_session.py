@@ -1,142 +1,86 @@
 """Linux Codex hook lifecycle: the verified native process identity and the transcript snapshot at a turn or session end."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import sys
 import uuid
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.errors import DomainError
 from qorqut_system import platform, private_files
+from .activity_hook import codex_home, holds_owner, lock_holder, pid_identity, stat_fields
 from .client import load_registration
-from .transcript_snapshot import run as snapshot_transcript
+from .transcript_snapshot import read_hook, run as snapshot_transcript
 
 PROC_ROOT = Path("/proc")
-# What a managed host starts (``codex_driver.CodexSession._argv``): the app-server on stdio, nothing after it. A ``codex exec`` /
-# ``codex queue`` / TUI / websocket server never has this tail, so a process that does is the only shape a host's client can have.
+# What a managed host's app-server ends in; exec, queue, TUI and websocket servers never do.
 APP_SERVER_TAIL = (b"app-server", b"--listen", b"stdio://")
 WRITER_LOCKS = "thread-writer-locks"
 
 
 def runs_app_server(argv):
-    """Whether ``argv`` ends exactly in ``app-server --listen stdio://`` (a trailing empty element of a raw ``cmdline`` is ignored)."""
     argv = list(argv)
     if argv and argv[-1] == b"":
         argv.pop()
-    return len(argv) > len(APP_SERVER_TAIL) and tuple(argv[-len(APP_SERVER_TAIL):]) == APP_SERVER_TAIL and b"exec" not in argv[:-3] \
-        and b"queue" not in argv[:-3]
+    return len(argv) > 3 and tuple(argv[-3:]) == APP_SERVER_TAIL and not {b"exec", b"queue"} & set(argv[:-3])
 
 
 def process_identity(pid):
-    """PID plus kernel process birth identity prevents attaching to a recycled PID."""
-    try:
-        if platform.family() == "mac":
-            from qorqut.process_info import pid_identity
-            return pid_identity(pid)
-        fields = (PROC_ROOT / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
-            return None
-        return f"{pid}:{fields[19]}"
-    except (OSError, IndexError):
-        return None
+    return pid_identity(pid, PROC_ROOT, platform.family() == "mac")
 
 
 def owner_alive(owner):
-    """Owners are PID:start-ticks, plus fd:device:inode for a shared-server thread."""
-    parts = owner.split(":")
-    if len(parts) not in {2, 5} or not all(part.isascii() and part.isdigit() for part in parts):
-        return False
-    if process_identity(int(parts[0])) != ":".join(parts[:2]):
-        return False
-    if len(parts) == 2:
-        return True
-    if platform.family() == "mac":
-        # psutil open-files data cannot attest an exact per-thread held writer lock.
-        return False
-    pid, _, descriptor, device, inode = parts
-    try:
-        process = PROC_ROOT / pid
-        current = (process / "fd" / descriptor).stat()
-        if (current.st_dev, current.st_ino) != (int(device), int(inode)):
-            return False
-        # The server outlives individual threads; its open, held writer lock does not.
-        for line in (process / "fdinfo" / descriptor).read_text().splitlines():
-            fields = line.split()
-            if fields[:1] == ["lock:"] and fields[2:6] == ["FLOCK", "ADVISORY", "WRITE", pid]:
-                major, minor, locked_inode = fields[6].split(":")
-                return (int(major, 16), int(minor, 16), int(locked_inode)) == (
-                    os.major(current.st_dev), os.minor(current.st_dev), current.st_ino)
-    except (OSError, ValueError, IndexError):
-        pass
-    return False
+    return holds_owner(owner, PROC_ROOT, process_identity, platform.family() == "mac")
 
 
 def owner_process(owner):
-    """The ``pid:start ticks`` of an owner string: the whole of a plain owner, the first two parts of a held-lock owner. The managed
-    binding's owner is always this two-part form (the app-server process); the five-part ``pid:ticks:fd:dev:inode`` is only the
-    proof, taken at the hook and by the probe, that this process holds the thread's writer lock."""
+    """The ``pid:start`` part of an owner string (``pid:start[:fd:device:inode]``), or None."""
     parts = owner.split(":") if isinstance(owner, str) else []
-    return ":".join(parts[:2]) if len(parts) in {2, 5} and all(part.isascii() and part.isdigit() for part in parts) else None
+    valid = len(parts) in (2, 5) and all(part.isascii() and part.isdigit() for part in parts)
+    return ":".join(parts[:2]) if valid else None
 
 
 def thread_owner(pid, session_id, home=None):
-    """The held-lock owner of ``session_id`` in process ``pid``: its writer lock under ``home`` (default ``$CODEX_HOME`` or
-    ``~/.codex``), or, with ``home=False``, under any Codex home (the process, not the folder, is what the caller anchors on)."""
+    """The held-writer-lock owner of the thread in ``pid``; ``home=False`` accepts any Codex home."""
     if platform.family() == "mac":
         return None
     try:
-        name = str(uuid.UUID(session_id)) + ".lock"
+        name = f"{uuid.UUID(session_id)}.lock"
     except (ValueError, AttributeError, TypeError):
         return None
-    if home is False:
-        expected = None
-    else:
-        home = Path(home or os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
-        expected = home / WRITER_LOCKS / name
+    expected = None if home is False else codex_home(home) / WRITER_LOCKS / name
     identity = process_identity(pid)
     if not identity:
         return None
+
+    def wanted(descriptor):
+        target = Path(private_files.read_link(descriptor))
+        return target == expected if expected else target.name == name and target.parent.name == WRITER_LOCKS
+
     try:
-        descriptors = list((PROC_ROOT / str(pid) / "fd").iterdir())
+        return lock_holder(PROC_ROOT / str(pid) / "fd", wanted, identity, owner_alive)
     except OSError:
         return None
-    for descriptor in descriptors:
-        try:
-            target = Path(private_files.read_link(descriptor))
-            if (target != expected) if expected is not None else (target.name != name or target.parent.name != WRITER_LOCKS):
-                continue
-            current = descriptor.stat()
-            owner = f"{identity}:{descriptor.name}:{current.st_dev}:{current.st_ino}"
-            if owner_alive(owner):
-                return owner
-        except OSError:
-            continue
-    return None
 
 
 def hosted_session_process(session_id, workspace, agent_id):
-    """``(identity, host)`` when this hook runs under the app-server a managed host of THIS agent started, else ``None``.
-
-    ``identity`` is ``pid:start ticks`` of that app-server (the managed binding's owner), ``host`` what ``native_binding.managed_host``
-    verified (the host record, its pid and start ticks, its command line, the app-server as its client without another ``codex``
-    between). Walking up from the hook, the nearest ``codex`` must be that app-server: a ``codex exec`` or a TUI an agent starts from
-    its shell comes first and ends the search. On Linux the app-server must also hold the writer lock of exactly ``session_id`` (it takes
-    it at ``thread/start``), so the session the hook names is a thread this process serves. This is a filter over facts the agent's
-    shell can also produce; the service binds only what its own token-verified host identity names (``verify_managed``)."""
+    """``(pid:start, host)`` when the nearest ``codex`` above this hook is the app-server of a managed host of this
+    agent, holding this thread's writer lock on Linux; else None. A filter: the service verifies the claim."""
     from .native_binding import managed_host
+    mac = platform.family() == "mac"
+    if mac:
+        from qorqut import process_info
     pid = os.getppid()
     for _ in range(12):
         try:
-            process = PROC_ROOT / str(pid)
-            if platform.family() == "mac":
-                from qorqut import process_info
-                observed_start = process_info.start_token(pid)
+            if mac:
+                started = process_info.start_token(pid)
                 executable = process_info.exe(pid)
                 argv = [arg.encode() for arg in process_info.cmdline(pid)]
-                if process_info.start_token(pid) != observed_start:
+                if process_info.start_token(pid) != started:
                     return None
             else:
+                process = PROC_ROOT / str(pid)
                 executable = Path(str(private_files.read_link(process / "exe")).removesuffix(" (deleted)"))
                 argv = (process / "cmdline").read_bytes().split(b"\0")
             if executable.name == "codex":
@@ -144,15 +88,12 @@ def hosted_session_process(session_id, workspace, agent_id):
                     return None
                 host = managed_host(workspace, pid, agent_id, runtime="codex")
                 identity = process_identity(pid)
-                if host is None or identity is None or (platform.family() == "mac" and identity != f"{pid}:{observed_start}"):
+                if host is None or identity is None:
                     return None
-                if platform.family() != "mac" and owner_process(thread_owner(pid, session_id) or "") != identity:
-                    return None
-                return identity, host
-            if platform.family() == "mac":
-                pid = process_info.parent_pid(pid)
-            else:
-                pid = int((process / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                proven = (identity == f"{pid}:{started}" if mac
+                          else owner_process(thread_owner(pid, session_id) or "") == identity)
+                return (identity, host) if proven else None
+            pid = process_info.parent_pid(pid) if mac else int(stat_fields(PROC_ROOT, pid)[1])
             if pid <= 1:
                 return None
         except (OSError, ValueError, IndexError):
@@ -162,8 +103,7 @@ def hosted_session_process(session_id, workspace, agent_id):
 
 def finish(hook, registration_path, *, diagnostics=sys.stderr):
     if hook.get("hook_event_name") == "SessionEnd":
-        registration = load_registration(registration_path)
-        if hook.get("cwd") != registration["workspace"]:
+        if hook.get("cwd") != load_registration(registration_path)["workspace"]:
             raise DomainError("registration_conflict", "Codex exit workspace does not match its registration")
     snapshot_transcript(hook, registration_path, runtime="codex", diagnostics=diagnostics)
 
@@ -173,11 +113,8 @@ def main():
     parser.add_argument("--registration", type=Path, required=True)
     args = parser.parse_args()
     try:
-        raw = sys.stdin.read(262145)
-        if len(raw) > 262144:
-            raise ValueError("oversized hook")
-        hook = json.loads(raw)
-        if not isinstance(hook, dict) or hook.get("hook_event_name") not in {"Stop", "SessionEnd"}:
+        hook = read_hook(262_144)
+        if hook.get("hook_event_name") not in {"Stop", "SessionEnd"}:
             raise ValueError("invalid lifecycle hook")
         finish(hook, args.registration)
     except (DomainError, OSError, ValueError, KeyError):

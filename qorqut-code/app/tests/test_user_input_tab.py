@@ -225,7 +225,7 @@ class ToolTest(Case):
         self.assertEqual(result["tabs"], [{"id": f"{AGENT}:{TAB}", "title": "Checkout", "url": "https://shop.example/pay?session=secret"},
                                           {"id": f"{AGENT}:{SECOND}", "title": "Inbox", "url": "https://mail.example/"}])
         self.assertEqual(result["user_input"]["references"], [tab(AGENT), tab(AGENT, SECOND)])      # what is stored stays identity only
-        self.assertEqual(projection._user_input(json.dumps({"status": "ok", "data": result})), result["user_input"])
+        self.assertEqual(projection._user_inputs(json.dumps({"status": "ok", "data": result})), [result["user_input"]])
         self.assertNotIn("tabs", self.read([]))
 
     def test_a_closed_tab_an_unknown_agent_or_a_browser_that_is_down_is_refused_naming_its_place_in_the_list(self):
@@ -259,14 +259,14 @@ class ProjectionTest(unittest.TestCase):
     def test_a_successful_result_with_a_tab_is_a_presentation_chat_shows(self):
         shown = refs.normalize("Solve this captcha.", [tab(AGENT)])
         text = json.dumps({"status": "ok", "data": {"user_input": shown}})
-        found = projection._user_input(text)
+        found, = projection._user_inputs(text)
         self.assertEqual(found, shown)
         self.assertEqual(list(map(refs.key, found["references"])), [("tab", f"{AGENT}:{TAB}", None)])
 
     def test_a_result_whose_tab_id_was_altered_is_no_presentation(self):
         shown = refs.normalize("Solve this captcha.", [tab(AGENT)])
         shown["references"][0]["id"] = f"{AGENT}:{TAB.lower()}"
-        self.assertIsNone(projection._user_input(json.dumps({"status": "ok", "data": {"user_input": shown}})))
+        self.assertEqual(projection._user_inputs(json.dumps({"status": "ok", "data": {"user_input": shown}})), [])
 
 
 class NextTest(Case):
@@ -303,11 +303,10 @@ class NextTest(Case):
                 self.assertEqual(found, (shown,))
                 self.assertNotIn(NEXT, json.dumps(found))
 
-    def test_any_other_key_beside_user_input_is_still_no_presentation(self):
-        shown = self.read([])["user_input"]
-        for data in ({"user_input": shown, "next": NEXT, "label": "x"}, {"user_input": shown, "reply": "x"}):
-            self.assertEqual(projection._claude_inputs(self.claude(data)), ())
-            self.assertEqual(projection._codex_inputs(self.codex(data)), ())
+    def test_a_field_the_tool_never_put_inside_the_presentation_makes_it_none(self):
+        data = {"user_input": {**self.read([])["user_input"], "label": "x"}, "next": NEXT}
+        self.assertEqual(projection._claude_inputs(self.claude(data)), ())
+        self.assertEqual(projection._codex_inputs(self.codex(data)), ())
 
 
 if __name__ == "__main__":

@@ -50,8 +50,7 @@ python3 qorqut-code/tools/export-unified.py --repository /absolute/source-clone 
 python3 qorqut-code/tools/export-unified.py --repository /absolute/source-clone --commit <40-hex> --output /absolute/new-export
 ```
 
-Add `--with-fastmail` when preparing that provider and its separate email engine.
-Exporting a provider does not install or configure it. Dirty/untracked files and
+Exporting does not install or configure anything. Dirty/untracked files and
 Git metadata are excluded. The exporter validates committed directories, safe
 paths and symlinks, and publishes the completed export atomically.
 
@@ -65,7 +64,7 @@ source for the unified exporter; it is not the normal release entry point.
 
 ```sh
 python3.12 tools/prepare-local.py --source-root /abs/path/export --output /abs/path/prepared \
-  [--with-content] [--with-paper] [--with-fastmail] [--with-google]
+  [--with-paper]
 ```
 
 `--output` must be absent or empty and must not contain or lie inside the export. Symlinks anywhere in the export that are
@@ -82,15 +81,12 @@ environment are ignored (index, proxy, certificate and cache settings are kept f
    requirement that is a URL, has no wheel among the selected sources, is satisfied only by a wheel built for a different
    environment (for example the Paper service's FastAPI closure), or does not match the local version is reported as an
    integration error, as is the same distribution built twice;
-3. installs `prepared/venv` in one `pip install` with the complete first-party set as explicit wheel files (Operations,
+3. installs the locked third-party packages of `app/requirements.txt` into `prepared/venv` (exact versions and checksums, which
+   include the calendar parser the built-in Fastmail extension needs), then the complete first-party set as explicit wheel files (Operations,
    Context, document history, the email engine (`qorqut-engine-email`, always), any selected content library/adapter, Paper host
-   bridge and Fastmail host
-   bridge, the Google connection (`--with-google`, built from
-   `qorqut-code/extensions/google`) and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (and, with
-   `--with-fastmail`, the Fastmail package's own `constraints.txt`); third-party dependencies come from the package index;
-4. with `--with-fastmail`, also creates `prepared/email-engine-venv` and installs the same email engine wheel there, as the
-   separate transport of the Fastmail provider. A standard preparation creates no such environment (the engine in `prepared/venv`
-   is started by the service itself, see below);
+   bridge and the host as `qorqut_core-….whl[service]`) without dependencies, and `pip check` confirms that nothing is missing;
+4. (a preparation made before Fastmail became a built-in extension folder also made `prepared/email-engine-venv`; none is made now:
+   the engine in `prepared/venv` is started by the service itself, see below);
 5. with `--with-paper`, creates `prepared/paper-service-venv` from the service's hash-locked
    `requirements/runtime.lock` (which must name no first-party package) plus its wheel, so its web-framework dependencies
    never enter the host environment;
@@ -134,49 +130,84 @@ See [CI and release preparation](CI-AND-RELEASES.md) for wheel cache controls an
 Instance configuration lives outside the source and the prepared output, in the instance root created by Stage 4:
 private files with mode 0600 and credential values referenced by file, never placed in a manifest, command line,
 document or repository. `app/package-sources.json` maps the retained roles (`qorqut-agentic/src/qorqut_agentic/resources/defaults`),
-`agent-terminal-control` (`qorqut-code/app`) and ordinary email management (`dependencies/email-management`) to
+ordinary email management (`dependencies/email-management`) to
 paths relative to the installation workspace, which is `prepared/src`; the initializer uses that workspace and
 needs no copy of the map.
 
 **Extensions.** No extension is selected by default. To select one, write a JSON file naming its trusted factory
-(`qorqut_paper.extension:create`, `qorqut_content.extension:create`, `qorqut_fastmail.extension:create`,
-`qorqut_google.extension:create`), for example:
+(`qorqut_paper.extension:create`), for example:
 
 ```json
 {"extensions": [{"factory": "qorqut_paper.extension:create", "config": {}}]}
 ```
 
 The file holds exactly the `extensions` list and is passed to the initializer with `--extensions-config`. Each
-named package must have been prepared (`--with-paper`, `--with-content`, `--with-fastmail`, `--with-google`) and installed in `prepared/venv`;
+named package must have been prepared (`--with-paper`) and installed in `prepared/venv`;
 selecting anything else is refused before any file is written. See [Extensions](EXTENSIONS.md) for each factory's
 configuration.
 
-Optional integrations are configured per their own documents: [Email ownership](EMAIL-OWNERSHIP.md),
+Optional integrations are described in their own documents: [Email ownership](EMAIL-OWNERSHIP.md),
 [Calendar](CALENDAR.md), [Telegram](TELEGRAM-OWNER-BRIDGE.md),
-[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp and the Google connection
-(`google`, Gmail under the built-in email engine) are built in and dormant: the owner sets each up by asking Ordubashy or from
+[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp, the Google connection
+(`google`, Gmail under the built-in email engine), Fastmail (`fastmail`, Fastmail mail under the same engine) and Telegram
+(`telegram`, the owner's own chat with a bot) are built in and dormant: the owner sets each up by asking Ordubashy or from
 Settings > Connections, with no terminal step.
 
 **Built-in email engine.** Every installation carries the email engine (`python -m engine_email`) in `prepared/venv` and the
-service runs it as a child process (service `mail_engine`): on a free loopback port, with a fresh administration token at every
-start, its database and `endpoint.json` under `<instance>/private/mail-engine/`, restarted with backoff if it dies and stopped
-with the service. With no mail account it only waits and is given no Fastmail access: the Fastmail extension below, when it is
-configured for an external engine, keeps using that engine.
+service runs it as a child process (service `mail_engine`, one of the two services of the built-in extension `mail`, which runs
+whenever it is installed): on a free loopback port, with a fresh administration token at every start, its database and
+`endpoint.json` under `<instance>/private/extensions/mail/`, restarted with backoff if it dies and stopped with the service.
+An installation made before that extension kept these files in `<instance>/private/mail-engine/`; its start and its launcher
+move the folder once, while no engine runs. With no mail account it only waits: the Google and Fastmail extensions hand it their
+accounts once the owner has connected them. An engine an operator runs for Fastmail on its own, by the environment route, is
+separate from this one: the Fastmail extension's mail never goes through it. Only the sender routes that an add-on
+of your own manages through Fastmail's route client reach such an engine, when `external-engine.json` in Fastmail's
+private folder names it.
 
-**Fastmail provider (optional).** The core contains no Fastmail code and needs no mailbox file. To use the
-`fastmail_*` operations and Fastmail CalDAV, prepare with `--with-fastmail`: this installs the `qorqut-fastmail` bridge into
-`prepared/venv` and the email engine again into the separate `prepared/email-engine-venv` (`python -m engine_email`, see its README
-and deployment notes in that component). Nothing is configured or started by the preparation. Run the engine yourself, then
-name `qorqut_fastmail.extension:create` in the extensions file with `engine_url` and `admin_token_file` (an absolute private
-file holding the engine administration token), as in [Extensions](EXTENSIONS.md). The extension adds no table, so a store
-prepared without it opens with it and the reverse.
+The running engine writes `owner.json` beside `endpoint.json`: which installation folder, which start and which process it
+belongs to, with no token. After a crash the service uses it to recognise its own earlier engine, asks that engine to stop and
+starts a new one. When it cannot prove whose engine is there, it starts and stops nothing, changes no file, and mail stays
+unavailable. The service log then has one of these lines:
 
-**Google connection (shipped in the downloads).** The `google` extension (`qorqut_google.extension:create`, source in
-`qorqut-code/extensions/google`) is built into every download and selected like WhatsApp, and stays dormant until the owner sets
-up their own Google key with Ordubashy. A source preparation adds it with `--with-google`: this installs the `qorqut-google` wheel
-into `prepared/venv` and nothing else, and a standard preparation records and installs no such wheel. Nothing is selected,
-connected or started by the preparation, and no Google service is contacted. Its calendar side needs nothing more; an own-client
-entry is made with `python -m qorqut_google.calendar_connect` ([Calendar](CALENDAR.md)).
+- `mail is unavailable because the ownership record is damaged.`
+- `mail is unavailable because ownership could not be confirmed.`
+- `mail is unavailable because the ownership record belongs to another instance folder.`
+
+*Damaged record or ownership not confirmed.* Start Qorqbot again first. If the line comes back:
+
+1. Stop Qorqbot.
+2. Restart the computer. Do not skip this: it is what makes sure that no earlier engine still runs.
+3. Delete `endpoint.json` and `owner.json` in `<instance>/private/extensions/mail/`. Leave the database and every other file.
+4. Start Qorqbot.
+
+*Record of another folder.* This installation folder was copied or moved. The original and its copy must never run with the same
+mail accounts. Decide first which of the two is to run, and keep the other one stopped for good or disconnect its mail accounts.
+Then follow the four steps above in the folder that is to run.
+
+**Fastmail (shipped in the downloads).** The `fastmail` extension (source in `qorqut-code/extensions/fastmail`, a built-in
+extension folder like Google's) gives the `fastmail_*` operations and Fastmail CalDAV. Nothing selects it and no wheel carries it:
+the owner makes an API token in Fastmail and asks Ordubashy to connect it (or types it on the card in Settings > Connections), and
+Qorqbot hands the account to the built-in email engine. An installation that named `qorqut_fastmail.extension:create` in its
+extensions file, with the address and token file of an engine it ran itself, has that entry taken out when it starts and is not set
+up until a token is given; the other engine keeps its own data. The extension adds no table, so a store prepared without it opens
+with it and the reverse.
+
+**Google connection (shipped in the downloads).** The `google` extension (source in `qorqut-code/extensions/google`, a built-in
+extension folder under the [extension contract](EXTENSION-CONTRACT.md)) is built into every download, found at every start like
+treg, and stays dormant until the owner sets up their own Google key with Ordubashy. A preparation carries the folder in its
+`src` copy and builds, installs and records no Google wheel (the flag `--with-google` is gone; a receipt made before still reads).
+Nothing is selected, connected or started by the preparation, and no Google service is contacted. Its calendar side needs nothing
+more; an own-client entry is made with `./qorqbot calendar-connect` ([Calendar](CALENDAR.md)).
+
+**Telegram (shipped in the downloads).** The `telegram` extension (source in `qorqut-code/extensions/telegram`, a built-in
+extension folder under the extension contract) gives the owner's own Telegram: Ordubashy makes a bot with @BotFather and hands
+its token in, the owner opens the pairing link the card shows and presses Start, and Signoffs and urgent notices come into
+that same chat. A preparation carries the folder in its `src` copy like the others and builds, installs and records no
+Telegram wheel; nothing is selected and nothing contacts Telegram, so its nine tables are simply made at the first start,
+dormant. Pillow, which its sent photos are checked with, is a host requirement now that no wheel brings it. An installation
+that still names `qorqut_telegram.extension:create` in its extensions file has that entry carried over at its first start and
+needs the one-time offline adoption of its Telegram tables
+([Telegram](TELEGRAM-OWNER-BRIDGE.md#moving-an-older-installation)).
 
 Paper, when selected, runs separately from `prepared/paper-service-venv`. Always give it an explicit settings
 file (`EMAIL_OUTREACH_CONFIG`), for example with the safe fake transport, handoff and context kinds first:
@@ -222,7 +253,7 @@ so; remove it yourself and start again.
 
 **What it creates**, using the same production primitives as the host-foundation checks: the instance directory
 with its operations history and database (every directory 0700, every file 0600; nothing group- or world-readable), one human owner principal and the installation row,
-the packaged shared instructions, the `ordubashy`, `global-worker` and `learning-applier` role sources published
+the packaged shared instructions, the `ordubashy`, `session` and `learning-applier` role sources published
 through the catalog, exactly two registered agents, Ordubashy and the Learning Applier, with Ordubashy as the
 management coordinator, and the system worker principals for the registered background programs. No project, conversation, routine, job, provider connection or native product agent is created,
 and nothing is contacted.
@@ -282,29 +313,31 @@ due requests retain their own explicit authorization and target-conversation rul
 Initialization registers the system worker identities for every program, including
 `overseer.extraction_due`; it creates no routine, project, conversation, job or schedule slot. A scheduled
 extraction exists only after the owner selects a saved conversation, a schedule and a timezone and creates one
-Global/root routine through the existing routine operations. No startup or read path creates one.
+Global/root script schedule through the existing schedule operations. No startup or read path creates one.
 
 The owner first has a saved continuing Overseer conversation with the active `learning-applier` agent (the same
 chat must have the current `read_agent_experience` and `manage_agentic_layer` profile grants). Placeholders below
 are owner-selected values; the agent id and conversation id are the installed Overseer identity and that saved
-chat, not values this guide chooses. `"status": "paused"` saves the definition without activation; changing it to
-`"active"` is the owner's explicit scheduling decision.
+chat, not values this guide chooses. A script schedule that is paused is saved without activation; resuming it (`schedules_pause` with `paused: false`) is the owner's
+explicit scheduling decision.
 
 ```json
-{"operation": "routines_create",
- "arguments": {"scope": "global", "definition": {
+{"operation": "schedules_script_set",
+ "arguments": {"scope": "global",
    "name": "<owner-visible name>",
-   "schedule": "<owner cron, e.g. 0 9 * * *>",
-   "timezone": "<owner IANA zone>",
-   "status": "paused",
+   "when": {"kind": "cron", "cron": "<owner cron, e.g. 0 9 * * *>", "timezone": "<owner IANA zone>"},
    "program": "overseer.extraction_due",
    "target": "root",
-   "arguments": {"agent_id": "<OVERSEER_AGENT_ID>", "conversation_id": "<SAVED_CONVERSATION_ID>"}}},
+   "why": "<why this runs>",
+   "arguments": {"agent_id": "<OVERSEER_AGENT_ID>", "conversation_id": "<SAVED_CONVERSATION_ID>"}},
  "options": {"idempotency_key": "<owner operation id>"}}
 ```
 
-Use `routines_update` with the current `expected_revision` to adopt a different schedule, timezone, active state
-or target; `routines_pause`, `routines_resume`, `routines_preview` and `routines_runs` are the same existing
+The schedule is created active; a new time never runs at once (the first run is the next slot). To keep it from running
+until the owner decides, call `schedules_pause` with `paused: true` right after creating it.
+
+Use `schedules_script_set` with `schedule_id` and the current `expected_revision` to adopt a different schedule, timezone
+or target; `schedules_pause`, `schedules_preview` and `schedules_history` (with `runs: true`) are the same existing
 operations. A time-only edit keeps the recorded occurrence admissible; pausing or retargeting the routine blocks
 it, and an old reference cannot start work until the owner restores matching authority. At the selected slot the
 existing scheduler runs the bounded, model-free program, which records one occurrence (missed slots coalesce into
@@ -315,11 +348,12 @@ application from that reference. If that chat is offline, stopped or paused, the
 same reference can be admitted after the owner resumes the same conversation. No delivery advances coverage or
 completes a workflow.
 
-For a reproducible synthetic walk-through of exactly that path (real scheduler, program output, ordinary inbox
-and same-chat admission, with no provider or native session), run from the repository:
+The synthetic walk-through of this whole path that this section used to name no longer exists. The focused
+check of the due-reconcile step (occurrences to one inbox request, with no provider or native session) runs from
+the repository (see [Running tests](../README.md#running-tests)):
 
 ```sh
-python -m pytest -q app/tests/test_overseer_schedule_due.py
+python3 qorqut-code/tools/run_tests.py -k test_due_reconcile_query.py
 ```
 
 It initializes disposable instances, registers the same worker prerequisite, creates the routine through the real
@@ -337,9 +371,17 @@ configuration update. It also retains the exact retired binding under
 `<instance>/config/agentic-layer-history/<sha256>.json` (0700 directory, 0600 file) before any effect, so the
 original supplier provenance stays readable after the active binding names the new distribution.
 
+Every applied instruction update keeps its intent, journal and the binding it replaced in the same directory, and the
+whole chain is re-checked on each open under a cumulative size bound. So that the chain can keep growing, the next
+update first proves the whole chain offline and then folds all but the newest two updates into one small
+`ancestry-fold.json` (canonical, self-checking, written before anything is deleted). The folded intents, journals and
+intermediate snapshots are then deleted; the base binding and the tip binding are kept. A folded update is no longer
+re-derived, but every open still checks that its commit is in the Git ancestry and that its recorded feed event is
+unchanged. A cutover's backup and rollback must restore the history directory as a whole, fold file included.
+
 An installation whose agents still run in tmux terminals moves to managed sessions with the explicit offline
 `python -m qorqut.migration.managed_cutover <inspect|apply> --instance-root <path>`, run with the service stopped; see [managed agent sessions](MANAGED-RUNTIME.md#cutover-of-an-older-installation). It refuses on an
-installation set to Terminals (legacy); there, Settings > Model/Provider is the way back to managed sessions.
+installation set to Terminals (legacy); there, Settings > Agents is the way back to managed sessions.
 
 **Private files**, all mode 0600 in `<instance>/config/` (mode 0700):
 
@@ -365,8 +407,7 @@ service is installed: starting, supervising and stopping the service are your de
 described in the [release guide](release/README.md) coordinates frozen source, package and engine releases; it is not
 used by this path, and automatic host deployment or upgrade is not supplied.
 
-To check a prepared installation: `prepared/venv/bin/python -m pip check` (and the same for `prepared/email-engine-venv` with
-`--with-fastmail` and `prepared/paper-service-venv` with Paper), and `python3 app/tools/check_installed_host.py --prepared-root PREPARED --output
+To check a prepared installation: `prepared/venv/bin/python -m pip check` (and the same for `prepared/paper-service-venv` with Paper), and `python3 app/tools/check_installed_host.py --prepared-root PREPARED --output
 NEW-REPORT.json`, which verifies every wheel and environment against the preparation receipt (see
 [Installed-source tooling](INSTALLED-TOOLING.md), which also covers the workstation build context).
 

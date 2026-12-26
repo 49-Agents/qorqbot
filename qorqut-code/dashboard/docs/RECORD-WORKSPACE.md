@@ -6,7 +6,8 @@ from Focus expands it in the board below the persistent launcher row, filling th
 height, and shows exactly one full-width pane:
 
 - **Timeline** — the timeline of a Task or a Project (`js/timeline-panel.js`). This is the
-  tab an ordinary Task and a Project open on. A Story, Customer or Email opens on its own page.
+  tab an ordinary Task opens on while its timeline has something on it. A Task with an empty
+  timeline, a Project, a Story, a Customer and an Email open on their own page.
 - **Chat** — the record's existing private Ordubashy conversation
   (`js/conversation.js` → `js/chat-view.js`). It is a tab only where no Chat area sits
   beside the workspace, and the default there for a record with a thread and no timeline.
@@ -18,16 +19,17 @@ height, and shows exactly one full-width pane:
   Expand a row for its original text and references; load older notes without changing
   the private conversation. All rows start collapsed.
 
-The Focus header leads with a pill Close (the same control a Browser/Desktop surface
-carries), then Back, the canonical title, a pin button (only when the source has a
-private thread; it pins that thread to Focus's launcher row), the Timeline icon tab, the
-record-type icon tab (a folder for a Project), and an Activity icon tab for task-backed
-records. When the main Chat sits beside Focus there is no Chat tab: a thread button after
+The header holds Back, the canonical title, the Timeline icon tab, the record-type icon
+tab (a folder for a Project), an Activity icon tab for task-backed records, and at its
+right end one quiet Close, the same everywhere (a Browser/Desktop surface has it there
+too). In a narrow pane the title has its own line below. **Move to project…** is the
+last line of a Task's own page; a record opened from a CRM also has **Remove from** that
+CRM there. When the main Chat sits beside Focus there is no Chat tab: a thread button after
 the tabs shows the record's thread in that Chat area (with "‹ Chat" and the title above
 it) and, pressed again, hands the area back to the main conversation. The button stays
 pressed while that thread is shown (`globalChatPairedSource` and the `global-chat-paired`
 event in `js/global-chat.js`). Elsewhere the Chat icon tab follows the record-type tab.
-Elsewhere the workspace keeps Close as its trailing icon. A record with no thread (an
+A record with no thread (an
 email reading, table, document or generic reference) opens its reader directly and has
 no Chat tab. Related records open in the same workspace on a bounded stack (20 entries), so Back
 restores the previous record's selected tab, dashboard edits and dashboard scroll.
@@ -89,7 +91,7 @@ A Task or Project shows its timeline in the workspace's Timeline tab (`timelineJ
 
 A removed entry stays on its own date, struck through (from the server's `removed_by`), and its note says when and why it was removed; a removal whose entry is missing is a row of its own. An open question is a row at the time it was asked ("Open question", "Blocks work" when it blocks); one with no date leads the list. A closed question is a row at the time it was closed ("Question answered" or "Question dropped"). A row with the owner's quoted words, or a closed question with its answer, opens on its chevron to show them. The server pages entries oldest first, so the journal reads every page before it paints. A repaint keeps open rows open. A failed read shows one error line with Retry. The journal does not list the item's subtasks, approvals and reports.
 
-`timelinePanelMount` in the same file is the older panel (current state with a History switch); no screen mounts it now. Global has no timeline: only Tasks and Projects do.
+Global has no timeline: only Tasks and Projects do.
 
 ## Chat behavior
 
@@ -246,28 +248,36 @@ Ordinary non-Project documents/Context use the same canonical readers in the pan
 the legacy modal. A non-null project id with no accessible slug is reported unavailable;
 it is never routed to `/root` as a Global record.
 
-Tables keep the existing `tables_get`/`tables_rows_list` read in this pane: columns,
-rows, bounded More paging and revision checks. Initial row failure is a real Retry inside
-the table reader; append failure keeps the already-authorized rows and retries the same
-cursor without duplicates. Nested table revalidation reaches the child controller after
-a successful `project_item_get` guard. The separate Tables drawer remains for its normal
-outside callers; the record dashboard never substitutes an "Open table" button that exits
-the pane.
+Tables read `tables_get`/`tables_rows_list` in this pane: columns, rows, bounded paging and
+revision checks. The search field and the column headings send `query` and `order_by`, so
+the server searches and sorts every row and not only the loaded ones; **Export CSV**
+(`dataExportCsv` in `js/tables.js`) reads every matching row the same way. An initial
+failure has Try again inside the table; a failed next page keeps the rows and retries the
+same cursor without duplicates. Nested table revalidation reaches the child controller
+after a successful `project_item_get` guard.
+
+A tables link that names no table opens the list of tables as a record of
+type `tables` (`tablesListMount` in `js/tables.js`): Global's tables, then each project's,
+with a search over titles and descriptions. A row opens its table in the same workspace, so
+Back returns to the list.
 
 Two Project families have dedicated safe readers:
 
 - **Reminder** (`type:"reminder"`, `resource_type:"owner_reminders"`) — `record.reminder`
-  supplies the host's safe projection (`reminder_id`, `revision`, `text`, `at`, `state`).
-  The pane mounts the shared reminder detail (`js/reminders.js`), the same view and
-  controls as the owner strip: it reads the full reminder with `reminders_get` as soon as
-  it mounts and repaints with the result, then offers Dismiss, Snooze, Edit and Cancel
-  through the shared `reminders_*` operations on this record's route. Opening or reading
-  never dismisses. Losing access removes the controls at once. The host's
-  `owner_reminders_list` read remains the inventory adapter, consumed through
+  supplies the host's safe projection (`reminder_id`, `revision`, `text`, `at`, `state`
+  where state is `scheduled`, `due` or `ended`). A reminder is a message schedule. The pane
+  mounts the shared reminder detail (`js/reminders.js`), the same view and controls as the
+  owner strip: it reads the full reminder with `schedules_get` (`schedule_id` = the
+  reminder id) as soon as it mounts and repaints with the result, then offers only Dismiss
+  and Snooze on a due reminder, through `schedules_message_dismiss` (with the
+  `occurrence_id` it saw) and `schedules_message_snooze` on this record's route. There is
+  no Edit and no Cancel: the owner asks Ordubashy. Opening or reading never dismisses.
+  Losing access removes the controls at once. The host's inventory read (the owner's
+  reminder row and its schedule, no tool) remains the inventory adapter, consumed through
   `project_item_get`; without `js/reminders.js` the pane falls back to a read-only view.
 - **Routine** (`type:"routine"`, `resource_type:"routines"`) — `record.routine` is the
-  unchanged `routines_get` result. The pane shows the routine, then a bounded history by
-  calling the existing scoped `routines_runs` with its exact `routine_id`. History has its
+  `routine` view of `schedules_get`. The pane shows the routine, then a bounded history by
+  calling `schedules_history` (`runs: true`) with its exact `schedule_id`. History has its
   own cursor/More control and preserves the routine's own project or Global scope. Runs
   are not flattened into Project inventory. A run's structured `job_id` can open the
   existing `jobs_get` reader in the same pane; job IDs from arbitrary strings are never
@@ -286,12 +296,11 @@ All calls are synthetic-tested; the UI never invents data.
 | `project_items_link` | Explicit association, idempotency key |
 | `project_items_unlink` | Explicit association removal, link id + expected revision |
 
-Routine history and job detail use the existing `routines_runs` (`{items,
+Routine history and job detail use `schedules_history` with `runs: true` (`{runs,
 next_cursor}`) and `jobs_get` (`{job, details_available}`) reads with the routine/job's
-own scope. Reminder inventory is backed by the host's `owner_reminders_list`
-(`{reminders:[{reminder_id,revision,text,at,state}],next_cursor}`), read from the owner's
-shared `reminders` records and filtered to the exact scope; the dashboard does not call it
-directly.
+own scope. Reminder inventory is a host read of the owner's reminder rows and their
+schedules (`{reminders:[{reminder_id,revision,text,at,state}],next_cursor}`), filtered to the
+exact scope; the dashboard does not call it directly.
 
 Canonical Project source: `{type:"project", id:PROJECT_UUID,
 project_id:PROJECT_UUID}`. Chat drafts and workspace entries use
@@ -299,10 +308,8 @@ project_id:PROJECT_UUID}`. Chat drafts and workspace entries use
 
 ## Outside Focus
 
-`recordSurfaceMount` and `record-panel.js` remain for other routes, with their existing
-thread-first/optional-panel behavior. Only the old Focus wrapper and Threads Details modal
-were removed; those routes are untouched. `tests/test_record_panels_browser.js` covers
-them.
+`js/record-panel.js` holds the pages of Stories, Customers and Emails, which this workspace
+mounts wherever it runs.
 
 ## Verification
 

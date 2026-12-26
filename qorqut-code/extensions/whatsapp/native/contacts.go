@@ -1,36 +1,42 @@
 package main
 
 import (
+	"cmp"
 	"context"
 
 	"go.mau.fi/whatsmeow/types"
 )
 
-// These lookups only read the linked device's local stores. They never fetch
-// contacts from WhatsApp, open a chat or change any read state. IDs remain
-// separate in the message index even when they share a display name.
+func isDirectJID(jid types.JID) bool {
+	return jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer
+}
+
+func isChatJID(jid types.JID) bool { return isDirectJID(jid) || jid.Server == types.GroupServer }
+
+// altJID reads the local store only; the zero JID means none is known.
+func (r *receiver) altJID(ctx context.Context, jid types.JID) (types.JID, error) {
+	if r.client == nil || r.client.Store == nil || r.client.Store.LIDs == nil {
+		return types.JID{}, nil
+	}
+	return r.client.Store.GetAltJID(ctx, jid)
+}
+
+// contactAliases lists a direct chat's IDs, the phone-number one first so its contact name wins.
 func (r *receiver) contactAliases(ctx context.Context, jid types.JID) []types.JID {
-	jid = jid.ToNonAD()
-	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
+	if jid = jid.ToNonAD(); !isDirectJID(jid) {
 		return nil
 	}
-	aliases := []types.JID{jid}
-	if r.client != nil && r.client.Store != nil && r.client.Store.LIDs != nil {
-		alt, err := r.client.Store.GetAltJID(ctx, jid)
-		if err != nil {
-			r.failed(contactLookup)
-			return nil
-		}
-		if !alt.IsEmpty() && alt.ToNonAD() != jid {
-			// Prefer the phone-address contact if both aliases have names.
-			if jid.Server == types.HiddenUserServer {
-				aliases = []types.JID{alt.ToNonAD(), jid}
-			} else {
-				aliases = append(aliases, alt.ToNonAD())
-			}
-		}
+	alt, err := r.altJID(ctx, jid)
+	switch {
+	case err != nil:
+		r.failed(contactLookup)
+		return nil
+	case alt.IsEmpty() || alt.ToNonAD() == jid:
+		return []types.JID{jid}
+	case jid.Server == types.HiddenUserServer:
+		return []types.JID{alt.ToNonAD(), jid}
 	}
-	return aliases
+	return []types.JID{jid, alt.ToNonAD()}
 }
 
 func (r *receiver) contactName(ctx context.Context, aliases []types.JID, fallback string) string {
@@ -40,68 +46,48 @@ func (r *receiver) contactName(ctx context.Context, aliases []types.JID, fallbac
 	if r.client == nil || r.client.Store == nil || r.client.Store.Contacts == nil {
 		return fallback
 	}
-	var first, push, businessName string
+	var first, push, business string
 	for _, jid := range aliases {
-		contact, err := r.client.Store.Contacts.GetContact(ctx, jid)
+		c, err := r.client.Store.Contacts.GetContact(ctx, jid)
 		if err != nil {
 			r.failed(contactLookup)
 			return ""
 		}
-		if contact.FullName != "" {
-			return contact.FullName
+		if c.FullName != "" {
+			return c.FullName
 		}
-		if first == "" {
-			first = contact.FirstName
-		}
-		if push == "" {
-			push = contact.PushName
-		}
-		if businessName == "" {
-			businessName = contact.BusinessName
-		}
+		first, push, business = cmp.Or(first, c.FirstName), cmp.Or(push, c.PushName), cmp.Or(business, c.BusinessName)
 	}
-	for _, name := range []string{first, push, businessName, fallback} {
-		if name != "" {
-			return name
-		}
-	}
-	return ""
+	return cmp.Or(first, push, business, fallback)
 }
 
 func (r *receiver) refreshContact(ctx context.Context, jid types.JID) {
 	aliases := r.contactAliases(ctx, jid)
 	name := r.contactName(ctx, aliases, "")
-	if name == "" {
-		return
-	}
 	for _, alias := range aliases {
-		if err := r.index.renameChat(ctx, alias.String(), name); err != nil {
+		if r.index.renameChat(ctx, alias.String(), name) != nil {
 			r.failed(chatStore)
 		}
 	}
 }
 
 func (r *receiver) refreshContactNames(ctx context.Context) {
-	// Read and close each page before writing: the index has one connection.
-	// This also repairs names in an existing index without re-pairing/history.
 	for after := ""; ; {
-		page, err := r.index.chats(ctx, "", after, 100)
+		page, err := r.index.chats(ctx, "", after, 0, 100)
 		if err != nil {
 			r.failed(chatStore)
 			return
 		}
-		for _, chat := range page.Chats {
+		for _, c := range page.Chats {
 			if ctx.Err() != nil {
 				return
 			}
-			jid, err := types.ParseJID(chat.ID)
-			if err == nil {
+			if jid, err := types.ParseJID(c.ID); err == nil {
 				r.refreshContact(ctx, jid)
 			}
 		}
-		if page.Next == "" {
+		if after = page.Next; after == "" {
 			return
 		}
-		after = page.Next
 	}
 }

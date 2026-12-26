@@ -1,8 +1,11 @@
 """A read-and-acknowledge report may belong to a Task, and that link is not the Task's wait on the owner."""
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
 
 from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.records import public_ids
 
 import test_signoff_acknowledge as acknowledge
 from test_signoff_acknowledge import REPORT
@@ -31,6 +34,22 @@ class ReportTaskTests(unittest.TestCase):
         with self.db.read() as uow:
             row = uow.connection.execute('SELECT * FROM signoff_report_tasks WHERE signoff_id=?', (identity,)).fetchone()
         return dict(row) if row else None
+
+    def other_project(self, title):
+        """A second project, and a Task in it."""
+        identity = new_id()
+        with self.db.transaction() as uow:
+            uow.repository('projects').insert({'id': identity, 'name': 'Other project', 'slug': 'other', 'workspace': 'other'})
+            uow.repository('tasks', project_id=identity).insert({'id': 'other-work', 'title': title, 'status': 'working',
+                                                                 'created_by': self.owner})
+        return identity
+
+    def widened(self, ctx, other):
+        """The coordinator with one more project it may read; the fixture builds every call's context from its own."""
+        wide = replace(ctx, allowed_project_ids=ctx.allowed_project_ids | {other})
+        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
+            wide if principal_id == ctx.principal_id else self.ctx, project_id=project_id, review_project_id=review_project_id)
+        return wide
 
     def test_a_report_without_a_task_is_created_and_reads_without_one(self):
         ctx = self.coordinator()
@@ -66,14 +85,32 @@ class ReportTaskTests(unittest.TestCase):
         self.policy.modes['tasks_get'] = 'deny'
         self.refused(self.post(ctx, report_task=self.GLOBAL), 'validation_error')
 
-    def test_the_task_and_the_report_share_a_scope(self):
+    def test_a_report_names_any_task_its_caller_may_read(self):
         ctx = self.coordinator()
-        self.refused(self.post(ctx, report_task={'id': 'project-work', 'project_id': self.project}), 'validation_error')
+        # A Global report may name a Task of a project: it stays Global, and still names the Task.
+        global_report = self.posted(ctx, key='global-report', report_task={'id': 'project-work', 'project_id': self.project})
+        self.assertEqual((global_report['review_project_id'], global_report['report_task']),
+                         (None, {'type': 'task', 'id': 'project-work', 'project_id': self.project, 'title': 'Example work'}))
+        self.assertEqual(self.link(global_report['id'])['task_project_id'], self.project)
+        # A project report may name a Global Task.
         project = replace(ctx, project_id=self.project, review_project_id=self.project)
-        self.refused(self.post(project, scope='project', report_task=self.GLOBAL), 'validation_error')
-        signoff = self.posted(project, scope='project', report_task={'id': 'project-work', 'project_id': self.project})
-        self.assertEqual((signoff['review_project_id'], signoff['report_task']['project_id'], signoff['report_task']['title']),
-                         (self.project, self.project, 'Example work'))
+        scoped = self.posted(project, key='project-report', scope='project', report_task=self.GLOBAL)
+        self.assertEqual((scoped['review_project_id'], scoped['report_task']['project_id']), (self.project, None))
+
+    def test_a_report_in_a_project_may_name_a_task_of_another_project(self):
+        other = self.other_project('Other work')
+        ctx = self.coordinator()
+        widened = self.widened(ctx, other)
+        here = replace(widened, project_id=self.project, review_project_id=self.project)
+        signoff = self.posted(here, key='cross', scope='project', report_task={'id': 'other-work'})
+        self.assertEqual((signoff['review_project_id'], signoff['report_task']),
+                         (self.project, {'type': 'task', 'id': 'other-work', 'project_id': other, 'title': 'Other work'}))
+        # A reader who may not read that Task's project is still shown the link, without its title.
+        narrow = replace(ctx, allowed_project_ids=frozenset({self.project}))
+        got = self.app.invoke(narrow, 'signoffs_get', {'signoff_id': signoff['id']}, {'idempotency_key': new_id()})
+        self.assertEqual(got.status, 'ok', got.error)
+        self.assertEqual(plain(got.data)['signoff']['report_task'],
+                         {'type': 'task', 'id': 'other-work', 'project_id': other, 'title': None})
 
     def test_one_task_holds_many_reports(self):
         ctx = self.coordinator()
@@ -112,7 +149,8 @@ class ReportTaskTests(unittest.TestCase):
         moved = self.link(signoff['id'])
         self.assertEqual((moved['task_project_id'], moved['revision']), (self.project, 2))
         got = self.invoke('signoffs_get', {'signoff_id': signoff['id']})['signoff']
-        # The report stays where it was posted; its Task is now elsewhere and is named, without a title from the old scope.
+        # The report stays where it was posted; its Task is now named where it is, and shows no title because this
+        # relocation follows the links only: no Task row holds that id in its new project.
         self.assertEqual(got['report_task'], {'type': 'task', 'id': 'work', 'project_id': self.project, 'title': None})
 
     def test_a_report_never_makes_its_task_wait_and_cannot_be_a_source(self):
@@ -138,6 +176,32 @@ class ReportTaskTests(unittest.TestCase):
 
     # -- the Task is named by its id ----------------------------------------------------------------------------------
 
+    def legacy(self, title='Legacy work'):
+        """``(stored key, displayed name)`` of a Task whose key is a UUID, and its Project's displayed name."""
+        identity = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('tasks', project_id=self.project).insert(
+                {'id': identity, 'title': title, 'status': 'working', 'created_by': self.owner})
+            return (identity, public_ids.public_id(uow.connection, 'task', identity),
+                    public_ids.public_id(uow.connection, 'record', self.project))
+
+    def test_a_report_names_its_task_by_the_public_id_the_tools_show(self):
+        ctx = replace(self.coordinator(), project_id=self.project, review_project_id=self.project)
+        identity, named, project = self.legacy()
+        # The six characters the Task reads under, with the Project's own six characters beside it.
+        signoff = self.posted(ctx, scope='project', report_task={'id': named, 'project_id': project})
+        self.assertEqual(signoff['report_task'],
+                         {'type': 'task', 'id': identity, 'project_id': self.project, 'title': 'Legacy work'})
+        self.assertEqual(self.link(signoff['id'])['task_id'], identity)
+        # The name alone finds the Task's Project, the stored key is still taken, and an unknown name keeps its refusal.
+        alone = self.posted(ctx, key='alone', scope='project', report_task={'id': named})
+        self.assertEqual(alone['report_task'], signoff['report_task'])
+        stored = self.posted(ctx, key='stored', scope='project', report_task={'id': identity, 'project_id': project})
+        self.assertEqual(stored['report_task'], signoff['report_task'])
+        self.assertEqual(self.post(ctx, key='unknown', scope='project',
+                                   report_task={'id': 'zzzzzz', 'project_id': project}).error['message'],
+                         'That Task does not exist or you may not read it; name an existing Task you may read')
+
     def test_a_task_without_a_project_gets_the_project_that_holds_it(self):
         ctx = self.coordinator()
         stated = self.posted(ctx, report_task=self.GLOBAL)
@@ -150,12 +214,42 @@ class ReportTaskTests(unittest.TestCase):
         self.assertEqual((scoped['report_task']['project_id'], self.link(scoped['id'])['task_project_id']),
                          (self.project, self.project))
 
-    def test_a_task_of_another_scope_is_refused_as_when_its_project_is_stated(self):
+    def test_the_report_stays_in_the_scope_it_was_posted_in(self):
         ctx = self.coordinator()
-        refused = self.post(ctx, report_task={'id': 'project-work'})
+        bare = self.posted(ctx, report_task={'id': 'project-work'})
+        stated = self.posted(ctx, report_task={'id': 'project-work', 'project_id': self.project})
+        # Both are Global reports of the same project Task: naming it does not move the report into its project.
+        self.assertEqual(bare['id'], stated['id'])
+        self.assertEqual((bare['review_project_id'], bare['report_task']['project_id']), (None, self.project))
+
+    def test_a_stated_project_is_a_hint_that_the_id_resolves_away(self):
+        ctx = self.coordinator()
+        elsewhere = self.other_project('Elsewhere work')
+        # A wrong project (here one the caller may not even read) does not refuse: the id names the Task.
+        wrong = self.posted(ctx, key='wrong', report_task={'id': 'project-work', 'project_id': elsewhere})
+        self.assertEqual(wrong['report_task'],
+                         {'type': 'task', 'id': 'project-work', 'project_id': self.project, 'title': 'Example work'})
+        self.assertEqual(self.link(wrong['id'])['task_project_id'], self.project)
+        # The same for a Global Task named with a project.
+        hinted = self.posted(ctx, key='hinted', report_task={'id': 'work', 'project_id': self.project})
+        self.assertEqual(hinted['report_task'], {'type': 'task', 'id': 'work', 'project_id': None, 'title': 'Example work'})
+
+    def test_an_id_that_names_two_tasks_asks_which_project_in_words(self):
+        ctx = self.coordinator()
+        other = self.other_project('Other work')
+        # The store holds one Task per id (``tasks_id_unique``); a store that kept two is answered with both in words.
+        places = [{'id': 'work', 'project_id': self.project, 'name': 'Example project', 'slug': 'example'},
+                  {'id': 'work', 'project_id': other, 'name': 'Other project', 'slug': 'other'}]
+        with patch.object(type(self.signoffs.reports), 'places', return_value=places):
+            refused = self.post(ctx, report_task={'id': 'work'})
         self.refused(refused, 'validation_error')
-        self.assertEqual(refused.error, self.post(ctx, report_task={'id': 'project-work', 'project_id': self.project}).error)
-        self.refused(self.post(ctx, key='stated', report_task={'id': 'work', 'project_id': self.project}), 'validation_error')
+        self.assertIn('more than one Task you may read', refused.error['message'])
+        self.assertIn(f'project {self.project} (Example project)', refused.error['message'])
+        self.assertIn(f'project {other} (Other project)', refused.error['message'])
+        # Naming one of them picks it.
+        with patch.object(type(self.signoffs.reports), 'places', return_value=places):
+            chosen = self.posted(ctx, key='chosen', report_task={'id': 'work', 'project_id': other})
+        self.assertEqual((chosen['report_task']['project_id'], self.link(chosen['id'])['task_project_id']), (other, other))
 
     def test_a_task_outside_the_reach_is_answered_like_an_unknown_id(self):
         ctx = self.coordinator()

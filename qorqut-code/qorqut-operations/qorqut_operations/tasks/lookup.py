@@ -1,24 +1,3 @@
-"""Find a Task's owning scope from its id alone, for an agent that selected no project.
-
-Every Task lives in one owning scope: a project, or Global. Task ids are unique across scopes, so an agent
-calling a Task tool over MCP may name the Task by ``task_id`` alone. ``TaskLookup`` is the ``locate_scope`` hook of the
-operations that take a ``task_id`` (see ``Application._locate``). It looks the id up only in the scopes the caller can
-reach - its allowed active projects, and Global when it may use Global Tasks at all (never for an owner session) - and,
-in each, only where its ``tasks_get`` authority lets it read Tasks:
-
-* no project selected (no ``project_id``, no ``scope``): the match runs the operation in its scope, exactly as if it had
-  been selected;
-* a project selected: the selection stands. A Task that is not there but in another reachable scope is refused with
-  ``not_found`` saying where; a Task moved out of the selected scope keeps the operation's own ``record_moved`` answer;
-* no exact match: an id with upper-case letters is looked up again in lower case (Task ids are lower case), and an input
-  of at least six ``[0-9a-f-]`` characters that begins exactly one reachable Task id is refused with ``not_found`` and
-  ``details.did_you_mean``. The operation never runs on such a guess.
-
-Nothing outside the caller's reach is searched or disclosed. With nothing found the operation runs as it always did and
-gives its ordinary answer. A delegated worker's call is looked up only in the one scope its assignment binds: a
-project assignment's Task is found in that project and nowhere else, and a Global assignment already runs in Global.
-"""
-
 from __future__ import annotations
 
 import re
@@ -26,134 +5,90 @@ import re
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.records.locate import ScopeReach
-from qorqut_operations.tasks.relocation import moved_location, namespace
-from qorqut_operations.tasks.scope import global_tasks_allowed, task_namespace
+from qorqut_operations.records.locate import ScopeReach, marks, namespace
+from .relocation import moved_location
+from .scope import global_tasks_allowed, task_namespace
 
-# Appended to the description of every operation that takes this hook.
+# Ends the description of every operation that has ``TaskLookup`` as its ``locate_scope``.
 LOCATED = instruction_text('operations-pass-task-id-alone-its-project-is-found')
 SHORT_ID = re.compile(r"[0-9a-f-]{6,}")
-PREFIX_ROWS = 50
+MAXIMUM_ROWS = 50
 
 
 class Reach(ScopeReach):
-    """The scopes one caller may look a Task up in, with its ``tasks_get`` authority in each (decided once per scope)."""
-
     def __init__(self, tasks, ctx, uow):
         super().__init__(tasks.application, ctx, uow, "tasks_get")
-        self.tasks = tasks
         self.global_tasks = ctx.owner_session_project_id is None and global_tasks_allowed(ctx, uow)
 
-    def rows(self, test, values, limit):
-        """Task rows matching ``test`` in reachable scopes, Global first, at most ``limit``."""
-        scopes, params = [], []
-        if self.names:
-            scopes.append(f"project_id IN ({','.join('?' * len(self.names))})")
-            params.extend(self.names)
-        if self.global_tasks:
-            scopes.append("project_id IS NULL")
-        if not scopes:
-            return []
-        found = self.uow.connection.execute(
-            f"SELECT project_id, id, title FROM tasks WHERE {test} AND ({' OR '.join(scopes)}) "
-            "ORDER BY project_id IS NOT NULL, project_id, id LIMIT ?", (*values, *params, limit)).fetchall()
-        return [dict(row) for row in found]
+    def rows(self, test, value):
+        """The Tasks in the caller's scopes, readable or not, Global first."""
+        return self.uow.connection.execute(
+            f"SELECT project_id, id, title FROM tasks WHERE {test} AND (project_id IN {marks(self.names)}"
+            f"{' OR project_id IS NULL' if self.global_tasks else ''}) ORDER BY project_id IS NOT NULL, project_id, id LIMIT ?",
+            (value, *self.names, MAXIMUM_ROWS)).fetchall()
 
-    def view(self, row, *, identity=False):
-        return {**({"id": row["id"]} if identity else {}), "project_id": row["project_id"],
-                "project_name": self.names[row["project_id"]] if row["project_id"] else "Global", "title": row["title"]}
+    def view(self, row):
+        return {"project_id": row["project_id"], "project_name": self.name(row["project_id"]), "title": row["title"]}
 
 
 class TaskLookup:
-    """The ``locate_scope`` hook of every operation that names one Task by ``task_id``."""
+    """The ``locate_scope`` of the operations that name a Task by ``task_id``. It looks only where the caller may read Tasks, and it
+    refuses with the place of a Task that is not in the selected scope, or with the full id of a shortened one."""
 
     def __init__(self, tasks):
         self.tasks = tasks
 
     def __call__(self, ctx, arguments, uow):
-        """``(arguments, namespace or None)``: the arguments with ``task_id`` in the case it was found in, and the namespace
-        to run in when the caller selected none and the Task was found in exactly one reachable scope."""
         task_id = arguments.get("task_id")
         if not isinstance(task_id, str):
             return arguments, None
-        if ctx.delegation_assignment_id is not None:
-            return self.delegated(ctx, arguments, task_id, uow)
         reach = Reach(self.tasks, ctx, uow)
         if ctx.project_id is not None or "scope" in arguments:
             return self.selected(ctx, arguments, task_id, reach, uow), None
         found, task_id = self.exact(reach, task_id)
-        arguments = {**arguments, "task_id": task_id}
-        if found:
-            return arguments, namespace(found[0]["project_id"])
-        self.suggest(reach, task_id)
-        return arguments, None
-
-    def delegated(self, ctx, arguments, task_id, uow):
-        """A delegated worker that selects no scope works in its assignment's project when the Task is there; nothing else
-        is searched, so the worker learns nothing about other scopes and the assignment's own scope check still decides."""
-        provider = self.tasks.application.delegation
-        if ctx.project_id is not None or "scope" in arguments or provider is None:
-            return arguments, None
-        assignment = provider.assignment(uow, ctx.delegation_assignment_id)
-        project_id = assignment["project_id"] if assignment else None
-        if project_id is None:
-            return arguments, None
-        for candidate in dict.fromkeys((task_id, task_id.lower())):
-            if uow.connection.execute("SELECT 1 FROM tasks WHERE project_id=? AND id=?", (project_id, candidate)).fetchone():
-                return {**arguments, "task_id": candidate}, namespace(project_id)
-        return arguments, None
+        if not found:
+            self.suggest(reach, task_id)
+        return {**arguments, "task_id": task_id}, namespace(found[0]["project_id"]) if found else None
 
     def selected(self, ctx, arguments, task_id, reach, uow):
-        """The caller's own selection stands; a Task that is not there is refused saying where it is, when it can be told."""
-        if task_namespace(ctx, arguments) == "global":
-            here = None
-        elif ctx.project_id is None:
-            return arguments  # scope=project without a project: the operation refuses it.
-        else:
-            here = ctx.project_id
+        here = None if task_namespace(ctx, arguments) == "global" else ctx.project_id
+        if here is None and arguments.get("scope") == "project":
+            return arguments  # the operation refuses it
         for candidate in dict.fromkeys((task_id, task_id.lower())):
             if uow.connection.execute("SELECT 1 FROM tasks WHERE project_id IS ? AND id=?", (here, candidate)).fetchone():
                 return {**arguments, "task_id": candidate}
         if moved_location(uow, here, task_id) is not None:
-            return arguments  # The operation answers record_moved, to a caller who may read it where it is now.
+            return arguments  # the operation answers ``record_moved``
         found, task_id = self.exact(reach, task_id)
         if found:
-            raise DomainError("not_found", f"Task is not in the selected scope; it is in {reach.view(found[0])['project_name']}. "
-                              "Call again without project_id and scope, or select that scope",
-                              details={"task": reach.view(found[0], identity=True)})
+            view = reach.view(found[0])
+            raise DomainError("not_found", f"Task is not in the selected scope; it is in {view['project_name']}. "
+                              "Call again without project_id and scope, or select that scope", details={"task": {"id": task_id, **view}})
         self.suggest(reach, task_id)
         return arguments
 
     def find(self, ctx, uow, task_id):
-        """``(task_id, places)``: the id as stored, and each scope in the caller's reach that holds a Task with it which
-        the caller may read, as ``Reach.view`` shows it. For an operation that links a Task without running in the
-        Task's scope (``actions_record``): nothing is selected or refused here, and that operation decides what none
-        means."""
+        """The id as stored, and a view of each place where the caller may read a Task with it."""
         reach = Reach(self.tasks, ctx, uow)
         found, task_id = self.exact(reach, task_id)
         return task_id, [reach.view(row) for row in found]
 
     @staticmethod
     def exact(reach, task_id):
-        """The readable rows with exactly this id, else with it in lower case, and the id they have."""
+        """The readable Tasks with this id, or else with it in lower case, and the id that they have."""
         for candidate in dict.fromkeys((task_id, task_id.lower())):
-            found = [row for row in reach.rows("id = ?", (candidate,), PREFIX_ROWS) if reach.can_read(row["project_id"])]
+            found = [row for row in reach.rows("id = ?", candidate) if reach.can_read(row["project_id"])]
             if found:
                 return found, candidate
         return [], task_id
 
     @staticmethod
     def suggest(reach, task_id):
-        """Refuse a shortened id that begins exactly one readable Task id, naming that Task; otherwise do nothing."""
+        """Refuses the start of exactly one readable id."""
         prefix = task_id.lower()
-        if not SHORT_ID.fullmatch(prefix):
-            return
-        rows = reach.rows("id GLOB ?", (prefix + "*",), PREFIX_ROWS)
+        rows = reach.rows("id GLOB ?", prefix + "*") if SHORT_ID.fullmatch(prefix) else []
         found = [row for row in rows if reach.can_read(row["project_id"])]
-        if len(rows) < PREFIX_ROWS and len(found) == 1:
+        if len(rows) < MAXIMUM_ROWS and len(found) == 1:
             raise DomainError("not_found", "Task does not exist in this scope. The id given is only the start of a task id: "
                               "call again with the full id in details.did_you_mean",
-                              details={"did_you_mean": reach.view(found[0], identity=True)})
-
-
-__all__ = ["LOCATED", "TaskLookup"]
+                              details={"did_you_mean": {"id": found[0]["id"], **reach.view(found[0])}})

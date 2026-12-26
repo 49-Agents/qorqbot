@@ -134,7 +134,7 @@ class AgentToolTest(unittest.TestCase):
         manage.assert_not_called()
         popen.assert_not_called()
         self.assertEqual(result["where"], "live_view")
-        self.assertIn("sign in there", result["next"])
+        self.assertIn("Browser view in the dashboard and sign in", result["next"])
         self.assertNotIn("window", result["next"])
 
     def test_plain_http_is_refused_except_on_this_computer(self):
@@ -176,5 +176,5 @@ class PolicyTest(unittest.TestCase):
         from qorqut.composition.policy import _owner_approvals
         decide = lambda role, overrides=None: _owner_approvals("website_sign_in", {}, overrides or {}, None, role_id=role, scope=None, resolve=None).mode
         self.assertEqual(decide("ordubashy"), "allow")
-        self.assertEqual(decide("global-worker"), "deny")
+        self.assertEqual(decide("session"), "deny")
         self.assertEqual(decide("ordubashy", {"website_sign_in": "deny"}), "deny")

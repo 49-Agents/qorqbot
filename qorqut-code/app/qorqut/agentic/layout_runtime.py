@@ -1,432 +1,392 @@
-"""Internal offline reconciliation of the runtime after layout Git publication."""
-from __future__ import annotations
-
-from qorqut.posix_files import immutable_database_uri
-
-import base64
-import hashlib
-import json
-import os
-import re
-import sqlite3
-import struct
-import stat
 from contextlib import contextmanager
+import hashlib
+import os
 from pathlib import Path
+import sqlite3
+import stat
 
 from qorqut import file_identity
+from qorqut.posix_files import immutable_database_uri
 from qorqut.private_files import read_private_file, require_private_directory
-from qorqut_system import private_files
 from qorqut_agentic.changes import Changes, event_dict, normalize_attribution
 from qorqut_agentic.core import LayerContext
 from qorqut_agentic.store import Store, _verify_layout
 from qorqut_agentic.util import new_id
+from qorqut_system import private_files
 
 from . import layout_binding, layout_files as files, layout_git as git
-from .layout_inspection import inspect_runtime, unfinished_work, validate_catalog
-from .layout_intent import _conflict, incomplete_intents, retained_intents
-from .support import canonical, digest
-from .upgrade import _unique, history_directory, read_binding_bytes
+from .layout_inspection import inspect_runtime, unfinished_work
+from .layout_intent import _conflict, body_of, incomplete_intents, parse_sealed, retained_intents, sealed_plan, stamp
+from .managed_runtime_evidence import feed, is_content_table, quoted
+from .support import canonical, digest, is_hex, sealed, without
+from .upgrade import history_directory, read_binding_bytes
 
 _LIMIT = 1024 * 1024
+_INPUTS = {"plan_digest", "intent_sha256", "relocation_sha256", "git_receipt_sha256", "candidate_binding_sha256", "source_state",
+           "attribution", "timestamp", "change_id"}
+_RECEIPT = {"format_version", "input_sha256", "schema_from", "schema_to", "candidate_commit", "change_id", "sequence", "counts",
+            "inventory_sha256", "logical_sha256", "receipt_sha256"}
+
+
+def read_step(path, phases, message):
+    """A small journal of two phases, of which only the second has a result."""
+    raw = read_private_file(path, max_bytes=_LIMIT)
+    try:
+        value = parse_sealed(raw)
+        if (set(value) != {"schema_version", "phase", "inputs", "result", "receipt_sha256"} or type(value["schema_version"]) is not int
+                or value["schema_version"] != 1 or value["phase"] not in phases
+                or (value["phase"] == phases[0]) != (value["result"] is None)):
+            raise ValueError("invalid journal")
+        return value
+    except (ValueError, TypeError, KeyError) as exc:
+        raise _conflict(message) from exc
 
 
 def _read(path):
-    raw = read_private_file(path, max_bytes=_LIMIT)
-    try:
-        value = json.loads(raw, object_pairs_hook=_unique)
-        if (not isinstance(value, dict) or set(value) != {'schema_version', 'phase', 'inputs', 'result', 'receipt_sha256'}
-                or value['schema_version'] != 1 or value['phase'] not in ('prepared', 'runtime_published')
-                or raw != canonical(value) + b'\n' or value['receipt_sha256'] != digest({k: v for k, v in value.items() if k != 'receipt_sha256'})
-                or (value['phase'] == 'prepared') != (value['result'] is None)):
-            raise ValueError('invalid runtime journal')
-        return value
-    except (ValueError, TypeError, KeyError) as exc:
-        raise _conflict('Invalid runtime layout journal') from exc
+    return read_step(path, ("prepared", "runtime_published"), "Invalid runtime layout journal")
 
 
 def _write(path, value):
     if len(canonical(value)) > _LIMIT - 256:
-        raise _conflict('Runtime layout journal exceeds bound')
+        raise _conflict("Runtime layout journal exceeds bound")
     files._journal_write(path, value)
 
 
 def _digest_database(conn, excluded_key):
-    """Hash logical schema and typed, rowid-ordered contents without exporting rows."""
+    """The digest of the schema and every row in rowid order, without the row ``excluded_key`` of ``meta``."""
     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
-    h = hashlib.sha256()
-    def cell(value):
-        if value is None:
-            tag, data = b'n', b''
-        elif isinstance(value, int):
-            tag, data = b'i', str(value).encode('ascii')
-        elif isinstance(value, float):
-            tag, data = b'f', struct.pack('>d', value)
-        elif isinstance(value, str):
-            tag, data = b't', value.encode('utf-8')
-        elif isinstance(value, bytes):
-            tag, data = b'b', value
-        else:
-            raise _conflict('Unsupported SQLite value')
-        h.update(tag + len(data).to_bytes(8, 'big'))
-        h.update(data)
+    hasher = hashlib.sha256()
     schema = list(conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"))
     for row in schema:
-        cell('schema')
-        for value in row:
-            cell(value)
-    for row in schema:
-        if row[0] != 'table':
-            continue
-        name = row[1]
-        if name.startswith('sqlite_') and name != 'sqlite_sequence':
-            continue
-        cell('table'); cell(name)
-        quoted = '"' + name.replace('"', '""') + '"'
-        query = 'SELECT rowid,* FROM ' + quoted
-        params = ()
-        if name == 'meta':
-            query += ' WHERE key != ?'
-            params = (excluded_key,)
-        query += ' ORDER BY rowid'
-        for item in conn.execute(query, params):
-            cell('row')
-            for value in item:
-                cell(value)
-    return h.hexdigest()
+        feed(hasher, "schema", *row)
+    for kind, name, *_ in schema:
+        if kind == "table" and is_content_table(name):
+            feed(hasher, "table", name)
+            condition, values = (" WHERE key != ?", (excluded_key,)) if name == "meta" else ("", ())
+            for row in conn.execute(f"SELECT rowid,* FROM {quoted(name)}{condition} ORDER BY rowid", values):
+                feed(hasher, "row", *row)
+    return hasher.hexdigest()
 
 
 def _evidence(paths, plan, attribution, *, binding, current=True, retained=False):
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str)
-            or not re.fullmatch('[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']):
-        raise _conflict('Invalid layout plan')
+    """``(folder, journal path, intent, relocation, Git journal, candidate record, its digest, authored files)``.
+
+    ``binding`` also requires the prior binding to be active, ``retained`` accepts a completed intent; without
+    ``current`` only the receipts are read and the authored files are None."""
+    normalize_attribution(attribution, trust="host_installer")
+    if not sealed_plan(plan):
+        raise _conflict("Invalid layout plan")
     files._safe_ancestors(paths.agentic_root)
     files._safe_ancestors(paths.agentic_runtime)
     directory = require_private_directory(history_directory(paths))
-    intents = retained_intents(paths) if retained else incomplete_intents(paths)
-    intents = [item for item in intents if item['plan'] == plan] if retained else intents
-    if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-        raise _conflict('Matching intent and attribution required')
+    intents = [item for item in retained_intents(paths) if item["plan"] == plan] if retained else incomplete_intents(paths)
+    if len(intents) != 1 or (intents[0]["plan"], intents[0]["attribution"]) != (plan, attribution):
+        raise _conflict("Matching intent and attribution required")
     intent = intents[0]
-    rp = directory / ('relocation-' + plan['plan_digest'] + '.json')
-    gp = directory / ('git-layout-' + plan['plan_digest'] + '.json')
-    path = directory / ('runtime-layout-' + plan['plan_digest'] + '.json')
-    for item in directory.iterdir():
-        if any(item.name.startswith(prefix) and item != wanted for prefix, wanted in
-               [('relocation-', rp), ('git-layout-', gp), ('runtime-layout-', path)]):
-            raise _conflict('Unknown layout receipt')
-    relocation = files._journal_read(rp)
-    originals, targets, effects = files._derive(plan, intent, relocation['initial_dirs'])
-    if (relocation['phase'] != 'files_published' or relocation['plan_digest'] != plan['plan_digest']
-            or relocation['intent_sha256'] != intent['receipt_sha256'] or relocation['attribution'] != attribution
-            or relocation['effects'] != effects
-            or set(relocation['created_dirs']) != {e['path'] for e in effects if e['kind'] == 'mkdir'}):
-        raise _conflict('Matching completed relocation required')
-    journal = git._read_journal(gp)
-    if (journal['phase'] != 'git_published' or journal['plan_digest'] != plan['plan_digest']
-            or journal['intent_sha256'] != intent['receipt_sha256'] or journal['relocation_sha256'] != relocation['receipt_sha256']
-            or journal['attribution'] != attribution or journal['root'] != relocation['root']
-            or journal['gitdir'] != relocation['gitdir'] or journal['head_identity'] != relocation['head_identity']
-            or journal['parent'] != intent['head'] or journal['original_index_sha256'] != intent['index']['sha256']):
-        raise _conflict('Matching completed Git publication required')
-    candidate, _, candidate_digest = layout_binding.build_candidate(paths, plan)
-    if not current:
-        return directory, path, intent, relocation, journal, candidate, candidate_digest, None
-    if binding and digest(read_binding_bytes(paths)) != plan['binding']['record_sha256']:
-        raise _conflict('Original active binding changed')
-    state = private_files.stat_folder(paths.agentic_runtime)
-    if not file_identity.matches(plan['identity']['state'], {'device': state.st_dev, 'inode': state.st_ino},
-                                 file_identity.parent_volume(paths.agentic_runtime)):
-        raise _conflict('Runtime directory identity changed')
-    if not file_identity.records_match({'device': relocation['root']['device'], 'inode': relocation['root']['inode']},
-                                       plan['identity']['root']):
-        raise _conflict('Prepared root identity changed')
-    rootfd = files._open_root(paths.agentic_root)
+    path = files.journal_path(directory, plan, "runtime-layout", "Unknown layout receipt", "relocation", "git-layout")
+    relocation, originals, targets = files.completed(directory / f"relocation-{plan['plan_digest']}.json", plan, intent)
+    journal = git._read_journal(directory / f"git-layout-{plan['plan_digest']}.json")
+    if journal["phase"] != "git_published" or not git.matches(journal, plan, intent, relocation):
+        raise _conflict("Matching completed Git publication required")
+    candidate, _, sha = layout_binding.build_candidate(paths, plan)
+    authored = None
+    if current:
+        if binding and digest(read_binding_bytes(paths)) != plan["binding"]["record_sha256"]:
+            raise _conflict("Original active binding changed")
+        files.check_state_folder(paths, plan)
+        if not file_identity.records_match(files.without_mode(relocation["root"]), plan["identity"]["root"]):
+            raise _conflict("Prepared root identity changed")
+        authored = _published_tree(paths, directory, intent, relocation, journal, originals, targets)
+    return directory, path, intent, relocation, journal, candidate, sha, authored
+
+
+def _published_tree(paths, directory, intent, relocation, journal, originals, targets):
+    """The authored files after a check that the reference, the index and the files are still the published ones."""
+    root = paths.agentic_root
+    rootfd = files._open_root(root)
     try:
-        if not files._root_matches(rootfd, paths.agentic_root, relocation['root']):
-            raise _conflict('Authored root changed')
-        runner = git._runner(paths.agentic_root, directory)
+        if not files._root_matches(rootfd, root, relocation["root"]):
+            raise _conflict("Authored root changed")
+        runner = git._runner(root, directory)
         destination = git._destination(runner, journal)
         git._reject_filters(runner)
-        git._check_operation_locks(paths.agentic_root, destination)
-        if git._head_state(runner, rootfd, journal, destination) != 'candidate':
-            raise _conflict('Published ref changed')
-        gitfd = private_files.open_child_folder(rootfd, '.git')
+        git._check_operation_locks(root, destination)
+        if git._head_state(runner, rootfd, journal, destination) != "candidate":
+            raise _conflict("Published ref changed")
+        gitfd = private_files.open_child_folder(rootfd, ".git")
         try:
-            if not file_identity.matches(relocation['gitdir'], files._identity(private_files.stat_folder(gitfd)),
-                                            private_files.stat_folder(rootfd).st_dev):
-                raise _conflict('Git directory changed')
-            state, _, held = git._index_state(gitfd, journal, base64.b64decode(intent['index']['content_base64']), base64.b64decode(journal['final_index']['content_base64']))
+            identity = files._identity(private_files.stat_folder(gitfd))
+            if not file_identity.matches(relocation["gitdir"], identity, private_files.stat_folder(rootfd).st_dev):
+                raise _conflict("Git directory changed")
+            state, _, held = git._index_state(gitfd, journal, body_of(intent["index"]), body_of(journal["final_index"]))
             if held is not None:
                 os.close(held)
-            if state != 'final':
-                raise _conflict('Published index changed')
+            if state != "final":
+                raise _conflict("Published index changed")
         finally:
             gitfd.close()
-        authored = files._verify_tree(paths, rootfd, relocation, originals, targets)
-        if validate_catalog({p: b for p, (b, _) in authored.items()}):
-            raise _conflict('Published catalogue invalid')
+        authored = files.published_tree(paths, rootfd, relocation, originals, targets)
         git._verify_candidate(runner, journal, intent, authored)
+        return authored
     finally:
         rootfd.close()
-    return directory, path, intent, relocation, journal, candidate, candidate_digest, authored
 
 
 def _fixed(plan, attribution, intent, relocation, journal, candidate_digest, timestamp, change_id):
-    return {'plan_digest': plan['plan_digest'], 'intent_sha256': intent['receipt_sha256'],
-            'relocation_sha256': relocation['receipt_sha256'], 'git_receipt_sha256': journal['receipt_sha256'],
-            'candidate_binding_sha256': candidate_digest, 'source_state': plan['state'],
-            'attribution': attribution, 'timestamp': timestamp, 'change_id': change_id}
+    return {"plan_digest": plan["plan_digest"], "intent_sha256": intent["receipt_sha256"], "relocation_sha256": relocation["receipt_sha256"],
+            "git_receipt_sha256": journal["receipt_sha256"], "candidate_binding_sha256": candidate_digest, "source_state": plan["state"],
+            "attribution": attribution, "timestamp": timestamp, "change_id": change_id}
 
 
 def _validate_private(journal, plan, attribution, intent, relocation, git_journal, candidate_digest):
-    inputs = journal['inputs']
-    if (not isinstance(inputs, dict) or set(inputs) != {'plan_digest', 'intent_sha256', 'relocation_sha256', 'git_receipt_sha256', 'candidate_binding_sha256', 'source_state', 'attribution', 'timestamp', 'change_id'}
-            or not isinstance(inputs['timestamp'], str) or not inputs['timestamp']
-            or not isinstance(inputs['change_id'], str) or not re.fullmatch(r'chg_[0-9a-f]{32}', inputs['change_id'])
-            or inputs != _fixed(plan, attribution, intent, relocation, git_journal, candidate_digest, inputs['timestamp'], inputs['change_id'])):
-        raise _conflict('Runtime preparation inputs changed')
+    inputs = journal["inputs"]
+    if (not isinstance(inputs, dict) or set(inputs) != _INPUTS or not isinstance(inputs["timestamp"], str) or not inputs["timestamp"]
+            or not isinstance(inputs["change_id"], str) or not inputs["change_id"].startswith("chg_") or not is_hex(inputs["change_id"][4:], 32)
+            or inputs != _fixed(plan, attribution, intent, relocation, git_journal, candidate_digest, inputs["timestamp"],
+                                inputs["change_id"])):
+        raise _conflict("Runtime preparation inputs changed")
 
 
-def _receipt(conn, key, inputs, plan, git_journal):
-    row = conn.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+def _key(plan):
+    return "layout_upgrade:" + plan["plan_digest"]
+
+
+def _receipt(conn, inputs, plan, git_journal):
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (_key(plan),)).fetchone()
     if row is None:
         return None
     try:
         raw = row[0]
-        if not isinstance(raw, str) or len(raw.encode('utf-8')) > _LIMIT:
-            raise ValueError('oversized runtime receipt')
-        value = json.loads(raw, object_pairs_hook=_unique)
-        keys = {'format_version', 'input_sha256', 'schema_from', 'schema_to', 'candidate_commit', 'change_id',
-                'sequence', 'counts', 'inventory_sha256', 'logical_sha256', 'receipt_sha256'}
-        if (not isinstance(value, dict) or set(value) != keys or raw != canonical(value).decode('utf-8')
-                or value['receipt_sha256'] != digest({k: v for k, v in value.items() if k != 'receipt_sha256'})
-                or value['format_version'] != 1 or value['input_sha256'] != digest(inputs)
-                or value['schema_from'] != plan['state']['schema_version'] or value['schema_to'] != '3'
-                or value['candidate_commit'] != git_journal['commit']
-                or value['change_id'] not in (None, inputs['change_id'])
-                or (value['change_id'] is None) != (value['sequence'] is None)):
-            raise ValueError('invalid receipt')
+        if not isinstance(raw, str) or len(raw.encode("utf-8")) > _LIMIT:
+            raise ValueError("oversized runtime receipt")
+        value = parse_sealed(raw.encode("utf-8") + b"\n")
+        fixed = {"format_version": 1, "input_sha256": digest(inputs), "schema_from": plan["state"]["schema_version"], "schema_to": "3",
+                 "candidate_commit": git_journal["commit"]}
+        if (set(value) != _RECEIPT or any(value[key] != wanted for key, wanted in fixed.items())
+                or value["change_id"] not in (None, inputs["change_id"]) or (value["change_id"] is None) != (value["sequence"] is None)):
+            raise ValueError("invalid receipt")
         return value
     except (ValueError, TypeError, KeyError) as exc:
-        raise _conflict('Conflicting runtime database receipt') from exc
+        raise _conflict("Conflicting runtime database receipt") from exc
 
 
-def _verify_database(conn, key, receipt, plan, authored, inputs):
-    meta = {r['key']: r['value'] for r in conn.execute('SELECT key,value FROM meta')}
-    if (meta.get('schema_version') != '3' or meta.get('root_path') != plan['binding']['root']
-            or meta.get('instance_id') != plan['binding']['instance_id']):
-        raise _conflict('Runtime identity changed')
-    _verify_layout(conn, '3')
-    if _digest_database(conn, key) != receipt['logical_sha256']:
-        raise _conflict('Runtime logical state changed')
-    inventory = [tuple(row) for row in conn.execute('SELECT path,sha256,size FROM inventory ORDER BY path')]
-    expected = sorted((p, digest(body), len(body)) for p, (body, _) in authored.items())
-    authored_inventory = [row for row in inventory if row[0].split('/', 1)[0] in files._AREAS]
-    if authored_inventory != expected or digest(inventory) != receipt['inventory_sha256']:
-        raise _conflict('Runtime inventory changed')
-    if receipt['change_id'] is not None:
-        rows = conn.execute('SELECT * FROM changes WHERE change_id=?', (receipt['change_id'],)).fetchall()
-        if len(rows) != 1 or rows[0]['sequence'] != receipt['sequence']:
-            raise _conflict('Runtime event changed')
-        event = event_dict(conn, rows[0])
-        counts = {'created': sum(f['action'] == 'create' for f in event['files']),
-                  'modified': sum(f['action'] == 'edit' for f in event['files']),
-                  'deleted': sum(f['action'] == 'delete' for f in event['files'])}
-        if (not event['files'] or event['kind'] != 'external_scan' or event['timestamp'] != inputs['timestamp']
-                or event['attribution'] != normalize_attribution(inputs['attribution'], trust='host_installer')
-                or event['details'].get('layout_plan_digest') != plan['plan_digest']
-                or counts != receipt['counts'] or any(f['commit'] != receipt['candidate_commit'] for f in event['files'])):
-            raise _conflict('Runtime event attribution, counts or linkage changed')
-    elif receipt['counts'] != {'created': 0, 'modified': 0, 'deleted': 0}:
-        raise _conflict('Empty runtime event has nonzero counts')
+def _check_identity(conn, plan):
+    meta = dict(map(tuple, conn.execute("SELECT key,value FROM meta")))
+    if (meta.get("schema_version"), meta.get("root_path"), meta.get("instance_id")) != (
+            "3", plan["binding"]["root"], plan["binding"]["instance_id"]):
+        raise _conflict("Runtime identity changed")
+    _verify_layout(conn, "3")
+
+
+def _inventory(conn, authored, message):
+    """Every inventory row; the authored ones must describe exactly the authored files."""
+    rows = [tuple(row) for row in conn.execute("SELECT path,sha256,size FROM inventory ORDER BY path")]
+    if [row for row in rows if git._authored_path(row[0])] != sorted((path, digest(body), len(body)) for path, (body, _) in authored.items()):
+        raise _conflict(message)
+    return rows
+
+
+def _verify_database(conn, receipt, plan, authored, inputs):
+    _check_identity(conn, plan)
+    if _digest_database(conn, _key(plan)) != receipt["logical_sha256"]:
+        raise _conflict("Runtime logical state changed")
+    changed = "Runtime inventory changed"
+    if digest(_inventory(conn, authored, changed)) != receipt["inventory_sha256"]:
+        raise _conflict(changed)
+    counts = dict.fromkeys(("created", "modified", "deleted"), 0)
+    if receipt["change_id"] is None:
+        if receipt["counts"] != counts:
+            raise _conflict("Empty runtime event has nonzero counts")
+        return
+    rows = conn.execute("SELECT * FROM changes WHERE change_id=?", (receipt["change_id"],)).fetchall()
+    if len(rows) != 1 or rows[0]["sequence"] != receipt["sequence"]:
+        raise _conflict("Runtime event changed")
+    event = event_dict(conn, rows[0])
+    for row in event["files"]:
+        counts[{"create": "created", "edit": "modified", "delete": "deleted"}[row["action"]]] += 1
+    if (not event["files"] or event["kind"] != "external_scan" or event["timestamp"] != inputs["timestamp"]
+            or event["attribution"] != normalize_attribution(inputs["attribution"], trust="host_installer")
+            or event["details"].get("layout_plan_digest") != plan["plan_digest"] or counts != receipt["counts"]
+            or any(row["commit"] != receipt["candidate_commit"] for row in event["files"])):
+        raise _conflict("Runtime event attribution, counts or linkage changed")
 
 
 def _result(plan, git_journal, candidate_digest, receipt, worked):
-    return {'phase': 'runtime_published', 'plan_digest': plan['plan_digest'], 'commit': git_journal['commit'],
-            'candidate_binding_sha256': candidate_digest, 'state_receipt': receipt,
-            'original_binding_active': True, 'runtime_binding_activated': False, 'worked': worked}
+    return {"phase": "runtime_published", "plan_digest": plan["plan_digest"], "commit": git_journal["commit"],
+            "candidate_binding_sha256": candidate_digest, "state_receipt": receipt, "original_binding_active": True,
+            "runtime_binding_activated": False, "worked": worked}
+
+
+def layer_context(paths, store):
+    """What the change feed needs of a layer that is not open."""
+    return LayerContext(root=paths.agentic_root, store=store, git_executable=None, runtimes={}, clock=None,
+                        attribution_source="host_installer")
+
+
+def _reconcile(paths, store, conn, plan, journal, evidence):
+    """Migrate the schema, record the layout as one external change linked to its commit, and give the receipt."""
+    _, path, intent, _, git_journal, candidate, _, authored = evidence
+    inputs = journal["inputs"]
+    if journal["phase"] != "prepared":
+        raise _conflict("Published private receipt has no database receipt")
+    if inspect_runtime(paths.agentic_runtime, paths.agentic_root, plan["binding"]["instance_id"]) != plan["state"]:
+        raise _conflict("Original runtime evidence changed")
+    meta = dict(map(tuple, conn.execute("SELECT key,value FROM meta")))
+    version = meta.get("schema_version")
+    if (version not in ("1", "2", "3") or version != plan["state"]["schema_version"] or meta.get("root_path") != str(paths.agentic_root)
+            or meta.get("instance_id") != candidate["instance_id"] or not meta.get("initialized_at") or unfinished_work(conn)):
+        raise _conflict("Runtime identity, schema or unfinished work changed")
+    _verify_layout(conn, version)
+    if version != "3":
+        store._migrate_to_current(conn, str(paths.agentic_root), inputs["timestamp"])
+    changes = Changes(layer_context(paths, store))
+    known = {row[0] for row in conn.execute("SELECT path FROM inventory") if git._authored_path(row[0])}
+    scan = changes._scan_connection(conn, normalize_attribution(intent["attribution"], trust="host_installer"), paths={*authored, *known},
+                                    change_id=inputs["change_id"], created_at=inputs["timestamp"],
+                                    details={"layout_plan_digest": plan["plan_digest"]})
+    if scan["skipped"]:
+        raise _conflict("Unsafe authored content during scan")
+    event = scan["change"] or {"change_id": None, "sequence": None, "files": []}
+    committed = {row["path"]: row["after_sha256"] for row in event["files"]}
+    if scan["change"] and changes._link_commit_connection(conn, git_journal["commit"], committed, change_id=event["change_id"]) != len(committed):
+        raise _conflict("Runtime event linkage incomplete")
+    inventory = _inventory(conn, authored, "Runtime inventory differs from verified authored tree")
+    receipt = sealed({
+        "format_version": 1, "input_sha256": digest(inputs), "schema_from": version, "schema_to": "3",
+        "candidate_commit": git_journal["commit"], "change_id": event["change_id"], "sequence": event["sequence"],
+        "counts": {key: scan[key] for key in ("created", "modified", "deleted")}, "inventory_sha256": digest(inventory),
+        "logical_sha256": _digest_database(conn, _key(plan))}, "receipt_sha256")
+    if _evidence(paths, plan, intent["attribution"], binding=True)[2:] != evidence[2:] or _read(path) != journal:
+        raise _conflict("Layout evidence changed during runtime transaction")
+    conn.execute("INSERT INTO meta(key,value) VALUES (?,?)", (_key(plan), canonical(receipt).decode("utf-8")))
+    return receipt
 
 
 def apply(paths, plan, *, attribution):
+    """Bring the runtime database to the published layout in one transaction, or confirm the receipt it already has."""
     store = Store(paths.agentic_runtime)
     with store.lock(exclusive=True, timeout=10):
-        _, path, intent, relocation, git_journal, candidate, candidate_digest, authored = _evidence(paths, plan, attribution, binding=True)
-        ctx = LayerContext(root=paths.agentic_root, store=store, git_executable=None, runtimes={}, clock=None, attribution_source='host_installer')
-        changes = Changes(ctx)
+        evidence = _evidence(paths, plan, attribution, binding=True)
+        _, path, intent, relocation, git_journal, _, sha, authored = evidence
         if os.path.lexists(path):
             journal = _read(path)
-            _validate_private(journal, plan, attribution, intent, relocation, git_journal, candidate_digest)
+            _validate_private(journal, plan, attribution, intent, relocation, git_journal, sha)
         else:
-            inputs = _fixed(plan, attribution, intent, relocation, git_journal, candidate_digest, ctx.now(), new_id('chg'))
-            journal = {'schema_version': 1, 'phase': 'prepared', 'inputs': inputs, 'result': None}
+            now = layer_context(paths, store).now()
+            journal = {"schema_version": 1, "phase": "prepared", "result": None,
+                       "inputs": _fixed(plan, attribution, intent, relocation, git_journal, sha, now, new_id("chg"))}
             _write(path, journal)
-        key = 'layout_upgrade:' + plan['plan_digest']
         with store.transaction() as conn:
-            receipt = _receipt(conn, key, journal['inputs'], plan, git_journal)
+            receipt = _receipt(conn, journal["inputs"], plan, git_journal)
             if receipt is None:
-                if journal['phase'] != 'prepared':
-                    raise _conflict('Published private receipt has no database receipt')
-                if inspect_runtime(paths.agentic_runtime, paths.agentic_root, plan['binding']['instance_id']) != plan['state']:
-                    raise _conflict('Original runtime evidence changed')
-                meta = {r['key']: r['value'] for r in conn.execute('SELECT key,value FROM meta')}
-                version = meta.get('schema_version')
-                if (version not in ('1', '2', '3') or version != plan['state']['schema_version']
-                        or meta.get('root_path') != str(paths.agentic_root) or meta.get('instance_id') != candidate['instance_id']
-                        or not meta.get('initialized_at') or unfinished_work(conn)):
-                    raise _conflict('Runtime identity, schema or unfinished work changed')
-                _verify_layout(conn, version)
-                if version in ('1', '2'):
-                    store._migrate_to_current(conn, str(paths.agentic_root), journal['inputs']['timestamp'])
-                scanned_paths = set(authored) | {r['path'] for r in conn.execute('SELECT path FROM inventory')
-                                               if r['path'].split('/', 1)[0] in files._AREAS}
-                scan = changes._scan_connection(conn, normalize_attribution(attribution, trust='host_installer'),
-                        paths=scanned_paths, change_id=journal['inputs']['change_id'], created_at=journal['inputs']['timestamp'],
-                        details={'layout_plan_digest': plan['plan_digest']})
-                if scan['skipped']:
-                    raise _conflict('Unsafe authored content during scan')
-                event = scan['change']
-                if event:
-                    committed = {f['path']: f['after_sha256'] for f in event['files']}
-                    if changes._link_commit_connection(conn, git_journal['commit'], committed, change_id=event['change_id']) != len(committed):
-                        raise _conflict('Runtime event linkage incomplete')
-                inventory = [tuple(row) for row in conn.execute('SELECT path,sha256,size FROM inventory ORDER BY path')]
-                expected = sorted((p, digest(body), len(body)) for p, (body, _) in authored.items())
-                if [row for row in inventory if row[0].split('/', 1)[0] in files._AREAS] != expected:
-                    raise _conflict('Runtime inventory differs from verified authored tree')
-                receipt = {'format_version': 1, 'input_sha256': digest(journal['inputs']), 'schema_from': version,
-                           'schema_to': '3', 'candidate_commit': git_journal['commit'],
-                           'change_id': event['change_id'] if event else None, 'sequence': event['sequence'] if event else None,
-                           'counts': {k: scan[k] for k in ('created', 'modified', 'deleted')},
-                           'inventory_sha256': digest(inventory), 'logical_sha256': _digest_database(conn, key)}
-                receipt['receipt_sha256'] = digest(receipt)
-                fresh = _evidence(paths, plan, attribution, binding=True)
-                if (fresh[2:7] != (intent, relocation, git_journal, candidate, candidate_digest)
-                        or fresh[7] != authored or _read(path) != journal):
-                    raise _conflict('Layout evidence changed during runtime transaction')
-                conn.execute('INSERT INTO meta(key,value) VALUES (?,?)', (key, canonical(receipt).decode('utf-8')))
+                receipt = _reconcile(paths, store, conn, plan, journal, evidence)
             else:
-                _verify_database(conn, key, receipt, plan, authored, journal['inputs'])
-                if journal['result'] is not None and journal['result'] != receipt:
-                    raise _conflict('Private and database receipts differ')
-        worked = journal['phase'] != 'runtime_published'
+                _verify_database(conn, receipt, plan, authored, journal["inputs"])
+                if journal["result"] not in (None, receipt):
+                    raise _conflict("Private and database receipts differ")
+        worked = journal["phase"] != "runtime_published"
         if worked:
             if _read(path) != journal:
-                raise _conflict('Runtime preparation journal changed')
-            journal.update(phase='runtime_published', result=receipt)
+                raise _conflict("Runtime preparation journal changed")
+            journal.update(phase="runtime_published", result=receipt)
             _write(path, journal)
-        return _result(plan, git_journal, candidate_digest, receipt, worked)
+        return _result(plan, git_journal, sha, receipt, worked)
 
 
-def read_receipt(paths, plan):
-    store = Store(paths.agentic_runtime)
-    with store.lock(exclusive=False, timeout=10):
-        directory = history_directory(paths)
-        intents = [item for item in retained_intents(paths) if item['plan'] == plan]
-        if len(intents) != 1:
-            raise _conflict('Matching intent required')
-        attr = intents[0]['attribution']
-        _, path, intent, relocation, gj, _, candidate_digest, _ = _evidence(paths, plan, attr, binding=False, current=False, retained=True)
-        journal = _read(path)
-        return _read_verified_receipt(store, plan, attr, intent, relocation, gj, candidate_digest, journal)
+def _open_chain(path):
+    """The open folder and the ``(device, inode)`` of each folder on the way from the anchor."""
+    folder, passed = private_files.open_folder(path.anchor, follow_link=True), []
+    try:
+        for part in path.parts[1:]:
+            child = private_files.open_child_folder(folder, part)
+            folder.close()
+            folder = child
+            info = private_files.stat_folder(folder)
+            passed.append((info.st_dev, info.st_ino))
+        return folder, passed
+    except BaseException:
+        folder.close()
+        raise
 
 
 @contextmanager
 def _offline_reader(store):
-    """Inspect a quiescent runtime without SQLite creating or consuming sidecars."""
-    path = Path(store.state_dir)
-    if not path.is_absolute() or '..' in path.parts:
-        raise _conflict('Unsafe offline runtime path')
-    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').)
-    directory = private_files.open_folder(path.anchor, follow_link=True)
-    db = None
-    conn = None
-    parents = []
-    def identity(info):
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    def state(name):
-        try:
-            info = private_files.stat_entry(directory, name)
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISREG(info.st_mode):
-            raise _conflict('Unsafe offline runtime database or sidecar')
-        return identity(info)
-    try:
-        for component in path.parts[1:]:
-            child = private_files.open_child_folder(directory, component)
-            previous, directory = directory, child
-            previous.close()
-            info = private_files.stat_folder(directory)
-            parents.append((component, info.st_dev, info.st_ino))
-        before = {name: state(name) for name in ('state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm')}
-        if before['state.sqlite3'] is None or before['state.sqlite3'][3] > 1024 * 1024 * 1024:
-            raise _conflict('Missing or oversized offline runtime database')
-        if before['state.sqlite3-wal'] is not None and before['state.sqlite3-wal'][3]:
-            raise _conflict('Nonempty runtime WAL requires offline checkpoint before preparation')
-        db = private_files.open_read(directory, 'state.sqlite3', nonblock=True)
-        if identity(os.fstat(db)) != before['state.sqlite3']:
-            raise _conflict('Offline runtime database changed before inspection')
-        conn = sqlite3.connect(immutable_database_uri(db), uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
-        try:
-            yield conn
-        finally:
-            if identity(os.fstat(db)) != before['state.sqlite3'] or any(state(name) != value for name, value in before.items()):
-                raise _conflict('Offline runtime database or sidecar changed during inspection')
-            # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
-            check = private_files.open_folder(path.anchor, follow_link=True)
+    """A connection to the stopped runtime's database that makes no sidecar file and refuses any change meanwhile."""
+    path, name = Path(store.state_dir), "state.sqlite3"
+    if not path.is_absolute() or ".." in path.parts:
+        raise _conflict("Unsafe offline runtime path")
+    folder = database = connection = None
+
+    def states():
+        found = []
+        for entry in (name, name + "-wal", name + "-shm"):
             try:
-                for component, device, inode in parents:
-                    child = private_files.open_child_folder(check, component)
-                    previous, check = check, child
-                    previous.close()
-                    info = private_files.stat_folder(check)
-                    if (info.st_dev, info.st_ino) != (device, inode):
-                        raise _conflict('Offline runtime path changed during inspection')
-            finally:
-                check.close()
+                info = private_files.stat_entry(folder, entry)
+            except FileNotFoundError:
+                found.append(None)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise _conflict("Unsafe offline runtime database or sidecar")
+            found.append((stamp(info), info.st_size))
+        return found
+
+    try:
+        folder, passed = _open_chain(path)
+        before = states()
+        if before[0] is None or before[0][1] > 1024 * 1024 * 1024:
+            raise _conflict("Missing or oversized offline runtime database")
+        if before[1] is not None and before[1][1]:
+            raise _conflict("Nonempty runtime WAL requires offline checkpoint before preparation")
+        database = private_files.open_read(folder, name, nonblock=True)
+        if stamp(os.fstat(database)) != before[0][0]:
+            raise _conflict("Offline runtime database changed before inspection")
+        connection = sqlite3.connect(immutable_database_uri(database), uri=True)
+        connection.row_factory = sqlite3.Row
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
+        try:
+            yield connection
+        finally:
+            if stamp(os.fstat(database)) != before[0][0] or states() != before:
+                raise _conflict("Offline runtime database or sidecar changed during inspection")
+            again, repeated = _open_chain(path)
+            again.close()
+            if repeated != passed:
+                raise _conflict("Offline runtime path changed during inspection")
     except (OSError, sqlite3.Error) as exc:
-        raise _conflict('Cannot safely inspect offline runtime: ' + str(exc)) from exc
+        raise _conflict(f"Cannot safely inspect offline runtime: {exc}") from exc
     finally:
-        if conn is not None:
-            conn.close()
-        if db is not None:
-            os.close(db)
-        directory.close()
+        if connection is not None:
+            connection.close()
+        if database is not None:
+            os.close(database)
+        if folder is not None:
+            folder.close()
+
+
+def _published_receipt(conn, journal, plan, git_journal):
+    receipt = _receipt(conn, journal["inputs"], plan, git_journal)
+    if receipt is None or journal["phase"] != "runtime_published" or journal["result"] != receipt:
+        raise _conflict("Published runtime receipt required")
+    return receipt
 
 
 def _read_verified_receipt(store, plan, attr, intent, relocation, gj, candidate_digest, journal, *, offline_read_only=False):
     _validate_private(journal, plan, attr, intent, relocation, gj, candidate_digest)
     with (_offline_reader(store) if offline_read_only else store.reader()) as conn:
-        conn.execute('BEGIN')
-        meta = {row['key']: row['value'] for row in conn.execute('SELECT key,value FROM meta')}
-        if (meta.get('schema_version') != '3' or meta.get('root_path') != plan['binding']['root']
-                or meta.get('instance_id') != plan['binding']['instance_id']):
-            raise _conflict('Runtime identity changed')
-        _verify_layout(conn, '3')
-        receipt = _receipt(conn, 'layout_upgrade:' + plan['plan_digest'], journal['inputs'], plan, gj)
-        if receipt is None or journal['phase'] != 'runtime_published' or journal['result'] != receipt:
-            raise _conflict('Published runtime receipt required')
-    return receipt
+        conn.execute("BEGIN")
+        _check_identity(conn, plan)
+        return _published_receipt(conn, journal, plan, gj)
 
 
 def verify_published(paths, plan, *, attribution):
+    """Prove without a write that the database still is what ``apply`` left."""
     store = Store(paths.agentic_runtime)
     with store.lock(exclusive=False, timeout=10):
-        _, path, intent, relocation, gj, _, candidate_digest, authored = _evidence(paths, plan, attribution, binding=False)
+        _, path, intent, relocation, git_journal, _, sha, authored = _evidence(paths, plan, attribution, binding=False)
         journal = _read(path)
-        _validate_private(journal, plan, attribution, intent, relocation, gj, candidate_digest)
-        key = 'layout_upgrade:' + plan['plan_digest']
+        _validate_private(journal, plan, attribution, intent, relocation, git_journal, sha)
         with store.reader() as conn:
-            conn.execute('BEGIN')
-            receipt = _receipt(conn, key, journal['inputs'], plan, gj)
-            if receipt is None or journal['phase'] != 'runtime_published' or journal['result'] != receipt:
-                raise _conflict('Published runtime receipt required')
-            _verify_database(conn, key, receipt, plan, authored, journal['inputs'])
-        result = _result(plan, gj, candidate_digest, receipt, False)
-        result.pop('original_binding_active')
-        return result
+            conn.execute("BEGIN")
+            receipt = _published_receipt(conn, journal, plan, git_journal)
+            _verify_database(conn, receipt, plan, authored, journal["inputs"])
+        return without(_result(plan, git_journal, sha, receipt, False), "original_binding_active")

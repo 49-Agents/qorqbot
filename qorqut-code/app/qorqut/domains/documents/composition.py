@@ -1,29 +1,13 @@
-"""The thin host aggregate of the document domain: construction and registration of its owners, nothing else.
-
-Every document operation has exactly one owner and is registered by it:
-
-* ``qorqut_operations.documents.operations.DocumentSources`` (Operations): the source reads and the source authoring
-  operations (``notes_*``, ``content_*``, ``context_people_*``, ``context_topics_*``, ``context_notes_*``,
-  ``context_document_update``, ``context_maps_get`` and the scoped ``context_list``/``context_get``/``context_search``);
-* ``qorqut_operations.documents.journal.JournalOperations`` (Operations): ``journal_entries_list``, ``journal_entry_get``;
-* ``qorqut_context.integration.filing.operations.FilingOperations`` (Context): ``context_upload``, ``notes_upload``,
-  ``journal_upload_to_filer``, ``context_retry``, ``context_retract``, ``context_filing_receipt``;
-* ``shared_instructions.SharedInstructions`` (host, permanent): ``shared_instructions_update``;
-* ``project_config.ProjectConfigOperations`` (the host's binding of ``qorqut_operations.projects.settings_operations``, which owns the
-  generic Project settings operations; the host supplies only its guards through ``HostSettings``): ``project_config_*``.
-
-The aggregate holds no behavior of its own. The attributes other host code reads (``store``, ``library``, ``filing``, ``clock``)
-and the few filing projections they share are plain, explicit delegations; there is no attribute forwarding. The published
-Context reader is a host service built after the documents; ``register`` takes it explicitly, so a composition that forgot it
-fails here instead of silently skipping a check."""
-
 from __future__ import annotations
 
-from qorqut_operations.application.plans import utc_clock
+from qorqut_operations.application.plans import UUID, utc_clock
+from qorqut_operations.contracts import DomainError
 from qorqut_operations.documents.journal import JournalOperations
 from qorqut_operations.documents.library import SourceLibrary
 from qorqut_operations.documents.operations import DocumentSources
+from qorqut_operations.documents.serialization import BODY, HASH
 from qorqut_operations.documents.store import DocumentStore
+from qorqut_operations.projects.settings_operations import ProjectConfigOperations
 
 from qorqut_context.integration.filing.filing import ContextFiling
 from qorqut_context.integration.filing.operations import FilingOperations
@@ -31,44 +15,68 @@ from qorqut_context.integration.filing.publication import ContextPublication
 
 from qorqut.composition.locations import document_root
 from qorqut.management.identity import configured_ordubashy
-from .project_config import ProjectConfigOperations
-from .shared_instructions import SharedInstructions
+from .project_config import HostSettings
+
+SHARED = "shared_instructions_update"
+
+
+class SharedInstructions:
+    """The one Global instruction document, written through the source service."""
+
+    def __init__(self, sources):
+        self.sources = sources
+
+    def register(self, registry):
+        registry.register(DocumentSources.mutation_descriptor(
+            SHARED, {"document_id": UUID, "body": BODY, "expected_content_hash": HASH}, ("document_id", "body"),
+            prepare=self.prepare, apply=self.sources.apply, validate_targets=self.sources.validate_targets,
+            scope_kinds={"global"}, resolve_namespace=None, global_capability="manage_shared_instructions",
+            exposure={"mcp", "dashboard", "worker"}))
+
+    def prepare(self, ctx, args, options, uow):
+        sources = self.sources
+        builder = sources.builder(SHARED, ctx, args, namespace="global")
+        document = sources.store.get(ctx, args["document_id"], uow, write=True,
+                                     kinds={"context", "shared_instruction", "shared_instructions"})
+        sources.note_target(ctx, args, document)
+        if (document["project_id"], document["owning_agent_id"]) != (None, None):
+            raise DomainError("forbidden", "Shared instructions must be a registered global document")
+        sources.edit_document(builder, uow, document, args, options, namespace=builder.namespace)
+        return sources.finalize(builder, uow, SHARED, args)
 
 
 class DocumentOperations:
+    """The document domain of the host: builds and registers its services and passes on what other host code reads of them."""
+
     def __init__(self, database, paths, *, clock=utc_clock, job_programs=None, filing=None):
+        """Without ``filing`` (the Context queue's ``FilingPorts``) the filing operations are unavailable."""
+        def root(project, path):
+            return document_root(paths, project, path)
+
+        def coordinator(uow):
+            return configured_ordubashy(uow)
+
         self.clock, self.programs = clock, job_programs
-        self.store = DocumentStore(database, operations_root=paths.operations,
-                                   document_root=lambda project, path: document_root(paths, project, path))
-        # Context filing (uploads, notes, journals, accepted learnings and instructions) is an explicit typed dependency:
-        # ``filing`` is the ``FilingPorts`` of the composed Context queue. Without it filing operations are unavailable.
-        self.filing = None if filing is None else ContextFiling(self.store, job_programs, filing)
+        self.store = DocumentStore(database, operations_root=paths.operations, document_root=root)
+        self.filing = filing if filing is None else ContextFiling(self.store, job_programs, filing)
         self.publication = ContextPublication(self.filing)
-        # The scoped library presents a raw upload with the same current-source filing the unscoped reads attach.
         self.library = SourceLibrary(self.store, present=self.publication.present_item)
         self.sources = DocumentSources(self.store, self.library, clock=clock, present=self.publication.present_view)
-        self.filing_operations = FilingOperations(self.sources, self.filing,
-            global_upload_agent=lambda uow: configured_ordubashy(uow))
-        self.project_config = ProjectConfigOperations(paths, clock=clock)
-        self.journal = JournalOperations(self.store, lambda uow: configured_ordubashy(uow), sources=self.sources)
+        self.filing_operations = FilingOperations(self.sources, self.filing, global_upload_agent=coordinator)
+        self.project_config = ProjectConfigOperations(host=HostSettings(), clock=clock)
+        self.journal = JournalOperations(self.store, coordinator, sources=self.sources)
         self.shared_instructions = self.shared_context = None
 
     def register(self, registry, application, *, shared_context):
         if shared_context is None:
             raise TypeError("The document domain needs the host's published Context reader to register")
-        self.shared_context = shared_context
-        self.shared_instructions = SharedInstructions(self.sources)
+        self.shared_context, self.shared_instructions = shared_context, SharedInstructions(self.sources)
         self.sources.register(registry, application)
-        self.filing_operations.register(registry)
-        self.shared_instructions.register(registry)
-        self.project_config.register(registry)
-        self.journal.register(registry)
+        for service in (self.filing_operations, self.shared_instructions, self.project_config, self.journal):
+            service.register(registry)
         return self
 
-    # Explicit delegations other host code reads.
-
     def validate_targets(self, ctx, plan, uow):
-        """The registered-document checks a host workflow that changes documents (accepted learnings) runs on its own plan."""
         return self.sources.validate_targets(ctx, plan, uow)
 
     def require_filing(self):

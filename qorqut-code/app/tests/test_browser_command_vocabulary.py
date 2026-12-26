@@ -287,22 +287,40 @@ class EvalTest(VocabularyCase):
 
 
 class ReadTest(VocabularyCase):
-    def completed(self, url="http://x/", title="Title", content="text", code=0, extra=None):
+    def completed(self, url="http://x/", title="Title", text="Some text.", code=0, extra=None, blocks=None):
+        """A read batch's answer: the address, the title and the blocks of text the page shows."""
+        if blocks is None:
+            blocks = [] if not text else [{"t": text}]
+        results = [{"command": ["get", "url"], "success": True, "error": None, "result": {"url": url}},
+                   {"command": ["get", "title"], "success": True, "error": None, "result": {"title": title}},
+                   {"command": ["eval"], "success": True, "error": None, "result": {"result": {"blocks": blocks}}}]
+        return subprocess.CompletedProcess(["tool"], code, json.dumps(results[:3] if extra is None else extra), "")
+
+    def completed_all(self, url="http://x/", title="Title", content="text", code=0, extra=None):
+        """A read --all batch's answer, where the tool's own read gives the whole text."""
         results = [{"command": ["get", "url"], "success": True, "error": None, "result": {"url": url}},
                    {"command": ["get", "title"], "success": True, "error": None, "result": {"title": title}},
                    {"command": ["read"], "success": True, "error": None, "result": {"content": content}}]
         return subprocess.CompletedProcess(["tool"], code, json.dumps(results[:3] if extra is None else extra), "")
 
-    def test_read_is_one_batch_of_the_address_the_title_and_the_text(self):
+    def test_read_is_one_batch_of_the_address_the_title_and_the_text_the_page_shows(self):
         self.assertEqual(translated(["read"]), ["batch", "--json", "--bail"])
         self.assertEqual(json.loads(agent_browser.standard_input(["read"])),
-                         [["get", "url"], ["get", "title"], ["read"]])
+                         [["get", "url"], ["get", "title"], ["eval", agent_browser.VISIBLE_TEXT]])
 
-    def test_filter_and_outline_pass_through_and_the_filter_travels_as_json(self):
-        self.assertEqual(json.loads(agent_browser.standard_input(["read", "--filter", "two words", "--outline"])),
+    def test_read_all_asks_the_tool_for_the_whole_text(self):
+        self.assertEqual(json.loads(agent_browser.standard_input(["read", "--all"])),
+                         [["get", "url"], ["get", "title"], ["read"]])
+        self.assertEqual(json.loads(agent_browser.standard_input(["read", "--all", "--filter", "two words", "--outline"])),
                          [["get", "url"], ["get", "title"], ["read", "--filter", "two words", "--outline"]])
-        self.assertEqual(json.loads(agent_browser.standard_input(["read", "--filter=a=b"]))[2], ["read", "--filter", "a=b"])
-        self.assertEqual(translated(["read", "--outline", "--filter", "x", "--budget=2000"]), ["batch", "--json", "--bail"])
+        self.assertEqual(json.loads(agent_browser.standard_input(["read", "--all", "--filter=a=b"]))[2],
+                         ["read", "--filter", "a=b"])
+        self.assertEqual(translated(["read", "--all", "--outline", "--filter", "x", "--budget=2000"]),
+                         ["batch", "--json", "--bail"])
+
+    def test_filter_and_outline_never_reach_the_tool_without_all(self):
+        for args in (["read", "--filter", "two words", "--outline"], ["read", "--outline"], ["read", "--filter=x"]):
+            self.assertEqual(json.loads(agent_browser.standard_input(args))[2], ["eval", agent_browser.VISIBLE_TEXT])
 
     def test_other_commands_send_nothing_on_standard_input(self):
         self.assertIsNone(agent_browser.standard_input(["get", "url"]))
@@ -324,6 +342,7 @@ class ReadTest(VocabularyCase):
         self.assertRefused(["read", "--filter", "--other"], "does not begin with '-'")
         self.assertRefused(["read", "--filter=--cdp=http://elsewhere"], "does not begin with '-'")
         self.assertRefused(["read", "--outline=yes"], "--outline takes no value")
+        self.assertRefused(["read", "--all=yes"], "--all takes no value")
 
     def test_budget_bounds(self):
         for value in ("1000", "4000", "24000"):
@@ -335,34 +354,64 @@ class ReadTest(VocabularyCase):
         self.assertRefused(["read", "--budget=999"], "from 1000 to 24000")
 
     def test_reply_holds_address_title_and_text(self):
-        result = agent_browser.reply(["read"], self.completed("http://x/page", "A title", "# Heading\n\nSome text."))
+        result = agent_browser.reply(["read"], self.completed("http://x/page", "A title", text="Some text."))
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "Address: http://x/page\nTitle: A title\n\n# Heading\n\nSome text.\n")
+        self.assertEqual(result.stdout, "Address: http://x/page\nTitle: A title\n\nSome text.\n")
+
+    def test_reply_shows_headings_and_list_items_as_the_tool_does(self):
+        blocks = [{"h": 1, "t": "Top"}, {"t": "Intro."}, {"h": 2, "t": "Part"}, {"l": 1, "t": "One"}, {"l": 1, "t": "Two"}]
+        reply = agent_browser.reply(["read"], self.completed(blocks=blocks)).stdout
+        self.assertEqual(reply, "Address: http://x/\nTitle: Title\n\n# Top\n\nIntro.\n\n## Part\n\n- One\n\n- Two\n")
+
+    def test_read_all_returns_the_tool_read_as_before(self):
+        reply = agent_browser.reply(["read", "--all"], self.completed_all(content="# Heading\n\nSome text.")).stdout
+        self.assertEqual(reply, "Address: http://x/\nTitle: Title\n\n# Heading\n\nSome text.\n")
+
+    def test_filter_keeps_the_sections_that_hold_the_text(self):
+        blocks = [{"t": "Preamble with Password in it."}, {"h": 2, "t": "Alpha"}, {"t": "Password here."},
+                  {"h": 2, "t": "Beta"}, {"t": "Nothing relevant."}]
+        self.assertEqual(agent_browser.reply(["read", "--filter", "PASSWORD"], self.completed(blocks=blocks)).stdout,
+                         "Address: http://x/\nTitle: Title\n\nPreamble with Password in it.\n\n## Alpha\n\nPassword here.\n")
+        self.assertIn("No matching page sections",
+                      agent_browser.reply(["read", "--filter", "zz"], self.completed(blocks=blocks)).stdout)
+
+    def test_outline_lists_the_headings_the_page_shows(self):
+        blocks = [{"h": 1, "t": "Top"}, {"t": "Intro."}, {"h": 2, "t": "Part"}, {"h": 3, "t": "Detail"}]
+        self.assertEqual(agent_browser.reply(["read", "--outline"],
+                                             self.completed(url="http://x/page", blocks=blocks)).stdout,
+                         "Address: http://x/page\nTitle: Title\n\n# Outline\n\nSource: http://x/page\n\n"
+                         "- Top\n  - Part\n    - Detail\n")
+        self.assertIn("No headings found", agent_browser.reply(["read", "--outline"], self.completed(blocks=[{"t": "x"}])).stdout)
+        self.assertIn("No matching headings",
+                      agent_browser.reply(["read", "--outline", "--filter", "zz"], self.completed(blocks=blocks)).stdout)
 
     def test_reply_stays_inside_the_budget_and_says_how_to_get_more(self):
         text = "\n\n".join(f"Paragraph {number} with some words in it." for number in range(2000))
         for args, budget in ((["read"], 4000), (["read", "--budget=1000"], 1000), (["read", "--budget=24000"], 24000)):
-            reply = agent_browser.reply(args, self.completed(content=text)).stdout
+            reply = agent_browser.reply(args, self.completed(text=text)).stdout
             self.assertLessEqual(len(reply), budget, args)
             self.assertGreater(len(reply), budget * 0.7, args)
             self.assertTrue(reply.startswith("Address: http://x/\nTitle: Title\n\n"), args)
             self.assertIn(f"of {len(text)} characters", reply)
             self.assertIn("--filter <text> or --outline", reply)
             self.assertIn("--budget=<characters> up to 24000", reply)
+            self.assertIn("read --all includes the text a page hides", reply)
 
     def test_a_page_that_fits_is_not_cut(self):
         text = "x" * 3900
-        reply = agent_browser.reply(["read"], self.completed(content=text)).stdout
+        reply = agent_browser.reply(["read"], self.completed(text=text)).stdout
         self.assertNotIn("Cut after", reply)
         self.assertIn(text, reply)
 
     def test_a_long_address_and_title_do_not_use_up_the_budget(self):
-        reply = agent_browser.reply(["read", "--budget=1000"], self.completed("http://x/" + "a" * 5000, "t" * 5000, "w " * 3000)).stdout
+        reply = agent_browser.reply(["read", "--budget=1000"],
+                                    self.completed("http://x/" + "a" * 5000, "t" * 5000, text="w " * 3000)).stdout
         self.assertLessEqual(len(reply), 1000)
         self.assertIn("...", reply)
 
     def test_an_empty_page_says_so(self):
-        self.assertIn("(no readable text on this page)", agent_browser.reply(["read"], self.completed(content="  \n")).stdout)
+        self.assertIn("(no readable text on this page)",
+                      agent_browser.reply(["read"], self.completed(blocks=[])).stdout)
 
     def test_a_failure_is_the_error_and_keeps_the_exit_code(self):
         failed = [{"command": ["get", "url"], "success": False, "error": "No page is open.", "result": None}]
@@ -377,10 +426,40 @@ class ReadTest(VocabularyCase):
         self.assertEqual((result.returncode, result.stderr), (3, "daemon died\n"))
         result = agent_browser.reply(["read"], self.completed(extra=[{"success": True, "result": {}}]))
         self.assertEqual(result.returncode, 1)
+        result = agent_browser.reply(["read"], subprocess.CompletedProcess(
+            ["tool"], 0, json.dumps([{"success": True, "result": {"url": "u"}}, {"success": True, "result": {"title": "t"}},
+                                     {"success": True, "result": {"result": {"nothing": []}}}]), ""))
+        self.assertEqual(result.returncode, 1)
 
     def test_other_commands_are_returned_as_they_are(self):
         completed = subprocess.CompletedProcess(["tool"], 0, "out", "err")
         self.assertIs(agent_browser.reply(["get", "url"], completed), completed)
+
+
+class ResizeTest(VocabularyCase):
+    def test_a_resize_inside_the_screen_is_kept(self):
+        self.assertEqual(translated(["resize", "800", "600"]), ["set", "viewport", "800", "600"])
+        self.assertEqual(translated(["resize", "1440", "900"]), ["set", "viewport", "1440", "900"])
+
+    def test_a_resize_past_the_screen_is_clamped_so_the_window_fits(self):
+        self.assertEqual(translated(["resize", "1600", "1487"]), ["set", "viewport", "1600", "960"])
+        self.assertEqual(translated(["resize", "2400", "1600"]), ["set", "viewport", "1920", "960"])
+        self.assertEqual(translated(["resize", "1920", "1080"]), ["set", "viewport", "1920", "960"])
+
+    def test_a_scale_is_passed_on(self):
+        self.assertEqual(translated(["resize", "800", "600", "2"]), ["set", "viewport", "800", "600", "2"])
+
+    def test_resize_takes_two_whole_numbers(self):
+        for args in (["resize"], ["resize", "1440"], ["resize", "1440", "900", "2", "4"], ["resize", "a", "b"]):
+            self.assertRefused(args, "resize takes <width> <height>")
+
+    def test_the_reply_says_the_window_was_made_smaller(self):
+        result = agent_browser.reply(["resize", "1600", "1487"], subprocess.CompletedProcess(["tool"], 0, "done\n", ""))
+        self.assertEqual(result.stdout, "done\nWindow 1600x960 (asked 1600x1487): kept inside the 1920x1080 screen.\n")
+        kept = subprocess.CompletedProcess(["tool"], 0, "done\n", "")
+        self.assertIs(agent_browser.reply(["resize", "1440", "900"], kept), kept)
+        failed = subprocess.CompletedProcess(["tool"], 1, "", "no page\n")
+        self.assertIs(agent_browser.reply(["resize", "1600", "1487"], failed), failed)
 
 
 class RunTest(unittest.TestCase):
@@ -397,12 +476,21 @@ class RunTest(unittest.TestCase):
 
     def test_read_runs_one_batch_and_answers_with_the_page(self):
         answer = json.dumps([{"success": True, "result": {"url": "http://x/"}}, {"success": True, "result": {"title": "T"}},
-                             {"success": True, "result": {"content": "Body"}}])
+                             {"success": True, "result": {"result": {"blocks": [{"h": 1, "t": "Body"}]}}}])
         (code, stdout, stderr), call = self.run_command(["read", "--filter", "body"], answer)
-        self.assertEqual((code, stdout, stderr), (0, "Address: http://x/\nTitle: T\n\nBody\n", ""))
+        self.assertEqual((code, stdout, stderr), (0, "Address: http://x/\nTitle: T\n\n# Body\n", ""))
         self.assertEqual(call.args[0][-3:], ["batch", "--json", "--bail"])
-        self.assertEqual(json.loads(call.kwargs["input"]), [["get", "url"], ["get", "title"], ["read", "--filter", "body"]])
+        self.assertEqual(json.loads(call.kwargs["input"]),
+                         [["get", "url"], ["get", "title"], ["eval", agent_browser.VISIBLE_TEXT]])
         self.assertLessEqual(call.kwargs["timeout"], 45)
+
+    def test_read_all_runs_the_tools_own_read_with_its_options(self):
+        answer = json.dumps([{"success": True, "result": {"url": "http://x/"}}, {"success": True, "result": {"title": "T"}},
+                             {"success": True, "result": {"content": "Body"}}])
+        (code, stdout, stderr), call = self.run_command(["read", "--all", "--filter", "body"], answer)
+        self.assertEqual((code, stdout, stderr), (0, "Address: http://x/\nTitle: T\n\nBody\n", ""))
+        self.assertEqual(json.loads(call.kwargs["input"]),
+                         [["get", "url"], ["get", "title"], ["read", "--filter", "body"]])
 
     def test_other_commands_run_as_before(self):
         (code, stdout, stderr), call = self.run_command(["open", "http://x/"], "done")
@@ -415,7 +503,7 @@ class RunTest(unittest.TestCase):
         command = call.args[0]
         self.assertEqual(command[1], "--config")
         self.assertEqual(command[3], "--session")
-        self.assertEqual(command[5:8], ["--cdp", "http://127.0.0.1:1", "tab"])
+        self.assertEqual(command[5:10], ["--idle-timeout", "30m", "--cdp", "http://127.0.0.1:1", "tab"])
 
     def test_a_refused_command_never_reaches_the_tool(self):
         for args in (["read", "https://example.com"], ["cookies"], ["get", "cdp-url"], ["wait", "99999"]):
@@ -439,7 +527,7 @@ class RunTest(unittest.TestCase):
 class ClosedAndUnknownCommandsTest(VocabularyCase):
     def test_commands_closed_on_purpose_say_so(self):
         for name in ("launch", "start", "stop", "quit", "exit", "kill", "restart", "install", "connect", "close",
-                     "cookies", "storage", "network", "set", "mouse", "clipboard", "download"):
+                     "cookies", "storage", "network", "set", "mouse", "clipboard"):
             message = self.assertRefused([name], f"'{name}' is closed on purpose")
             self.assertNotIn("is not a supported browser command", message)
 
@@ -468,8 +556,29 @@ class ClosedAndUnknownCommandsTest(VocabularyCase):
         self.assertIn("An empty command is not a supported browser command", str(raised.exception))
 
     def test_the_new_commands_are_listed(self):
-        for name in ("read", "wait", "get", "scroll", "focus"):
+        for name in ("read", "wait", "get", "scroll", "focus", "download"):
             self.assertIn(name, COMMANDS)
+
+
+class DownloadTest(VocabularyCase):
+    """``download`` is a command the server runs over the tab, so the validator takes its two forms and the tool is never
+    given it."""
+
+    def test_it_takes_no_argument_or_one_ref(self):
+        for command in (["download"], ["download", "e12"], ["download", "@e12"], ["download", "f1e3"]):
+            validate_arguments(command)
+
+    def test_the_tool_is_never_given_it(self):
+        for command in (["download"], ["download", "e12"]):
+            with self.assertRaises(ValueError) as refused:
+                agent_browser.translate(command, "http://cdp")
+            self.assertIn("run by the server", str(refused.exception))
+
+    def test_an_argument_that_is_no_ref_is_refused_before_anything_runs(self):
+        self.assertRefused(["download", "e12", "e13"], "download takes no argument, or one ref")
+        self.assertRefused(["download", "/tmp/report.pdf"], "snapshot or observe ref like e12 or f1e3")
+        self.assertRefused(["download", "report.pdf"], "snapshot or observe ref like e12 or f1e3")
+        self.assertRefused(["download", "--path", "/tmp/report.pdf"], "download does not take '--path'")
 
 
 class LifecycleOptionsTest(VocabularyCase):
@@ -564,8 +673,8 @@ class ValidationIsCompleteTest(VocabularyCase):
             command = agent_browser.command("tool", "session", "http://cdp", directory, ["read"])
             self.assertEqual([path.name for path in Path(directory).iterdir()], ["agent-browser.json"])
         self.assertEqual(command[0], "tool")
-        self.assertEqual(command[3:7], ["--session", "session", "--cdp", "http://cdp"])
-        self.assertEqual(command[7:], ["batch", "--json", "--bail"])
+        self.assertEqual(command[3:9], ["--session", "session", "--idle-timeout", "30m", "--cdp", "http://cdp"])
+        self.assertEqual(command[9:], ["batch", "--json", "--bail"])
 
     def test_existing_forms_still_translate_as_before(self):
         self.assertEqual(translated(["click", "e12"]), ["click", "@e12"])

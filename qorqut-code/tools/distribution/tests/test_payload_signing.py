@@ -240,6 +240,11 @@ class SignShippedPrograms(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'signed agent-browser does not start'):
             self.run_with(FakeCodesign(fail={'agent-browser'}))
 
+    def test_the_whatsapp_helper_is_in_the_source_copy_beside_the_extensions_code_not_in_the_environment(self):
+        self.assertEqual(native_build.WHATSAPP_HELPER,
+                         'src/qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/bin/whatsapp-personal')
+        self.assertFalse(Path(native_build.WHATSAPP_HELPER).is_relative_to('venv'))
+
     def test_the_whatsapp_helper_is_checked_as_signed_by_its_build_and_started(self):
         helper = put(self.runtime / native_build.WHATSAPP_HELPER, PROGRAM + MARK)
         fake = FakeCodesign()

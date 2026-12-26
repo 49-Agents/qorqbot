@@ -1,5 +1,25 @@
 # Routine tool compaction
 
+## Owner submissions
+
+`signoffs_submission_claim`, `signoffs_submission_resolve`, `signoffs_submission_track`,
+`signoffs_submission_handle` and `signoffs_submission_block` return short MCP receipts
+by default, including inside `operations_batch`. Claim keeps the owner's exact
+payload and any persisted clauses. Resolve returns the clause IDs, kinds and
+follow-up keys in order. Track keeps the follow-up binding and task identity.
+Handle returns the disposition links. Block keeps the blocker. Successful writes
+omit the frozen proposal. A failure keeps its full error.
+
+`signoffs_get` keeps the owner's answers, decision and revision bindings. The compact
+form marks explanations longer than 500 characters with `explanation_cut`.
+Request `response_detail="full"` for the complete explanation or the submission's
+original proposal. To retrieve a full write receipt, repeat the same call with
+the same idempotency key and `response_detail="full"`. In a batch, set this on
+the individual entry's arguments. Each entry retains its own authorization,
+transaction and error status.
+
+## Other decisions and task updates
+
 The MCP defaults now avoid sending reviewed Signoff proposals back after a
 decision. Successful
 `signoffs_reject`, `signoffs_input_cancel` and
@@ -28,9 +48,9 @@ required fields. Missing details, completion decisions and revision conflicts
 still need a read. Merely knowing an ID or title is not completion evidence.
 
 Startup inventory returns 16-character opaque continuation handles in the
-existing `next_cursor` field. Pass them unchanged as `inventory_after`, keeping
-`inventory_limit` fixed. The process-local cache stores positions, never response
-bodies; handles bind agent, current scopes and page size. Its fixed lifetime is
+existing `next_cursor` field. Pass them unchanged as `inventory_after`;
+`inventory_limit` may change between pages. The process-local cache stores positions, never response
+bodies; handles bind agent and current scopes. Its fixed lifetime is
 15 minutes, with at most 4,096 entries. Replay is supported without extending the
 lifetime. On `inventory_cursor_expired` after expiry, eviction or service restart,
 restart without the cursor. Legacy base64 cursors remain accepted. These are

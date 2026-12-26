@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.96.0
+version: 1.141.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md
@@ -10,8 +10,6 @@ skills:
   path: operations/imported-role-skills/native/skills/reminders/SKILL.md
 - id: owner-journal
   path: operations/imported-role-skills/native/skills/owner-journal/SKILL.md
-- id: operations-delegation
-  path: operations/imported-role-skills/native/skills/operations-delegation/SKILL.md
 - id: project-operations
   path: operations/imported-role-skills/native/skills/project-operations/SKILL.md
 - id: browser-control
@@ -40,6 +38,10 @@ skills:
   path: operations/imported-role-skills/native/skills/environment/SKILL.md
 - id: get-set-up
   path: operations/imported-role-skills/native/skills/get-set-up/SKILL.md
+- id: session-management
+  path: operations/imported-role-skills/native/skills/session-management/SKILL.md
+- id: recurring-work
+  path: operations/imported-role-skills/native/skills/recurring-work/SKILL.md
 default_tool_policy:
   actions_config_get: allow
   actions_get: allow
@@ -57,14 +59,6 @@ default_tool_policy:
   browser_turn: allow
   agent_browser_manage: allow
   request_user_input: allow
-  delegated_assignments_create: allow
-  delegated_assignment_get: allow
-  delegated_assignments_list: allow
-  delegated_assignments_control: allow
-  delegated_assignments_revise: allow
-  delegated_assignment_checkpoint: allow
-  delegated_assignment_events_claim: allow
-  delegated_assignment_event_settle: allow
   environment_set: allow
   environment_get: allow
   project_archive: signoff
@@ -116,7 +110,6 @@ default_tool_policy:
   data_uploads_get: allow
   data_uploads_upload: allow
   agent_config_get: allow
-  agents_create: allow
   agents_deactivate: allow
   agents_get: allow
   agents_icons_list: allow
@@ -156,9 +149,6 @@ default_tool_policy:
   context_queue_get: allow
   context_queue_retry: allow
   jobs_get: allow
-  learnings_extract: signoff
-  learnings_get: allow
-  learnings_list: allow
   notes_create: allow
   notes_delete: allow
   notes_get: allow
@@ -175,19 +165,9 @@ default_tool_policy:
   plugins_publish: signoff
   roles_get: allow
   roles_list: allow
+  preferences_list: allow
+  preference_set: signoff
   roles_publish: signoff
-  routines_costs: allow
-  routines_create: allow
-  routines_delete: allow
-  routines_get: allow
-  routines_list: allow
-  routines_pause: allow
-  routines_preview: allow
-  routines_resume: allow
-  routines_run: allow
-  routines_runs: allow
-  routines_stop: allow
-  routines_update: allow
   shared_instructions_update: signoff
   signoffs_get: allow
   signoffs_notes_list: allow
@@ -212,19 +192,6 @@ default_tool_policy:
   attention_get: allow
   attention_add: allow
   attention_remove: allow
-  attention_focus_set: allow
-  attention_focus_clear: allow
-  attention_workflow_update: allow
-  attention_workflow_context: allow
-  attention_workflow_sync: allow
-  owner_reminder: allow
-  reminders_create: allow
-  reminders_get: allow
-  reminders_list: allow
-  reminders_update: allow
-  reminders_snooze: allow
-  reminders_dismiss: allow
-  reminders_cancel: allow
   calendar_calendars_list: allow
   calendar_events_list: allow
   calendar_event_get: allow

@@ -72,7 +72,7 @@ writes retain same-origin checks.
   its generated configuration. Current service policy still gates every call.
   Legacy preparation hashes are compared against verified native permissions.
   Other drift remains blocked with a specific reason and an operator reprepare
-  instruction; `/role` or opening another conversation is not a repair action.
+  instruction; opening another conversation is not a repair action.
 - `/mcp` uses the installed MCP SDK's stateful Streamable HTTP transport. Every
   request/reconnect reauthenticates. Sessions cannot move between credentials.
   Discovery uses current effective configuration and installed handlers; guessed
@@ -97,13 +97,7 @@ defaults; `/api/project/<slug>/env` returns local `pairs` plus `inherited` Globa
 and POST replaces only local pairs. Removing an override restores inheritance.
 Responses are no-store and writes are atomic, mode 0600, with identity keys
 rejected. No secret values are stored in the database or committed to Git.
-A permanent worker receives no plugin when `agents_create` omits `plugins`;
-Ordubashy selects its plugins (`qorqut/agents/plugin_defaults.py` lists the
-supported pins). Other agents with project access receive the email
-toolkit as an exact pin of the newest published version with default config.
-Explicit `[]` opts out and an explicit plugin list remains the caller's exact
-selection. Seeding and project restore apply the same defaults;
-no separate `plugins_enable` approval is needed. An email grant sends only from its
+An email grant sends only from its
 own mailbox list (Ordubashy: every registered mailbox).
 The model provider resolves explicit service configuration, Global defaults, then
 the selected project's overrides for each job. Managed sessions receive Global defaults only, and an
@@ -126,6 +120,15 @@ dashboard request bodies cannot select it. Preparation pins the boolean in the
 private registration and adds `Stop` and `SessionEnd` command hooks only when
 enabled. Changing the flag back to false takes effect when the agent is prepared
 again; old copies are not deleted. Every prepared agent ignores `sessions/` in Git.
+
+Thinking summaries are **on by default for every managed Claude Code agent**: the session is started with
+`--thinking-display summarized`, which makes the API return a short summary of each thinking block, and the session file the
+Trace reads then holds its text. Without it the models Qorqbot runs return the block empty. The service
+`QORQUT_SHOW_THINKING_SUMMARIES` setting accepts `true` or `false`; any other value stops the service at start. With `false` the
+client is started without the argument. A change takes effect when an agent's session next starts. Checked on Claude Code 2.1.329
+with claude-sonnet-5-5, one run each, started the way the managed runtime starts it: `showThinkingSummaries` in the launch
+settings gave an empty thinking block; `--thinking-display summarized` gave text (462 characters). Agents run in Terminals mode
+are not started with the argument.
 
 `bootstrap.transcript_snapshot` checks the registration opt-in before inspecting
 the supplied transcript path. It requires the exact prepared cwd, matching safe
@@ -184,9 +187,9 @@ and graph-edit port set, and one `Context`/`Pipeline` over `InstancePaths.contex
 Composition is inert; `runtime.context_services` (`start()`, bounded `stop(timeout=…)`, `wake()`, `diagnostics()`) is started and
 stopped only by the owner of the instance lifetime, registers the dedicated driver `system` principal, and never initializes a
 missing Context. `--context-config` names an explicit JSON file of the library's `RunnerConfig` fields, which then decides alone;
-without it, filing follows the owner's Context filing row in Settings > Model/Provider (`shared_context/filing_client.py`,
+without it, filing follows the owner's Context filing row in Settings > Agents (`shared_context/filing_client.py`,
 `<runtime>/context-filing.json`): Automatic by default, which files with the client Ordubashy uses (else whichever of Claude Code
-and Codex is ready), on `claude-sonnet-5-5` or `gpt-6.1-terra` unless the owner names a model, chosen again at every attempt
+and Codex is ready), on `claude-sonnet-5-6` or `gpt-6.1-terra` unless the owner names a model, chosen again at every attempt
 and started with the owner's own sign-in, as an agent session is. The library's effort and limits apply either way. The old `qorqut-contextbase` package, `ContextBaseService` and `CONTEXT_FILER_MODE` are retired.
 
 The following service-specific rationale is retained for maintainers:

@@ -38,8 +38,6 @@ from .errors import PipeExchange, UnsupportedSystem
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
-PROCESS_SET_QUOTA = 0x0100
-PROCESS_TERMINATE = 0x0001
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 CREATE_SUSPENDED = 0x00000004
@@ -1065,6 +1063,10 @@ def open_files(pid):
     raise UnsupportedSystem("This first Windows version does not list the files another process holds open")
 
 
+def open_flags(pid, name):
+    raise UnsupportedSystem("This first Windows version does not show how another process opened a file")
+
+
 
 
 
@@ -1220,6 +1222,11 @@ def stop_identified_process(pid, expected_identity, *, term_wait=3.0, kill_wait=
             return True
         time.sleep(0.05)
     return not _identified_alive(pid, expected_identity)
+
+
+def ask_to_reload(process):
+    """Never asked: Windows has no signal for it, so a program reads its configuration at its next start."""
+    return False
 
 
 def ignore_hangup():

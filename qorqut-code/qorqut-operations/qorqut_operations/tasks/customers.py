@@ -1,80 +1,58 @@
-"""The scoped Customer-state vocabulary: suggestions that grow with use and never depend on current usage.
-
-Each owning scope (one project, or Global) has at most one ``project_configs`` row, domain ``task_customer_states``,
-``{"v": 1, "states": [...]}``: the display spellings in the order they were first introduced. A Customer write that
-introduces a label appends it in the same prepared plan as the Task row, pinned to the row's revision (or absence), so a
-failed, denied or stale write adds nothing and two writers can never lose each other's label: the later one gets the
-ordinary revision conflict. Labels are never removed, whether or not any Customer still uses them, and the row is
-separate from the ``tasks`` configuration, so a configuration update cannot clear it. It grants nothing and triggers
-nothing; it is only the list the owner is offered."""
+"""The Customer states of each owning scope: a list that only grows, in one ``project_configs`` row. A write that brings a new label
+appends it in its own plan, pinned to the row, so that two writers cannot lose each other's."""
 
 from __future__ import annotations
 
-from qorqut_operations.contracts import DomainError, ResourceRef, plain
-from qorqut_operations.tasks.types import STATE_LIMIT, normalize_state, state_key
+from qorqut_operations.contracts import ExpectedTarget, PreparedChange, ResourceRef
+from .types import STATE_LIMIT, normalize_state, require, state_key
 
 DOMAIN = "task_customer_states"
 
 
-def stored(config) -> list[str]:
-    """The display labels of a stored configuration; a row that is not exactly the vocabulary is refused, not guessed at."""
-    states = config.get("states") if isinstance(config, dict) and config.get("v") == 1 and set(config) == {"v", "states"} else None
-    if (not isinstance(states, list) or any(not isinstance(label, str) or not label or label != normalize_state(label)
-                                            or len(label) > STATE_LIMIT for label in states)
-            or len({state_key(label) for label in states}) != len(states)):
-        raise DomainError("validation_error", "The stored Customer states are not a valid vocabulary")
-    return list(states)
-
-
 def read(uow, project_id):
-    """``(labels, row)`` for the owning scope; no row is an empty vocabulary."""
+    """The labels as they were first spelled, and the row or None."""
     row = uow.repository("project_configs", project_id=project_id).get(DOMAIN)
-    return (stored(plain(row["config_json"])) if row else []), row
+    if row is None:
+        return [], None
+    config = row["config_json"]
+    states = config.get("states") if isinstance(config, dict) and config.get("v") == 1 and config.keys() == {"v", "states"} else None
+    require(isinstance(states, list) and all(isinstance(label, str) and label and label == normalize_state(label)
+                                             and len(label) <= STATE_LIMIT for label in states)
+            and len({state_key(label) for label in states}) == len(states), "The stored Customer states are not a valid vocabulary")
+    return [*states], row
 
 
 def introduced(before, after) -> str | None:
-    """The label a Task write puts in use (an empty or unchanged state introduces nothing)."""
     return after if after and after != before else None
 
 
+def _known(states, label):
+    return state_key(label) in map(state_key, states)
+
+
+def _values(row, states, label):
+    values = {"config_json": {"v": 1, "states": [*states, label]}}
+    return values if row else {"domain": DOMAIN, **values}
+
+
 def append(builder, row, states, label):
-    """Plan the vocabulary row with ``label`` appended, if no equal label is there yet. Returns whether it was added."""
-    if any(state_key(item) == state_key(label) for item in states):
+    """Plans the new label and returns True, or False when an equal one is there."""
+    if _known(states, label):
         return False
-    config = {"v": 1, "states": [*states, label]}
-    builder.record("project_configs", DOMAIN, row, {"config_json": config} if row else {"domain": DOMAIN, "config_json": config})
+    builder.record("project_configs", DOMAIN, row, _values(row, states, label))
     return True
 
 
 def check(plan, uow, project_id, before, after):
-    """Prepared-plan validation: a Task write may change ``project_configs`` only by the one exact append of its new label.
-
-    Any ``project_configs`` effect counts, whatever resource id or domain it claims. When the write introduces no new
-    label there must be none; when it does there must be exactly one: this scope's vocabulary row, inserted (domain and
-    config) while absent or updated (config only) while present, pinned to the row's existence and revision."""
+    """Refuses a plan that changes ``project_configs`` in any other way than by the label that the Task write brings."""
     changes = [change for change in plan.changes if change.resource.resource_type == "project_configs"]
     label = introduced(before, after)
-    if label is None:
-        if changes:
-            raise DomainError("invalid_plan", "This Task write does not change the Customer states")
-        return
-    states, row = read(uow, project_id)
-    present = any(state_key(item) == state_key(label) for item in states)
-    if present and label not in states:
-        raise DomainError("validation_error", "A Customer state uses the first spelling of its label")
-    if present:
-        if changes:
-            raise DomainError("invalid_plan", "This Task write does not change the Customer states")
+    states, row = read(uow, project_id) if label is not None else ([], None)
+    if label is None or _known(states, label):
+        require(label is None or label in states, "A Customer state uses the first spelling of its label")
+        require(not changes, "This Task write does not change the Customer states", "invalid_plan")
         return
     resource = ResourceRef("project_configs", DOMAIN, project_id)
-    config = {"v": 1, "states": [*states, label]}
-    target = next((item for item in plan.expected_targets if item.resource == resource), None)
-    if (len(changes) != 1 or changes[0].kind != "record" or changes[0].resource != resource or changes[0].operation_name is not None
-            or changes[0].action != ("update" if row else "insert")
-            or plain(changes[0].values) != ({"config_json": config} if row else {"domain": DOMAIN, "config_json": config})
-            or target is None or target.exists != bool(row) or target.content_hash is not None
-            or target.revision != (row["revision"] if row else None)):
-        raise DomainError("invalid_plan", "A new Customer state is one exact append to this scope's vocabulary row")
-
-
-__all__ = ["DOMAIN", "append", "check", "introduced", "read", "stored"]
+    require(changes == [PreparedChange("record", resource, "update" if row else "insert", _values(row, states, label))]
+            and ExpectedTarget(resource, row and row["revision"], exists=row is not None) in plan.expected_targets,
+            "A new Customer state is one exact append to this scope's vocabulary row", "invalid_plan")

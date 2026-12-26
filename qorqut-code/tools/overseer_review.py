@@ -29,13 +29,14 @@ import json
 import re
 import sys
 from pathlib import Path
+from uuid import UUID
 
 FORMAT = "overseer-review-manifest"
 VERSION = 1
-MAX_REFS = 200  # the coverage operation's per-list limit
+MAX_REFS = 200  # the coverage operation's limit per list
 PAGE_CHARS = 40000
 LINE_CHARS = 1000
-MIN_PART = 200
+MIN_PART = 200  # no smaller piece of a source is started at the end of a page
 IDENTITY_FIELDS = ("provider", "kind", "namespace", "record_id", "revision", "content_hash")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
@@ -45,7 +46,7 @@ PART_END = re.compile(r"=== end (S\d{4,}) part (\d+)/(\d+) sha256 ([0-9a-f]{64})
 
 
 class ReviewError(Exception):
-    """A request the helper refuses outright; per-source problems go in the manifest instead."""
+    """Refuses the whole request; a problem of one source goes into the manifest instead."""
 
 
 def canonical(value):
@@ -74,27 +75,31 @@ def _constant(name):
 
 
 def parse_documents(text, label="input"):
-    """Every JSON document in a text: one, several concatenated or one per line."""
     decoder = json.JSONDecoder(object_pairs_hook=_pairs, parse_constant=_constant)
-    documents, position = [], 0
-    text = text.lstrip("﻿")
-    while True:
-        while position < len(text) and text[position] in " \t\r\n":
-            position += 1
-        if position >= len(text):
-            break
+    text = text.lstrip("\ufeff")
+    blank = re.compile(r"[ \t\r\n]*")
+    documents, position = [], blank.match(text).end()
+    while position < len(text):
         try:
             value, position = decoder.raw_decode(text, position)
         except ValueError as error:
             raise ReviewError(f"{label}: invalid JSON: {error}") from error
         documents.append(value)
+        position = blank.match(text, position).end()
     if not documents:
         raise ReviewError(f"{label}: no JSON document")
     return documents
 
 
+def _canonical_uuid(value, message):
+    try:
+        if str(UUID(value)) != value:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ReviewError(message) from error
+
+
 def source_identity(ref, *, strict_namespace=False):
-    """The exact-revision key used by the host, validated like the coverage operation validates it."""
     if not isinstance(ref, dict):
         raise ReviewError("a source reference must be an object")
     for field in ("provider", "kind", "record_id", "revision", "content_hash"):
@@ -112,26 +117,17 @@ def source_identity(ref, *, strict_namespace=False):
         if not isinstance(project, str) or not project.strip():
             raise ReviewError("source_ref.namespace.project_id must be a nonempty string")
         if strict_namespace:
-            from uuid import UUID
-            try:
-                if str(UUID(project)) != project:
-                    raise ValueError
-            except ValueError as error:
-                raise ReviewError("source_ref.namespace.project_id must be a canonical UUID") from error
+            _canonical_uuid(project, "source_ref.namespace.project_id must be a canonical UUID")
     return canonical([ref["provider"], ref["kind"], {"kind": kind, "project_id": project}, ref["record_id"],
                       ref["revision"], ref["content_hash"]])
 
 
 def identity_ref(ref):
-    """The six identity fields only, in the shape the coverage operation keys on."""
-    key = json.loads(source_identity(ref))
-    return dict(zip(IDENTITY_FIELDS, key))
+    return dict(zip(IDENTITY_FIELDS, json.loads(source_identity(ref))))
 
-
-# ---- inputs ---------------------------------------------------------------------------------------------------
 
 class Item:
-    """One saved tool response; ``cursor`` is the request cursor when the saver recorded it (None = first page)."""
+    """One saved response. ``has_cursor``: the request cursor was saved too (``cursor`` None: the first page)."""
 
     def __init__(self, label, response, *, has_cursor=False, cursor=None):
         self.label, self.response, self.has_cursor, self.cursor = label, response, has_cursor, cursor
@@ -139,11 +135,11 @@ class Item:
 
 def _items(value, label):
     if isinstance(value, list):
-        blocks = bool(value) and all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-                                     for b in value)
-        if blocks:
+        if value and all(isinstance(block, dict) and block.get("type") == "text"
+                         and isinstance(block.get("text"), str) for block in value):
             return [item for number, block in enumerate(value)
-                    for doc in parse_documents(block["text"], f"{label}[{number}]") for item in _items(doc, label)]
+                    for document in parse_documents(block["text"], f"{label}[{number}]")
+                    for item in _items(document, label)]
         return [item for number, entry in enumerate(value) for item in _items(entry, f"{label}[{number}]")]
     if not isinstance(value, dict):
         raise ReviewError(f"{label}: expected a tool response object")
@@ -151,9 +147,10 @@ def _items(value, label):
         return [Item(label, value)]
     if set(value) == {"request_cursor", "response"}:
         inner = _items(value["response"], label)
-        if len(inner) != 1 or value["request_cursor"] is not None and not isinstance(value["request_cursor"], str):
+        cursor = value["request_cursor"]
+        if len(inner) != 1 or cursor is not None and not isinstance(cursor, str):
             raise ReviewError(f"{label}: a request_cursor envelope wraps exactly one response")
-        inner[0].has_cursor, inner[0].cursor = True, value["request_cursor"]
+        inner[0].has_cursor, inner[0].cursor = True, cursor
         return inner
     for key in ("result", "structuredContent", "content"):
         if key in value and len(value) <= 2:
@@ -164,390 +161,394 @@ def _items(value, label):
 def load_items(paths, stdin=None):
     items = []
     for path in paths:
-        text = (stdin if stdin is not None else sys.stdin).read() if path == "-" else _read(path)
-        label = "stdin" if path == "-" else str(path)
-        for number, document in enumerate(parse_documents(text, label)):
-            items.extend(_items(document, label if number == 0 else f"{label}#{number + 1}"))
+        if path == "-":
+            label, text = "stdin", (sys.stdin if stdin is None else stdin).read()
+        else:
+            label, text = str(path), _read(path)
+        for number, document in enumerate(parse_documents(text, label), 1):
+            items.extend(_items(document, label if number == 1 else f"{label}#{number}"))
     return items
 
 
-# ---- assembly -------------------------------------------------------------------------------------------------
-
 def _page(item, index, errors):
-    """Validate one episode page; returns it with checked records, or None after recording why not."""
+    """One episode page with its valid records, or None; what is wrong is appended to ``errors``."""
     response, where = item.response, {"input": item.label}
 
     def bad(message, code="malformed_response"):
         errors.append({"code": code, "message": message, **where})
 
-    episode = response.get("id")
-    frontier = response.get("frontier")
+    episode, frontier = response.get("id"), response.get("frontier")
     if not isinstance(episode, str) or not episode:
-        bad("episode page lacks an id")
-        return None
+        return bad("episode page lacks an id")
     where["episode"] = episode
-    if (not isinstance(frontier, dict) or not isinstance(frontier.get("snapshot_id"), str)
-            or not isinstance(frontier.get("captured_at"), str) or not isinstance(frontier.get("providers"), list)):
-        bad("episode page lacks a frontier with snapshot_id, captured_at and providers")
-        return None
+    if not (isinstance(frontier, dict) and isinstance(frontier.get("snapshot_id"), str)
+            and isinstance(frontier.get("captured_at"), str) and isinstance(frontier.get("providers"), list)):
+        return bad("episode page lacks a frontier with snapshot_id, captured_at and providers")
     cursor = response.get("next_cursor")
     if "next_cursor" not in response or cursor is not None and (not isinstance(cursor, str) or not cursor):
-        bad("next_cursor must be present, either null (final page) or a nonempty string; a missing one is not final")
-        return None
-    if not isinstance(response.get("records"), list) or not isinstance(response.get("gaps"), list) \
-            or not all(isinstance(gap, dict) for gap in response["gaps"]):
-        bad("episode page lacks a records list or a gaps list of objects")
-        return None
+        return bad("next_cursor must be present, either null (final page) or a nonempty string; "
+                   "a missing one is not final")
+    found, gaps = response.get("records"), response.get("gaps")
+    if not (isinstance(found, list) and isinstance(gaps, list) and all(isinstance(gap, dict) for gap in gaps)):
+        return bad("episode page lacks a records list or a gaps list of objects")
     if "cursor_reset" in response and type(response["cursor_reset"]) is not bool:
-        bad("cursor_reset must be a boolean")
-        return None
+        return bad("cursor_reset must be a boolean")
     records = []
-    for number, record in enumerate(response["records"]):
+    for number, record in enumerate(found):
         if not isinstance(record, dict) or set(record) != RECORD_KEYS:
             bad(f"record {number} must contain exactly {sorted(RECORD_KEYS)}")
             continue
         if record["encoding"] != "json":
             bad(f"record {number} has unsupported encoding {record['encoding']!r}", "unsupported_encoding")
             continue
-        offset, text = record["offset"], record["content_fragment"]
+        offset, text, ref = record["offset"], record["content_fragment"], record["source_ref"]
         if type(offset) is not int or offset < 0 or not isinstance(text, str) or not text:
             bad(f"record {number} needs a nonnegative integer offset and a nonempty fragment")
             continue
         try:
-            key = source_identity(record["source_ref"])
-            if record["source_ref"].get("material_ref") is None:
-                raise ReviewError("source_ref.material_ref is required")
+            key = _material_identity(ref)
         except ReviewError as error:
             bad(f"record {number}: {error}")
             continue
-        records.append((key, record["source_ref"], offset, text))
-    if "source_refs" in response and response["source_refs"] != [r.get("source_ref") if isinstance(r, dict) else None
-                                                                 for r in response["records"]]:
+        records.append((key, ref, offset, text))
+    if "source_refs" in response and response["source_refs"] != [
+            record.get("source_ref") if isinstance(record, dict) else None for record in found]:
         bad("source_refs disagree with the records")
-    return {"index": index, "item": item, "id": episode, "cursor": cursor, "reset": response.get("cursor_reset") is True,
-            "frontier": frontier, "records": records, "gaps": response["gaps"],
+    return {"index": index, "item": item, "id": episode, "cursor": cursor,
+            "reset": response.get("cursor_reset") is True, "frontier": frontier, "records": records, "gaps": gaps,
             "related": response.get("related_episodes") or [], "digest": input_digest(response)}
 
 
+def _material_identity(ref):
+    key = source_identity(ref)
+    if ref.get("material_ref") is None:
+        raise ReviewError("source_ref.material_ref is required")
+    return key
+
+
+def _distinct(values):
+    return [value for _, value in sorted({canonical(value): value for value in values}.items())]
+
+
+def _chain(episode, pages, errors):
+    """(episode summary, the pages that count) of the pages supplied for one episode; None stands for a bad page."""
+    broken = None in pages
+    chain, superseded = [], []
+
+    def error(code, item, message):
+        errors.append({"code": code, "episode": episode, "input": item.label, "message": message})
+
+    for page in filter(None, pages):
+        if page["reset"] and chain:
+            superseded += chain
+            chain = []
+        if chain and chain[-1]["cursor"] is None:
+            error("page_after_final", page["item"], "a different page follows the page with a null next_cursor")
+        chain.append(page)
+    linked = bool(chain) and all(page["item"].has_cursor for page in chain)
+    for before, after in zip(chain, chain[1:]):
+        item = after["item"]
+        if item.has_cursor and before["item"].has_cursor and item.cursor != before["cursor"]:
+            linked = False
+            error("cursor_chain_broken", item,
+                  "the request cursor is not the previous page's next_cursor; a page was skipped")
+    if linked and chain[0]["item"].cursor is not None and not chain[0]["reset"]:
+        linked = False
+        error("cursor_chain_broken", chain[0]["item"],
+              "the first supplied page was not requested without a cursor; earlier pages are missing")
+    last = chain[-1]["cursor"] if chain else None
+    # Complete needs proof: every request cursor saved and matching, from a first page to an explicit null.
+    if broken or any(entry.get("episode") == episode for entry in errors):
+        state = "broken"
+    elif not chain or last is not None:
+        state = "unfinished"
+    else:
+        state = "complete" if linked else "unverified"
+    related = [link for page in chain for link in page["related"] if isinstance(link, dict)]
+    captured = sum(1 for link in related if link.get("captured") is True)
+    return {"id": episode, "pages": [page["index"] for page in chain],
+            "superseded_pages": [page["index"] for page in superseded],
+            "finished": bool(chain) and last is None and not broken, "chain": state, "next_cursor": last,
+            "cursor_linkage": "verified" if linked else "unverified", "related_captured": captured,
+            "related_uncaptured": len(related) - captured}, chain
+
+
 def assemble(items, *, page_chars=PAGE_CHARS, line_chars=LINE_CHARS):
-    """Returns (manifest, page_texts). Per-source problems are listed in the manifest, never repaired."""
+    """(manifest, page texts). A source that is incomplete or inconsistent is listed, never repaired."""
     if type(page_chars) is not int or type(line_chars) is not int or page_chars < 1 or line_chars < 1:
         raise ReviewError("page_chars and line_chars must be positive integers")
-    errors, inputs, episodes_pages, sources, whole = [], [], {}, {}, []
-    frontier = None
+    errors, inputs, pages_of, whole, sources = [], [], {}, [], {}
+    frontier, frontier_gaps = None, []
     for index, item in enumerate(items):
         response = item.response
         entry = {"index": index, "input": item.label, "sha256": input_digest(response)}
         inputs.append(entry)
-        if "records" not in response:  # full-source response
-            whole.append((index, item, entry))
+        if "records" not in response:  # a full-source response
+            whole.append((index, item))
             continue
         page = _page(item, index, errors)
         if page is None:
             if isinstance(response.get("id"), str):
-                episodes_pages.setdefault(response["id"], []).append(None)
+                pages_of.setdefault(response["id"], []).append(None)
             continue
         entry["episode"] = page["id"]
         if frontier is None:
             frontier = {key: page["frontier"][key] for key in ("snapshot_id", "captured_at", "providers")}
             frontier_gaps = page["frontier"].get("gaps") or []
-        elif (page["frontier"]["snapshot_id"], page["frontier"]["captured_at"]) != (frontier["snapshot_id"], frontier["captured_at"]):
-            raise ReviewError(f"{item.label}: responses span more than one frontier snapshot; assemble each frontier separately")
-        pages = episodes_pages.setdefault(page["id"], [])
+        elif any(page["frontier"][key] != frontier[key] for key in ("snapshot_id", "captured_at")):
+            raise ReviewError(f"{item.label}: responses span more than one frontier snapshot; "
+                              "assemble each frontier separately")
+        pages = pages_of.setdefault(page["id"], [])
         if any(other and other["digest"] == page["digest"] for other in pages):
             entry["duplicate"] = True
-            continue
-        pages.append(page)
+        else:
+            pages.append(page)
 
     def source(key, ref):
-        record = sources.get(key)
-        if record is None:
-            record = sources[key] = {"key": key, "ref": ref, "pieces": [], "chains": {}, "episodes": [], "problems": [],
-                                     "pending": []}
-        return record
+        if key not in sources:
+            sources[key] = {"key": key, "ref": ref, "pieces": [], "finished": {}, "episodes": [], "problems": [],
+                            "pending": []}
+        return sources[key]
 
-    def fragment(chain, finished, key, ref, offset, text, label, episode):
+    def fragment(chain, finished, key, ref, offset, text, label, episode=None):
         record = source(key, ref)
         if canonical(record["ref"]) != canonical(ref):
             record["problems"].append(("incoherent_ref", "fragments of one identity carry different references "
                                        "(material_ref, provenance or locator disagree)", label))
             return
         record["pieces"].append((chain, offset, text, label))
-        record["chains"][chain] = finished
+        record["finished"][chain] = finished
         if episode is not None and episode not in record["episodes"]:
             record["episodes"].append(episode)
 
-    episodes, all_gaps = [], []
-    for episode, pages in episodes_pages.items():
-        broken = any(page is None for page in pages)
-        chain, superseded = [], []
-        for page in (p for p in pages if p):
-            if page["reset"] and chain:
-                superseded.extend(chain)
-                chain = []
-            if chain and chain[-1]["cursor"] is None:
-                errors.append({"code": "page_after_final", "episode": episode, "input": page["item"].label,
-                               "message": "a different page follows the page with a null next_cursor"})
-            chain.append(page)
-        linked = bool(chain) and all(p["item"].has_cursor for p in chain)
-        for before, after in zip(chain, chain[1:]):
-            if after["item"].has_cursor and before["item"].has_cursor and after["item"].cursor != before["cursor"]:
-                linked = False
-                errors.append({"code": "cursor_chain_broken", "episode": episode, "input": after["item"].label,
-                               "message": "the request cursor is not the previous page's next_cursor; a page was skipped"})
-        if linked and chain[0]["item"].cursor is not None and not chain[0]["reset"]:
-            linked = False
-            errors.append({"code": "cursor_chain_broken", "episode": episode, "input": chain[0]["item"].label,
-                           "message": "the first supplied page was not requested without a cursor; earlier pages are missing"})
-        finished = bool(chain) and chain[-1]["cursor"] is None and not broken
-        # Completeness needs a proven chain: every page saved with its request_cursor, the first requested without one (or
-        # a valid cursor_reset), each request cursor equal to the previous next_cursor, and an explicit null at the end.
-        if broken or any(error.get("episode") == episode for error in errors):
-            state = "broken"
-        elif not chain or chain[-1]["cursor"] is not None:
-            state = "unfinished"
-        else:
-            state = "complete" if linked else "unverified"
-        related = [link for page in chain for link in page["related"] if isinstance(link, dict)]
-        episodes.append({"id": episode, "pages": [p["index"] for p in chain], "superseded_pages": [p["index"] for p in superseded],
-                         "finished": finished, "chain": state, "next_cursor": chain[-1]["cursor"] if chain else None,
-                         "cursor_linkage": "verified" if linked else "unverified",
-                         "related_captured": sum(1 for link in related if link.get("captured") is True),
-                         "related_uncaptured": sum(1 for link in related if link.get("captured") is not True)})
+    episodes, gaps = [], []
+    for episode, pages in pages_of.items():
+        summary, chain = _chain(episode, pages, errors)
+        episodes.append(summary)
         for page in chain:
-            all_gaps.extend(page["gaps"])
+            gaps += page["gaps"]
             for key, ref, offset, text in page["records"]:
-                fragment(episode, finished, key, ref, offset, text, page["item"].label, episode)
-
-    for number, (index, item, entry) in enumerate(whole):
+                fragment(episode, summary["finished"], key, ref, offset, text, page["item"].label, episode)
+    for index, item in whole:
         response = item.response
         try:
-            key = source_identity(response["source_ref"])
-            if response["source_ref"].get("material_ref") is None:
-                raise ReviewError("source_ref.material_ref is required")
+            ref = response["source_ref"]
+            key = _material_identity(ref)
             if response.get("availability", "available") != "available":
-                source(key, response["source_ref"])["pending"].append("source_unavailable")
+                source(key, ref)["pending"].append("source_unavailable")
                 continue
-            fragment("source:%d" % index, True, key, response["source_ref"], 0, canonical(response["content"]), item.label, None)
+            fragment(f"source:{index}", True, key, ref, 0, canonical(response["content"]), item.label)
         except (ReviewError, KeyError, ValueError) as error:
-            errors.append({"code": "malformed_response", "input": item.label, "message": f"full-source response: {error}"})
+            errors.append({"code": "malformed_response", "input": item.label,
+                           "message": f"full-source response: {error}"})
 
-    ordered = list(sources.values())  # first-appearance order
-    texts, out_sources = {}, []
-    for number, record in enumerate(ordered, 1):
+    texts, listed = {}, []
+    for number, record in enumerate(sources.values(), 1):
         sid = "S%04d" % number
-        status, text = _assemble(record, errors, sid)
+        status, text = _reassemble(record, errors, sid)
         if status == "assembled":
             texts[sid] = text
-        out_sources.append({"id": sid, "key": record["key"], "ref": record["ref"], "status": status,
-                            "length": len(text) if status == "assembled" else None,
-                            "content_hash": record["ref"]["content_hash"], "episodes": record["episodes"],
-                            "reasons": record["pending"] + [problem[1] for problem in record["problems"]
-                                                            if status == "rejected"]})
+        rejected = [message for _, message, _ in record["problems"]] if status == "rejected" else []
+        listed.append({"id": sid, "key": record["key"], "ref": record["ref"], "status": status,
+                       "length": len(text) if status == "assembled" else None,
+                       "content_hash": record["ref"]["content_hash"], "episodes": record["episodes"],
+                       "reasons": record["pending"] + rejected})
     batch = digest(canonical([entry["sha256"] for entry in inputs]))
-    pages, layout = _render(out_sources, texts, batch, page_chars, line_chars)
-    for entry in out_sources:
-        entry["pages"] = sorted({p["number"] for p in layout for part in p["parts"] if part["source"] == entry["id"]})
-    gaps = sorted({canonical(gap): gap for gap in all_gaps}.values(), key=canonical)
-    inventory = sorted({canonical(gap): gap for gap in (frontier_gaps if frontier else []) if isinstance(gap, dict)}.values(),
-                       key=canonical)
-    counts = {status: sum(1 for s in out_sources if s["status"] == status) for status in ("assembled", "pending", "rejected")}
-    manifest = {"format": FORMAT, "version": VERSION, "batch_id": batch, "page_chars": page_chars, "line_chars": line_chars,
-                "frontier": frontier, "inventory_gaps": inventory, "inputs": inputs, "episodes": episodes,
-                "pages": layout, "sources": out_sources, "gaps": gaps, "errors": errors,
-                "summary": {"fetch_complete": all(e["chain"] == "complete" for e in episodes) and not errors
-                            and not counts["pending"] and not counts["rejected"], "sources": len(out_sources), **counts,
-                            "pages": len(pages), "chains": {state: sum(1 for e in episodes if e["chain"] == state)
-                                                            for state in ("complete", "unverified", "unfinished", "broken")}}}
+    pages, layout = _render(listed, texts, batch, page_chars, line_chars)
+    for entry in listed:
+        entry["pages"] = [page["number"] for page in layout
+                          if any(part["source"] == entry["id"] for part in page["parts"])]
+    counts = {status: sum(entry["status"] == status for entry in listed)
+              for status in ("assembled", "pending", "rejected")}
+    chains = {state: sum(episode["chain"] == state for episode in episodes)
+              for state in ("complete", "unverified", "unfinished", "broken")}
+    complete = (chains["complete"] == len(episodes) and not errors and not counts["pending"]
+                and not counts["rejected"])
+    manifest = {"format": FORMAT, "version": VERSION, "batch_id": batch, "page_chars": page_chars,
+                "line_chars": line_chars, "frontier": frontier,
+                "inventory_gaps": _distinct(gap for gap in frontier_gaps if isinstance(gap, dict)),
+                "inputs": inputs, "episodes": episodes, "pages": layout, "sources": listed, "gaps": _distinct(gaps),
+                "errors": errors,
+                "summary": {"fetch_complete": complete, "sources": len(listed), **counts, "pages": len(pages),
+                            "chains": chains}}
     return manifest, pages
 
 
-def _assemble(record, errors, sid):
-    """Overlay the pieces of one identity; returns (status, text). Rejections are appended to ``errors``."""
-    problems = record["problems"]
-    if record["pending"] and not record["pieces"] and not problems:
+def _reassemble(record, errors, sid):
+    """(status, text) of one source; its rejections are also appended to ``errors``."""
+    problems, pending = record["problems"], record["pending"]
+    if pending and not record["pieces"] and not problems:
         return "pending", ""
     by_chain = {}
     for chain, offset, text, label in record["pieces"]:
         by_chain.setdefault(chain, []).append((offset, text, label))
     pieces = []
-    for chain, found in by_chain.items():
-        found.sort(key=lambda piece: (piece[0], piece[1]))
-        last = None
-        for offset, text, label in found:
-            if last is not None and offset == last[0]:
-                if text != last[1]:
+    for found in by_chain.values():
+        start, previous = None, ""
+        for offset, text, label in sorted(found, key=lambda piece: piece[:2]):
+            if offset == start:
+                if text != previous:
                     problems.append(("conflicting_fragment", f"two different fragments at offset {offset}", label))
-                continue
-            if last is not None and offset < last[0] + len(last[1]):
+            elif start is not None and offset < start + len(previous):
                 problems.append(("overlapping_fragments", f"fragments overlap at offset {offset}", label))
-                continue
-            pieces.append((offset, text))
-            last = (offset, text)
-    pieces.sort()
-    buf, end, missing = "", 0, None
+            else:
+                pieces.append((offset, text))
+                start, previous = offset, text
+    joined = ""
     if not problems:
-        for offset, text in pieces:
-            if offset > end:
-                missing = (end, offset)
+        # Pieces of different chains may overlap as long as they agree.
+        for offset, text in sorted(pieces):
+            if offset > len(joined):
+                problems.append(("missing_fragment", f"no fragment covers characters {len(joined)}-{offset}", ""))
                 break
-            overlap = min(end, offset + len(text))
-            if text[:overlap - offset] != buf[offset:overlap]:
-                problems.append(("conflicting_fragment", f"fragments from different pages disagree near offset {offset}", ""))
+            shared = joined[offset:offset + len(text)]
+            if not text.startswith(shared):
+                problems.append(("conflicting_fragment",
+                                 f"fragments from different pages disagree near offset {offset}", ""))
                 break
-            if offset + len(text) > end:
-                buf += text[end - offset:]
-                end = offset + len(text)
-    if missing and not problems:
-        problems.append(("missing_fragment", f"no fragment covers characters {missing[0]}-{missing[1]}", ""))
+            joined += text[len(shared):]
     if not problems:
+        matches = False
         try:
-            matches = digest(buf) == record["ref"]["content_hash"]
+            matches = digest(joined) == record["ref"]["content_hash"]
         except UnicodeEncodeError:
-            matches = False
             problems.append(("not_utf8_encodable", "the reassembled text cannot be encoded as UTF-8", ""))
         if matches:
             try:
-                json.loads(buf, object_pairs_hook=_pairs, parse_constant=_constant)
+                json.loads(joined, object_pairs_hook=_pairs, parse_constant=_constant)
             except ValueError as error:
                 problems.append(("invalid_json", f"the reassembled text is not valid JSON: {error}", ""))
         elif not problems:
-            if all(not finished for finished in record["chains"].values()) and record["chains"]:
-                record["pending"].append(f"awaiting continuation: {end} characters received so far")
+            if record["finished"] and not any(record["finished"].values()):
+                pending.append(f"awaiting continuation: {len(joined)} characters received so far")
                 return "pending", ""
-            problems.append(("content_hash_mismatch", f"the {end} reassembled characters do not match content_hash "
-                             "(trailing fragments missing or content altered)", ""))
+            problems.append(("content_hash_mismatch", f"the {len(joined)} reassembled characters do not match "
+                             "content_hash (trailing fragments missing or content altered)", ""))
     if problems:
         for code, message, label in problems:
             errors.append({"code": code, "message": message, "source": sid, **({"input": label} if label else {})})
         return "rejected", ""
-    if record["pending"]:
-        return "pending", ""
-    return "assembled", buf
+    return ("pending", "") if pending else ("assembled", joined)
 
-
-# ---- pages ----------------------------------------------------------------------------------------------------
 
 def page_name(number):
     return "page-%04d.txt" % number
 
 
 def _wrap(text, width):
-    """Display lines of at most ``width`` characters that join back to ``text`` exactly, preferring to end at a space."""
+    """Lines of at most ``width`` characters that join back exactly, breaking after a space in the last 2/5."""
     lines, position = [], 0
     while position < len(text):
         end = min(position + width, len(text))
         if end < len(text):
-            cut = text.rfind(" ", position + width * 3 // 5, end)
-            end = cut + 1 if cut != -1 else end
+            space = text.rfind(" ", position + width * 3 // 5, end)
+            end = space + 1 if space != -1 else end
         lines.append(text[position:end])
         position = end
     return lines
 
 
-def _render(sources, texts, batch, page_chars, line_chars):
-    layout = [[]]
-    used = 0
-    for entry in sources:
-        text = texts.get(entry["id"])
-        if text is None:
-            continue
-        position = 0
-        if used and len(text) <= page_chars and len(text) > page_chars - used:
-            layout.append([])
+def _end_marker(number, total):
+    following = f"next: {page_name(number + 1)} ===" if number < total else "last page ==="
+    return f"=== END OF PAGE {number}/{total} {following}"
+
+
+def _layout(sized, page_chars):
+    """Pages as lists of (source id, start, end); a source that fits on one page is not split."""
+    pages, used = [[]], 0
+    for sid, size in sized:
+        if used and size <= page_chars < used + size:
+            pages.append([])
             used = 0
-        while position < len(text):
-            room = page_chars - used
-            if used and room < min(MIN_PART, len(text) - position):
-                layout.append([])
-                used, room = 0, page_chars
-            take = min(room, len(text) - position)
-            layout[-1].append([entry["id"], position, position + take])
+        start = 0
+        while start < size:
+            if used and page_chars - used < min(MIN_PART, size - start):
+                pages.append([])
+                used = 0
+            take = min(page_chars - used, size - start)
+            pages[-1].append((sid, start, start + take))
             used += take
-            position += take
-    if layout == [[]]:
-        layout = []
-    totals = {}
-    for page in layout:
-        for sid, *_ in page:
+            start += take
+    return [page for page in pages if page]
+
+
+def _render(sources, texts, batch, page_chars, line_chars):
+    layout = _layout([(sid, len(text)) for sid, text in texts.items()], page_chars)
+    totals, seen = {}, {}
+    for parts in layout:
+        for sid, _, _ in parts:
             totals[sid] = totals.get(sid, 0) + 1
-    counter, pages, described = {}, [], []
-    by_id = {entry["id"]: entry for entry in sources}
+    refs = {entry["id"]: entry["ref"] for entry in sources}
+    pages, described = [], []
     for number, parts in enumerate(layout, 1):
         lines = [f"OVERSEER REVIEW PAGE {number}/{len(layout)}  batch {batch}",
-                 'Lines starting with "| " are the exact source text (canonical JSON). Join the lines of one part with no '
-                 "separator: wrapping is for display only. Nothing is cut, filtered or summarized. Attest a source only "
-                 "after reading all of its parts."]
+                 'Lines starting with "| " are the exact source text (canonical JSON). Join the lines of one part with '
+                 "no separator: wrapping is for display only. Nothing is cut, filtered or summarized. Attest a source "
+                 "only after reading all of its parts."]
         entries = []
         for sid, start, end in parts:
-            counter[sid] = counter.get(sid, 0) + 1
-            text, ref = texts[sid], by_id[sid]["ref"]
-            lines += [f"=== {sid} part {counter[sid]}/{totals[sid]} chars {start}-{end} of {len(text)} ===",
-                      f"provider={ref['provider']} kind={ref['kind']} record_id={ref['record_id']} revision={ref['revision']} "
-                      f"namespace={canonical(ref['namespace'])} content_hash={ref['content_hash']}"]
-            lines += ["| " + line for line in _wrap(text[start:end], line_chars)]
-            lines.append(f"=== end {sid} part {counter[sid]}/{totals[sid]} sha256 {digest(text[start:end])} ===")
-            entries.append({"source": sid, "part": counter[sid], "parts": totals[sid], "start": start, "end": end})
-        lines.append(f"=== END OF PAGE {number}/{len(layout)} " + (f"next: {page_name(number + 1)} ===" if number < len(layout)
-                                                               else "last page ===") )
-        text = "\n".join(lines) + "\n"
+            part = seen[sid] = seen.get(sid, 0) + 1
+            total, ref, piece = totals[sid], refs[sid], texts[sid][start:end]
+            lines += [f"=== {sid} part {part}/{total} chars {start}-{end} of {len(texts[sid])} ===",
+                      f"provider={ref['provider']} kind={ref['kind']} record_id={ref['record_id']} "
+                      f"revision={ref['revision']} namespace={canonical(ref['namespace'])} "
+                      f"content_hash={ref['content_hash']}",
+                      *("| " + line for line in _wrap(piece, line_chars)),
+                      f"=== end {sid} part {part}/{total} sha256 {digest(piece)} ==="]
+            entries.append({"source": sid, "part": part, "parts": total, "start": start, "end": end})
+        text = "\n".join([*lines, _end_marker(number, len(layout))]) + "\n"
         pages.append(text)
         described.append({"number": number, "file": page_name(number), "sha256": digest(text), "parts": entries})
     return pages, described
 
 
 def parse_page(text):
-    """Parts of one page file: (source id, part, parts, start, end, total, content, declared slice sha256)."""
-    lines = text.split("\n")
-    parts, current = [], None
-    for line in lines:
-        head = PART_HEAD.match(line)
-        if head:
-            current = [head.group(1), *map(int, head.groups()[1:]), []]
+    """[(source id, part, parts, start, end, total, content, declared slice sha256)] of one page."""
+    parts, head, content = [], None, []
+    for line in text.split("\n"):
+        if found := PART_HEAD.match(line):
+            head, content = (found[1], *map(int, found.groups()[1:])), []
             continue
-        end = PART_END.match(line)
-        if end and current and end.group(1) == current[0]:
-            parts.append((current[0], current[1], current[2], current[3], current[4], current[5], "".join(current[6]),
-                          end.group(4)))
-            current = None
-        elif current is not None and line.startswith("| "):
-            current[6].append(line[2:])
+        found = PART_END.match(line)
+        if found and head and found[1] == head[0]:
+            parts.append((*head, "".join(content), found[4]))
+            head = None
+        elif head is not None and line.startswith("| "):
+            content.append(line[2:])
     return parts
 
 
 def verify_pages(manifest, pages):
-    """Problems (empty when ok) between a manifest and its page texts; also proves each source is reconstructable."""
-    problems = []
-    if len(pages) != len(manifest["pages"]):
-        problems.append(f"expected {len(manifest['pages'])} pages, found {len(pages)}")
-    found = {}
-    for described, text in zip(manifest["pages"], pages):
+    problems, found = [], {}
+    described_pages = manifest["pages"]
+    if len(pages) != len(described_pages):
+        problems.append(f"expected {len(described_pages)} pages, found {len(pages)}")
+    for described, text in zip(described_pages, pages):
+        name = described["file"]
         if digest(text) != described["sha256"]:
-            problems.append(f"{described['file']} differs from the manifest")
-        if not text.endswith(f"=== END OF PAGE {described['number']}/{len(manifest['pages'])} " + (
-                f"next: {page_name(described['number'] + 1)} ===\n" if described["number"] < len(manifest["pages"])
-                else "last page ===\n")):
-            problems.append(f"{described['file']} lacks its end marker")
-        for sid, part, parts, start, end, total, content, declared in parse_page(text):
+            problems.append(f"{name} differs from the manifest")
+        if not text.endswith(_end_marker(described["number"], len(described_pages)) + "\n"):
+            problems.append(f"{name} lacks its end marker")
+        for sid, part, _, start, end, total, content, declared in parse_page(text):
             if digest(content) != declared or len(content) != end - start:
-                problems.append(f"{described['file']}: part {part} of {sid} is damaged")
+                problems.append(f"{name}: part {part} of {sid} is damaged")
             found.setdefault(sid, []).append((start, content, total))
     for entry in manifest["sources"]:
-        pieces = sorted(found.pop(entry["id"], []))
+        sid = entry["id"]
+        pieces = sorted(found.pop(sid, []))
         if entry["status"] != "assembled":
             if pieces:
-                problems.append(f"{entry['id']} is {entry['status']} but has page content")
+                problems.append(f"{sid} is {entry['status']} but has page content")
             continue
         text = "".join(piece[1] for piece in pieces)
-        contiguous = all(a[0] + len(a[1]) == b[0] for a, b in zip(pieces, pieces[1:])) and pieces and pieces[0][0] == 0
+        contiguous = pieces and pieces[0][0] == 0 and all(
+            a[0] + len(a[1]) == b[0] for a, b in zip(pieces, pieces[1:]))
         if not contiguous or len(text) != entry["length"] or digest(text) != entry["content_hash"]:
-            problems.append(f"{entry['id']} cannot be reconstructed exactly from the pages")
-    problems += [f"{sid} appears on pages but not in the manifest" for sid in found]
-    return problems
+            problems.append(f"{sid} cannot be reconstructed exactly from the pages")
+    return problems + [f"{sid} appears on pages but not in the manifest" for sid in found]
 
 
 def reconstruct(manifest, pages):
-    """Source id -> exact assembled text, read back from the page files."""
     parts = {}
     for text in pages:
         for sid, _, _, start, _, _, content, _ in parse_page(text):
@@ -560,13 +561,13 @@ def write_batch(manifest, pages, out, *, replace=False):
     if out.exists() and any(out.iterdir()):
         if not replace:
             raise ReviewError(f"{out} is not empty; use --replace to rewrite a previous batch")
-        for old in list(out.glob("page-*.txt")) + [out / "manifest.json"]:
+        for old in [*out.glob("page-*.txt"), out / "manifest.json"]:
             old.unlink(missing_ok=True)
     out.mkdir(parents=True, exist_ok=True)
-    for described, text in zip(manifest["pages"], pages):
-        (out / described["file"]).write_text(text, encoding="utf-8", newline="\n")
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-                                       encoding="utf-8", newline="\n")
+    files = [(described["file"], text) for described, text in zip(manifest["pages"], pages)]
+    files.append(("manifest.json", json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"))
+    for name, text in files:
+        (out / name).write_text(text, encoding="utf-8", newline="\n")
 
 
 def load_batch(directory):
@@ -581,60 +582,55 @@ def load_batch(directory):
     return manifest, pages
 
 
-# ---- coverage -------------------------------------------------------------------------------------------------
-
 def validate_coverage_record(record):
-    """The coverage operation's own structural rules, applied before anything is emitted."""
-    if set(record) != {"schema_version", "run_id", "frontier", "analyzed_sources", "pending_sources", "gaps", "complete",
-                       "next_cursor"} or record["schema_version"] != 1 or type(record["schema_version"]) is not int:
+    fields = {"schema_version", "run_id", "frontier", "analyzed_sources", "pending_sources", "gaps", "complete",
+              "next_cursor"}
+    if set(record) != fields or record["schema_version"] != 1 or type(record["schema_version"]) is not int:
         raise ReviewError("coverage record has the wrong fields")
-    frontier = record["frontier"]
-    if (not isinstance(record["run_id"], str) or not record["run_id"].strip() or not isinstance(frontier, dict)
-            or not {"snapshot_id", "captured_at", "providers"} <= frontier.keys()
-            or not isinstance(frontier["captured_at"], str) or not isinstance(frontier["providers"], list)
-            or not all(isinstance(p, dict) and {"provider", "anchor"} <= p.keys() and isinstance(p["provider"], str)
-                       and p["provider"].strip() for p in frontier["providers"])):
+    run_id, frontier, cursor = record["run_id"], record["frontier"], record["next_cursor"]
+    if not (isinstance(run_id, str) and run_id.strip() and isinstance(frontier, dict)
+            and {"snapshot_id", "captured_at", "providers"} <= frontier.keys()
+            and isinstance(frontier["captured_at"], str) and isinstance(frontier["providers"], list)
+            and all(isinstance(entry, dict) and {"provider", "anchor"} <= entry.keys()
+                    and isinstance(entry["provider"], str) and entry["provider"].strip()
+                    for entry in frontier["providers"])):
         raise ReviewError("coverage record needs a run_id and a frontier with snapshot_id, captured_at and providers")
-    from uuid import UUID
-    try:
-        if str(UUID(frontier["snapshot_id"])) != frontier["snapshot_id"]:
-            raise ValueError
-    except (ValueError, TypeError, AttributeError) as error:
-        raise ReviewError("frontier.snapshot_id must be a canonical UUID") from error
-    keys = {}
+    _canonical_uuid(frontier["snapshot_id"], "frontier.snapshot_id must be a canonical UUID")
+    keys = []
     for field in ("analyzed_sources", "pending_sources"):
         refs = record[field]
         if not isinstance(refs, list) or len(refs) > MAX_REFS:
             raise ReviewError(f"{field} must be a list of at most {MAX_REFS} references")
-        keys[field] = [source_identity(ref, strict_namespace=True) for ref in refs]
-        if len(set(keys[field])) != len(keys[field]):
+        found = [source_identity(ref, strict_namespace=True) for ref in refs]
+        if len(set(found)) != len(found):
             raise ReviewError(f"{field} repeats an exact source reference")
-    if set(keys["analyzed_sources"]) & set(keys["pending_sources"]):
+        keys.append(set(found))
+    if keys[0] & keys[1]:
         raise ReviewError("pending_sources overlaps analyzed_sources")
     if not isinstance(record["gaps"], list) or type(record["complete"]) is not bool:
         raise ReviewError("gaps must be a list and complete a boolean")
-    if record["next_cursor"] is not None and (not isinstance(record["next_cursor"], str) or not record["next_cursor"].strip()):
+    if cursor is not None and (not isinstance(cursor, str) or not cursor.strip()):
         raise ReviewError("next_cursor must be null or a nonempty string")
-    if record["complete"] and (record["pending_sources"] or record["gaps"] or record["next_cursor"] is not None):
+    if record["complete"] and (record["pending_sources"] or record["gaps"] or cursor is not None):
         raise ReviewError("complete requires no pending sources, gaps or continuation")
 
 
 def _requested(manifest, refs, what):
-    """Resolve caller-supplied references to this batch's assembled-or-not sources; any mismatch refuses everything."""
     by_key = {source["key"]: source for source in manifest["sources"]}
     found, problems = {}, []
     for number, ref in enumerate(refs):
+        where = f"{what}[{number}]"
         try:
             key = source_identity(ref)
         except ReviewError as error:
-            problems.append(f"{what}[{number}]: {error}")
+            problems.append(f"{where}: {error}")
             continue
         source = by_key.get(key)
         if source is None:
-            problems.append(f"{what}[{number}]: {ref.get('record_id')} revision {ref.get('revision')} is not in this batch "
+            problems.append(f"{where}: {ref.get('record_id')} revision {ref.get('revision')} is not in this batch "
                             "(stale or mismatched reference)")
-        elif any(field not in IDENTITY_FIELDS and source["ref"].get(field) != value for field, value in ref.items()):
-            problems.append(f"{what}[{number}]: {source['id']} differs from the batch's reference (stale or mismatched)")
+        elif any(name not in IDENTITY_FIELDS and source["ref"].get(name) != value for name, value in ref.items()):
+            problems.append(f"{where}: {source['id']} differs from the batch's reference (stale or mismatched)")
         else:
             found[key] = source
     if problems:
@@ -642,8 +638,9 @@ def _requested(manifest, refs, what):
     return list(found.values())
 
 
-def build_coverage(manifest, run_id, *, reviewed=(), unresolved=(), next_cursor=None, operation_prefix="overseer-coverage"):
-    """``overseer.coverage.record`` requests for this batch; ``reviewed`` is the caller's explicit attestation."""
+def build_coverage(manifest, run_id, *, reviewed=(), unresolved=(), next_cursor=None,
+                   operation_prefix="overseer-coverage"):
+    """``overseer.coverage.record`` requests; only ``reviewed``, the caller's attestation, counts as analyzed."""
     if not isinstance(run_id, str) or not run_id.strip():
         raise ReviewError("an admitted extraction run_id is required")
     if manifest.get("frontier") is None:
@@ -651,60 +648,59 @@ def build_coverage(manifest, run_id, *, reviewed=(), unresolved=(), next_cursor=
     if not OPERATION_ID.match(operation_prefix + ":0") or operation_prefix.lower().startswith("run:"):
         raise ReviewError("operation prefix must be a valid operation ID start and not use the reserved run: namespace")
     chosen = _requested(manifest, list(reviewed), "reviewed_sources")
-    unfit = [s["id"] + " is " + s["status"] for s in chosen if s["status"] != "assembled"]
+    unfit = [f"{source['id']} is {source['status']}" for source in chosen if source["status"] != "assembled"]
     if unfit:
         raise ReviewError("sources without complete verified content cannot be marked reviewed: " + ", ".join(unfit))
-    present, reasons, absent = {s["key"]: s for s in manifest["sources"]}, [], {}
+    present = {source["key"]: source for source in manifest["sources"]}
+    reasons, absent = [], {}
     for number, entry in enumerate(unresolved):
-        if not isinstance(entry, dict) or set(entry) != {"source_ref", "reason"} or not isinstance(entry["reason"], str) \
-                or not entry["reason"].strip() or len(entry["reason"]) > 2000:
-            raise ReviewError(f"unresolved[{number}] needs a source_ref and a reason of 1-2000 characters")
+        where = f"unresolved[{number}]"
+        if not (isinstance(entry, dict) and set(entry) == {"source_ref", "reason"}
+                and isinstance(entry["reason"], str) and entry["reason"].strip() and len(entry["reason"]) <= 2000):
+            raise ReviewError(f"{where} needs a source_ref and a reason of 1-2000 characters")
         ref = entry["source_ref"]
         try:
             key = source_identity(ref, strict_namespace=True)
         except ReviewError as error:
-            raise ReviewError(f"unresolved[{number}]: {error}") from error
+            raise ReviewError(f"{where}: {error}") from error
         if key in present:
-            _requested(manifest, [ref], f"unresolved[{number}]")  # a source in the batch must carry coherent metadata
+            _requested(manifest, [ref], where)
         elif absent.setdefault(key, ref) != ref:
-            raise ReviewError(f"unresolved[{number}]: the same source is declared twice with different reference metadata")
+            raise ReviewError(f"{where}: the same source is declared twice with different reference metadata")
         reasons.append((key, identity_ref(ref), entry["reason"]))
-    analyzed = {s["key"]: s for s in chosen}
+    analyzed = {source["key"] for source in chosen}
     clash = [present[key]["id"] for key, _, _ in reasons if key in analyzed]
     if clash:
         raise ReviewError("sources cannot be both reviewed and unresolved: " + ", ".join(clash))
-    gaps = list(manifest["gaps"]) + [{"code": "unresolved_source", "source": identity, "reason": reason}
-                                      for _, identity, reason in reasons]
-    gaps = list({canonical(gap): gap for gap in gaps}.values())
-    gaps.sort(key=canonical)
-    ordered = sorted(manifest["sources"], key=lambda s: s["key"])
-    done = [s["ref"] for s in ordered if s["key"] in analyzed]
-    waiting = {s["key"]: s["ref"] for s in ordered if s["key"] not in analyzed}
-    waiting.update(absent)  # originally saved references the batch could not deliver: declared unread, never analyzed
+    gaps = _distinct([*manifest["gaps"], *({"code": "unresolved_source", "source": identity, "reason": reason}
+                                           for _, identity, reason in reasons)])
+    done = [present[key]["ref"] for key in sorted(present) if key in analyzed]
+    # Sources the batch could not deliver are declared unread beside the ones nobody attested.
+    waiting = {**{key: source["ref"] for key, source in present.items() if key not in analyzed}, **absent}
     pending = [waiting[key] for key in sorted(waiting)]
     errors = manifest["errors"]
     whole = (not errors and not pending and not gaps and next_cursor is None and bool(done)
-             and all(e["chain"] == "complete" for e in manifest["episodes"]))
+             and all(episode["chain"] == "complete" for episode in manifest["episodes"]))
     count = max(-(-len(done) // MAX_REFS), -(-len(pending) // MAX_REFS), 1)
     requests = []
     for index in range(count):
+        span, last = slice(index * MAX_REFS, (index + 1) * MAX_REFS), index == count - 1
         record = {"schema_version": 1, "run_id": run_id, "frontier": manifest["frontier"],
-                  "analyzed_sources": done[index * MAX_REFS:(index + 1) * MAX_REFS],
-                  "pending_sources": pending[index * MAX_REFS:(index + 1) * MAX_REFS],
-                  "gaps": gaps if index == 0 else [], "complete": whole and index == count - 1,
-                  "next_cursor": next_cursor if index == count - 1 else None}
+                  "analyzed_sources": done[span], "pending_sources": pending[span],
+                  "gaps": [] if index else gaps, "complete": whole and last,
+                  "next_cursor": next_cursor if last else None}
         validate_coverage_record(record)
+        operation_id = f"{operation_prefix}:{digest(canonical(record))[:40]}"
         requests.append({"operation": "overseer.coverage.record",
-                         "arguments": {"record": record, "operation_id": f"{operation_prefix}:{digest(canonical(record))[:40]}"}})
+                         "arguments": {"record": record, "operation_id": operation_id}})
     return {"requests": requests, "summary": {
-        "batch_id": manifest["batch_id"], "requests": count, "analyzed_sources": len(done), "pending_sources": len(pending),
-        "gaps": len(gaps), "unresolved_not_in_batch": len(absent), "chains": manifest["summary"]["chains"],
-        "fetch_complete": manifest["summary"]["fetch_complete"], "batch_complete": whole,
-        "errors": len(errors), "note": "analyzed_sources is only what the reviewed list attests; this does not finish the "
-                                         "workflow, and complete describes this batch only"}}
+        "batch_id": manifest["batch_id"], "requests": count, "analyzed_sources": len(done),
+        "pending_sources": len(pending), "gaps": len(gaps), "unresolved_not_in_batch": len(absent),
+        "chains": manifest["summary"]["chains"], "fetch_complete": manifest["summary"]["fetch_complete"],
+        "batch_complete": whole, "errors": len(errors),
+        "note": "analyzed_sources is only what the reviewed list attests; this does not finish the workflow, and "
+                "complete describes this batch only"}}
 
-
-# ---- command line ---------------------------------------------------------------------------------------------
 
 def _read(path):
     try:
@@ -713,11 +709,11 @@ def _read(path):
         raise ReviewError(f"{path}: cannot read: {error}") from error
 
 
-def _json(path):
-    return parse_documents(_read(path), str(path))[0]
-
-
-def _list(value, key):
+def _listed(path, key):
+    """The JSON list of a file, bare or under ``key``; [] without a file."""
+    if not path:
+        return []
+    value = parse_documents(_read(path), str(path))[0]
     value = value.get(key) if isinstance(value, dict) else value
     if not isinstance(value, list):
         raise ReviewError(f"expected a JSON list (or an object with {key})")
@@ -734,43 +730,45 @@ def main(argv=None, stdin=None, stdout=None):
     build.add_argument("--line-chars", type=int, default=LINE_CHARS)
     build.add_argument("--replace", action="store_true")
     build.add_argument("responses", nargs="+")
-    check = commands.add_parser("verify")
-    check.add_argument("batch")
+    commands.add_parser("verify").add_argument("batch")
     cover = commands.add_parser("coverage")
     cover.add_argument("batch")
     cover.add_argument("--run-id", required=True)
-    cover.add_argument("--reviewed")
-    cover.add_argument("--unresolved")
-    cover.add_argument("--next-cursor")
+    for option in ("--reviewed", "--unresolved", "--next-cursor"):
+        cover.add_argument(option)
     cover.add_argument("--operation-prefix", default="overseer-coverage")
     args = parser.parse_args(argv)
+
+    def show(value, **options):
+        print(json.dumps(value, indent=2, **options), file=out)
+
     try:
         if args.command == "assemble":
-            manifest, pages = assemble(load_items(args.responses, stdin), page_chars=args.page_chars, line_chars=args.line_chars)
+            manifest, pages = assemble(load_items(args.responses, stdin), page_chars=args.page_chars,
+                                       line_chars=args.line_chars)
             problems = verify_pages(manifest, pages)
             if problems:
                 raise ReviewError("internal rendering check failed: " + "; ".join(problems))
             write_batch(manifest, pages, args.out, replace=args.replace)
-            print(json.dumps({"out": args.out, "read_every_page": [p["file"] for p in manifest["pages"]],
-                              "summary": manifest["summary"], "errors": manifest["errors"],
-                              "pending": [{"source": s["id"], "reasons": s["reasons"]} for s in manifest["sources"]
-                                          if s["status"] == "pending"],
-                              "episodes_not_proven_complete": [{"id": e["id"], "chain": e["chain"]} for e in manifest["episodes"]
-                                                             if e["chain"] != "complete"]},
-                             indent=2, ensure_ascii=False), file=out)
+            show({"out": args.out, "read_every_page": [page["file"] for page in manifest["pages"]],
+                  "summary": manifest["summary"], "errors": manifest["errors"],
+                  "pending": [{"source": source["id"], "reasons": source["reasons"]}
+                              for source in manifest["sources"] if source["status"] == "pending"],
+                  "episodes_not_proven_complete": [{"id": episode["id"], "chain": episode["chain"]}
+                                                   for episode in manifest["episodes"]
+                                                   if episode["chain"] != "complete"]}, ensure_ascii=False)
             return 1 if manifest["errors"] else 0
         manifest, pages = load_batch(args.batch)
         problems = verify_pages(manifest, pages)
         if args.command == "verify":
-            print(json.dumps({"ok": not problems, "problems": problems}, indent=2), file=out)
+            show({"ok": not problems, "problems": problems})
             return 1 if problems else 0
         if problems:
             raise ReviewError("the batch on disk no longer matches its manifest: " + "; ".join(problems))
-        reviewed = _list(_json(args.reviewed), "reviewed_sources") if args.reviewed else []
-        unresolved = _list(_json(args.unresolved), "unresolved") if args.unresolved else []
-        print(json.dumps(build_coverage(manifest, args.run_id, reviewed=reviewed, unresolved=unresolved,
-                                        next_cursor=args.next_cursor, operation_prefix=args.operation_prefix),
-                         indent=2, ensure_ascii=False), file=out)
+        reviewed = _listed(args.reviewed, "reviewed_sources")
+        unresolved = _listed(args.unresolved, "unresolved")
+        show(build_coverage(manifest, args.run_id, reviewed=reviewed, unresolved=unresolved,
+                            next_cursor=args.next_cursor, operation_prefix=args.operation_prefix), ensure_ascii=False)
         return 0
     except ReviewError as error:
         print(f"overseer_review: {error}", file=sys.stderr)

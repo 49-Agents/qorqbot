@@ -1,113 +1,107 @@
-"""Bounded logical runtime fingerprints for offline managed preparation."""
-from __future__ import annotations
-
 import hashlib
-import re
 import sqlite3
 import struct
 
-from .support import digest, relative
 from .layout_intent import _conflict
+from .support import digest, is_hex, relative
 
-# The existing authored/inventory inspectors use a 100,000 entry bound. Runtime
-# bytes are bounded by the existing 1 GiB database inspection limit.
 MAX_ROWS = 100000
 MAX_BYTES = 1024 * 1024 * 1024
 MAX_VALUE = 16 * 1024 * 1024
 
 
 def _encoded(value):
+    """The value's type tag, its length in 8 bytes and its bytes."""
     if value is None:
-        tag, data = b'n', b''
+        tag, data = b"n", b""
     elif isinstance(value, int):
-        tag, data = b'i', str(value).encode('ascii')
+        tag, data = b"i", str(value).encode("ascii")
     elif isinstance(value, float):
-        tag, data = b'f', struct.pack('>d', value)
+        tag, data = b"f", struct.pack(">d", value)
     elif isinstance(value, str):
-        tag, data = b't', value.encode('utf-8')
+        tag, data = b"t", value.encode("utf-8")
     elif isinstance(value, bytes):
-        tag, data = b'b', value
+        tag, data = b"b", value
     else:
-        raise _conflict('Unsupported SQLite value in managed runtime evidence')
+        raise _conflict("Unsupported SQLite value in managed runtime evidence")
     if len(data) > MAX_VALUE:
-        raise _conflict('Runtime value exceeds managed inspection bound')
-    return tag + len(data).to_bytes(8, 'big') + data
+        raise _conflict("Runtime value exceeds managed inspection bound")
+    return tag + len(data).to_bytes(8, "big") + data
+
+
+def feed(hasher, *values):
+    """Hash the encoded values; gives the number of bytes hashed."""
+    raw = b"".join(map(_encoded, values))
+    hasher.update(raw)
+    return len(raw)
 
 
 def _feed(hash_, row):
-    size = 0
-    for value in ('row', *row):
-        encoded = _encoded(value)
-        size += len(encoded)
-        hash_.update(encoded)
-    return size
+    return feed(hash_, "row", *row)
 
 
-def snapshot(conn, paths, change_id, *, require_unused=True):
-    """Fingerprint every table, plus the exact effects excluded from projection.
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
 
-    Caller provides an immutable offline connection under the authoring lock.
-    Unknown tables are fully fingerprinted, never excluded.
-    """
+
+def is_content_table(name):
+    return not name.startswith("sqlite_") or name == "sqlite_sequence"
+
+
+def _check_request(conn, paths, change_id, require_unused):
     if not isinstance(paths, (list, tuple)) or len(paths) > MAX_ROWS:
-        raise _conflict('Invalid managed runtime path set')
+        raise _conflict("Invalid managed runtime path set")
     try:
         for path in paths:
             relative(path)
     except (TypeError, ValueError) as exc:
-        raise _conflict('Unsafe managed runtime path') from exc
+        raise _conflict("Unsafe managed runtime path") from exc
     if (len(set(paths)) != len(paths) or bool(paths) != bool(change_id)
-            or (change_id is not None and (not isinstance(change_id, str)
-                                           or not re.fullmatch(r'chg_[0-9a-f]{32}', change_id)))):
-        raise _conflict('Invalid managed runtime event identity')
-    selected = set(paths)
+            or change_id is not None and not (isinstance(change_id, str) and change_id.startswith("chg_") and is_hex(change_id[4:], 32))):
+        raise _conflict("Invalid managed runtime event identity")
     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE)
-    schema = [tuple(row) for row in conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name LIMIT 100001')]
+    schema = [tuple(row) for row in conn.execute(
+        f"SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name LIMIT {MAX_ROWS + 1}")]
     if len(schema) > MAX_ROWS:
-        raise _conflict('Runtime schema exceeds managed inspection bound')
-    names = {row[1] for row in schema if row[0] == 'table'}
-    if not {'meta', 'changes', 'change_files', 'inventory', 'sqlite_sequence'} <= names:
-        raise _conflict('Runtime schema lacks required managed evidence tables')
-    if require_unused and change_id is not None and conn.execute('SELECT 1 FROM changes WHERE change_id=?', (change_id,)).fetchone():
-        raise _conflict('Managed event identity already exists')
-    if require_unused and change_id is not None and conn.execute('SELECT 1 FROM change_files WHERE change_id=?', (change_id,)).fetchone():
-        raise _conflict('Managed event file identity already exists')
-    tables, projection, old_inventory = {}, {}, {path: None for path in sorted(selected)}
-    total_rows, total_bytes = 0, 0
-    for name in sorted(names):
-        if name.startswith('sqlite_') and name != 'sqlite_sequence':
-            continue
-        quoted = '"' + name.replace('"', '""') + '"'
-        columns = [row[1] for row in conn.execute('PRAGMA table_info(' + quoted + ')')]
-        positions = {column: index + 1 for index, column in enumerate(columns)}
-        whole, protected = hashlib.sha256(), hashlib.sha256()
-        count, kept = 0, 0
-        for row in conn.execute('SELECT rowid,* FROM ' + quoted + ' ORDER BY rowid'):
-            row = tuple(row)
+        raise _conflict("Runtime schema exceeds managed inspection bound")
+    names = {name for kind, name, *_ in schema if kind == "table"}
+    if not {"meta", "changes", "change_files", "inventory", "sqlite_sequence"} <= names:
+        raise _conflict("Runtime schema lacks required managed evidence tables")
+    if require_unused and change_id is not None:
+        for table, label in (("changes", "event"), ("change_files", "event file")):
+            if conn.execute(f"SELECT 1 FROM {table} WHERE change_id=?", (change_id,)).fetchone():
+                raise _conflict(f"Managed {label} identity already exists")
+    return schema, names
+
+
+def snapshot(conn, paths, change_id, *, require_unused=True):
+    """The bounded fingerprint of every table, whole and without the rows that the update of ``paths`` changes."""
+    schema, names = _check_request(conn, paths, change_id, require_unused)
+    # Table: (column, values) of the rows the update may change.
+    effects = {"inventory": ("path", set(paths)), "changes": ("change_id", {change_id}), "change_files": ("change_id", {change_id}),
+               "sqlite_sequence": ("name", {"changes"})} if paths else {}
+    tables, protected, inventory, rows, size = {}, {}, dict.fromkeys(sorted(paths)), 0, 0
+    for name in sorted(filter(is_content_table, names)):
+        columns = ["rowid", *(row[1] for row in conn.execute(f"PRAGMA table_info({quoted(name)})"))]
+        column, changing = effects.get(name, ("rowid", ()))
+        position, whole, rest, count, kept = columns.index(column), hashlib.sha256(), hashlib.sha256(), 0, 0
+        for row in conn.execute(f"SELECT rowid,* FROM {quoted(name)} ORDER BY rowid"):
             count += 1
-            total_rows += 1
-            if total_rows > MAX_ROWS:
-                raise _conflict('Runtime rows exceed managed inspection bound')
-            total_bytes += _feed(whole, row)
-            if total_bytes > MAX_BYTES:
-                raise _conflict('Runtime contents exceed managed inspection bound')
-            excluded = False
-            if selected and name == 'inventory' and row[positions['path']] in selected:
-                path = row[positions['path']]
-                old_inventory[path] = {'sha256': row[positions['sha256']], 'bytes': row[positions['size']]}
-                excluded = True
-            elif selected and name in ('changes', 'change_files') and row[positions['change_id']] == change_id:
-                excluded = True
-            elif selected and name == 'sqlite_sequence' and row[positions['name']] == 'changes':
-                excluded = True
-            if not excluded:
-                _feed(protected, row)
+            if rows + count > MAX_ROWS:
+                raise _conflict("Runtime rows exceed managed inspection bound")
+            size += _feed(whole, row)
+            if size > MAX_BYTES:
+                raise _conflict("Runtime contents exceed managed inspection bound")
+            if row[position] not in changing:
+                _feed(rest, row)
                 kept += 1
-        tables[name] = {'rows': count, 'sha256': whole.hexdigest()}
-        projection[name] = {'rows': kept, 'sha256': protected.hexdigest()}
+            elif name == "inventory":
+                inventory[row[position]] = {"sha256": row[columns.index("sha256")], "bytes": row[columns.index("size")]}
+        rows += count
+        tables[name] = {"rows": count, "sha256": whole.hexdigest()}
+        protected[name] = {"rows": kept, "sha256": rest.hexdigest()}
     sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='changes'").fetchone()
-    feed = conn.execute('SELECT COALESCE(MAX(sequence),0) FROM changes').fetchone()[0]
-    return {'schema_sha256': digest(schema), 'tables': tables, 'protected': projection,
-            'changed_inventory_before': dict(sorted(old_inventory.items())),
-            'changes_sequence_before': sequence[0] if sequence else None, 'feed_head': feed,
-            'inspection': {'rows': total_rows, 'bytes': total_bytes, 'row_limit': MAX_ROWS, 'byte_limit': MAX_BYTES}}
+    return {"schema_sha256": digest(schema), "tables": tables, "protected": protected, "changed_inventory_before": inventory,
+            "changes_sequence_before": sequence and sequence[0],
+            "feed_head": conn.execute("SELECT COALESCE(MAX(sequence),0) FROM changes").fetchone()[0],
+            "inspection": {"rows": rows, "bytes": size, "row_limit": MAX_ROWS, "byte_limit": MAX_BYTES}}

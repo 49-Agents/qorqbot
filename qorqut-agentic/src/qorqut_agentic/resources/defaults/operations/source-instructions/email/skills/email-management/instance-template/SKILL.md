@@ -2,12 +2,12 @@
 
 This folder is the owner's own mail guidance for this Qorqut instance. It was copied once from the
 Email Management package template. Later preparation never overwrites edits, and every agent that
-holds Email Management reads the same files. It starts neutral: no accounts, addresses or
-preferences are recorded until the owner states them.
+holds Email Management reads the same files. It starts neutral: no accounts or addresses are
+recorded until the owner states them.
 
 ## Read for email work
 
-1. [`instructions.md`](instructions.md): the owner's preferences and the default rules.
+1. [`instructions.md`](instructions.md): the rules for mail work.
 2. [`inboxes/README.md`](inboxes/README.md) and the inbox files beside it: the accounts, addresses and
    aliases the owner uses.
 3. [`providers/README.md`](providers/README.md): how mail is reached from this instance (a connector,
@@ -29,11 +29,13 @@ one exists, its provider's guide.
 
 ## Changing these instructions
 
-When the owner states a new fact or preference about mail, write it into the file that fits:
-a preference in `instructions.md`, an account or alias in a file under `inboxes/`, a way of reaching
-a provider in `providers/`. Then tell the owner what changed and in which file. The change applies
-the next time a file is read; no publication or restart is needed.
+When the owner states a new fact about mail, write it into the file that fits: an account, address
+or alias in a file under `inboxes/`, a way of reaching a provider in `providers/`. Then tell the
+owner what changed and in which file. The change applies the next time a file is read; no
+publication or restart is needed.
 
-Edit only these local files. Do not put preferences in generated skill files, package source, chat
-alone or Tasks. Never write a password, app password, API key, token or verification code here;
+A preference about how mail is handled ("always copy my assistant", "never send from this
+alias") is not a fact. Relay the owner's words to Ordubashy, who proposes it with preference_set for the owner to approve the diff. Do not
+write it into `instructions.md` or any other file here, generated skill files, package source or
+Tasks. Never write a password, app password, API key, token or verification code here;
 write where sign-in lives instead (for example "signed in in the managed browser").
