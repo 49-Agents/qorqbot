@@ -339,6 +339,13 @@ class PreparationBusyRetryTests(PreparationFixture):
                             self.assertEqual(marker in text, marker == body)
                     notice = owner_rules_context(result, self.workspace, session, False, runtime, SimpleNamespace(), 400)
                     self.assertEqual(name in notice, body is not None)
+                    # With the composed start file and the installed skill, the block holds exactly the rule, although
+                    # the skill's own text has a preferences heading too.
+                    if runtime == 'claude-code':
+                        block = owner_rules_context(result, self.workspace, session + '-start', False, runtime,
+                                                    SimpleNamespace(), 400, block_room=9500)
+                        self.assertEqual(f'ask the owner.\n\n{body}\n\nEnd of preferences for {name}.' in block,
+                                         body is not None)
 
             # A workspace prepared without a rule also receives one added later.
             rule.unlink()

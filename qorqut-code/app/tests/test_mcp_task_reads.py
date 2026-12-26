@@ -216,6 +216,14 @@ class TaskGetPresentationTests(unittest.TestCase):
             self.assertNotIn(key, shown)
         self.assertEqual(shown["note_count"], 0)
 
+    def test_a_whole_task_in_place_of_a_receipt_keeps_the_handover_index(self):
+        # A report whose outcome cannot be found answers with the Task and its notes, not with a receipt.
+        value = {"status": "ok", "data": {"task": task(), "handover_notes": ["note-1"]}}
+
+        shown = present("tasks_outcome_report", value, "compact")
+
+        self.assertEqual(shown["data"]["handover_notes"], ["note-1"])
+
     def test_full_detail_is_the_canonical_task(self):
         value = {"status": "ok", "data": {"task": task()}}
 
@@ -272,6 +280,28 @@ class TaskReadIntegrationTests(TaskHarness):
 
         empty = self.task(None, title="A Task without comments")
         self.assertEqual(self.agent_read("tasks_get", task_id=empty["id"])["task"]["notes"]["count"], 0)
+
+    def test_a_write_receipt_names_no_older_handover_notes(self):
+        made = self.commented_task()
+        at = timestamp()
+        with self.db.transaction() as uow:
+            uow.repository("compactions", project_id=None).insert(dict(id="filing", agent_id=self.lead, reason="context",
+                requested_at=at, request_json={}, listed_from=at, listed_until=at, filed_at=at, filing_json={},
+                opened_at=None, opened_json=None))
+
+        def comment(text, **more):
+            return self.agent_read("tasks_comment", task_id=made["id"], text=text, idempotency_key=text, **more)
+
+        handed = comment("Handoff: the draft is in the folder")
+        # The note this call wrote is one of them: the list says so and stays.
+        self.assertIn(handed["task"]["note"]["id"], handed["handover_notes"])
+
+        wrote = comment("Sent the draft")
+        self.assertNotIn("handover_notes", wrote)
+        self.assertEqual((set(wrote["task"]["note"]), wrote["task"]["note_count"]), ({"id"}, 5))
+        self.assertIn("handover_notes", comment("Again", response_detail="full"))
+        read = self.agent_read("tasks_get", task_id=made["id"], notes_limit=10)["task"]
+        self.assertIn("Handoff: the draft is in the folder", [row["body"] for row in read["notes"]])
 
     def test_only_what_a_filing_wrote_is_a_handover_note(self):
         made = self.commented_task()

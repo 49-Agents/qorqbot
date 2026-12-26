@@ -16,8 +16,9 @@ from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient, load_r
                      receipt_path as delivery_receipt_path, write_json_private, write_text_private)
 from .transcript_snapshot import run as snapshot_transcript
 from .environment import bootstrap_environment_context
-from qorqut_agentic.behavior.instructions import (BOOTSTRAP_BUDGET, EXTENSION_REST_FILE, FIRST_CONVERSATION_SKILLS,
-                                                  from_prepared, bootstrap_failure, extension_notes, render_skills)
+from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, BOOTSTRAP_BUDGET, EXTENSION_REST_FILE,
+                                                  FIRST_CONVERSATION_SKILLS, from_prepared, bootstrap_failure,
+                                                  extension_notes, render_skills)
 
 LIFECYCLE_EVENTS = frozenset({"startup", "resume", "clear", "compact", "fork"})
 
@@ -25,15 +26,33 @@ LIFECYCLE_EVENTS = frozenset({"startup", "resume", "clear", "compact", "fork"})
 CLAUDE_HOOK_LIMIT = 9_500
 
 
+def extension_items(response, point):
+    """The entries with a text that the bootstrap answer carries for ``point`` (``extension_hooks``)."""
+    items = (response.get("extension_hooks") or {}).get(point) if isinstance(response.get("extension_hooks"), dict) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and all(
+        isinstance(item.get(key), str) and item[key] for key in ("extension_id", "entry_id", "name", "text"))]
+
+
+def following_length(response, point, instructions, recovering):
+    """How many characters still follow a start's own texts: the extension notes for ``point``, all shown whole, and the
+    line that ends a recovery (``run``)."""
+    try:
+        texts = ["\n\n" + instructions.render("extension-hook-text", NAME=item["name"], TEXT=item["text"])
+                 for item in extension_items(response, point)]
+        if recovering:
+            texts.append(instructions.render("startup-recovered"))
+    except KeyError:
+        return CLAUDE_HOOK_LIMIT  # Unknown, so nothing optional is added.
+    return sum(map(len, texts))
+
+
 def extension_texts(response, point, own, limit, instructions, workspace, client):
     """``own`` followed by the texts the bootstrap answer carries for ``point`` (``extension_hooks``), within ``limit``.
     What does not fit goes to the point's rest file, which the text points to. The delivered entries wait on ``client``
     until the output is written. Without such texts ``own`` comes back as it is."""
-    items = (response.get("extension_hooks") or {}).get(point) if isinstance(response.get("extension_hooks"), dict) else None
-    if not isinstance(items, list) or not items:
-        return own
-    items = [item for item in items if isinstance(item, dict) and all(
-        isinstance(item.get(key), str) and item[key] for key in ("extension_id", "entry_id", "name", "text"))]
+    items = extension_items(response, point)
     if not items:
         return own
     rest_file = EXTENSION_REST_FILE.format(point=point)
@@ -103,7 +122,8 @@ def preferences_read_with(workspace):
     return f"send {request} on stdin to {shlex.quote(str(Path(workspace) / '.qorqut/agentic'))}"
 
 
-def owner_rules_context(response, workspace, session_id, is_prompt, runtime, client, limit, source=None):
+def owner_rules_context(response, workspace, session_id, is_prompt, runtime, client, limit, source=None,
+                        block_room=None):
     """Stage this conversation's preference delivery and reset changed Claude skill reads.
 
     Skills: a conversation with no delivered record gets the current line at a start. A start against a saved
@@ -111,9 +131,13 @@ def owner_rules_context(response, workspace, session_id, is_prompt, runtime, cli
     that differ from the record are reset in the same step: a resumed conversation without a record may have read
     a skill before it got its first preference. General preferences: the text is given when what the conversation
     holds (``owner_rules.held_preferences``; ``source`` is a start's lifecycle) is not the current one. Nothing is
-    recorded as given unless it was delivered; otherwise the prompt hook retries the difference."""
+    recorded as given unless it was delivered; otherwise the prompt hook retries the difference.
+
+    ``block_room`` is the room for a notice that carries preference lines themselves
+    (``owner_rules.with_preference_blocks``), given where a conversation of Ordubashy on Claude can be starting; a prompt
+    starts one only while nothing was recorded as given."""
     from .owner_rules import (delivery_record, held_preferences, notice, preferences_notice, valid_preferences,
-                              valid_rules)
+                              valid_rules, with_preference_blocks)
     rules = valid_rules(response.get('owner_rules'))
     preferences = valid_preferences(response.get('preferences'))
     if rules is None and preferences is None:
@@ -124,12 +148,18 @@ def owner_rules_context(response, workspace, session_id, is_prompt, runtime, cli
     try:
         with delivery_record(path) as record:
             previous, told = record['rules'], record.get('preferences')
-            keep, line, changed = previous, '', []
+            keep, line, changed, names = previous, '', [], []
+            fresh = not record.present
+            start = fresh and not is_prompt
+            if is_prompt and not fresh:
+                block_room = None
             if rules is not None:
                 changed = sorted(name for name in previous.keys() | rules.keys() if previous.get(name) != rules.get(name))
-                fresh = not record.present
-                names = sorted(rules) if fresh and not is_prompt else changed
-                line = notice(names, start=fresh and not is_prompt, limit=limit)
+                names = sorted(rules) if start else changed
+                if block_room is not None and source == 'compact':
+                    # A compaction drops what a hook said at the start, so the start-held skills are told again.
+                    names = sorted({*names, *(rules.keys() & set(ALWAYS_SKILLS))})
+                line = notice(names, start=start, limit=limit)
                 if line or not names:
                     keep = rules
             text, holds = '', told
@@ -142,6 +172,9 @@ def owner_rules_context(response, workspace, session_id, is_prompt, runtime, cli
                                               limit=limit - len(line) - 2 if line else limit)
                     if text:
                         holds = current
+            if line and block_room is not None:
+                line = with_preference_blocks(workspace, names, rules, start=start, line=line, rest=text,
+                                              limit=block_room)
             if line or text or record.damaged or holds != told:
                 client.owner_rules_delivery = (path, {'rules': keep, **({'preferences': holds} if holds else {})})
             client.owner_rules_pending = (rules is not None and keep != rules
@@ -282,6 +315,13 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     intake = instructions.render("operational-intake") if coordinator and remind else ''
     hook_limit = CLAUDE_HOOK_LIMIT if runtime == "claude-code" else BOOTSTRAP_BUDGET
     message = owner_turn and owner_extension
+    # A conversation starts with its session start, or with the first prompt after a start whose preparation was still
+    # pending. Only then, for Ordubashy on Claude, may the notice carry preference lines themselves.
+    starting = bool(coordinator) and runtime == "claude-code" and (recovering if is_prompt else lifecycle != "resume")
+
+    def room_for_blocks(point, room):
+        return room - following_length(response, point, instructions, recovering) if starting else None
+
     context = response.get("mandatory_context")
     if isinstance(context, dict):
         context = context.get("rendered")
@@ -298,7 +338,8 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     if is_prompt:
         own = '\n\n'.join(filter(None, (first, intake, reminder)))
         room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
-        rules_notice = owner_rules_context(response, workspace, session_id, True, runtime, client, room)
+        rules_notice = owner_rules_context(response, workspace, session_id, True, runtime, client, room,
+                                           block_room=room_for_blocks("owner_message" if message else None, room))
         prompt_context = '\n\n'.join(filter(None, (first, rules_notice, intake, reminder)))
         if len(prompt_context) > BOOTSTRAP_BUDGET:
             raise DomainError("invalid_bootstrap", "Combined bootstrap exceeds its character budget")
@@ -313,7 +354,8 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions, max_chars=2400)
         own = '\n\n'.join(filter(None, (resume_cut, first, skill, setup, inventory)))
         room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
-        rules_notice = owner_rules_context(response, workspace, session_id, False, runtime, client, room, source=lifecycle)
+        rules_notice = owner_rules_context(response, workspace, session_id, False, runtime, client, room, source=lifecycle,
+                                           block_room=room_for_blocks("start", room))
         context = '\n\n'.join(filter(None, (resume_cut, first, rules_notice, skill, setup, inventory)))
         # The start texts of the agent's extensions follow Qorqbot's own: what does not fit the hook's room goes to a file.
         context = extension_texts(response, "start", context, hook_limit, instructions, workspace, client)

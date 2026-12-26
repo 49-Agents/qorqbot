@@ -16,6 +16,10 @@ MAX_RULE_BYTES = 2048
 MAX_TOTAL_BYTES = 320 * 1024
 CLEANUP_KEY = "core/cleanup-workflow/qorqut-cleanup"
 FRONTMATTER = re.compile(r"\A---\r?\n.*?\r?\n---(?:\r?\n|$)", re.S)
+# What ``insert`` writes between a skill's own text and the owner's preferences for it, around the skill's key.
+BEFORE_KEY = f"\n\n## Owner preferences\nThe owner's preferences for this skill (user-preferences/{PREFIX}"
+AFTER_KEY = (".md). Keep every required step, permission and Signoff above; if one conflicts with a step above, "
+             "ask the owner.\n\n")
 
 
 def native_key(view, kind, package_id, skill_id):
@@ -141,16 +145,22 @@ def insert(files, key, body):
         text = files["SKILL.md"].decode("utf-8")
         if not FRONTMATTER.match(text):
             return files, None, "Skill has no valid front matter"
-        heading = ("\n\n## Owner preferences\n"
-                   f"The owner's preferences for this skill (user-preferences/scoped/skills/{key}.md). "
-                   "Keep every required step, permission and Signoff above; if one conflicts with a step above, ask the owner.\n\n")
-        result = (text.rstrip() + heading + body.decode("utf-8").strip() + "\n").encode("utf-8")
+        result = (text.rstrip() + BEFORE_KEY + key + AFTER_KEY + body.decode("utf-8").strip() + "\n").encode("utf-8")
         problem = skill_file_problem("SKILL.md", result)
         if problem:
             return files, None, problem
         return {**files, "SKILL.md": result}, {"key": key, "hash": content_hash(body)}, None
     except (KeyError, UnicodeError, TypeError, ValueError) as exc:
         return files, None, f"Cannot insert the preferences: {exc}"
+
+
+def split_inserted(text, own):
+    """``(key, preferences)`` when the skill ``text`` is its own text ``own`` followed by exactly what ``insert`` adds,
+    else None."""
+    if not text.startswith(own + BEFORE_KEY) or not text.endswith("\n"):
+        return None
+    key, found, preferences = text[len(own) + len(BEFORE_KEY):-1].partition(AFTER_KEY)
+    return (key, preferences) if found and key and "\n" not in key else None
 
 
 def known_skills(view):

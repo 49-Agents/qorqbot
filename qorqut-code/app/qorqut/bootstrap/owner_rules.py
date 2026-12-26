@@ -1,5 +1,6 @@
 """What a running conversation is told of the owner's preferences: those for single skills as one bounded line naming the
-skills, the general ones as their text; and the validated record of what each conversation was given."""
+skills (at a conversation's start as their text, for skills the start file holds in full), the general ones as their text;
+and the validated record of what each conversation was given."""
 
 from contextlib import contextmanager
 import hashlib
@@ -141,6 +142,73 @@ def notice(names, *, start, limit=400):
         if len(line) <= limit:
             return line
     return ''
+
+
+def _whole_text(path):
+    """A managed file's whole text with its line ends as written; None for a link, an oversized or an unreadable file."""
+    from .client import path_has_symlink
+    try:
+        if path_has_symlink(path) or not path.is_file():
+            return None
+        with path.open('rb') as stream:
+            raw = stream.read(START_FILE_BYTES + 1)
+        return raw.decode('utf-8') if len(raw) <= START_FILE_BYTES else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _prepared_skill(start_file, name):
+    """The text the start file holds in full for the skill ``name``, or None when it does not hold it exactly once."""
+    opened = list(re.finditer(rf'^<skill name="{re.escape(name)}" path="[^"\n]*">\n', start_file, re.MULTILINE))
+    if len(opened) != 1:
+        return None
+    begin = opened[0].end()
+    following = start_file.find('\n<skill name="', begin)
+    end = start_file.rfind('\n</skill>', begin, len(start_file) if following < 0 else following)
+    return start_file[begin:end] if end >= 0 else None
+
+
+def preference_block(workspace, start_file, name, digest):
+    """The preferences of the skill ``name`` as a block of their own, or None when they cannot be proved complete: the
+    start file holds the skill's own text, the installed skill is exactly that text followed by inserted preferences, and
+    those are the ones ``digest`` names."""
+    from qorqut.agentic.skill_rules import PREFIX, split_inserted
+    from qorqut.catalog.packages import content_hash
+    own = _prepared_skill(start_file, name)
+    installed = _whole_text(workspace / '.claude/skills' / name / 'SKILL.md')
+    found = split_inserted(installed, own) if own is not None and installed is not None else None
+    if found is None:
+        return None
+    key, preferences = found
+    # The hash names the rule file's bytes; insertion trims them, and a file commonly ends with one newline.
+    if digest not in (content_hash(preferences.encode()), content_hash((preferences + '\n').encode())):
+        return None
+    return (f'## Complete preferences for {name}\nFrom user-preferences/{PREFIX}{key}.md\n'
+            "Replace this skill's earlier preferences. Keep every required step, permission and Signoff in the skill. "
+            'If a preference conflicts with a step, ask the owner.\n\n'
+            f'{preferences}\n\nEnd of preferences for {name}.')
+
+
+def with_preference_blocks(workspace, names, rules, *, start, line, rest, limit):
+    """The notice of a conversation's start: ``line``, or, for those of ``names`` whose own text the start file already
+    holds, their preferences in blocks of their own, so that these skills need not be opened again. A block is given only
+    whole: with ``rest``, which follows the notice, everything stays within ``limit``; else the skill stays in the line."""
+    from qorqut_agentic.behavior.instructions import ALWAYS_SKILLS
+    held = [name for name in ALWAYS_SKILLS if name in names and name in rules]
+    start_file = _whole_text(workspace / 'AGENTS.md') if held else None
+    if start_file is None:
+        return line
+    others, blocks = list(names), []
+    for name in held:
+        block = preference_block(workspace, start_file, name, rules[name])
+        if block is None:
+            continue
+        remaining = [other for other in others if other != name]
+        shorter = notice(remaining, start=start)
+        candidate = '\n\n'.join(filter(None, (shorter, *blocks, block)))
+        if (shorter or not remaining) and len('\n\n'.join(filter(None, (candidate, rest)))) <= limit:
+            others, blocks, line = remaining, [*blocks, block], candidate
+    return line
 
 
 def preferences_notice(text, read_with, *, limit):
