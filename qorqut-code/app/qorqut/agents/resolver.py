@@ -33,7 +33,7 @@ from qorqut.inbox.defaults import legacy_inbox_skill
 from qorqut.instance_paths import InstancePaths
 
 from . import cleanup_workflow
-from .context import MAX_CONTEXT_CHARACTERS, ContextSource, compose_context
+from .context import MAX_BRIEFING_CHARACTERS, MAX_CONTEXT_CHARACTERS, ContextSource, compose_context
 from .models import AgentProfile, EffectiveAgentConfig
 from .roles import SUPPORTED_GLOBAL_ROLES
 
@@ -263,21 +263,27 @@ def start_briefing(resolver, principal: Principal, data: dict, *, include_materi
     current work and the management intake. ``rendered`` is the text, within the room the mandatory context leaves.
     ``resolver`` is the resolver whose readers (``startup_context``, ``activity``, ``management``) compose it."""
     startup = getattr(resolver, 'startup_context', None)
-    briefing = (startup.bootstrap(principal, data, include_material=include_material) if startup
-                else resolver.briefing(principal, data))
     activity = getattr(resolver, 'activity', None)
+    team, team_material, intake_material = '', None, None
+    if activity:
+        team_result = activity.startup(principal, data, include_material=include_material)
+        team, team_material = team_result if include_material else (team_result, None)
+        management = getattr(resolver, 'management', None)
+        if management:
+            intake_result = management.startup(principal, data, include_material=include_material)
+            intake, intake_material = intake_result if include_material else (intake_result, None)
+            if intake: team = (team+'\n\n'+intake).strip()
+    reserve = MAX_CONTEXT_CHARACTERS - len(data['mandatory_context']['rendered']) - 2048 if team else MAX_CONTEXT_CHARACTERS
+    if startup:
+        # The team's work and the intake stand beside the inventory: the coordinator's lists get what they leave of the room.
+        room = min(MAX_BRIEFING_CHARACTERS, reserve) - (len(team) + 2 if team else 0)
+        briefing = startup.bootstrap(principal, data, include_material=include_material, room=room)
+    else:
+        briefing = resolver.briefing(principal, data)
     if not activity:
         if include_material and briefing.get('material') is not None:
             briefing['material'] = {'inventory': briefing['material'], 'team': [], 'management': None}
         return briefing
-    team_result = activity.startup(principal, data, include_material=include_material)
-    team, team_material = team_result if include_material else (team_result, None)
-    management = getattr(resolver, 'management', None)
-    intake_material = None
-    if management:
-        intake_result = management.startup(principal, data, include_material=include_material)
-        intake, intake_material = intake_result if include_material else (intake_result, None)
-        if intake: team = (team+'\n\n'+intake).strip()
     if not team:
         if include_material:
             briefing['material'] = {'inventory': briefing.get('material'), 'team': team_material, 'management': intake_material}
@@ -285,7 +291,6 @@ def start_briefing(resolver, principal: Principal, data: dict, *, include_materi
     # Existing container helpers already render work_briefing.
     # Keep the summary usable without replacing their running image.
     rendered = briefing.get('rendered', '') + '\n\n' + team
-    reserve = MAX_CONTEXT_CHARACTERS - len(data['mandatory_context']['rendered']) - 2048
     if len(rendered) > reserve:
         rendered = 'Before work, call agent_context_get(inventory=true) and follow next_cursor.\n\n' + team
         if include_material:

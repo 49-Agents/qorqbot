@@ -1,11 +1,14 @@
 """One pool of six-character public names: drawn at random, never reused, and resolved back to the record it names."""
 from pathlib import Path
+import sqlite3
 import tempfile
+from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 from uuid import uuid4
 
 from qorqut.composition.assembly import host_assembly
+from qorqut.composition.public_ids import names
 from qorqut.service.changes import ChangeFeed
 from qorqut.storage import public_ids as fill
 from qorqut_operations.contracts import DomainError
@@ -202,6 +205,23 @@ class PublicIdTests(unittest.TestCase):
             self.assertEqual(public_ids.resolve(uow.connection, lazy), ('record', stranger))
             self.assertEqual(public_ids.resolve(uow.connection, timeline_named), ('timeline', entry))
         self.assertEqual(len(self.rows()), 3)
+
+    def test_names_reads_all_records_in_one_query_and_answers_as_the_single_lookup_does(self):
+        asked, older, receipted, unknown = (str(uuid4()) for _ in range(4))
+        for identity, kind, target, at in (('aaaaaa', 'task', asked, '2026-01-01'), ('bbbbbb', 'record', asked, '2026-01-02'),
+                                           ('cccccc', 'signoff', older, '2026-01-02'), ('dddddd', 'timeline', older, '2026-01-01'),
+                                           ('eeeeee', 'receipt', receipted, '2026-01-01')):
+            self.write('INSERT INTO public_ids(id,kind,target,created_at) VALUES(?,?,?,?)', (identity, kind, target, at))
+        connection, statements = sqlite3.connect(self.db.path), []
+        self.addCleanup(connection.close)
+        connection.set_trace_callback(statements.append)
+        unit = NS(connection=connection, writable=False, database=None)  # reads only, so nothing is drawn
+        found = names(unit, [('record', identity) for identity in (asked, older, receipted, unknown, asked)])
+        self.assertEqual(len(statements), 1, statements)
+        # The asked kind's name; without one the oldest; a receipt's name is never the record's.
+        self.assertEqual(found, {asked: 'bbbbbb', older: 'dddddd'})
+        self.assertEqual(found, {identity: name for identity in (asked, older, receipted, unknown)
+                                 if (name := public_ids.registered(connection, identity, 'record'))})
 
     def test_resolve_takes_a_public_id_first_then_a_task_id_then_an_internal_id(self):
         # Stored Task ids are mixed: five characters, UUIDs, slugs and imported caller ids. Each names its Task, as stored.

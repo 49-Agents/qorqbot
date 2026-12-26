@@ -4,6 +4,7 @@ A marketing or receipt mail carries tens of thousands of characters of markup ar
 the words, the links and the image descriptions; the markup only fills its context. This module turns HTML source into
 that text and nothing else. It is used only on what ``fastmail_message_get`` and ``fastmail_thread_get`` return to the
 caller: the engine's message, the dashboard's view and the immutable source of a reply or forward keep the original.
+An agent also sees the long addresses of list mail cut short (``short_links``), unless it asks for the full text.
 
 The engine labels a body ``Text`` whenever the provider lists any part as displayable text, which includes the HTML part
 of an HTML-only mail, so the label cannot be trusted. HTML is recognised from the content itself.
@@ -13,8 +14,17 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 import re
+from urllib.parse import urlsplit
 
-FORMATS = ("text", "source")
+FORMATS = ("short_links", "text", "source")
+# A newsletter's addresses are mostly tracking codes. In list mail one of at least this many characters is cut short.
+LONG_ADDRESS = 100
+SHOWN_PATH = 35         # a path shorter than this stays in the short form
+LIST_KEYWORDS = ("$canunsubscribe", "$ismailinglist")
+# A web address written plainly between spaces or brackets. User info, another script or a mark it does not list
+# leaves the address as it is.
+_ADDRESS = re.compile(r"(?<![^\s<(\[])https?://[a-zA-Z0-9.-]+(?::\d+)?/[-a-zA-Z0-9_./?&~%+#=;:@,]+(?=$|[\s>)\]])",
+                      re.IGNORECASE)
 # Structural tags a plain-text mail does not contain; a stray "<p>" or "<a>" in prose is not enough to call it HTML.
 _HTML = re.compile(r"<\s*(?:!doctype\s+html|html|head|body|table|div)\b", re.IGNORECASE)
 _SKIPPED = frozenset({"script", "style", "head", "title", "noscript", "template", "svg"})
@@ -96,6 +106,36 @@ def text_of(source: str) -> str:
         if line or (lines and lines[-1]):
             lines.append(line)
     return "\n".join(lines).strip()
+
+
+def short_links(message):
+    """``message`` of complete list mail with each long address of its body cut to scheme, host and a short path, numbered
+    and marked as cut; ``body.links_cut`` counts them. Any other message is returned as it is. The host is never changed."""
+    body = message.get("body")
+    content = body.get("content") if isinstance(body, dict) else None
+    keywords = message.get("keywords")
+    if (not isinstance(content, str) or message.get("bodyTruncated") is not False or not isinstance(keywords, dict)
+            or not any(keywords.get(name) for name in LIST_KEYWORDS)):
+        return message
+    cut = 0
+
+    def shorten(found):
+        nonlocal cut
+        address = found[0]
+        if len(address) < LONG_ADDRESS or address.endswith((",", ".", ";", ":")):
+            return address
+        parts = urlsplit(address)
+        path = parts.path if len(parts.path) < SHOWN_PATH else ""
+        short = f"[cut link {cut + 1}: {parts.scheme} {parts.netloc}{path}]"
+        if len(short) >= len(address):
+            return address
+        cut += 1
+        return short
+
+    content = _ADDRESS.sub(shorten, content)
+    if not cut:
+        return message
+    return {**message, "body": {**body, "content": content, "links_cut": cut, "read_links": "body_format=text"}}
 
 
 def readable(result, body_format="text"):

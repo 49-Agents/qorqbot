@@ -357,6 +357,23 @@ class ReadSecondDefenseTest(unittest.TestCase):
         self.assertEqual((changes["next_after"], changes["has_more"]), (2, False))
         self.assertEqual(env.ok(READ, {"action": "status"}), {"connected": True})
 
+    def test_the_compact_page_is_made_from_the_filtered_one_and_one_message_opens_whole(self):
+        env = Env(self)
+        privacy.write(env.root, RULES)
+
+        def row(chat, identity, sender):
+            return {"chat_id": chat, "id": identity, "sender": sender, "sender_name": sender, "from_me": False, "sent_at": 5,
+                    "kind": "text", "text": "the invoice of " + sender, "state": "active", "edited": False, "source": "live"}
+
+        rows = [row(HIDDEN, "0", "quenby"), *(row(OTHER, str(number), "tarquin") for number in range(1, 7))]
+        env.operations.reader_factory = lambda socket: type("Fixed", (), {"read": lambda self, args: {"messages": rows}})()
+        found = env.ok(READ, {"action": "messages", "query": "invoice"})
+        self.assertEqual(found["speakers"], {"Other1": {"sender": "tarquin", "sender_name": "tarquin", "from_me": False}})
+        self.assertEqual([entry[4] for entry in found["messages"]], ["1", "2", "3", "4", "5", "6"])
+        self.assertNotIn("quenby", json.dumps(found))
+        opened = env.ok(READ, {"action": "messages", "chat_id": OTHER, "message_id": "1", "sent_at": 5})
+        self.assertEqual(opened, {"messages": [rows[1]]})
+
     def test_a_since_bounded_ordered_page_still_loses_the_hidden_chat(self):
         env = Env(self)
         privacy.write(env.root, RULES)

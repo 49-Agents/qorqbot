@@ -34,7 +34,7 @@ from qorqut.native_chat.user_input import NAME as SHOW_OPERATION
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
-from . import batches, call_timing, lean, mcp_outcomes, mcp_presentation, mcp_reads
+from . import batches, call_timing, lean, mcp_outcomes, mcp_presentation, mcp_reads, mcp_short
 
 logger = logging.getLogger(__name__)
 
@@ -798,7 +798,9 @@ class MCPTransport:
                     if not frozen or not current_generation():
                         self._discovery_generation = generation if frozen else None
                         self._discovery_definitions.clear()
-            relays = self._may_relay(actor)
+            # None when it cannot be told: the relay parameter stays listed and the forms stay whole.
+            coordinator = self._may_relay(actor)
+            relays = coordinator is not False
             shows_cards = any(row["available"] and row["canonical_operation"] == SHOW_OPERATION for row in inventory)
             tools = []
             for row in inventory:
@@ -811,7 +813,7 @@ class MCPTransport:
                     skill = covering[0] if covering else None
                     asks_owner = descriptor.supports_signoff and "signoff" in (
                         row["effective_mode"], *row.get("scope_modes", {}).values())
-                    key = (name, skill, relays, asks_owner, shows_cards)
+                    key = (name, skill, coordinator, asks_owner, shows_cards)
                     with self._discovery_lock:
                         definition = (self._discovery_definitions.get(key)
                             if frozen and current_generation() else None)
@@ -824,9 +826,13 @@ class MCPTransport:
                         shown = tool_schema(registry, name, asks_owner=asks_owner, shows_cards=shows_cards)
                         if not relays:
                             shown = without_relay(shown)
+                        shown = instructions.metadata(shown)
+                        if coordinator:
+                            # Its standing instructions state what this leaves out (``agents.context``).
+                            description, shown = mcp_short.shortened(description, shown, instructions)
                         definition = types.Tool(name=name,
                             description=description,
-                            inputSchema=instructions.metadata(shown),
+                            inputSchema=shown,
                             annotations=tool_annotations(descriptor),
                             _meta=ALWAYS_LOADED if relays and descriptor.name == HANDOFF else None)
                         with self._discovery_lock:
@@ -835,14 +841,15 @@ class MCPTransport:
                     tools.append(definition.model_copy(deep=True))
             return tools
 
-    def _may_relay(self, actor) -> bool:
-        """Whether the caller is the configured Ordubashy in person, the one caller ``attribution`` lets relay."""
+    def _may_relay(self, actor) -> bool | None:
+        """Whether the caller is the configured Ordubashy in person, the one caller ``attribution`` lets relay and the one
+        whose instructions carry the shared field rules; None when that cannot be told."""
         from qorqut_operations.global_agents import is_coordinator
         try:
             with self.runtime.database.read() as uow:
                 return bool(is_coordinator(uow.connection, actor.principal.id))
         except Exception:  # noqa: BLE001 - listing the parameter costs tokens only; the call is still checked
-            return True
+            return None
 
     @staticmethod
     def _content_blocks(wire):

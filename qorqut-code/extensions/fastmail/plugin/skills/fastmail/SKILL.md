@@ -37,11 +37,15 @@ does not have; other agents ask Ordubashy (a session with `session_report`, kind
 
 ## Linking original email to a Task or Story
 
-For email-based work, read `fastmail_capabilities_get` to obtain the account's `account_id`. Read the original with
-`fastmail_message_get`, passing that same `account_id`. Cite the returned `message.id` (the provider message ID, not
-`internetMessageId`) in a Task progress note using `note_refs`: `{type: "email", id: "fastmail:<account_id>:<message.id>"}`.
-Percent-escape each ID component like JavaScript `encodeURIComponent`; keep the two separating colons literal. `conversationId`
-identifies the chain for `fastmail_thread_get`, not the cited message.
+For email-based work, read the original with `fastmail_message_get` and put its `message.note_ref` into a Task progress
+note's `note_refs`, as it is: it already carries the account the read verified and needs no `fastmail_capabilities_get`.
+It names that one message by `message.id` (the provider message ID, not `internetMessageId`). `conversationId` identifies the
+chain for `fastmail_thread_get`, not the cited message; a thread page lists message IDs, so open the message you cite.
+Where only the IDs are at hand, the form is `fastmail:<account_id>:<message.id>`, each ID percent-escaped like JavaScript
+`encodeURIComponent`.
+
+In a newsletter or other list mail the long web addresses are cut: `[cut link 1: https example.com/path]`, counted in
+`body.links_cut`. Read the message again with `body_format=text` before you open, quote, record or pass on one of them.
 
 The owner can open that reference as the original incoming and outgoing chain while Fastmail is connected. A reference grants no
 mailbox access and may become unavailable if the account, permissions or connection change. Keep the overview factual and

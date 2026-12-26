@@ -138,7 +138,7 @@ class OneCopy(unittest.TestCase):
         self.assertNotIn("Work loop", composition.SECTION_ORDER)
         with self.assertRaises(ValueError):
             composition.assemble_sections("", [("Role Work Loop", "a second copy")])
-        self.assertEqual(composition.INSTRUCTION_SECTIONS, frozenset(composition.SECTION_ORDER[:11]))
+        self.assertEqual(composition.INSTRUCTION_SECTIONS, frozenset(composition.SECTION_ORDER[:12]))
         # The sections that were rules before are still rules; the identity and what follows are still the context.
         self.assertIn("Engineering workspace and authority", composition.INSTRUCTION_SECTIONS)
         self.assertNotIn("Identity And Assignment", composition.INSTRUCTION_SECTIONS)

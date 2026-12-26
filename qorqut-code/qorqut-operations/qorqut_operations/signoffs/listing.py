@@ -166,6 +166,22 @@ def list_signoffs(service, context, args, uow, window):
             "updated_cursor": make_cursor("updated", binding, reached), "has_more": has_more, **found}
 
 
+def list_pending(service, context, proposer, uow):
+    """All pending cards of ``proposer`` that the caller may read, in the list's order (oldest first), with only what one line about
+    a card says. One query for any number of cards."""
+    cards = Condition(uow, *service._visibility(context, uow))
+    cards.also("s.state='pending' AND s.proposer_principal_id=?", proposer)
+    columns = ("s.id, s.review_project_id, s.category, json_extract(s.preview_json,'$.title') title, "
+               f"{service.ports.execution.execution_sql('s')} execution_state, (SELECT json_object('urgent',a.urgent,"
+               "'blocking',a.blocking,'notify',a.notify) FROM signoff_attention a WHERE a.signoff_id=s.id) attention")
+    found = [dict(row) for row in cards.select(columns, "ORDER BY s.created_at, s.id")]
+    for card in found:
+        card["attention"] = {name: bool(value) for name, value in json.loads(card["attention"] or "{}").items()}
+        # As ``signoffs_list`` says it: nothing can be done with a platform action whose domain is not installed.
+        card["actionable"] = card.pop("category") != "platform_action" or service.ports.platform is not ABSENT
+    return found
+
+
 def _texts(value):
     """Every text in a stored preview, without its keys."""
     if isinstance(value, dict):

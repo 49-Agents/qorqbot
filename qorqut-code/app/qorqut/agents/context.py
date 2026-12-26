@@ -22,6 +22,8 @@ from qorqut.agentic.text import bundled, render
 # A generous total delivery budget, roughly 60k tokens for ordinary English.
 # This is a character bound, not an assertion about a model's tokenizer.
 MAX_CONTEXT_CHARACTERS = 250000
+# A start's opening message carries no more briefing than this; a longer one is replaced by a pointer to the reads.
+MAX_BRIEFING_CHARACTERS = 80_000
 
 
 FILES_LINK_GUIDANCE = (bundled("host", "app/qorqut/agentic/assets/files-link-guidance.md"))
@@ -155,8 +157,11 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     identity += "\nGlobal capabilities: " + (", ".join(profile.scope.global_capabilities) or "none") + "."
     derived("Identity And Assignment", identity, "profile:" + profile.agent_id, "Mandatory current identity and assignment")
     if role.id == 'ordubashy':
+        from qorqut.transport import mcp_short  # the transport imports the agents
         derived("Core Working Rules", agentic_view.runtime_instructions().render('ordubashy-core'),
                 "agentic:ordubashy-core", "Canonical operational intake and delegation workflow")
+        derived("Shared Field Rules", mcp_short.guide(agentic_view.tool_instructions()), "transport:shared-field-rules",
+                "What this agent's tool forms leave out")
     add("Universal Foundation", required("foundation"), "Common rules for every registered agent")
     working_rules = render(agentic_view, "host", "app/qorqut/agentic/assets/working-rules.md")
     add("Working Rules", ContextSource("core:working-rules", working_rules, 1, content_hash(working_rules.encode()),

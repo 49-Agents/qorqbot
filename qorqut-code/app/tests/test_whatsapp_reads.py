@@ -257,6 +257,65 @@ class NothingFound(unittest.TestCase):
         self.assertEqual(len(index.asked), 2)
 
 
+def said(identity, sender, name, text="See you at the gate tonight", **other):
+    return {"chat_id": "g@g.us", "id": identity, "sender": sender, "sender_name": name, "from_me": False, "sent_at": 100,
+            "kind": "text", "text": text, "state": "active", "edited": False, "source": "live", **other}
+
+
+def decoded(page):
+    """A compact page read back the way the tool's description says to read it."""
+    messages = []
+    for row in page["messages"]:
+        named = dict(zip(page["columns"][:-1], row))
+        more = row[len(named)] if len(row) == len(page["columns"]) else {}
+        messages.append({**page["shared"], **page["speakers"][named.pop("who")], **named, **more})
+    return {"messages": messages,
+            **{key: value for key, value in page.items() if key not in ("shared", "speakers", "columns", "messages")}}
+
+
+class CompactPage(unittest.TestCase):
+    """What a page of one chat shares is said once, and every field of every message can still be read back."""
+
+    PAGE = {"messages": [
+        said("m6", "a@lid", "Kim"), said("m5", "b@lid", "Kim"), said("m4", "me@lid", "Owner", from_me=True),
+        said("m3", "a@lid", "Kim", "", kind="ephemeral_or_view_once", state="omitted"),
+        said("m2", "b@lid", "Kim", edited=True),
+        said("m1", "a@lid", "Kim", "x" * 180, text_truncated=True, text_offset=0, text_length=900)],
+        "next_before": "older"}
+
+    def test_the_page_reads_back_exactly_and_two_people_of_one_name_stay_two(self):
+        compact = reader.speaker_page(self.PAGE, 40_000)
+        self.assertEqual(decoded(compact), self.PAGE)
+        self.assertEqual([row[1] for row in compact["messages"]], ["Other1", "Other2", "Me1", "Other1", "Other2", "Other1"])
+        self.assertEqual({label: who["sender"] for label, who in compact["speakers"].items()},
+                         {"Other1": "a@lid", "Other2": "b@lid", "Me1": "me@lid"})
+        # What most messages have is said once; only the message that differs says its own, such as the one edited.
+        self.assertEqual(compact["shared"], {"chat_id": "g@g.us", "state": "active", "edited": False, "source": "live"})
+        self.assertEqual({row[4]: row[5] for row in compact["messages"] if len(row) == 6},
+                         {"m3": {"state": "omitted"}, "m2": {"edited": True},
+                          "m1": {"text_truncated": True, "text_offset": 0, "text_length": 900}})
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(self.PAGE)))
+
+    def test_a_tie_goes_to_the_first_message_and_a_field_one_message_lacks_is_not_shared(self):
+        for order in ((True, False, False, True), (False, True, True, False)):
+            page = {"messages": [said(f"m{i}", "a@lid", "Kim", edited=edited) for i, edited in enumerate(order)]}
+            compact = reader.speaker_page(page, 40_000)
+            self.assertEqual((compact["shared"]["edited"], decoded(compact)), (order[0], page))
+        page = {"messages": [said(f"m{i}", "a@lid", "Kim") for i in range(4)]}
+        del page["messages"][2]["source"]
+        compact = reader.speaker_page(page, 40_000)
+        self.assertNotIn("source", compact["shared"])
+        self.assertEqual(decoded(compact), page)
+
+    def test_a_page_of_several_chats_a_short_page_or_one_too_long_to_send_whole_stays_as_it_is(self):
+        two = {"messages": [*self.PAGE["messages"], said("m0", "a@lid", "Kim", chat_id="other@g.us")]}
+        one = {"messages": self.PAGE["messages"][:1]}
+        for page in (two, one, {"messages": []}):
+            self.assertIs(reader.speaker_page(page, 40_000), page)
+        # Over the limit the transport would shorten the rows themselves, so the page goes out as messages.
+        self.assertIs(reader.speaker_page(self.PAGE, 500), self.PAGE)
+
+
 class TargetedReads(unittest.TestCase):
     def setUp(self):
         self.row = {"chat_id": "chat", "id": "M1", "sent_at": 10, "text": "x" * 23000 + " Apartment " + "y" * 320}

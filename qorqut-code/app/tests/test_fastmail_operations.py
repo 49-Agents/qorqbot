@@ -24,6 +24,7 @@ from qorqut_operations.contracts import (DomainError, InvocationContext, Invocat
 from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.composition.catalog import add_extension_hooks
+from qorqut.domains.tasks.ports import email_reference
 from qorqut.extensions import Extension
 from qorqut.composition.policy import resolve_operation_policy
 
@@ -269,6 +270,48 @@ class ReadTests(Base):
         self.assertEqual(text["message"]["body"]["content"], "Table for two")
         self.assertEqual(text["expected_state"], "s1")
         self.assertEqual(source["message"]["body"]["content"], html)
+
+    def newsletter(self, **fields):
+        link = "https://news.example.com/open?u=" + "a1B2" * 30
+        self.engine.routes[("GET", path("messages/m1"))] = {"message": message(
+            "m1", body={"contentType": "HTML", "content": f'<html><body><a href="{link}">Offer</a></body></html>'}, **fields),
+            "expected_state": "s1"}
+        return link
+
+    def body(self, result):
+        return result["message"]["body"]["content"]
+
+    def test_an_agent_sees_list_mail_with_short_links_and_the_full_ones_when_it_asks(self):
+        link = self.newsletter(keywords={"$ismailinglist": True})
+        short = self.read("fastmail_message_get", {"message_id": "m1"})
+        self.assertEqual(self.body(short), "Offer <[cut link 1: https news.example.com/open]>")
+        self.assertEqual((short["message"]["body"]["links_cut"], short["expected_state"]), (1, "s1"))
+        full = self.read("fastmail_message_get", {"message_id": "m1", "body_format": "text"})
+        self.assertEqual(self.body(full), f"Offer <{link}>")
+        source = self.read("fastmail_message_get", {"message_id": "m1", "body_format": "source"})
+        self.assertIn(f'href="{link}"', self.body(source))
+        # A forward or reply keeps the provider's own body.
+        self.assertIn(link, ops.forward_source(self.ops.client(), "m1")["body"]["content"])
+        # Mail that is not list mail keeps its long link.
+        self.newsletter(keywords={"$seen": True})
+        self.assertEqual(self.body(self.read("fastmail_message_get", {"message_id": "m1"})), f"Offer <{link}>")
+
+    def test_every_opened_mail_carries_the_reference_a_task_note_takes(self):
+        identity = "M+1/a=b"
+        self.engine.routes[("GET", path("messages/M%2B1%2Fa%3Db"))] = {"message": message(identity), "expected_state": "s1"}
+        for body_format in ({}, {"body_format": "text"}, {"body_format": "source"}):
+            reference = self.read("fastmail_message_get", {"message_id": identity, "account_id": JMAP, **body_format})[
+                "message"]["note_ref"]
+            self.assertEqual(reference["type"], "email")
+            # The Task records' own check reads it back, with the engine's account id and not the one the caller named.
+            self.assertEqual(email_reference(reference["id"]), ("fastmail", ACCOUNT, identity))
+
+    def test_the_owners_own_view_keeps_full_links_and_gains_nothing(self):
+        link = self.newsletter(keywords={"$canunsubscribe": True})
+        owner = InvocationContext(Principal(new_id(), "human"), source="dashboard", global_capabilities=frozenset({CAPABILITY}))
+        shown = self.read("fastmail_message_get", {"message_id": "m1"}, ctx=owner)
+        self.assertEqual(self.body(shown), f"Offer <{link}>")
+        self.assertNotIn("note_ref", shown["message"])
 
     def test_an_engine_that_names_another_account_than_the_connected_one_is_refused(self):
         self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "account_id": "fffffffffffffffff"}

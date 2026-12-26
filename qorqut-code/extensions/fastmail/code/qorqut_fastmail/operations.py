@@ -17,6 +17,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 import base64
 from functools import cached_property
 import json
+from urllib.parse import quote
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut.outbound_files.mail import (Outbox, attachments_schema, check_size, complete_attachment_sources, job_files,
@@ -28,7 +29,7 @@ from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, canonical_hash, plain
 
-from .readable import FORMATS, readable
+from .readable import FORMATS, readable, short_links
 
 CAPABILITY = "manage_fastmail"
 PROGRAM = "fastmail.account_mutation"
@@ -61,8 +62,9 @@ _MASKED_EMAIL = schema({"id": _REF, "state": {"type": "string", "enum": ["enable
                         "url": {"type": "string", "maxLength": 2000},
                         "emailPrefix": {"type": "string", "maxLength": 64, "pattern": r"^[A-Za-z0-9._+-]+$"}})
 
-# An agent reads the words of a message; ``source`` returns the body exactly as the provider holds it.
-_BODY_FORMAT = {"type": "string", "enum": list(FORMATS), "default": "text"}
+# An agent reads the words of a message, list mail's long addresses cut short; ``text`` returns every address in full and
+# ``source`` the body exactly as the provider holds it. A person's read is ``text`` unless it asks otherwise.
+_BODY_FORMAT = {"type": "string", "enum": list(FORMATS), "default": "short_links"}
 
 READS = {
     "fastmail_capabilities_get": (schema(), instruction_text('operations-the-configured-fastmail-account-its-id-supported-actions')),
@@ -135,6 +137,12 @@ def catalog_entries() -> tuple[CatalogEntry, ...]:
     return (*(CatalogEntry(name, False, "read", EXPOSURE, False) for name in READS),
             *(CatalogEntry(name, name in SENDING, "compound", EXPOSURE, False, proof=name in SENDING)
               for name in MUTATIONS))
+
+
+def mail_reference(account_id: str, message_id: str) -> dict:
+    """The ``note_refs`` entry that cites one message, both parts percent-escaped like JavaScript ``encodeURIComponent``."""
+    parts = (quote(part, safe="!*'()") for part in (account_id, message_id))
+    return {"type": "email", "id": ":".join(("fastmail", *parts))}
 
 
 def native_payload(payload: dict, attachments=()) -> dict:
@@ -287,7 +295,7 @@ class FastmailOperations:
         (``read_outside``)."""
         if op == "fastmail_capabilities_get":
             return self.account(client)
-        self.account(client, args.get("account_id"))  # prove the configured and any explicitly named account before fetching
+        account = self.account(client, args.get("account_id"))  # prove the configured and any explicitly named account first
         if op == "fastmail_identities_list":
             return client.identities()
         if op == "fastmail_folders_list":
@@ -295,11 +303,27 @@ class FastmailOperations:
         if op == "fastmail_messages_search":
             return client.search(args)
         if op == "fastmail_message_get":
-            return readable(client.message(args["message_id"]), args.get("body_format", "text"))
-        if op == "fastmail_thread_get":
+            return self.opened(ctx, args, client.message(args["message_id"]), account["account_id"])
+        if op == "fastmail_thread_get":     # a page of message ids; each is opened with fastmail_message_get
             return readable(client.thread(args["thread_id"], position=args.get("position"), limit=args.get("limit")),
                             args.get("body_format", "text"))
         return self.attachment(client, args)
+
+    @staticmethod
+    def opened(ctx, args, result, account_id):
+        """One opened message. An agent gets its reference, and list mail's long addresses cut short unless it asked for
+        ``text`` or ``source``; the owner's own view is the text as before."""
+        agent = ctx.principal_kind == "agent"
+        body_format = args.get("body_format") or ("short_links" if agent else "text")
+        result = readable(result, body_format)
+        message = result.get("message") if isinstance(result, dict) else None
+        if not agent or not isinstance(message, dict):
+            return result
+        if body_format == "short_links":
+            message = short_links(message)
+        if isinstance(message.get("id"), str):
+            message = {**message, "note_ref": mail_reference(account_id, message["id"])}
+        return {**result, "message": message}
 
     @staticmethod
     def checked(result):

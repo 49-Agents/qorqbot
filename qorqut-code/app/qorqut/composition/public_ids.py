@@ -12,6 +12,7 @@ two. Host bookkeeping: never exported to history.
 """
 from __future__ import annotations
 
+import json
 import logging
 
 from qorqut_operations.records import public_ids as records
@@ -58,7 +59,13 @@ def names(source, pairs):
             wanted[identity] = kind
 
     def read(connection, pairs):
-        return {identity: records.registered(connection, identity, kind) for identity, kind in pairs.items()}
+        # ``records.registered`` for all of them in one query: the name of the asked kind, else the oldest that is not a receipt's.
+        rows = connection.execute(
+            'SELECT target, kind, id FROM public_ids WHERE target IN (SELECT value FROM json_each(?)) ORDER BY created_at, id',
+            (json.dumps([identity for identity in pairs if isinstance(identity, str)]),)).fetchall()
+        asked = {target: name for target, kind, name in rows if kind == pairs[target]}
+        oldest = {target: name for target, kind, name in reversed(rows) if kind != 'receipt'}
+        return {identity: asked.get(identity, oldest.get(identity)) for identity in pairs}
 
     def draw(connection, pairs):
         return {identity: records.public_for(connection, identity, kind) for identity, kind in pairs.items()}
