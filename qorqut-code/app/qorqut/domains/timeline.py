@@ -196,9 +196,9 @@ class Timeline:
                                       "AND operation_name=?", (*parameters, BRIEF_SUBMIT)).fetchall()
         return list(self.app.signoffs.sources.readable(ctx, rows, uow)) if rows and self.app.signoffs is not None else []
 
-    def history(self, ctx, item, uow, limit, cursor):
+    def history(self, ctx, item, uow, limit, cursor, newest=False):
         """A page of entries without the sources that quote a brief the caller may not read, and the next cursor."""
-        entries, after = timeline_state.history(uow.connection, item, limit, cursor)
+        entries, after = timeline_state.history(uow.connection, item, limit, cursor, newest)
         briefs = {_brief_id(source) for entry in entries for source in entry["sources"]} - {None, ""}
         if hidden := hidden_briefs(self.app.signoffs, ctx, briefs, uow):
             for entry in entries:
@@ -208,8 +208,9 @@ class Timeline:
     def history_page(self, ctx, item, uow, args, briefs):
         """The ``history`` fields of timeline_get and timeline_view; closed questions and links come with the first page only."""
         cursor = int(args.get("cursor") or 0)
-        entries, after = self.history(ctx, item, uow, args.get("limit", 50), cursor)
-        page = {"entries": entries, "next_cursor": str(after) if after else None}
+        newest = args.get("newest", False)
+        entries, after = self.history(ctx, item, uow, args.get("limit", 50), cursor, newest)
+        page = {"entries": entries, "next_cursor": str(after) if after else None, **({"newest": True} if newest else {})}
         if not cursor:
             page["closed_questions"] = timeline_state.closed_questions(uow.connection, item, LINKS_LIMIT)
             page["links"] = self.links(item, uow, self.trusted(ctx, uow), briefs=briefs)

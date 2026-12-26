@@ -39,6 +39,13 @@ function timelineSortRows(rows) {
   const time = row => { const at = Date.parse(row.at); return Number.isFinite(at) ? at : Infinity; };
   return rows.sort((a, b) => time(b) - time(a) || b.order - a.order);
 }
+// While older pages are still to come: the rows whose place is final, so that what comes later only joins below them. A row that is not
+// an entry waits until the entries around its date are there, and a removal until the entry it removed is.
+function timelineRowSettled(data) {
+  const entries = data.entries || [], removals = new Set(entries.filter(row => row.action === 'remove').map(row => row.id)), ids = new Set(entries.map(row => row.id));
+  const oldest = Math.min(...entries.map(row => Date.parse(row.created_at)).filter(Number.isFinite));
+  return row => !removals.has(row.id) && (ids.has(row.id) || !(Date.parse(row.at) <= oldest));
+}
 // Signoff and Action rows (the Project reader's extra rows) carry their section's icon on the rail instead of the dot.
 const TIMELINE_KIND_ICON = {signoff: 'signoffs', action: 'actions'};
 function timelineKindMark(row) {
@@ -56,7 +63,7 @@ function timelineJournalRow(row) {
     ? `<details class="agent-timeline-entry"><summary>${content}<span class="agent-timeline-expand">${chevron}</span></summary><div class="agent-timeline-evidence" aria-label="Evidence">${evidence.map(line => `<p>${timelineEsc(line)}</p>`).join('')}</div></details>`
     : content}</li>`;
 }
-// Owns one ``section.agent-timeline``. ``read(args)`` is the history read of the item; ``refresh`` reads it again, every page.
+// Owns one ``section.agent-timeline``. ``read(args)`` is the history read of the item, newest page first; ``refresh`` reads it again.
 // ``extra()`` (optional) returns more dated rows ({id, at, text, meta, item}) merged into the same list; a failing read leaves the
 // journal as it is. ``open(row)`` (optional) is called when such a row is clicked or activated with Enter or Space.
 function timelineJournalMount(host, {read, extra, open: openRow} = {}) {
@@ -67,34 +74,49 @@ function timelineJournalMount(host, {read, extra, open: openRow} = {}) {
     <ol class="agent-timeline-list" aria-label="Timeline entries, newest first"></ol>`;
   const status = host.querySelector('[data-status]'), caption = host.querySelector('.agent-timeline-caption'), problem = host.querySelector('.agent-timeline-error');
   const none = host.querySelector('.agent-timeline-empty'), list = host.querySelector('ol');
-  async function refresh() {
-    const mine = ++generation;
-    try {
-      let data = await read({}), cursor = data?.next_cursor;
-      // The server pages oldest first; the journal leads with the newest, so it reads to the end before it paints.
-      for (let page = 1; cursor && page < 40; page++) {
-        const next = await read({cursor});
-        data = {...data, entries: [...(data.entries || []), ...(next.entries || [])]}; cursor = next.next_cursor;
-      }
-      if (disposed || mine !== generation) return;
-      let more = [];
-      if (extra) { try { more = await extra() || []; } catch (_) { more = []; } }
-      if (disposed || mine !== generation) return;
-      extraRows = new Map(more.map(row => [row.id, row]));
-      const rows = timelineSortRows([...timelineJournalRows(data), ...more.map((row, index) => ({...row, order: -1000 - index, open: !!openRow}))]), html = rows.map(timelineJournalRow).join('');
-      if (html !== painted) {
-        const open = new Set([...list.querySelectorAll('details[open]')].map(node => node.closest('[data-entry-id]')?.dataset.entryId));
-        list.innerHTML = painted = html;
-        for (const node of list.querySelectorAll('details')) if (open.has(node.closest('[data-entry-id]')?.dataset.entryId)) node.open = true;
-      }
-      // An empty timeline says so in its own line, in place of the count.
-      problem.hidden = true; list.hidden = caption.hidden = !rows.length; none.hidden = !!rows.length;
-      status.textContent = rows.length ? `${rows.length} ${rows.length === 1 ? 'entry' : 'entries'}` : '';
-    } catch (_) {
-      if (disposed || mine !== generation) return;
-      painted = null; list.innerHTML = ''; list.hidden = none.hidden = true; caption.hidden = false; status.textContent = '';
-      problem.querySelector('p').textContent = "Couldn't load the timeline. Try again"; problem.hidden = false;
+  // `partial`: older pages are still to come.
+  function paint(data, more, partial) {
+    extraRows = new Map(more.map(row => [row.id, row]));
+    const rows = timelineSortRows([...timelineJournalRows(data), ...more.map((row, index) => ({...row, order: -1000 - index, open: !!openRow}))])
+      .filter(partial ? timelineRowSettled(data) : () => true), html = rows.map(timelineJournalRow).join('');
+    if (painted && html.startsWith(painted)) { list.insertAdjacentHTML('beforeend', html.slice(painted.length)); painted = html; }
+    else if (html !== painted) {
+      const open = new Set([...list.querySelectorAll('details[open]')].map(node => node.closest('[data-entry-id]')?.dataset.entryId));
+      list.innerHTML = painted = html;
+      for (const node of list.querySelectorAll('details')) if (open.has(node.closest('[data-entry-id]')?.dataset.entryId)) node.open = true;
     }
+    // An empty timeline says so in its own line, in place of the count.
+    problem.hidden = true; list.hidden = caption.hidden = !rows.length && !partial; none.hidden = !!rows.length || partial;
+    if (!partial) status.textContent = rows.length ? `${rows.length} ${rows.length === 1 ? 'entry' : 'entries'}` : '';
+  }
+  function failed() {
+    painted = null; list.innerHTML = ''; list.hidden = none.hidden = true; caption.hidden = false; status.textContent = '';
+    problem.querySelector('p').textContent = "Couldn't load the timeline. Try again"; problem.hidden = false;
+  }
+  // Resolves when the journal is painted. The first time that is the newest page; the older ones then join below it, one by one. Later
+  // reads, and a server that pages oldest first (no `newest` in its answer), read to the end before anything is painted.
+  async function refresh() {
+    const mine = ++generation, current = () => !disposed && mine === generation;
+    let data, cursor, pages = 1, more = [];
+    const left = () => !!cursor && pages < 40;
+    const next = async () => {
+      const page = await read({cursor, ...(data.newest === true ? {newest: true} : {})}), held = data.entries || [], got = page.entries || [];
+      data = {...data, entries: data.newest === true ? [...got, ...held] : [...held, ...got]}; cursor = page.next_cursor; pages++;
+    };
+    const rest = async () => {
+      try { while (left()) { await next(); if (!current()) return; paint(data, more, left()); } }
+      catch (_) { if (current()) failed(); }
+    };
+    try {
+      data = await read({newest: true}); cursor = data?.next_cursor;
+      const early = data?.newest === true && painted === null;
+      while (!early && left()) await next();
+      if (!current()) return;
+      if (extra) { try { more = await extra() || []; } catch (_) { more = []; } }
+      if (!current()) return;
+      paint(data, more, left());
+      if (left()) void rest();
+    } catch (_) { if (current()) failed(); }
   }
   host.addEventListener('click', event => {
     if (event.target.closest?.('[data-retry]')) { void refresh(); return; }

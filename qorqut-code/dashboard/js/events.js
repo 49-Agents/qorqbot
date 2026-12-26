@@ -14,6 +14,7 @@
 // nothing to handle for them here.
 let changeEvents = null;
 function receiveChanges(payload) {
+  if (typeof dataChanged === 'function') dataChanged(payload?.kinds, payload?.project_id, payload?.scopes);
   if (!payload || (payload.kinds || []).includes('*')) { storeInvalidateAll(); return; }
   // `context_queue` is scope-wide: a blocked head in one project changes every project's queue-waiting status.
   (payload.kinds || []).forEach(kind => storeNotify(kind, kind === 'context_queue' ? null : payload.project_id ?? null));

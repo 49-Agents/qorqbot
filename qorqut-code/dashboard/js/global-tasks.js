@@ -1,6 +1,6 @@
 // Global Tasks: the page of one Global Task inside an open record (`embedded`), the create form, and an agent's list of assigned
 // Global Tasks. It uses the same typed task operations and revision checks as project Tasks.
-function globalTasksMount(host, {agentId = null, compact = false, initialTaskId = null, initialCreate = false, initialParentId = null, session = null, onCreated = null, embedded = false, onNavigate = null, renderRelated = null, onCanonical = null} = {}) {
+function globalTasksMount(host, {agentId = null, compact = false, initialTaskId = null, initialTask = null, takeAssignees = null, initialCreate = false, initialParentId = null, session = null, onCreated = null, embedded = false, onNavigate = null, renderRelated = null, onCanonical = null} = {}) {
   if (!host) return;
   host._globalTasks?.dispose?.();
   const token = {};
@@ -393,9 +393,12 @@ function globalTasksMount(host, {agentId = null, compact = false, initialTaskId 
   }
 
   shell('<p class="muted">Loading…</p>', {editor: !!initialTaskId});
-  Promise.all([invoke('assignees_list'), loadGlobalAgentProfiles().catch(() => [])]).then(([a]) => {
+  // The record reader brings the Task it has just read (`initialTask`) and may have the people too. The form of a Task shows nothing of
+  // the agent directory, so it does not wait for it.
+  const profiles = loadGlobalAgentProfiles().catch(() => []);
+  Promise.all([Promise.resolve(takeAssignees?.()).then(ready => ready || invoke('assignees_list')), initialTask ? null : profiles]).then(([a]) => {
     if (!current()) return;
-    assignees = a.assignees; if (initialCreate) edit(null); else if (initialTaskId) open(initialTaskId); else { list(); load(); }
+    assignees = a.assignees; if (initialCreate) edit(null); else if (initialTask) edit(initialTask); else if (initialTaskId) open(initialTaskId); else { list(); load(); }
   }).catch(error => {
     if (!current()) return;
     host.querySelector('.global-task-content').replaceChildren(stateBlock('failed', uiFailure(error, {load: true}), {run: () => globalTasksMount(host, {agentId, compact, initialTaskId, initialCreate, initialParentId, session, onCreated, embedded, onNavigate, renderRelated, onCanonical})}));

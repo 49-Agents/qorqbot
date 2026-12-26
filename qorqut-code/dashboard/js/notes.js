@@ -116,6 +116,11 @@ function ntPublishList(list) {
 async function ntFetch(current = () => true) {
   if (!ntScope()) { ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null; return; }
   const key = ntListKey(), project = ntScope(), owner = ntMount, generation = ntGeneration;
+  // Notes that are not on the screen (a phone showing the Chat) let the first content of the page go first.
+  if (typeof pageStart !== 'undefined' && owner?.root.isConnected && owner.root.checkVisibility?.() === false) {
+    await new Promise(pageStart.later);
+    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key || !current()) return;
+  }
   if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
   const read = ++ntRead, before = ntNotes;
   // The first page, then as many further pages as the owner had already scrolled through: a refresh after an

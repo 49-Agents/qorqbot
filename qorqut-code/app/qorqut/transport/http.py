@@ -27,6 +27,7 @@ from .auth import AuthenticatedPrincipal
 from .call_timing import run_sync as in_worker
 from .mcp import own_project, split_options
 from .results import PAUSE, failure, response
+from .start import OF_AGENT, PARTS, Parts, asked, part_request
 
 logger = logging.getLogger(__name__)
 # Set by the service when it stops: every event stream ends at its next turn.
@@ -248,6 +249,15 @@ def revalidated(request, changes, kinds, scope, produce, extra=None):
     return unchanged or _tagged(produce(), tag)
 
 
+def _screen(request, changes, extra, build):
+    """Of the reads that answer a whole screen. ``build`` gives the body and whether the tag may stand for it."""
+    tag, unchanged = _revalidation(request, changes, (), None, extra)
+    if unchanged:
+        return unchanged
+    body, settled = build()
+    return _tagged(JSONResponse(body), tag if settled else None)
+
+
 async def revalidated_async(request, changes, kinds, scope, produce, extra=None):
     tag, unchanged = _revalidation(request, changes, kinds, scope, extra)
     return unchanged or _tagged(await produce(), tag)
@@ -306,6 +316,7 @@ class _Visit:
     def __init__(self, api, request, parts, actor, request_id):
         self.api, self.request, self.parts, self.actor, self.request_id = api, request, parts, actor, request_id
         self.runtime = api.runtime
+        self.of_owner = False  # whether ``context`` was already found to be the installation owner's
 
     @cached_property
     def context(self):
@@ -355,6 +366,74 @@ async def _attention_queue(visit):
                      "preferences": attention_queue.preferences_state(visit.folder, visit.context.principal_id)}
         return revalidated(visit.request, changes, (), None, lambda: _ok(build(), visit.request_id), extra)
     return build if visit.request.method == "POST" else await in_worker(read)
+
+
+@_page("The open work is for the owner's dashboard", None, "GET root/work")
+async def _work(visit):
+    from qorqut import owner_work
+    runtime, dashboard, owner = visit.runtime, visit.api.compatibility, visit.actor.principal.id
+
+    def read():
+        changes, extra = getattr(runtime, "changes", None), None
+        if changes is not None:
+            extra = owner_work.version(runtime, dashboard, changes, owner)
+        return _screen(visit.request, changes, extra, lambda: owner_work.work(
+            runtime, dashboard, owner, visit.request.query_params.get("project")))
+    return await in_worker(read)
+
+
+@_page("The Task view is for the owner's dashboard", None, "GET root/task-view")
+async def _task_view(visit):
+    from qorqut import owner_task_view
+    runtime, owner, query = visit.runtime, visit.actor.principal.id, visit.request.query_params
+    if not query.get("task_id"):
+        raise invalid("task_id is required")
+
+    def read():
+        changes, extra = getattr(runtime, "changes", None), None
+        if changes is not None:
+            extra = owner_task_view.version(runtime, changes, owner)
+        return _screen(visit.request, changes, extra, lambda: owner_task_view.task_view(
+            runtime, owner, query["task_id"], query.get("project"), visit.request_id))
+    return await in_worker(read)
+
+
+@_page("The start of the dashboard is for the owner", None, "GET root/start")
+async def _start(visit):
+    """Each part by the handler of its own route. The owner is looked up once, for all of them."""
+    from qorqut.management.identity import configured_ordubashy
+    api, request, runtime = visit.api, visit.request, visit.runtime
+    names, agent = asked(request.query_params.get("parts", "")), request.query_params.get("agent")
+    if agent and not UUID_TEXT.fullmatch(agent):
+        raise invalid("agent is the id of an agent")
+
+    def owner():
+        context = api.require_installation_owner(request, visit.actor, headers="The start of the dashboard is for the owner",
+                                                 others="Only the installation owner can open the dashboard")
+        if agent or OF_AGENT.isdisjoint(names):
+            return context, agent
+        with runtime.database.read() as uow:
+            return context, configured_ordubashy(uow)
+    context, agent = await in_worker(owner)
+
+    async def read(path):
+        if path is None:
+            args, options = {"shape": "reminder", "due": True, "limit": 100, "recipient_id": context.principal_id}, InvocationOptions()
+            root_scope("schedules_list", args, options)
+            return await _invoke(runtime, context, "schedules_list", args, options)
+        inner = part_request(request, path)
+        part = _Visit(api, inner, _path_parts(inner), visit.actor, visit.request_id)
+        part.context, part.of_owner = context, True
+        return await api.answer(part)
+
+    async def answer(name):
+        path = PARTS[name]
+        if name in OF_AGENT:
+            if not agent:
+                return None, failure(not_found("There is no coordinator agent"), visit.request_id)
+            path = path.format(agent=agent)
+        return path, await api.answered(read(path), visit.request_id)
+    return Parts(names, answer, partial(streaming, request))
 
 
 @_page("Reply notifications are for the owner's dashboard", None, "GET root/reply-notifications")
@@ -956,18 +1035,31 @@ class HTTPAPI:
 
     async def __call__(self, request):
         result = await self._dispatch(request)
+        if isinstance(result, Parts):  # its parts are read while it is sent, so it counts when it ends
+            self._figures(request, 0)
+            result.finished = partial(self._count, request)
+        else:
+            self._count(request, len(getattr(result, "body", None) or b""))
+        return result
+
+    @staticmethod
+    def _figures(request, byte_count):
+        """What the request cost until now, also for its Server-Timing header."""
         timing = REQUEST_TIMING.get()
         figures = {"total_ms": 0.0 if timing is None else (time.monotonic() - timing.started) * 1000}
         for name in ("db", "db_wait", "db_read", "db_write", "queue", "resume", "files"):
             figures[name + "_ms"] = getattr(timing, name + "_seconds", 0.0) * 1000
         for name in ("units", "read_units", "write_units"):
             figures[name] = getattr(timing, name, 0)
-        figures["response_bytes"] = len(getattr(result, "body", None) or b"")
+        figures["response_bytes"] = byte_count
         request.scope.update({"qorqut." + name: figure for name, figure in figures.items()})
+        return figures
+
+    def _count(self, request, byte_count):
+        figures = self._figures(request, byte_count)
         self.route_counters.record(
             request.method, self._route_pattern(_path_parts(request)), total_ms=figures["total_ms"], db_ms=figures["db_ms"],
-            units=figures["units"], byte_count=figures["response_bytes"], etag=request.scope.get("qorqut.etag"))
-        return result
+            units=figures["units"], byte_count=byte_count, etag=request.scope.get("qorqut.etag"))
 
     async def _dispatch(self, request):
         request_id, parts = new_id(), _path_parts(request)
@@ -978,15 +1070,22 @@ class HTTPAPI:
         REQUEST_TIMING.set(timing)
         WALKED.set(partial(timing.add, "files_seconds"))
         PAUSE.set(partial(backup_notices.refusal, self.runtime))
+        return await self.answered(self._routed(request, parts, request_id), request_id)
+
+    async def _routed(self, request, parts, request_id):
+        self.origins.validate(request)
+        if "token" in request.query_params:
+            raise DomainError("invalid_request", "Query credentials are accepted only by the dashboard bootstrap page")
+        if parts[0] == "agent":
+            return await self.agent_route(request, parts)
+        if parts[0] == "integrations":
+            return await self.integration_route(request, parts)
+        return await self._owner_route(request, parts, request_id)
+
+    async def answered(self, answer, request_id):
+        """The response of ``answer``, or the one that says why there is none."""
         try:
-            self.origins.validate(request)
-            if "token" in request.query_params:
-                raise DomainError("invalid_request", "Query credentials are accepted only by the dashboard bootstrap page")
-            if parts[0] == "agent":
-                return await self.agent_route(request, parts)
-            if parts[0] == "integrations":
-                return await self.integration_route(request, parts)
-            return await self._owner_route(request, parts, request_id)
+            return await answer
         except DomainError as error:
             return failure(error, request_id, statuses=self.statuses)
         except Exception as error:
@@ -1003,23 +1102,28 @@ class HTTPAPI:
         method, path = request.method, "/".join(parts)
         if method not in ("GET", "HEAD"):
             self.origins.validate(request, mutation=True)
-        if path == "session" and method in ("GET", "POST"):
-            return _ok(self.session_data(actor), request_id)
         # Why changes are paused stays readable also when the saved gate is the reason.
-        if (method, path) != ("GET", "root/backup-notices") or not backup_notices.readable(self.runtime):
+        if not (path == "session" and method in ("GET", "POST")
+                or (method, path) == ("GET", "root/backup-notices") and backup_notices.readable(self.runtime)):
             await in_worker(self.runtime.require_authority)
+        return await self.answer(_Visit(self, request, parts, actor, request_id))
+
+    async def answer(self, visit):
+        """For the installation owner, once the installation may be used."""
+        request, method, path = visit.request, visit.request.method, "/".join(visit.parts)
+        if path == "session" and method in ("GET", "POST"):
+            return _ok(self.session_data(visit.actor), visit.request_id)
         if (method, path) == ("GET", "root/extensions"):
-            return _ok(self.runtime.selection.shell_assets(), request_id)
-        extension = self.owner_routes.get((method, tuple(parts)))
+            return _ok(self.runtime.selection.shell_assets(), visit.request_id)
+        extension = self.owner_routes.get((method, tuple(visit.parts)))
         if extension is not None:
-            return await extension(self, request, actor, request_id)
-        visit = _Visit(self, request, parts, actor, request_id)
+            return await extension(self, request, visit.actor, visit.request_id)
         if (method, path) in _PAGES:
             return await self._open_page(visit, *_PAGES[method, path])
         return await self._route(visit)
 
     async def _open_page(self, visit, bearer, others, handler):
-        if others is None:
+        if others is None or visit.of_owner:
             _refuse_bearer(visit.request, bearer)
         else:
             visit.context = await in_worker(partial(

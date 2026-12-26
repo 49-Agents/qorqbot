@@ -430,7 +430,7 @@ function remindersOpenUnconfirmed() {
 async function remindersOwnerList(cursor) {
   await loadSession();
   const recipient = remSelf();
-  const data = coreData(await post('/root/operations/schedules_list', {shape: 'reminder', due: true, limit: 100, ...(recipient ? {recipient_id: recipient} : {}), ...(cursor ? {cursor} : {})}));
+  const data = coreData(await post('/root/operations/schedules_list', {shape: 'reminder', due: true, limit: 100, ...(recipient ? {recipient_id: recipient} : {}), ...(cursor ? {cursor} : {})}, {}, cursor ? null : 'reminders-due'));
   if (!Array.isArray(data?.schedules)) return data;
   return {reminders: data.schedules.map(remFromSchedule).filter(Boolean), next_cursor: data.next_cursor || null};
 }

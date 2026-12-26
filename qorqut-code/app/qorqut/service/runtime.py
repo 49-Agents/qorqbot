@@ -537,7 +537,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     """Inert. The order is the order of registration; lambdas read what is installed later."""
     from qorqut.dashboard_preferences import apply_operational_timezone
     apply_operational_timezone(paths.runtime)  # before an import reads the clock
-    from qorqut import attention_queue, extension_workspaces, management, owner_bootstrap, workspaces
+    from qorqut import attention_queue, extension_workspaces, management, owner_bootstrap, owner_work, workspaces
     from qorqut.agentic.access import AgenticAccess
     from qorqut.agentic.inbox import attach_agentic_inbox
     from qorqut.agents import activity, attention, attention_delivery, checkpoints, diagnostics
@@ -577,6 +577,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     require_additive_registrations(database.assembly, selection, validators)
     changes = require_change_feed(database.assembly.change_publisher)
     attention_queue.watch(changes, selection)
+    owner_work.watch(changes)
     attention.watch(changes, selection)
     locks = lock_paths(paths)
     catalog = Catalog(database, paths.runtime, registry)

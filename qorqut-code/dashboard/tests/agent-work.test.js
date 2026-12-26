@@ -72,7 +72,7 @@ async function fixture(browser, {paired = false} = {}) {
   await page.evaluate(paired => {
     window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     window.$ = (selector, host = document) => host.querySelector(selector);
-    window.coreData = value => value; window.newRequestId = () => 'request';
+    window.coreData = value => value; window.dataChanges = 0; window.dataChangedSince = () => false; window.cloneJson = value => structuredClone(value); window.newRequestId = () => 'request';
     window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {tasks: '<svg data-icon="tasks"></svg>', signoffs: '', timeline: '<svg data-icon="timeline"></svg>', routines: '<svg data-icon="routines"></svg>'};
     window.AICONS = {globe: '<circle cx="12" cy="12" r="10"/>'};
     window.T_LABEL = {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled'};
@@ -124,6 +124,13 @@ async function fixture(browser, {paired = false} = {}) {
     window.calls = [];
     window.api = async url => {
       calls.push([url, null]);
+      // Without WORK this is a server that does not have the one read, as every test above the ones about it.
+      if (url.startsWith('/root/work')) {
+        if (!window.WORK) return Object.defineProperty({status: 'error', error: 'Endpoint is not registered'}, 'httpStatus', {value: 404});
+        const answer = structuredClone(WORK(url.includes('?') ? [new URLSearchParams(url.split('?')[1]).get('project')] : ['', 'alpha', 'beta']));
+        await window.workGate;
+        return answer;
+      }
       if (routineFail.has(url)) throw new Error('routines down');
       if (routineGate && url === '/root/routines') await routineGate;
       return {routines: ROUTINES[url] || []};
@@ -273,7 +280,7 @@ test('the scope menu limits to one project and drops the project name from the s
   await page.evaluate(() => { calls.length = 0; menu.pick('alpha'); });
   await page.waitForFunction(() => document.querySelector('.agwork-scope-name').textContent === 'Alpha');
   await page.locator('[data-group="routines"]').waitFor();
-  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0]).sort()), ['/project/alpha/operations/tasks_list', '/project/alpha/routines']);
+  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0]).sort()), ['/project/alpha/operations/tasks_list', '/project/alpha/routines', '/root/work?project=alpha']);
   assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-line:not(.agwork-said), [data-task="alpha:a1"] .agwork-project').count(), 0);
   assert.equal(await page.locator('[data-task="beta:b1"]').count(), 0);
   // Routines of one project: its own, never Global's; no project name in their line.
@@ -403,6 +410,63 @@ test('routine reads never delay the task list: a late answer still shows up and 
   // Every Task read was sent before the first Routine read.
   const order = await page.evaluate(() => calls.map(([url]) => url.endsWith('/tasks_list') ? 't' : url.endsWith('/routines') ? 'r' : '').join(''));
   assert.match(order, /^t{3}r{3}$/);
+  assert.deepEqual(errors, []);
+}));
+
+// A server with the one read of every scope: `WORK(scopes)` answers it from the same layer.
+const withWork = page => page.evaluate(() => {
+  window.WORK = scopes => ({scopes: scopes.map(scope => ({project: scope || null,
+    tasks: fail.has(scope) ? {status: 'error', error: {code: 'internal_error'}} : {status: 'ok', rows: LAYER[scope]},
+    routines: {status: 'ok', rows: ROUTINES[scope ? `/project/${scope}/routines` : '/root/routines']}}))});
+});
+
+test('one read brings every scope: a failed one is named, and going back paints before the next answer', {skip: !available}, withBrowser(async browser => {
+  const {page, errors} = await fixture(browser);
+  await withWork(page);
+  await page.evaluate(() => { fail.add('beta'); });
+  await mount(page);
+  await page.locator('[data-group="routines"]').waitFor();
+  assert.deepEqual(await page.evaluate(() => calls.map(call => call[0])), ['/root/work']);
+  assert.deepEqual(await groups(page), ['needs_input:1', 'working:1', 'blocked:1', 'open:3', 'parked:2', 'routines:3']);
+  assert.match(await page.locator('[role=alert]').textContent(), /One project could not be loaded\. Try again/);
+  await page.evaluate(() => { fail.clear(); });
+  await page.click('[data-retry]');
+  await page.locator('[data-task="beta:b1"]').waitFor();
+  assert.equal(await page.locator('[role=alert]').count(), 0);
+  // The whole read failing is never "nothing here": what was shown stays.
+  await page.evaluate(() => { window.good = WORK; window.WORK = () => { throw new Error('down'); }; p.workspaceDispose(); agentWorkMount(p); });
+  await page.waitForTimeout(50);
+  assert.equal(await page.locator('[data-task="alpha:a1"]').count(), 1);
+  // Opened again: the rows are there in the same turn, and an answer that is the same rebuilds nothing.
+  const same = await page.evaluate(async () => {
+    window.WORK = good; window.workGate = new Promise(resolve => { window.release = resolve; }); calls.length = 0;
+    p.workspaceDispose(); agentWorkMount(p);
+    const row = document.querySelector('[data-task="alpha:a1"]'), routine = document.querySelector('[data-routine]');
+    release(); await new Promise(resolve => setTimeout(resolve, 50));
+    return [!!row, !!routine, row.isConnected, calls.map(call => call[0])];
+  });
+  assert.deepEqual(same, [true, true, true, ['/root/work']]);
+  assert.deepEqual(errors, []);
+}));
+
+test('a status changed during the one read stays when the older answer arrives', {skip: !available}, withBrowser(async browser => {
+  const {page, errors} = await fixture(browser);
+  await withWork(page);
+  await page.evaluate(() => { for (const row of Object.values(LAYER).flat()) row.revision = 1; });
+  await mount(page);
+  await page.locator('[data-task="alpha:a2"]').waitFor();
+  await page.evaluate(() => {
+    const reads = post;
+    window.post = async (url, body) => url.endsWith('/tasks_update') ? {task: {...LAYER.alpha.find(row => row.id === body.task_id), ...body.changes, revision: 2}} : reads(url, body);
+    window.workGate = new Promise(resolve => { window.release = resolve; });
+    storeNotify('tasks', null);
+  });
+  await page.waitForFunction(() => calls.filter(call => call[0] === '/root/work').length === 2);
+  await page.click('[data-task="alpha:a2"] button.ball');
+  await page.evaluate(() => menu.pick('working'));
+  await page.locator('[data-group="working"] [data-task="alpha:a2"]').waitFor();
+  await page.evaluate(async () => { release(); await new Promise(resolve => setTimeout(resolve, 50)); });
+  assert.equal(await page.locator('[data-group="working"] [data-task="alpha:a2"]').count(), 1);
   assert.deepEqual(errors, []);
 }));
 

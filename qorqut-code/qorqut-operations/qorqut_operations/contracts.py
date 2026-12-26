@@ -9,7 +9,7 @@ import math
 import re
 from types import MappingProxyType
 from typing import Any, Literal, get_args
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from .errors import DomainError
 
@@ -17,6 +17,7 @@ Mode = Literal["allow", "signoff", "deny"]
 PrincipalKind = Literal["human", "agent", "system", "integration"]
 Source = Literal["mcp", "dashboard", "worker"]
 OPERATION_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+CANONICAL_UUID = re.compile("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 HASH = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 REASON_LIMIT = 500
 
@@ -66,10 +67,7 @@ def canonical_hash(value: Any) -> str:
 
 
 def is_canonical_uuid(value) -> bool:
-    try:
-        return isinstance(value, str) and str(UUID(value)) == value
-    except ValueError:
-        return False
+    return isinstance(value, str) and CANONICAL_UUID.fullmatch(value) is not None
 
 
 def _check(valid, message):

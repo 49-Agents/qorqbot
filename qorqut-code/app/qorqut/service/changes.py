@@ -158,16 +158,18 @@ class ChangeFeed:
                 return
             raised.update((kind, GLOBAL_SCOPE) for kind in shared | watched)
             self._versions.update(dict.fromkeys(raised, seq))
-            event, subscribers = self._record(seq, sorted(tables), sorted({kind for kind, _ in raised}), project_id, operation)
+            scopes = {kind: sorted(scope for known, scope in raised if known == kind) for kind in sorted({kind for kind, _ in raised})}
+            event, subscribers = self._record(seq, sorted(tables), list(scopes), project_id, operation, scopes=scopes)
             listeners = list(self._listeners)
         for subscriber in subscribers:
             subscriber.offer(event)
         for listener in listeners:
             listener(event)
 
-    def _record(self, seq, tables, kinds, project_id, operation):
-        """With the lock held, so that a new subscriber finds an event either in the ring or in its queue."""
-        event = {"seq": seq, "tables": tables, "kinds": kinds, "project_id": project_id, "operation": operation}
+    def _record(self, seq, tables, kinds, project_id, operation, **more):
+        """With the lock held, so that a new subscriber finds an event either in the ring or in its queue. ``project_id`` is that of the
+        transaction, which most operations leave open; ``scopes`` names for each kind the projects, or ``global``, of what changed."""
+        event = {"seq": seq, "tables": tables, "kinds": kinds, "project_id": project_id, "operation": operation, **more}
         self._ring.append(event)
         return event, list(self._subscribers)
 

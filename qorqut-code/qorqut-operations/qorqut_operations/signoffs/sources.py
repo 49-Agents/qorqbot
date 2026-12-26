@@ -45,7 +45,8 @@ SCHEMA = (
  BEGIN UPDATE change_sequences SET value=value+1 WHERE name='signoffs'; END""",
 )
 _NAMED = "l.source_type=? AND l.source_id=? AND l.source_project_id IS ?"
-_WAITED_FOR = "s.state='pending' AND s.superseded_by_id IS NULL"
+# The plus keeps SQLite from starting at the Signoffs that nothing replaced, nearly all there are, instead of at the sources.
+_WAITED_FOR = "s.state='pending' AND +s.superseded_by_id IS NULL"
 _JOINED = "signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id"
 # Refusals of a read that only leave the Signoff out.
 _UNREADABLE = {"forbidden", "policy_denied", "not_found", "inactive_agent", "operation_unavailable", "invalid_principal"}
@@ -271,6 +272,12 @@ class SignoffSources:
             elif link["operation_name"] != BRIEF_SUBMIT:
                 result[key] = {"unavailable": True}
         return result
+
+    def waiting_ids(self, kind):
+        """SQL for the ids of the sources of this kind that wait for a Signoff, in any scope and whoever may read it."""
+        if self.service.ports.sources is ABSENT:
+            return None
+        return f"SELECT l.source_id FROM {_JOINED} WHERE l.source_type='{kind}' AND {_WAITED_FOR}"
 
     def project_tasks(self, ctx, tasks, uow):
         """The Tasks with a status that says whether they wait for the owner."""

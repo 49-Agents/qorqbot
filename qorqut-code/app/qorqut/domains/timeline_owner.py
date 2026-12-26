@@ -2,6 +2,7 @@ import json
 
 from qorqut.domains.timeline import GET_SCHEMA, LINKS_LIMIT, TASK_CARDS, VISIBLE_APPROVAL
 from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.contracts import DomainError
 from qorqut_operations.signoffs.sources import BRIEF_SUBMIT
 from qorqut_operations.timeline import state as timeline_state
 
@@ -9,7 +10,9 @@ VIEW_DESCRIPTION = (
     "Owner dashboard read of the timeline of a Task or a Project: item names it as in timeline_get. Returns the title, "
     "the state (goal, decisions, facts, progress, open questions: the pending question Signoffs asked about the item) and, with "
     "history true, every entry oldest first with removed ones marked, the owner's quoted words, and the item's subtasks, "
-    "approvals and reports as links. Changes nothing.")
+    "approvals and reports as links. With newest true as well, the first page holds the newest entries and next_cursor leads to "
+    "older ones; each page stays oldest first. Changes nothing.")
+VIEW_SCHEMA = {**GET_SCHEMA, "properties": {**GET_SCHEMA["properties"], "newest": {"type": "boolean"}}}
 # SQL over ``signoffs s``: a pending question for the owner, not a draft to review or a report to read.
 ASKS = ("s.category='input_request' AND s.state='pending' AND s.superseded_by_id IS NULL "
         "AND json_extract(s.preview_json,'$.input.kind') IN ('question','request','browser_action')")
@@ -21,7 +24,7 @@ class TimelineOwner:
 
     def register(self):
         self.runtime.registry.register(OperationDescriptor(
-            "timeline_view", GET_SCHEMA, description=VIEW_DESCRIPTION, read=lambda c, a, o, u: self.view(c, a["item"], u, a),
+            "timeline_view", VIEW_SCHEMA, description=VIEW_DESCRIPTION, read=lambda c, a, o, u: self.view(c, a["item"], u, a),
             supports_signoff=False, effect_kind="read", owner_only=True, exposure=frozenset({"dashboard"}),
             scope_kinds=frozenset({"global"}), global_capability="read_global_context", resolve_namespace=lambda ctx, args: "global"))
         self.app.timeline_owner = self
@@ -45,6 +48,8 @@ class TimelineOwner:
 
     def view(self, ctx, item, uow, args=None):
         args, timeline = args or {}, self.runtime.timeline
+        if args.get("newest") and not args.get("history"):
+            raise DomainError("validation_error", "newest is only for history true")
         title = timeline.readable(ctx, item, uow)
         held = timeline_state.state(uow.connection, item)
         briefs = timeline.visible_briefs(ctx, item, uow)

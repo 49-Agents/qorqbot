@@ -11,8 +11,8 @@ from markdown_it import MarkdownIt
 from starlette.responses import JSONResponse, Response
 
 from qorqut.composition.locations import project_root
+from qorqut.owner_work import owner_projects
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, new_id, plain
-from qorqut_operations.project_lifecycle import owner_project_ids
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.team_channel import is_installation_owner
 
@@ -174,9 +174,7 @@ def _my_tasks(dashboard, context):
 
 def _projects(dashboard, context):
     with dashboard.runtime.database.read() as uow:
-        reachable = owner_project_ids(uow.connection, context.principal_id)
-        rows = uow.connection.execute("SELECT * FROM projects WHERE archived_at IS NULL ORDER BY slug")
-        rows = _by_id(row for row in rows if row["id"] in reachable)
+        rows = owner_projects(uow, context.principal_id)
     views = []
     for identity, row in rows.items():
         config, parent = json.loads(row["config_json"]), row["parent_id"]
@@ -1082,15 +1080,31 @@ class DashboardCompatibility:
                 "when": cron, "tz": zone, "zone": zone, "next": due, "timeout": row["timeout_seconds"],
                 "why": row.get("why", ""), "run": [row["program"]], "commit": []}
 
-    def script_rows(self, context, *, global_scope):
-        """The routines of the script schedules that have not ended."""
+    def script_rows(self, context, *, global_scope, schedules=None):
+        """The routines of the script schedules that have not ended. ``schedules(place)`` reads those of a scope."""
+        def read(place):
+            return self.collection(place, "schedules_list", {"kind": "script"}, key="schedules")
+
         def listed(place, scope):
-            schedules = self.collection(place, "schedules_list", {"kind": "script"}, key="schedules")
-            return [row["routine"] for row in schedules
+            return [row["routine"] for row in (schedules or read)(place)
                     if row.get("routine") and row["status"] != "ended" and row["scope"] == scope]
         if global_scope:
             return listed(context, "global")
         return listed(context, "project") + (listed(_global(context), "global") if _manages_global(context) else [])
+
+    def owner_routines(self, context, schedules, views):
+        """The ``routines`` of ``GET /root/routines``, or with a project selected of ``GET /project/<slug>/routines``. ``views``
+        keeps them by id from one scope to the next, for every project lists the Global ones too."""
+        everywhere = context.project_id is None
+        if everywhere and self.background is None:
+            raise DomainError("operation_unavailable", NO_BACKGROUND)
+        if everywhere and not _manages_global(context):
+            raise forbidden("Global routines require the registered global capability")
+        rows = self.script_rows(context, global_scope=everywhere, schedules=schedules)
+        for row in rows:
+            if row["id"] not in views:
+                views[row["id"]] = self.routine_view(context, row)
+        return [views[row["id"]] for row in rows]
 
     def routine_history(self, context, *, limit=50, global_scope=False, routine_id=None, hourly=False):
         arguments = {"schedule_id": routine_id} if routine_id else {}

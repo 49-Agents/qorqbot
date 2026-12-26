@@ -32,6 +32,7 @@ const uiSpeed = (() => {
   // Called by a view when its real data is painted for the first time after it opens.
   // One press can open two views, such as an agent's Focus and its Chat: each has its own entry.
   function ready(name) {
+    if (typeof pageStart !== 'undefined' && name !== 'agents') pageStart.shown();   // 'agents' is the empty frame of the page
     const [first] = current;
     if (!first || current.some(entry => entry.ready !== null && entry.what === name)) return;
     const time = performance.now() - first.start;

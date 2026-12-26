@@ -44,6 +44,33 @@ function agentWorkFinishedCompare(a, b) {
 const agentWorkKey = (scope, id) => `${scope}:${id}`;
 // What was last read, by scope key, kept for the page's life: the tab paints from it at once and then reads again quietly.
 const agentWorkSnapshot = {tasks: new Map(), routines: new Map()};
+// The shared status controller (js/task-state.js) sees every row, so a read that is older than a click cannot undo it. The subtasks
+// are copied: a change of status is written into them, and the answer they came with may be used again.
+const agentWorkObserved = (scope, tasks) => (tasks || []).map(task => ({...task, ...taskStateObserve(scope || null, task),
+  children: (task.children || []).map(child => ({...child})), children_has_more: task.children_has_more}));
+const agentWorkRoutines = (scope, routines) => (routines || []).filter(routine => scope ? routine.scope !== 'global' : routine.scope === 'global');
+// The open Tasks and the Routines of every scope ('*') or of one, in one read, as {tasks, routines} by scope key. A scope, or a part
+// of one, that failed is left out. Null when this server does not have the read.
+async function agentWorkRead(scope) {
+  const data = await api(scope === '*' ? '/root/work' : `/root/work?project=${encodeURIComponent(scope)}`);
+  if (data?.httpStatus === 404) return null;
+  if (!Array.isArray(data?.scopes)) throw new Error('The tasks could not be read.');
+  const read = {tasks: new Map(), routines: new Map()};
+  for (const part of data.scopes) {
+    const key = part.project || '';
+    if (part.tasks?.status === 'ok') read.tasks.set(key, agentWorkObserved(key, part.tasks.rows));
+    if (part.routines?.status === 'ok') read.routines.set(key, agentWorkRoutines(key, part.routines.rows));
+  }
+  return read;
+}
+function agentWorkKeep(read) {
+  for (const name of ['tasks', 'routines']) for (const [scope, rows] of read[name]) agentWorkSnapshot[name].set(scope, rows);
+}
+// Read once when the start of the page has settled, so that the first press on Tasks paints at once too.
+if (typeof pageStart !== 'undefined' && !embeddedAgentPane) pageStart.settled(function read() {
+  if (document.hidden) { document.addEventListener('visibilitychange', read, {once: true}); return; }
+  if (!agentWorkSnapshot.tasks.size) void agentWorkRead('*').then(read => { if (read && !agentWorkSnapshot.tasks.size) agentWorkKeep(read); }).catch(() => {});
+});
 
 function agentWorkMount(p, embed = null) {
   if (embed) p = {workspaceRole: 'ordubashy'};
@@ -57,7 +84,7 @@ function agentWorkMount(p, embed = null) {
   const s = {scope: embed ? embed.scope : typeof saved.scope === 'string' ? saved.scope : '*', layout: saved.layout === 'board' ? 'board' : 'list',
     parkedOpen: !!saved.parkedOpen, expanded: new Set(saved.expanded || []), filter: (saved.search || '').toLocaleLowerCase(),
     tasks: new Map(), routines: new Map(), tasksLoaded: false, routinesLoaded: false, failed: 0, routinesFailed: 0,
-    finishedOpen: false, finished: new Map(), finishedLoaded: false, finishedLoading: false, finishedFailed: 0, finishedRun: 0, taskRun: 0, routineRun: 0, closed: false, generation: 0, open: false, scroll: 0};
+    finishedOpen: false, finished: new Map(), finishedLoaded: false, finishedLoading: false, finishedFailed: 0, finishedRun: 0, workRun: 0, taskRun: 0, routineRun: 0, closed: false, generation: 0, open: false, scroll: 0};
   const shell = document.createElement('section');
   shell.className = 'agfiles agwork';
   shell.setAttribute('aria-label', embed ? 'Tasks' : 'Work');
@@ -91,12 +118,36 @@ function agentWorkMount(p, embed = null) {
     shell.querySelectorAll('[data-layout]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.layout === s.layout)));
   }
 
-  // ---- reading. Tasks first, Routines after: the Task groups paint as soon as the Task reads end, and only then are the
-  // Routines read (the last group), so the slower Routine reads never compete with the Task reads.
+  // ---- reading. One read brings the Tasks and the Routines of every scope shown, and they are painted together.
+  async function readWork(generation, background, only = null) {
+    const run = ++s.workRun, current = () => live() && generation === s.generation && run === s.workRun;
+    let read = {tasks: new Map(), routines: new Map()};
+    try { read = await agentWorkRead(s.scope); } catch (_) { /* every scope counts as failed */ }
+    if (!current()) return;
+    if (!read) { await readScopes(generation, background, only); return; }
+    agentWorkKeep(read);
+    const failed = {tasks: 0, routines: 0};
+    for (const name of ['tasks', 'routines']) {
+      const found = new Map();
+      for (const scope of scopes()) {
+        if (read[name].has(scope)) { found.set(scope, read[name].get(scope)); continue; }
+        // What failed keeps the rows already shown for that scope.
+        if (s[name].has(scope)) found.set(scope, s[name].get(scope));
+        if (!background || !s[name].has(scope)) failed[name]++;
+      }
+      s[name] = found;
+    }
+    s.failed = failed.tasks; s.routinesFailed = failed.routines; s.tasksLoaded = s.routinesLoaded = true;
+    paintBody(); ready();
+  }
+  // A server without that read: Tasks first, Routines after, scope by scope. The Task groups paint as soon as the Task reads end, and
+  // only then are the Routines read (the last group), so the slower Routine reads never compete with the Task reads.
+  async function readScopes(generation, background, only) {
+    if (only !== 'routines') { await readTasks(generation, background); ready(); }
+    if (only !== 'tasks') await readRoutines(generation, background);
+  }
+  const ready = () => { if (typeof uiSpeed !== 'undefined' && live() && s.tasksLoaded && !s.failed) uiSpeed.ready('tasks'); };
   const scopePath = scope => scope ? `/project/${encodeURIComponent(scope)}` : '/root';
-  // The shared status controller (js/task-state.js) sees every row, so a read that is older than a click cannot undo it.
-  const observed = (scope, tasks) => (tasks || []).map(task => ({...task, ...taskStateObserve(scope || null, task),
-    children: task.children, children_has_more: task.children_has_more}));
   async function pool(list, work, current) {
     const queue = [...list];
     await Promise.all(Array.from({length: Math.min(AGWORK_PARALLEL, queue.length)}, async () => {
@@ -116,7 +167,7 @@ function agentWorkMount(p, embed = null) {
           const data = coreData(await post(`${scopePath(scope)}/operations/tasks_list`, {parent_id: null, snooze_filter: 'all', include_closed: false,
             limit: AGWORK_PAGE, ...(cursor ? {cursor} : {})}));
           if (!current()) return;
-          rows.push(...observed(scope, data.tasks));
+          rows.push(...agentWorkObserved(scope, data.tasks));
           const next = data.next_cursor || null;
           if (!next || next === cursor) break;
           cursor = next;
@@ -144,7 +195,7 @@ function agentWorkMount(p, embed = null) {
       try {
         const data = await api(scope ? `/project/${encodeURIComponent(scope)}/routines` : '/root/routines');
         if (!current()) return;
-        found.set(scope, (data?.routines || []).filter(routine => scope ? routine.scope !== 'global' : routine.scope === 'global'));
+        found.set(scope, agentWorkRoutines(scope, data?.routines));
         agentWorkSnapshot.routines.set(scope, found.get(scope));
         if (!background) paintSoon();
       } catch (_) {
@@ -171,7 +222,7 @@ function agentWorkMount(p, embed = null) {
         const data = coreData(await post(`${scopePath(scope)}/operations/tasks_list`, {parent_id: null, snooze_filter: 'all', statuses: ['done', 'cancelled'],
           limit: AGWORK_FINISHED_PAGE, ...(more ? {cursor: before.next} : {})}));
         if (!current()) return;
-        const rows = observed(scope, data.tasks), ids = new Set(rows.map(task => task.id)), kept = (before?.rows || []).filter(task => !ids.has(task.id));
+        const rows = agentWorkObserved(scope, data.tasks), ids = new Set(rows.map(task => task.id)), kept = (before?.rows || []).filter(task => !ids.has(task.id));
         found.set(scope, {rows: more ? [...kept, ...rows] : [...rows, ...kept], next: more || !before || before.rows.length <= AGWORK_FINISHED_PAGE ? data.next_cursor || null : before.next});
       } catch (_) { if (current() && (more || !before)) failed++; }
     }, current);
@@ -186,29 +237,31 @@ function agentWorkMount(p, embed = null) {
       // Scopes read earlier on this page paint at once from the snapshot; the read that follows is then a quiet one.
       const keep = (from, list) => new Map(list.filter(scope => from.has(scope)).map(scope => [scope, from.get(scope)]));
       const list = scopes();
-      s.tasks = keep(agentWorkSnapshot.tasks, list); s.routines = keep(agentWorkSnapshot.routines, list);
+      s.tasks = keep(agentWorkSnapshot.tasks, list);
+      // A status changed since then, on another screen, is what its row shows.
+      for (const [scope, rows] of s.tasks) s.tasks.set(scope, agentWorkObserved(scope, rows));
+      s.routines = keep(agentWorkSnapshot.routines, list);
       s.tasksLoaded = s.tasks.size === list.length; s.routinesLoaded = s.tasksLoaded && s.routines.size === list.length; s.failed = 0; s.routinesFailed = 0;
       s.finished = new Map(); s.finishedLoaded = false;
       background = s.tasksLoaded;
     }
     paintBody();
-    const ready = () => { if (typeof uiSpeed !== 'undefined' && live() && s.tasksLoaded && !s.failed) uiSpeed.ready('tasks'); };
     ready();
     if (s.finishedOpen) void readFinished();
-    void readTasks(generation, background).then(() => { ready(); return readRoutines(generation, background); });
+    void readWork(generation, background);
   }
   // What agents and other screens change shows up by itself. While a record is open the list is hidden, and closing it reads again;
   // a change that lands during the first read waits for its turn.
   const tasksChanged = agentFilesPaced(() => {
     if (!live() || s.open) return;
     if (!s.tasksLoaded) { tasksChanged(); return; }
-    void readTasks(s.generation, true);
+    void readWork(s.generation, true, 'tasks');
     if (s.finishedOpen) void readFinished();
   });
   const routinesChanged = agentFilesPaced(() => {
     if (!live() || s.open) return;
     if (!s.routinesLoaded) { routinesChanged(); return; }
-    void readRoutines(s.generation, true);
+    void readWork(s.generation, true, 'routines');
   });
   // One project's view hears that project's changes only; Global and "All projects" hear every change.
   let unlisten = () => {};
@@ -512,7 +565,7 @@ function agentWorkMount(p, embed = null) {
       if (button.hasAttribute('data-state')) { openStates(button); return; }
       if (button.hasAttribute('data-fold')) { s.parkedOpen = !s.parkedOpen; paintBody(); return; }
       if (button.hasAttribute('data-retry')) { reload(false); return; }
-      if (button.hasAttribute('data-routines-retry')) { s.routinesFailed = 0; paintBody(); void readRoutines(s.generation, true); return; }
+      if (button.hasAttribute('data-routines-retry')) { s.routinesFailed = 0; paintBody(); void readWork(s.generation, true, 'routines'); return; }
       if (button.hasAttribute('data-finished')) {
         s.finishedOpen = !s.finishedOpen;
         if (s.finishedOpen) void readFinished(); else paintBody();
@@ -529,6 +582,11 @@ function agentWorkMount(p, embed = null) {
     }
     const target = event.target.closest('[data-task],[data-routine]');
     if (target && body.contains(target)) select(target);
+  });
+  // The press itself starts the read of the Task that it is about to open.
+  body.addEventListener('pointerdown', event => {
+    const node = event.button || event.target.closest('button') ? null : event.target.closest('[data-task]');
+    if (node) rwTaskPress(recordOf(...splitKey(node.dataset.task)));
   });
   body.addEventListener('keydown', event => {
     const target = event.target;

@@ -106,6 +106,29 @@ class OwnerViewTests(Fixture):
         self.assertEqual(seen['timeline']['state']['facts'][0]['text'], 'Held in the project.')
         self.assertEqual(self.ok(self.view(self.owner, inside, history=True))['entries'][0]['text'], 'Held in the project.')
 
+    def test_newest_first_pages_go_back_in_time_and_lose_or_double_nothing(self):
+        for number in range(5):
+            self.add('fact', f'Fact {number}.')
+
+        def page(**more):
+            shown = self.ok(self.view(self.owner, self.item, history=True, limit=2, **more))
+            return [row['text'] for row in shown['entries']], shown['next_cursor'], shown
+        texts, cursor, first = page(newest=True)
+        self.assertEqual((texts, first['newest']), (['Fact 3.', 'Fact 4.'], True))
+        self.assertIn('links', first)
+        self.add('fact', 'Added meanwhile.')
+        texts, cursor, second = page(newest=True, cursor=cursor)
+        self.assertEqual(texts, ['Fact 1.', 'Fact 2.'])
+        self.assertNotIn('links', second)
+        self.assertEqual(page(newest=True, cursor=cursor)[:2], (['Fact 0.'], None))
+        self.assertEqual(page(newest=True)[0], ['Fact 4.', 'Added meanwhile.'])
+        # Without the argument nothing changes, and only the owner's view of the history knows it.
+        texts, _, oldest = page()
+        self.assertEqual((texts, 'newest' in oldest), (['Fact 0.', 'Fact 1.'], False))
+        self.assertEqual(page(newest=False)[2], oldest)
+        self.assertEqual(self.code(self.view(self.owner, self.item, newest=True)), 'validation_error')
+        self.assertNotIn('newest', self.registry.get('timeline_get').input_schema['properties'])
+
     def test_history_carries_removed_by_for_the_whole_item_and_the_closed_questions(self):
         gone = self.add('decision', 'Old way.')
         self.filed(self.item, [{'action': 'remove', 'entry_id': gone, 'reason': 'Replaced.'}],

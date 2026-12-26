@@ -82,6 +82,46 @@ function rwTypeIcon(record) {
   if (record.url || record.opening_target?.type === 'url') return RW_LINK_ICON;
   return T_VIEW_ICON.tasks;
 }
+// Everything a Task's page shows first, in one read: the Task, the first page of its timeline, its related records, the people it
+// can be given to and, for a record type, the list of record types. `take(name)` gives a part's data once, to the first reader of
+// that part. Null means "read it yourself": the part was taken before or it failed, this server does not have the read, or something
+// changed since it began.
+const RW_VIEW_MS = 3000, RW_CLICK_MS = 500;
+// The kinds of change that can show on a Task's page: the Task, its timeline, who can be assigned, and any record related to it.
+const RW_VIEW_KINDS = ['tasks', 'timeline', 'signoffs', 'documents', 'action_logs', 'tables', 'agents'];
+function rwTaskView(record) {
+  const taken = new Set();
+  const project = record.project ? (state.projects || []).find(row => row.slug === record.project)?.id : null;
+  const ask = () => {
+    const began = dataChanges;
+    return api(`/root/task-view?task_id=${encodeURIComponent(record.source.id)}&project=${encodeURIComponent(record.project || '')}`)
+      .then(parts => ({parts, began, at: performance.now()})).catch(() => null);
+  };
+  const changed = view => dataChangedSince(view.began, RW_VIEW_KINDS, project), old = view => performance.now() - view.at > RW_VIEW_MS;
+  const first = ask();
+  let second = null;   // after a change the whole view is read once more; only when that one is void too, each part by its reader
+  return {key: rwRecordKey(record), async take(name) {
+    if (taken.has(name)) return null;
+    taken.add(name);
+    let view = await first;
+    if (view?.parts?.task && changed(view) && (second || !old(view))) view = await (second ||= ask());
+    const part = view?.parts?.[name];
+    if (part?.status !== 'ok' || changed(view) || old(view)) return null;
+    return coreData(cloneJson(part));
+  }};
+}
+// The read starts with the press on a Task's row, for the opening that follows it. A press that ends elsewhere drops it.
+let rwTaskPressed = null;
+function rwTaskPress(record) {
+  if (record?.source?.type !== 'task' || record.scopeMissing) return;
+  const view = rwTaskPressed = rwTaskView(record);
+  const over = event => {
+    for (const type of ['pointerup', 'pointercancel']) window.removeEventListener(type, over, true);
+    // The click follows the pointerup, on a touch screen some time later.
+    setTimeout(() => { if (rwTaskPressed === view) rwTaskPressed = null; }, event.type === 'pointerup' ? RW_CLICK_MS : 0);
+  };
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, over, true);
+}
 // One record descriptor built from a Focus card or a related reference. Nothing is fetched here.
 function rwRecordFromItem(item, options = {}) {
   if (!item) return null;
@@ -286,6 +326,15 @@ function recordWorkspaceMount(host, options = {}) {
     if (source.type === 'project') return {type: 'project', id: source.id, project_id: source.id};
     return null;
   }
+  // The one read of a Task's page, begun by whichever part of this record needs it first.
+  function takePart(item, name) {
+    if (item.record?.source?.type !== 'task') return null;
+    if (!item.view) {
+      item.view = rwTaskPressed?.key === rwRecordKey(item.record) ? rwTaskPressed : rwTaskView(item.record);
+      rwTaskPressed = null;
+    }
+    return item.view.take(name);
+  }
   function defaultTab(record) {
     // A Project opens on its Folder tab; a Task on its timeline, or on its own page when that is empty (mountTimeline).
     if (record?.source?.type === 'project') return 'dashboard';
@@ -406,7 +455,7 @@ function recordWorkspaceMount(host, options = {}) {
   }
   // The label of an extension's record type comes from a list that is read when a record needs it.
   function typeLabelLoad(item) {
-    if (typeof taskRecordTypesFor === 'function') taskRecordTypesFor([item.record], () => { if (item.alive) paintTypeTab(item); });
+    if (typeof taskRecordTypesFor === 'function') taskRecordTypesFor([item.record], () => { if (item.alive) paintTypeTab(item); }, () => takePart(item, 'record_types'));
   }
   // The page under the row redraws itself; the row goes back below it each time.
   function keepMoveRow(item) {
@@ -904,7 +953,7 @@ function recordWorkspaceMount(host, options = {}) {
     const target = item?.alive ? timelineItem(item.record) : null;
     if (!target) return;
     item.timeline ||= timelineJournalMount(item.timelineHost.querySelector('.agent-timeline'), {
-      read: async args => coreData(await post('/root/operations/timeline_view', {scope: 'global', item: target, history: true, limit: 50, ...args})),
+      read: async args => (!args.cursor && await takePart(item, 'timeline')) || coreData(await post('/root/operations/timeline_view', {scope: 'global', item: target, history: true, limit: 50, ...args})),
       // A Project's Actions and Signoffs join the journal as dated rows; a row opens like the old Project sections did.
       ...(target.type === 'project' ? {extra: () => rwProjectTimelineRows(target.id), open: row => { const record = row?.item && rwRecordFromProjectItem(row.item, {id: target.id}); if (record) void api.navigate(record); }} : {}),
     });
@@ -1033,7 +1082,7 @@ function recordWorkspaceMount(host, options = {}) {
           alive, navigate, workspace, entry: item, options,
           markCrmTable(table) { if (alive()) item.crmTable={type:'table',id:table.id,project_id:table.project_id ?? null,label:table.label || table.title || item.record.label || 'CRM'}; },
           unavailable: () => rwRecordUnavailable(item), revalidateProject,
-          report: task => setReportThread(item, task),
+          report: task => setReportThread(item, task), take: name => takePart(item, name),
           adoptTaskType, normalizeTaskType, changed, moved, prefetchedTask,
           // The Project's real name and the task's own source title can differ from the card label.
           title(next) {
@@ -1239,7 +1288,7 @@ function rwWithActivity(host, record, ctx, controller) {
 // ---------------------------------------------------------------- Task
 async function rwTaskDashboard(host, record, ctx, call) {
   host.classList.add('record-panel');
-  const data = ctx.prefetchedTask ? {task: ctx.prefetchedTask} : await call('tasks_get', {task_id: record.source.id});
+  const data = ctx.prefetchedTask ? {task: ctx.prefetchedTask} : await ctx.take?.('task') || await call('tasks_get', {task_id: record.source.id});
   if (!ctx.alive()) return null;
   const task = data.task;
   if (!task) throw new Error('Task is no longer available.');
@@ -1322,7 +1371,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
     task_type: target.task_type}}, {project: null}));
   const relatedMount = (relatedHost, fresh) => rwTaskRelatedMount(relatedHost, record, fresh, ctx);
   if (record.source.project_id == null && typeof globalTasksMount === 'function') {
-    const token = globalTasksMount(host, {initialTaskId: task.id, embedded: true, onNavigate: navigate,
+    const token = globalTasksMount(host, {initialTaskId: task.id, initialTask: task, takeAssignees: () => ctx.take?.('assignees'), embedded: true, onNavigate: navigate,
       renderRelated: relatedMount,
       onCanonical: async (fresh, {reload = false, changes = null} = {}) => {
         const nextType = fresh.task_type || 'task';
@@ -1382,7 +1431,7 @@ function rwTaskRelatedMount(host, record, task, ctx) {
     const own = ++generation;
     host.innerHTML = '<span class="muted">Loading related records…</span>';
     try {
-      const data = await call('relationships_list', {item: {type: 'task', id: task.id}, direction: 'both', include_archived: false, limit: 50});
+      const data = await ctx.take?.('related') || await call('relationships_list', {item: {type: 'task', id: task.id}, direction: 'both', include_archived: false, limit: 50});
       if (own !== generation || !host.isConnected || !ctx.alive()) return;
       host.replaceChildren();
       const seen = new Set();

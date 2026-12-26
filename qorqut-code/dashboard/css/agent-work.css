@@ -34,6 +34,13 @@
 .agwork-children { margin: 0 0 6px 34px; }
 .agwork-children .record-child-marker button.ball { pointer-events: auto; cursor: pointer; }
 .agwork-row:focus-visible, .agwork-card:focus-visible { outline: 2px solid var(--fg-2); outline-offset: -2px; }
+/* Rows off the screen are not laid out, so a long list opens at once. Only where a row's height is known, or the list would move
+   while it is read: a wide pane, a mouse, and no line under the title. */
+@media (hover: hover) and (pointer: fine) {
+  @container (min-width: 560.02px) {
+    .agwork-row:not(:has(.agwork-line:not(.agwork-said))) { content-visibility: auto; contain-intrinsic-size: auto 36px; }
+  }
+}
 /* The status line is the row's tooltip; without a pointer it is a line of text instead. */
 .agwork-body .agwork-line.agwork-said { display: none; }
 @media (hover: none) {

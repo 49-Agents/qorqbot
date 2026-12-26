@@ -117,17 +117,18 @@ def closed_questions(connection, item, limit):
     return closed[::-1][:limit]
 
 
-def history(connection, item, limit, after=0):
-    """``(page, next_after)`` of the entries whose sequence is above ``after``; None ends the pages."""
+def history(connection, item, limit, after=0, newest=False):
+    """``(page, next_after)`` of the entries whose sequence is above ``after``; None ends the pages. With ``newest`` the pages
+    go back in time: each holds the last entries before ``after`` (0: of all), itself oldest first."""
     entries = entry_rows(connection, item)
     removers = {row["removes_id"]: row["id"] for row in entries if row["action"] == "remove"}
-    rest = [row for row in entries if row["sequence"] > after]
+    rest = [row for row in entries if (not after or row["sequence"] < after if newest else row["sequence"] > after)]
     page = []
-    for row in rest[:limit]:
+    for row in rest[-limit:] if newest else rest[:limit]:
         value = _pick(row, "id", "sequence", "action", "kind", "text", "created_at", "created_by")
         value |= {"sources": json.loads(row["sources_json"]), "refs": json.loads(row["refs_json"])}
         value |= {name: row[name] for name in ("removes_id", "question_id") if row[name]}
         if row["action"] == "add" and row["id"] in removers:
             value["removed_by"] = removers[row["id"]]
         page.append(value)
-    return page, page[-1]["sequence"] if len(rest) > limit else None
+    return page, page[0 if newest else -1]["sequence"] if len(rest) > limit else None

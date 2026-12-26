@@ -722,11 +722,11 @@ function taskTypeIcon(type) {
 // stored as its base type with `record_type` set, so everything keyed by `task_type` (icons, panels, Focus) treats it as its
 // base; only its label and its extra fields come from here. A record whose type is not in the list shows as its base type.
 let taskRecordTypes = [];
-// Read when a type editor opens; resolves true when the list is no longer the one the caller painted from.
-async function taskRecordTypesLoad() {
+// Read when a type editor opens (`ahead` may have the answer already); resolves true when the list is no longer the one the caller painted from.
+async function taskRecordTypesLoad(ahead = null) {
   const painted = taskRecordTypes;
   try {
-    const data = await uiReads.read('task-record-types', () => workCall(null, 'tasks_config_get'));
+    const data = await uiReads.read('task-record-types', async () => await ahead?.() || workCall(null, 'tasks_config_get'));
     const list = Array.isArray(data?.record_types) ? data.record_types : [];
     if (JSON.stringify(list) !== JSON.stringify(taskRecordTypes)) taskRecordTypes = list;
     return taskRecordTypes !== painted;
@@ -735,10 +735,10 @@ async function taskRecordTypesLoad() {
 // A view that shows these Tasks' type labels: with a record type among them the list is read, once per page (a failed read is
 // tried again), and `repaint` runs when the labels were painted from another list. Without one nothing is read.
 let taskRecordTypesOnce = null;
-function taskRecordTypesFor(tasks, repaint) {
+function taskRecordTypesFor(tasks, repaint, ahead = null) {
   if (!tasks.some(task => task?.record_type)) return;
   const painted = taskRecordTypes;
-  taskRecordTypesOnce ||= taskRecordTypesLoad();
+  taskRecordTypesOnce ||= taskRecordTypesLoad(ahead);
   void taskRecordTypesOnce.then(() => { if (taskRecordTypes !== painted) repaint(); });
 }
 const taskRecordType = task => task?.record_type ? taskRecordTypes.find(item => item.id === task.record_type && item.based_on === task.task_type) || null : null;

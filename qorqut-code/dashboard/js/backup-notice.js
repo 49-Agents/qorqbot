@@ -59,7 +59,7 @@ const backupNotice = (() => {
   }
   function start() {
     document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
-    check();
+    if (typeof pageStart === 'undefined') check(); else pageStart.later(check);
   }
   return {visible, show, check, start, CHECK_MS, PAUSED_MS};
 })();

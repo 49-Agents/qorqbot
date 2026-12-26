@@ -196,10 +196,12 @@ const accountGate = (() => {
   // Resolves once the owner may use the dashboard: already signed in, signed in now, sign-in not required, or not
   // the owner (agents' embedded views never reach here).
   async function boot() {
-    if (typeof appUpdate !== 'undefined') await appUpdate.start();
+    // The update's own read waits for the first content; the account check never waits for it.
+    const updateRead = typeof appUpdate === 'undefined' ? Promise.resolve()
+      : new Promise(done => { const run = () => done(appUpdate.start()); if (typeof pageStart === 'undefined') run(); else pageStart.later(run); });
     let view;
     try { view = await read(); } catch (_) { return null; }
-    paintUpdate(view);
+    void updateRead.catch(() => {}).then(() => paintUpdate(view));
     // The first read after a start only begins the release check; its answer is ready moments later.
     const recheck = async () => {
       try {

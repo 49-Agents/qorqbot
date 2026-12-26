@@ -81,14 +81,14 @@ function journalHost() {
   const parts={'[data-status]':node(),'.agent-timeline-caption':node(),'.agent-timeline-error':node(),'.agent-timeline-empty':node(),ol:node()};const alert=node();parts['.agent-timeline-error'].querySelector=()=>alert;
   return {parts,alert,handlers:{},innerHTML:'',querySelector(sel){return parts[sel];},addEventListener(type,fn){this.handlers[type]=fn;},replaceChildren(){this.innerHTML='';}};
 }
-test('the journal reads every page before it paints, counts its rows, and a failed read offers Retry',async()=>{
+test('a server that pages oldest first is read to the end before the journal paints; it counts its rows, and a failed read offers Retry',async()=>{
   const {api}=load();
   const el=journalHost(),calls=[];let fail=false;
   const journal=api.timelineJournalMount(el,{read:async args=>{calls.push(args);if(fail)throw new Error('boom');
     return args.cursor?{entries:[HISTORY.entries[2]],next_cursor:null}:{...JOURNAL,entries:HISTORY.entries.slice(0,2),next_cursor:'2'};}});
   assert.ok(el.innerHTML.includes('class="agent-timeline-caption"'));assert.ok(el.innerHTML.includes('class="agent-timeline-list"'));
   await journal.refresh();
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{},{cursor:'2'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{newest:true},{cursor:'2'}]);
   assert.equal(el.parts['[data-status]'].textContent,'6 entries');assert.ok(el.parts.ol.innerHTML.includes('Kept fact.'));assert.equal(el.parts['.agent-timeline-error'].hidden,true);assert.equal(el.parts['.agent-timeline-empty'].hidden,true);assert.equal(el.parts['.agent-timeline-caption'].hidden,false);
   fail=true;await journal.refresh();
   assert.equal(el.parts.ol.innerHTML,'');assert.equal(el.parts['.agent-timeline-error'].hidden,false);assert.equal(el.parts['.agent-timeline-empty'].hidden,true);assert.equal(el.alert.textContent,"Couldn't load the timeline. Try again");
@@ -100,6 +100,26 @@ test('the journal reads every page before it paints, counts its rows, and a fail
   assert.ok(empty.innerHTML.includes('This timeline is empty. Ordubashy has not filed anything here yet.'));
   assert.equal(empty.parts['.agent-timeline-empty'].hidden,false);assert.equal(empty.parts['.agent-timeline-caption'].hidden,true);assert.equal(empty.parts.ol.hidden,true);assert.equal(empty.parts['[data-status]'].textContent,'');
   journal.dispose();assert.equal(el.innerHTML,'');
+});
+test('newest page first: it is painted at once, older pages only ever add below it, and what is not settled yet waits',async()=>{
+  const {api}=load(),el=journalHost(),calls=[],pages=[];
+  el.parts.ol.insertAdjacentHTML=(where,html)=>{assert.equal(where,'beforeend');el.parts.ol.innerHTML+=html;};
+  const at=day=>`2026-11-${day}T10:00:00Z`,add=(id,day,more={})=>({id,action:'add',kind:'fact',text:`Text ${id}`,created_at:at(day),sources:[],refs:[],...more});
+  const first={entries:[add('d',14),{id:'r',action:'remove',removes_id:'b',text:'Wrong.',created_at:at(15),sources:[]},add('e',16)],newest:true,next_cursor:'14',state:{questions:[]},
+    closed_questions:[{id:'q',text:'Old question',state:'dropped',closed_at:at(12)}]};
+  const journal=api.timelineJournalMount(el,{read:args=>{calls.push(JSON.parse(JSON.stringify(args)));return new Promise((resolve,reject)=>pages.push({resolve,reject}));}});
+  const ids=()=>[...el.parts.ol.innerHTML.matchAll(/data-entry-id="([^"]+)"/g)].map(m=>m[1]);
+  const shown=journal.refresh();pages[0].resolve(first);await shown;await settle();
+  assert.deepEqual(ids(),['e','d']);assert.equal(el.parts['[data-status]'].textContent,'','no count while entries are missing');
+  const before=el.parts.ol.innerHTML;pages[1].resolve({entries:[add('b',11,{removed_by:'r'}),add('c',13)],newest:true,next_cursor:'11'});await settle();
+  assert.deepEqual(ids(),['e','d','c','q:q','b']);assert.ok(el.parts.ol.innerHTML.startsWith(before));
+  pages[2].resolve({entries:[add('a',10)],newest:true,next_cursor:null});await settle();
+  assert.deepEqual(ids(),['e','d','c','q:q','b','a']);assert.equal(el.parts['[data-status]'].textContent,'6 entries');
+  assert.deepEqual(calls,[{newest:true},{cursor:'14',newest:true},{cursor:'11',newest:true}]);
+  // Read again after a new entry: nothing on the screen goes away while the older pages are on their way.
+  const again=journal.refresh();pages[3].resolve({...first,entries:[...first.entries,add('f',17)]});await settle();assert.equal(ids().length,6);
+  pages[4].resolve({entries:[add('a',10),add('b',11,{removed_by:'r'}),add('c',13)],newest:true,next_cursor:null});await again;
+  assert.deepEqual(ids(),['f','e','d','c','q:q','b','a']);
 });
 test('the journal merges extra dated rows into the newest-first list and counts them; a click or Enter opens one, a failed extra read changes nothing',async()=>{
   const {api}=load();
