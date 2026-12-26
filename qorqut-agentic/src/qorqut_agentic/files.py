@@ -3,9 +3,11 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -24,6 +26,11 @@ MAX_COMPONENT_LENGTH = 255
 # filesystem's timestamps can leave them and the size as they were.
 DIGEST_SETTLE_NS = 2_000_000_000
 DIGEST_CACHE_LIMIT = 20000
+# What a ``SharedSource`` keeps in memory: files up to this size, up to this many bytes together.
+SHARED_FILE_BYTES = 1 << 20
+SHARED_BYTES = 32 << 20
+# Called with the seconds that each walk of the whole tree took, where the context sets it.
+WALKED = ContextVar("tree_walked", default=None)
 # There ``st_ctime`` is the creation time, so the change time is read separately.
 _CHANGE_TIME_APART = _platform.family() == "windows"
 
@@ -317,7 +324,8 @@ class SafeTree:
         return entry
 
 
-def _legacy_content(tree):
+def legacy_content(tree: SafeTree) -> bool:
+    """Whether the retired ``packages`` folder holds anything but empty folders."""
     count = 0
 
     def same(*infos):
@@ -357,16 +365,24 @@ class DiskSource:
     def __init__(self, tree: SafeTree, prefix: str | None = None):
         self.tree = tree
         self.prefix = prefix
-        self.legacy_nonempty = prefix is None and _legacy_content(tree)
         self.files: dict[str, FileEntry] = {}
         self.special: dict[str, str] = {}
+        self._cache: dict[str, bytes] = {}
+        started, walked = time.perf_counter(), WALKED.get() if prefix is None else None
+        try:
+            self._walk(tree, prefix)
+        finally:
+            if walked is not None:
+                walked(time.perf_counter() - started)
+
+    def _walk(self, tree, prefix):
+        self.legacy_nonempty = prefix is None and legacy_content(tree)
         for area in (*AREAS, "packages") if prefix is None else (prefix,):
             files, special = tree.inventory(area)
             self.files.update(files)
             self.special.update(special)
             if prefix is None and area == "packages" and (files or special):
                 self.legacy_nonempty = True
-        self._cache: dict[str, bytes] = {}
 
     def read(self, rel: str, *, max_bytes: int | None = None) -> bytes:
         data = self._cache.get(rel)
@@ -374,10 +390,36 @@ class DiskSource:
             data = self.tree.read(rel, max_bytes=max_bytes)
             if data is None or rel not in self.files or sha256_hex(data) != self.files[rel].sha256:
                 raise StateConflictError(f"file changed while it was being read: {rel}", details={"path": rel})
-            self._cache[rel] = data
+            self._keep(rel, data)
         elif max_bytes is not None and len(data) > max_bytes:
             raise _too_large(rel, max_bytes)
         return data
+
+    def _keep(self, rel, data):
+        self._cache[rel] = data
+
+
+class StaleSource(Exception):
+    """The files are no longer those of a ``SharedSource``. No answer to a caller, so no ``AgenticError``."""
+
+
+class SharedSource(DiskSource):
+    """The files of ``source``, without walking them again, for the reads of all threads."""
+
+    def __init__(self, source: DiskSource):
+        vars(self).update(vars(source), _cache={}, _kept=0, _mutex=threading.Lock())
+
+    def read(self, rel: str, *, max_bytes: int | None = None) -> bytes:
+        try:
+            return super().read(rel, max_bytes=max_bytes)
+        except (StateConflictError, UnsafePathError) as exc:
+            raise StaleSource(rel) from exc
+
+    def _keep(self, rel, data):
+        with self._mutex:
+            if rel not in self._cache and len(data) <= SHARED_FILE_BYTES and self._kept + len(data) <= SHARED_BYTES:
+                self._cache[rel] = data
+                self._kept += len(data)
 
 
 class OverlaySource:

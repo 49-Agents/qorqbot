@@ -577,6 +577,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     require_additive_registrations(database.assembly, selection, validators)
     changes = require_change_feed(database.assembly.change_publisher)
     attention_queue.watch(changes, selection)
+    attention.watch(changes, selection)
     locks = lock_paths(paths)
     catalog = Catalog(database, paths.runtime, registry)
     resolver = AgentConfigResolver(database, paths, registry, catalog=catalog, native_connections=selection.native_connections,

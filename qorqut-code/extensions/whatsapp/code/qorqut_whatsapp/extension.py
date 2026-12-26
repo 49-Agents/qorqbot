@@ -83,6 +83,8 @@ class WhatsApp(Extension):
     def global_discovery_operations(self):
         return SENDS
 
+    private_signoff_tables = frozenset({"agent_profiles", "principals"})
+
     def private_signoffs(self):
         return dict.fromkeys(SENDS, self.visible)
 

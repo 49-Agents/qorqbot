@@ -126,6 +126,7 @@ class AttentionRuntime:
         coordinator = configured_ordubashy(uow)
         try:
             self.runtime.application.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
+            self.attention.forget_count(agent_id)
             counted = self.attention.counted_tasks(uow, agent_id)
         except DomainError:
             return {'candidates': None, 'more': False, 'team': None}
@@ -322,6 +323,8 @@ class AttentionRuntime:
             return None
         advice = clock_advice(uow, agent, self.attention, now)
         row = self._pending(uow, agent, advice) if advice.get('chat_eligible') else None
+        if row:
+            self.attention.forget_count(agent)
         if not row or not self.attention.reminder_eligible(
                 uow, agent, consumer_id=owner['consumer_id'], binding_generation=owner['generation'],
                 focus_generation=row['focus_generation'], kind=row['kind']):
@@ -398,6 +401,7 @@ class AttentionRuntime:
                 with database.transaction(operation='attention.chat_checkpoint') as uow:
                     self.runtime.application.ensure_writes_open(uow)
                     row = _reminder(uow, occurrence_id)
+                    self.attention.forget_count(agent)
                     advice = clock_advice(uow, agent, self.attention, self._now())
                     if (not row or (row['state'], row['claim_token']) != ('claimed', token)
                             or [advice.get(name) for name in ('kind', 'due_at', 'reminder_sequence')]

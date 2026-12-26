@@ -46,6 +46,8 @@ class Slack(Extension):
     def global_discovery_operations(self):
         return (OPERATION,)
 
+    private_signoff_tables = frozenset({"agent_profiles", "principals"})
+
     def private_signoffs(self):
         return {OPERATION: self.visible}
 

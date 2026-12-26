@@ -2,12 +2,14 @@
 mount GET and POST routes under ``root/extensions/<id>``. Qorqbot refuses a folder whose routes are not of that form, and
 runs every such route only for the human installation owner, with no ``Authorization`` header, once the extension is
 ``ready``. Also the card's sign-in actions through the real owner dispatch."""
+from dataclasses import replace
 import json
 import logging
 import shutil
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_registry as registry
@@ -193,6 +195,34 @@ class Legacy(Extension):
             self.calls.append(request.headers.get("authorization"))
             return response(OperationResult.ok({"pong": True}, request_id=request_id))
         return (OwnerRoute("GET", ("root", "extensions", "legacyx", "ping"), ping),)
+
+
+class StatusTest(OwnerCase):
+    """``GET root/connectors?fields=status``: whether each extension is ready, and nothing more."""
+    PATH = "/api/root/connectors"
+
+    def test_it_gives_the_ids_and_statuses_of_the_full_answer_and_reads_no_plugin_file(self):
+        self.found.offered = (replace(self.found.get("keyed"), id="offered", status="not_installed", manifest=None),)
+        for ready in (False, True):
+            if ready:
+                self.become_ready()
+            full = self.get(self.PATH).json()["data"]["connectors"]
+            with mock.patch.object(registry.ExtensionRegistry, "plugin_file", side_effect=AssertionError("a plugin file is read")):
+                answer = self.get(self.PATH + "?fields=status")
+            self.assertEqual((answer.status_code, answer.headers["cache-control"]), (200, "private, no-store"))
+            self.assertEqual(answer.json()["data"],
+                             {"connectors": [{"id": item["id"], "status": item["status"]} for item in full]})
+            self.assertEqual([item["id"] for item in full], ["keyed", "offered"])
+
+    def test_another_selection_and_another_reader_are_refused(self):
+        for query in ("?fields=", "?fields=agents", "?fields=status,agents", "?fields=status&fields=status"):
+            answer = self.get(self.PATH + query)
+            self.assertEqual((query, answer.json()["error"]["code"]), (query, "validation_error"))
+        self.assertEqual(self.get(self.PATH + "?fields=status", Authorization="Bearer anything").status_code, 403)
+        for context in (self.base.worker, self.base.coordinator, self.human()):
+            self.context = context
+            answer = self.get(self.PATH + "?fields=status")
+            self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (403, "forbidden"))
 
 
 class OwnerRouteTest(OwnerCase):

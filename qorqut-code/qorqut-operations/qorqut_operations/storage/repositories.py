@@ -75,6 +75,15 @@ class Repository:
             raise DomainError("not_found", "Resource does not exist")
         return decode_row(row)
 
+    def get_many(self, ids) -> dict[str, dict[str, Any]]:
+        """By id, the rows of this scope that exist, each as ``get`` gives it."""
+        name, = self._own_keys
+        condition, parameters = _where(self._scoped({}))
+        rows = self.uow.connection.execute(
+            f'SELECT * FROM "{self.table}" WHERE {condition} AND "{name}" IN (SELECT value FROM json_each(?))',
+            (*parameters, json.dumps([*ids])))
+        return {row[name]: decode_row(row) for row in rows}
+
     def list(self, *, filters=None, limit: int = 50, order_by=(), descending: bool = False):
         if type(limit) is not int or not 0 < limit <= 200:
             raise DomainError("validation_error", "List limit must be between 1 and 200")

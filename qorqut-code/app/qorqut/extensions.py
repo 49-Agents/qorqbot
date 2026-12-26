@@ -340,6 +340,8 @@ class Extension:
     owner_input_sources = _no_map  # input type -> source adapter
     package_validators = _no_map  # plugin id -> validator(package)
     error_statuses = _no_map  # error code -> HTTP status
+    # Tables private_signoffs reads; None: not said, so no count of the Todo board is reused.
+    private_signoff_tables = None
     # Tables signoff_outcomes reads; None: not said, so the tag follows every write. Likewise reply_notification_tables.
     signoff_outcome_tables = reply_notification_tables = None
     owner_notifications = assets = _none

@@ -573,7 +573,7 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
     | `policy_rules()` | A map from own operations to rules that can be called | Always: a rule only restricts |
     | `global_discovery_operations()` | Own operations only | While the extension's tools are listed (as for every tool) |
     | `global_capabilities()` | Lowercase names, each once, none that Qorqbot or another extension has | Always |
-    | `private_signoffs()` | A map from own operations to checks that can be called, so a check is asked only for the Signoffs of its own operations | Always: an old Signoff stays private |
+    | `private_signoffs()` | A map from own operations to checks that can be called, so a check is asked only for the Signoffs of its own operations. `private_signoff_tables`, declared beside the hook, names the tables the checks read; `None` (the default) keeps no count of the Todo board | Always: an old Signoff stays private |
     | `signoff_outcomes()` | A map from own operations to readers that can be called | Always |
     | `operation_guidance()` | A map from own operations to texts that can be called | Always (the text reaches an agent only while its tool is available) |
     | `error_statuses()` | Each code starts with `<id>_`; each status is 400 to 599 | Always |

@@ -29,7 +29,9 @@ FILE_VIEWER_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' '
 CORE_NAMESPACES = ("/api", "/mcp", "/health", "/js", "/css", "/icons", "/extensions")
 # Server-Timing entry, scope key after "qorqut.", format
 TIMINGS = (("total", "total_ms", ".1f"), ("db", "db_ms", ".1f"), ("units", "units", ""), ("body", "response_bytes", ""),
-           ("db_wait", "db_wait_ms", ".1f"), ("db_read", "db_read_ms", ".1f"), ("db_write", "db_write_ms", ".1f"))
+           ("db_wait", "db_wait_ms", ".1f"), ("db_read", "db_read_ms", ".1f"), ("db_write", "db_write_ms", ".1f"),
+           # Waits for a worker thread and then for the event loop, and walks of the whole instruction tree; each summed.
+           ("queue", "queue_ms", ".1f"), ("resume", "resume_ms", ".1f"), ("files", "files_ms", ".1f"))
 
 
 def _refused(message):

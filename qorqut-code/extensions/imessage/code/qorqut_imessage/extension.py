@@ -61,6 +61,8 @@ class IMessage(Extension):
     def global_discovery_operations(self):
         return (SEND,)
 
+    private_signoff_tables = frozenset({"agent_profiles", "principals"})
+
     def private_signoffs(self):
         return {SEND: self.visible}
 

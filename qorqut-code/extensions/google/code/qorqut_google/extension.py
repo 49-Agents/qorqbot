@@ -59,6 +59,9 @@ class Google(Extension):
     def global_capabilities(self):
         return tuple(self.gmail.global_capabilities())
 
+    # The held-mail check reads no table.
+    private_signoff_tables = frozenset()
+
     def private_signoffs(self):
         return dict(self.gmail.private_signoffs())
 
