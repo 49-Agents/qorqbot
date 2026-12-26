@@ -1,7 +1,8 @@
 """The host side of the inbox nudge engine (``qorqut_operations.inbox_nudges``), which keeps the need, the attempts and what each
 conversation was already told. A pass reserves at most one notice per agent, sends it through the arbiter and settles the attempt
 with what the transport reported; ``submitted`` never proves that the agent read its inbox. The notice shows the rows ``inbox_list``
-would give of the events it covers, built just before it is typed; once typed they count as delivered to the conversation.
+would give of the events it covers, built just before it is typed; once typed they count as delivered to the conversation. Only
+the row of a session update leaves out the ``summary`` that its visible body starts with.
 
 What the owner answers on a card, other than a plain approval, is urgent for Ordubashy: it does not wait for the spacing between
 two notices. An owner message a source types to an agent itself (``direct_inputs``, Telegram) goes first: no notice while one is
@@ -18,12 +19,13 @@ from typing import Callable
 
 from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, Principal
-from qorqut_operations.inbox import intake
+from qorqut_operations.inbox import event_ids, intake
 from qorqut_operations.inbox_nudges import Binding, InboxNudges, Observation, Outcome, Reservation, Waiting
 
 from qorqut.agents.roles import WATCHER_ROLE, profile_role
 from qorqut.inbox.delivery import InboxDelivery
 from qorqut.management.identity import configured_ordubashy, installation_owner
+from qorqut.sessions import store as session_store
 from qorqut.transport import lean
 
 from . import direct_inputs, store
@@ -235,6 +237,17 @@ class HostVisibility:
 def versions(answer: dict) -> list:
     """What a notice's rows stand for: each event, its version and its state."""
     return [(item["id"], item.get("source_version"), item.get("status")) for item in answer["data"]["items"]]
+
+
+def without_repeats(items: list, updates: set) -> list:
+    """``items``, where a row of ``updates`` (the public ids of session updates) has no ``summary`` if its visible body starts
+    with every character of it."""
+    def shorter(item):
+        summary, body = item.get("summary"), (item.get("message") or {}).get("body")
+        if item["id"] not in updates or not summary or not (body or "").startswith(summary):
+            return item
+        return {name: value for name, value in item.items() if name != "summary"}
+    return [shorter(item) for item in items]
 
 
 def quoted(value) -> str:
@@ -485,6 +498,11 @@ class NudgeBackend(PassLoop):
         return delivery.announced(self.engine.visibility, reservation.agent_id, reservation.binding.conversation_id,
                                   reservation.event_ids)
 
+    def _update_rows(self, events) -> set:
+        """The public ids of the rows of ``events`` that are session updates, as the record says."""
+        with self._reads("update_rows") as uow:
+            return set(event_ids.names(uow, session_store.update_events(uow.connection, events)).values())
+
     def _notice(self, delivery: InboxDelivery, reservation: Reservation) -> tuple[str, dict | None, list | None]:
         """The text to type now, the ``inbox_list`` answer it shows, and what it was built from (``versions``). Rows that cannot
         be built never hold the notice back: it then shows none and sends the agent to ``inbox_list``."""
@@ -497,6 +515,8 @@ class NudgeBackend(PassLoop):
                 # Made leaner only now: what fits was measured on the longer rows, so the notice can only be shorter.
                 page = lean.shape(lean.Call(self.runtime, reservation.agent_id, reservation.binding.conversation_id, "inbox_list", {}),
                                   {**answer, "data": {**answer["data"], "items": rows}})
+                items = without_repeats(page["data"]["items"], self._update_rows(reservation.event_ids))
+                page = {**page, "data": {**page["data"], "items": items}}
                 lines = [instructions.render("inbox-nudge-rows", NOW=local_time.shown(self.engine.now())), quoted(page["data"])]
                 shown, built = page, versions(answer)       # counts as delivered, so only once its text is there
             left = len(answer["data"]["items"]) - len(rows)

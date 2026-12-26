@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from qorqut.agents import role_workflow
 from qorqut.agents import cleanup_workflow
+from qorqut.agents.context import project_directory
 from qorqut.agents.roles import ORDUBASHY_ROLE, SUPPORTED_GLOBAL_ROLES
 from qorqut.composition.locations import project_code, project_root
 
@@ -23,6 +24,7 @@ from qorqut_agentic.behavior import instructions as runtime_instructions
 
 from qorqut.catalog.packages import content_hash, files_digest, relative_path
 from qorqut_operations.contracts import DomainError, Principal, new_id, utc_now
+from qorqut_operations.projects.hierarchy import lineage
 from qorqut_operations.storage import safe_io
 from qorqut_system import private_files as _private_files
 from qorqut_system import programs as _programs
@@ -55,6 +57,8 @@ RETIRED_START_FILES = (".qorqut/startup-instructions.md", ".qorqut/startup-conte
 # earlier preparation wrote is removed at the next one (only the file that preparation recorded; an owner's own files stay).
 RETIRED_SKILL = "role"
 RETIRED_SKILL_FILES = tuple(f"{root}/{RETIRED_SKILL}/SKILL.md" for root in (".claude/skills", ".agents/skills"))
+# Every project's description, beside the start files of a session that carry only those of its Tasks' projects.
+PROJECT_INDEX = "PROJECTS.md"
 
 def compatibility_report(version: str) -> dict:
     match = re.fullmatch(r"(?:Claude Code\s+)?(\d+)\.(\d+)\.(\d+)(?: \(Claude Code\))?", version.strip())
@@ -367,11 +371,42 @@ def start_parts(data: dict, instructions, skill_files: dict, *, always_skills: b
             "context": "\n\n".join(filter(None, (note, facts, pointer)))}
 
 
+def _task_projects(connection, agent_id) -> list[str]:
+    """The projects of a session's Tasks and those above them, as its opening message picks them. None, which keeps every
+    description, when it has no Task or one of its Tasks has no active project."""
+    session = connection.execute("SELECT task_ids_json FROM sessions WHERE id=?", (agent_id,)).fetchone()
+    found = set()
+    for task_id in json.loads(session["task_ids_json"]) if session else ():
+        task = connection.execute("SELECT project_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        chain = lineage(connection, task["project_id"]) if task else []
+        if not chain or any(row["archived_at"] for row in chain):
+            return []
+        found.update(row["id"] for row in chain)
+    return sorted(found)
+
+
+def _shorten_directory(view, instructions, context: str, projects, described) -> tuple[str, str | None]:
+    """``(context, complete)``: the context with a one-liner only for the ``described`` projects, and the complete project
+    directory to write beside the start files. The context unchanged and None when no project is described or the
+    directory in the context cannot be told for certain."""
+    if not described:
+        return context, None
+    try:
+        note = instructions.render("workspace-project-index").strip()
+    except KeyError:  # A runtime-instructions snapshot from before this message existed keeps the whole directory.
+        return context, None
+    complete = project_directory(projects, agentic_view=view)
+    if complete not in context:
+        return context, None
+    short = project_directory(projects, agentic_view=view, described=set(described))
+    return context.replace(complete, f"{short}\n{note}", 1), complete
+
+
 def build_projection(resolver, config, *, registration_id: str, endpoint: str, interpreter: str,
                      capture_transcripts: bool = True, checkpoint_protocol: dict | None = None,
                      interpreter_validator: Callable[[str], bool] | None = None,
                      codex_permission_mode: str | None = None,
-                     previous_connections=()) -> Projection:
+                     previous_connections=(), described_projects=None) -> Projection:
     if type(capture_transcripts) is not bool:
         raise DomainError("invalid_configuration", "Transcript capture selection must be a boolean")
     data = config.to_dict()
@@ -459,6 +494,10 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             work_roots.append(folder / "work")
             protected += [folder / part for part in ("CLAUDE.md", "context", "tasks", "log")]
             read_roots += [folder / part for part in ("context", "analytics", "assets")]
+        if session and described_projects is None:
+            described_projects = _task_projects(uow.connection, data["agent_id"])
+    if session and described_projects:
+        protected.append(workspace / PROJECT_INDEX)
     local = {"hooks": {
         "SessionStart": [{"matcher": "startup|resume|clear|compact|fork", "hooks": [{"type": "command", "command": command, "timeout": 240}]}],
         "UserPromptSubmit": [{"hooks": [{"type": "command", "command": command, "timeout": 240}]}]},
@@ -546,16 +585,23 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             for root in SKILL_ROOTS.values():
                 start_skill_files[f"{root}/{name}/SKILL.md"] = originals[name]["SKILL.md"]
     instructions = view.runtime_instructions()
+    parts = start_parts(data, instructions, start_skill_files, always_skills=always_skills, inbox_available=inbox_available,
+                        work_loop=role_workflow.work_loop(view, ordubashy=ordubashy, session=session))
+    project_index = None
+    if session:
+        parts["context"], project_index = _shorten_directory(
+            view, instructions, parts["context"], [dict(project) for project in projects], described_projects)
     instruction_documents = documents(instructions,
         display_name=data["display_name"], agent_id=data["agent_id"], software_boundary=software_boundary,
         extension_orientations=[connection.orientation(server in prepared, ordubashy, agentic_view=view)
                                for server, connection in extension_connections.items()],
         ordubashy=ordubashy, code_roots=code_roots, delegate_operations=ordubashy,
         inbox_available=inbox_available, session=session,
+        # Claude Code shows a session these folders itself, from ``additionalDirectories`` above.
+        paths_listed=session and data["runtime"] == "claude-code",
         guidance="".join(connection.guidance(agentic_view=view)
                          for server, connection in extension_connections.items() if server in prepared),
-        **start_parts(data, instructions, start_skill_files, always_skills=always_skills,
-                      inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy, session=session)))
+        **parts)
     codex_targets = {
         'bootstrap': [executable, '-I', '-m', 'qorqut.bootstrap.claude_session',
                       '--registration', str(registration_path), '--runtime', 'codex'],
@@ -627,6 +673,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             raise DomainError("invalid_configuration", "An extension helper duplicates a generated file")
     files.update(extension_files)
     files.update(skill_files)
+    if project_index:
+        files[PROJECT_INDEX] = (project_index + "\n").encode()
     # Codex reads at most this many bytes of AGENTS.md (the launcher passes the limit, managed_runtime/clients.py); a longer
     # file would be cut without a word, so the agent is not prepared with one.
     from qorqut.managed_runtime.clients import CODEX_PROJECT_DOC_MAX_BYTES
@@ -658,6 +706,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
                 "skills_digest": files_digest({name: body for name, body in files.items() if name.startswith(".claude/skills/")}),
                 "tool_configuration_version": TOOL_CONFIGURATION_VERSION,
                 "tool_configuration": tool_fingerprint(data["tools"])}
+    if session:  # The next preparation keeps this choice.
+        metadata["described_projects"] = sorted(described_projects) if project_index else []
     if resolver.native_guidance_digest(data) != data["native_guidance_digest"]:
         raise DomainError("agentic_revision_conflict", "Managed native guidance changed during projection", retryable=True)
     resolver.check_agentic_revision(data["agentic_catalog_revision"])
@@ -834,7 +884,9 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
         interpreter=interpreter, capture_transcripts=capture_transcripts,
         checkpoint_protocol=checkpoint_protocols(reports),
         interpreter_validator=interpreter_validator, codex_permission_mode=codex_permission_mode,
-        previous_connections=old.get("prepared_connections", old.get("external_connections", [])))
+        previous_connections=old.get("prepared_connections", old.get("external_connections", [])),
+        # Chosen at a session's first preparation and kept: a changed start file is sent again in full.
+        described_projects=old.get("described_projects", []) if registration else None)
     if registration and not migrate_legacy:
         for name in projection.files:
             if file_runtime(name) == "codex" and name not in old.get("files", {}) and (workspace / name).exists():
@@ -863,8 +915,8 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
         for directory in ("notes", "work", ".qorqut/delivery"):
             staged.mkdir(workspace / directory)
         for name in old.get("files", {}):
-            if name not in projection.files and (name == ".qorqut/browser" or name in SHELL_FILES or managed_skill_file(name)
-                                                 or managed_integration_file(name)):
+            if name not in projection.files and (name in (".qorqut/browser", PROJECT_INDEX) or name in SHELL_FILES
+                                                 or managed_skill_file(name) or managed_integration_file(name)):
                 target = workspace / relative_path(name)
                 if target.is_symlink():
                     raise DomainError("projection_conflict", "Managed skill was replaced with a symlink")

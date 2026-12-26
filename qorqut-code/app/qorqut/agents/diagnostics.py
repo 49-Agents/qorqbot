@@ -5,6 +5,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
 from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.storage.structured import parse_yaml
 
 from qorqut import owner_sessions
@@ -52,7 +53,7 @@ class AgentDiagnostics:
             return authorize(inside, descriptor.project_policy, (), uow), True
 
     def _describe_tool(self, ctx, name, owner_route, cards, instructions, uow):
-        from qorqut.transport.mcp import tool_schema
+        from qorqut.transport import mcp, mcp_presentation
         registry = self.runtime.registry
         descriptor = registry.get(name)
         agent_tool = not descriptor.owner_only and 'mcp' in descriptor.exposure
@@ -66,11 +67,15 @@ class AgentDiagnostics:
         required = registry.required_plugin_for(name)
         if required and required not in {ref.id for ref in ctx.enabled_plugin_refs}:
             raise DomainError('plugin_unavailable', 'Plugin is not granted')
+        # The form the caller's own tool list gives: with the note on its answers, and relay for the coordinator only.
+        form = mcp.tool_schema(registry, name, asks_owner=decision.mode == 'signoff', shows_cards=cards)
+        if not owner_route and not is_coordinator(uow.connection, ctx.principal_id):
+            form = mcp.without_relay(form)
         return {'name': name, 'available': True, 'mode': decision.mode,
                 **({'only_with': 'project_id'} if in_project else {}),
-                'description': instructions.description(descriptor.description),
-                'input_schema': instructions.metadata(
-                    tool_schema(registry, name, asks_owner=decision.mode == 'signoff', shows_cards=cards))}
+                'description': instructions.description(
+                    (descriptor.description or name.replace('_', ' ')) + mcp_presentation.description(descriptor.name)),
+                'input_schema': instructions.metadata(form)}
 
     def describe(self, ctx, args, options, uow):
         from qorqut.transport.mcp import shows_cards

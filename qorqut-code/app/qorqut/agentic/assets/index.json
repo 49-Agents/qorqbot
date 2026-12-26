@@ -92,6 +92,12 @@
       "source_site": "app/qorqut/agents/context.py:compose_context"
     },
     {
+      "id": "session-report",
+      "path": "app/qorqut/agentic/assets/session-report.md",
+      "parameters": [],
+      "source_site": "app/qorqut/agents/context.py:compose_context"
+    },
+    {
       "id": "environment-set",
       "path": "app/qorqut/agentic/assets/environment-set.md",
       "parameters": [],

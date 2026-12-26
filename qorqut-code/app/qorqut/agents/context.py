@@ -92,8 +92,9 @@ def project_aliases(row) -> list[str]:
     return result
 
 
-def project_directory(projects, *, agentic_view=None) -> str:
-    """One entry per active project: name, ID, its parent when it is a subproject, and one-liner."""
+def project_directory(projects, *, agentic_view=None, described=None) -> str:
+    """One entry per active project: name, ID, its parent when it is a subproject, and one-liner. With ``described``, only
+    the projects of those IDs keep their one-liner."""
     lines = []
     def name(row):
         return row.get("display_name") or row.get("name") or row["id"]
@@ -105,6 +106,8 @@ def project_directory(projects, *, agentic_view=None) -> str:
         one_liner = " ".join(str(config.get("one_liner") or "").split())
         if len(one_liner) > 300:
             one_liner = one_liner[:299].rsplit(" ", 1)[0] + "…"
+        if described is not None and item["id"] not in described:
+            one_liner = ""
         aliases = project_aliases(item)
         parent = item.get("parent_id")
         line = (f"- {name(item)} ({item['id']})."
@@ -236,10 +239,13 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     from .preferences import plugin_discovery_guidance
     orientation.append(plugin_discovery_guidance(agentic_view.runtime_instructions()))
     orientation.extend(extension_guidance)
+    session = role.id == 'session'
+    if session:
+        guidance_by_name["session-report"] = render(agentic_view, "host", "app/qorqut/agentic/assets/session-report.md")
     orientation.extend(guidance_by_name[path]
-                       for path in instruction_policy.orientation_tail(available_operations))
+                       for path in instruction_policy.orientation_tail(available_operations, session=session))
     # A session has no inbox loop; only the other roles carry the inbox guidance.
-    if role.id != 'session' and {'inbox_list', 'inbox_acknowledge'} <= available_operations:
+    if not session and {'inbox_list', 'inbox_acknowledge'} <= available_operations:
         inbox_instructions = render(agentic_view, "host", "app/qorqut/agentic/assets/inbox.md")
         add("Agent inbox", ContextSource("core:agent-inbox", inbox_instructions, 1,
             content_hash(inbox_instructions.encode()), "qorqut-core:agent-inbox", "core"),

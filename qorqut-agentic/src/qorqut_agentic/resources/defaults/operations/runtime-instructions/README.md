@@ -83,6 +83,8 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [workspace-claude](messages/workspace-claude.md) | trusted workspace preparation | conditional |
 | [workspace-claude-session](messages/workspace-claude-session.md) | trusted workspace preparation | conditional |
 | [workspace-code-roots](messages/workspace-code-roots.md) | trusted workspace preparation | conditional |
+| [workspace-code-roots-listed](messages/workspace-code-roots-listed.md) | trusted workspace preparation | conditional |
+| [workspace-project-index](messages/workspace-project-index.md) | trusted workspace preparation | conditional |
 | [workspace-agents](messages/workspace-agents.md) | trusted workspace preparation | conditional |
 | [workspace-agents-session](messages/workspace-agents-session.md) | trusted workspace preparation | conditional |
 | [workspace-delegation-summary](messages/workspace-delegation-summary.md) | trusted workspace preparation | conditional |

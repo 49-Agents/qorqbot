@@ -45,7 +45,8 @@ transport's report that the notice was typed; it is never evidence that the agen
   handled, and says it is advisory and needs no reply;
 * `inbox-nudge-rows` with the local time, then one line of JSON: the compact rows `inbox_list` would give this conversation now of
   exactly the covered events, in its order (`InboxDelivery.announced`, `qorqut/inbox/delivery.py`). The texts in them are quoted
-  data; `<` is escaped, so none can close the marker;
+  data; `<` is escaped, so none can close the marker. One thing is left out there only: the row of a session update has no
+  `summary` when its visible body starts with every character of it;
 * `inbox-nudge-more`: how many rows are not shown. About 1,200 tokens are shown; the first row may be longer, as far as one input
   can hold it. Rows that cannot be built are counted here too, and the notice still goes out.
 
