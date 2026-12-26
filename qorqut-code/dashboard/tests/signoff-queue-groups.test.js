@@ -139,15 +139,15 @@ test('clicking a queue chip opens a list of the kind, oldest first, titled with 
   r.dispose();
 });
 
-test('a row shows the title, who asked, the unread dot and the blocking look; the aria-label carries all of it', async()=>{
+test('a row shows the title, the unread dot and the blocking look; the aria-label carries all of it', async()=>{
   const r=rig([{...kinds.message('m1',10),title:'Reply to Ada',proposer_display_name:'Ordubashy',attention:{blocking:true}},{...kinds.message('m2',20),title:'Second',initiated_by_display_name:'Agent X'},kinds.message('m3',30)]);await tick();await tick();
   r.rightClick({signoffGroup:'message'});await tick();await tick();// all read
   r.rightClick({signoffGroup:'message'});await tick();await tick();// all unread again
   await r.click({signoffGroup:'message'});
   const m1=r.row('m1'),m2=r.row('m2'),m3=r.row('m3');
-  assert.match(m1,/focus-queue-title">Reply to Ada</);assert.match(m1,/Ordubashy/);assert.match(m1,/data-blocking="true"/);assert.match(m1,/data-unread="true"/);assert.match(m1,/focus-queue-dot/);
-  assert.match(m1,/aria-label="Message: Reply to Ada, To: c, hi, from Ordubashy, \d+d ago, Blocking, Unread"/);
-  assert.match(m2,/aria-label="Message: Second, To: c, hi, from Agent X, \d+d ago, Unread"/);assert.doesNotMatch(m2,/data-blocking/);
+  assert.match(m1,/focus-queue-title">Reply to Ada</);assert.doesNotMatch(m1,/Ordubashy/);assert.match(m1,/data-blocking="true"/);assert.match(m1,/data-unread="true"/);assert.match(m1,/focus-queue-dot/);
+  assert.match(m1,/aria-label="Message: Reply to Ada, To: c, hi, \d+d ago, Blocking, Unread"/);
+  assert.match(m2,/aria-label="Message: Second, To: c, hi, \d+d ago, Unread"/);assert.doesNotMatch(m2,/data-blocking/);
   assert.match(m3,/aria-label="Message: m3, To: c, hi, \d+d ago, Unread"/);assert.match(m3,/focus-queue-meta">\d+d ago</);
   r.dispose();
 });
@@ -278,8 +278,8 @@ test('a list row shows the recipient once its read arrives, keeping the title in
   assert.equal(rowTitle(r.row('m1')),'Send personal WhatsApp message','title while the read is in flight');
   await r.settle('m1');await r.settle('m2');
   const m1=r.row('m1');assert.equal(rowTitle(m1),'Dana Fielding');assert.equal(rowTitle(r.row('m2')),'+15551234567');
-  assert.match(m1,/aria-label="Message to Dana Fielding: Send personal WhatsApp message, from Ordubashy, \d+d ago, Blocking, Unread"/);
-  assert.match(m1,/ title="Send personal WhatsApp message">/);assert.match(m1,/focus-queue-meta">Ordubashy · \d+d ago</);
+  assert.match(m1,/aria-label="Message to Dana Fielding: Send personal WhatsApp message, \d+d ago, Blocking, Unread"/);
+  assert.match(m1,/ title="Send personal WhatsApp message">/);assert.match(m1,/focus-queue-meta">\d+d ago</);
   assert.equal(r.reads.length,2);
   await r.current().close();await r.click({signoffGroup:'email'});
   assert.deepEqual(r.reads.map(x=>x.id),['m1','m2','e1','e2']);await r.settle('e1');

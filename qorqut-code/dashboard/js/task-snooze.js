@@ -81,9 +81,11 @@ function laterMenu(anchor, choose, {days = 0, note = '', clear = null} = {}) {
     menu.replaceChildren(form); place(); input.focus();
   }
   function place() {
-    const at = anchor.getBoundingClientRect(), below = at.bottom + 6, height = menu.offsetHeight;
-    menu.style.left = `${Math.max(8, Math.min(at.left, innerWidth - menu.offsetWidth - 8))}px`;
-    menu.style.top = `${Math.max(8, below + height > innerHeight - 8 ? at.top - height - 6 : below)}px`;
+    // The text size setting zooms the root: the button is measured on screen, `left` and `top` are scaled by it.
+    const zoom = Number(document.documentElement.style.zoom) || 1;
+    const at = anchor.getBoundingClientRect(), height = menu.offsetHeight, below = at.bottom / zoom + 6;
+    menu.style.left = `${Math.max(8, Math.min(at.left / zoom, innerWidth / zoom - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, below + height > innerHeight / zoom - 8 ? at.top / zoom - height - 6 : below)}px`;
   }
   const away = event => { if (!menu.contains(event.target) && !anchor.contains(event.target)) close(); };
   const key = event => {

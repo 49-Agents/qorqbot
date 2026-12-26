@@ -18,7 +18,7 @@ const attentionQueue=(()=>{
   const rememberedFields=s=>({id:s.id,title:s.title,state:s.state,operation_name:s.operation_name,category:s.category,to_read:s.to_read,asks:s.asks,
     request_key:s.request_key,input:s.input?.kind?{kind:s.input.kind}:undefined,platform:s.platform?.submission?.tool?{submission:{tool:s.platform.submission.tool}}:undefined,
     proposal_revision:s.proposal_revision,payload_hash:s.payload_hash,status_revision:s.status_revision,review_project_id:s.review_project_id,created_at:s.created_at,
-    attention:{blocking:!!s.attention?.blocking,snoozed_until:s.attention?.snoozed_until},proposer_display_name:s.proposer_display_name,initiated_by_display_name:s.initiated_by_display_name});
+    attention:{blocking:!!s.attention?.blocking,snoozed_until:s.attention?.snoozed_until}});
   let rememberedText='';
   function readRemembered(){
     try{
@@ -241,7 +241,7 @@ const attentionQueue=(()=>{
     }
   }
   function queueRow(kind,s,name){
-    const title=name?.(s.id)||s.title||'Signoff',who=s.proposer_display_name||s.initiated_by_display_name||'',age=queueAge(s),unread=signoffUnread(s.id),blocking=signoffBlocking(s),unsaved=notSaved.has(s.id);
+    const title=name?.(s.id)||s.title||'Signoff',age=queueAge(s),unread=signoffUnread(s.id),blocking=signoffBlocking(s),unsaved=notSaved.has(s.id);
     const first=rowFirstChoice(kind,s);
     // A question that is approved from here shows the beginning of what it asks to approve.
     const facts=first?.label==='Approve'&&s.input.explanation?{said:oneLine(s.input.explanation).slice(0,LINE_TEXT),hover:hoverText(s.input.explanation)}:factsCache.get(versionKey(s));
@@ -250,10 +250,10 @@ const attentionQueue=(()=>{
     // Files stand beside the name; the line below carries where else it goes and how the text begins.
     const heading=`<span class="focus-queue-title">${esc(to||title)}</span>`,below=span('marks',facts?.marks)+span('said',facts?.said);
     const text=shown.length?`<span class="focus-queue-text"><span class="focus-queue-head">${heading}${span('files',facts.files)}</span>${below?`<span class="focus-queue-line">${below}</span>`:''}</span>`:heading;
-    const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${shown.length?`, ${shown.join(', ')}`:''}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
-    const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${hover?` title="${esc(hover)}"`:''}>${signoffIcon(s)}${text}<span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
+    const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${shown.length?`, ${shown.join(', ')}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
+    const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${hover?` title="${esc(hover)}"`:''}>${signoffIcon(s)}${text}<span class="focus-queue-meta">${esc(age)}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
     // A message, email, session start or session schedule waiting for approval, whose row shows all of it that is decisive, shows an Approve button on hover, where
-    // the name and age were; something to read shows an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
+    // the age was; something to read shows an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
     // A touch screen always shows the button, so there a question with real choices has none and opens its card (css: focus-queue-answer).
     const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':first?'answer':'';
     if(!action||unsaved)return row+rowError(s.id);

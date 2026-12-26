@@ -1586,19 +1586,11 @@ function sgCreateView(options) {
         row.querySelector(".sg-rowtitle").textContent = s.title || s.preview && s.preview.title || s.operation_name;
         html(row.querySelector(".sg-state"), `<span class="sg-state-tags">${sgAttentionTags(s) || (s.state === "pending" ? "" : esc(sgItemStatus(s, labels)))}</span>${s.state === "pending" && sg.notSaved.has(s.id) ? '<span class="sg-not-saved">Not saved</span>' : ""}<time datetime="${esc(s.created_at)}" title="${esc(stamp(s.created_at))}">${esc(age(s.created_at))}</time>`);
         if (options.inline) html(row.querySelector(".sg-state"), `<span class="sg-state-tags">${esc(sgItemStatus(s, labels))}</span>`);
-        const proposer = s.proposer_display_name || "Unknown proposer";
-        const initiator = s.initiated_by_principal_id ? ` / initiated by ${s.initiated_by_display_name || "Unknown initiator"}` : "";
         const project = state.projects.find(b => b.id === s.review_project_id || b.project_id === s.review_project_id);
         const projectPortrait = project ? taskProjectLabel(project.name || project.slug)
           : s.review_project_id == null ? taskProjectLabel('Global', true)
           : taskProjectLabel(projectName(s.review_project_id));
-        const agent = globalAgentProfile(s.proposer_agent_id) || globalAgentProfile(s.proposer_principal_id);
-        if (!agent && s.proposer_agent_id && !globalAgentProfiles.length && !sg.globalProfilesRequested) {
-          sg.globalProfilesRequested = true; loadGlobalAgentProfiles().then(render).catch(() => {});
-        }
-        const appearance = {...(agent || {})};
-        const proposerPortrait = identityAvatar(s.proposer_agent_id ? 'agent' : s.proposer_principal_id === owner() ? 'founder' : 'unknown', proposer, appearance, proposer + initiator, true);
-        html(row.querySelector(".sg-rowmeta"), options.inline ? `<span class="sg-inline-kind">${sgIsDraftReview(s) ? "Draft review" : sgIsAcknowledge(s) ? "For your attention" : sgIsBrowserAction(s) ? "Browser action" : "Signoff"}</span>${projectPortrait}` : `${projectPortrait}${proposerPortrait}`);
+        html(row.querySelector(".sg-rowmeta"), options.inline ? `<span class="sg-inline-kind">${sgIsDraftReview(s) ? "Draft review" : sgIsAcknowledge(s) ? "For your attention" : sgIsBrowserAction(s) ? "Browser action" : "Signoff"}</span>${projectPortrait}` : projectPortrait);
         row.dataset.input = s.input ? "1" : "";
         row.dataset.kind = sgIsAcknowledge(s) ? "acknowledge" : "";
         if (options.inline) {
