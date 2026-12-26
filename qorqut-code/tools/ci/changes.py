@@ -52,7 +52,7 @@ def select(paths, *, full=False):
             selected.update(backend=True, distribution=True)
         elif path.startswith(PACKAGING + INSTALLATION):
             selected.update(backend=True, distribution=True, connectors=True)
-        elif path.endswith(("pyproject.toml", "constraints.txt", ".lock")):
+        elif path.endswith(("pyproject.toml", "requirements.txt", "constraints.txt", ".lock")):
             selected.update(backend=True, distribution=True, connectors=True)
         elif path.startswith(CONNECTORS):
             selected.update(backend=True, distribution=True, connectors=True)

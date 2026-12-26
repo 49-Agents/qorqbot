@@ -27,7 +27,7 @@ service = ["mcp>=1.29,<2", "starlette>=1.0,<2", "uvicorn>=0.52,<1", "httpx>=0.27
     # The Fastmail calendar adapter (a built-in extension folder) reads and writes iCalendar events with it.
     "icalendar>=7.2,<8",
     # The built-in Telegram extension decodes a static JPEG/PNG photograph with it before it is sent.
-    "Pillow>=12,<13"]
+    "Pillow>=13,<14"]
 
 [tool.setuptools.packages.find]
 where = ["."]

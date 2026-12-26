@@ -96,6 +96,7 @@ class BuildWithBundlesTest(unittest.TestCase):
         code = src / 'qorqut-code'
         for name in ('LICENSE', 'LICENSE-SCOPE.md', 'LICENSES/Apache-2.0.txt', 'RELEASE-LICENSES.json'):
             write(code / name, 'notice\n')
+        write(code / 'app' / 'requirements.txt', '--require-hashes\nexample==1.0 --hash=sha256:' + '0' * 64 + '\n')
         write(code / 'extensions' / 'treg' / 'extension.yaml', 'old source copy\n')
         write(code / 'extensions' / 'treg' / 'code' / 'old_only.py', 'OLD = 1\n')
         write(code / 'extensions' / 'other' / 'extension.yaml', 'another extension\n')

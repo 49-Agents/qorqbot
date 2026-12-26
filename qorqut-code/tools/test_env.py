@@ -6,8 +6,8 @@ path of a checkout.
     python3 qorqut-code/tools/test_env.py path
     python3 qorqut-code/tools/test_env.py paths
 
-CI (``.github/workflows/checks.yml``) installs the first-party packages of the checkout into a fresh virtualenv with
-``service-constraints.txt`` and then runs every suite with ``-I``, so no ``PYTHONPATH`` reaches the tests: the installed
+CI (``.github/workflows/checks.yml``) installs the locked third-party packages and then the first-party packages of the
+checkout into a fresh virtualenv and then runs every suite with ``-I``, so no ``PYTHONPATH`` reaches the tests: the installed
 copies are the code under test. Locally one virtualenv serves every worktree instead. ``create`` installs the same
 packages from one checkout the CI way — the first-party wheels pull their third-party dependencies in, with the
 constraints file — and the tests then take the first-party code of whichever checkout runs them from
@@ -16,7 +16,7 @@ constraints file — and the tests then take the first-party code of whichever c
 installed, here or in CI, and are not on the source path either: a test that imports an extension's package puts that
 extension's ``code/`` folder on the path itself, and a test that loads an extension loads it from its own copy.
 
-``create`` is idempotent: the constraints file's digest is recorded in the virtualenv, and a virtualenv that already
+``create`` is idempotent: the digest of the locks is recorded in the virtualenv, and a virtualenv that already
 holds the recorded digest installs nothing. ``path`` prints the virtualenv's interpreter (run ``create`` first); ``paths``
 prints the source paths of the repository that contains the current directory, one per line, in ``PYTHONPATH`` order.
 """
@@ -34,7 +34,7 @@ from venv import EnvBuilder
 LOCAL_PACKAGES = ("qorqut-agentic", "dependencies/document-history", "qorqut-code/qorqut-operations",
                   "qorqut-code/qorqut-context", "qorqut-system", "services/email-engine")
 APP_EXTRA = "qorqut-code/app[service]"
-CONSTRAINTS = Path("qorqut-code") / "app" / "service-constraints.txt"
+LOCKS = (Path("qorqut-code") / "tools" / "requirements.txt", Path("qorqut-code") / "app" / "requirements.txt")
 STATE_NAME = "qorqut-test-env.json"
 
 
@@ -85,9 +85,9 @@ def venv_python(venv):
     return Path(venv) / "bin" / "python"
 
 
-def constraints_digest(path):
-    """The sha256 of the constraints file at ``path``, the identity ``create`` records in the virtualenv."""
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def locks_digest(paths):
+    """The sha256 of the two locks, the identity ``create`` records in the virtualenv."""
+    return hashlib.sha256(b"\0".join(Path(path).read_bytes() for path in paths)).hexdigest()
 
 
 def _install(python, arguments):
@@ -99,35 +99,36 @@ def _install(python, arguments):
 def create(repo_root, venv=None):
     """Create or update the virtualenv at ``venv`` (``default_venv()`` when not given) with the third-party
     dependencies the CI install of the checkout at ``repo_root`` gets. Returns True when it installed, False when the
-    virtualenv already held the current constraints digest.
+    virtualenv already held the current digest.
 
-    The two steps are CI's: the build tools and psutil first, then the first-party distributions with the constraints
-    file and without build isolation, so their third-party dependencies resolve the constrained way. First-party code
-    itself is not taken from the virtualenv: ``source_paths()`` puts the checkout's copies first on ``PYTHONPATH``.
+    The steps are CI's: the two locks (the build tools with psutil, then what an installation runs), then the first-party
+    distributions, which bring nothing of their own. First-party code itself is not taken from the virtualenv:
+    ``source_paths()`` puts the checkout's copies first on ``PYTHONPATH``.
     """
     venv = Path(venv) if venv is not None else default_venv()
     python = venv_python(venv)
-    constraints = Path(repo_root) / CONSTRAINTS
-    if not constraints.is_file():
-        raise SystemExit(f"the constraints file {constraints} does not exist")
-    digest = constraints_digest(constraints)
+    locks = [Path(repo_root) / lock for lock in LOCKS]
+    for lock in locks:
+        if not lock.is_file():
+            raise SystemExit(f"the lock {lock} does not exist")
+    digest = locks_digest(locks)
     state = venv / STATE_NAME
     if python.is_file() and state.is_file():
         try:
             recorded = json.loads(state.read_text())
         except ValueError:
             recorded = None
-        if isinstance(recorded, dict) and recorded.get("constraints_sha256") == digest:
-            print(f"{python} is up to date with {constraints}")
+        if isinstance(recorded, dict) and recorded.get("locks_sha256") == digest:
+            print(f"{python} is up to date with the locks of {repo_root}")
             return False
     if not python.is_file():
         EnvBuilder(with_pip=True).create(venv)
     root = Path(repo_root)
-    _install(python, ("setuptools>=77.0.3", "wheel", "psutil>=7,<8"))
-    _install(python, ("--no-build-isolation", "-c", str(constraints),
-                      *(str(root / name) for name in (*LOCAL_PACKAGES, APP_EXTRA))))
-    state.write_text(json.dumps({"constraints_sha256": digest}, indent=2) + "\n")
-    print(f"{python} holds the third-party packages of {root} with {constraints}")
+    for lock in locks:
+        _install(python, ("--no-deps", "-r", str(lock)))
+    _install(python, ("--no-build-isolation", "--no-deps", *(str(root / name) for name in (*LOCAL_PACKAGES, APP_EXTRA))))
+    state.write_text(json.dumps({"locks_sha256": digest}, indent=2) + "\n")
+    print(f"{python} holds the third-party packages of {root}")
     return True
 
 

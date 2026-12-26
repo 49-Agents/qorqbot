@@ -57,6 +57,25 @@ See [the download runbook](distribution/RELEASE-RUNBOOK.md) for platform-specifi
 commands and publication requirements. Download qualification is not evidence
 that an existing production database or managed instruction history can upgrade.
 
+## Third-party packages
+
+Every package from outside is held to one version and its checksums, so a build takes the same files each time and refuses a
+swapped one. A new version is taken only when it has been public for a week, whatever it is: most malicious releases are found
+and removed within days.
+
+| Packages | Held in | Change with |
+|---|---|---|
+| Python, in every installation | `app/requirements.txt` | `python3 qorqut-code/tools/python_lock.py --upgrade NAME` |
+| Python, for building and testing | `tools/requirements.txt` | the same command writes both |
+| npm (browser tool, agent programs, Mac app, email engine) | each `package-lock.json` | `npm install --package-lock-only --before=DATE NAME@VERSION`, with the date a week ago |
+| Go (WhatsApp helper) | `go.mod`, `go.sum` | `go get MODULE@VERSION`, after checking the version's date |
+| GitHub Actions | the commit in each workflow | the commit of a release at least a week old |
+
+`python_lock.py` applies the week itself. Run it without arguments after a `pyproject.toml` changed; the other versions stay.
+A build installs the lock first and then Qorqbot's own packages without dependencies; `pip check` fails when the lock lacks one.
+A locked version never updates itself, so known holes are reported by GitHub's Dependabot alerts, which read these files on the
+repository's default branch only. For Python they read only a file named `requirements.txt`.
+
 ## Faster local preparation and backend releases
 
 `prepare-local.py` caches pure-Python first-party wheels in
