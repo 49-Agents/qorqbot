@@ -103,26 +103,6 @@ test('the page loads the chat after the tab that calls it, and styles its head',
   for (const rule of ['.xchat {', '.xchat-head {', '.xchat-name {', '.xchat-class {', '.xchat-feed {']) assert.ok(css.includes(rule), rule);
 });
 
-test('the chat’s head keeps clear of the app’s logo button in the page’s own shell', {skip: !available}, async () => {
-  const browser = await chromium.launch({headless: true, executablePath: executable});
-  try {
-    const {page, errors} = await fixture(browser, {shell: true});
-    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan'}));
-    await page.locator('.xchat .xchat-name').waitFor();
-    const box = await page.evaluate(() => {
-      const button = document.querySelector('[data-agent-nav-trigger]').getBoundingClientRect();
-      const name = document.querySelector('.xchat .xchat-name').getBoundingClientRect();
-      return {buttonLeft: button.left, buttonRight: button.right, buttonWidth: button.width, nameLeft: name.left};
-    });
-    // The logo button is the workspace shell's fixed mark at the top left (css/agent-workspace.css); the session's name is
-    // measured against its own box, not against the padding rule that was meant to make room for it.
-    assert.ok(box.buttonLeft > 0 && box.buttonWidth >= 44, JSON.stringify(box));
-    assert.ok(box.nameLeft >= box.buttonRight,
-      `the head's text starts at ${box.nameLeft}px, the logo button ends at ${box.buttonRight}px`);
-    assert.deepEqual(errors, []);
-  } finally { await browser.close(); }
-});
-
 test('a reply that arrived before the chat was opened is marked seen once, and the row’s dot goes at once', {skip: !available}, async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
@@ -159,20 +139,13 @@ test('a reply that arrived before the chat was opened is marked seen once, and t
 });
 
 // ----------------------------------------------------------------------------------------------------------------------
-// One page with Ordubashy's chat mounted in the left column and a stub of the expert routes behind it. ``shell`` builds the
-// page's own workspace around the column, with the logo button (the agent menu's mark) fixed at the top left over it;
-// ``screen`` mounts the Expert agents tab beside it, so its rows and their unread dots are the real ones.
-async function fixture(browser, {shell = false, screen = false} = {}) {
+// One page with Ordubashy's chat mounted in the left column and a stub of the expert routes behind it. ``screen`` mounts
+// the Expert agents tab beside it, so its rows and their unread dots are the real ones.
+async function fixture(browser, {screen = false} = {}) {
   const page = await browser.newPage({viewport: {width: 1000, height: 800}});
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  if (shell) {
-    await page.setContent(`<body class="agent-workspace-app" style="margin:0">
-      <div class="split global-agents agsplit agent-nav-overlay-mode" style="display:flex;height:700px">
-        <button type="button" class="quiet agent-nav-trigger" data-agent-nav-trigger aria-label="Agent navigation">Q</button>
-        <section class="global-agent-session" aria-label="Agent session"><div class="chat agentchat" id="global-agent-chat" style="display:flex;flex-direction:column;height:700px;width:800px"></div></section>
-      </div></body>`);
-  } else if (screen) {
+  if (screen) {
     await page.setContent(`<body style="margin:0"><div style="display:flex;height:700px">
       <section class="global-agent-session" aria-label="Agent session"><div class="chat agentchat" id="global-agent-chat" style="display:flex;flex-direction:column;height:700px;width:650px;padding:0"></div></section>
       <aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:700px;width:350px"><div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div></aside>
@@ -185,9 +158,7 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
     <div class="gchat-takeover"><div class="gchat-takeover-head">
       <span class="gchat-takeover-title" data-ref="title">Thread</span>
       <button class="btn-line btn-sm gchat-thread-details" data-ref="details">Open details</button></div></div></div>`));
-  const styles = shell
-    ? ['app.css', 'css/global.css', 'css/agent-workspace.css', 'css/chat-view.css', 'css/global-chat.css', 'css/expert-agents.css']
-    : ['app.css', 'css/chat-view.css', 'css/global-chat.css', 'css/expert-agents.css'];
+  const styles = ['app.css', 'css/chat-view.css', 'css/global-chat.css', 'css/expert-agents.css'];
   if (screen) styles.push('css/notes.css', 'css/tasks.css', 'css/agent-files.css');
   for (const file of styles) await page.addStyleTag({path: path.join(root, file)});
   await page.evaluate(screen => {
@@ -204,9 +175,6 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
     };
     window.keys = 0;
     window.newRequestId = () => `key-${++window.keys}`;
-    // The page's own icon helper (js/core.js): the top-left button draws the lightning with it while a chat is open.
-    window.AICONS = {zap: '<path d="zap"/>'};
-    window.aicon = name => `<svg data-icon="${name}"></svg>`;
     if (screen) {
       // The tab's own dependencies: storage, the two icon sets it reuses, and the row it lists.
       const stored = new Map();
@@ -217,6 +185,7 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
       };
       window.T_VIEW_LABEL = {};
       window.T_VIEW_ICON = {};
+      window.aicon = name => `<svg data-icon="${name}"></svg>`;   // js/core.js; the screen's tab icon and row menu
       window.T_ORDER = ['open', 'working', 'waiting', 'done'];
       window.T_STATES = ['open', 'working', 'blocked', 'needs_input', 'waiting', 'done', 'cancelled'];
       window.T_LABEL = {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting',
@@ -538,36 +507,27 @@ test('the chat’s head keeps the thread head’s own sizes', {skip: !available}
   } finally { await browser.close(); }
 });
 
-test('the top-left button shows the lightning while the session’s chat is open and the glyph again after', {skip: !available}, async () => {
+test('a read-only view and the main chat close an expert chat through its own leave path', {skip: !available}, async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
-    const {page, errors} = await fixture(browser, {shell: true});
-    const trigger = () => page.evaluate(() => document.querySelector('[data-agent-nav-trigger]').innerHTML);
-    const icon = () => page.evaluate(() => {
-      const button = document.querySelector('[data-agent-nav-trigger]');
-      const svg = button.querySelector('svg');
-      if (!svg) return null;
-      const s = getComputedStyle(svg);
-      return {zap: svg.hasAttribute('data-icon') && svg.dataset.icon === 'zap', width: s.width, height: s.height,
-        color: s.color, buttonColor: getComputedStyle(button).color};
+    const {page, errors} = await fixture(browser);
+    const shown = () => page.evaluate(() => ({expert: !!document.querySelector('.xchat'), expertStream: !expertStream().closed,
+      view: document.querySelector('#global-agent-chat .gchat-takeover')?.dataset.takeover || null, main: !!document.querySelector('[data-global-chat="agent-1"]')}));
+    const openExpert = () => page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan'}));
+    await page.evaluate(() => {
+      const inner = window.api;
+      window.api = async (url, options) => url === '/root/agents/session-9/chat?limit=30'
+        ? {status: 'ok', data: {...mainChat, entries: [], cursor: 0}} : inner(url, options);
     });
-    // The page draws the selected agent's glyph; the session's chat is not open yet.
-    assert.equal(await trigger(), 'Q');
-    assert.equal(await icon(), null);
-
-    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan'}));
+    await openExpert();
     await page.locator('.xchat').waitFor();
-    // The lightning, at the size and colour the trigger gives the glyph.
-    const shown = await icon();
-    assert.equal(shown.zap, true, JSON.stringify(shown));
-    assert.equal(shown.width, '28px', JSON.stringify(shown));
-    assert.equal(shown.height, '28px', JSON.stringify(shown));
-    assert.equal(shown.color, shown.buttonColor, JSON.stringify(shown));
+    assert.equal(await page.evaluate(() => controller.openSession({id: 'session-9', title: 'Draft review'})), true);
+    assert.deepEqual(await shown(), {expert: false, expertStream: false, view: 'session', main: false});
 
-    // Closing the chat puts the agent's glyph back.
-    await page.evaluate(() => expertAgentsCloseChat());
-    await page.locator('#global-agent-chat [data-global-chat="agent-1"] .gchat-msg').first().waitFor();
-    assert.equal(await trigger(), 'Q');
+    await openExpert();
+    await page.locator('.xchat').waitFor();
+    assert.equal(await page.evaluate(() => controller.showMainChat()), true);
+    assert.deepEqual(await shown(), {expert: false, expertStream: false, view: null, main: true});
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

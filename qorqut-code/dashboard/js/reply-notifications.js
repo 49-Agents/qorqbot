@@ -7,37 +7,19 @@ const replyNotifications=(()=>{
   const unreadAgent=agentId=>loaded?items.some(item=>unreadReply(item) && item.agent_id===agentId):null;
   const viewing=item=>item.chat===true && typeof globalChatReadable==='function' && globalChatReadable(item.agent_id);
   const eligible = id => primaryAgent(globalAgentProfile(id));
+  // On a phone that shows the Screens side, the Chat button says that the agent whose chat it shows has replied.
   function paintDots(){
-    const dot=(host,on,label)=>{
-      if(!host)return;
-      let el=host.querySelector(':scope > .chat-unread-dot');
-      if(!on){el?.remove();return;}
-      if(!el){el=document.createElement('span');el.className='chat-unread-dot';host.appendChild(el);}
-      el.setAttribute('role','img');el.setAttribute('aria-label',label);
-    };
-    document.querySelectorAll('[data-global-agent]').forEach(row=>{
-      const id=row.dataset.globalAgent;
-      dot(row.querySelector('.agent-nav-status') || row.querySelector('.nm'),eligible(id) && !!unreadAgent(id),'Unread reply');
-    });
-    // The menu is usually closed: its button says that another agent than the one on screen has replied. On a phone that shows
-    // the Screens side, the Chat button says that any agent has.
-    const first=selector=>document.querySelectorAll(selector)[0];
-    const trigger=first('[data-agent-nav-trigger]'),shown=trigger?.dataset.selectedAgent;
-    const replied=(items || []).filter(item=>unreadReply(item) && eligible(item.agent_id)).map(item=>item.agent_id);
-    const other=replied.some(id=>id!==shown),chat=first('[data-phone-chat]');
-    dot(trigger,other,'Another agent has replied');
-    if(other)trigger?.setAttribute('aria-description','Another agent has replied');else trigger?.removeAttribute('aria-description');
-    const away=!!first('.agsplit.phone-show-work') && replied.length>0;
-    dot(chat,away,'Unread reply');
-    if(away)chat?.setAttribute('aria-description','Unread reply');else chat?.removeAttribute('aria-description');
+    const chat=document.querySelectorAll('[data-phone-chat]')[0];
+    if(!chat)return;
+    const shown=chat.closest('.agsplit.phone-show-work')?.dataset.workspaceAgent;
+    let dot=chat.querySelector(':scope > .chat-unread-dot');
+    if(!shown || !eligible(shown) || !unreadAgent(shown)){dot?.remove();chat.removeAttribute('aria-description');return;}
+    if(!dot){dot=document.createElement('span');dot.className='chat-unread-dot';chat.appendChild(dot);}
+    dot.setAttribute('role','img');dot.setAttribute('aria-label','Unread reply');
+    chat.setAttribute('aria-description','Unread reply');
   }
   async function open(item){
-    if(item.kind==='global'){
-      if(typeof globalAgentsNavigate==='function' && await globalAgentsNavigate(item.agent_id,{chat:true}))return;
-      ls('ag:scope:global',item.agent_id);
-      if(location.hash==='#/global/agents')await renderTab();else location.hash='/global/agents';
-      return;
-    }
+    if(item.kind==='global'){await agentsOpen(item.agent_id,{chat:true});return;}
     // Record threads exist only with Ordubashy. A notification for any other agent is an old peer link:
     // it opens nothing to write to and carries no text to another conversation.
     await loadGlobalAgentProfiles().catch(()=>{});

@@ -201,6 +201,17 @@ function mountAgentView(pane, agent, opts = {}) {
       return chat.clearPairedSource?.(generation) ?? false;
     },
     pairedCanLeave() { return chat?.pairedCanLeave?.() ?? true; },
+    // Both are false while a record thread in the Chat area cannot be left.
+    openSession(item) {
+      if (!current()) return false;
+      showChat();
+      return chat?.openSession(item) ?? false;
+    },
+    showMainChat() {
+      if (!current()) return false;
+      showChat();
+      return chat?.showMainChat() ?? false;
+    },
     dispose() {
     if (disposed) return;
     disposed = true; clearInterval(watcher);
@@ -218,6 +229,8 @@ function mountAgentView(pane, agent, opts = {}) {
 function mountGlobalChat(pane, agent, options = {}) {
   const agentId = agent.agent_id, base = globalChatBase(agentId), label = agent.display_name || agent.name || 'Agent';
   const readOnly = options.readOnly === true || (agent.role?.id || agent.role_id) === 'session';
+  // The Watcher starts a fresh conversation for every run, and its owner's one control here is "Turn on".
+  const watcherView = options.watcher === true;
   const entries = new Map();                     // entry id -> entry
   // Earlier conversations loaded above this one, oldest first: {conversation, entries: Map, older, since?}. View-only: a compaction closed
   // each of them (`since`: carried over a change of conversation whose link has not arrived yet), and nothing here sends to,
@@ -230,6 +243,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   let bannerText = '', reconnecting = false, olderBusy = false, view = null, clearAttempt = null;
   let contextStatus = null;
   let pairedHost = null, pairedConversation = null, pairedGeneration = 0;
+  let turnOnBar = null, turnOnReads = 0;
   // A thread can take over this Chat area under a small header whose "Chat" button returns here.
   let takeover = null;   // {node, dead}
   const cleanups = [];
@@ -1072,6 +1086,33 @@ function mountGlobalChat(pane, agent, options = {}) {
       else if (action === 'dismiss') { GLOBAL_CHAT_HIDDEN.add(heldId === null ? id : `held:${heldId}`); paintInputs(); }
     },
   });
+  if (watcherView) {
+    turnOnBar = document.createElement('div');
+    turnOnBar.className = 'gchat-turn-on'; turnOnBar.hidden = true;
+    turnOnBar.innerHTML = '<span>The Watcher is off.</span><button type="button" class="btn-line btn-sm">Turn on</button>';
+    turnOnBar.lastElementChild.onclick = () => { void turnOn(); };
+    root.append(turnOnBar);
+  }
+  // Shown while the Watcher is stopped (`can_turn_on`, GET /api/root/sessions): its scheduled runs do not start then.
+  async function readTurnOn() {
+    const mine = ++turnOnReads;
+    try {
+      const found = coreData(await api('/root/sessions?state=active', {signal: reads.signal})).watcher;
+      if (mine === turnOnReads && live()) turnOnBar.hidden = !(found?.id === agentId && found.can_turn_on === true);
+    } catch (_) { /* the next load reads it again */ }
+  }
+  async function turnOn() {
+    const button = turnOnBar.lastElementChild;
+    button.disabled = true;
+    try {
+      coreData(await post(`${base}/turn-on`, {}));
+      turnOnReads++;                        // a read begun before this answer is stale
+      turnOnBar.hidden = true;
+      if (live()) void load();
+    } catch (problem) { if (live()) showBanner(refusalText(problem), {error: true}); }
+    finally { button.disabled = false; }
+  }
+
   // A new mount shows the agent's unsent draft at once; the conversation it is bound to follows with the first state (`bindComposer`).
   if (!readOnly && GLOBAL_CHAT_COMPOSER.has(agentId)) {
     const scope = GLOBAL_CHAT_COMPOSER.get(agentId), send = GLOBAL_CHAT_SENDS.get(scope);
@@ -1113,7 +1154,8 @@ function mountGlobalChat(pane, agent, options = {}) {
       // the fresh conversation, so the chat reads on without a break. The backend records the link a moment after the fresh
       // conversation is selected, so a fresh conversation that names no predecessor yet is carried over as well, until
       // `settleCarried` hears which it is. One that names another predecessor, or already has more than a page, starts clean.
-      const carried = !reset && !!shown && !!id && id !== shown && data.older == null && (!linked || linked === shown);
+      // So does each of the Watcher's: a new one is another run, not a compaction.
+      const carried = !watcherView && !reset && !!shown && !!id && id !== shown && data.older == null && (!linked || linked === shown);
       // A page that starts after everything held (a long gap while away) cannot be joined to it: start from that page.
       const gap = data.older != null && page.length && page[0].position > newestPosition() && entries.size > 0;
       const fresh = !carried && (reset || shown === undefined || id !== shown || gap);
@@ -1135,6 +1177,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       paintEntries(fresh ? 'bottom' : 'auto');
       trimLoaded();
       void contextStatus?.refresh();
+      if (turnOnBar) void readTurnOn();
       if (!stream) connect();
       // Chat reads on across a compaction by itself: a conversation loaded to its own top that continues one not on screen brings
       // in that one's newest page at once, when Chat opens on it and when its link arrives after it.
@@ -1315,26 +1358,46 @@ function mountGlobalChat(pane, agent, options = {}) {
     t.chat?.dispose();
     globalChatPairedNotify(null);
   }
-  function openSession(item) {
-    if (!live() || typeof item?.id !== 'string' || !item.id || !pairedLeavable()) return;
+  // Closes whatever stands over the main conversation: an expert session's chat (js/expert-chat.js), a record thread or a
+  // read-only view. False while a record thread cannot be left.
+  function leaveTakeovers() {
+    if (disposed || !pairedLeavable()) return false;
+    if (pane.querySelector(':scope > .xchat')) window.expertAgentsCloseChat?.();
+    pairedConversation?.dispose?.(); pairedConversation = null; pairedHost = null;
     endTakeover(takeover);
+    return true;
+  }
+  function showMainChat() {
+    if (!leaveTakeovers()) return false;
+    if (pane.firstElementChild !== root) { pane.replaceChildren(root); void load(true); void contextStatus?.refresh(true); }
+    return true;
+  }
+  // A read-only view of another conversation in this chat's place: a session, or the Watcher (`item.watcher`).
+  function openSession(item) {
+    if (typeof item?.id !== 'string' || !item.id || !leaveTakeovers()) return false;
     let selected;
     const shell = takeoverShell(item.title || 'Session', () => {
       if (takeover !== selected || selected.dead || disposed) return;
       endTakeover(selected);
       pane.replaceChildren(root);
+      // Focus goes back to the row that opens this view.
+      root.querySelector(`[data-session-id="${CSS.escape(item.id)}"] .wfpanel-session-title`)?.focus({preventScroll: true});
       void load(true);
       void contextStatus?.refresh(true);
     });
     shell.node.dataset.takeover = 'session';
     takeover = selected = {node: shell.node, dead: false, chat: null};
     pane.replaceChildren(shell.node);
-    selected.chat = mountGlobalChat(shell.body, {agent_id: item.id, display_name: item.title || 'Session', role: {id: 'session'}}, {readOnly: true});
+    // The row or link that led here is gone with the replaced view.
+    shell.node.querySelector('.gchat-takeover-back').focus({preventScroll: true});
+    selected.chat = mountGlobalChat(shell.body, {agent_id: item.id, display_name: item.title || 'Session', role: {id: 'session'}},
+      {readOnly: true, watcher: item.watcher === true});
+    return true;
   }
 
   void load();
   return {
-    agentId,
+    agentId, openSession, showMainChat,
     async selectPairedSource(source, generation, onUnavailable, onReference, onBack) {
       if (!live() || !source || !source.type || !source.id) return false;
       if (generation < pairedGeneration) return false;

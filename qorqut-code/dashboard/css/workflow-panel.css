@@ -37,6 +37,8 @@
 .wfpanel > .mchat-activity .mchat-dots { flex:none; width:20px; justify-content:center; }
 .wfpanel > .mchat-activity .mchat-stop { height:20px; min-height:0; padding:0 9px; font-weight:400; }
 .wfpanel-agents { padding:0 0 6px; }
+/* Under the Watcher's row, the line saying there is nothing else lines up with its name. */
+.wfpanel-agent + .wfpanel-none { display:flex; align-items:center; min-height:24px; padding-left:23px; font-size:var(--text-xs); color:var(--fg-2); }
 /* A session is always one line: its name is cut short, the time, state and duration never are. */
 .wfpanel-agent { display:flex; align-items:center; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:var(--text-xs); line-height:1.5; }
 .wfpanel-agent-mark { display:flex; align-items:center; justify-content:center; flex:none; width:16px; height:18px; margin-right:7px; }
@@ -61,8 +63,8 @@
   .wfpanel-agent { min-height:24px; padding:calc((24px - 1cap) / 2) 0; }
   .wfpanel-agent-mark, .wfpanel-session-state:has(.mchat-dots) { height:1cap; }
 }
-/* Fingers: the whole height of a 44px row is the session's button. */
+/* Fingers: the whole height of the row is the session's button. Rows are kept close together, below the usual 44px. */
 @media (pointer:coarse) {
-  .wfpanel-agent { min-height:44px; padding:0; }
+  .wfpanel-agent { min-height:30px; padding:0; }
   .wfpanel button.wfpanel-session-title { align-self:stretch; margin:0; padding:0; }
 }

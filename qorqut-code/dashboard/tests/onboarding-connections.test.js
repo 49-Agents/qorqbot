@@ -36,10 +36,12 @@ test('a first walkthrough types the hello and done sends it, only while the owne
   assert.match(tour, /const step = steps\[index\]; greet = null; unanswered = false;/);
 });
 
-test('steps that point into the agent menu hold it open, and no step mentions the retired ? button', () => {
-  assert.match(step('assistant'), /menu: true/);
-  assert.match(tour, /if \(step\.menu\) holdMenu\(true\)/);
-  assert.match(read('js/global-agents.js'), /function globalAgentNavHold\(hold\)/);
+test('the first step points at the chat and says where Settings is; no step points into a menu or at the retired ? button', () => {
+  assert.match(step('assistant'), /Settings is the gear at the top right, or top left on a phone/);
+  assert.match(step('assistant'), /again in Settings > About & privacy/);
+  assert.match(read('js/settings.js'), /title: 'About & privacy'/);
+  assert.match(tour, /target: \(\) => document\.querySelector\('\.global-agent-session'\)/);
+  assert.doesNotMatch(tour, /menu: true|holdMenu|globalAgentNav|menu at the top left/);
   for (const file of ['js/onboarding.js', 'js/settings.js', 'js/global-agents.js']) assert.ok(!/\? button|bottom left/.test(read(file)), file);
 });
 

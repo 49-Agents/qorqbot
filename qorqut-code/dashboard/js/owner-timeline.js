@@ -31,14 +31,13 @@ document.addEventListener('owner-timeline-toggle', event => {
   for (const button of document.querySelectorAll('[data-owner-timeline-toggle]')) button.setAttribute('aria-checked', String(event.detail.shown));
 });
 
-// Every message in [since, until], oldest first. `agentId` limits chat messages to one agent's chat; what others sent that
-// agent is listed there too, and is not yours.
-async function ownerTimelineLoad({since, until, agentId, signal} = {}) {
+// Every message of yours in [since, until], oldest first; the list also holds what agents sent.
+async function ownerTimelineLoad({since, until} = {}) {
   const items = [], cursors = new Set();
   let cursor = null, pages = 0;
   do {
     const data = coreData(await post('/root/operations/conversation_history_search', {scope: 'global', since, until, limit: 100, text_limit: 600,
-      ...(agentId ? {agent_id: agentId} : {}), ...(cursor ? {cursor} : {})}, signal ? {signal} : undefined));
+      ...(cursor ? {cursor} : {})}));
     if (!Array.isArray(data.items)) throw Error('Invalid messages response');
     items.push(...data.items.filter(item => item.by === 'owner'));
     cursor = data.next_cursor || null;
@@ -122,7 +121,7 @@ function ownerTimelineRow(entry) {
   </li>`;
 }
 
-// One action row of a compact timeline (the navigation report's style).
+// One action row of the daily report's timeline.
 function ownerTimelineActionRow(action) {
   const attribution = action.attribution === 'recorded' ? `<small>Recorded by ${esc(action.recorded_by?.name || 'unknown')}</small>` : '';
   return `<li><time>${esc(acOccurred(action))}</time><p>${esc(action.text || action.summary || 'Recorded action')}</p>${attribution}</li>`;
@@ -136,7 +135,7 @@ async function ownerTimelineReportMount(host) {
   host.dataset.mounted = '1';
   const end = Date.parse(host.dataset.until || ''), start = end - OWNER_TIMELINE_REPORT_HOURS * 3600000;
   host.innerHTML = `<div class="owner-timeline-report-head"><h3>Timeline</h3>${ownerTimelineToggleHtml()}</div>
-    <p class="owner-timeline-report-status" role="status">Loading the timeline…</p><ol class="agent-nav-events owner-timeline-report-list"></ol>`;
+    <p class="owner-timeline-report-status" role="status">Loading the timeline…</p><ol class="owner-timeline-report-list"></ol>`;
   const status = host.querySelector('[role="status"]'), list = host.querySelector('ol');
   if (!Number.isFinite(end)) { status.textContent = 'The timeline for this report is unavailable.'; return; }
   let actions = [], messages = [], messagesFailed = false;

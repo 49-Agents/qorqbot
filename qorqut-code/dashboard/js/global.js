@@ -1,8 +1,8 @@
 // Global is an explicit workspace scope, never a synthetic project slug.
 // Agents use registered root workspaces. Charts live in the shared drawer (js/overview-drawer.js).
 // Route metadata only: there is no main menu or rail. Costs renders as a page solely inside embedded Project management; elsewhere it is a
-// shared-drawer tab. Context and Calendar are agent-pane views (AGENT_PANE_DESTINATIONS); Tables is a drawer tab. Settings is opened from
-// the Agents navigation footer ; #/global/settings stays a valid route.
+// shared-drawer tab. Context and Calendar are agent-pane views (AGENT_PANE_DESTINATIONS); Tables is a drawer tab. Settings is opened by
+// the gear on the Agents page; #/global/settings stays a valid route.
 const GLOBAL_PAGES = {
   agents: { title: 'Agents' },
   costs: { title: 'Costs' },
@@ -47,7 +47,7 @@ async function selectGlobal(tab = ls('global-tab') || 'agents') {
 }
 async function goGlobalTab(tab) {
   // An embedded page opens an agent in the surrounding app; it never navigates its own frame there.
-  if (embeddedAgentPane && tab === 'agents') return window.parent.agentWorkspaceEscape?.({agent: ls('ag:scope:global')});
+  if (embeddedAgentPane && tab === 'agents') return window.parent.agentsOpen();
   if (state.scope !== 'global') return;
   if (typeof agentWorkspaceCanLeave === 'function' && !await agentWorkspaceCanLeave(_agpad)) return;
   // The old standalone Context destination opens the owning agent's pane.

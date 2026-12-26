@@ -432,7 +432,8 @@ def _told(done, reopen):
         done["replaced"] and f"These were there with other content and are now in {done['replaced_folder']}: "
                              f"{', '.join(done['replaced'])}.",
         done["new_owner_token"] and "A new owner token was written.",
-        done["privacy"], done["whatsapp_closed"], "All agents are off. Write to an agent to turn it on again.",
+        done["privacy"], done["whatsapp_closed"],
+        "All agents are off. Write to an agent to turn it on again. The Watcher takes no message: press Turn on in its view.",
         done["agents_without_record"] and "These agents never had a session, so there was nothing to turn off: "
                                           f"{', '.join(done['agents_without_record'])}.",
         f"Approved actions that had not started and were stopped: {done['stopped_actions']}. Approvals that wait: "
@@ -444,7 +445,7 @@ def _told(done, reopen):
         "Qorqbot stays closed until you open it. Do this in this order:", "1. Open it:", reopen, "2. Start Qorqbot.",
         f"3. Look through the waiting approvals and the stopped actions. They may be done since {date}.",
         "4. Pause the routines and schedules that should not run.", "5. Connect again what is not connected.",
-        "6. Write to each agent that should work again."]
+        "6. Write to each agent that should work again, and press Turn on in the Watcher's view."]
     return "\n".join(line for line in lines if line)
 
 

@@ -60,8 +60,8 @@ async function renderSettings(c) {
       <div class="record-section" data-search="agents model provider account switch client effort claude codex"><div class="record-section-head"><h4>Each agent</h4></div>
         <p class="st-help">The client, model and effort each agent runs on. Leave a field empty to use the default.</p><div data-agent-options></div>
         <div class="ao-list" data-context-filing></div><p class="ao-foot">${esc(agentOptions.NOTE)}</p></div>
-      ${global ? settingsGroup('Experimental', settingsRow({label: 'Testing mode', keywords: 'testing overseer global agent roster chat workspace experimental',
-        help: 'Show Overseer in the Global agent roster and enable its chat and workspace. Also shows the Timeline, Journal, Files, Explorer, Expert agents and Agentic layer views in Ordubashy’s pane. Off by default.<span class="set-testing-note" id="set-testing-note" role="status"></span>',
+      ${global ? settingsGroup('Experimental', settingsRow({label: 'Testing mode', keywords: 'testing overseer chat workspace experimental',
+        help: 'Enables Overseer’s chat and workspace. Also shows the Timeline, Journal, Files, Explorer, Expert agents and Agentic layer views in Ordubashy’s pane. Off by default.<span class="set-testing-note" id="set-testing-note" role="status"></span>',
         control: `<label class="set-switch" for="set-testing-toggle"><input type="checkbox" id="set-testing-toggle" role="switch" aria-label="Testing mode" disabled><span class="set-switch-track" aria-hidden="true"></span><span class="set-switch-label" id="set-testing-state">Loading…</span></label>`,
         attrs: 'data-testing-mode'}), 'experimental testing mode') : ''}`,
     appearance: (global ? settingsGroup('Timezone', settingsRow({label: 'Timezone', keywords: 'time zone clock calendar reminders utc offset',
@@ -300,7 +300,7 @@ function paintAgentClients(pane) {
   panel.root.addEventListener('agent-clients-painted', () => pane.dispatchEvent(new Event('settings-painted')));
 }
 
-// One row per agent: client, model and effort (js/agent-options.js). The agent list is the one the agents menu shows, with
+// One row per agent: client, model and effort (js/agent-options.js). The agents are the roster (globalRosterAgent), with
 // Ordubashy first and Learning Applier last, so the Context filing row (js/context-filing.js) sits right under Learning Applier's.
 const agentOptionsRank = role => role === 'ordubashy' ? 0 : role === 'learning-applier' ? 2 : role === 'watcher' ? 3 : 1;
 async function paintAgentOptions(pane) {

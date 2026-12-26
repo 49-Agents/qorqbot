@@ -30,7 +30,7 @@ function teardownTerm() {
 }
 
 // Mount a live terminal for `agent` into `pane` (an element). `onStat(t)` gets
-// "live" / "ended" / "disconnected" so a caller (e.g. the agent list) can reflect it.
+// "live" / "ended" / "disconnected" so a caller can reflect it.
 // Closing a viewer leaves the server PTY running.
 function mountTerminal(agent, pane, onStat, terminalBase) {
   teardownTerm();

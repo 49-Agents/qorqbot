@@ -91,7 +91,7 @@ function qorqbotLearningGlyph(color,size) {
       <path d="M80 45 C74 53 82 60 78 66"/>
     </g>
     <g transform="rotate(-7 81 89)">
-      <g fill="#fff"><g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="61" cy="85" rx="4" ry="7"/></g></g><g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="103" cy="85" rx="4" ry="7"/></g></g></g>
+      <g fill="#fff"><g class="qorqbot-eye"><ellipse cx="61" cy="85" rx="4" ry="7"/></g><g class="qorqbot-eye"><ellipse cx="103" cy="85" rx="4" ry="7"/></g></g>
       <g class="qorqbot-glasses" fill="none" stroke="#30233f" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
         <rect x="44" y="72" width="34" height="28" rx="10"/><rect x="86" y="72" width="34" height="28" rx="10"/>
         <path d="M78 82 Q82 78 86 82 M37 77 L44 79 M120 79 L127 76"/>
@@ -101,12 +101,12 @@ function qorqbotLearningGlyph(color,size) {
 }
 // The Watcher is Ordubashy's relative: a tall white ellipse with one of his eyes and his mustache, upright and centred.
 // The view box is wider than the other faces', so it is drawn a little smaller at the same size. The eye sits in the
-// shared gaze and blink groups, so it follows the cursor and blinks like every other face.
+// shared blink group, so it blinks like every other face.
 function qorqbotWatcherGlyph(size) {
   return `<svg class="ai qorqbot-agent qorqbot-watcher" width="${size}" height="${size}" viewBox="15.5 20.5 129 131" aria-hidden="true" focusable="false">
     <ellipse cx="80" cy="86" rx="36" ry="51" fill="#fff"/>
     <g fill="#000">
-      <g transform="translate(80 65) rotate(-12) scale(1.15)"><g class="qorqbot-gaze"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g></g>
+      <g transform="translate(80 65) rotate(-12) scale(1.15)"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g>
       <path transform="translate(80 100) scale(.69) translate(-91 -103)" d="${QORQBOT_MUSTACHES.classic}"/>
     </g>
   </svg>`;
@@ -117,8 +117,8 @@ function qorqbotAgentGlyph(color,size,variant={body:'round',mustache:'classic'})
     <path fill="${color}" d="${QORQBOT_BODIES[variant.body] || QORQBOT_BODIES.round}"/>
     <g transform="${variant.body==='round' ? '' : 'translate(79 85) scale(.84) translate(-100 -79)'}">
     <g fill="#000" transform="translate(${variant.eyeOffset || 0} 0) rotate(-22 80 86)">
-      <g transform="translate(90 73) rotate(-12)"><g class="qorqbot-gaze"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g></g>
-      <g transform="translate(116.5 72) rotate(-12)"><g class="qorqbot-gaze"><g class="qorqbot-eye"><path d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g></g></g>
+      <g transform="translate(90 73) rotate(-12)"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g>
+      <g transform="translate(116.5 72) rotate(-12)"><g class="qorqbot-eye"><path d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g></g>
     </g>
     <g fill="#000" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(${variant.mustache==='classic' ? .65 : .58}) translate(-91 -103)" d="${QORQBOT_MUSTACHES[variant.mustache] || QORQBOT_MUSTACHES.classic}"/></g>
     </g>
@@ -131,8 +131,8 @@ function tinySpiritGlyph(meta, size = 18) {
   const px = Number(size) || 18;
   return `<svg class="ai qorqbot-agent qorqbot-spirit" width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">` +
       `<g fill="${color}">${body}</g><g fill="#fff">` +
-      `<g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="8.5" cy="12" rx="1.4" ry="2.6"/></g></g>` +
-      `<g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="15.5" cy="12" rx="1.4" ry="2.6"/></g></g>` +
+      `<g class="qorqbot-eye"><ellipse cx="8.5" cy="12" rx="1.4" ry="2.6"/></g>` +
+      `<g class="qorqbot-eye"><ellipse cx="15.5" cy="12" rx="1.4" ry="2.6"/></g>` +
       `</g></svg>`;
 }
 const agentRole = m => m?.role?.id || m?.role_id || m?.kind;
@@ -608,7 +608,7 @@ function _tipQuietControl(el) {
   // Table cell hints describe data, not an interface control. Prose and other
   // non-control hints retain their existing behavior inside embedded screens.
   if (!control || control.classList.contains('data-cell')) return null;
-  const quiet = control.closest('.agpad,.agsplit > .listcol,[role="navigation"],[role="tablist"],.ttabs')
+  const quiet = control.closest('.agpad,[role="navigation"],[role="tablist"],.ttabs')
     || document.body?.classList.contains('agent-pane-embedded');
   return quiet && !_tipNames(control) ? control : null;
 }
@@ -666,7 +666,8 @@ async function loadProject({ preserveNavigation = false } = {}) {
       if (state.project && !projects.some(b => b.slug === state.project)) await selectGlobal();
       return;
     }
-    const destination = location.hash || ls('workspace-route') || '';
+    // A link to an agent wins over the page saved from the last visit.
+    const destination = location.hash || (new URLSearchParams(location.search).has('agent') ? '#/global/agents' : ls('workspace-route') || '');
     const legacy = ovLegacy(destination);
     if (legacy !== undefined) ovOpenLegacy(legacy);
     else if (destination.startsWith("#/global")) {

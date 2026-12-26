@@ -1,6 +1,6 @@
 /* Legacy Terminals mode: the styles only a terminal needs. Nothing here applies while agents run as managed sessions, because
    the elements below are only built in Terminals mode. Load this after the other stylesheets; it uses today's shared names
-   (.chat.agentchat, --ag-chat-fr, .global-workspace-links) and the dashboard's existing tokens. */
+   (.chat.agentchat, --ag-chat-fr) and the dashboard's existing tokens. */
 
 /* The Terminal view inside an agent's panel (js/global-chat.js, js/terminal.js): its header, the frame and the mirror. */
 .gchat-top { position:absolute; top:4px; left:4px; z-index:2; display:flex; align-items:center; gap:8px; max-width:calc(100% - 8px); padding:5px 9px; border:0; border-radius:6px; background:color-mix(in srgb, var(--bg) 68%, transparent); backdrop-filter:blur(8px); pointer-events:none; font-size:12px; }
@@ -11,8 +11,6 @@
 .gchat-terminal { position:relative; box-sizing:border-box; padding-top:var(--ag-ctl, 30px); display:flex; flex-direction:column; flex:1; min-height:0; height:100%; }
 .gchat-terminal-host { flex:1; min-height:0; display:flex; flex-direction:column; }
 .gchat-terminal > .gchat-top { max-width:calc(100% - 2 * var(--ag-ctl, 30px) - 20px); }
-/* The agent menu's mark sits fixed at the top left, over the terminal's corner; the terminal's name starts after it. */
-.global-agents.agent-nav-overlay-mode .gchat-terminal > .gchat-top { left:48px; max-width:calc(100% - 2 * var(--ag-ctl, 30px) - 64px); }
 
 /* The Chat/Terminal toggle: ordinary .ttab controls; the selected view takes the tab indicator's fill. */
 .gchat-view-toggle { display:inline-flex; flex:none; gap:4px; }
@@ -31,8 +29,3 @@
 .termpane { position:relative; flex:1; min-height:0; display:flex; flex-direction:column; background:#0b0e14;
   min-width:0; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
 .termhost { flex:1; min-width:0; min-height:0; width:100%; box-sizing:border-box; padding:12px 20px 12px 12px; overflow:hidden; }
-
-/* The owner's Workspace shell entry in the agents menu (menu entry "Terminal"), beside Walkthrough and Settings. */
-.global-agents .global-workspace-terminal svg { width:20px; height:20px; flex:none; }
-.global-agents .global-workspace-terminal .nm { gap:6px; }
-.agent-workspace-app .global-agents .global-workspace-terminal svg { width:24px; height:24px; }

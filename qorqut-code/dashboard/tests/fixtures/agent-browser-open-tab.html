@@ -62,7 +62,7 @@ const plain = async () => { pane.workspaceDispose?.(); pane.workspaceDispose = n
 (async () => {
   const out = {};
   // Cold: no live view yet. The navigation is asked for the agent's Browser mode; the live view opens on the requested tab, not the first.
-  out.cold = {result: await agentBrowserOpenTab(OTHER, B), selection: storage.get('ag:scope:global') ?? null, selectGlobals: [...selectGlobals], ...(await settle(), watched()), navigations: [...navigations], consumed: agbrowserTabWanted === null, toasts: [...toasts]};
+  out.cold = {result: await agentBrowserOpenTab(OTHER, B), selectGlobals: [...selectGlobals], ...(await settle(), watched()), navigations: [...navigations], consumed: agbrowserTabWanted === null, toasts: [...toasts]};
   // Already open on another tab: the same entry point switches the one live view; the old stream is closed.
   reset();
   out.baseline = await plain();
@@ -93,10 +93,10 @@ const plain = async () => { pane.workspaceDispose?.(); pane.workspaceDispose = n
   _agpad = null;
   out.noPane = {result: await agentBrowserOpenTab(OTHER, B), navigations: [...navigations], toasts: [...toasts], wanted: agbrowserTabWanted};
   _agpad = pane;
-  // Elsewhere in the dashboard: the agents page is opened without touching the saved selection, then the pane that opens is used.
+  // Elsewhere in the dashboard: the agents page is opened, then the pane that opens is used.
   reset();
   state.globalTab = 'tasks';
-  out.elsewhere = {result: await agentBrowserOpenTab(OTHER, B), selection: storage.get('ag:scope:global') ?? null, selectGlobals: [...selectGlobals], navigations: [...navigations]};
+  out.elsewhere = {result: await agentBrowserOpenTab(OTHER, B), selectGlobals: [...selectGlobals], navigations: [...navigations]};
   state.globalTab = 'agents';
   reset();
   out.badIds = [];

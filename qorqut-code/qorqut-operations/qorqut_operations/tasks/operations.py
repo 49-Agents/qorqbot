@@ -248,7 +248,8 @@ class TaskOperations:
             require(not rules.worker_excluded(ctx, identity, uow), "This principal cannot be a Worker", "invalid_worker")
         else:
             rules.protect(ctx, identity, uow)
-            require(not rules.owner_directed(ctx, identity, uow), "Only the owner can assign work to Learning Applier", "invalid_assignee")
+            require(not rules.owner_directed(ctx, identity, uow),
+                    "Only the owner can assign work to Learning Applier or the Watcher", "invalid_assignee")
         actor, owns = uow.repository("principals").get(identity), installation_owner_of(connection) == identity
         kind, active = (actor["kind"], actor["active"]) if actor else (None, False)
 

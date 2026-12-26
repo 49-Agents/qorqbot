@@ -18,7 +18,7 @@ read_for: Product help, dashboard navigation, connection setup (including WhatsA
 
 Use this when the owner asks how Qorqbot works, where something is, or why something is not working. Answer from this
 guide and from what you can see; never invent a button, menu or command. When you are not sure where something is, say
-so and point the owner to **Walkthrough** in the menu at the top left of the dashboard.
+so and point the owner to the walkthrough: **Settings > About & privacy**, then **Take the walkthrough again**.
 
 Never tell the owner to open a terminal window on their computer or `cd` into an agent folder. With managed sessions the owner types no command at all; with Terminals the only command is `claude`, typed in
 the agent's own Terminal in the dashboard (see Starting an agent). Describe the dashboard, not your own setup files.
@@ -64,7 +64,7 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   until the owner opens that Terminal and runs `claude` there. Right after
   a switch to Terminals, Qorqbot starts each agent that was on and has a conversation to continue.
 - **End session** in the session line of Chat turns a managed agent off. An agent that is off stays off until the owner
-  sends it a message.
+  sends it a message. The Watcher takes no message (see The dashboard).
 - Which client an agent uses (Claude Code or Codex), and its model and effort, is set per agent in **Settings > Agents**.
   A chosen model or effort applies from the agent's next message. Choosing the other client for an agent whose session is
   open asks first, then restarts it there (**Restart on Codex**): what it is doing is interrupted, and it goes on in a
@@ -74,10 +74,16 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 
 ## The dashboard
 
-- **Menu at the top left:** point at the mark at the top left (or focus it and press the down arrow) and a menu opens.
-  It lists the agents (three dots mean an agent is working), then **Walkthrough** and **Settings**. Shift+Tab, when the
-  cursor is not in a text box, cycles through the agents.
-- **Agent view:** each agent has a **Chat**.
+- The dashboard opens on Ordubashy. There is no list of agents to switch between.
+- **Settings** is the gear at the top right. On a phone it is the gear at the top left of Chat, or **Settings** at the
+  end of the **Screens** list.
+- With Terminals, a small **Terminal** button beside the gear opens the workspace terminal.
+- **Watcher:** every 4 hours it looks for work that was dropped and tells Ordubashy. It is a fixed session: the first row
+  under **Sessions**, or on a phone **Watcher** in the **Screens** list. Opening it shows its latest run; nobody can write
+  to it, and only the owner can change it (**Settings > Agents**). If it was turned off, **Turn on** in that view turns it
+  on again.
+- **Back to Ordubashy** at the top left returns from any other agent's screen.
+- **Chat:**
   - Composer: Enter sends, Shift+Enter adds a line, Cmd/Ctrl+Enter always sends. Attach files with **Attach files**, or
     paste or drop them.
   - A managed agent that is asleep is not a fault: sending a message opens its session. An agent the owner ended stays
@@ -91,10 +97,11 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
     lists the connected calendars.
   - **Journal**, **Files**, **Timeline** and **Context graph** appear in **Testing mode**.
 - **Learning Applier** is shown to the owner as **Overseer** and is available only when **Testing mode** is on
-  (**Settings > Agents**). Until then its entry says "Overseer, available in testing mode only" and opens nothing. While
-  testing mode is off he is switched off: his session is closed and he receives no notices or reminders; they are delivered
-  when testing mode is on again. With testing mode on, its pane has **Context** (the shared context the agents work from, which
-  the owner can read and edit: Graph, People, Learning, Filed context) and **Changes** (proposed changes to how agents work, for review).
+  (**Settings > Agents**). No button leads to it: it opens from a link to a change in Chat, or from the dashboard's
+  address followed by `#/global/context`. While testing mode is off he is switched off: his session is closed and he
+  receives no notices or reminders; they are delivered when testing mode is on again. With testing mode on, its pane has
+  **Context** (the shared context the agents work from, which the owner can read and edit: Graph, People, Learning, Filed
+  context) and **Changes** (proposed changes to how agents work, for review).
 - The divider between Chat and the right pane can be dragged.
 
 ## Decisions, reminders, tasks
@@ -115,7 +122,7 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 
 ## Settings
 
-Open **Settings** from the menu at the top left. Its sections include Connections, Agents, Appearance, Notifications,
+Open **Settings** with the gear (see The dashboard). Its sections include Connections, Agents, Appearance, Notifications,
 Environment, Projects and About & privacy; there is a search box at the top.
 
 - **Connections** (the tools the agents can use):
@@ -185,8 +192,8 @@ approval, then makes the Google app in the owner's Google account and connects i
 
 Three short cards: Ordubashy, Focus, and saying hello. It ends in Chat:
 the owner types "hi, help me get set up" and Ordubashy starts the get-set-up workflow, asking a few questions,
-connecting the tools the owner wants and offering voice input. Reopen it with **Walkthrough** in the menu at the top left, with **Settings >
-About & privacy**, or in the Mac app with **Help > Show Walkthrough**.
+connecting the tools the owner wants and offering voice input. Reopen it with **Settings > About & privacy**, then **Take
+the walkthrough again**, or in the Mac app with **Help > Show Walkthrough**.
 
 ## The Mac app and the qorqbot command
 
@@ -202,8 +209,8 @@ About & privacy**, or in the Mac app with **Help > Show Walkthrough**.
 ## When something does not work
 
 - **Chat does not answer, or the agent shows as off**: if the owner ended the session, sending the agent a message turns
-  it on. If Chat says the session could not open, it gives the reason. With Terminals, an agent that is offline has
-  to be started in its Terminal first.
+  it on; the Watcher is turned on with **Turn on** in its view. If Chat says the session could not open, it gives the
+  reason. With Terminals, an agent that is offline has to be started in its Terminal first.
 - **The agent never starts**: open **Settings > Agents**. The client the agent uses must say Ready; press **Download** or
   **Connect** if it does not. If only the other client is ready, set that one for the agent there.
 - **A message shows as not delivered or unconfirmed**: wait a moment, since the session may still be opening, then

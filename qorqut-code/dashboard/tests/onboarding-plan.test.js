@@ -121,7 +121,7 @@ test('a failed step never highlights a previously visible target', () => {
 // ---- the one tour: the real step list, the retired step ids, and the hello's readiness rule
 const source = fs.readFileSync(path.join(__dirname, '../js/onboarding.js'), 'utf8');
 const listText = source.slice(source.indexOf('  const allSteps = ['), source.indexOf('\n  ];', source.indexOf('  const allSteps = [')) + 5);
-const ctx = {agentButton: () => null, pane: () => null, sgAttentionNavigate: () => {}, document: {querySelector: () => null}};
+const ctx = {pane: () => null, sgAttentionNavigate: () => {}, document: {querySelector: () => null}};
 require('node:vm').createContext(ctx); require('node:vm').runInContext(listText.replace('const allSteps', 'this.allSteps'), ctx);
 const real = [...ctx.allSteps];
 const ids = list => list.map(step => step.id);
@@ -224,7 +224,7 @@ test('every Terminals override exists and says what is true when agents run in t
   const assistant = by(withTerminals, 'assistant');
   assert.match(assistant.body, /You start him in his own Terminal, and you talk to him in Chat\./);
   assert.doesNotMatch(assistant.body, /Qorqbot runs him/);
-  assert.match(assistant.hint, /Walkthrough, Terminal and Settings/);
+  assert.match(assistant.hint, /your own Terminal is the button beside it/);
   const chat = by(withTerminals, 'chat');
   assert.doesNotMatch(chat.hint, /starts with your first message/);
   assert.doesNotMatch(chat.body, /^Type /);

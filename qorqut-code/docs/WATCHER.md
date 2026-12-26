@@ -18,6 +18,8 @@ The rules it follows, which nothing here may contradict:
 - Stalled work: open with no step for 24 hours. A worker waiting on Ordubashy: 2 hours with no answer.
 - It runs every 4 hours and looks back at least 8 hours. Each run is independent of the one before it, and the result
   of every run is stored.
+- The Watcher is shown as a fixed session that Ordubashy cannot control. It keeps its own engine: role, run queue, tools and
+  rules (§4).
 
 ## 1. Role and agent
 
@@ -32,7 +34,7 @@ The rules it follows, which nothing here may contradict:
   `initial-watcher-assignment` message).
 - Display name `Watcher`. Profile `plugins: []`. Not owner-directed (`OWNER_DIRECTED_ROLES` unchanged): the owner
   does not chat with it. `native_chat/opener.py` `offered()` is left as it is (an agent that is not offered cannot
-  be started by a run). It shows in the owner's agent list (§4).
+  be started by a run). The owner sees it as a fixed session (§4).
 - Runtime: the Watcher uses the coordinator's (Ordubashy's) runtime, the way a global worker does in
   `_default_runtime`, and it follows Ordubashy's effective client at launch.
 - Model defaults: Claude `("haiku", "medium")` in `CLAUDE_ROLE_DEFAULTS`; Codex `(LUNA_MODEL, "medium")` in
@@ -301,36 +303,62 @@ one that sends it is refused with the exact call to make.
 
 ### After the report, and limits
 
-- The session of a finished run is closed once the Watcher is idle in it, and nothing is opened after it. If the owner
-  sent it a message, it closes after that turn, and no sooner than 10 minutes after the owner's open.
+- The session of a finished run is closed once the Watcher is idle in it, and nothing is opened after it.
 - Context limit: a running run whose conversation reaches it is closed and started again in a fresh one. That counts
   toward the 2 conversations; after the second the run is abandoned. The Watcher is never asked for a handoff.
 - Stopped run: a running run whose session is idle with nothing pending has stopped when its last turn ended in a usage
   limit or a sign-in problem, or when its last turn (with none, the run's start) is more than 10 minutes old. It is
   closed and started again in a fresh conversation, within the same 2 conversations; after the second the run is
-  abandoned. It is left alone while the owner is on the way to the Watcher.
+  abandoned.
 - Usage limit: a waiting run does not start while the product the Watcher runs on is at its usage limit. It moves to each
   newer slot as any waiting run does, starting over with both its conversations, and starts once the limit is over.
 - The owner's compaction request for the Watcher is refused: it keeps no handoff.
 
 ### It receives nothing
 
-Only a scheduled run, or the owner, opens the Watcher: each run stands alone, and it has nothing to do with anything
-sent to it between runs.
+Only a scheduled run opens the Watcher: each run stands alone, and it has nothing to do with anything sent to it
+between runs.
 
 - No inbox notice, attention reminder or extension nudge wakes it or is typed into it, and its `inbox_list` is empty.
-  The owner still sees what is pending for it.
 - A reminder or message addressed to it is refused. An older reminder makes no event and reads as undelivered.
 - It is left out of message and broadcast recipients. A broadcast that names it cannot be saved; one saved earlier is
   not delivered to it.
 
-## 4. What is not built
+## 4. The owner's screen, and what no agent changes
 
-No dashboard page, no owner-facing card, no Signoff, no change to Ordubashy's instructions.
+No dashboard page of its own, no owner-facing card, no Signoff, no change to Ordubashy's instructions.
 
-Dashboard:
-the Watcher is in the agents list right under the Learning Applier at the primary size, and its glyph is Ordubashy's look as a tall ellipse with one eye and the same mustache
-(`qorqbotWatcherGlyph` in `dashboard/js/core.js`). Its row in Settings sits under the Learning Applier's.
+### A fixed session
+
+- `GET /api/root/sessions` has a key `watcher` beside `sessions` (`watcher/view.py`), null with no active holder of
+  the role, else `id`, `title` (`Watcher`), `state`, `can_turn_on`, `next_run_at` and `last_run`. `state` is `running`
+  (a run is under way), `off` (the schedule is switched off, the Watcher is turned off, or agents run in terminals),
+  `queued` (a run waits to start) or `waiting`. `next_run_at` is given while `waiting`. `last_run` is null or `state`
+  (`done`, `abandoned`), `finished_at` and `items`.
+- Desktop: the first row under **Sessions**. Phone: a **Watcher** line above **Settings** in the **Screens** list. Its
+  glyph is Ordubashy's look as a tall ellipse with one eye and the same mustache (`qorqbotWatcherGlyph` in
+  `dashboard/js/core.js`). Opening it shows its latest run.
+- It is read-only: its chat routes refuse what writes into its conversation (`messages`, `attachments`, `answer`,
+  `compact`, `clear`, `select`) with `session_read_only`. `options`, `close`, `interrupt`, `use-other-product` and
+  `read` stay, for its row in Settings (client, model, effort), which sits under the Learning Applier's.
+- **Turn on:** an owner who ends its session, and every restore from a backup, leave it turned off, and no run starts.
+  Its view then has **Turn on** (`POST /api/root/agents/<id>/chat/turn-on`, owner only): `stopped` becomes `running`
+  and nothing is sent.
+- With agents in terminals its runs do not start, and the switch to terminals starts no terminal for it.
+
+### The lock
+
+No agent, Ordubashy included, changes the Watcher. The owner and the release's own steps are not refused.
+
+- `settings_set` `agent_options` and `extensions_switch` with its id answer `forbidden`: "The Watcher is fixed. Only the
+  owner can change it."
+- No agent can make it the assignee or a Worker of a Task.
+- `agents_update`, `agents_deactivate`, `permissions_set`, `plugins_enable` and `plugins_disable` refuse every agent.
+
+Not blocked, because they are settings of the whole installation or cannot change the Watcher: time zone, how agents
+run, folder trust, product sign-in, installing an extension, `roles_publish` (a published version changes no agent, and
+only the owner moves an agent to it).
+
 
 ## 5. The Watcher's brief (`BRIEF.md` holds this text)
 

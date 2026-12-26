@@ -296,10 +296,9 @@ window.overseerOpenDelta = async id => {
     let p = typeof _agpad !== 'undefined' && _agpad;
     if (!p || p.workspaceRole !== 'learning-applier') {
       const overview = coreData(await api('/overseer/overview'));
-      if (!overview.overseer?.agent_id || typeof globalAgentsNavigate !== 'function') throw Error('Overseer is unavailable.');
-      let opened = await globalAgentsNavigate(overview.overseer.agent_id, {view:'changes'});
-      if (!opened && typeof selectGlobal === 'function') { await selectGlobal('agents'); opened = await globalAgentsNavigate(overview.overseer.agent_id, {view:'changes'}); }
-      if (!opened) throw Error('Overseer is unavailable.');
+      if (!overview.overseer?.agent_id) throw Error('Overseer is unavailable.');
+      // A refused switch (unsaved work) stays where it is, without an error of its own.
+      if (!await agentsOpen(overview.overseer.agent_id, {view:'changes'})) return;
       p = typeof _agpad !== 'undefined' && _agpad;
     }
     if (!p || p.workspaceRole !== 'learning-applier') throw Error('Overseer is unavailable.');
