@@ -1,27 +1,14 @@
-"""Empty additive authority ledger. No old approval is upgraded into new authority."""
-from qorqut_operations.storage.assembly import StorageContribution
+from qorqut_operations.authority.schema import OWNER, SCHEMA
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.authority.schema import OWNER, TABLES
+from qorqut.migration._steps import keys, adding
 
 NAME = 'ordubashy_authority'
-OBJECTS = frozenset(('table', name) for name in TABLES)
-
-
-def strip(contribution):
-    return None if type(contribution) is StorageContribution and contribution.owner == OWNER else contribution
-
-
-def forward(connection, objects):
-    for name in TABLES:
-        connection.execute(objects[('table', name)][1])
+OBJECTS = frozenset(keys(SCHEMA))
+strip, forward, _drop_tables, held_rows = adding(OWNER, keys(SCHEMA))
 
 
 def backward(connection):
     if held_rows(connection):
-        raise DomainError('authority_held', 'Authority history cannot be discarded into permissive rollback; retain the gate and quarantine work')
-    for name in reversed(TABLES):
-        connection.execute(f'DROP TABLE "{name}"')
-
-
-def held_rows(connection):
-    return sum(connection.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0] for name in TABLES)
+        raise DomainError('authority_held', 'Authority history cannot be discarded into permissive rollback; '
+                                            'retain the gate and quarantine work')
+    _drop_tables(connection)

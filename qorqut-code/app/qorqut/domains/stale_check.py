@@ -1,28 +1,14 @@
-"""What a decision touches, and what was decided before a card is renewed.
-
-A filed decision answers with what it may override or make stale, so the coordinator does not have to go and look: the
-standing decisions above the Task, the cards still waiting for the owner, and the open work below. A new goal and an
-Action name the open work below only. An agent that replaces its card, or raises one for a Task again, is told what was
-decided there since the earlier card was made.
-
-Only what exists and the caller may read is listed, nothing is changed or refused, and with nothing to list there is no
-line at all. A filing and an Action carry the text in the result's ``check_stale`` key, a card in ``changed_since``.
-"""
-
-from __future__ import annotations
-
-from datetime import datetime
 import json
 import logging
+from datetime import datetime
 
+from qorqut.composition.public_ids import names
+from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut_operations.application.plans import timestamp
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.projects.hierarchy import descendants
 from qorqut_operations.records.locate import ScopeReach
 from qorqut_operations.timeline import state as timeline_state
-
-from qorqut.composition.public_ids import names
-from qorqut.management.identity import configured_ordubashy, installation_owner
 
 # Unfinished work that can still go against a decision. A done, cancelled or needs_input Task is not listed, and neither
 # is one archived off the boards.
@@ -56,55 +42,41 @@ def card_links(connection, *, cards=(), tasks=()) -> list:
     return [(card, (project, task)) for card, project, task in rows if card in cards or (project, task) in tasks]
 
 
+def _key(entry):
+    return entry["kind"], " ".join(entry["text"].split()).casefold()
+
+
 def filed_what(changes, filed) -> str | None:
-    """The phrase for what a filing wrote: ``a decision``, ``a new goal``, ``a new goal and a decision``, or None.
-
-    A decision is an ``add`` of kind decision, or an ``answer`` filed as one; a new goal is an ``add`` of kind goal. An
-    add that only repeated an entry already standing wrote nothing and is listed under ``filed['skipped']``, so a filing
-    of repeats alone asks for no check."""
-    repeats = [(row["kind"], _same(row["text"])) for row in filed["skipped"]]
-    goal = decision = False
+    """What a filing newly wrote, as ``filed_line`` takes it; None when it wrote no goal or decision (a skipped add wrote
+    nothing)."""
+    repeats, wrote = [_key(row) for row in filed["skipped"]], set()
     for change in changes:
-        if change["action"] == "answer":
-            if change["kind"] == "decision":
-                decision = True
-        elif change["action"] == "add" and change["kind"] in ("decision", "goal"):
-            key = (change["kind"], _same(change["text"]))
-            if key in repeats:
-                repeats.remove(key)
-                continue
-            if change["kind"] == "goal":
-                goal = True
+        if change["action"] == "add" and change["kind"] in ("goal", "decision"):
+            if _key(change) in repeats:
+                repeats.remove(_key(change))
             else:
-                decision = True
-    if goal and decision:
-        return "a new goal and a decision"
-    if goal:
-        return "a new goal"
-    return "a decision" if decision else None
-
-
-def _same(text):
-    return " ".join(text.split()).casefold()
+                wrote.add(change["kind"])
+        elif change["action"] == "answer" and change["kind"] == "decision":
+            wrote.add("decision")
+    return " and ".join(phrase for kind, phrase in (("goal", "a new goal"), ("decision", "a decision")) if kind in wrote) or None
 
 
 def recorded_item(connection, action):
-    """``(item, name)`` of the record an Action was recorded on: its linked Task, else its Project, else Global."""
-    row = connection.execute("SELECT json_extract(refs_json,'$.task') AS task FROM action_logs WHERE id=?",
-                             (action["action_id"],)).fetchone()
-    task_id = row["task"] if row else None
-    if task_id:
-        task = connection.execute("SELECT project_id, title FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if task is not None:
-            return {"type": "task", "id": task_id, "project_id": task["project_id"]}, task["title"]
-    project_id = action.get("project_id")
-    if project_id is None:
-        links = [project.get("id") if isinstance(project, dict) else project for project in action.get("projects") or []]
-        project_id = links[0] if links else None
-    if project_id is None:
+    """``(item, name)`` of what an Action is recorded on: its linked Task, else its Project, else Global; ``(None, None)`` when
+    that Project is gone."""
+    def first(sql, identity):
+        return connection.execute(sql, (identity,)).fetchone()
+
+    log = first("SELECT json_extract(refs_json,'$.task') AS task FROM action_logs WHERE id=?", action["action_id"])
+    if log and log["task"] and (task := first("SELECT project_id, title FROM tasks WHERE id=?", log["task"])):
+        return {"type": "task", "id": log["task"], "project_id": task["project_id"]}, task["title"]
+    project = action.get("project_id")
+    if project is None and (linked := action.get("projects")):
+        project = linked[0].get("id") if isinstance(linked[0], dict) else linked[0]
+    if project is None:
         return {"type": "global", "id": "global", "project_id": None}, "Global"
-    row = connection.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
-    return ({"type": "project", "id": project_id, "project_id": project_id}, row["name"]) if row else (None, None)
+    row = first("SELECT name FROM projects WHERE id=?", project)
+    return ({"type": "project", "id": project, "project_id": project}, row["name"]) if row else (None, None)
 
 
 # -- what a filing and an Action touch -------------------------------------------------------------------------------
@@ -361,6 +333,3 @@ def _answered_since(timeline, ctx, cards, since, uow) -> list:
         said = f'"{titles[row["id"]]}"' + (f": {words}" if words else "")
         found.append((decision["at"], "record", row["id"], f"the owner {ANSWERED[decision['kind']]} card", said))
     return found
-
-
-__all__ = ["action_line", "card_links", "filed_line", "filed_what", "recorded_item", "renewed_card"]

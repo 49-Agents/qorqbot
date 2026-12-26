@@ -1,9 +1,3 @@
-"""The host's side of the engine's Tasks: who may be assigned, note references, routing.
-
-The Task flow itself (states, fields, parents, dependencies, tags, discussion, follows, events, snooze) is the Operations
-engine's ``TaskOperations``. Each class here answers one typed ``TaskPorts`` part with the retained v1 host rule; none
-grants access, and every one runs inside the Task write it belongs to."""
-
 from __future__ import annotations
 
 import json
@@ -14,50 +8,35 @@ from urllib.parse import unquote
 
 from qorqut_operations.application.plans import IDENTITY, schema, timestamp
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.inbox.related import subscribers as related_subscribers
+from qorqut_operations.signoffs.task_links import linked_task
 from qorqut_operations.tasks import TaskPorts
 
+from qorqut.agents import attention
 from qorqut.agents.contact import owner_directed_target
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
 from qorqut.inbox.owner_tasks import ordubashies, tasks as owner_task_rows
 from qorqut.management.identity import configured_ordubashy
-from qorqut_operations.inbox.related import subscribers as related_subscribers
 
-# The reference types a Task note may cite. The first two are also the types Focus notes accept; ``material``
-# (an existing email conversation or document) is resolved by the engine's neutral item resolver. ``email`` is a Task-note
-# type only: one provider message, stored as ``<provider>:<account id>:<message id>`` with account/message percent-escaped
-# like JavaScript ``encodeURIComponent``. It names a message for the owner to open; it reads and proves nothing.
+# What Focus notes may cite; a Task note may also cite a ``material`` and an ``email``.
 NOTE_REF_TYPES = ("signoff", "task")
 NOTE_REFS = {"type": "array", "maxItems": 10, "items": schema({"type": {"enum": list(NOTE_REF_TYPES)}, "id": IDENTITY}, ("type", "id"))}
-TASK_NOTE_REF_TYPES = (*NOTE_REF_TYPES, "material", "email")
 HANDOVER_NOTE = "Handoff: "
 FILING_TIME = timedelta(minutes=1)      # the notes of one filing are written in the seconds after it
-EMAIL_PROVIDER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
-EMAIL_COMPONENT = re.compile(r"(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})+")
+_COMPONENT = r"((?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})+)"
+EMAIL = re.compile(rf"([a-z][a-z0-9_-]{{0,63}}):{_COMPONENT}:{_COMPONENT}")
 
 
 def email_reference(identity: str) -> tuple[str, str, str] | None:
-    """A lowercase provider ID and two decoded, nonempty account/message components.
-
-    This validates reference syntax only. Provider availability and permission to read
-    a conversation belong to the selected connector, not the Task note.
-    """
-    if not isinstance(identity, str):
-        return None
-    parts = identity.split(":")
-    if len(parts) != 3 or not EMAIL_PROVIDER.fullmatch(parts[0]) or not all(EMAIL_COMPONENT.fullmatch(part) for part in parts[1:]):
-        return None
+    """``(provider, account, message)`` of ``<provider>:<account>:<message>``, percent-decoded. Syntax only: no mail is read."""
+    match = EMAIL.fullmatch(identity) if isinstance(identity, str) else None
     try:
-        return parts[0], unquote(parts[1], errors="strict"), unquote(parts[2], errors="strict")
+        return match and (match[1], unquote(match[2], errors="strict"), unquote(match[3], errors="strict"))
     except UnicodeDecodeError:
         return None
 
 
 class HostAssignees:
-    """The owner-only target (Learning Applier) retained from v1, plus the engine's peer-protection hook.
-
-    The engine's assignees port still names ``protect``; no peer roles remain to protect from each other, so it refuses nothing.
-    """
-
     def protect(self, ctx, identity, uow):
         return None
 
@@ -65,42 +44,31 @@ class HostAssignees:
         return owner_directed_target(ctx, identity, uow)
 
     def worker_excluded(self, ctx, identity, uow):
-        profile = uow.repository("agent_profiles", project_id=None).get(identity)
-        return bool(profile and (profile.get("profile_json") or {}).get("role", {}).get("id") == LEARNING_APPLIER_ROLE)
+        agent = uow.repository("agent_profiles", project_id=None).get(identity) or {}
+        return (agent.get("profile_json") or {}).get("role", {}).get("id") == LEARNING_APPLIER_ROLE
 
 
 class HostNoteReferences:
-    """``email`` notes and the derived references the selected extensions resolve on read; every other
-    reference is a neutral item."""
+    """``email`` references and what ``derivations`` (the selected extensions') resolve; the engine reads every other type."""
 
-    types = TASK_NOTE_REF_TYPES
+    types = (*NOTE_REF_TYPES, "material", "email")
     host_types = ("email",)
 
     def __init__(self, application, derivations=()):
-        self.application = application
-        self.derivations = tuple(derivations)
+        self.application, self.derivations = application, tuple(derivations)
 
     def resolve(self, ctx, item, uow, builder=None):
-        # Format only: no mail is read or checked here, and no mail access is granted. A new note must carry a well-formed
-        # identity; a stored malformed one reads as unavailable instead of failing the whole Task read.
-        if email_reference(item["id"]) is None:
-            if builder is not None:
-                raise DomainError("validation_error", "An email reference is <provider>:<account id>:<message id>, with a lowercase provider ID and percent-escaped account/message components")
+        if email_reference(item["id"]) is not None:
+            return {"label": "Email conversation", "state": None}
+        if builder is None:  # a stored malformed reference reads as unavailable and never fails the whole Task read
             raise DomainError("not_found", "Email reference is not readable")
-        return {"label": "Email conversation", "state": None}
+        raise DomainError("validation_error", "An email reference is <provider>:<account id>:<message id>, with a lowercase provider ID and percent-escaped account/message components")
 
     def derived(self, ctx, uow, message: Mapping):
-        """A message's derived reference (an extension's, such as a handoff's email link), resolved on read."""
-        for derive in self.derivations:
-            value = derive(ctx, uow, message)
-            if value is not None:
-                return value
-        return None
+        return next((value for value in (derive(ctx, uow, message) for derive in self.derivations) if value is not None), None)
 
 
 class HostBoards:
-    """The port that lists a Task on the Todo of each Worker it names. No agent keeps a Worker board now, so it changes nothing."""
-
     def __init__(self, application):
         self.application = application
 
@@ -108,90 +76,75 @@ class HostBoards:
         return None
 
 
-# The states in which an agent has stopped working on a Task: finished, given up, or parked.
+# The states in which an agent has stopped working on a Task.
 STOPPED = ("done", "cancelled", "blocked", "waiting")
 
 
 def held_work(uow, task, change, actor_id):
-    """The agents a write to a Task's state or workers must reach because of who holds the work.
-
-    A newly recorded worker is told the Task is theirs (this is the whole notification of a delegation). The coordinator
-    answers for all open work, so it is told when another agent stops working on a work Task: closes it, blocks it or
-    parks it. Starting work, comments and detail edits tell the coordinator nothing here."""
+    """Who a write to a Task's state or workers must reach: each new worker, and the coordinator when another agent stops
+    working on a plain Task."""
     required = set(change["new_workers"])
-    if change["from"] is None or change["from"] == change["to"] or change["to"] not in STOPPED:
+    if change["from"] in (None, change["to"]) or change["to"] not in STOPPED:
         return required
     coordinator = configured_ordubashy(uow)
     actor = uow.repository("principals").get(actor_id) if actor_id else None
-    if coordinator is None or actor_id == coordinator or not actor or actor["kind"] != "agent":
-        return required
-    fields = task.get("fields_json") or {}
-    fields = json.loads(fields) if isinstance(fields, str) else fields
-    if (fields.get("$task") or {}).get("task_type", "task") == "task":
-        required.add(coordinator)
+    if coordinator not in (None, actor_id) and actor and actor["kind"] == "agent":
+        fields = task.get("fields_json") or {}
+        if isinstance(fields, str):
+            fields = json.loads(fields)
+        if (fields.get("$task") or {}).get("task_type", "task") == "task":
+            required.add(coordinator)
     return required
 
 
-class HostRouting:
-    """The v1 routes that are mandatory (the Focus coordinator and the Ordubashy followers of owner work) or discretionary
-    (subscribers, with related work, of a group Task this Task is directly related to), the coordinator's oversight of
-    delegated work, and the routes of held work."""
+def _names_task(column):
+    return " AND ".join(f"json_extract({column},'$.{field}'){test}" for field, test in
+                        (("type", "='task'"), ("id", "=:id"), ("project_id", " IS :project")))
 
+
+FOCUSED = (f"SELECT 1 FROM focus_cards f WHERE ({_names_task('source_json')}) OR ({_names_task('context_json')}) "
+           f"OR EXISTS (SELECT 1 FROM json_each(f.references_json) r WHERE {_names_task('r.value')}) LIMIT 1")
+
+
+class HostRouting:
     @staticmethod
     def mandatory(uow, project_id, task, actor_id):
-        """The mandatory v1 routes of a Task: the Focus coordinator of an owner's change to a focused Task and the
-        Ordubashy followers of owner work."""
-        from qorqut.agents.attention import task_recipients
-
-        required = set(task_recipients(uow, project_id, task, actor_id))
-        installation = uow.repository("installation").get("service")
-        if installation and installation["management_coordinator_id"] and actor_id == installation["owner_principal_id"]:
-            focused = uow.connection.execute(
-                """SELECT 1 FROM focus_cards f
-                WHERE (json_extract(source_json,'$.type')='task' AND json_extract(source_json,'$.id')=? AND json_extract(source_json,'$.project_id') IS ?)
-                OR (json_extract(context_json,'$.type')='task' AND json_extract(context_json,'$.id')=? AND json_extract(context_json,'$.project_id') IS ?)
-                OR EXISTS (SELECT 1 FROM json_each(f.references_json) r WHERE json_extract(r.value,'$.type')='task'
-                    AND json_extract(r.value,'$.id')=? AND json_extract(r.value,'$.project_id') IS ?) LIMIT 1""",
-                (task["id"], project_id) * 3).fetchone()
-            if focused:
-                required.add(installation["management_coordinator_id"])
-        owners = ordubashies(uow)
-        if owners and owner_task_rows(uow, project=project_id, identity=task["id"]).fetchone():
-            required |= owners
+        """The attention recipients, the Focus coordinator of an owner's change to a focused Task and the followers of owner work."""
+        required = set(attention.task_recipients(uow, project_id, task, actor_id))
+        service = uow.repository("installation").get("service")
+        coordinator = service and service["management_coordinator_id"]
+        if coordinator and actor_id == service["owner_principal_id"] and uow.connection.execute(
+                FOCUSED, {"id": task["id"], "project": project_id}).fetchone():
+            required.add(coordinator)
+        followers = ordubashies(uow)
+        if followers and owner_task_rows(uow, project=project_id, identity=task["id"]).fetchone():
+            required |= followers
         return required
 
     def routes(self, uow, project_id, task, actor_id, change=None):
+        """``(mandatory, discretionary)`` recipients."""
         required = self.mandatory(uow, project_id, task, actor_id)
         if change is not None:
             required |= held_work(uow, task, change, actor_id)
         return required, related_subscribers(uow, project_id, "task", task["id"])
 
     def snooze_routes(self, uow, project_id, task, human_ids):
-        """The agents told when a snooze expires on behalf of the Task's responsible humans (its human assignees, or its
-        human creator when it has no assignee). Human responsibility has no inbox row, so the mandatory routes answer for
-        it: when the installation owner is one of them, the Focus coordinator of a focused Task and the Ordubashy owner-work
-        recipients (which do not depend on an assigned-to-owner edge, so an owner-created unassigned Task reaches them).
-        Other humans keep whichever mandatory route applies to them. Optional related-work/follower routes are not responsibility."""
-        installation = uow.repository("installation").get("service")
-        owner = installation["owner_principal_id"] if installation else None
-        owner_responsible = owner is not None and owner in set(human_ids)
-        required = self.mandatory(uow, project_id, task, owner if owner_responsible else None)
-        if owner_responsible:
-            required |= ordubashies(uow)
-        return sorted(required)
+        """Who is told that a snooze expired for these responsible humans, who have no inbox of their own."""
+        service = uow.repository("installation").get("service")
+        owner = service["owner_principal_id"] if service else None
+        if owner is None or owner not in set(human_ids):
+            return sorted(self.mandatory(uow, project_id, task, None))
+        return sorted(self.mandatory(uow, project_id, task, owner) | ordubashies(uow))
 
 
 class HostProof:
-    """The proof check (``clause_rules.check_evidence``), which reads through the Signoff service."""
-
     def __init__(self, application):
         self.application = application
 
     def lacking(self, ctx, kind, identity, uow, *, task_id, not_before):
-        # Imported at the call: the clause rules read through the domains this package is composed into.
+        # Imported here: the clause rules read through the composed domains, and at import time they would load pydantic.
         from qorqut.domains.clause_rules import check_evidence
         from qorqut.intake_contracts import Evidence
-        from qorqut_operations.signoffs.task_links import linked_task
         service = getattr(self.application, "signoffs", None)
         if service is None:
             raise DomainError("operation_unavailable", "This installation has no proof check, so evidence cannot be recorded")
@@ -216,10 +169,5 @@ class HostHandovers:
 
 
 def task_ports(application, derivations=()) -> TaskPorts:
-    return TaskPorts(assignees=HostAssignees(),
-                     references=HostNoteReferences(application, derivations), routing=HostRouting(),
+    return TaskPorts(assignees=HostAssignees(), references=HostNoteReferences(application, derivations), routing=HostRouting(),
                      boards=HostBoards(application), proof=HostProof(application), handovers=HostHandovers())
-
-
-__all__ = ["HostAssignees", "HostBoards", "HostHandovers", "HostNoteReferences", "HostProof", "HostRouting", "NOTE_REFS",
-           "NOTE_REF_TYPES", "email_reference", "task_ports"]

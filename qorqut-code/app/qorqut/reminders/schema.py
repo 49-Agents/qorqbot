@@ -1,22 +1,7 @@
-"""Durable shared reminders: one payload row per reminder and one history row per due occurrence.
-
-``reminders`` is the payload of a ``message`` schedule (same id as its ``schedules`` row): recipient, text, link, urgency, the
-current due occurrence. When it fires and whether it is active live in ``schedules`` (the engine is the only scheduler).
-``reminder_occurrences`` is the immutable history of each due moment with the one durable delivery receipt it earned.
-``creator_id`` is the immutable origin; ``authority_principal_id`` is the principal that last authorized the schedule or
-recipient and is the one delivery rechecks."""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
-OWNER = 'host-reminders'
-TABLE_SPECS = {
-    'reminders': TableSpec(('id',), 'project_id', revision_column=None),
-    'reminder_occurrences': TableSpec(('id',), 'project_id', revision_column=None),
-}
-IMMUTABLE = {
-    'reminders': frozenset({'id', 'project_id', 'creator_id', 'created_at'}),
-    'reminder_occurrences': frozenset({'id', 'reminder_id', 'project_id', 'recipient_id', 'generation', 'due_at', 'created_at'}),
-}
+# ``reminders`` shares its id with its ``schedules`` row, which owns when it fires and whether it is active.
 SCHEMA = (
     """CREATE TABLE reminders (
         id TEXT PRIMARY KEY,
@@ -65,4 +50,10 @@ SCHEMA = (
 
 
 def storage_contribution():
-    return StorageContribution(OWNER, TABLE_SPECS, IMMUTABLE, SCHEMA)
+    return StorageContribution(
+        "host-reminders",
+        {table: TableSpec(("id",), "project_id", revision_column=None) for table in ("reminders", "reminder_occurrences")},
+        {"reminders": frozenset({"id", "project_id", "creator_id", "created_at"}),
+         "reminder_occurrences": frozenset({"id", "reminder_id", "project_id", "recipient_id", "generation", "due_at",
+                                            "created_at"})},
+        SCHEMA)

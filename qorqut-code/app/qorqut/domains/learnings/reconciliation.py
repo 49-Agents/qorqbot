@@ -1,9 +1,8 @@
-"""Apply bounded model-proposed relationships without rewriting owner decisions."""
 from copy import deepcopy
 from datetime import datetime, timezone
 
 
-PROMPT = '''
+PROMPT = """
 RECONCILIATION EXTENSION (overrides the comparison restrictions above):
 Compare fresh items with EACH OTHER as well as existing items. Also compare
 unreviewed open existing items with each other to clear older pending findings.
@@ -59,121 +58,133 @@ contradicts now accepts a fresh OR existing id in its 'existing' field. Report
 fresh-versus-fresh disagreements too. Do not also merge/resolve a conflict pair.
 Existing owner-reviewed items must remain unchanged; resolutions against them
 are proposed updates for review. Do not rewrite candidate text in this response.
-'''
+"""
+STATEMENTS = ("fact", "decision", "rule")
 
 
-def event_time(item):
-    evidence = item.get('evidence') or {}
-    stamp = evidence.get('source_at') or (evidence.get('source') or {}).get('at')
+def _event_time(item):
+    evidence = item.get("evidence") or {}
+    stamp = evidence.get("source_at") or (evidence.get("source") or {}).get("at")
     try:
-        value = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         return value.astimezone(timezone.utc) if value.tzinfo else None
     except (AttributeError, TypeError, ValueError):
         return None
 
 
+def _elapsed(old, new):
+    """Seconds from ``old`` to ``new``; 0 when a time is unknown or ``new`` is not later."""
+    before, after = _event_time(old), _event_time(new)
+    return max(0, (after - before).total_seconds()) if before and after else 0
+
+
+def _same(key, old, new):
+    return old.get(key) == new.get(key)
+
+
+def _untouched(item):
+    return not item.get("reviewed") and item.get("state", "open") == "open"
+
+
 def supersession_supported(old, new, assessment, kind):
-    """Structural evidence gates; semantic judgments still come from the model."""
-    before, after = event_time(old), event_time(new)
-    if not (before and after and before < after and old.get('bucket') == new.get('bucket')
-            and old.get('scope') == new.get('scope') and new.get('said_by') in {'owner', 'owner_selected'}):
+    """The structural evidence a proposed supersession needs; whether the texts mean it stays the model's judgement."""
+    if not (_elapsed(old, new) and _same("bucket", old, new) and _same("scope", old, new)
+            and new.get("said_by") in ("owner", "owner_selected")) or old.get("contradicts") or new.get("contradicts"):
         return False
-    if old.get('contradicts') or new.get('contradicts'):
-        return False
-    if old.get('scope') in {'agent', 'agent_kind'}:
-        key = 'agent' if old['scope'] == 'agent' else 'agent_kind'
-        identity = old.get('observed', {}).get(key)
-        if not identity or identity != new.get('observed', {}).get(key):
+    if (scope := old.get("scope")) in ("agent", "agent_kind"):
+        observed = old.get("observed", {}).get(scope)
+        if not observed or observed != new.get("observed", {}).get(scope):
             return False
-    if any(assessment.get(field) is not True for field in ('same_subject', 'complete', 'explicit')):
+    if (any(assessment.get(field) is not True for field in ("same_subject", "complete", "explicit"))
+            or assessment.get("replacement_state") != "resolved"):
         return False
-    if assessment.get('replacement_state') != 'resolved':
-        return False
-    for item, field in ((old, 'earlier_quote'), (new, 'later_quote')):
-        quote = assessment.get(field)
-        evidence = item.get('evidence', {}).get('owner_quote')
-        if not isinstance(quote, str) or not quote.strip() or not isinstance(evidence, str) or quote not in evidence:
+    for item, field in ((old, "earlier_quote"), (new, "later_quote")):
+        quote, evidence = assessment.get(field), item.get("evidence", {}).get("owner_quote")
+        if not (isinstance(quote, str) and quote.strip() and isinstance(evidence, str) and quote in evidence):
             return False
-    if kind == 'answered':
-        return (old.get('tag') in {'question', 'fact'} and assessment.get('earlier_uncertain') is True
-                and new.get('tag') in {'fact', 'decision'} and old.get('bucket') == 'context')
-    return kind == 'updated' and old.get('tag') in {'fact', 'decision', 'rule'} and new.get('tag') in {'fact', 'decision', 'rule'}
+    was, now = old.get("tag"), new.get("tag")
+    if kind == "answered":
+        return (was in ("question", "fact") and assessment.get("earlier_uncertain") is True
+                and now in ("fact", "decision") and old.get("bucket") == "context")
+    return kind == "updated" and was in STATEMENTS and now in STATEMENTS
+
+
+def _plausible(kind, old, new, proposal, supersession_mode):
+    was, now = old.get("tag"), new.get("tag")
+    if kind == "duplicate":
+        return was == now and (_same("bucket", old, new) or was == "idea")
+    if not _elapsed(old, new) or new.get("said_by") not in ("owner", "owner_selected", "human") or not _same("bucket", old, new):
+        return False
+    if kind == "updated":
+        return was in STATEMENTS and now in STATEMENTS
+    uncertain = supersession_mode and was == "fact" and proposal.get("earlier_uncertain") is True
+    return (was == "question" or uncertain) and now in ("fact", "decision") and old.get("bucket") == "context"
 
 
 def apply_resolutions(items, existing, proposals, aliases, conflicts, run_id, stats, *, supersession_mode=None):
-    """Only same-day explicit resolutions auto-collapse; preserve full prior items."""
-    fresh = {i['id']:i for i in items}
-    known = {i['id']:deepcopy(i) for i in existing}
+    """-> (items still standing, evidence lines). Mutates ``items`` and ``stats``; ``existing`` is only copied.
+
+    Duplicates and same-day replacements apply by themselves, everything else becomes a proposal for the owner."""
+    known = {item["id"]: deepcopy(item) for item in existing}
+    fresh = {item["id"]: item for item in items}
+    everything = {**known, **fresh}
+
     def canonical(identity):
-        if not isinstance(identity,str): return None
-        seen=set()
-        while identity in aliases and identity not in seen:
-            seen.add(identity); identity=aliases[identity]
-        return identity
-    proposed = []
-    for p in proposals if isinstance(proposals, list) else []:
-        if not isinstance(p, dict):
-            stats['ignored'] += 1; continue
-        earlier, later = canonical(p.get('earlier')), canonical(p.get('later'))
-        old, new = fresh.get(earlier, known.get(earlier)), fresh.get(later, known.get(later))
-        kind, reason = p.get('kind'), p.get('reason')
-        if (not old or not new or earlier == later or kind not in {'answered','updated','duplicate'}
-                or not isinstance(reason,str) or not reason.strip() or len(reason)>2000
-                or old.get('scope') != new.get('scope') or frozenset((earlier,later)) in conflicts):
-            stats['ignored'] += 1; continue
-        if kind == 'duplicate':
-            valid = old.get('tag') == new.get('tag') and (old.get('bucket') == new.get('bucket') or old.get('tag')=='idea')
-        else:
-            before, after = event_time(old), event_time(new)
-            valid = bool(before and after and before < after and new.get('said_by') in {'owner','owner_selected','human'})
-            if kind == 'answered':
-                valid = valid and (old.get('tag')=='question' or
-                    (supersession_mode and old.get('tag')=='fact' and p.get('earlier_uncertain') is True)) and new.get('tag') in {'fact','decision'} and old.get('bucket')==new.get('bucket')=='context'
-            else:
-                valid = valid and old.get('tag') in {'fact','decision','rule'} and new.get('tag') in {'fact','decision','rule'} and old.get('bucket')==new.get('bucket')
-        if not valid:
-            stats['ignored'] += 1; continue
-        proposed.append((earlier,later,kind,reason,p))
-    # Ambiguous fan-out, cycles and chains do not remove anything.
-    proposed=list({(p[0],p[1],p[2]):p for p in proposed}.values())
-    old_ids=[p[0] for p in proposed]
-    later_ids={p[1] for p in proposed}
-    gone=set(); evidence=[]
-    for earlier,later,kind,reason,assessment in proposed[:100]:
-        if old_ids.count(earlier)!=1 or later in old_ids or earlier in later_ids:
-            stats['ignored'] += 1; continue
-        old,new=fresh.get(earlier,known.get(earlier)),fresh.get(later,known.get(later))
-        before,after=event_time(old),event_time(new)
-        same_day=bool(before and after and 0 < (after-before).total_seconds() <= 86400)
-        protected=bool(old.get('reviewed') or old.get('state','open')!='open' or old.get('reconciliation_reviewed'))
-        automatic=not protected and (kind=='duplicate' or same_day)
-        supersession = bool(supersession_mode and earlier in known and kind in {'answered', 'updated'})
-        if supersession:
-            if new.get('reviewed') or new.get('state', 'open') != 'open':
-                stats['ignored'] += 1
+        seen = set()
+        while isinstance(identity, str) and identity in aliases and identity not in seen:
+            seen.add(identity)
+            identity = aliases[identity]
+        return identity if isinstance(identity, str) else None
+
+    proposed = {}
+    for proposal in proposals:
+        if isinstance(proposal, dict):
+            earlier, later = canonical(proposal.get("earlier")), canonical(proposal.get("later"))
+            old, new = everything.get(earlier), everything.get(later)
+            kind, reason = proposal.get("kind"), proposal.get("reason")
+            if (old and new and earlier != later and kind in ("answered", "updated", "duplicate")
+                    and isinstance(reason, str) and reason.strip() and len(reason) <= 2000 and _same("scope", old, new)
+                    and frozenset((earlier, later)) not in conflicts
+                    and _plausible(kind, old, new, proposal, supersession_mode)):
+                proposed[earlier, later, kind] = reason, proposal
                 continue
-            eligible = not protected and supersession_supported(old, new, assessment, kind)
-            automatic = supersession_mode == 'apply' and eligible
-        # Conflicting items must remain accessible for comparison.
-        automatic=automatic and not any(earlier in pair for pair in conflicts)
-        relation={'kind':kind,'reason':reason,'earlier':deepcopy(old),'automatic':automatic}
+        stats["ignored"] += 1
+
+    earlier_ids, later_ids = [key[0] for key in proposed], {key[1] for key in proposed}
+    gone, lines = set(), []
+    for (earlier, later, kind), (reason, assessment) in list(proposed.items())[:100]:
+        old, new = everything[earlier], everything[later]
+        supersession = bool(supersession_mode and earlier in known and kind != "duplicate")
+        # Fan-out, chains and cycles are ambiguous, and a reviewed item never replaces another.
+        if (earlier_ids.count(earlier) != 1 or later in earlier_ids or earlier in later_ids
+                or supersession and not _untouched(new)):
+            stats["ignored"] += 1
+            continue
+        automatic = _untouched(old) and not old.get("reconciliation_reviewed")
+        if supersession:
+            eligible = automatic and supersession_supported(old, new, assessment, kind)
+            automatic = supersession_mode == "apply" and eligible
+        else:
+            automatic = automatic and (kind == "duplicate" or 0 < _elapsed(old, new) <= 86400)
+        automatic = automatic and not any(earlier in pair for pair in conflicts)
+        relation = {"kind": kind, "reason": reason, "earlier": deepcopy(old), "automatic": automatic}
         if supersession:
             relation.update(supersession=True, eligible=eligible, assessment=deepcopy(assessment))
-            if any(r.get('supersession') and r.get('kind') == kind and r.get('automatic') == automatic
-                   and r.get('earlier', {}).get('id') == earlier
-                   and r.get('earlier', {}).get('revision') == old.get('revision')
-                   for r in new.get('reconciliations', [])):
+            if any(made.get("supersession") and made.get("kind") == kind and made.get("automatic") == automatic
+                   and made.get("earlier", {}).get("id") == earlier
+                   and _same("revision", made.get("earlier", {}), old) for made in new.get("reconciliations", [])):
                 continue
-        new.setdefault('reconciliations',[]).append(relation)
+        new.setdefault("reconciliations", []).append(relation)
         if later in known:
-            evidence.append({'kind':'related','of':later,'revision':new.get('revision'),'reconciliations':[relation]})
-        stats['resolved' if automatic else 'proposed_updates']=stats.get('resolved' if automatic else 'proposed_updates',0)+1
+            lines.append({"kind": "related", "of": later, "revision": new.get("revision"), "reconciliations": [relation]})
+        counted = "resolved" if automatic else "proposed_updates"
+        stats[counted] = stats.get(counted, 0) + 1
         if automatic:
             if supersession:
-                stats['superseded'] = stats.get('superseded', 0) + 1
+                stats["superseded"] = stats.get("superseded", 0) + 1
             if earlier in fresh:
                 gone.add(earlier)
             else:
-                evidence.append({'kind':'superseded' if supersession else 'reconciled','of':earlier,'into':later,'run':run_id,
-                                 'revision':old.get('revision')})
-    return [i for i in items if i['id'] not in gone],evidence
+                lines.append({"kind": "superseded" if supersession else "reconciled", "of": earlier, "into": later,
+                              "run": run_id, "revision": old.get("revision")})
+    return [item for item in items if item["id"] not in gone], lines

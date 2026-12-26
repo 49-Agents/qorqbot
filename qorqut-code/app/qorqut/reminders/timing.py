@@ -1,8 +1,3 @@
-"""Reminder time handling: one UTC stamp format, and the Routines calendar reused for every recurrence.
-
-Nothing here is a second calendar. Parsing, time zones, slot search and the latest-slot rule come from
-``qorqut_operations.background`` (``parse_cron``/``zone``/``next_slot``); this module only
-skips repeated daylight-saving wall times when looking *forward*, exactly as ``prev_non_fold_slot`` does looking back."""
 from datetime import datetime, timezone
 import functools
 
@@ -13,56 +8,52 @@ UTC = timezone.utc
 
 
 def stamp(value):
-    """The one stored timestamp form. Fixed width with microseconds, so text order is time order."""
+    """The stored form: fixed-width UTC with microseconds, so text order is time order."""
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def parse_at(value, label="Reminder time"):
-    """An ISO timestamp that carries its own offset, as an aware UTC datetime."""
-    try:
-        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if when.tzinfo is None or when.utcoffset() is None:
-            raise ValueError()
-        return when.astimezone(UTC)
-    except (ValueError, OverflowError, AttributeError):
-        raise DomainError("validation_error", f"{label} must include a timezone offset") from None
 
 
 def parse_stamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def floor_minute(value):
-    return value.astimezone(UTC).replace(second=0, microsecond=0)
+def parse_at(value, label="Reminder time"):
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if when.utcoffset() is not None:
+            return when.astimezone(UTC)
+    except (ValueError, OverflowError, AttributeError):
+        pass
+    raise DomainError("validation_error", f"{label} must include a timezone offset")
+
+
+def _invalid(error):
+    return DomainError("validation_error", f"Invalid recurrence: {error}")
 
 
 def normalize_recurrence(recurrence):
-    """Validate one ``{schedule, timezone}`` pair through the Routines parser and return its canonical form."""
     try:
         schedule = " ".join(recurrence["schedule"].split())
         name = recurrence["timezone"]
         parse_cron(schedule)
         zone(name)
     except (RoutineError, KeyError, TypeError, AttributeError) as error:
-        raise DomainError("validation_error", f"Invalid recurrence: {error}") from None
+        raise _invalid(error) from None
     return schedule, name
 
 
+# The slot search walks minute by minute, so one answer per calendar and minute is kept.
 @functools.lru_cache(maxsize=128)
-def _first_slot_after(schedule, name, minute):
-    # Slot search walks minute by minute (cost grows with the gap to the next slot), so the answer for one
-    # (calendar, minute) is kept between a request's prepare and apply and across reconcile passes.
+def _slot_after(schedule, name, minute):
     tz = zone(name)
-    when = datetime.fromisoformat(minute.replace("Z", "+00:00"))
-    slot = next_slot(schedule, when, tz)
+    slot = next_slot(schedule, minute, tz)
     while slot.astimezone(tz).fold:
         slot = next_slot(schedule, slot, tz)
-    return stamp(slot)
+    return slot.astimezone(UTC)
 
 
 def first_slot_after(schedule, name, after):
-    """The first calendar slot strictly after ``after``, skipping a repeated (fold) wall time."""
+    """The first slot strictly after ``after``, skipping a repeated (DST fold) wall time."""
     try:
-        return parse_stamp(_first_slot_after(schedule, name, stamp(floor_minute(after))))
+        return _slot_after(schedule, name, after.astimezone(UTC).replace(second=0, microsecond=0))
     except RoutineError as error:
-        raise DomainError("validation_error", f"Invalid recurrence: {error}") from None
+        raise _invalid(error) from None

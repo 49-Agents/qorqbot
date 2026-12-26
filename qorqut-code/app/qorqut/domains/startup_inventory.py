@@ -1,19 +1,24 @@
-"""Paginated own work indexes, using canonical visibility without consuming inbox."""
-from bisect import bisect_left
-from dataclasses import replace
+import base64
 import json
+import re
+import secrets
+import threading
+import time
+from bisect import bisect_left
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import replace
 
 from qorqut.composition import public_ids as host_public_ids
 from qorqut.signoffs.execution import shown_state
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, canonical_hash
-from .inventory_cursors import inventory_cursors, is_handle
 
-
-UNAVAILABLE_SCOPES = frozenset({'forbidden', 'policy_denied', 'not_found', 'scope_required', 'operation_unavailable', 'project_archived'})
-TASK_FIELDS = ('id', 'title', 'status', 'revision', 'due', 'snoozed_until', 'snoozed', 'project_name')
-SIGNOFF_FIELDS = ('id', 'title', 'state', 'decision_state', 'execution_state', 'status_revision',
-                  'proposal_revision', 'updated_sequence', 'updated_at', 'actionable', 'superseded_by_id')
-INBOX_FIELDS = ('id', 'project_id', 'source_type', 'source_id', 'source_revision', 'event_type', 'summary', 'actor_id', 'actor_name', 'created_at')
+UNAVAILABLE_SCOPES = {"forbidden", "policy_denied", "not_found", "scope_required", "operation_unavailable", "project_archived"}
+TASK_FIELDS = ("id", "title", "status", "revision", "due", "snoozed_until", "snoozed", "project_name")
+SIGNOFF_FIELDS = ("id", "title", "state", "decision_state", "execution_state", "status_revision", "proposal_revision",
+                  "updated_sequence", "updated_at", "actionable", "superseded_by_id")
+INBOX_FIELDS = ("id", "project_id", "source_type", "source_id", "source_revision", "event_type", "summary", "actor_id",
+                "actor_name", "created_at")
 INVENTORY_GUIDANCE = ('Own unfinished tasks include snoozed work; Signoffs include current requested outcomes, not a since-last-session claim. '
     'Inbox entries are pending change summaries, not full messages or approval evidence. Read sources before acting or acknowledging. '
     'Follow next_cursor with agent_context_get(inventory=true, inventory_after=...) before claiming the queues are loaded. '
@@ -27,25 +32,63 @@ CARD_LIST_HEADING = ('Your pending cards: {total}, oldest first. One line each: 
 NOT_ALL_READ = ' Not all could be read; see "unavailable" above.'
 
 
+class InventoryCursors:
+    """Short handles for inventory positions, held in this process only: they last 15 minutes from their issue, survive reuse,
+    and the least recently used go first beyond 4096."""
+
+    def __init__(self):
+        self._entries, self._lock = OrderedDict(), threading.Lock()  # handle -> (expiry, JSON of what it stands for)
+
+    @contextmanager
+    def _live(self):
+        with self._lock:
+            now = time.monotonic()
+            for handle in [handle for handle, (expires, _) in self._entries.items() if expires <= now]:
+                del self._entries[handle]
+            yield now
+            while len(self._entries) > 4096:
+                self._entries.popitem(last=False)
+
+    def issue(self, binding, positions, scopes):
+        state = json.dumps([binding, positions, scopes], sort_keys=True)
+        with self._live() as now:
+            handle = next((handle for handle, (_, held) in self._entries.items() if held == state), None)
+            if handle is None:
+                handle = "i" + secrets.token_urlsafe(12)[:15]
+                self._entries[handle] = now + 15 * 60, state
+            self._entries.move_to_end(handle)
+        return handle
+
+    def resolve(self, handle, binding):
+        with self._live():
+            if handle not in self._entries:
+                raise DomainError("inventory_cursor_expired", "Inventory continuation expired or is unavailable; restart with "
+                                                              "inventory=true and no inventory_after")
+            held, positions, scopes = json.loads(self._entries[handle][1])
+            if held != binding:
+                raise DomainError("validation_error", "Inventory cursor does not match this agent or scope")
+            self._entries.move_to_end(handle)
+        return positions, scopes
+
+
+inventory_cursors = InventoryCursors()
+
+
 def compact(row, fields):
     value = {key: row[key] for key in fields if key in row}
-    for key in ('title', 'summary'):
-        if key in value and len(value[key]) > 200:
-            value[key] = value[key][:200]
-            value[key + '_shortened'] = True
+    for key in ("title", "summary"):
+        if len(value.get(key, "")) > 200:
+            value |= {key: value[key][:200], f"{key}_shortened": True}
     return value
 
 
 def _task_item(row, project_id):
-    item = {**compact(row, TASK_FIELDS), 'project_id': project_id}
-    item['blocked'] = bool(row.get('unresolved_blockers'))
-    return item
+    return {**compact(row, TASK_FIELDS), "project_id": project_id, "blocked": bool(row.get("unresolved_blockers"))}
 
 
 def _signoff_item(row, project_id):
-    item = {**compact(row, SIGNOFF_FIELDS), 'state': shown_state(row), 'project_id': project_id}
-    item['attention'] = compact(row.get('attention', {}), ('urgent', 'blocking', 'notify'))
-    return item
+    return {**compact(row, SIGNOFF_FIELDS), "state": shown_state(row), "project_id": project_id,
+            "attention": compact(row.get("attention", {}), ("urgent", "blocking", "notify"))}
 
 
 def _quoted(text):
@@ -87,172 +130,132 @@ def _card_line(row, identity, project):
 
 class StartupInventory:
     def __init__(self, agent_context, ctx, identity, uow):
-        self.agent_context, self.app, self.uow = agent_context, agent_context.app, uow
-        self.identity = identity
-        if ctx.principal_kind == 'agent' and ctx.principal_id == identity:
-            # The authenticated caller is the inventory owner: refresh its own context (policy, scope, provenance)
-            # in this transaction instead of resolving the same agent's configuration again.
-            actor_ctx = ctx
-        else:
-            actor_ctx = agent_context.resolver.invocation_context(Principal(identity, 'agent'), project_id=ctx.project_id)
-        self.ctx = self.app.current_context(actor_ctx, uow)
-        self.scopes = [ctx.project_id]
-        if ctx.project_id is None:
-            self.scopes += sorted(self.ctx.allowed_project_ids)
-        self.legacy_binding = canonical_hash({'agent': identity, 'scopes': self.scopes})
+        self.agent_context, self.app, self.uow, self.identity = agent_context, agent_context.app, uow, identity
+        own = ctx.principal_kind == "agent" and ctx.principal_id == identity
+        self.ctx = self.app.current_context(ctx if own else agent_context.resolver.invocation_context(
+            Principal(identity, "agent"), project_id=ctx.project_id), uow)
+        self.scopes = [ctx.project_id, *(sorted(self.ctx.allowed_project_ids) if ctx.project_id is None else ())]
+        self.legacy_binding = canonical_hash({"agent": identity, "scopes": self.scopes})
+        self.binding = canonical_hash({"agent": identity})
 
     def read(self, ctx, name, args):
         descriptor = self.app.registry.get(name)
-        assert descriptor.effect_kind == 'read'
+        assert descriptor.effect_kind == "read"
         args = self.app.registry.bind_arguments(name, args)
         self.app.authorize(ctx, descriptor, (), self.uow, namespace=self.app.namespace(ctx, descriptor, args))
         return descriptor.read(ctx, args, InvocationOptions(), self.uow)
 
     def position(self, after):
-        """``(positions, scopes)``: a handle keeps the scope directory it started in, so the caller's current
-        selection or page size never makes the next page mismatch."""
+        """``(positions, scopes)`` to read from. A handle brings the scopes it was issued for, whatever the caller selects now;
+        the older base64 cursors hold for the current scopes only."""
         if after is None:
-            return {'tasks': [0, None], 'signoffs': [0, None], 'inbox': 0}, self.scopes
-        if is_handle(after):
+            return {"tasks": [0, None], "signoffs": [0, None], "inbox": 0}, self.scopes
+        if isinstance(after, str) and re.fullmatch(r"i[A-Za-z0-9_-]{15}", after):
             return inventory_cursors.resolve(after, self.binding)
-        try:
-            import base64
-            import json
-            value = json.loads(base64.b64decode(after + '=' * (-len(after) % 4), altchars=b'-_', validate=True))
-            assert value['binding'] == self.legacy_binding and set(value) == {'binding', 'positions'}
-            positions = value['positions']
-            assert set(positions) == {'tasks', 'signoffs', 'inbox'}
-            for kind in ('tasks', 'signoffs'):
-                item = positions[kind]
-                assert isinstance(item, list) and len(item) == 2
-                assert type(item[0]) is int and 0 <= item[0] <= len(self.scopes)
-                assert item[1] is None or isinstance(item[1], str)
-            assert positions['inbox'] is None or type(positions['inbox']) is int and positions['inbox'] >= 0
-            return positions, self.scopes
-        except (ValueError, TypeError, KeyError, AssertionError):
-            raise DomainError('validation_error', 'Inventory cursor does not match this agent and current scope') from None
 
-    def _scoped_ctx(self, project):
-        # A handle's own directory is walked even when the caller selected a project: Global is stated
-        # explicitly because selecting "no project" would keep the caller's current selection.
-        scoped = (self.ctx.select_project(project) if project is not None
-                  else replace(self.ctx, project_id=None, review_project_id=None))
-        return self.app.current_context(scoped, self.uow)
+        def place(value):
+            index, cursor = value if isinstance(value, list) and len(value) == 2 else (None, None)
+            return type(index) is int and 0 <= index <= len(self.scopes) and (cursor is None or isinstance(cursor, str))
 
-    def _read_inbox(self, after, limit, unavailable):
-        if after is None:
-            return [], None
         try:
-            # Pure visibility read: no session claim, watcher lease or acknowledgement.
-            self.agent_context.authorize(self.ctx, 'inbox_list', self.uow)
-            inbox = self.app.inbox
-            data = inbox.pending(inbox.context(self.ctx, self.uow), self.uow, after=after, limit=limit)
-            return [compact(row, INBOX_FIELDS) for row in data['items']], data['next_cursor']
+            value = json.loads(base64.b64decode(after + "=" * (-len(after) % 4), altchars=b"-_", validate=True))
+            positions = value["positions"]
+            inbox = positions["inbox"]
+            valid = (value == {"binding": self.legacy_binding, "positions": positions} and len(positions) == 3
+                     and place(positions["tasks"]) and place(positions["signoffs"])
+                     and (inbox is None or type(inbox) is int and inbox >= 0))
+        except (ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            raise DomainError("validation_error", "Inventory cursor does not match this agent and current scope")
+        return positions, self.scopes
+
+    @contextmanager
+    def _reporting(self, unavailable, codes=UNAVAILABLE_SCOPES, **queue):
+        """Turns a refusal with one of ``codes`` into an entry of ``unavailable``."""
+        try:
+            yield
         except DomainError as error:
-            if error.code not in {'forbidden', 'policy_denied', 'operation_unavailable'}:
+            if error.code not in codes:
                 raise
-            unavailable.append({'queue': 'inbox', 'reason': error.code})
-            return [], None
+            unavailable.append({**queue, "reason": error.code})
 
-    def _finish_page(self, tasks, signoffs, inbox, unavailable, positions):
-        complete = all(positions[k][0] == len(self.scopes) for k in ('tasks', 'signoffs')) and positions['inbox'] is None
-        return {
-            'agent_id': self.identity, 'tasks': tasks, 'signoffs': signoffs, 'inbox': inbox,
-            'unavailable': unavailable, 'read_only': True, 'complete': complete,
-            'next_cursor': None if complete else inventory_cursors.issue(self.binding, positions, self.scopes),
-            'guidance': INVENTORY_GUIDANCE,
-        }
+    def _scoped(self, project):
+        """The agent's context in one scope; ``project`` None is Global."""
+        # Global is selected explicitly: selecting no project would keep the caller's current selection.
+        return self.app.current_context(replace(self.ctx, project_id=None, review_project_id=None) if project is None
+                                        else self.ctx.select_project(project), self.uow)
+
+    def _list(self, kind, project, limit, cursor=None, **filters):
+        """``(rows, next cursor)`` of the agent's own open tasks or its signoffs in one scope; ``project`` None is Global."""
+        ctx = self._scoped(project)
+        args = {"limit": limit, **({"scope": "global"} if project is None else {}), **({} if cursor is None else {"cursor": cursor}),
+                **({"assignee_id": self.identity, "include_closed": False, "snooze_filter": "all"} if kind == "tasks"
+                   else {"proposer_principal_id": self.identity}), **filters}
+        data = self.read(ctx, f"{kind}_list", args)
+        return data["tasks" if kind == "tasks" else "items"], data.get("next_cursor")
+
+    def _finish(self, tasks, signoffs, positions, limit, unavailable):
+        """The page once the inbox is read from ``positions['inbox']``; reading it claims and acknowledges nothing."""
+        items, after = [], positions["inbox"]
+        positions["inbox"] = None
+        if after is not None:
+            with self._reporting(unavailable, {"forbidden", "policy_denied", "operation_unavailable"}, queue="inbox"):
+                self.agent_context.authorize(self.ctx, "inbox_list", self.uow)
+                inbox = self.app.inbox
+                data = inbox.pending(inbox.context(self.ctx, self.uow), self.uow, after=after, limit=limit)
+                items, positions["inbox"] = [compact(row, INBOX_FIELDS) for row in data["items"]], data["next_cursor"]
+        complete = positions["inbox"] is None and all(positions[kind][0] == len(self.scopes) for kind in ("tasks", "signoffs"))
+        return {"agent_id": self.identity, "tasks": tasks, "signoffs": signoffs, "inbox": items, "unavailable": unavailable,
+                "read_only": True, "complete": complete,
+                "next_cursor": None if complete else inventory_cursors.issue(self.binding, positions, self.scopes),
+                "guidance": INVENTORY_GUIDANCE}
 
     def page(self, after=None, *, limit=25):
-        self.limit = limit
-        self.binding = canonical_hash({'agent': self.identity})
         positions, self.scopes = self.position(after)
-        result = {'tasks': [], 'signoffs': []}
-        unavailable = []
-        for kind in ('tasks', 'signoffs'):
+        found, unavailable = {"tasks": [], "signoffs": []}, []
+        for kind, items in found.items():
             index, cursor = positions[kind]
-            exclude = set(positions.get(kind + '_exclude') or ())
-            while index < len(self.scopes) and len(result[kind]) < limit:
-                project = self.scopes[index]
-                try:
-                    ctx = self._scoped_ctx(project)
-                    args = {'limit': limit - len(result[kind])}
-                    if project is None:
-                        args['scope'] = 'global'
-                    if cursor is not None:
-                        args['cursor'] = cursor
-                    if kind == 'tasks':
-                        args.update(assignee_id=self.identity, include_closed=False, snooze_filter='all')
-                    else:
-                        args['proposer_principal_id'] = self.identity
-                    data = self.read(ctx, kind + '_list', args)
-                    rows = data['tasks' if kind == 'tasks' else 'items']
-                    # Global Signoff reads can include accessible project reviews;
-                    # only consume Global rows here; project pages follow separately.
-                    rows = [row for row in rows if (kind != 'signoffs' or row.get('review_project_id') == project)
-                            and row['id'] not in exclude]
-                    for row in rows:
-                        result[kind].append(_signoff_item(row, project) if kind == 'signoffs' else _task_item(row, project))
-                    cursor = data.get('next_cursor')
-                    if cursor is not None:
-                        continue
-                except DomainError as error:
-                    if error.code not in UNAVAILABLE_SCOPES:
-                        raise
-                    unavailable.append({'queue': kind, 'project_id': project, 'reason': error.code})
-                index, cursor = index + 1, None
+            exclude = set(positions.get(f"{kind}_exclude") or ())
+            while index < len(self.scopes) and len(items) < limit:
+                project, following = self.scopes[index], None
+                with self._reporting(unavailable, queue=kind, project_id=project):
+                    rows, following = self._list(kind, project, limit - len(items), cursor)
+                    if kind == "tasks":
+                        items += [_task_item(row, project) for row in rows if row["id"] not in exclude]
+                    else:  # A Global read also lists project reviews; those come with their own project.
+                        items += [_signoff_item(row, project) for row in rows
+                                  if row["id"] not in exclude and row.get("review_project_id") == project]
+                index, cursor = index + (following is None), following
             positions[kind] = [index, cursor]
             if index == len(self.scopes):
-                positions.pop(kind + '_exclude', None)
-        inbox, positions['inbox'] = self._read_inbox(positions['inbox'], limit, unavailable)
-        return self._finish_page(result['tasks'], result['signoffs'], inbox, unavailable, positions)
+                positions.pop(f"{kind}_exclude", None)
+        return self._finish(found["tasks"], found["signoffs"], positions, limit, unavailable)
 
     def coordinator_page(self, *, inbox_limit=5):
-        """Ordubashy's startup inventory: every open task across all scopes, newest first, every pending card it raised, oldest
-        first, and 5 inbox items. Also the inbox position after those, for ``coordinator_listing``."""
-        self.binding = canonical_hash({'agent': self.identity})
-        unavailable = []
-        all_tasks = []
+        """``(page, inbox position after it)``: every open task of all scopes, newest first, every pending card the agent raised,
+        oldest first, and 5 inbox items. ``coordinator_listing`` shortens it."""
+        unavailable, held, signoffs = [], [], []
         for project in self.scopes:
-            try:
-                ctx = self._scoped_ctx(project)
-                cursor = None
-                while True:
-                    args = {'limit': 200, 'assignee_id': self.identity, 'include_closed': False, 'snooze_filter': 'all'}
-                    if project is None:
-                        args['scope'] = 'global'
-                    if cursor is not None:
-                        args['cursor'] = cursor
-                    data = self.read(ctx, 'tasks_list', args)
-                    all_tasks.extend((project, row) for row in data['tasks'])
-                    cursor = data.get('next_cursor')
-                    if cursor is None:
-                        break
-            except DomainError as error:
-                if error.code not in UNAVAILABLE_SCOPES:
-                    raise
-                unavailable.append({'queue': 'tasks', 'project_id': project, 'reason': error.code})
-        all_tasks.sort(key=lambda pair: (pair[1].get('created_at', ''), pair[1]['id']), reverse=True)
-        tasks = [_task_item(row, project) for project, row in all_tasks]
-
-        signoffs = []
-        try:
-            signoffs = self._pending_cards(self._scoped_ctx(None))
-        except DomainError as error:
-            if error.code not in UNAVAILABLE_SCOPES:
-                raise
-            unavailable.append({'queue': 'signoffs', 'project_id': None, 'reason': error.code})
-
-        inbox, inbox_next = self._read_inbox(0, inbox_limit, unavailable)
-        positions = {'tasks': [len(self.scopes), None], 'signoffs': [len(self.scopes), None], 'inbox': inbox_next}
-        return self._finish_page(tasks, signoffs, inbox, unavailable, positions), inbox_next
+            with self._reporting(unavailable, queue="tasks", project_id=project):
+                cursor, more = None, True
+                while more:
+                    rows, cursor = self._list("tasks", project, 200, cursor)
+                    held += [(project, row) for row in rows]
+                    more = cursor is not None
+        held.sort(key=lambda pair: (pair[1].get("created_at", ""), pair[1]["id"]), reverse=True)
+        with self._reporting(unavailable, queue="signoffs", project_id=None):
+            signoffs = self._pending_cards(self._scoped(None))
+        positions = {"tasks": [len(self.scopes), None], "signoffs": [len(self.scopes), None], "inbox": 0}
+        page = self._finish([_task_item(row, project) for project, row in held], signoffs, positions, inbox_limit, unavailable)
+        return page, positions["inbox"]
 
     def _pending_cards(self, ctx):
         """Every pending card the agent raised, in all scopes the list shows it: with the list's own permission check."""
-        self.agent_context.authorize(ctx, 'signoffs_list', self.uow)
-        names = {row['id']: row['name'] for row in self.uow.connection.execute('SELECT id,name FROM projects')}
-        return [{**compact(row, ('id', 'title', 'execution_state', 'attention', 'actionable')),
-                 'project_id': row['review_project_id'], 'project_name': names.get(row['review_project_id'], 'Global')}
+        self.agent_context.authorize(ctx, "signoffs_list", self.uow)
+        names = {row["id"]: row["name"] for row in self.uow.connection.execute("SELECT id,name FROM projects")}
+        return [{**compact(row, ("id", "title", "execution_state", "attention", "actionable")),
+                 "project_id": row["review_project_id"], "project_name": names.get(row["review_project_id"], "Global")}
                 for row in self.app.signoffs.pending_index(ctx, self.identity, self.uow)]
 
     def coordinator_listing(self, page, inbox_next, fits):

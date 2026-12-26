@@ -1,7 +1,4 @@
-"""A safe start after a restore: what a restored installation must not do by itself.
-
-Qorqbot is stopped, the gate is closed and the caller holds the lifetime lock. Only the restored data changes."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import importlib
 
 from qorqut_operations.background import BackgroundService
@@ -14,8 +11,8 @@ from qorqut.native_chat import store as chat
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.runtime import build_runtime
 
-# What stays inside this installation: an approved, not started action of one of these operations is left to run. Everything
-# else, every operation of an extension and every unknown one included, counts as outside.
+# Operations whose approved, not started action is left to run, with the reason. Every other one, an unknown one or an
+# extension's included, counts as an action outside and is stopped.
 INSIDE = {name: reason for reason, names in (
     ("Writes records of actions, the CRM, tags and relationships here",
      "actions_comment actions_correct actions_record actions_withdraw owner_action_propose crm_activity_record "
@@ -34,56 +31,36 @@ INSIDE = {name: reason for reason, names in (
      "context_queue_retry context_queue_submit context_retract context_retry context_review context_review_reopen "
      "context_topics_create context_topics_move context_upload journal_upload_to_filer"),
     ("Changes agents, their instructions, plugins and permissions here",
-     "agents_deactivate agents_update permissions_set plugins_disable plugins_enable plugins_publish "
-     "preference_set roles_publish shared_instructions_update skill_rule_set"),
+     "agents_deactivate agents_update permissions_set plugins_disable plugins_enable plugins_publish preference_set "
+     "roles_publish shared_instructions_update skill_rule_set"),
     ("Changes Projects and their Settings here",
      "environment_set project_archive project_config_patch project_config_update project_create"),
     ("Changes or runs routines of this installation; a routine sends nothing to anyone",
      "schedules_script_set"),
     ("Changes session schedules of this installation; agents are off",
      "schedules_session_set"),
-    ("Records learnings and rule checks here",
-     "experience_rule_check learnings_extract learnings_record_batch"),
+    ("Records learnings and rule checks here", "experience_rule_check learnings_extract learnings_record_batch"),
     ("Records the owner's answer on spending; a lookup is made later by an agent", "paid_lookups_spend_approval"),
 ) for name in names.split()}
-# The background jobs such an action may queue and keep.
-INSIDE_JOBS = {
-    "tables.version": "Writes the history of a table here",
-    "tables.global-version": "Writes the history of a table here",
-    "learnings.extract": "Reads this installation's own records; only the model provider is asked",
-    "context.file": "Files into the Context here",
-    "context.instruct": "Changes the Context here on an instruction",
-}
+# The background jobs that such an action may have queued and that stay as well.
+_INSIDE_JOBS = {"tables.version", "tables.global-version", "learnings.extract", "context.file", "context.instruct"}
 
 
 @contextmanager
 def _assembled(paths):
-    """The runtime of the restored installation, assembled and never started."""
+    """Never started."""
     selection = effective_selection(paths.instance_root / "config/extensions.json")
-    database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
-    runtime = None
-    try:
-        # The workspace is the folder of the release's sources, two above its ``app`` component. The extensions' code is
-        # loaded, as at a service start: the Telegram extension's waiting messages are cancelled by its own function.
+    with closing(open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))) as database:
+        # The release's folder is two above its ``app`` component. This loads the extensions' code, which ``settle`` uses.
         runtime = build_runtime(paths.component("app").parent.parent, paths=paths, database=database, extensions=selection)
-        yield runtime
-    finally:
-        try:
-            if runtime is not None:
-                runtime.domains.shared_context.close()
-        finally:
-            database.close()
-
-
-STOPPED = "Stopped by the restore of {}. It may already be done. Check, then propose it again."
+        with closing(runtime.domains.shared_context):
+            yield runtime
 
 
 def settle(paths, date) -> dict:
-    """End the approved outside actions that have not started, turn all agents off, and drop the owner's waiting messages,
-    so that nothing old turns one on again. ``date`` is the day of the backup or copy, YYYY-MM-DD. A second call changes
-    nothing and returns the same, also the number of stopped actions. Returns what the restore command prints."""
+    """``date`` is YYYY-MM-DD. A second call changes nothing and returns the same."""
+    text = f"Stopped by the restore of {date}. It may already be done. Check, then propose it again."
     with _assembled(paths) as runtime:
-        text = STOPPED.format(date)
         _stop_actions(runtime, DomainError("cancelled", text))
         opener = runtime.native_chat.opener
         opener.stop_all()
@@ -93,46 +70,40 @@ def settle(paths, date) -> dict:
             if "telegram" in runtime.extension_registry.loaded:
                 importlib.import_module("qorqut_telegram.store").cancel_waiting(uow, utc_now())
         with runtime.database.read() as uow:
-            facts = _facts(uow.connection, text)
-            without = uow.connection.execute(
-                "SELECT a.agent_id,p.display_name FROM agent_profiles a JOIN principals p ON p.id=a.agent_id WHERE a.status='active' "
-                "AND a.agent_id NOT IN (SELECT agent_id FROM native_session_owners) ORDER BY p.display_name").fetchall()
-        # Only the agents the dashboard offers: the owner cannot write to another one.
-        return {**facts, "agents_without_record": [row["display_name"] for row in without if opener.offered(row["agent_id"])]}
+            def count(query, *parameters):
+                return uow.connection.execute("SELECT COUNT(*) FROM " + query, parameters).fetchone()[0]
+
+            facts = {
+                # By their text, so that a restore that was cut off and runs again counts the earlier ones too.
+                "stopped_actions": sum(count(table + " WHERE json_extract(error_json,'$.message')=?", text)
+                                       for table in ("signoffs", "jobs")),
+                "waiting_approvals": count(
+                    "signoffs WHERE state='pending' AND category<>'input_request' AND superseded_by_id IS NULL"),
+                "active_schedules": count("schedules WHERE status='active'"),
+                "due_reminders": count(
+                    "reminders r JOIN schedules s ON s.id=r.id WHERE s.status<>'ended' AND ((s.status='active' AND s.next_at<=?) "
+                    "OR EXISTS (SELECT 1 FROM reminder_occurrences o WHERE o.id=r.current_occurrence_id AND o.receipt_json IS NULL "
+                    "AND o.close_reason IS NULL))", utc_now())}
+            agents = uow.connection.execute(
+                "SELECT a.agent_id,p.display_name FROM agent_profiles a JOIN principals p ON p.id=a.agent_id "
+                "WHERE a.status='active' AND a.agent_id NOT IN (SELECT agent_id FROM native_session_owners) "
+                "ORDER BY p.display_name").fetchall()
+        # Only the agents that the dashboard offers: the owner cannot write to another one.
+        return {**facts, "agents_without_record": [name for agent_id, name in agents if opener.offered(agent_id)]}
 
 
 def _stop_actions(runtime, error):
     with runtime.database.read() as uow:
-        # Approved and not applied yet.
-        approvals = [row["id"] for row in uow.connection.execute(
-            "SELECT id,operation_name FROM signoffs WHERE state='approved'") if row["operation_name"] not in INSIDE]
+        approved = [identity for identity, operation in uow.connection.execute(
+            "SELECT id,operation_name FROM signoffs WHERE state='approved'") if operation not in INSIDE]
         # Applied, with a queued job that has not reached the outside.
-        jobs = [row["id"] for row in uow.connection.execute(
+        queued = [identity for identity, kind, operation in uow.connection.execute(
             "SELECT j.id,j.kind,s.operation_name FROM signoffs s JOIN jobs j "
-            "ON j.id=COALESCE(json_extract(s.apply_result_json,'$.data.job_id'),s.execution_job_id) "
-            "WHERE s.state='applied' AND j.state IN ('queued','running') "
-            "AND json_extract(j.result_json,'$.dispatch_intent') IS NULL")
-            if row["operation_name"] not in INSIDE or row["kind"] not in INSIDE_JOBS]
+            "ON j.id=COALESCE(json_extract(s.apply_result_json,'$.data.job_id'),s.execution_job_id) WHERE s.state='applied' "
+            "AND j.state IN ('queued','running') AND json_extract(j.result_json,'$.dispatch_intent') IS NULL")
+            if operation not in INSIDE or kind not in _INSIDE_JOBS]
     background = BackgroundService(runtime.application, runtime.programs, runtime.authority, locks=runtime.locks)
-    for job_id in jobs:
-        background.end(job_id, error)
-    for signoff_id in approvals:
-        runtime.application.signoffs.end_approved(signoff_id, error)
-
-
-def _facts(connection, text) -> dict:
-    def count(query, *parameters):
-        return connection.execute("SELECT COUNT(*) FROM " + query, parameters).fetchone()[0]
-
-    now = utc_now()
-    return {
-        # Counted by the text, so a restore that was cut off and runs again says the same number.
-        "stopped_actions": sum(count(table + " WHERE json_extract(error_json,'$.message')=?", text) for table in ("signoffs", "jobs")),
-        "waiting_approvals": count("signoffs WHERE state='pending' AND category<>'input_request' AND superseded_by_id IS NULL"),
-        "active_schedules": count("schedules WHERE status='active'"),
-        # A reminder whose time has come, or one that is due and was not handed over yet.
-        "due_reminders": count(
-            "reminders r JOIN schedules s ON s.id=r.id WHERE s.status<>'ended' AND ((s.status='active' AND s.next_at<=?) "
-            "OR EXISTS (SELECT 1 FROM reminder_occurrences o "
-            "WHERE o.id=r.current_occurrence_id AND o.receipt_json IS NULL AND o.close_reason IS NULL))", now),
-    }
+    for identity in queued:
+        background.end(identity, error)
+    for identity in approved:
+        runtime.application.signoffs.end_approved(identity, error)

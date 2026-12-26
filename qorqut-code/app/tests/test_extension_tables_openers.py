@@ -320,7 +320,8 @@ DATABASES = {("composition/assembly.py", "open_database"): 1, ("composition/asse
              ("bootstrap/agentic_migration.py", "apply_tables"): 1,
              ("bootstrap/extension_install.py", "install"): 2,
              # Its assembly is ``readback(paths.database)``: composed from what the store records.
-             ("migration/telegram_tables.py", "apply"): 1,
+             # The Telegram tables' step.
+             ("migration/_table_adoption.py", "adopt"): 1,
              ("storage/recovery.py", "snapshot_database"): 1,
              # The restore's two descriptions of a lost store (see WITHOUT_A_STORE), then the restored store itself: the copy
              # keeps the assembly of ``snapshot_database``, the others are composed from what the restored store records.

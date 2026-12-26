@@ -1,19 +1,10 @@
-"""Relative ``<img src>`` files of an HTML preview, embedded as data URIs for the inert frame.
-
-The preview frame allows only data images, so a page's sibling image files would otherwise show as broken. Each local,
-relative image is read through the same descriptor-anchored resolver as every file view (no symlinks, nothing outside
-the operations root) and substituted into its tag. Scripts, styles, CSS ``url()`` values and other attributes are never
-touched; an image that cannot be embedded is left exactly as written, which the frame blocks, and is only counted.
-
-Rendered Markdown has no frame to block a request, so there every image that was not embedded is replaced by its alt
-text instead (``images_as_text``): a markdown preview never names a resource the browser could go on to fetch.
-"""
-
+"""Relative images of a preview, embedded as data URIs; other markup is left as written."""
 from __future__ import annotations
 
 import base64
 import html as htmllib
 from html.parser import HTMLParser
+from itertools import accumulate
 import posixpath
 from urllib.parse import unquote, urlsplit
 
@@ -28,11 +19,9 @@ TOTAL_BYTES = 8 * 1024 * 1024
 
 
 def image_mime(name, data):
-    """The MIME type of an embeddable image, or None. Raster formats are identified by their signature, SVG by name and text."""
-    mime = previews.image_mime(data)
-    if mime:
+    if mime := previews.image_mime(data):
         return mime
-    if data[4:8] == b"ftyp" and data[8:12] in {b"avif", b"avis"}:
+    if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
         return "image/avif"
     if previews.extension(name) == "svg":
         text = previews.decode(data, truncated=False)
@@ -42,16 +31,15 @@ def image_mime(name, data):
 
 
 class _Tags(HTMLParser):
-    """Collects each ``<img>`` start tag with a ``src`` as ``(line, column, tag text, attributes, self-closing)``."""
-
     def __init__(self):
         super().__init__(convert_charrefs=False)
         self.found = []
 
     def _tag(self, tag, attrs, closed):
-        # A browser uses the first src attribute; a valueless or empty one means there is nothing to embed.
-        if tag == "img" and isinstance(next((value for name, value in attrs if name == "src"), None), str):
-            self.found.append((*self.getpos(), self.get_starttag_text(), attrs, closed))
+        # A browser uses the first src attribute.
+        source = next((value for name, value in attrs if name == "src"), None)
+        if tag == "img" and source is not None:
+            self.found.append((*self.getpos(), self.get_starttag_text(), source, attrs, closed))
 
     def handle_starttag(self, tag, attrs):
         self._tag(tag, attrs, False)
@@ -60,10 +48,34 @@ class _Tags(HTMLParser):
         self._tag(tag, attrs, True)
 
 
-def _local_path(value, base_dir):
-    """The root-relative path a relative src names, or None for data:, external, absolute and fragment references.
+def _images(text):
+    """(start or None when the tag cannot be located, end, src, attrs, self-closing) of each <img src>."""
+    parser = _Tags()
+    parser.feed(text)
+    parser.close()
+    offsets = [0, *accumulate(len(line) + 1 for line in text.split("\n"))]
+    for line, column, raw, source, attrs, closed in parser.found:
+        start = offsets[line - 1] + column
+        end = start + len(raw)
+        yield start if text[start:end] == raw else None, end, source, attrs, closed
 
-    Raises ``DomainError`` or ``ValueError`` for a malformed URL or a path the viewer would refuse (traversal, NUL, controls)."""
+
+def _splice(text, edits):
+    for start, end, replacement in reversed(edits):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def images_as_text(text):
+    """Every <img> without a data:image/ src becomes its escaped alt text."""
+    edits = [(start, end, htmllib.escape(next((value for name, value in attrs if name == "alt"), None) or ""))
+             for start, end, source, attrs, _ in _images(text)
+             if start is not None and not source.strip().startswith("data:image/")]
+    return _splice(text, edits)
+
+
+def _local_path(value, base_dir):
+    """None for anything but a relative reference; raises for a path the viewer refuses."""
     value = value.strip()
     if not value or value.startswith(("/", "#")):
         return None
@@ -73,51 +85,8 @@ def _local_path(value, base_dir):
     return normalize_path(posixpath.normpath(posixpath.join(base_dir, unquote(parts.path))), ())
 
 
-def _rebuilt(attrs, closed):
-    body = "".join(f" {name}" if value is None else f' {name}="{htmllib.escape(value, quote=True)}"' for name, value in attrs)
-    return f"<img{body}{' /' if closed else ''}>"
-
-
-def _offsets(text):
-    """The index of each line's first character, so an ``HTMLParser`` position can be mapped onto ``text``."""
-    offsets, position = [0], 0
-    for line in text.split("\n"):
-        position += len(line) + 1
-        offsets.append(position)
-    return offsets
-
-
-def images_as_text(text):
-    """``text`` with every ``<img>`` that does not already carry a ``data:image/`` src replaced by its alt text.
-
-    A markdown preview is rebuilt in the reader's own document, where nothing stops a tag from being fetched. Whatever
-    was not embedded (a remote, protocol-relative or absolute reference, a missing or oversized file, an image beyond
-    the limits, or every image of a saved version) keeps only its words, HTML-escaped."""
-    parser = _Tags()
-    parser.feed(text)
-    parser.close()
-    offsets, edits = _offsets(text), []
-    for line, column, raw, attrs, closed in parser.found:
-        source = next(value for name, value in attrs if name == "src")
-        if source.strip().startswith("data:image/"):
-            continue
-        start = offsets[line - 1] + column
-        if text[start:start + len(raw)] != raw:  # the parser's position did not land on its tag; leave it alone
-            continue
-        alt = next((value for name, value in attrs if name == "alt"), None) or ""
-        edits.append((start, start + len(raw), htmllib.escape(alt)))
-    for start, end, replacement in reversed(edits):
-        text = text[:start] + replacement + text[end:]
-    return text
-
-
 def inline_images(text, base_dir, open_file):
-    """``(html, counts)``: ``text`` with local images embedded. ``open_file(path)`` opens a root-relative file, or is None
-    when no file may be read (a saved version must not pick up today's sibling files)."""
-    parser = _Tags()
-    parser.feed(text)
-    parser.close()
-    offsets = _offsets(text)
+    """(html, counts). ``open_file(path)`` opens a root-relative file; None reads no file."""
     loaded, total, edits = {}, 0, []
     counts = {"inlined": 0, "unavailable": 0}
 
@@ -147,8 +116,7 @@ def inline_images(text, base_dir, open_file):
         loaded[path] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
         return loaded[path]
 
-    for line, column, raw, attrs, closed in parser.found:
-        source = next(value for name, value in attrs if name == "src")
+    for start, end, source, attrs, closed in _images(text):
         try:
             path = _local_path(source, base_dir)
         except (DomainError, ValueError):
@@ -157,16 +125,12 @@ def inline_images(text, base_dir, open_file):
         if path is None:
             continue
         uri = embed(path)
-        if uri is None:
-            counts["unavailable"] += 1
-            continue
-        start = offsets[line - 1] + column
-        if text[start:start + len(raw)] != raw:  # the parser's position did not land on its tag; leave it alone
+        if uri is None or start is None:
             counts["unavailable"] += 1
             continue
         counts["inlined"] += 1
-        first = next(i for i, (n, _) in enumerate(attrs) if n == "src")
-        edits.append((start, start + len(raw), _rebuilt([(n, uri if i == first else v) for i, (n, v) in enumerate(attrs)], closed)))
-    for start, end, replacement in reversed(edits):
-        text = text[:start] + replacement + text[end:]
-    return text, counts
+        values = list(attrs)
+        values[next(index for index, (name, _) in enumerate(attrs) if name == "src")] = ("src", uri)
+        body = "".join(f" {name}" if value is None else f' {name}="{htmllib.escape(value)}"' for name, value in values)
+        edits.append((start, end, f"<img{body}{' /' if closed else ''}>"))
+    return _splice(text, edits), counts

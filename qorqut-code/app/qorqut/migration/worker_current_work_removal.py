@@ -1,15 +1,10 @@
-"""Reversible schema removal of the retired permanent-worker current-work table.
-
-The retirement pre-step exports workers' current work before this transform.
-Reverting recreates the original schema; the export and backup retain its rows.
-"""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 from qorqut.migration import removal
+from qorqut.migration._steps import keys
 
 NAME = 'worker_current_work_removal'
-OWNER = 'agent-work'
-DEFINITIONS = (
+_DEFINITIONS = (
     """CREATE TABLE agent_current_work (
     agent_id TEXT PRIMARY KEY REFERENCES agent_profiles(agent_id),
     item_json TEXT CHECK(item_json IS NULL OR (json_valid(item_json) AND json_type(item_json)='object')),
@@ -19,7 +14,7 @@ DEFINITIONS = (
 )""",
 )
 OBJECTS = frozenset()
-REMOVES = frozenset({('table', 'agent_current_work')})
+REMOVES = frozenset(keys(_DEFINITIONS))
 
 
 def strip(contribution):
@@ -27,8 +22,8 @@ def strip(contribution):
 
 
 def restore(contributions):
-    previous = StorageContribution(OWNER, {'agent_current_work': TableSpec(('agent_id',))}, schema=DEFINITIONS)
-    return removal.restored(contributions, previous, before='timeline-deliveries')
+    work = StorageContribution('agent-work', {'agent_current_work': TableSpec(('agent_id',))}, schema=_DEFINITIONS)
+    return removal.restored(contributions, work, before='timeline-deliveries')
 
 
 def forward(connection, objects):
@@ -36,7 +31,7 @@ def forward(connection, objects):
 
 
 def backward(connection):
-    removal.recreate(connection, DEFINITIONS)
+    removal.recreate(connection, _DEFINITIONS)
 
 
 def held_rows(connection):

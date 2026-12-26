@@ -1,14 +1,9 @@
-"""Remove the exported link-board tables; reverting recreates them empty."""
-from dataclasses import replace
-
-from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
-
 from qorqut.migration import removal
+from qorqut.migration._steps import keys, owned, with_inserted
 
 NAME = 'viewbox_tables'
-TABLES = ('agent_viewbox_boards', 'agent_viewbox_items')
-DEFINITIONS = (
+_DEFINITIONS = (
     """CREATE TABLE agent_viewbox_boards (
     agent_id TEXT PRIMARY KEY REFERENCES principals(id),
     sequence INTEGER NOT NULL DEFAULT 0 CHECK (sequence >= 0),
@@ -28,21 +23,15 @@ DEFINITIONS = (
 )""",
 )
 OBJECTS = frozenset()
-REMOVES = frozenset(('table', table) for table in TABLES)
+REMOVES = frozenset(keys(_DEFINITIONS))
 
 
 def strip(contribution):
-    """Reconstruct the focus contribution as it stood before the removal."""
-    if type(contribution) is not StorageContribution or contribution.owner != 'focus':
+    if not owned(contribution, 'focus'):
         return contribution
-    schema = list(contribution.schema)
-    marker = next(index for index, sql in enumerate(schema)
-                  if sql.startswith("INSERT INTO change_sequences(name, value) VALUES ('focus_board'"))
-    schema[marker:marker] = DEFINITIONS
-    tables = dict(contribution.tables)
-    tables['agent_viewbox_boards'] = TableSpec(('agent_id',), revision_column=None)
-    tables['agent_viewbox_items'] = TableSpec(('id',), revision_column=None)
-    return replace(contribution, tables=tables, schema=tuple(schema))
+    return with_inserted(contribution, "INSERT INTO change_sequences(name, value) VALUES ('focus_board'", _DEFINITIONS,
+                         {'agent_viewbox_boards': TableSpec(('agent_id',), revision_column=None),
+                          'agent_viewbox_items': TableSpec(('id',), revision_column=None)})
 
 
 def forward(connection, objects):
@@ -50,7 +39,7 @@ def forward(connection, objects):
 
 
 def backward(connection):
-    removal.recreate(connection, DEFINITIONS)
+    removal.recreate(connection, _DEFINITIONS)
 
 
 def held_rows(connection):
