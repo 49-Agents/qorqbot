@@ -17,7 +17,11 @@ opens the module locally and dispatches one request:
 {"operation":"tools.invoke","arguments":{"ref":"example/tool","arguments":{},"invocation_id":"original-id"},"context":{"project_id":"00000000-0000-0000-0000-000000000001","work_type":"review"}}
 ```
 
-`context` is optional. Only `project_id` and `work_type` are accepted. Actor,
+`context` is optional. Only `project_id` and `work_type` are accepted. The
+project may be named by its short id; the helper asks `agentic_access` for the
+full one first, which a run saves. The ids in an `agentic_access` answer are
+always full (`PROGRAM_OPERATIONS` in `transport/mcp_presentation.py`): the helper
+compares them with its registration. Actor,
 selection, root/state, registration and runtime configuration cannot be supplied
 in arguments. The workflow list's ordinary `state` filter remains supported.
 For attributed management operations, supply `attribution` with only `reason`

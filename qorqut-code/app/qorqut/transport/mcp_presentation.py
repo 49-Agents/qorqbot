@@ -501,6 +501,9 @@ INTERNAL_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 TIMELINE_ID = re.compile(r"[0-9a-f]{8}")
 # The operations whose results carry timeline entry and question ids.
 TIMELINE_OPERATIONS = frozenset({"timeline_get", "timeline_file", "timeline_file_answer"})
+# The answers a program reads, not an agent, so their ids stay whole: the native toolkit helper (``qorqut.agentic.client``)
+# compares these with its registration and saves them in the workflow runs it starts.
+PROGRAM_OPERATIONS = frozenset({"agentic_access"})
 # A field that holds a Task's id is named by that Task's public id, like a Task's own id and the Tasks it names.
 TASK_ID_FIELDS = frozenset({"task_id", "task_ids", "parent_task_id", "worker_task_id", "worker_task_ids"})
 # A Task read always carries these two; a Task's own id and the Tasks it names sit under these keys.
@@ -514,6 +517,8 @@ TIMELINE_ID_FIELDS = frozenset({"id", "removes_id", "question_id", "removed_by",
 
 def _named_id(operation, key, value, *, task):
     """The kind whose public id names ``value`` under ``key``, or None when it is shown as it is."""
+    if operation in PROGRAM_OPERATIONS:
+        return None
     # An arbitrary page boundary can leave a UUID as the entire final slice of authored prose.
     if (operation, key) in {("signoffs_get", "brief_text"), ("context_get", "body")}:
         return None
