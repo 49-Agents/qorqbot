@@ -51,16 +51,15 @@ Needs an Apple silicon Mac (M1 or newer) on macOS 14 or newer.
 3. The first open sets Qorqbot up in `~/Qorqbot/qorqbot` in a few seconds and
    opens the dashboard. Sign in with your email: Qorqbot sends a code, and you
    do this once.
-4. Qorqbot downloads [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
-   and [Codex](https://github.com/openai/codex) itself. Choose the one you use
-   (you can use both) and sign in to your account on the page that opens in your
+4. Press **Connect** for [Claude Code](https://docs.anthropic.com/en/docs/claude-code)
+   or [Codex](https://github.com/openai/codex), whichever you use (you can use
+   both). Qorqbot downloads it if needed and opens its sign-in page in your
    browser. You can do this later in **Settings**. Nothing is typed in Terminal.
-5. The walkthrough starts by itself: three short cards that end in Chat,
-   where you say hello. That starts Ordubashy, your lead
-   agent, and he sets you up: a few questions about you, then the tools you
-   want him to use. Agents start when you message them or when there is work
-   for them. Skipped or finished, take it again from
-   **Settings > About & privacy** or **Help > Show Walkthrough**.
+5. Answer a few optional questions (your name, what you do, your todo list, the
+   tools to connect) and press **start**. Your answers go to Ordubashy, your lead
+   agent, as your first Chat message, and he sets you up. Agents start when you
+   message them or when there is work for them. A short walkthrough is under
+   **Settings > About & privacy** and **Help > Show Walkthrough**.
 
 Details: [Mac guide](qorqut-code/docs/distribution/MACOS.md).
 

@@ -45,8 +45,7 @@ class ConnectToolsTextTest(unittest.TestCase):
 class AboutYouTextTest(unittest.TestCase):
     def test_the_tools_question_names_google(self):
         text = flat(ABOUT_YOU)
-        self.assertIn("Gmail and Google Calendar are set up by me in a later step", text)
-        for choice in ("`email`", "`calendar`", "`chat`", "`documents`"):
+        for choice in ("`gmail` (Gmail)", "`google_calendar` (Google Calendar)", "`outlook`", "`slack`", "`whatsapp`"):
             self.assertIn(choice, text)
 
 

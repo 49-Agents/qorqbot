@@ -5,7 +5,7 @@ const agentClients = (() => {
   const SITES = {claude: 'claude.com/code', codex: 'github.com/openai/codex'};
   // Polls every POLL_MS up to POLL_LIMIT reads, then every SLOW_MS for as long as it takes.
   const POLL_MS = 2000, SLOW_MS = 15000, POLL_FAILURES = 5, POLL_LIMIT = 450;
-  const FIRST_READ_MS = 5000, SWITCHED_MS = 10 * 60 * 1000;
+  const FIRST_READ_MS = 5000, SWITCHED_MS = 10 * 60 * 1000, DONE_MS = 1200;
   const LATER_KEY = 'qorqbot:agent-setup-later';
   const BUSY = {download: 'Starting…', connect: 'Opening your browser…', switch: 'Opening sign-in…', cancel_download: 'Cancelling…',
     cancel_connect: 'Cancelling…', use_other: 'Switching…'};
@@ -185,8 +185,8 @@ const agentClients = (() => {
       row.indeterminate = true;
     } else {
       // A server message (an installed copy that is too old) wins over the default.
-      show('download', 'Not installed', 'warn', sentence(it.install?.message) || `Qorqbot downloads ${name} for you.`);
-      act('download', 'Download', `Download ${name}`);
+      show('download', 'Not installed', 'warn', sentence(it.install?.message) || `Qorqbot downloads ${name}, then opens its sign-in page.`);
+      act('download', 'Connect', `Connect ${name}`);
     }
     row.note = row.notes.join(' ');
     if (pending && pending !== 'submit_code') {
@@ -211,6 +211,7 @@ const agentClients = (() => {
     delay = POLL_MS, slow = SLOW_MS, schedule = setTimeout, cancel = clearTimeout} = {}) {
     const state = {view, loading: !view, loadError: '', errors: {}, pending: {}};
     let timer = null, seq = 0, failures = 0, polls = 0, stopped = false;
+    const wanted = new Set();   // products whose Connect press is still to be followed by their sign-in
     const emit = () => { if (!stopped && live()) onChange(state); };
     const idle = () => stopped || !live() || !state.view || !needsPoll(state.view);
     const unschedule = () => { cancel(timer); timer = null; };
@@ -219,6 +220,20 @@ const agentClients = (() => {
       unschedule();
       if (!idle()) timer = later(polls++ >= POLL_LIMIT ? slow : delay);
     };
+    // A press on a product that was not installed: once it is, its sign-in opens by itself, one time.
+    function follow() {
+      if (stopped || !live() || !state.view) return;
+      for (const provider of wanted) {
+        const it = item(state.view, provider);
+        if (state.pending[provider]) continue;
+        if (!it.installed) {
+          if (['error', 'unsupported'].includes(phase(it))) wanted.delete(provider);
+          continue;
+        }
+        wanted.delete(provider);
+        if (!it.signed_in && !signingIn(it)) void run(provider, 'connect');
+      }
+    }
     async function refresh({quiet = false} = {}) {
       if (stopped || !live()) return state.view;
       const mine = ++seq, stale = () => mine !== seq || stopped;
@@ -239,12 +254,14 @@ const agentClients = (() => {
           return state.view;
         }
       }
-      emit(); settle();
+      emit(); settle(); follow();
       return state.view;
     }
     async function run(provider, action, extra) {
       if (action === 'refresh') return refresh();
       polls = failures = 0;
+      if (action === 'download') wanted.add(provider);
+      else if (action.startsWith('cancel_')) wanted.delete(provider);
       state.pending[provider] = action; state.errors[provider] = ''; emit();
       try {
         const next = await act(provider, action, extra);
@@ -252,8 +269,9 @@ const agentClients = (() => {
         if (!stopped) { state.view = next; state.loadError = ''; }
       } catch (error) {
         state.errors[provider] = error?.message || 'That did not work. Try again.';
+        wanted.delete(provider);
       } finally { delete state.pending[provider]; }
-      emit(); settle();
+      emit(); settle(); follow();
       return state.view;
     }
     const resume = () => {
@@ -419,10 +437,11 @@ const agentClients = (() => {
 
   function gateScreen(first, options) {
     return new Promise(resolve => {
-      let gate = null, panel = null, blocked = [], done = false;
+      let gate = null, panel = null, blocked = [], done = false, leaving = null;
       const finish = view => {
         if (done) return;
         done = true;
+        clearTimeout(leaving);
         try { panel?.stop(); } catch (_) {}
         try { gate?.remove(); } catch (_) {}
         blocked.forEach(el => { el.inert = false; });
@@ -433,7 +452,7 @@ const agentClients = (() => {
         gate.className = 'ac-gate';
         gate.innerHTML = `<section class="onboarding-card ac-gate-card" role="dialog" aria-modal="true" aria-labelledby="ac-gate-title" aria-describedby="ac-gate-lead">
           <h2 id="ac-gate-title">get your agents ready</h2>
-          <p id="ac-gate-lead">Your agents work through Claude Code or Codex. Set up one of them below. You only do this once.</p>
+          <p id="ac-gate-lead">Your agents work through Claude Code or Codex. Connect one of them below. You only do this once.</p>
           <div class="ac-gate-rows" data-ac-gate-rows></div>
           <p class="ac-gate-hint" id="ac-gate-hint" data-ac-gate-hint role="status"></p>
           <div class="ac-gate-actions"><button type="button" class="ac-later" data-ac-later>Set up later</button>
@@ -448,8 +467,11 @@ const agentClients = (() => {
           last = view;
           const ok = hasReady(view), wasOk = !next.disabled;
           next.disabled = !ok; later.hidden = ok;
-          hint.textContent = ok ? 'You are set. Continue to your workspace.' : 'Continue unlocks when Claude Code or Codex says Ready.';
+          hint.textContent = ok ? 'You are set. Opening your workspace…' : 'Continue unlocks when Claude Code or Codex says Ready.';
           if (ok && !wasOk) next.focus();
+          // Ready: the screen says so and moves on by itself.
+          if (!ok) { clearTimeout(leaving); leaving = null; }
+          else leaving ||= setTimeout(() => finish(last), options.doneAfter ?? DONE_MS);
         };
         panel = mount(gate.querySelector('[data-ac-gate-rows]'), {...options, view: first, search: false, onChange});
         next.onclick = () => finish(last);

@@ -95,6 +95,7 @@ const accountGate = (() => {
   function emailStep() {
     const section = card(`<h2 id="account-gate-title">sign in to qorqbot</h2>
       <p>Enter your email and we’ll send you a sign-in code. You do this once on this computer.</p>
+      ${typeof onboardingPlan === 'undefined' ? '' : onboardingPlan.privateNote}
       <form class="account-gate-form" data-account-email novalidate>
         <input type="email" name="email" autocomplete="email" placeholder="you@example.com" required value="${esc(email)}" aria-label="email">
         <label class="account-gate-check"><input type="checkbox" name="marketing" ${marketing ? 'checked' : ''}> Send me occasional product news</label>

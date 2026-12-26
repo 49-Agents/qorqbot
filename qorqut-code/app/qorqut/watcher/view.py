@@ -6,6 +6,7 @@ import json
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut import account_state
 from qorqut.agents.global_scope import active_role_holders
 from qorqut.agents.roles import WATCHER_ROLE, is_watcher
 from qorqut.managed_runtime import mode
@@ -20,7 +21,8 @@ def watcher_view(runtime, connection) -> dict | None:
     """The row as it is now, or None while no agent holds the role. It only reads.
 
     ``state`` is one word: ``running`` a run is under way; ``off`` none will start (the schedule is switched off, the agent
-    is turned off, or agents run in terminals); ``queued`` a run waits to start; else ``waiting`` for the next one."""
+    is turned off, or agents run in terminals); ``queued`` a run waits to start; ``no_client`` it waits and neither Claude
+    Code nor Codex is ready; else ``waiting`` for the next one."""
     holders = active_role_holders(connection, WATCHER_ROLE)
     # A store without the table of runs has no Watcher to show.
     if not holders or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -36,12 +38,21 @@ def watcher_view(runtime, connection) -> dict | None:
         state = 'off'
     else:
         state = 'queued' if 'queued' in open_runs else 'waiting'
+    if state == 'queued' and _no_client():
+        state = 'no_client'
     last = connection.execute(f"SELECT state,finished_at,result_json FROM {RUNS} WHERE state IN ('done','abandoned') "
                               'ORDER BY finished_at DESC LIMIT 1').fetchone()
     return {'id': agent_id, 'title': TITLE, 'state': state, 'can_turn_on': desired == 'stopped',
             'next_run_at': runs.next_run_at() if state == 'waiting' else None,
             'last_run': last and {'state': last['state'], 'finished_at': last['finished_at'],
                                   'items': json.loads(last['result_json'] or '{}').get('item_count', 0)}}
+
+
+def _no_client() -> bool:
+    """Whether the recently read client status says neither is ready; a status that cannot be read says nothing."""
+    view = account_state.clients_view()
+    return bool(view) and not any(isinstance(row, dict) and row.get('installed') and row.get('signed_in')
+                                  for row in view.values())
 
 
 def require_watcher_writable(database, agent_id) -> None:

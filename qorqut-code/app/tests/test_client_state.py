@@ -40,8 +40,8 @@ class States(unittest.TestCase):
         expected = {
             ("codex", "not_signed_in", True): ("cli_not_signed_in", "Helper is set to use Codex, and Codex isn't signed in yet. Sign in under Settings > Agents, or switch Helper to Claude Code there."),
             ("codex", "not_signed_in", False): ("cli_not_signed_in", "Helper is set to use Codex, and Codex isn't signed in yet. Sign in under Settings > Agents, then send again."),
-            ("codex", "not_installed", True): ("cli_unavailable", "Helper is set to use Codex, and Codex isn't installed yet. Download it under Settings > Agents, or switch Helper to Claude Code there."),
-            ("claude", "not_installed", False): ("cli_unavailable", "Helper is set to use Claude Code, and Claude Code isn't installed yet. Download it under Settings > Agents, then send again."),
+            ("codex", "not_installed", True): ("cli_unavailable", "Helper is set to use Codex, and Codex isn't installed yet. Connect it under Settings > Agents, or switch Helper to Claude Code there."),
+            ("claude", "not_installed", False): ("cli_unavailable", "Helper is set to use Claude Code, and Claude Code isn't installed yet. Connect it under Settings > Agents, then send again."),
             ("codex", "too_old", True): ("cli_unavailable", "Helper is set to use Codex, and the Codex on this computer is too old. Download Qorqbot's own copy under Settings > Agents, or switch Helper to Claude Code there."),
             ("codex", "no_version", False): ("cli_unavailable", "Helper is set to use Codex, and the Codex on this computer didn't report its version. Download Qorqbot's own copy under Settings > Agents, then send again."),
             ("codex", "downloading", True): ("cli_unavailable", "Helper is set to use Codex, and Codex is still downloading. Wait for the download to finish under Settings > Agents, or switch Helper to Claude Code there."),
@@ -101,7 +101,7 @@ class Refusal(base.ManagerFixture):
         with self.assertRaises(hosts.ManagedError) as refused:
             manager.ensure_open(self.profile(), 5)
         self.assertEqual(refused.exception.code, "cli_unavailable")
-        self.assertTrue(refused.exception.message.endswith("Download it under Settings > Agents, then send again."))
+        self.assertTrue(refused.exception.message.endswith("Connect it under Settings > Agents, then send again."))
         self.assertEqual(self.launcher.started, [])
 
     def test_a_ready_client_opens_and_an_agent_with_no_client_set_moves_to_the_ready_one(self):

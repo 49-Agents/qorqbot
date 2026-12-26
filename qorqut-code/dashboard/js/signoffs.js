@@ -511,8 +511,12 @@ function sgGroupRows(rows) {
   }
   return groups;
 }
+// A group with no earlier value anywhere shows only its new values.
 function sgRowGroups(rows) {
-  return sgGroupRows(rows).map(g => `<section class="sg-change-group"><h4>${esc(g.target)}</h4><dl class="sg-changes">${g.rows.map(sgRowHtml).join('')}</dl></section>`).join('');
+  return sgGroupRows(rows).map(g => {
+    const added = g.rows.every(r => !r.hidden && !r.text && sgEmptyValue(r.before) && r.after != null);
+    return `<section class="sg-change-group"><h4>${esc(g.target)}</h4><dl class="sg-changes">${g.rows.map(r => sgRowHtml(added ? {...r, create: true} : r)).join('')}</dl></section>`;
+  }).join('');
 }
 function sgJobRows(changes) {
   const rows = [];

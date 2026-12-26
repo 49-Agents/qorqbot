@@ -419,9 +419,11 @@ function mountChatView(host, options = {}) {
     input.scrollTop = document.activeElement === input && input.selectionEnd === input.value.length ? input.scrollHeight : top;
   }
   // With a mouse the text line is tucked away unless the pointer is over the chat, the composer has focus or the microphone is busy.
+  // It stays open while the walkthrough highlights it, and while the conversation is still empty.
   function tuck() {
     if (disposed) return;
-    const open = !hoverDevice || pointerOver || form.contains(document.activeElement) || !!mic?.busy;
+    const open = !hoverDevice || pointerOver || form.contains(document.activeElement) || !!mic?.busy || form.hasAttribute('data-tour-target')
+      || (!!model.empty.text && !model.entries.length && !model.pending.length);
     if (form.classList.contains('gchat-composer-tucked') !== open) return;
     // a reader at the end is kept there at once, before a scroll event could count the new height as leaving it
     const height = scroller.clientHeight, end = shown() && nearBottom() && (atBottom || scroller.scrollTop > lastTop);
@@ -460,6 +462,7 @@ function mountChatView(host, options = {}) {
     }
     listen(form, 'focusin', tuck);
     listen(form, 'focusout', () => setTimeout(tuck));
+    listen(form, 'tourtarget', tuck);
   }
   // the recording waveform narrows the field without resizing the form
   watchSize(resizeComposer, form, ...(mic?.wave ? [mic.wave] : []));
@@ -1416,6 +1419,7 @@ function mountChatView(host, options = {}) {
       prune(pendingNodes, new Set(model.pending.map(item => item.key)));
       arrange(pendingHost, model.pending.map(paintPending));
     }
+    tuck();
     if (!visible) {
       if (mode === 'bottom') deferBottom = true;
       return;

@@ -28,8 +28,10 @@ MANAGED_INPUT_SQL = """s.category='input_request' AND s.state='pending'
 FIRST_CONVERSATION = ("FIRST CONVERSATION: the owner has just installed Qorqbot and has never written to you. Unless you "
                       "have already welcomed them in this conversation, make your next reply the welcome that the get-set-up "
                       "skill describes, not a status report.")
-FIRST_MESSAGE = ("FIRST MESSAGE: the owner has now sent you their first message. Unless a get-set-up run already exists, "
-                 "start the get-set-up workflow now as the get-set-up skill describes, without asking whether they want it.")
+FIRST_MESSAGE = ("FIRST MESSAGE: the owner has now sent you their first message. If you have not answered it yet, first "
+                 "write them one or two short sentences, before any tool call: greet them, by name if they gave it, and say "
+                 "what happens now. Then, unless you already have, start the get-set-up workflow as the get-set-up skill "
+                 "describes, without asking whether they want it, and do not greet them again.")
 
 _HUMAN_ONLY = 'Human-only input requests must remain owner attention'
 _OWNER_ONLY = 'Only the installation owner can configure the global coordinator'

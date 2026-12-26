@@ -304,6 +304,7 @@ browserTest('the Watcher is the first row, says its state and last run, and open
       [`next ${time}`,`Last run ${time}: nothing found`]);
     assert.deepEqual(await shown({state:'queued',next_run_at:null,last_run:{state:'abandoned',finished_at:at,items:0}}),
       ['starting soon',`Last run ${time}: did not finish`]);
+    assert.deepEqual(await shown({state:'no_client',last_run:null}),['waiting for Claude Code or Codex','']);
     assert.deepEqual(await shown({state:'off',can_turn_on:true,last_run:null}),['off','']);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}

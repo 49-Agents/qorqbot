@@ -6,8 +6,8 @@ for when work needs it.
 
 ## Which tools
 
-Use the `tools` output of the about-you step: the owner already chose them in
-the set-up form, so do not ask again. For email, calendar, chat or documents
+Use the `tools` output of the about-you step: the owner already chose them (in
+the set-up form or their first message), so do not ask again. For email, calendar, chat or documents
 without a named service, ask once which one they use. If the list is empty,
 complete the step with an empty list.
 
