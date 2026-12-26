@@ -170,7 +170,8 @@ const onboarding = (() => {
     // The highlighted pane stays live. Something the owner opened in it closes on Esc first; the tour stays.
     if (event.key === 'Escape' && !welcome) {
       const close = document.querySelector('#agpad [data-surface-close]');
-      if (visible(close)) {
+      // An item opened from a queue list shows its way back in Close's place.
+      if (visible(close) || visible(document.querySelector('#agpad .focus-queue-back'))) {
         event.preventDefault(); event.stopImmediatePropagation(); close.click(); notice('');
         card?.querySelector('[data-tour-next]')?.focus({preventScroll: true});
         return;

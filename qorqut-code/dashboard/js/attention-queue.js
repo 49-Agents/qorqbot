@@ -437,9 +437,13 @@ const attentionQueue=(()=>{
         session.handle?.onDispose?.(hooks.onClose);
         if (fromList && session.handle?.addHeaderAction) {
           const back = document.createElement('button');
-          back.type = 'button'; back.className = 'btn-line btn-sm focus-queue-back'; back.textContent = `← ${groupLabels[fromList]}`;
-          back.addEventListener('click',()=>void openList(fromList,host));
+          back.type = 'button'; back.className = 'focus-queue-back'; back.setAttribute('aria-label',`Back to ${groupLabels[fromList]}`);
+          back.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg><span>${esc(groupLabels[fromList])}</span>`;
+          // It stands in Close's place (css/agent-focus.css), so with nothing left in the list it closes.
+          back.addEventListener('click',()=>{if(listItems(fromList,host).length)void openList(fromList,host);else void session.handle?.close?.();});
+          const focused = document.activeElement?.matches?.('.agfocus-close');
           session.handle.addHeaderAction(back);
+          if (focused) back.focus({preventScroll:true});
         }
       }
     } catch (error) {

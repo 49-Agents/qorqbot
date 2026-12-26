@@ -43,6 +43,9 @@
 .agfocus-review-open .agfocus-surface-title{display:block;flex:1 1 auto;order:1;min-width:0;white-space:normal;overflow-wrap:anywhere;color:var(--fg);font-size:17px;font-weight:500;line-height:1.4}
 .agfocus-review-open .agfocus-surface-bar{align-items:flex-start;gap:12px;padding:6px 0 18px}
 .agfocus-review-open .agfocus-surface-title{padding-top:3px}
+.agfocus-review-open .agfocus-surface-bar:has(> .focus-queue-back){padding:4px 0 10px}
+/* A finger's 44px button reaches past the title's first line instead of making the row taller. */
+@media (pointer:coarse){.agfocus-review-open .agfocus-surface-bar .focus-queue-back{margin-block:-6px -11px}}
 .agfocus-review-open .agfocus-surface-body{border:0;border-radius:0;background:none;overflow:hidden}
 .agfocus-review-open .agfocus-expansion-content{padding:0;overflow:hidden}
 .agfocus-review-open .sg-focus.sg-single .sg-rowhead{display:none}

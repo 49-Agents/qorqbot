@@ -31,7 +31,19 @@
 .agent-workspace-app .agpad .tind { border-radius:var(--ag-ctl-radius); background:var(--nav-selected); }
 .agent-workspace-app .agpad .tind::before { display:none; }
 .agent-workspace-app .agpad .tbody { padding:5px 23px 21px; }
-.agent-workspace-app .agpad .tbody:has(> .agfocus) { padding-left:10px; padding-right:11.5px; }
+.agent-workspace-app .agpad .tbody:has(> .agfocus) { padding-top:0; padding-left:10px; padding-right:11.5px; }
+/* The Focus icons sit 8px under the tabs, as one block of controls. */
+.agent-workspace-app .agsplit:not(.phone-compact) > .agpad:has(> .tbody > .agfocus) > .thead { padding-bottom:4px; }
+/* On a touch screen a tab is 44px tall (css/shared.css) and its fill keeps its own height, level with the tab's icon and name.
+   The room this leaves above and below the fill counts as part of the spacing, so the rows stay where they are for a pointer. */
+@media (pointer:coarse) {
+  .agent-workspace-app .agsplit:not(.phone-compact) > .agpad { --ag-tab-room:calc((44px - var(--ag-ctl)) / 2); }
+  .agent-workspace-app .agsplit:not(.phone-compact) > .agpad > .thead { padding-top:calc(var(--ag-header-inset) / .9 - var(--ag-tab-room)); }
+  .agent-workspace-app .agsplit:not(.phone-compact) > .agpad:has(> .tbody > .agfocus) > .thead { padding-bottom:0; }
+  .agent-workspace-app .agsplit:not(.phone-compact) > .agpad > .thead .tind { top:var(--ag-tab-room); }
+  /* No scroll bar takes room here, so the queue chips stay level with the launchers beside them. */
+  .agent-workspace-app .agfocus-surface-board { padding-block:1.5px; }
+}
 .agent-workspace-app .agpad .agfocus > header { margin-bottom:8px; }
 
 /* Focus follows the approved workspace: quiet controls, square attention tiles,

@@ -129,7 +129,7 @@ browserTest('attention selection survives refresh and advances at once on a deci
     assert.deepEqual(board,{bar:'none',border:'0px',fill:'rgba(0, 0, 0, 0)',pad:'0px 0px'});
     assert.equal(await chip('email').getAttribute('aria-current'),'true');
     await page.locator('.focus-queue-row[data-queue-id="long"]').click();
-    assert.equal(await page.locator('.agfocus-surface-action').textContent(),'← Emails');
+    assert.equal(await page.locator('.agfocus-surface-action').textContent(),'Emails');
     assert.notEqual(await page.locator('.agfocus-surface-bar').evaluate(e=>getComputedStyle(e).display),'none');
     await page.waitForSelector('.sg-row[data-id="long"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
     assert.equal(await chip('email').getAttribute('aria-current'),'true');
