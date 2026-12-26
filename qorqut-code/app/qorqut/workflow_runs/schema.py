@@ -1,28 +1,14 @@
-"""The store of workflow runs.
-
-``workflow_runs`` is the record of one run of a saved workflow by one agent. The owner or Ordubashy asks for it, or a
-schedule makes it. It is ``queued`` until it may start, ``running`` while the agent works it, and ends ``done`` (the agent
-finished it), ``abandoned`` (a run in a fresh conversation whose conversation was lost, or could not be started) or
-``cancelled``. ``session`` says where it is worked: ``current`` in the agent's conversation, or ``fresh`` in a conversation
-opened for this run alone; it is empty only for a run a schedule made that has no engine run yet, because the workflow's own
-run block decides it. The steps of the run are the workflow engine's own: ``engine_run_id`` names that run, which the
-host starts when the run is made (a run a schedule made is started a little later, outside the database) and which holds the
-arguments, the steps and the output. ``engine_settled_at`` is when nothing is left to do to the engine run: the run is finished
-and its output recorded, or the engine run was cancelled with the run. ``conversation_id`` and ``attempts``
-belong to a fresh run only; ``closed_at`` is when the conversation of a finished fresh run was dealt with. ``description`` is
-the workflow's description as it was when the run was made, so a notice can say what the run is without reading the catalog.
-"""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
 OWNER = 'workflow-runs'
-RUNS = 'workflow_runs'
-TABLES = (RUNS,)
+TABLES = (RUNS,) = ('workflow_runs',)
 INDEXES = ('workflow_runs_state', 'workflow_runs_agent')
 
 SESSIONS = ('current', 'fresh')
 RUN_STATES = ('queued', 'running', 'done', 'abandoned', 'cancelled')
 
+# engine_settled_at: nothing is left to do to the engine run; closed_at: a finished fresh run's conversation was dealt with.
 SCHEMA = (
     '''CREATE TABLE workflow_runs (
  id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
@@ -55,3 +41,12 @@ SCHEMA = (
 def storage_contribution() -> StorageContribution:
     plain = TableSpec(('id',), mutable=True, revision_column=None)
     return StorageContribution(OWNER, {RUNS: plain}, schema=SCHEMA)
+
+
+def new_run(identity, workflow, agent_id, at, arguments, *, session, schedule_id, requested_by, requested_kind) -> dict:
+    """A queued run row; its key order is the order a plan's preview lists the fields."""
+    unset = dict.fromkeys(('engine_run_id', 'engine_settled_at', 'conversation_id'))
+    later = dict.fromkeys(('started_at', 'seen_at', 'finished_at', 'closed_at', 'result_json'))
+    return {'id': identity, 'workflow_ref': workflow, 'description': '', 'agent_id': agent_id, 'session': session,
+            'state': 'queued', 'requested_by': requested_by, 'requested_kind': requested_kind, 'schedule_id': schedule_id,
+            'arguments_json': arguments, **unset, 'attempts': 0, 'queued_at': at, **later}

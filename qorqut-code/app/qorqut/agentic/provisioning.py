@@ -1,9 +1,3 @@
-"""Explicit offline provisioning of the private Overseer and application-executor roots.
-
-Nothing here runs on open, chat admission, a read or a scheduled job. Preparation is read-only; apply creates only the
-missing directories, always 0700 under the configured instance, and refuses symlinks, foreign ownership or wider modes
-instead of repairing them. The Operations ``.runtime`` parent keeps its established policy.
-"""
 from __future__ import annotations
 
 import os
@@ -12,6 +6,8 @@ from pathlib import Path
 from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
 
+from .support import crosses_link, is_count
+
 MODE = 0o700
 ROOTS = (
     ("overseer", lambda paths: paths.operations / ".runtime" / "overseer"),
@@ -19,110 +15,115 @@ ROOTS = (
     ("application_worktrees", lambda paths: paths.operations / ".agentic-worktrees"),
     ("application_states", lambda paths: paths.runtime / "agentic-worktrees"),
 )
-# Every root is created directly under one already-established parent; only the parts below that parent must be private.
-BASES = {"overseer": lambda paths: paths.runtime,
-         "overseer_archive": lambda paths: paths.runtime,
-         "application_worktrees": lambda paths: paths.operations,
-         "application_states": lambda paths: paths.runtime}
+# The established folder of each root: only what lies below it has to be private.
+BASES = {name: (lambda paths: paths.operations) if name == "application_worktrees" else (lambda paths: paths.runtime)
+         for name, _ in ROOTS}
+
+
+def _located(paths):
+    return [(name, locate(paths), BASES[name](paths)) for name, locate in ROOTS]
+
+
+def _refusal(path, prefix):
+    if path.is_symlink():
+        return "unsafe_symlink"
+    if not path.exists():
+        return None
+    if not path.is_dir():
+        return prefix + "not_directory"
+    info = private_files.stat_folder(path)
+    if not private_files.is_mine(info):
+        return prefix + "owner"
+    return None if private_files.is_private(info) else prefix + "permissions"
 
 
 def _unsafe_parent(path: Path, base: Path):
-    current = path
-    while current != base:
-        if current.is_symlink():
-            return "unsafe_symlink"
-        if current.exists():
-            if not current.is_dir():
-                return "unsafe_parent_not_directory"
-            status = private_files.stat_folder(current)
-            if not private_files.is_mine(status):
-                return "unsafe_parent_owner"
-            if not private_files.is_private(status):
-                return "unsafe_parent_permissions"
-        current = current.parent
+    while path != base:
+        if reason := _refusal(path, "unsafe_parent_"):
+            return reason
+        path = path.parent
     return None
 
 
 def inspect(path: Path, base: Path):
-    """One bounded status: missing, ready or the exact refusal this path would cause."""
-    unsafe = _unsafe_parent(path, base)
-    if unsafe:
-        return unsafe
-    if not path.exists():
-        return "missing"
-    if path.is_symlink():
-        return "unsafe_symlink"
-    if not path.is_dir():
-        return "unsafe_not_directory"
-    status = private_files.stat_folder(path)
-    if not private_files.is_mine(status):
-        return "unsafe_owner"
-    if not private_files.is_private(status):
-        return "unsafe_permissions"
-    return "ready"
+    """``missing``, ``ready`` or the ``unsafe_...`` reason that refuses this path."""
+    if reason := _unsafe_parent(path, base):
+        return reason
+    # The walk above skips a path that is its own base.
+    return (_refusal(path, "unsafe_") or "ready") if path.exists() else "missing"
 
 
 def plan(paths) -> dict:
-    """Read-only: what a fresh/offline provisioning would create or refuse."""
-    items = []
-    for name, locate in ROOTS:
-        path = locate(paths)
-        items.append({"name": name, "path": str(path), "state": inspect(path, BASES[name](paths))})
-    unsafe = [item for item in items if item["state"].startswith("unsafe_")]
-    return {"schema_version": 1, "mode": "0700", "items": items,
-            "complete": not unsafe, "conflicts": [{"path": item["path"], "reason": item["state"]} for item in unsafe]}
+    items = [{"name": name, "path": str(path), "state": inspect(path, base)} for name, path, base in _located(paths)]
+    conflicts = [{"path": item["path"], "reason": item["state"]} for item in items if item["state"].startswith("unsafe_")]
+    return {"schema_version": 1, "mode": "0700", "items": items, "complete": not conflicts, "conflicts": conflicts}
+
+
+def identity(folder):
+    """What proves later that a root, given as a path or an open folder, is still the same one."""
+    info = private_files.stat_folder(folder)
+    return {"device": info.st_dev, "inode": info.st_ino, "mode": private_files.mode_of(info, mask=0o7777),
+            "uid": private_files.owner_of(info)}
+
+
+def is_identity(value):
+    return isinstance(value, dict) and set(value) == {"device", "inode", "mode", "uid"} and all(map(is_count, value.values()))
+
+
+def receipt(items):
+    """The result of a provisioning that found these planned ``items`` and created the missing ones."""
+    names = {state: [item["name"] for item in items if item["state"] == state] for state in ("missing", "ready")}
+    return {"schema_version": 1, "mode": "0700", "created": names["missing"], "preserved": names["ready"],
+            "items": [{**item, "state": "ready"} for item in items]}
+
+
+def _unavailable(message):
+    return DomainError("overseer_storage_unavailable", message)
 
 
 def _create_root(paths, name):
-    """Create one explicitly named missing root, leaving journaling to the caller."""
-    roots = dict(ROOTS)
-    if name not in roots:
-        raise DomainError("overseer_storage_unavailable", "Unknown private provisioning root")
-    path = roots[name](paths)
-    if inspect(path, BASES[name](paths)) != 'missing':
-        raise DomainError("overseer_storage_unavailable", "The private provisioning root is no longer missing")
-    parent = path.parent
-    if not parent.is_absolute() or any(p.is_symlink() for p in (parent, *parent.parents)):
-        raise DomainError("overseer_storage_unavailable", "Unsafe private provisioning parent")
-    parentfd = private_files.open_folder(parent)
+    """Create one missing root durably and return its identity."""
+    found = next(((path, base) for known, path, base in _located(paths) if known == name), None)
+    if found is None:
+        raise _unavailable("Unknown private provisioning root")
+    path = found[0]
+    if inspect(*found) != "missing":
+        raise _unavailable("The private provisioning root is no longer missing")
+    if not path.is_absolute() or crosses_link(path.parent):
+        raise _unavailable("Unsafe private provisioning parent")
+    parent = private_files.open_folder(path.parent)
     try:
-        private_files.make_folder(parentfd, path.name, mode=MODE)
-        child = private_files.open_child_folder(parentfd, path.name)
+        private_files.make_folder(parent, path.name, mode=MODE)
+        child = private_files.open_child_folder(parent, path.name)
         try:
             private_files.set_private(child, mode=MODE)
             private_files.sync_folder(child)
-            info = private_files.stat_folder(child)
-            private_files.sync_folder(parentfd)
-            return {'device': info.st_dev, 'inode': info.st_ino,
-                    'mode': private_files.mode_of(info, mask=0o7777), 'uid': private_files.owner_of(info)}
+            created = identity(child)
+            private_files.sync_folder(parent)
         finally:
             child.close()
     finally:
-        parentfd.close()
+        parent.close()
+    return created
 
 
 def apply(paths) -> dict:
-    """Create the missing roots with mode 0700; preserve every correct existing one; refuse anything else."""
-    runtime_parent = paths.operations / ".runtime"
-    if runtime_parent.is_symlink() or not runtime_parent.is_dir():
-        raise DomainError("overseer_storage_unavailable",
-                          "The Operations .runtime parent must exist before private provisioning")
-    created, preserved = [], []
-    for name, locate in ROOTS:
-        path = locate(paths)
-        state = inspect(path, BASES[name](paths))
+    """Create the missing roots; an unsafe one is refused, never repaired."""
+    established = paths.operations / ".runtime"
+    if established.is_symlink() or not established.is_dir():
+        raise _unavailable("The Operations .runtime parent must exist before private provisioning")
+    names = {"missing": [], "ready": []}
+    for name, path, base in _located(paths):
+        state = inspect(path, base)
+        if state not in names:
+            raise _unavailable(f"Cannot provision {name}: {state}; repair the path explicitly, never silently")
+        names[state].append(name)
         if state == "ready":
-            preserved.append(name)
             continue
-        if state != "missing":
-            raise DomainError("overseer_storage_unavailable",
-                              f"Cannot provision {name}: {state}; repair the path explicitly, never silently")
-        parent = path.parent
-        if parent != paths.operations and parent != paths.runtime and not parent.is_dir():
-            os.makedirs(parent, mode=MODE, exist_ok=False)
-            private_files.set_private(parent, mode=MODE)
+        if path.parent not in (paths.operations, paths.runtime) and not path.parent.is_dir():
+            os.makedirs(path.parent, mode=MODE)
+            private_files.set_private(path.parent, mode=MODE)
         os.mkdir(path, MODE)
         private_files.set_private(path, mode=MODE)
-        created.append(name)
-    return {"schema_version": 1, "mode": "0700", "created": created, "preserved": preserved,
+    return {"schema_version": 1, "mode": "0700", "created": names["missing"], "preserved": names["ready"],
             "items": plan(paths)["items"]}

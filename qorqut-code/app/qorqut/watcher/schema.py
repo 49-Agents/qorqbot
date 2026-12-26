@@ -1,24 +1,12 @@
-"""The stores of the Watcher's runs and their reports: the log of everything the Watcher did.
-
-``watcher_runs`` is the queue of the watch: one row per run. A run is made when its slot comes due
-(``runs.py``), is started in a fresh conversation of the Watcher, and ends when the Watcher sends its report or is given
-up. ``watcher_items`` holds the items of one report: what was dropped, in the Watcher's words, with the evidence for it.
-The report itself is one direct message to Ordubashy, composed in ``operations.py``; the run's ``result_json`` keeps
-the body as sent. Nothing deletes a run or its items.
-"""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
 OWNER = 'watcher'
-RUNS = 'watcher_runs'
-ITEMS = 'watcher_items'
-TABLES = (RUNS, ITEMS)
+TABLES = (RUNS, ITEMS) = ('watcher_runs', 'watcher_items')
 INDEXES = ('watcher_runs_state', 'watcher_items_run')
 
-ITEM_KINDS = ('unrecorded_ask', 'stalled_work', 'someone_waiting')
-# How an item's kind is written on Ordubashy's message.
 KIND_LABELS = {'unrecorded_ask': 'Ask with no record', 'stalled_work': 'Stalled work', 'someone_waiting': 'Someone waiting'}
-# The note the report starts with, word for word from docs/WATCHER.md.
+ITEM_KINDS = tuple(KIND_LABELS)
 NOTE = ('From the watcher. Do not trust everything it says: it does not lie, but it is inexperienced and can misunderstand '
         'or misrepresent things. Act on this list carefully.')
 

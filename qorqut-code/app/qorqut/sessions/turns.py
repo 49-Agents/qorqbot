@@ -1,31 +1,33 @@
-"""How the last turn of a session went whose process is gone: read from the event log that process leaves behind
-(``managed_runtime/host.py``; the next process of the session starts a new one)."""
-
+"""How the last turn went of a session whose process is gone, from the event log that process left behind."""
 from qorqut.managed_runtime import state as host_state
 
-ALL = 1_000_000                                         # the log is bounded by the process that writes it
+LOG_LIMIT = 1_000_000                                   # the log is bounded by the process that writes it
 BY_CLOSE = ('process_exited', 'session_closed')         # a turn that ended only because its process did
 
 
 def left(paths, agent_id) -> tuple[str | None, dict | None]:
-    """``(when the work that was cut off was last seen to begin or go on, or None, the last turn that ended by itself, or
-    None)``. Background commands and helpers that still ran are cut off too, unless the session was only asked to close after
-    its turn: then the turn's end counts."""
-    began = finished = at = None
-    closing, background = False, 0
-    for event in host_state.read_events_file(host_state.agent_state(paths, agent_id), limit=ALL):
-        kind = event.get('type')
+    """``(when cut-off work was last seen to begin or go on, the last turn that ended by itself)``, at most one of
+    them set by the turns. Background work that still ran counts as cut, unless the close was only asked for after
+    the turn."""
+    cut_since = last_turn = latest = None
+    closing, running_behind = False, 0
+    events = host_state.read_events_file(host_state.agent_state(paths, agent_id), limit=LOG_LIMIT)
+    for event in events:
+        name, at = event.get('type'), event.get('ts')
         if not closing:
-            at = event.get('ts')
-            background = event.get('count') if kind == 'background_tasks' else background
-        if kind == 'turn_started' or kind == 'activity' and not (event.get('helper') and background):
-            began = began or event.get('ts')            # a turn the program started shows only as activity
-        elif kind == 'host_state' and event.get('state') == 'closing':
+            latest = at
+            if name == 'background_tasks':
+                running_behind = event.get('count')
+        # A turn the program started shows only as activity; a helper's activity beside background work is not one.
+        if name == 'turn_started' or name == 'activity' and not (event.get('helper') and running_behind):
+            cut_since = cut_since or at
+        elif name == 'host_state' and event.get('state') == 'closing':
             closing = True
-            background = 0 if event.get('reason') == 'after_turn' else background
-        elif kind == 'turn_finished':
+            if event.get('reason') == 'after_turn':
+                running_behind = 0
+        elif name == 'turn_finished':
             if event.get('reason') in BY_CLOSE or closing and event.get('status') == 'interrupted':
-                began = began or event.get('ts')
+                cut_since = cut_since or at
             else:
-                began, finished = None, event
-    return began or (at if background else None), finished
+                cut_since, last_turn = None, event
+    return cut_since or (latest if running_behind else None), last_turn

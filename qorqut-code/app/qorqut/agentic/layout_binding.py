@@ -1,201 +1,189 @@
-"""Read-only migrated binding construction from retained layout evidence."""
-from __future__ import annotations
-
-import base64
 from copy import deepcopy
 import json
-import hashlib
-import re
 
 from qorqut import file_identity
 from qorqut.private_files import read_private_file
 from qorqut_agentic.changes import normalize_attribution
-from . import layout_git, layout_intent
-from .layout_inspection import transform_legacy, transform_inventory, validate_catalog
-from .plans import build_import_plan, _validate_manifest
-from .support import canonical, digest, relative
-from .upgrade import MAX_RECORD, _unique, history_directory, history_snapshot
 
-_SHA = re.compile(r'[0-9a-f]{64}\Z')
-_OID = re.compile(r'[0-9a-f]{40}\Z')
-_RESOURCE = 'qorqut-agentic/src/qorqut_agentic/resources/defaults/user-preferences'
+from . import layout_git, layout_intent
+from .installation import REQUIRED_REFS, SEEDS, _require, _verify_inventory
+from .layout_files import without_mode
+from .layout_inspection import transform_inventory, transform_legacy, validate_catalog
+from .layout_intent import PREFERENCES as _RESOURCE, _conflict, body_of, complete_plan, object_id
+from .plans import _validate_manifest, build_import_plan
+from .support import HEX, canonical, digest, is_hex, is_instance_id, relative, sealed, without
+from .upgrade import MAX_RECORD, _unique, history_directory, history_snapshot
+from .view import HostAgenticView
+
+PLAN_KEYS = {"schema_version", "kind", "layout_change", "binding", "export", "selected_extensions", "preservation", "path_map", "ref_map",
+             "rewrites", "files", "target_inventory", "identity", "state", "git", "legacy_authored_files", "existing_authored_files",
+             "preference_seed", "conflicts", "complete", "plan_digest"}
+_SHA, _OID = HEX[64], HEX[40]
+_SINGLETON = {"agentic.yaml", "SKILL.md"}
 
 
 def validate_legacy_provenance(prior):
-    """Validate supported legacy supplier records before any migration effect."""
-    for key, resource, required in (
-        ('management_seed', 'management', {'agentic.yaml', 'bootstrap.md', 'skills/manage/SKILL.md'}),
-        ('overseer_seed', 'overseer', {'agentic.yaml', 'instructions/extract.md'}),
-    ):
-        seed = prior.get(key)
-        if (not isinstance(seed, dict) or set(seed) != {'distribution', 'version', 'resource', 'files'}
-                or seed['distribution'] != 'qorqut-agentic' or not isinstance(seed['version'], str)
-                or not seed['version'].strip() or seed['resource'] != 'qorqut_agentic/resources/' + resource
-                or not isinstance(seed['files'], dict) or not required <= seed['files'].keys()
-                or len(seed['files']) > 100000):
-            raise ValueError('Unsupported legacy ' + key + ' provenance')
-        for path, sha in seed['files'].items():
+    for key, folder, required in (("management_seed", "management", SEEDS["agentic-management"][1]),
+                                  ("overseer_seed", "overseer", SEEDS["overseer"][1][:2])):
+        seed, message = prior.get(key), f"Unsupported legacy {key} provenance"
+        _require(isinstance(seed, dict) and set(seed) == {"distribution", "version", "resource", "files"}
+                 and seed["distribution"] == "qorqut-agentic" and isinstance(seed["version"], str) and seed["version"].strip()
+                 and seed["resource"] == "qorqut_agentic/resources/" + folder and isinstance(seed["files"], dict)
+                 and set(required) <= seed["files"].keys() and len(seed["files"]) <= 100000, message)
+        for path, sha in seed["files"].items():
             try:
                 relative(path)
             except (ValueError, TypeError) as exc:
-                raise ValueError('Unsupported legacy ' + key + ' provenance') from exc
-            if len(path) > 4096 or len(path.split('/')) > 64 or not isinstance(sha, str) or not _SHA.fullmatch(sha):
-                raise ValueError('Unsupported legacy ' + key + ' provenance')
+                raise ValueError(message) from exc
+            _require(len(path) <= 4096 and path.count("/") < 64 and is_hex(sha), message)
+
+
+def _check_prior(prior, prior_sha256, plan):
+    selected = prior.get("selected_extensions")
+    _require(is_instance_id(prior.get("instance_id")) and isinstance(prior.get("root"), str) and isinstance(prior.get("state"), str)
+             and is_hex(prior.get("initial_commit"), 40) and is_hex(prior.get("source_manifest_sha256")) and isinstance(selected, list)
+             and all(isinstance(value, str) and value for value in selected) and selected == sorted(set(selected)),
+             "Malformed prior binding identity or selection")
+    keys, preservation = ("version", "instance_id", "root", "state", "source_manifest_sha256"), plan["preservation"]
+    _require(plan["binding"] == {**{key: prior.get(key) for key in keys}, "record_sha256": prior_sha256}
+             and plan["selected_extensions"] == selected and prior["inventory_sha256"] == digest(prior["inventory"])
+             and preservation["original_import_manifest"] == prior["import_manifest"]
+             and preservation["original_seed_provenance"] == {
+                 key: prior[key] for key in ("management_seed", "overseer_seed", "preferences_seed") if key in prior},
+             "Prior binding does not match reviewed plan")
+    _validate_manifest(prior["import_manifest"])
+    validate_legacy_provenance(prior)
+
+
+def _check_git(git, plan, intent):
+    _require(git["phase"] == "git_published" and git["plan_digest"] == plan["plan_digest"]
+             and git["intent_sha256"] == intent["receipt_sha256"] and git["attribution"] == intent["attribution"]
+             and git["parent"] == intent["head"] and git["original_index_sha256"] == intent["index"]["sha256"]
+             and is_hex(git["commit"], 40) and is_hex(git["relocation_sha256"]), "Completed Git receipt does not match intent")
+    _require(object_id(layout_git.commit_body(git["tree"], git["parent"], git), "commit") == git["commit"]
+             and git["identity"] == layout_git._IDENTITY and git["message"] == layout_git._message(plan)
+             and file_identity.records_match(without_mode(git["root"]), plan["identity"]["root"]), "Completed Git commit identity mismatch")
+
+
+def _authored(plan, intent):
+    metadata = {**plan["legacy_authored_files"], **plan["existing_authored_files"]}
+    authored = {path: body_of(item) for path, item in intent["authored"].items()}
+    _require(authored.keys() == metadata.keys(), "Incomplete retained authored evidence")
+    for path, item in intent["authored"].items():
+        body = authored[relative(path)]
+        _require(digest(body) == item["sha256"] and metadata[path] == {"sha256": item["sha256"], "mode": item["mode"], "bytes": len(body)},
+                 "Retained authored evidence mismatch")
+    return authored
+
+
+def _exported_preferences(plan, intent, files):
+    """``(provenance, files)`` of preferences that the plan takes from the export."""
+    seed = plan["preference_seed"]
+    _require(intent["schema_version"] == 2, "Missing retained export manifest evidence for verified preferences")
+    manifest = body_of(intent["export_manifest"])
+    _require(intent["export_manifest"]["sha256"] == digest(manifest), "Retained export manifest checksum mismatch")
+    layout_intent._manifest(manifest, plan)
+    _require(isinstance(seed, dict) and set(seed) == {"source_manifest_sha256", "resource", "supplier_commit", "supplier_tree", "files"}
+             and seed["resource"] == _RESOURCE and isinstance(seed["files"], dict) and _SINGLETON <= seed["files"].keys(),
+             "Invalid verified preference provenance")
+    seeded = {}
+    for path, sha in seed["files"].items():
+        target = "user-preferences/" + relative(path)
+        _require(is_hex(sha) and target in files and digest(files[target]) == sha, "Verified preference seed bytes mismatch")
+        seeded[target] = files[target]
+    return {"kind": "layout_verified_export_seed", **deepcopy(seed)}, seeded
+
+
+def _preserved_preferences(plan, prior_sha256, authored):
+    _require(plan["preference_seed"] is None, "Unexpected preference seed")
+    old, current = ({path.removeprefix(prefix): digest(body) for path, body in authored.items() if path.startswith(prefix)}
+                    for prefix in ("packages/user-preferences/", "user-preferences/"))
+    _require(bool(old) != bool(current), "Ambiguous preserved preferences")
+    files = old or current
+    _require(_SINGLETON <= files.keys(), "Missing preserved preferences singleton")
+    _require(all(plan["path_map"].get("packages/user-preferences/" + path) == ["user-preferences/" + path] for path in old),
+             "Invalid preserved preferences mapping")
+    return {"kind": "preserved_existing", "prior_binding_sha256": prior_sha256, "files": files}, {}
+
+
+def _check_projection(prior, target, projected):
+    required = dict(REQUIRED_REFS)
+    kinds = {f"{package['id']}/{entry['id']}": entry["kind"] for package in target["packages"] for entry in package["entries"]}
+    for binding in target["bindings"]:
+        if binding["enabled"]:
+            for ref in binding["entry_refs"]:
+                required.setdefault(ref, (kinds[ref], None))
+    _require(not validate_catalog(projected, required_refs=required), "Projected catalogue or required native bindings invalid")
+    _require(all(asset.get("destination") in projected for asset in target["assets"]
+                 if asset.get("enabled") and asset.get("kind") in ("instruction", "skill", "manifest", "metadata")),
+             "Missing required projected native asset")
+    HostAgenticView(None, target)
+    _verify_inventory(target, prior["selected_extensions"], prior["source_manifest_sha256"])
 
 
 def derive_record(prior, prior_raw, plan, intent, git=None):
-    """Derive a projection; add final upgrade metadata when a Git receipt exists.
+    """The migrated binding, from retained evidence alone. Without the Git journal it is only a projection that cannot be activated."""
+    _require(json.loads(prior_raw, object_pairs_hook=_unique) == prior, "Prior binding bytes differ from supplied record")
+    _require(all(isinstance(receipt, dict) and receipt.get("receipt_sha256") == digest(without(receipt, "receipt_sha256"))
+                 for receipt in (intent, *(() if git is None else (git,)))), "Layout receipt checksum mismatch")
+    prior_sha256 = digest(prior_raw)
+    _require(complete_plan(plan) and set(plan) == PLAN_KEYS and intent["plan"] == plan and intent["prior_binding_sha256"] == prior_sha256,
+             "Invalid layout plan or prior binding link")
+    normalize_attribution(intent["attribution"], trust="host_installer")
+    _check_prior(prior, prior_sha256, plan)
+    if git is not None:
+        _check_git(git, plan, intent)
+    authored = _authored(plan, intent)
+    mapping = transform_legacy({path: body for path, body in authored.items() if path.startswith("packages/")})
+    target, errors = transform_inventory(prior["inventory"], mapping)
+    _require(not mapping["conflicts"] and not errors and target == plan["target_inventory"]
+             and all(mapping[key] == plan[key] for key in ("path_map", "ref_map", "rewrites")),
+             "Layout mapping or target inventory differs from prior")
+    files = {path: body_of(item) for path, item in plan["files"].items()}
+    _require(all(set(item) == {"sha256", "content_base64"} and item["sha256"] == digest(files[path]) for path, item in plan["files"].items()),
+             "Target file bytes mismatch")
+    origin = plan["preservation"]["preference_origin"]
+    _require(origin in ("verified_export_seed", "preserved_existing"), "Unknown preference origin")
+    preferences, seeded = (_exported_preferences(plan, intent, files) if origin == "verified_export_seed"
+                           else _preserved_preferences(plan, prior_sha256, authored))
+    _require(files == {**mapping["files"], **seeded}, "Target bytes differ from reviewed transformation")
+    _check_projection(prior, target, {**{path: body for path, body in authored.items() if not path.startswith("packages/")}, **files})
+    record = {key: prior[key] for key in ("instance_id", "root", "state", "source_manifest_sha256", "selected_extensions", "initial_commit",
+                                          "management_seed", "overseer_seed")}
+    record.update(version=2, inventory=target, inventory_sha256=digest(target), preferences_seed=preferences, import_manifest=sealed({
+        "schema_version": 1, "source_digest": target["source_digest"], "plan_digest": plan["plan_digest"],
+        "previous_import_digest": prior["import_manifest"]["manifest_digest"],
+        "existing_digest": digest({path: item["sha256"] for path, item in intent["authored"].items()}),
+        "files": build_import_plan(target)["desired_files"], "bindings": target["bindings"]}, "manifest_digest"))
+    if git is not None:
+        record["layout_upgrade"] = {
+            "format_version": 1, "plan_digest": plan["plan_digest"], "prior_binding_sha256": prior_sha256,
+            "intent_sha256": intent["receipt_sha256"], "git_receipt_sha256": git["receipt_sha256"], "resulting_commit": git["commit"],
+            "preference_origin": origin}
+    return deepcopy(record)
 
-    A projection without a receipt is not a candidate and cannot be activated.
-    """
-    from .installation import _verify_inventory, OVERSEER_REFS
-    from .view import HostAgenticView
-    if json.loads(prior_raw, object_pairs_hook=_unique) != prior:
-        raise ValueError('Prior binding bytes differ from supplied record')
-    if (not isinstance(intent, dict) or intent.get('receipt_sha256') != digest({k: v for k, v in intent.items() if k != 'receipt_sha256'})
-            or (git is not None and (not isinstance(git, dict) or git.get('receipt_sha256') != digest({k: v for k, v in git.items() if k != 'receipt_sha256'})))):
-        raise ValueError('Layout receipt checksum mismatch')
-    if (not isinstance(plan, dict) or set(plan) != {'schema_version', 'kind', 'layout_change', 'binding', 'export', 'selected_extensions', 'preservation', 'path_map', 'ref_map', 'rewrites', 'files', 'target_inventory', 'identity', 'state', 'git', 'legacy_authored_files', 'existing_authored_files', 'preference_seed', 'conflicts', 'complete', 'plan_digest'} or plan.get('schema_version') != 2 or plan.get('kind') != 'agentic_layout_v2'
-            or plan.get('layout_change') is not True or plan.get('complete') is not True or plan.get('conflicts') != []
-            or not isinstance(plan.get('plan_digest'), str) or not _SHA.fullmatch(plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']
-            or intent['plan'] != plan or intent['prior_binding_sha256'] != digest(prior_raw)):
-        raise ValueError('Invalid layout plan or prior binding link')
-    normalize_attribution(intent['attribution'], trust='host_installer')
-    if (not isinstance(prior.get('instance_id'), str) or not re.fullmatch(r'inst_[0-9a-f]{32}', prior['instance_id'])
-            or not isinstance(prior.get('root'), str) or not isinstance(prior.get('state'), str)
-            or not isinstance(prior.get('initial_commit'), str) or not _OID.fullmatch(prior['initial_commit'])
-            or not isinstance(prior.get('source_manifest_sha256'), str) or not _SHA.fullmatch(prior['source_manifest_sha256'])
-            or not isinstance(prior.get('selected_extensions'), list)
-            or not all(isinstance(v, str) and v for v in prior['selected_extensions'])
-            or prior['selected_extensions'] != sorted(set(prior['selected_extensions']))):
-        raise ValueError('Malformed prior binding identity or selection')
-    binding = plan['binding']
-    if (binding != {k: prior.get(k) for k in ('version', 'instance_id', 'root', 'state', 'source_manifest_sha256')} | {'record_sha256': digest(prior_raw)}
-            or plan['selected_extensions'] != prior['selected_extensions']
-            or prior['inventory_sha256'] != digest(prior['inventory'])
-            or plan['preservation']['original_import_manifest'] != prior['import_manifest']
-            or plan['preservation']['original_seed_provenance'] != {k: prior[k] for k in ('management_seed', 'overseer_seed', 'preferences_seed') if k in prior}):
-        raise ValueError('Prior binding does not match reviewed plan')
-    _validate_manifest(prior['import_manifest'])
-    validate_legacy_provenance(prior)
-    if git is not None and (git['phase'] != 'git_published' or git['plan_digest'] != plan['plan_digest']
-            or git['intent_sha256'] != intent['receipt_sha256'] or git['attribution'] != intent['attribution']
-            or git['parent'] != intent['head'] or git['original_index_sha256'] != intent['index']['sha256']
-            or not _OID.fullmatch(git['commit']) or not _SHA.fullmatch(git['relocation_sha256'])):
-        raise ValueError('Completed Git receipt does not match intent')
-    if git is not None:
-        identity = layout_git._IDENTITY
-        body = (f"tree {git['tree']}\nparent {git['parent']}\n"
-                f"author {identity['name']} <{identity['email']}> {git['timestamp']} +0000\n"
-                f"committer {identity['name']} <{identity['email']}> {git['timestamp']} +0000\n\n"
-                + git['message']).encode()
-        oid = hashlib.sha1(b'commit ' + str(len(body)).encode() + b'\0' + body).hexdigest()
-        if (oid != git['commit'] or git['identity'] != identity
-                or git['message'] != 'Agentic layout migration\n\nAgentic-layout-plan: ' + plan['plan_digest'] + '\n'
-                or not file_identity.records_match({k: git['root'][k] for k in ('device', 'inode')}, plan['identity']['root'])):
-            raise ValueError('Completed Git commit identity mismatch')
-    authored = {p: base64.b64decode(v['content_base64'], validate=True) for p, v in intent['authored'].items()}
-    metadata = {**plan['legacy_authored_files'], **plan['existing_authored_files']}
-    if set(authored) != set(metadata):
-        raise ValueError('Incomplete retained authored evidence')
-    for p, v in intent['authored'].items():
-        relative(p)
-        if (digest(authored[p]) != v['sha256'] or metadata[p] != {'sha256': v['sha256'], 'mode': v['mode'], 'bytes': len(authored[p])}):
-            raise ValueError('Retained authored evidence mismatch')
-    legacy = {p: b for p, b in authored.items() if p.startswith('packages/')}
-    mapping = transform_legacy(legacy)
-    target, errors = transform_inventory(prior['inventory'], mapping)
-    if (mapping['conflicts'] or errors or any(mapping[k] != plan[k] for k in ('path_map', 'ref_map', 'rewrites'))
-            or target != plan['target_inventory']):
-        raise ValueError('Layout mapping or target inventory differs from prior')
-    files = {p: base64.b64decode(v['content_base64'], validate=True) for p, v in plan['files'].items()}
-    if any(set(v) != {'sha256', 'content_base64'} or v['sha256'] != digest(files[p]) for p, v in plan['files'].items()):
-        raise ValueError('Target file bytes mismatch')
-    origin = plan['preservation']['preference_origin']
-    if origin == 'verified_export_seed':
-        seed = plan['preference_seed']
-        if intent['schema_version'] != 2:
-            raise ValueError('Missing retained export manifest evidence for verified preferences')
-        manifest_bytes = base64.b64decode(intent['export_manifest']['content_base64'], validate=True)
-        if intent['export_manifest']['sha256'] != digest(manifest_bytes):
-            raise ValueError('Retained export manifest checksum mismatch')
-        layout_intent._manifest(manifest_bytes, plan)
-        if (not isinstance(seed, dict) or set(seed) != {'source_manifest_sha256', 'resource', 'supplier_commit', 'supplier_tree', 'files'}
-                or seed['resource'] != _RESOURCE or not isinstance(seed['files'], dict)
-                or not {'agentic.yaml', 'SKILL.md'} <= seed['files'].keys()):
-            raise ValueError('Invalid verified preference provenance')
-        for p, sha in seed['files'].items():
-            relative(p)
-            if not isinstance(sha, str) or not _SHA.fullmatch(sha) or files.get('user-preferences/' + p) is None or digest(files['user-preferences/' + p]) != sha:
-                raise ValueError('Verified preference seed bytes mismatch')
-        seeded = {'user-preferences/' + p: files['user-preferences/' + p] for p in seed['files']}
-        preferences = {'kind': 'layout_verified_export_seed', **deepcopy(seed)}
-    elif origin == 'preserved_existing':
-        if plan['preference_seed'] is not None:
-            raise ValueError('Unexpected preference seed')
-        old = {p.removeprefix('packages/user-preferences/'): digest(b) for p, b in authored.items() if p.startswith('packages/user-preferences/')}
-        current = {p.removeprefix('user-preferences/'): digest(b) for p, b in authored.items() if p.startswith('user-preferences/')}
-        if bool(old) == bool(current):
-            raise ValueError('Ambiguous preserved preferences')
-        preserved = old or current
-        if not {'agentic.yaml', 'SKILL.md'} <= preserved.keys():
-            raise ValueError('Missing preserved preferences singleton')
-        if old and any(plan['path_map'].get('packages/user-preferences/' + p) != ['user-preferences/' + p] for p in old):
-            raise ValueError('Invalid preserved preferences mapping')
-        preferences = {'kind': 'preserved_existing', 'prior_binding_sha256': digest(prior_raw), 'files': preserved}
-        seeded = {}
-    else:
-        raise ValueError('Unknown preference origin')
-    if files != {**mapping['files'], **seeded}:
-        raise ValueError('Target bytes differ from reviewed transformation')
-    projected = {**{p: b for p, b in authored.items() if not p.startswith('packages/')}, **files}
-    required = {'agentic-management/bootstrap': ('instruction', None), 'agentic-management/manage': ('skill', None),
-                'user-preferences/preferences': ('skill', 'user-preferences/SKILL.md')}
-    required.update({ref: ('workflow' if ref.rsplit('/', 1)[1] in ('extract', 'review', 'apply') else 'instruction', None) for ref in OVERSEER_REFS})
-    for binding_row in target['bindings']:
-        if binding_row['enabled']:
-            for ref in binding_row['entry_refs']:
-                required.setdefault(ref, (next(e['kind'] for p in target['packages'] if p['id'] == ref.split('/')[0] for e in p['entries'] if e['id'] == ref.split('/')[1]), None))
-    if validate_catalog(projected, required_refs=required):
-        raise ValueError('Projected catalogue or required native bindings invalid')
-    for asset in target['assets']:
-        if (asset.get('enabled') and asset.get('kind') in ('instruction', 'skill', 'manifest', 'metadata')
-                and asset.get('destination') not in projected):
-            raise ValueError('Missing required projected native asset')
-    HostAgenticView(None, target)
-    _verify_inventory(target, prior['selected_extensions'], prior['source_manifest_sha256'])
-    supplier = build_import_plan(target)
-    imported = {'schema_version': 1, 'source_digest': target['source_digest'], 'plan_digest': plan['plan_digest'],
-                'previous_import_digest': prior['import_manifest']['manifest_digest'],
-                'existing_digest': digest({p: intent['authored'][p]['sha256'] for p in sorted(authored)}),
-                'files': deepcopy(supplier['desired_files']), 'bindings': deepcopy(target['bindings'])}
-    imported['manifest_digest'] = digest(imported)
-    record = {k: deepcopy(prior[k]) for k in ('instance_id', 'root', 'state', 'source_manifest_sha256', 'selected_extensions', 'initial_commit', 'management_seed', 'overseer_seed')}
-    record.update(version=2, inventory=deepcopy(target), inventory_sha256=digest(target), import_manifest=imported,
-                  preferences_seed=preferences)
-    if git is not None:
-        record['layout_upgrade'] = {'format_version': 1, 'plan_digest': plan['plan_digest'],
-            'prior_binding_sha256': digest(prior_raw), 'intent_sha256': intent['receipt_sha256'],
-            'git_receipt_sha256': git['receipt_sha256'], 'resulting_commit': git['commit'], 'preference_origin': origin}
-    return record
+
+def project(prior_raw, plan, intent):
+    """Refuse a plan whose result could not be a valid binding."""
+    try:
+        derive_record(json.loads(prior_raw, object_pairs_hook=_unique), prior_raw, plan, intent)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise _conflict(f"Unsupported projected binding: {exc}") from exc
 
 
 def build_candidate(paths, plan):
-    """Read immutable receipts and return (record, canonical bytes, SHA-256)."""
-    pd = plan.get('plan_digest') if isinstance(plan, dict) else None
-    if not isinstance(pd, str) or not _SHA.fullmatch(pd):
-        raise ValueError('Invalid layout plan digest')
+    """``(record, its exact bytes, their SHA-256)`` from the retained intent, prior binding and Git journal."""
+    sha = plan.get("plan_digest") if isinstance(plan, dict) else None
+    _require(is_hex(sha), "Invalid layout plan digest")
     directory = history_directory(paths)
     layout_intent._safe_ancestors(directory)
-    intent = layout_intent._read_intent(directory / ('layout-' + pd + '.json'))
-    prior_raw = read_private_file(history_snapshot(paths, intent['prior_binding_sha256']), max_bytes=MAX_RECORD)
+    intent = layout_intent._read_intent(directory / f"layout-{sha}.json")
+    prior_raw = read_private_file(history_snapshot(paths, intent["prior_binding_sha256"]), max_bytes=MAX_RECORD)
     prior = json.loads(prior_raw, object_pairs_hook=_unique)
-    git = layout_git._read_journal(directory / ('git-layout-' + pd + '.json'))
-    if prior.get('root') != str(paths.agentic_root) or prior.get('state') != str(paths.agentic_runtime):
-        raise ValueError('Prior binding paths differ from instance')
+    git = layout_git._read_journal(directory / f"git-layout-{sha}.json")
+    _require((prior.get("root"), prior.get("state")) == (str(paths.agentic_root), str(paths.agentic_runtime)),
+             "Prior binding paths differ from instance")
     record = derive_record(prior, prior_raw, plan, intent, git)
-    raw = canonical(record) + b'\n'
-    if len(raw) > MAX_RECORD:
-        raise ValueError('Candidate binding exceeds size bound')
+    raw = canonical(record) + b"\n"
+    _require(len(raw) <= MAX_RECORD, "Candidate binding exceeds size bound")
     return record, raw, digest(raw)

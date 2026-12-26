@@ -1,9 +1,5 @@
-"""The one public act a session may carry out in the owner's name, and the owner's yes it stands on.
-
-``public_act`` on ``sessions_start``, ``sessions_send`` and a session schedule's saved start is ``{what, approval}``. The
-server reads the approval that is named, with the manager's own reads, and refuses one that does not hold; whether that yes
-covers the act is the manager's judgement. The session is told which it has (``opening``, ``on_send``) and asks again right
-before the last step (``public_act_check``). A session that was given none only prepares."""
+"""The one public act a session may carry out in the owner's name, ``{what, approval}``, and the owner's yes it stands on.
+Whether that yes covers the act is the manager's judgement; the server only checks that the approval holds."""
 from __future__ import annotations
 
 import json
@@ -15,9 +11,10 @@ from qorqut_operations.signoffs.inputs import acknowledges, browser_action
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
+from .store import first
+
 OWNER = 'session_public_acts'
 TABLE = 'session_public_acts'
-# One row per session: the act it was last given, the approval that was named for it, and when it asked before acting.
 SCHEMA = ('''CREATE TABLE session_public_acts (
  session_id TEXT PRIMARY KEY REFERENCES sessions(id),
  what TEXT NOT NULL,
@@ -28,8 +25,7 @@ SCHEMA = ('''CREATE TABLE session_public_acts (
  checked_at TEXT
 )''',)
 
-# The three kinds of approval a caller names; what the owner only wrote in a message is none of them. A scheduled run can also
-# stand on its schedule's own card.
+# What a caller names; a scheduled run can also stand on its schedule's own card.
 KINDS = ('signoff_id', 'entry_id', 'preference')
 _STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 _WHAT = {'type': 'string', 'minLength': 1, 'maxLength': 300, 'description': 'One sentence: the act, account, target and time.'}
@@ -59,7 +55,7 @@ CHECK_DESCRIPTION = ('Call right before the last step of a public act in the own
 NONE = ("Nothing public in the owner's name: do not publish, post, submit, book or launch anything, or change a public item "
         'in their name. Prepare only, and report when it is ready.')
 LAST = 'Call public_act_check right before the last step.'
-# The approved text a message to a session quotes; a message is itself bounded, and public_act_check returns the whole text.
+# How much of the approved text a message quotes; public_act_check returns all of it.
 TEXT_SHOWN = 6000
 NOTED = ('Returning a draft is their yes, but the note comes first: if it asks for a change, asks something or says to wait, do that '
          'before anything goes out. Otherwise name the draft again with the words of the note as quote')
@@ -71,17 +67,13 @@ def storage_contribution() -> StorageContribution:
 
 
 def load(connection, session_id):
-    cursor = connection.execute(f'SELECT * FROM {TABLE} WHERE session_id=?', (session_id,))
-    row = cursor.fetchone()
-    if row is None:
-        return None
-    act = dict(zip((column[0] for column in cursor.description), row))
-    act['approval'] = json.loads(act.pop('approval_json'))
+    act = first(connection, f'SELECT * FROM {TABLE} WHERE session_id=?', (session_id,))
+    if act is not None:
+        act['approval'] = json.loads(act.pop('approval_json'))
     return act
 
 
 def save(connection, session_id, act, at) -> None:
-    """Keep ``act`` as the session's: a later one replaces it, and has not been asked about yet."""
     connection.execute(
         f'INSERT INTO {TABLE}(session_id,what,approval_json,approved_text,approved_at,named_at) VALUES(?,?,?,?,?,?) '
         'ON CONFLICT(session_id) DO UPDATE SET what=excluded.what,approval_json=excluded.approval_json,'
@@ -98,7 +90,6 @@ def _words(text) -> str:
 
 
 def _stands(quote, text) -> bool:
-    """Whether exactly the words of ``quote`` stand in ``text``, whole words only."""
     words = _words(quote)
     return bool(words) and re.search(r'(?<!\w)' + re.escape(words) + r'(?!\w)', _words(text)) is not None
 
@@ -108,7 +99,6 @@ def _no(reason):
 
 
 def approval_words(connection, approval) -> str:
-    """The named approval in a few words, with the ids as agents know them."""
     def shown(identity):
         return public_ids.registered(connection, identity) or identity
 
@@ -135,14 +125,12 @@ def _permission(connection, act) -> str:
 
 
 def opening(connection, session_id) -> str:
-    """What a session's first message says about public acts in the owner's name."""
     act = load(connection, session_id)
     return NONE if act is None else _permission(connection, act)
 
 
 def with_opening(app, session_id, message) -> str:
-    """``message``, the first of a session, saying also what it may do in the owner's name. In a workflow kickoff it stands
-    inside the kickoff's own tag, which tells Chat that the owner did not write it."""
+    """In a workflow kickoff the words go inside its tag, which tells Chat that the owner did not write them."""
     from qorqut.experience.runs import TAG         # late: the runs module imports the sessions service
 
     with app.database.read() as uow:
@@ -152,7 +140,6 @@ def with_opening(app, session_id, message) -> str:
 
 
 def on_send(connection, session_id, act) -> str:
-    """What a message to the session says: the act it names, else the one the session keeps, else none."""
     if act is not None:
         return _permission(connection, act)
     held = load(connection, session_id)
@@ -160,18 +147,13 @@ def on_send(connection, session_id, act) -> str:
 
 
 class PublicActs:
-    """Reads the approvals that public acts name; ``save``/``load`` above keep them."""
-
     def __init__(self, runtime):
         self.runtime, self.app = runtime, runtime.application
 
     def manager_context(self, manager_id, uow):
         return self.app.policy.context_for(manager_id, project_id=None, review_project_id=None, uow=uow)
 
-    # ----- naming ----------------------------------------------------------------------------------------------------
-
     def named(self, ctx, public_act, uow) -> dict:
-        """What a call that names ``public_act`` keeps, its approval read now with the manager's ``ctx``."""
         approval = dict(plain(public_act['approval']))
         given = [key for key in KINDS if approval.get(key)]
         if len(given) != 1 or (approval.get('question') and given != ['signoff_id']):
@@ -186,13 +168,12 @@ class PublicActs:
         return {'what': public_act['what'], 'approval': approval, 'approved_text': text, 'approved_at': at}
 
     def saved_start(self, ctx, public_act, uow) -> dict:
-        """The field as a schedule keeps it: with the approval it names read now, or alone when its own card is the yes."""
+        """As a schedule keeps it; without an approval the schedule's own card is the yes."""
         if not public_act.get('approval'):
             return {'what': public_act['what']}
         return {key: value for key, value in self.named(ctx, public_act, uow).items() if value is not None}
 
     def start_run(self, connection, session_id, schedule, at) -> None:
-        """A run of a schedule carries the public act of its saved start, standing on the schedule as it is now."""
         saved = schedule['action_ref_json'].get('public_act')
         card = schedule.get('approval_json') or {}
         if not saved or not (saved.get('approval') or card.get('signoff_id')):
@@ -202,10 +183,7 @@ class PublicActs:
         save(connection, session_id, {'what': saved['what'], 'approval': approval, 'approved_text': saved.get('approved_text'),
                                       'approved_at': saved.get('approved_at') or card.get('approved_at')}, at)
 
-    # ----- asking again ----------------------------------------------------------------------------------------------
-
     def still(self, act, manager_id, uow) -> None:
-        """Refuses unless ``act``'s approval holds as it did when it was named."""
         ctx = self.manager_context(manager_id, uow)
         approval = act['approval']
         if approval.get('schedule_id'):
@@ -229,10 +207,8 @@ class PublicActs:
                 or (found.get('approval_json') or {}).get('signoff_id') != approval['schedule_card']):
             _no('the schedule was edited since')
 
-    # ----- the three kinds -------------------------------------------------------------------------------------------
-
     def read(self, ctx, approval, uow):
-        """``(approved text, when)`` of the named approval; refuses one that does not hold, with the reason."""
+        """``(approved text, when)``; refuses, with the reason, one that does not hold."""
         if approval.get('signoff_id'):
             return self._card(ctx, approval, uow)
         if approval.get('entry_id'):
@@ -281,8 +257,8 @@ class PublicActs:
 
     @staticmethod
     def _draft(form, decision, note, quote):
-        """A draft the owner approved is their yes to its text as they left it. Older ones were only returned: that is a yes too,
-        but a note could then ask for a change or to wait, so with one the caller shows by ``quote`` that it was read."""
+        """An approved draft is a yes to its text as the owner left it. An older one only returned with a note needs a
+        ``quote`` of it, to show that the note was read."""
         note, answer = (note or '').strip(), decision.get('draft_answer')
         if answer == 'reject':
             _no('the owner rejected the draft')
@@ -295,7 +271,7 @@ class PublicActs:
         return '\n'.join([*lines, *([f'Note: {note}'] if note else [])]), decision.get('at')
 
     def _question(self, form, decision, question, uow):
-        """One question of a card with several: ``(text, the owner's note on it)``."""
+        """``(text, the owner's note on it)`` of one question of a card with several."""
         questions = {item['id']: item for item in form['questions']}
         if question is None and len(questions) > 1:
             _no(f'the card has several questions: name one with question ({", ".join(questions)})')
@@ -306,7 +282,8 @@ class PublicActs:
         if answer.get('status') != 'answered':
             _no(f'the owner did not answer that question ({(answer.get("status") or "no answer").replace("_", " ")})')
         note = answer.get('notes')
-        return self._answer(questions[question]['prompt'], questions[question].get('choices'), answer.get('selected_choices'), note), note
+        asked = questions[question]
+        return self._answer(asked['prompt'], asked.get('choices'), answer.get('selected_choices'), note), note
 
     @staticmethod
     def _answer(prompt, choices, selected, note):
@@ -314,17 +291,16 @@ class PublicActs:
         if 'reject' in selected:
             _no('the owner rejected it')
         labels = [choice['label'] for choice in choices or () if choice['id'] in selected]
-        if not labels and not (note or '').strip():
+        noted = (note or '').strip()
+        if not labels and not noted:
             _no('the owner gave no answer on it')
-        lines = [prompt, *([f'Answer: {", ".join(labels)}'] if labels else []), *([f'Note: {note}'] if (note or '').strip() else [])]
+        lines = [prompt, *([f'Answer: {", ".join(labels)}'] if labels else []), *([f'Note: {note}'] if noted else [])]
         return '\n'.join(lines)
 
     def _decision(self, ctx, approval, uow):
-        cursor = uow.connection.execute("SELECT * FROM timeline_entries WHERE id=? AND action='add'", (approval['entry_id'],))
-        row = cursor.fetchone()
+        row = first(uow.connection, "SELECT * FROM timeline_entries WHERE id=? AND action='add'", (approval['entry_id'],))
         if row is None:
             _no('no decision on a timeline has that id')
-        row = dict(zip((column[0] for column in cursor.description), row))
         self.runtime.timeline.readable(ctx, {'type': row['item_type'], 'id': row['item_id'], 'project_id': row['project_id']}, uow)
         if row['kind'] != 'decision':
             _no(f'that entry is a {row["kind"]}, not a decision')
@@ -338,8 +314,8 @@ class PublicActs:
         quote = approval.get('quote')
         if not quote:
             raise DomainError('validation_error', 'public_act.approval.quote: give the sentence of the preference that allows it')
-        read = self.app.registry.get('preferences_list').read
-        found = read(ctx, {'scope': 'global', 'target': approval['preference']}, None, uow)
+        preferences = self.app.registry.get('preferences_list').read
+        found = preferences(ctx, {'scope': 'global', 'target': approval['preference']}, None, uow)
         if not _stands(quote, found.get('text')):
             _no('that sentence is not in the preference')
         return quote, None

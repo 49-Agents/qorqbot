@@ -1,484 +1,214 @@
-"""Fixed host history exports: selected columns only, with every other table explicitly classified.
-
-No schema discovery chooses data at runtime. New tables remain incomplete until this source contract names them.
-Opaque JSON, private conversations, credentials and exact execution payloads never enter this snapshot.
-The manifest names omitted columns; full recovery and per-document/table histories remain separate.
-"""
 from qorqut_context.integration import registration as context_registration
 from qorqut_operations import crm, tables as operations_tables
+from qorqut_operations.history_exports import (ExportCatalog, HistoryContribution, Integer, PRIVATE_EXCLUDED, SEPARATE_HISTORY,
+                                               TECHNICAL_EXCLUDED, TableClassification, TableExport, Text)
 from qorqut_operations.inbox import CLASSIFICATIONS as INBOX_CLASSIFICATIONS, HISTORY_CONTRIBUTION as INBOX_HISTORY
-from qorqut_operations.history_exports import (ExportCatalog, HistoryContribution, Integer, PRIVATE_EXCLUDED,
-    SEPARATE_HISTORY, TECHNICAL_EXCLUDED, TableClassification, TableExport, Text)
 from qorqut_operations.records import exports as record_exports
 from qorqut_operations.relationships import exports as relationship_exports
 
 from .projections import action_snapshot, attribution, failed_routine_runs, public_message_attributions, public_signoff_notes
 
-# The Operations inbox module classifies its own four tables and exports its own events; the host places each where it already stood.
-INBOX = {row.table: row for row in INBOX_CLASSIFICATIONS}
+
+def _table(name, columns, key, **options):
+    """Selected ``columns`` in order: ``#`` marks an integer, ``?`` a nullable one, others are non-null text."""
+    typed = {}
+    for column in columns.split():
+        kind = Integer if "#" in column else Text
+        typed[column.rstrip("#?")] = kind(nullable=True) if "?" in column else kind()
+    return TableExport(name, typed, tuple(key.split()), **options)
+
+
+def _classify(tables, reason, disposition=PRIVATE_EXCLUDED, *extra):
+    return [TableClassification(table, disposition, reason, *extra) for table in tables.split()]
+
+
+_AUTHORITY = "Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history."
+_CHAT = "Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history."
+_DIRECT = "Private direct conversations and their delivery/projection metadata remain excluded."
+_IDENTITY = "Authentication, credentials, private integration bindings and exact identity/control material."
+_EFFECTS = "Exact prepared effects, raw job payloads and external-effect evidence stay in protected recovery storage."
+_LEARNING = "Raw evidence, application payloads and learning work packages can contain private source data."
+_TRACES = "Diagnostics and execution traces can embed private source or provider data."
+_ATTENTION = "Private Attention state and operational history are excluded from general history."
+_EXPERIENCE = ("Observations about the owner's conversations and agent tool calls, the proposals drawn from them and the workflow "
+               "queue quote private owner messages; excluded from general history.")
+_MACHINERY = "Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately."
+_RUNTIME = "Installation and service runtime bookkeeping is not an authored operational record."
 
 
 def catalog(extensions=()):
-    """The fixed host export contract, then the selected extensions' own contributions (their tables stay explicitly
-    classified; a core-only host names no extension table)."""
-    return ExportCatalog((
-        HistoryContribution('host.identity', exports=(
-            TableExport('principals', {
-                'id': Text(),
-                'kind': Text(),
-                'display_name': Text(),
-                'active': Integer(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('id',)),
-            TableExport('projects', {
-                'id': Text(),
-                'slug': Text(),
-                'name': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'archived_at': Text(nullable=True),
-                'archived_by': Text(nullable=True),
-                'parent_id': Text(nullable=True),
-                'archived_with': Text(nullable=True),
-            }, ('id',)),
-            TableExport('agent_profiles', {
-                'agent_id': Text(),
-                'principal_id': Text(),
-                'name': Text(),
-                'status': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('agent_id',)),
-        )),
-        HistoryContribution('host.tasks', exports=(
-            TableExport('tasks', {
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'title': Text(),
-                'status': Text(),
-                'due': Text(nullable=True),
-                'archived': Integer(),
-                'created_by': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'snoozed_until': Text(nullable=True),
-                'snooze_generation': Integer(),
-                'kind': Text(),
-                'parent_id': Text(nullable=True),
-            }, ('project_id', 'id')),
-            TableExport('task_completions', {
-                'project_id': Text(),
-                'task_id': Text(),
-                'completed_at': Text(nullable=True),
-            }, ('project_id', 'task_id')),
-            # The append-only audit of Task relocations (Move to project): who moved which Task between which scopes, and
-            # the revisions around it. Ids and scopes only; no Task content.
-            TableExport('task_moves', {
-                'seq': Integer(),
-                'move_id': Text(),
-                'task_id': Text(),
-                'source_project_id': Text(nullable=True),
-                'destination_project_id': Text(),
-                'task_created_at': Text(),
-                'previous_parent_id': Text(nullable=True),
-                'revision_before': Integer(),
-                'revision_after': Integer(),
-                'actor_id': Text(),
-                'moved_at': Text(),
-            }, ('seq',)),
-        )),
-        HistoryContribution('host.actions', exports=(
-            TableExport('action_logs', {
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'category': Text(nullable=True),
-                'action_text': Text(),
-                'performed_by': Text(nullable=True),
-                'recorded_by': Text(),
-                'origin': Text(),
-                'occurred_at': Text(),
-                'occurred_date': Text(nullable=True),
-                'occurred_hour': Integer(nullable=True),
-                'time_precision': Text(),
-                'time_zone': Text(),
-                'withdrawn': Integer(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('project_id', 'id')),
-            TableExport('action_revisions', {
-                'project_id': Text(nullable=True),
-                'action_id': Text(),
-                'revision': Integer(),
-                'operation': Text(),
-                'recorded_by': Text(),
-                'performed_by': Text(nullable=True),
-                'created_at': Text(),
-            }, ('action_id', 'revision'), structured={'snapshot_json': action_snapshot()}),
-            TableExport('action_projects', {
-                'action_id': Text(),
-                'project_id': Text(),
-                'created_at': Text(),
-            }, ('action_id', 'project_id')),
-        )),
-        HistoryContribution('host.tags', exports=(
-            TableExport('tags', {
-                'id': Text(),
-                'label_key': Text(),
-                'label': Text(),
-                'created_by': Text(),
-                'created_at': Text(),
-            }, ('id',)),
-            TableExport('item_tags', {
-                'project_id': Text(nullable=True),
-                'item_type': Text(),
-                'item_id': Text(),
-                'tag_id': Text(),
-                'applied_by': Text(),
-                'applied_at': Text(),
-            }, ('project_id', 'item_type', 'item_id', 'tag_id')),
-        )),
-        HistoryContribution('host.project_links', exports=(
-            # The explicit cross-scope associations of one Project: a link is not conversation content, a grant or a
-            # copy of the target. Private channels stay in their own classified store below.
-            TableExport('project_item_links', {
-                'project_id': Text(),
-                'id': Text(),
-                'target_type': Text(),
-                'target_id': Text(),
-                'target_project_id': Text(nullable=True),
-                'target_namespace': Text(),
-                'revision': Integer(),
-                'created_by': Text(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('project_id', 'id')),
-        )),
-        HistoryContribution('host.relationships', exports=(
-            *relationship_exports.EDGE_EXPORTS,
-            *record_exports.EXPORTS,
-            *relationship_exports.REVIEW_EXPORTS,
-        )),
-        HistoryContribution('host.discussion', exports=(
-            TableExport('thread_messages', {
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'item_type': Text(),
-                'item_id': Text(),
-                'kind': Text(),
-                'body': Text(),
-                'summary': Text(nullable=True),
-                'author_id': Text(nullable=True),
-                'recorder_id': Text(),
-                'event_id': Integer(nullable=True),
-                'created_at': Text(),
-                'reference_namespace': Text(nullable=True),
-            }, ('project_id', 'id'), structured={'attribution_json': attribution()}),
-            TableExport('thread_follows', {
-                'project_id': Text(nullable=True),
-                'item_type': Text(),
-                'item_id': Text(),
-                'principal_id': Text(),
-                'following': Integer(),
-                'explicit': Integer(),
-                'reason': Text(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('project_id', 'item_type', 'item_id', 'principal_id')),
-        )),
-        INBOX_HISTORY,
-        HistoryContribution('host.signoffs', exports=(
-            TableExport('message_attributions', {
-                'message_type': Text(),
-                'message_id': Text(),
-                'author_id': Text(),
-                'recorder_id': Text(),
-            }, ('message_type', 'message_id'), structured={'attribution_json': attribution()},
-                selector=public_message_attributions),
-            TableExport('signoffs', {
-                'id': Text(),
-                'review_project_id': Text(nullable=True),
-                'review_scope_kind': Text(),
-                'proposer_principal_id': Text(),
-                'proposer_agent_id': Text(nullable=True),
-                'initiated_by_principal_id': Text(nullable=True),
-                'operation_name': Text(),
-                'operation_version': Integer(),
-                'proposal_revision': Integer(),
-                'state': Text(),
-                'status_revision': Integer(),
-                'updated_sequence': Integer(),
-                'applied_at': Text(nullable=True),
-                'supersedes_id': Text(nullable=True),
-                'superseded_by_id': Text(nullable=True),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'category': Text(),
-                'execution_job_id': Text(nullable=True),
-            }, ('id',)),
-            # The Task a read-and-acknowledge report belongs to: identities only, no report text.
-            TableExport('signoff_report_tasks', {
-                'signoff_id': Text(),
-                'task_id': Text(),
-                'task_project_id': Text(nullable=True),
-                'revision': Integer(),
-                'created_by': Text(),
-                'created_at': Text(),
-            }, ('signoff_id',)),
-            # The Tasks a card is about: identities only.
-            TableExport('signoff_about_tasks', {
-                'id': Text(),
-                'signoff_id': Text(),
-                'task_id': Text(),
-                'revision': Integer(),
-                'created_by': Text(),
-                'created_at': Text(),
-            }, ('id',)),
-            TableExport('signoff_notes', {
-                'sequence': Integer(),
-                'id': Text(),
-                'signoff_id': Text(),
-                'body': Text(),
-                'created_by': Text(),
-                'created_at': Text(),
-                'summary': Text(nullable=True),
-            }, ('sequence',), selector=public_signoff_notes),
-        )),
-        # Timelines: the entries and questions without their quoted words and links (opaque JSON never enters this snapshot).
-        HistoryContribution('host.timeline', exports=(
-            TableExport('timeline_entries', {
-                'id': Text(),
-                'item_type': Text(),
-                'item_id': Text(),
-                'project_id': Text(nullable=True),
-                'sequence': Integer(),
-                'action': Text(),
-                'kind': Text(),
-                'text': Text(),
-                'removes_id': Text(nullable=True),
-                'question_id': Text(nullable=True),
-                'created_by': Text(),
-                'created_at': Text(),
-            }, ('id',)),
-            TableExport('timeline_questions', {
-                'id': Text(),
-                'item_type': Text(),
-                'item_id': Text(),
-                'project_id': Text(nullable=True),
-                'text': Text(),
-                'blocking': Integer(),
-                'raised_by': Text(),
-                'state': Text(),
-                'answer_entry_id': Text(nullable=True),
-                'sequence': Integer(),
-                'revision': Integer(),
-                'created_by': Text(),
-                'created_at': Text(),
-                'closed_at': Text(nullable=True),
-            }, ('id',)),
-        )),
-        HistoryContribution('host.routines', exports=(
-            TableExport('routines', {
-                'namespace': Text(),
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'name': Text(),
-                'scope': Text(),
-                'target': Text(),
-                'job_kind': Text(),
-                'timeout_seconds': Integer(),
-                'created_at': Text(),
-            }, ('namespace', 'id')),
-            TableExport('routine_runs', {
-                'id': Text(),
-                'namespace': Text(),
-                'routine_id': Text(),
-                'project_id': Text(nullable=True),
-                'trigger': Text(),
-                'slot': Text(nullable=True),
-                'state': Text(),
-                'started_at': Text(),
-                'finished_at': Text(nullable=True),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-            }, ('id',), selector=failed_routine_runs),
-        )),
-        HistoryContribution('host.documents', exports=(
-            TableExport('documents', {
-                'id': Text(),
-                'project_id': Text(nullable=True),
-                'namespace': Text(),
-                'owning_agent_id': Text(nullable=True),
-                'kind': Text(),
-                'path': Text(),
-                'content_hash': Text(nullable=True),
-                'availability': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'archived': Integer(),
-            }, ('id',)),
+    """The host's fixed export contract, then the selected extensions' contributions; a new table stays unclassified until named."""
+    inbox = {row.table: row for row in INBOX_CLASSIFICATIONS}
+    exports = {
+        "host.identity": [
+            _table("principals", "id kind display_name active# revision# created_at updated_at", "id"),
+            _table("projects", "id slug name revision# created_at updated_at archived_at? archived_by? parent_id? archived_with?",
+                   "id"),
+            _table("agent_profiles", "agent_id principal_id name status revision# created_at updated_at", "agent_id"),
+        ],
+        "host.tasks": [
+            _table("tasks", "project_id? id title status due? archived# created_by revision# created_at updated_at snoozed_until? "
+                            "snooze_generation# kind parent_id?", "project_id id"),
+            _table("task_completions", "project_id task_id completed_at?", "project_id task_id"),
+            # Ids and scopes of Task moves between projects; no Task content.
+            _table("task_moves", "seq# move_id task_id source_project_id? destination_project_id task_created_at "
+                                 "previous_parent_id? revision_before# revision_after# actor_id moved_at", "seq"),
+        ],
+        "host.actions": [
+            _table("action_logs", "project_id? id category? action_text performed_by? recorded_by origin occurred_at "
+                                  "occurred_date? occurred_hour#? time_precision time_zone withdrawn# revision# created_at "
+                                  "updated_at", "project_id id"),
+            _table("action_revisions", "project_id? action_id revision# operation recorded_by performed_by? created_at",
+                   "action_id revision", structured={"snapshot_json": action_snapshot()}),
+            _table("action_projects", "action_id project_id created_at", "action_id project_id"),
+        ],
+        "host.tags": [
+            _table("tags", "id label_key label created_by created_at", "id"),
+            _table("item_tags", "project_id? item_type item_id tag_id applied_by applied_at",
+                   "project_id item_type item_id tag_id"),
+        ],
+        "host.project_links": [
+            _table("project_item_links", "project_id id target_type target_id target_project_id? target_namespace revision# "
+                                         "created_by created_at updated_at", "project_id id"),
+        ],
+        "host.relationships": [*relationship_exports.EDGE_EXPORTS, *record_exports.EXPORTS,
+                               *relationship_exports.REVIEW_EXPORTS],
+        "host.discussion": [
+            _table("thread_messages", "project_id? id item_type item_id kind body summary? author_id? recorder_id event_id#? "
+                                      "created_at reference_namespace?", "project_id id",
+                   structured={"attribution_json": attribution()}),
+            _table("thread_follows", "project_id? item_type item_id principal_id following# explicit# reason created_at updated_at",
+                   "project_id item_type item_id principal_id"),
+        ],
+    }
+    later = {
+        "host.signoffs": [
+            _table("message_attributions", "message_type message_id author_id recorder_id", "message_type message_id",
+                   structured={"attribution_json": attribution()}, selector=public_message_attributions),
+            _table("signoffs", "id review_project_id? review_scope_kind proposer_principal_id proposer_agent_id? "
+                               "initiated_by_principal_id? operation_name operation_version# proposal_revision# state "
+                               "status_revision# updated_sequence# applied_at? supersedes_id? superseded_by_id? created_at "
+                               "updated_at category execution_job_id?", "id"),
+            # Task identities only, no report or card text.
+            _table("signoff_report_tasks", "signoff_id task_id task_project_id? revision# created_by created_at", "signoff_id"),
+            _table("signoff_about_tasks", "id signoff_id task_id revision# created_by created_at", "id"),
+            _table("signoff_notes", "sequence# id signoff_id body created_by created_at summary?", "sequence",
+                   selector=public_signoff_notes),
+        ],
+        # Quoted words and links are opaque JSON and stay out.
+        "host.timeline": [
+            _table("timeline_entries", "id item_type item_id project_id? sequence# action kind text removes_id? question_id? "
+                                       "created_by created_at", "id"),
+            _table("timeline_questions", "id item_type item_id project_id? text blocking# raised_by state answer_entry_id? "
+                                         "sequence# revision# created_by created_at closed_at?", "id"),
+        ],
+        "host.routines": [
+            _table("routines", "namespace project_id? id name scope target job_kind timeout_seconds# created_at", "namespace id"),
+            _table("routine_runs", "id namespace routine_id project_id? trigger slot? state started_at finished_at? revision# "
+                                   "created_at updated_at", "id", selector=failed_routine_runs),
+        ],
+        "host.documents": [
+            _table("documents", "id project_id? namespace owning_agent_id? kind path content_hash? availability revision# "
+                                "created_at updated_at archived#", "id"),
             *operations_tables.EXPORTS,
-        )),
+        ],
+    }
+    learning = [
+        _table("learning_candidates", "project_id? id work_state? agent_note revision# created_at updated_at scope_key?",
+               "project_id id"),
+        _table("learning_decisions", "project_id? candidate_id state feedback? decided_by revision# created_at updated_at "
+                                     "scope_key?", "project_id candidate_id"),
+        _table("learning_history", "project_id? id candidate_id event actor_id created_at scope_key?", "project_id id"),
+    ]
+    private = [
+        *_classify("signoff_submissions signoff_submission_state owner_authority_rollout owner_authority_scopes "
+                   "owner_authority_grants owner_authority_effects task_outcomes task_outcome_evidence "
+                   "signoff_submission_tasks intake_ledger", _AUTHORITY),
+        *_classify("global_chat_actions global_chat_bindings global_chat_events global_chat_messages global_chat_reads "
+                   "global_chat_runner global_chat_turns native_agent_counters native_captures native_input_events native_inputs "
+                   "native_held_inputs native_owner_turns native_reads native_replies native_session_owners native_sessions",
+                   _CHAT),
+        inbox["agent_messages"],
+        *_classify("owner_conversation_messages owner_conversation_reads owner_conversations", _DIRECT),
+        inbox["broadcasts"],
+        inbox["broadcast_deliveries"],
+        *_classify("focus_cards focus_notes agent_focus workspace_presentations", _DIRECT),
+        *_classify("credentials session_registrations session_deliveries machine_registrations project_configs installation "
+                   "management_routing", _IDENTITY),
+        *_classify("apply_receipts idempotency_receipts jobs", _EFFECTS),
+        *context_registration.PRIVATE_CLASSIFICATIONS,
+        *_classify("learning_runs working_memory_provenance working_memory_versions journal_reconciliations journal_reviews",
+                   _LEARNING),
+        *_classify("agent_activity", _TRACES),
+        *_classify("agent_attention attention_memberships attention_membership_events attention_workflows attention_reminders",
+                   _ATTENTION),
+        *_classify("reminders", "Reminder text, recipients and linked items are private and are excluded from general history."),
+        *_classify("reminder_occurrences", "Reminder delivery history is private operational state and is excluded from general history."),
+        *_classify("browser_cleanup_enrollments",
+                   "Default reminder enrollment links private agents and reminders; it is excluded from general history."),
+        *_classify("extension_deliveries", "Delivery record: which text of which extension reached which agent conversation, and "
+                                           "when; agent bookkeeping, excluded from general history."),
+        *_classify("calendar_event_tasks", "Calendar event to Task links are private calendar metadata."),
+        *_classify("outbound_attempts", "Outbound attempt records are private bookkeeping of calls to the owner's providers."),
+        *_classify("inbox_conversation_deliveries", "Inbox conversation delivery bookkeeping; no content."),
+        *_classify("timeline_deliveries", "Delivery bookkeeping: which revision of a timeline each agent conversation was last "
+                                          "told; no content."),
+        *_classify("compactions", "The log of each agent conversation handoff: what the agent filed about private owner messages; "
+                                  "excluded from general history."),
+        *_classify("owner_directives", "Private references to owner conversations."),
+        *_classify("instruction_receipts", "Private decisions and application evidence."),
+        *_classify("experience_runs experience_clusters experience_observations", _EXPERIENCE),
+        *_classify("experience_classes", "The kinds of problem an observation can be, with the Learning Applier's own "
+                                         "definitions; they belong with the observations about the owner's conversations and "
+                                         "agent tool calls, which are excluded from general history."),
+        *_classify("agentic_delta_proposals agentic_delta_proposal_links", _EXPERIENCE),
+        *_classify("workflow_runs", "A run of a saved workflow by an agent carries its arguments, its result and the owner's or "
+                                    "Ordubashy's request; excluded from general history."),
+        *_classify("schedules", "A schedule carries its timing, arguments or text; excluded from general history."),
+        *_classify("sessions", "A session carries its brief arguments, toolkits and folder; excluded from general history."),
+        *_classify("session_updates", "An update carries a session's report text to its manager; excluded from general history."),
+        *_classify("session_public_acts", "The public act a session was given quotes the approved text; excluded from general history."),
+        *_classify("schedule_firings", "A schedule firing log carries claim outcomes and references; excluded from general history."),
+        *_classify("watcher_runs", "The Watcher's hourly queue and the summary of its report are operational state about the "
+                                   "owner's private conversations; excluded from general history."),
+        *_classify("watcher_items", "The items of the Watcher's reports quote the owner's messages and the records as they stand; "
+                                    "excluded from general history."),
+        *_classify("agent_checkpoint_findings browser_handles browser_turn_actions browser_turns", _TRACES),
+    ]
+    technical = [
+        *_classify("agentic_inbox_cursor", "Receiver transport cursor and module binding; not an authored operational record.",
+                   TECHNICAL_EXCLUDED),
+        *_classify("extensions", "Which installed extensions are set up and which agents each is switched on for; installation "
+                                 "state, not an authored operational record.", TECHNICAL_EXCLUDED),
+        *_classify("change_sequences", _MACHINERY, TECHNICAL_EXCLUDED),
+        *context_registration.TECHNICAL_CLASSIFICATIONS,
+        inbox["inbox_changes"],
+        *_classify("resource_claims routine_slots signoff_attention signoff_notification_schedule signoff_notifications "
+                   "task_snooze_wakes inbox_nudge_attempts inbox_nudge_evidence inbox_nudge_needs", _MACHINERY,
+                   TECHNICAL_EXCLUDED),
+        *_classify("backup_runs maintenance_state intake_start target_identity", _RUNTIME, TECHNICAL_EXCLUDED),
+        *_classify("public_ids", "The public name of each record, derived from the record it names; not an authored operational "
+                                 "record.", TECHNICAL_EXCLUDED),
+        *_classify("artifacts imports learning_scan_state", _RUNTIME, TECHNICAL_EXCLUDED),
+    ]
+    separate = [
+        *operations_tables.CLASSIFICATIONS,
+        *crm.CLASSIFICATIONS,
+        *_classify("qdv_project_events qdv_document_versions", "Exact authored document revisions and project events have their "
+                   "own history.", SEPARATE_HISTORY, "qorqut-docs-versioning"),
+        *context_registration.SEPARATE_HISTORY_CLASSIFICATIONS,
+    ]
+
+    def exported(groups):
+        return [HistoryContribution(owner, exports=tuple(tables)) for owner, tables in groups.items()]
+
+    classified = {"host.private_excluded": private, "host.technical_excluded": technical, "host.separate_history": separate}
+    return ExportCatalog((
+        *exported(exports),
+        INBOX_HISTORY,
+        *exported(later),
         context_registration.FILING_HISTORY,
-        HistoryContribution('host.learning', exports=(
-            TableExport('learning_candidates', {
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'work_state': Text(nullable=True),
-                'agent_note': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'scope_key': Text(nullable=True),
-            }, ('project_id', 'id')),
-            TableExport('learning_decisions', {
-                'project_id': Text(nullable=True),
-                'candidate_id': Text(),
-                'state': Text(),
-                'feedback': Text(nullable=True),
-                'decided_by': Text(),
-                'revision': Integer(),
-                'created_at': Text(),
-                'updated_at': Text(),
-                'scope_key': Text(nullable=True),
-            }, ('project_id', 'candidate_id')),
-            TableExport('learning_history', {
-                'project_id': Text(nullable=True),
-                'id': Text(),
-                'candidate_id': Text(),
-                'event': Text(),
-                'actor_id': Text(),
-                'created_at': Text(),
-                'scope_key': Text(nullable=True),
-            }, ('project_id', 'id')),
-        )),
-        HistoryContribution('host.private_excluded', classifications=(
-            TableClassification('signoff_submissions', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('signoff_submission_state', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('owner_authority_rollout', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('owner_authority_scopes', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('owner_authority_grants', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('owner_authority_effects', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('task_outcomes', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('task_outcome_evidence', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('signoff_submission_tasks', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('intake_ledger', PRIVATE_EXCLUDED, 'Owner input, authority, execution and evidence ledgers contain private source or provider data; excluded from general history.'),
-            TableClassification('global_chat_actions', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_bindings', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_events', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_messages', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_reads', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_runner', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('global_chat_turns', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_agent_counters', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_captures', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_input_events', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_inputs', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_held_inputs', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_owner_turns', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_reads', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_replies', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_session_owners', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            TableClassification('native_sessions', PRIVATE_EXCLUDED, 'Native conversations, archived inputs and saved read state are protected separately; no Chat bytes in general history.'),
-            INBOX['agent_messages'],
-            TableClassification('owner_conversation_messages', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('owner_conversation_reads', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('owner_conversations', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            INBOX['broadcasts'],
-            INBOX['broadcast_deliveries'],
-            TableClassification('focus_cards', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('focus_notes', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('agent_focus', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('workspace_presentations', PRIVATE_EXCLUDED, 'Private direct conversations and their delivery/projection metadata remain excluded.'),
-            TableClassification('credentials', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('session_registrations', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('session_deliveries', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('machine_registrations', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('project_configs', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('installation', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('management_routing', PRIVATE_EXCLUDED, 'Authentication, credentials, private integration bindings and exact identity/control material.'),
-            TableClassification('apply_receipts', PRIVATE_EXCLUDED, 'Exact prepared effects, raw job payloads and external-effect evidence stay in protected recovery storage.'),
-            TableClassification('idempotency_receipts', PRIVATE_EXCLUDED, 'Exact prepared effects, raw job payloads and external-effect evidence stay in protected recovery storage.'),
-            TableClassification('jobs', PRIVATE_EXCLUDED, 'Exact prepared effects, raw job payloads and external-effect evidence stay in protected recovery storage.'),
-            *context_registration.PRIVATE_CLASSIFICATIONS,
-            TableClassification('learning_runs', PRIVATE_EXCLUDED, 'Raw evidence, application payloads and learning work packages can contain private source data.'),
-            TableClassification('working_memory_provenance', PRIVATE_EXCLUDED, 'Raw evidence, application payloads and learning work packages can contain private source data.'),
-            TableClassification('working_memory_versions', PRIVATE_EXCLUDED, 'Raw evidence, application payloads and learning work packages can contain private source data.'),
-            TableClassification('journal_reconciliations', PRIVATE_EXCLUDED, 'Raw evidence, application payloads and learning work packages can contain private source data.'),
-            TableClassification('journal_reviews', PRIVATE_EXCLUDED, 'Raw evidence, application payloads and learning work packages can contain private source data.'),
-            TableClassification('agent_activity', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
-            TableClassification('agent_attention', PRIVATE_EXCLUDED, 'Private Attention state and operational history are excluded from general history.'),
-            TableClassification('attention_memberships', PRIVATE_EXCLUDED, 'Private Attention state and operational history are excluded from general history.'),
-            TableClassification('attention_membership_events', PRIVATE_EXCLUDED, 'Private Attention state and operational history are excluded from general history.'),
-            TableClassification('attention_workflows', PRIVATE_EXCLUDED, 'Private Attention state and operational history are excluded from general history.'),
-            TableClassification('attention_reminders', PRIVATE_EXCLUDED, 'Private Attention state and operational history are excluded from general history.'),
-            TableClassification('reminders', PRIVATE_EXCLUDED, 'Reminder text, recipients and linked items are private and are excluded from general history.'),
-            TableClassification('reminder_occurrences', PRIVATE_EXCLUDED, 'Reminder delivery history is private operational state and is excluded from general history.'),
-            TableClassification('browser_cleanup_enrollments', PRIVATE_EXCLUDED, 'Default reminder enrollment links private agents and reminders; it is excluded from general history.'),
-            TableClassification('extension_deliveries', PRIVATE_EXCLUDED, 'Delivery record: which text of which extension reached which agent conversation, and when; agent bookkeeping, excluded from general history.'),
-            TableClassification('calendar_event_tasks', PRIVATE_EXCLUDED, 'Calendar event to Task links are private calendar metadata.'),
-            TableClassification('outbound_attempts', PRIVATE_EXCLUDED, 'Outbound attempt records are private bookkeeping of calls to the owner\'s providers.'),
-            TableClassification('inbox_conversation_deliveries', PRIVATE_EXCLUDED, 'Inbox conversation delivery bookkeeping; no content.'),
-            TableClassification('timeline_deliveries', PRIVATE_EXCLUDED, 'Delivery bookkeeping: which revision of a timeline each agent conversation was last told; no content.'),
-            TableClassification('compactions', PRIVATE_EXCLUDED, 'The log of each agent conversation handoff: what the agent filed about private owner messages; excluded from general history.'),
-            TableClassification('owner_directives', PRIVATE_EXCLUDED, 'Private references to owner conversations.'),
-            TableClassification('instruction_receipts', PRIVATE_EXCLUDED, 'Private decisions and application evidence.'),
-            TableClassification('experience_runs', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
-            TableClassification('experience_clusters', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
-            TableClassification('experience_observations', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
-            TableClassification('experience_classes', PRIVATE_EXCLUDED, 'The kinds of problem an observation can be, with the Learning Applier\'s own definitions; they belong with the observations about the owner\'s conversations and agent tool calls, which are excluded from general history.'),
-            TableClassification('agentic_delta_proposals', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
-            TableClassification('agentic_delta_proposal_links', PRIVATE_EXCLUDED, 'Observations about the owner\'s conversations and agent tool calls, the proposals drawn from them and the workflow queue quote private owner messages; excluded from general history.'),
-            TableClassification('workflow_runs', PRIVATE_EXCLUDED, 'A run of a saved workflow by an agent carries its arguments, its result and the owner\'s or Ordubashy\'s request; excluded from general history.'),
-            TableClassification('schedules', PRIVATE_EXCLUDED, 'A schedule carries its timing, arguments or text; excluded from general history.'),
-            TableClassification('sessions', PRIVATE_EXCLUDED, 'A session carries its brief arguments, toolkits and folder; excluded from general history.'),
-            TableClassification('session_updates', PRIVATE_EXCLUDED, 'An update carries a session\'s report text to its manager; excluded from general history.'),
-            TableClassification('session_public_acts', PRIVATE_EXCLUDED, 'The public act a session was given quotes the approved text; excluded from general history.'),
-            TableClassification('schedule_firings', PRIVATE_EXCLUDED, 'A schedule firing log carries claim outcomes and references; excluded from general history.'),
-            TableClassification('watcher_runs', PRIVATE_EXCLUDED, 'The Watcher\'s hourly queue and the summary of its report are operational state about the owner\'s private conversations; excluded from general history.'),
-            TableClassification('watcher_items', PRIVATE_EXCLUDED, 'The items of the Watcher\'s reports quote the owner\'s messages and the records as they stand; excluded from general history.'),
-            TableClassification('agent_checkpoint_findings', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
-            TableClassification('browser_handles', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
-            TableClassification('browser_turn_actions', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
-            TableClassification('browser_turns', PRIVATE_EXCLUDED, 'Diagnostics and execution traces can embed private source or provider data.'),
-        )),
-        HistoryContribution('host.technical_excluded', classifications=(
-            TableClassification('agentic_inbox_cursor', TECHNICAL_EXCLUDED, 'Receiver transport cursor and module binding; not an authored operational record.'),
-            TableClassification('extensions', TECHNICAL_EXCLUDED, 'Which installed extensions are set up and which agents each is switched on for; installation state, not an authored operational record.'),
-            TableClassification('change_sequences', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            *context_registration.TECHNICAL_CLASSIFICATIONS,
-            INBOX['inbox_changes'],
-            TableClassification('resource_claims', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('routine_slots', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('signoff_attention', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('signoff_notification_schedule', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('signoff_notifications', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('task_snooze_wakes', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('inbox_nudge_attempts', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('inbox_nudge_evidence', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('inbox_nudge_needs', TECHNICAL_EXCLUDED, 'Transient mutation, claim, scheduling and observer machinery; authoritative record state is exported separately.'),
-            TableClassification('backup_runs', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('maintenance_state', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('intake_start', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('target_identity', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('public_ids', TECHNICAL_EXCLUDED, 'The public name of each record, derived from the record it names; not an authored operational record.'),
-            TableClassification('artifacts', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('imports', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-            TableClassification('learning_scan_state', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
-        )),
-        HistoryContribution('host.separate_history', classifications=(
-            *operations_tables.CLASSIFICATIONS,
-            *crm.CLASSIFICATIONS,
-            TableClassification('qdv_project_events', SEPARATE_HISTORY, 'Exact authored document revisions and project events have their own history.', 'qorqut-docs-versioning'),
-            TableClassification('qdv_document_versions', SEPARATE_HISTORY, 'Exact authored document revisions and project events have their own history.', 'qorqut-docs-versioning'),
-            *context_registration.SEPARATE_HISTORY_CLASSIFICATIONS,
-        )),
+        *exported({"host.learning": learning}),
+        *(HistoryContribution(owner, classifications=tuple(rows)) for owner, rows in classified.items()),
         *extensions,
     ))

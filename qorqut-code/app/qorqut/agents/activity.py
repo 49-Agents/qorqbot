@@ -1,8 +1,5 @@
-"""Scoped current work and small session observations, separate from durable progress."""
-
-from qorqut_agentic.behavior.tool_help import text as instruction_text
-from dataclasses import replace
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -10,53 +7,52 @@ import logging
 import threading
 import uuid
 
-from qorqut.agents import roles
-from qorqut.agents.global_scope import active_global, effective_project_ids, global_profile_data
-from qorqut.composition.locations import agent_workspace_of
+from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.application.plans import (PAGE, UUID, PlanBuilder, apply_records, page, ref, schema, timestamp,
+                                                 utc_clock)
 from qorqut_operations.contracts import DomainError, plain
-from qorqut_operations.records.references import Ref, References
-from qorqut_operations.application.plans import PAGE, UUID, PlanBuilder, apply_records, page, schema, timestamp, utc_clock
 from qorqut_operations.project_lifecycle import active_project_ids
+from qorqut_operations.records.references import Ref, References
 from qorqut_operations.storage.database import labelled
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_system import processes as _processes
 
+from qorqut.composition.locations import agent_workspace_of
+from . import attention as boards
+from .global_scope import active_global, current_globals, effective_project_ids
+from .roles import ORDUBASHY_ROLE
+
 STALE_SECONDS = 180
-# A source the reader may not read: its details are withheld, never an error for the whole answer.
-# ``project_archived``: a Task in an archived project is retained but is not current work, so it is left out like
-# any other Task the agent can no longer read instead of failing the whole read.
-UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_found', 'operation_unavailable',
-                        'project_archived'})
 WORK_STALE_SECONDS = 7200
 LEGACY_TEXT_LIMIT = 300
+RUNTIMES = ('claude-code', 'codex')
+CHECK_STATES = ('unobserved', 'checked', 'correction_sent', 'unavailable', 'capacity')
 WORK_ITEM = schema({'project_id': {'anyOf': [UUID, {'type': 'null'}]},
-    'task_id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-    'summary': {'type': 'string'}, 'blocked_reason': {'type': 'string'}}, ())
+                    'task_id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                    'summary': {'type': 'string'}, 'blocked_reason': {'type': 'string'}}, ())
 WORK_PATCH = schema({'action': {'enum': ['add', 'replace', 'remove']},
-    'item_key': {'type': 'string', 'pattern': '^[0-9a-f]{16}$'}, 'item': WORK_ITEM}, ('action',))
+                     'item_key': {'type': 'string', 'pattern': '^[0-9a-f]{16}$'}, 'item': WORK_ITEM}, ('action',))
 
 
 def work_item_keys(items):
-    """Return deterministic, revision-local identities for exact stored items.
+    """Valid only for the work revision the items were read at."""
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
-    Equal legacy items are distinguished by their occurrence number. Keys are
-    presentation handles only; callers must still provide the current work
-    revision, and every targeted source is authorized again before apply.
-    """
-    occurrences = {}
-    result, seen = [], set()
-    for item in items:
-        canonical = json.dumps(plain(item), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        ordinal = occurrences.get(canonical, 0)
-        occurrences[canonical] = ordinal + 1
-        identity = json.dumps([plain(item), ordinal], sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        key = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
-        if key in seen:
-            raise DomainError('work_item_key_collision', 'Current work item keys collided; reread this session')
-        seen.add(key)
-        result.append(key)
-    return result
+    keys, seen = [], {}
+    for item in map(plain, items):
+        text = canonical(item)
+        ordinal = seen[text] = seen.get(text, -1) + 1
+        keys.append(hashlib.sha256(canonical([item, ordinal]).encode('utf-8')).hexdigest()[:16])
+    if len(set(keys)) < len(keys):
+        raise DomainError('work_item_key_collision', 'Current work item keys collided; reread this session')
+    return keys
+
+
+def _own_work_only(ctx, args):
+    if ctx.principal_kind != 'agent' or args.get('agent_id') not in (None, ctx.principal_id):
+        raise DomainError('forbidden', 'Only agents declare their own current work')
 
 
 class AgentActivity:
@@ -66,88 +62,85 @@ class AgentActivity:
         self._thread = None
 
     def register(self):
-        common = dict(scope_kinds=frozenset({'project', 'global'}),
-            global_capability='read_global_context', supports_signoff=False,
-            resolve_namespace=task_namespace)
-        self.app.registry.register(OperationDescriptor('agents_activity_list', schema({**PAGE,
-            'scope': {'enum': ['project', 'global']}, 'agent_id': UUID,
-            'role_id': {'type': 'string', 'maxLength': 100}, 'session_id': UUID}), **common, effect_kind='read',
-            description=instruction_text('activity-read-current-agent-sessions-and-declared-work-in'),
-            read=lambda c,a,o,u: self.list(c,a,u)))
-        self.app.registry.register(OperationDescriptor('agent_work_update', schema({
-            'scope': {'enum': ['project', 'global']}, 'agent_id': UUID, 'session_id': UUID,
-            'items': {'type': 'array', 'maxItems': 10, 'items': WORK_ITEM},
-            'patch': {'type': 'array', 'maxItems': 10, 'items': WORK_PATCH},
-            'replace_current': {'type': 'boolean'},
-            'expected_work_revision': {'type': 'integer', 'minimum': 0}},
-            ('expected_work_revision',)) | {'oneOf': [
-                {'required': ['items'], 'not': {'required': ['patch']}},
-                {'required': ['patch'], 'not': {'required': ['items']}}]}, **common,
+        common = dict(scope_kinds=frozenset({'project', 'global'}), global_capability='read_global_context',
+                      supports_signoff=False, resolve_namespace=task_namespace)
+        scope = {'scope': {'enum': ['project', 'global']}, 'agent_id': UUID}
+        self.app.registry.register(OperationDescriptor(
+            'agents_activity_list', schema({
+                **PAGE, **scope, 'role_id': {'type': 'string', 'maxLength': 100}, 'session_id': UUID}),
+            **common, effect_kind='read', read=lambda ctx, args, options, uow: self.list(ctx, args, uow),
+            description=instruction_text('activity-read-current-agent-sessions-and-declared-work-in')))
+        update = schema({**scope, 'session_id': UUID, 'items': {'type': 'array', 'maxItems': 10, 'items': WORK_ITEM},
+                         'patch': {'type': 'array', 'maxItems': 10, 'items': WORK_PATCH},
+                         'replace_current': {'type': 'boolean'},
+                         'expected_work_revision': {'type': 'integer', 'minimum': 0}}, ('expected_work_revision',))
+        self.app.registry.register(OperationDescriptor(
+            'agent_work_update', update | {'oneOf': [{'required': [one], 'not': {'required': [other]}}
+                                                     for one, other in (('items', 'patch'), ('patch', 'items'))]},
+            **common, prepare=self.prepare, apply=self.apply,
             description=instruction_text('activity-replace-or-explicitly-confirm-your-session-s-current'),
-            # An item names its Task by ``task_id``; the Task's project is found from it, and an item without a Task is Global.
-            complete_references=References(Ref(('items', '*'), kind='task', id_key='task_id'),
-                                           Ref(('patch', '*', 'item'), kind='task', id_key='task_id')),
-            prepare=self.prepare, apply=self.apply))
+            # An item's project is found from its Task; an item without a Task is Global.
+            complete_references=References(*(Ref(path, kind='task', id_key='task_id')
+                                             for path in (('items', '*'), ('patch', '*', 'item'))))))
         return self
 
     def scopes(self, ctx, uow):
+        connection = uow.connection
         if ctx.principal_kind == 'human':
             installation = uow.repository('installation').get('service')
             if not installation or installation['owner_principal_id'] != ctx.principal_id:
                 raise DomainError('forbidden', 'Agent activity requires the installation owner')
-            return {None, *active_project_ids(uow.connection)}
-        if ctx.principal_kind == 'agent':
-            # An agent's reach is the shared active-global contract within this invocation; any other agent identity has no scope at all.
-            scopes = set(effective_project_ids(uow.connection, ctx.principal_id) & ctx.allowed_project_ids)
-            if active_global(uow.connection, ctx.principal_id) is not None and 'read_global_context' in ctx.global_capabilities:
-                scopes.add(None)
-            return scopes
-        allowed = set(ctx.allowed_project_ids)
-        scopes = allowed & active_project_ids(uow.connection)
-        if 'read_global_context' in ctx.global_capabilities:
+            return {None, *active_project_ids(connection)}
+        agent = ctx.principal_kind == 'agent'
+        reached = effective_project_ids(connection, ctx.principal_id) if agent else active_project_ids(connection)
+        scopes = set(ctx.allowed_project_ids) & reached
+        if 'read_global_context' in ctx.global_capabilities and (
+                not agent or active_global(connection, ctx.principal_id) is not None):
             scopes.add(None)
         return scopes
 
     def allowed(self, ctx, project, operation, uow, *, cache=None, scopes=None):
-        key=(project,operation)
-        if cache is not None and key in cache:
-            if cache[key] is None: raise DomainError('forbidden','Source access is not permitted')
-            return cache[key]
-        if project not in (self.scopes(ctx, uow) if scopes is None else scopes):
-            raise DomainError('forbidden', 'Work item is outside your current scope')
-        selected = replace(ctx, project_id=project, review_project_id=project)
-        descriptor = self.app.registry.get(operation)
-        if project is not None:
-            descriptor = replace(descriptor, global_capability=None)
-        try:
-            self.app.authorize(selected, descriptor, (), uow,
-                namespace='project:' + project if project else 'global')
-        except DomainError:
-            if cache is not None: cache[key]=None
-            raise
-        if cache is not None: cache[key]=selected
-        return selected
+        """The context for reading ``project``; ``cache`` keeps the answer, a refusal as None."""
+        key = (project, operation)
+        cache = {} if cache is None else cache
+        if key not in cache:
+            if project not in (self.scopes(ctx, uow) if scopes is None else scopes):
+                raise DomainError('forbidden', 'Work item is outside your current scope')
+            selected = replace(ctx, project_id=project, review_project_id=project)
+            descriptor = self.app.registry.get(operation)
+            if project is not None:
+                descriptor = replace(descriptor, global_capability=None)
+            cache[key] = None
+            self.app.authorize(selected, descriptor, (), uow, namespace='project:' + project if project else 'global')
+            cache[key] = selected
+        if cache[key] is None:
+            raise DomainError('forbidden', 'Source access is not permitted')
+        return cache[key]
 
     def register_session(self, ctx, registration_id, session_id, runtime):
+        """False for an integration without a native session UUID or with another runtime; it stays usable."""
         try:
             session_id = str(uuid.UUID(session_id))
         except (ValueError, TypeError):
-            return False  # Legacy integrations without a native UUID remain usable.
-        if runtime not in {'claude-code', 'codex'}:
             return False
-        with self.app.database.read() as u:
-            existing = u.connection.execute('SELECT registration_id,runtime FROM agent_activity WHERE agent_id=? AND session_id=?',
-                (ctx.principal_id, session_id)).fetchone()
-            if existing and existing['registration_id'] == registration_id and existing['runtime'] == runtime:
+        if runtime not in RUNTIMES:
+            return False
+        agent = ctx.principal_id
+        with self.app.database.read() as uow:
+            known = uow.connection.execute(
+                'SELECT registration_id,runtime FROM agent_activity WHERE agent_id=? AND session_id=?',
+                (agent, session_id)).fetchone()
+            if known and tuple(known) == (registration_id, runtime):
                 return True
-        with self.writer(), self.app.database.transaction() as u:
-            self.app.ensure_writes_open(u)
-            row = u.repository('machine_registrations').get(registration_id, required=True)
-            if row['principal_id'] != ctx.principal_id:
+        with self.writer(), self.app.database.transaction() as uow:
+            self.app.ensure_writes_open(uow)
+            machine = uow.repository('machine_registrations').get(registration_id, required=True)
+            if machine['principal_id'] != agent:
                 raise DomainError('forbidden', 'Session belongs to another agent')
-            u.connection.execute('INSERT INTO agent_activity(agent_id,session_id,registration_id,runtime,activity_at) '
-                'VALUES(?,?,?,?,?) ON CONFLICT(agent_id,session_id) DO NOTHING',
-                (ctx.principal_id, session_id, registration_id, runtime, timestamp(self.clock)))
+            uow.connection.execute(
+                'INSERT INTO agent_activity(agent_id,session_id,registration_id,runtime,activity_at) VALUES(?,?,?,?,?) '
+                'ON CONFLICT(agent_id,session_id) DO NOTHING',
+                (agent, session_id, registration_id, runtime, timestamp(self.clock)))
         return True
 
     def writer(self):
@@ -156,435 +149,389 @@ class AgentActivity:
 
     @staticmethod
     def patched_items(items, patches):
-        """Apply exact revision-local item edits without echoing other work."""
-        original = [dict(item) for item in items]
-        keys = work_item_keys(original)
-        positions = {key: index for index, key in enumerate(keys)}
-        replacements, removals, additions = {}, set(), []
-        touched_before, touched_after = [], []
-        touched_positions = set()
+        def invalid(message):
+            return DomainError('validation_error', message)
+
+        stored = [dict(item) for item in items]
+        positions = {key: index for index, key in enumerate(work_item_keys(stored))}
+        changed, added, after = {}, [], []  # changed: position -> new item, or None when removed
         for patch in patches:
             action = patch['action']
+            item = plain(patch['item']) if 'item' in patch else None
             if action == 'add':
-                if 'item_key' in patch or 'item' not in patch:
-                    raise DomainError('validation_error', 'Adding current work needs only an item')
-                item = plain(patch['item'])
-                additions.append(item)
-                touched_after.append(item)
-                continue
-            if 'item_key' not in patch or ('item' in patch) != (action == 'replace'):
-                raise DomainError('validation_error', 'Replacing needs item_key and item; removing needs item_key only')
-            index = positions.get(patch['item_key'])
-            if index is None:
-                raise DomainError('work_item_unavailable', 'Current work item key is unavailable; reread this session')
-            if index in touched_positions:
-                raise DomainError('validation_error', 'Patch each current work item at most once')
-            touched_positions.add(index)
-            before = original[index]
-            touched_before.append(before)
-            if action == 'remove':
-                removals.add(index)
+                if 'item_key' in patch or item is None:
+                    raise invalid('Adding current work needs only an item')
+                added.append(item)
             else:
-                item = plain(patch['item'])
-                replacements[index] = item
-                touched_after.append(item)
-        result = [replacements.get(index, item) for index, item in enumerate(original)
-                  if index not in removals]
-        result.extend(additions)
+                if 'item_key' not in patch or (item is not None) != (action == 'replace'):
+                    raise invalid('Replacing needs item_key and item; removing needs item_key only')
+                index = positions.get(patch['item_key'])
+                if index is None:
+                    raise DomainError('work_item_unavailable',
+                                      'Current work item key is unavailable; reread this session')
+                if index in changed:
+                    raise invalid('Patch each current work item at most once')
+                changed[index] = item
+            if item is not None:
+                after.append(item)
+        result = [item for index, old in enumerate(stored) if (item := changed.get(index, old)) is not None] + added
         if len(result) > 10:
-            raise DomainError('validation_error', 'Current work supports up to ten items')
-        return result, touched_before, touched_after
+            raise invalid('Current work supports up to ten items')
+        return result, [stored[index] for index in changed], after
 
     def validate_work_item(self, ctx, item, uow, builder=None, *, asked=None):
-        """Check the work item and its source permissions in the caller's current transaction."""
         if not item.get('summary', '').strip():
             raise DomainError('validation_error', 'Current work requires a short description')
         if any(len(item.get(name, '')) > LEGACY_TEXT_LIMIT for name in ('summary', 'blocked_reason')):
             raise DomainError('validation_error', f'Session work text is limited to {LEGACY_TEXT_LIMIT} characters')
-        self.allowed(ctx, item['project_id'], 'agents_activity_list', uow, cache=asked)
-        if item.get('task_id'):
-            self.allowed(ctx, item['project_id'], 'tasks_get', uow, cache=asked)
-            task = uow.repository('tasks', project_id=item['project_id']).get(item['task_id'], required=True)
+        project, task_id = item['project_id'], item.get('task_id')
+        self.allowed(ctx, project, 'agents_activity_list', uow, cache=asked)
+        if task_id:
+            self.allowed(ctx, project, 'tasks_get', uow, cache=asked)
+            task = uow.repository('tasks', project_id=project).get(task_id, required=True)
             if builder:
-                from qorqut_operations.application.plans import ref
-                builder.expect(ref('tasks', task['id'], item['project_id']), task)
+                builder.expect(ref('tasks', task['id'], project), task)
+
+    def _declared(self, ctx, args, row, uow, builder=None):
+        if 'patch' in args:
+            items, before, after = self.patched_items(row['items_json'], args['patch'])
+            touched = [*before, *after]
+        else:
+            items = touched = plain(args['items'])
+        asked = {}
+        for item in touched:
+            self.validate_work_item(ctx, item, uow, builder, asked=asked)
+        return items
+
+    @staticmethod
+    def _work_row(ctx, args, uow):
+        key = {'agent_id': ctx.principal_id, 'session_id': args['session_id']}
+        row = uow.repository('agent_activity').get(key, required=True)
+        if row['revision'] != args['expected_work_revision']:
+            raise DomainError('revision_conflict', 'Read your current work revision before replacing it')
+        return key, row
+
+    def prepare(self, ctx, args, options, uow):
+        _own_work_only(ctx, args)
+        if args.get('session_id') is None:
+            raise DomainError('validation_error', 'Current work is declared for an exact native session_id')
+        ctx = task_context(ctx, args, uow)
+        key, row = self._work_row(ctx, args, uow)
+        builder = PlanBuilder(ctx, 'agent_work_update', args, 'Update current work', clock=self.clock,
+                              namespace=task_namespace(ctx, args),
+                              affected_scope={'kind': 'agent', 'agent_id': ctx.principal_id})
+        if ('items' in args) == ('patch' in args):
+            raise DomainError('validation_error', 'Provide exactly one of items or patch')
+        items = plain(self._declared(ctx, args, row, uow, builder))
+        tasks = [(item['project_id'], item['task_id']) for item in items if item.get('task_id')]
+        if len(set(tasks)) < len(tasks):
+            raise DomainError('validation_error', 'List each task once per session')
+        values = {'items_json': items, 'work_reviewed_at': builder.at}
+        if items != row['items_json']:
+            values['work_updated_at'] = builder.at
+        builder.record('agent_activity', key, row, values)
+        return builder.build()
+
+    def apply(self, ctx, plan, uow):
+        args = plan.arguments
+        _own_work_only(ctx, args)
+        ctx = task_context(ctx, args, uow)
+        key, row = self._work_row(ctx, args, uow)
+        self._declared(ctx, args, row, uow)
+        apply_records(ctx, plan, uow)
+        self.mark_reviewed(ctx.principal_id, args['session_id'], uow)
+        row = uow.repository('agent_activity').get(key)
+        return {'session_id': row['session_id'], 'work_revision': row['revision'],
+                'work_updated_at': row['work_updated_at'], 'work_reviewed_at': row['work_reviewed_at']}
+
+    def mark_reviewed(self, agent_id, session_id, uow):
+        """Notes for the completion checks that the declaration was looked at in the session's present turn."""
+        from .checkpoints import native_checkpoint
+        native = native_checkpoint(self.runtime, agent_id, session_id) or {'root_turn_id': None, 'dirty_sequence': 0}
+        uow.connection.execute('UPDATE agent_activity SET work_reviewed_turn=?,work_reviewed_sequence=? '
+                               'WHERE agent_id=? AND session_id=?',
+                               (native['root_turn_id'], native['dirty_sequence'], agent_id, session_id))
 
     def start(self):
-        if self._thread and self._thread.is_alive(): return
+        if self._thread and self._thread.is_alive():
+            return
         self._stop.clear()
-        self._thread=threading.Thread(target=self._observe,name='agent-activity',daemon=True)
+        self._thread = threading.Thread(target=self._observe, name='agent-activity', daemon=True)
         self._thread.start()
 
     def stop(self):
         self._stop.set()
-        thread=self._thread
-        if thread is None: return
-        thread.join(timeout=3)
-        if thread.is_alive(): raise TimeoutError('Agent activity observation is still draining')
-        self._thread=None
+        if self._thread is None:
+            return
+        self._thread.join(timeout=3)
+        if self._thread.is_alive():
+            raise TimeoutError('Agent activity observation is still draining')
+        self._thread = None
 
     def _observe(self):
         while not self._stop.is_set():
             try:
                 self.sample()
             except Exception:
-                logging.getLogger(__name__).warning('Agent activity observation failed; last-seen timestamps remain unchanged')
+                logging.getLogger(__name__).warning(
+                    'Agent activity observation failed; last-seen timestamps remain unchanged')
             self._stop.wait(60)
 
     def sample(self):
-        from qorqut.bootstrap.activity_hook import safe_path, owner_alive, write_state
-        with labelled(self.app.database, 'agents.activity.sample'), self.app.database.read() as u:
-            rows=u.connection.execute('SELECT s.* FROM agent_activity s JOIN agent_profiles a ON a.agent_id=s.agent_id '
-                "WHERE a.status='active'").fetchall()
-        boot=_processes.boot_id_plain();namespace=_processes.namespace_id()
-        observations=[]
-        genuine_tools=[]
-        namespace_pids=None
-        now=timestamp(self.clock)
+        """Records what each session's state file says, and returns the time of the last work review to the hook."""
+        from qorqut.bootstrap.activity_hook import owner_alive, safe_path, write_state
+        with labelled(self.app.database, 'agents.activity.sample'), self.app.database.read() as uow:
+            rows = uow.connection.execute('SELECT s.* FROM agent_activity s JOIN agent_profiles a '
+                                          "ON a.agent_id=s.agent_id WHERE a.status='active'").fetchall()
+        boot, namespace, now = _processes.boot_id_plain(), _processes.namespace_id(), timestamp(self.clock)
+        observations, tools, pids = [], [], None
+
+        def moment(seconds):
+            return datetime.fromtimestamp(seconds, tz=self.clock().tzinfo).isoformat()
+
         for row in rows:
-            workspace=agent_workspace_of(self.runtime.paths,row['agent_id'])
-            path=workspace/'.qorqut/activity'/(row['session_id']+'.json')
+            agent, session = row['agent_id'], row['session_id']
+            path = agent_workspace_of(self.runtime.paths, agent) / '.qorqut/activity' / (session + '.json')
             try:
-                if not safe_path(path) or not path.is_file() or path.stat().st_size>8192: continue
-                data=json.loads(path.read_text())
-                if any(data.get(k)!=row[k] for k in ('agent_id','registration_id','session_id','runtime')): continue
-                if data.get('state') not in {'running','idle','offline','unknown'}: continue
-                sequence=data['sequence']
-                if type(sequence) is not int or not 0<sequence<2**63 or sequence<row['sequence']: continue
-                owner=data.get('owner')
-                if data.get('boot_id')==boot and owner and data.get('pid_namespace')!=namespace:
-                    # One shared /proc index per tick, only when container sessions exist.
-                    if namespace_pids is None:
-                        namespace_pids=self.namespace_pids()
-                    parts=owner.split(':')
-                    host_pid=namespace_pids.get((data.get('pid_namespace'),parts[0]))
-                    if host_pid is None: continue  # Unverifiable is unknown, not confirmed offline.
-                    owner=':'.join([host_pid,*parts[1:]])
-                alive=data.get('boot_id')==boot and owner and owner_alive(owner)
-                state=data['state'] if alive else ('offline' if data.get('owner') or data['state']=='offline' else 'unknown')
-                if state=='offline' and row['state']=='offline' and sequence==row['sequence']: continue
-                activity_at=datetime.fromtimestamp(data['activity_at'],tz=self.clock().tzinfo).isoformat()
-                last_seen=now if alive or state=='offline' else row['last_seen_at']
+                if not safe_path(path) or not path.is_file() or path.stat().st_size > 8192:
+                    continue
+                data = json.loads(path.read_text())
+                sequence, owner, here = data.get('sequence'), data.get('owner'), data.get('boot_id') == boot
+                if (any(data.get(key) != row[key] for key in ('agent_id', 'registration_id', 'session_id', 'runtime'))
+                        or data.get('state') not in ('running', 'idle', 'offline', 'unknown')
+                        or type(sequence) is not int or not max(row['sequence'], 1) <= sequence < 2**63):
+                    continue
+                if here and owner and data.get('pid_namespace') != namespace:
+                    pids = self.namespace_pids() if pids is None else pids
+                    pid, *rest = owner.split(':')
+                    host_pid = pids.get((data.get('pid_namespace'), pid))
+                    if host_pid is None:
+                        continue  # Cannot be verified: unknown, not confirmed offline.
+                    owner = ':'.join([host_pid, *rest])
+                alive = here and owner and owner_alive(owner)
+                state = data['state'] if alive else 'offline' if owner or data['state'] == 'offline' else 'unknown'
+                if state == 'offline' == row['state'] and sequence == row['sequence']:
+                    continue
                 checkpoint = data.get('checkpoint', {})
-                check_state = checkpoint.get('state', 'unobserved')
-                if check_state not in {'unobserved','checked','correction_sent','unavailable','capacity'}:
-                    check_state = 'unobserved'
-                checked_at = checkpoint.get('checked_at')
-                if checked_at is not None:
-                    checked_at = datetime.fromtimestamp(checked_at,tz=self.clock().tzinfo).isoformat()
-                observations.append((state,sequence,last_seen,activity_at,check_state,checked_at,row['agent_id'],row['session_id']))
-                genuine = data.get('genuine_tool_activity')
-                if alive and isinstance(genuine, dict) and isinstance(genuine.get('tool_id'), str):
-                    genuine_at = datetime.fromtimestamp(genuine['at'], tz=timezone.utc).isoformat()
-                    genuine_tools.append((row['agent_id'], row['session_id'], row['registration_id'],
-                                          genuine['tool_id'], genuine_at))
+                check_state, checked_at = checkpoint.get('state'), checkpoint.get('checked_at')
+                observations.append((
+                    state, sequence, now if alive or state == 'offline' else row['last_seen_at'],
+                    moment(data['activity_at']), check_state if check_state in CHECK_STATES else 'unobserved',
+                    None if checked_at is None else moment(checked_at), agent, session, sequence))
+                tool = data.get('genuine_tool_activity')
+                if alive and isinstance(tool, dict) and isinstance(tool.get('tool_id'), str):
+                    tools.append((agent, session, f"tool:{row['registration_id']}:{session}:{tool['tool_id']}",
+                                  datetime.fromtimestamp(tool['at'], tz=timezone.utc).isoformat()))
                 reviewed_at = row['work_reviewed_at'] or row['work_updated_at']
-                updated=datetime.fromisoformat(reviewed_at).timestamp() if reviewed_at else None
-                feedback=path.with_name(row['session_id']+'.feedback.json')
-                if updated is not None:
-                    write_state(feedback,{'work_updated_at':updated})
-            except (OSError,ValueError,TypeError,KeyError,OverflowError):
+                if reviewed_at:
+                    write_state(path.with_name(session + '.feedback.json'),
+                                {'work_updated_at': datetime.fromisoformat(reviewed_at).timestamp()})
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
                 continue
-        if observations:
-            with self.writer(), self.app.database.transaction(operation="agents_activity.sample") as u:
-                self.app.ensure_writes_open(u)
-                u.connection.executemany('UPDATE agent_activity SET state=?,sequence=?,last_seen_at=?,activity_at=?,checkpoint_state=?,checkpoint_checked_at=? '
-                    'WHERE agent_id=? AND session_id=? AND sequence<=?', [(*row,row[1]) for row in observations])
-                from qorqut.agents.attention import enrolled_board
-                for agent_id, session_id, registration_id, tool_id, genuine_at in genuine_tools:
-                    binding = u.connection.execute('SELECT consumer_id FROM native_session_owners WHERE agent_id=?',
-                                                   (agent_id,)).fetchone()
-                    if not binding or binding['consumer_id'] != session_id:
-                        continue
-                    # The hook's genuine-activity marker is the existing source signal; the pure timer policy still
-                    # never moves a focused deadline on activity, and each board advances its own watermark only.
-                    if not enrolled_board(u, agent_id):
-                        continue
-                    from qorqut.agents.attention_delivery import record_attention_activity
-                    record_attention_activity(u, agent_id, 'agent_activity', genuine_at,
-                        'tool:' + registration_id + ':' + session_id + ':' + tool_id,
-                        attention=self.app.ordubashy_attention)
-                cutoff=timestamp(lambda:self.clock()-timedelta(days=7))
-                u.connection.execute("DELETE FROM agent_activity WHERE state='offline' AND activity_at<? "
-                    'AND session_id<>(SELECT s.session_id FROM agent_activity s WHERE s.agent_id=agent_activity.agent_id '
-                    "ORDER BY COALESCE(s.work_updated_at,s.activity_at,'') DESC LIMIT 1)",(cutoff,))
+        if not observations:
+            return
+        from .attention_delivery import record_attention_activity
+        with self.writer(), self.app.database.transaction(operation="agents_activity.sample") as uow:
+            self.app.ensure_writes_open(uow)
+            uow.connection.executemany(
+                'UPDATE agent_activity SET state=?,sequence=?,last_seen_at=?,activity_at=?,checkpoint_state=?,'
+                'checkpoint_checked_at=? WHERE agent_id=? AND session_id=? AND sequence<=?', observations)
+            for agent, session, event_key, at in tools:
+                binding = uow.connection.execute('SELECT consumer_id FROM native_session_owners WHERE agent_id=?',
+                                                 (agent,)).fetchone()
+                if binding and binding['consumer_id'] == session and boards.enrolled_board(uow, agent):
+                    record_attention_activity(uow, agent, 'agent_activity', at, event_key,
+                                              attention=self.app.ordubashy_attention)
+            # Old offline sessions go, but never the agent's newest one.
+            uow.connection.execute(
+                "DELETE FROM agent_activity WHERE state='offline' AND activity_at<? AND session_id<>(SELECT s.session_id "
+                'FROM agent_activity s WHERE s.agent_id=agent_activity.agent_id '
+                "ORDER BY COALESCE(s.work_updated_at,s.activity_at,'') DESC LIMIT 1)",
+                (timestamp(lambda: self.clock() - timedelta(days=7)),))
 
     @staticmethod
     def namespace_pids():
-        return _processes.namespace_pids()  # A foreign namespace is not attestable from this native macOS host.
-
-    def prepare(self, ctx, args, options, uow):
-        if args.get('agent_id') not in (None, ctx.principal_id):
-            raise DomainError('forbidden', 'Only agents declare their own current work')
-        if ctx.principal_kind != 'agent':
-            raise DomainError('forbidden', 'Only agents declare their own current work')
-        if args.get('session_id') is None:
-            raise DomainError('validation_error', 'Current work is declared for an exact native session_id')
-        ctx=task_context(ctx,args,uow)
-        key = {'agent_id': ctx.principal_id, 'session_id': args['session_id']}
-        row = uow.repository('agent_activity').get(key, required=True)
-        if row['revision'] != args['expected_work_revision']:
-            raise DomainError('revision_conflict', 'Read your current work revision before replacing it')
-        builder = PlanBuilder(ctx, 'agent_work_update', args, 'Update current work', clock=self.clock,
-            namespace=task_namespace(ctx,args), affected_scope={'kind':'agent','agent_id':ctx.principal_id})
-        if ('items' in args) == ('patch' in args):
-            raise DomainError('validation_error', 'Provide exactly one of items or patch')
-        touched_before, asked = [], {}
-        if 'patch' in args:
-            current = row['items_json']
-            items, touched_before, touched_after = self.patched_items(current, args['patch'])
-            for item in [*touched_before, *touched_after]:
-                self.validate_work_item(ctx, item, uow, builder, asked=asked)
-        else:
-            items = plain(args['items'])
-            for item in items:
-                self.validate_work_item(ctx, item, uow, builder, asked=asked)
-        seen = set()
-        for item in items:
-            if item.get('task_id'):
-                identity = (item['project_id'],item['task_id'])
-                if identity in seen:
-                    raise DomainError('validation_error','List each task once per session')
-                seen.add(identity)
-        content = plain(items)
-        values = {'items_json': content, 'work_reviewed_at': builder.at}
-        if content != row['items_json']:
-            values['work_updated_at'] = builder.at
-        builder.record('agent_activity',key,row,values)
-        return builder.build()
-
-    def apply(self, ctx, plan, uow):
-        if ctx.principal_kind != 'agent' or plan.arguments.get('agent_id') not in (None, ctx.principal_id):
-            raise DomainError('forbidden', 'Only agents declare their own current work')
-        ctx=task_context(ctx,plan.arguments,uow)
-        # Recheck scope and source policy at application, including a delayed retry.
-        key = {'agent_id': ctx.principal_id, 'session_id': plan.arguments['session_id']}
-        current = uow.repository('agent_activity').get(key, required=True)
-        if current['revision'] != plan.arguments['expected_work_revision']:
-            raise DomainError('revision_conflict', 'Read your current work revision before replacing it')
-        asked = {}
-        if 'patch' in plan.arguments:
-            _, touched_before, touched_after = self.patched_items(
-                current['items_json'], plan.arguments['patch'])
-            for item in [*touched_before, *touched_after]:
-                self.validate_work_item(ctx, item, uow, asked=asked)
-        else:
-            for item in plan.arguments['items']:
-                self.validate_work_item(ctx, item, uow, asked=asked)
-        apply_records(ctx,plan,uow)
-        self.mark_reviewed(ctx.principal_id, plan.arguments['session_id'], uow)
-        row = uow.repository('agent_activity').get({'agent_id':ctx.principal_id,'session_id':plan.arguments['session_id']})
-        return {'session_id':row['session_id'],'work_revision':row['revision'],
-                'work_updated_at':row['work_updated_at'],'work_reviewed_at':row['work_reviewed_at']}
-
-    def mark_reviewed(self, agent_id, session_id, uow):
-        """The session's checkpoint watermark: this turn's work declaration has now been looked at."""
-        from .checkpoints import native_checkpoint
-        native = native_checkpoint(self.runtime, agent_id, session_id)
-        uow.connection.execute('UPDATE agent_activity SET work_reviewed_turn=?,work_reviewed_sequence=? '
-            'WHERE agent_id=? AND session_id=?',
-            (native['root_turn_id'] if native else None, native['dirty_sequence'] if native else 0, agent_id, session_id))
+        """{(pid namespace, pid inside it): host pid}, all as text."""
+        return _processes.namespace_pids()
 
     def work_item(self, ctx, item, uow, access):
-        project_id = item['project_id']
+        project_id, task_id = item['project_id'], item.get('task_id')
+
+        def linked(task, role):
+            return [row[0] for row in uow.connection.execute(
+                "SELECT to_id FROM relationships WHERE project_id IS ? AND from_type='task' AND from_id=? AND role=?",
+                (project_id, task['id'], role)).fetchall()]
+
         try:
-            self.allowed(ctx,project_id,'agents_activity_list',uow,**access)
+            self.allowed(ctx, project_id, 'agents_activity_list', uow, **access)
             project = uow.repository('projects').get(project_id) if project_id else None
-            result = {**item,'task_id':item.get('task_id'),'title':None,'task_status':None,
-                'project_slug':project['slug'] if project else None,'project_name':project['name'] if project else 'Global',
-                'blocked':bool(item.get('blocked_reason')),'blockers':[]}
-            if not item.get('task_id'):
+            result = {**item, 'task_id': task_id, 'title': None, 'task_status': None,
+                      'project_slug': project['slug'] if project else None,
+                      'project_name': project['name'] if project else 'Global',
+                      'blocked': bool(item.get('blocked_reason')), 'blockers': []}
+            if not task_id:
                 return result
-            selected = self.allowed(ctx,project_id,'tasks_get',uow,**access)
-            task = uow.repository('tasks',project_id=project_id).get(item['task_id'],required=True)
-            config,_ = self.runtime.domains.tasks.configuration(selected,uow)
-            states = {s['name']:s for s in config['states']}
-            result.update(title=task['title'],task_status=task['status'])
-            for edge in uow.connection.execute("SELECT to_id FROM relationships WHERE project_id IS ? AND from_type='task' AND from_id=? AND role='blocked_by'",(project_id,task['id'])):
-                parent = uow.repository('tasks',project_id=project_id).get(edge[0])
-                if not parent or states[parent['status']]['kind']=='closed':
-                    continue
-                assignees=[r[0] for r in uow.connection.execute("SELECT to_id FROM relationships WHERE project_id IS ? AND from_type='task' AND from_id=? AND role='assigned_to'",(project_id,parent['id']))]
-                result['blockers'].append({'task_id':parent['id'],'title':parent['title'],'status':parent['status'],'assignee_ids':assignees})
-            result['blocked'] = result['blocked'] or bool(result['blockers']) or bool(states[task['status']].get('paused'))
+            selected = self.allowed(ctx, project_id, 'tasks_get', uow, **access)
+            tasks = uow.repository('tasks', project_id=project_id)
+            task = tasks.get(task_id, required=True)
+            config, _ = self.runtime.domains.tasks.configuration(selected, uow)
+            states = {state['name']: state for state in config['states']}
+            for parent in map(tasks.get, linked(task, 'blocked_by')):
+                if parent and states[parent['status']]['kind'] != 'closed':
+                    result['blockers'].append({'task_id': parent['id'], 'title': parent['title'],
+                                               'status': parent['status'],
+                                               'assignee_ids': linked(parent, 'assigned_to')})
+            result.update(title=task['title'], task_status=task['status'], blocked=bool(
+                result['blocked'] or result['blockers'] or states[task['status']].get('paused')))
             return result
         except DomainError as error:
-            if error.code not in UNREADABLE:
+            if error.code not in boards.UNREADABLE:
                 raise
-            return None  # Do not leak source titles or the associated authored description.
+            return None
+
+    def _session_view(self, ctx, agent_id, session, owner, now, exact, uow, access):
+        stored = json.loads(session['items_json'])
+        shown = [(index, view) for index, item in enumerate(stored)
+                 if (view := self.work_item(ctx, item, uow, access)) is not None]
+        checkpoints = getattr(self.runtime, 'checkpoints', None)
+        view = {key: session[key] for key in ('session_id', 'runtime', 'last_seen_at', 'work_updated_at',
+                                              'work_reviewed_at')}
+        view.update(
+            state=self.observed_state(session, now), work_revision=session['revision'],
+            items=[plain(stored[index]) if exact else item for index, item in shown],
+            checkpoint=checkpoints.summary(ctx, agent_id, session, uow) if checkpoints else None,
+            inbox_owner=bool(owner and owner['consumer_id'] == session['session_id']),
+            work_stale=bool(shown and self.work_stale(session['work_reviewed_at'] or session['work_updated_at'], now)))
+        if exact:
+            keys, complete = work_item_keys(stored), len(shown) == len(stored)
+            view.update(item_keys=[keys[index] for index, _ in shown], items_complete=complete,
+                        items_replacement_safe=complete)
+        return view
 
     def list(self, ctx, args, uow):
-        ctx = task_context(self.app.current_context(ctx,uow),args,uow)
-        session_filter = args.get('session_id')
-        if session_filter:
+        ctx = task_context(self.app.current_context(ctx, uow), args, uow)
+        exact, wanted, execute = args.get('session_id'), args.get('agent_id'), uow.connection.execute
+        if exact:
             if ctx.principal_kind != 'agent' or args.get('agent_id', ctx.principal_id) != ctx.principal_id:
                 raise DomainError('forbidden', 'An exact session read is available only for your own native session')
             if args.get('cursor'):
                 raise DomainError('validation_error', 'An exact session read does not use pagination')
-        scopes = self.scopes(ctx,uow)
+            wanted = ctx.principal_id
+        scopes = self.scopes(ctx, uow)
         if args.get('scope') != 'global' and ctx.project_id is not None:
             scopes &= {ctx.project_id}
         candidates = []
-        # The current agents are the active supported globals (the native eligibility predicate). A permitted project
-        # view lists them with only that project's work; it never gives them a project residence.
-        for raw in uow.connection.execute('SELECT a.agent_id,a.name,a.profile_json,a.status,p.kind,p.active '
-                'FROM agent_profiles a JOIN principals p ON p.id=a.agent_id '
-                "WHERE a.status='active' ORDER BY a.name,a.agent_id") if scopes else ():
-            profile = global_profile_data(raw)
-            requested_agent = ctx.principal_id if session_filter else args.get('agent_id', raw['agent_id'])
-            if profile is None or requested_agent != raw['agent_id']:
-                continue
-            if args.get('role_id',profile['role']['id']) != profile['role']['id']:
-                continue
-            candidates.append({'agent_id':raw['agent_id'],'name':raw['name'],
-                'id':raw['agent_id'],'display_name':profile.get('display_name'),'role_id':profile['role']['id']})
-        selected,cursor = page(candidates,{'limit':100,**args,'principal_id':ctx.principal_id,'scopes':sorted(s or '' for s in scopes)},
-            ctx.project_id,'agents_activity_list',key=lambda r:(r['name'],r['agent_id']),reverse=False)
-        now = self.clock()
-        access={'cache':{},'scopes':scopes}
-        agents=[]
+        for row, profile in current_globals(uow.connection, by_name=True) if scopes else ():
+            role_id = profile['role']['id']
+            if wanted in (None, row['agent_id']) and args.get('role_id', role_id) == role_id:
+                candidates.append({'id': row['agent_id'], 'agent_id': row['agent_id'], 'name': row['name'],
+                                   'display_name': profile.get('display_name'), 'role_id': role_id})
+        selected, cursor = page(
+            candidates, {'limit': 100, **args, 'principal_id': ctx.principal_id,
+                         'scopes': sorted(scope or '' for scope in scopes)},
+            ctx.project_id, 'agents_activity_list', key=lambda row: (row['name'], row['agent_id']), reverse=False)
+        now, access, agents = self.clock(), {'cache': {}, 'scopes': scopes}, []
         for row in selected:
-            owner = uow.connection.execute('SELECT * FROM native_session_owners WHERE agent_id=?', (row['agent_id'],)).fetchone()
-            nudge = self.nudge(row['agent_id'])
-            sessions=[]
-            if session_filter:
-                session_rows = uow.connection.execute('SELECT * FROM agent_activity WHERE agent_id=? AND session_id=?',
-                    (row['agent_id'], session_filter)).fetchall()
+            agent_id = row['agent_id']
+            owner = execute('SELECT * FROM native_session_owners WHERE agent_id=?', (agent_id,)).fetchone()
+            inbox = self.nudge(agent_id)
+            if exact:
+                stored = execute('SELECT * FROM agent_activity WHERE agent_id=? AND session_id=?',
+                                 (agent_id, exact)).fetchall()
+                if not stored:
+                    raise DomainError('not_found', 'Current work session is unavailable')
             else:
-                session_rows = uow.connection.execute('SELECT * FROM agent_activity WHERE agent_id=? ORDER BY COALESCE(last_seen_at,work_updated_at,activity_at,\'\') DESC LIMIT 20',
-                    (row['agent_id'],)).fetchall()
-            if session_filter and not session_rows:
-                raise DomainError('not_found', 'Current work session is unavailable')
-            for session in session_rows:
-                state = self.observed_state(session, now)
-                stored_items = json.loads(session['items_json'])
-                stored_keys = work_item_keys(stored_items) if session_filter else None
-                items, item_keys = [], []
-                for index, item in enumerate(stored_items):
-                    visible = self.work_item(ctx,item,uow,access)
-                    if visible is not None:
-                        items.append(plain(item) if session_filter else visible)
-                        if session_filter:
-                            item_keys.append(stored_keys[index])
-                reviewed_at = session['work_reviewed_at'] or session['work_updated_at']
-                session_view = {k:session[k] for k in ('session_id','runtime','last_seen_at','work_updated_at','work_reviewed_at')} | {
-                    'state':state,'work_revision':session['revision'],'items':items,
-                    'checkpoint': self.runtime.checkpoints.summary(ctx,row['agent_id'],session,uow)
-                        if getattr(self.runtime,'checkpoints',None) else None,
-                    'inbox_owner': bool(owner and owner['consumer_id'] == session['session_id']),
-                    'work_stale': bool(items and self.work_stale(reviewed_at, now))}
-                if session_filter:
-                    complete = len(items) == len(stored_items)
-                    session_view.update(item_keys=item_keys, items_complete=complete,
-                        items_replacement_safe=complete)
-                sessions.append(session_view)
-            state, availability = self.agent_state({x['state'] for x in sessions}, owner)
-            agent = {'agent_id':row['agent_id'],'name':row['name'],'display_name':row['display_name'],'role_id':row['role_id'],
-                'project_id':None,'project_slug':None,'project_name':'Global',
-                'state':state,'last_seen_at':max((x['last_seen_at'] for x in sessions if x['last_seen_at']),default=None),'sessions':sessions,
-                'inbox': nudge, 'availability': availability}
-            agents.append(agent)
-        return {'agents':agents,'next_cursor':cursor,'as_of':timestamp(self.clock)}
+                stored = execute('SELECT * FROM agent_activity WHERE agent_id=? ORDER BY '
+                                 "COALESCE(last_seen_at,work_updated_at,activity_at,'') DESC LIMIT 20",
+                                 (agent_id,)).fetchall()
+            sessions = [self._session_view(ctx, agent_id, session, owner, now, exact, uow, access)
+                        for session in stored]
+            state, availability = self.agent_state({session['state'] for session in sessions}, owner)
+            agents.append({
+                **{key: row[key] for key in ('agent_id', 'name', 'display_name', 'role_id')}, 'project_id': None,
+                'project_slug': None, 'project_name': 'Global', 'state': state, 'sessions': sessions, 'inbox': inbox,
+                'last_seen_at': max((session['last_seen_at'] for session in sessions if session['last_seen_at']),
+                                    default=None),
+                'availability': availability})
+        return {'agents': agents, 'next_cursor': cursor, 'as_of': timestamp(self.clock)}
 
     @staticmethod
     def observed_state(session, now):
-        """One session's state as it stands now: the recorded state while the session was seen within ``STALE_SECONDS``,
-        ``unknown`` after that, and ``offline`` once it was recorded offline."""
         if session['state'] == 'offline':
             return 'offline'
-        age = (now - datetime.fromisoformat(session['last_seen_at'])).total_seconds() if session['last_seen_at'] else None
-        return session['state'] if age is not None and 0 <= age <= STALE_SECONDS else 'unknown'
+        seen = session['last_seen_at']
+        fresh = seen and 0 <= (now - datetime.fromisoformat(seen)).total_seconds() <= STALE_SECONDS
+        return session['state'] if fresh else 'unknown'
 
     def agent_state(self, states, owner):
-        """An agent's one ``state`` from its sessions' states, with its ``availability``."""
-        state = next((s for s in ('running', 'idle', 'unknown', 'offline') if s in states), 'unknown')
+        state = next((name for name in ('running', 'idle', 'unknown', 'offline') if name in states), 'unknown')
         availability = self.availability(state, owner)
-        if availability in ('asleep', 'off'):
-            # A managed agent with no open session is not offline: asleep, the next input opens it; off, only the owner's input
-            # (or Ordubashy's start) does. ``state`` says so, ``availability`` names the three cases for every agent.
-            state = availability
-        return state, availability
+        return availability if availability in ('asleep', 'off') else state, availability
 
     def presence(self, ctx):
-        """Each current agent's ``state`` exactly as ``agents_activity_list`` reports it, under the same permission, for the
-        dashboard's working dots. It reads the agents, their newest sessions and their session owners, and nothing the dots
-        do not show: declared work, Tasks, checkpoints, inbox notices and assignments."""
+        """Each agent's ``state`` as ``list`` reports it, without anything else that ``list`` reads."""
         with labelled(self.app.database, 'agents_presence'), self.app.database.read() as uow:
             ctx = task_context(self.app.current_context(ctx, uow), {'scope': 'global'}, uow)
             self.allowed(ctx, None, 'agents_activity_list', uow)
-            now = self.clock()
+            now, states = self.clock(), {}
             owners = {row['agent_id']: row for row in uow.connection.execute(
                 'SELECT agent_id,desired_state FROM native_session_owners')}
-            states = {}
-            # The newest twenty sessions of each agent, the same ones the full list reads.
             for row in uow.connection.execute(
                     'SELECT agent_id,state,last_seen_at FROM (SELECT agent_id,state,last_seen_at,ROW_NUMBER() OVER ('
                     "PARTITION BY agent_id ORDER BY COALESCE(last_seen_at,work_updated_at,activity_at,'') DESC) AS newest "
                     "FROM agent_activity WHERE agent_id IN (SELECT agent_id FROM agent_profiles WHERE status='active')) "
                     'WHERE newest<=20'):
                 states.setdefault(row['agent_id'], set()).add(self.observed_state(row, now))
-            agents = []
-            for raw in uow.connection.execute('SELECT a.agent_id,a.profile_json,a.status,p.kind,p.active '
-                    'FROM agent_profiles a JOIN principals p ON p.id=a.agent_id '
-                    "WHERE a.status='active' ORDER BY a.name,a.agent_id"):
-                if global_profile_data(raw) is None:
-                    continue
-                state, _ = self.agent_state(states.get(raw['agent_id'], ()), owners.get(raw['agent_id']))
-                agents.append({'agent_id': raw['agent_id'], 'state': state})
+            agents = [{'agent_id': agent, 'state': self.agent_state(states.get(agent, ()), owners.get(agent))[0]}
+                      for agent in [row['agent_id'] for row, _ in current_globals(uow.connection, by_name=True)]]
             return {'agents': agents, 'as_of': timestamp(self.clock)}
 
     def availability(self, state, owner):
-        """``open`` (a session runs), ``asleep`` (managed, on, no session: opened by the next input), ``off`` (ended by the owner or
-        killed by Ordubashy), ``unavailable``; None when no managed runtime is composed to open anything (the state stands as
-        observed)."""
         from qorqut.native_chat import liveness
         opener = getattr(getattr(self.runtime, 'native_chat', None), 'opener', None)
         if opener is None:
             return None
-        return liveness.availability(open_session=state in ('running', 'idle'),
-                                     desired_state=owner['desired_state'] if owner else None,
-                                     can_open=opener.managed is not None)
+        return liveness.availability(open_session=state in ('running', 'idle'), can_open=opener.managed is not None,
+                                     desired_state=owner['desired_state'] if owner else None)
 
     @staticmethod
     def work_stale(reviewed_at, now):
         return not reviewed_at or (now - datetime.fromisoformat(reviewed_at)).total_seconds() > WORK_STALE_SECONDS
 
     def nudge(self, agent_id):
-        """Where this agent's inbox notice stands (idle, pending, deferred, submitted, uncertain, stale, unavailable or unknown). It
-        says nothing about whether the agent read anything, and carries no event, count or text."""
         from qorqut.native_chat.nudges import delivery_view
         return delivery_view(getattr(self.runtime, 'inbox_nudges', None), agent_id)
 
     def startup(self, principal, config, *, include_material=False):
-        def result(text, material):
-            return (text, material) if include_material else text
+        """The team's current work, for Ordubashy only; with ``include_material`` as (text, material)."""
+        text, material = self._team_summary(principal) if config['role']['id'] == ORDUBASHY_ROLE else ('', [])
+        return (text, material) if include_material else text
 
-        # Only Ordubashy starts with the team summary: the other current global agents, never itself.
-        if config['role']['id'] != roles.ORDUBASHY_ROLE:
-            return result('', [])
-        ctx=self.runtime.resolver.invocation_context(principal)
-        with self.app.database.read() as u:
+    def _team_summary(self, principal):
+        ctx = self.runtime.resolver.invocation_context(principal)
+        with self.app.database.read() as uow:
             try:
-                self.allowed(ctx,ctx.project_id,'agents_activity_list',u)
-                data=self.list(ctx,{'limit':20,'scope':'global'},u)
+                self.allowed(ctx, ctx.project_id, 'agents_activity_list', uow)
+                data = self.list(ctx, {'limit': 20, 'scope': 'global'}, uow)
             except DomainError:
-                return result('Team activity unavailable; use agents_activity_list when authorized.', None)
-        team=[agent for agent in data['agents'] if agent['agent_id']!=principal.id]
+                return 'Team activity unavailable; use agents_activity_list when authorized.', None
+        team = [agent for agent in data['agents'] if agent['agent_id'] != principal.id]
         if not team and not data['next_cursor']:
-            return result('', [])
-        lines=['TEAM CURRENT WORK (observed sessions; descriptions are agent-reported):']
-        material = []
+            return '', []
+        lines, material = ['TEAM CURRENT WORK (observed sessions; descriptions are agent-reported):'], []
         for agent in team:
-            items = [item for session in agent['sessions'] for item in session['items']]
-            work=[i['summary'] + (' (blocked)' if i['blocked'] else '') for s in agent['sessions'] for i in s['items']]
-            stale = any(s['work_stale'] for s in agent['sessions'])
+            sessions = agent['sessions']
+            items = [item for session in sessions for item in session['items']]
             material.append({'agent_id': agent['agent_id'], 'items': items})
+            work = '; '.join(item['summary'] + (' (blocked)' if item['blocked'] else '') for item in items)[:220]
+            unresolved = max(((session.get('checkpoint') or {}).get('outstanding_count', 0) for session in sessions),
+                             default=0)
             lines.append(f"{agent['project_name']} / {agent['name']} [{agent['agent_id']}]: {agent['state']}; "
-                + ('; '.join(work)[:220] or 'no current work declared') + f"; inbox {agent['inbox']['state']}; last seen {agent['last_seen_at'] or 'never'}"
-                + ('; work declaration stale' if stale else ''))
-            outstanding=max((s.get('checkpoint',{}).get('outstanding_count',0) for s in agent['sessions'] if s.get('checkpoint')),default=0)
-            if outstanding:
-                lines[-1] += f'; {outstanding} unresolved completion checks (inspect agents_activity_list)'
+                         f"{work or 'no current work declared'}; inbox {agent['inbox']['state']}; "
+                         f"last seen {agent['last_seen_at'] or 'never'}"
+                         + ('; work declaration stale' if any(session['work_stale'] for session in sessions) else '')
+                         + (f'; {unresolved} unresolved completion checks (inspect agents_activity_list)'
+                            if unresolved else ''))
         if data['next_cursor']:
             lines.append('More agents: call agents_activity_list and follow next_cursor for the full team.')
-        return result('\n'.join(lines), material)
+        return '\n'.join(lines), material

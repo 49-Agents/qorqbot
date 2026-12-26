@@ -1,14 +1,5 @@
-"""A session's folder.
-
-The real workspace is today's agent folder, ``operations/agents/<session uuid>/``: the transcript capture, the Trace and the
-instance paths work on it unchanged. It holds ``BRIEF.md`` (what Ordubashy asked for), ``session.json`` (a copy of the record,
-rewritten on each state change), the session's scratch files and the transcript archive. Nothing in it is deleted when the
-session ends.
-
-The owner's view is a relative link ``operations/agents/<type>/sessions/<YYYYMMDD-HHMM>-<slug>-<short id>`` ->
-``../../<session uuid>``. ``sessions.folder`` keeps the link's path (``agents/<type>/sessions/<name>``); nothing reads the
-workspace through it."""
-
+"""The workspace is ``operations/agents/<session uuid>/``; ``row['folder']`` is only the owner's relative link to it,
+``agents/<type>/sessions/<name>``. Nothing is deleted when a session ends."""
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -27,12 +18,11 @@ SLUG_LENGTH = 40
 
 def slug(title: str) -> str:
     text = unicodedata.normalize('NFKD', title).encode('ascii', 'ignore').decode().lower()
-    text = re.sub(r'[^a-z0-9]+', '-', text).strip('-')[:SLUG_LENGTH].strip('-')
-    return text or 'session'
+    return re.sub(r'[^a-z0-9]+', '-', text).strip('-')[:SLUG_LENGTH].strip('-') or 'session'
 
 
 def name_of(created_at: str, title: str, session_id: str) -> str:
-    """``YYYYMMDD-HHMM-slug-shortid`` from the ISO time the row is made at."""
+    """``created_at`` is ISO time."""
     stamp = re.sub(r'\D', '', created_at)[:12]
     return f'{stamp[:8]}-{stamp[8:12]}-{slug(title)}-{session_id.replace("-", "")[:8]}'
 
@@ -42,13 +32,15 @@ def relative(agent_type: str, name: str) -> str:
 
 
 def valid(folder) -> bool:
-    path = PurePosixPath(folder) if isinstance(folder, str) else None
-    return not (path is None or path.is_absolute() or len(path.parts) != 4 or path.parts[0] != 'agents'
-                or path.parts[2] != 'sessions' or any(SEGMENT.fullmatch(part) is None for part in (path.parts[1], path.parts[3])))
+    if not isinstance(folder, str):
+        return False
+    path = PurePosixPath(folder)
+    parts = path.parts
+    return (not path.is_absolute() and len(parts) == 4 and parts[0] == 'agents' and parts[2] == 'sessions'
+            and all(SEGMENT.fullmatch(part) for part in (parts[1], parts[3])))
 
 
 def real(paths, row: dict) -> Path:
-    """The workspace: the agent folder of the session's identity."""
     from qorqut.composition.locations import agent_workspace
     return agent_workspace(paths, row['id'])
 
@@ -59,40 +51,38 @@ def link_path(paths, row: dict) -> Path:
     return paths.operations / row['folder']
 
 
+def _link(link: Path, session_id) -> bool:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.exists():
+        return False
+    private_files.make_link(f'../../{session_id}', link)
+    return True
+
+
 def create(paths, row: dict, brief: str) -> Path:
-    """Make the workspace, write the brief, and make the owner's link. Safe to repeat: an existing brief is never replaced."""
     path = real(paths, row)
     path.mkdir(parents=True, exist_ok=True)
     target = path / BRIEF_FILE
     if not target.exists():
         atomic_write(target, brief.encode(), mode=0o600)
     write_record(paths, row)
-    link = link_path(paths, row)
-    link.parent.mkdir(parents=True, exist_ok=True)
-    if not link.is_symlink() and not link.exists():
-        private_files.make_link(f'../../{row["id"]}', link, target_is_directory=True)
+    _link(link_path(paths, row), row['id'])
     return path
 
 
 def ensure_links(paths, rows) -> int:
-    """Make the owner's link of every session whose link is missing (a restore does not bring them back). Idempotent; a path that
-    is taken by something else is left alone. Returns how many were made."""
+    """A restore does not bring links back; returns how many were made."""
     made = 0
     for row in rows:
         try:
-            link = link_path(paths, row)
-            if link.is_symlink() or link.exists() or not real(paths, row).is_dir():
-                continue
-            link.parent.mkdir(parents=True, exist_ok=True)
-            private_files.make_link(f'../../{row["id"]}', link, target_is_directory=True)
-            made += 1
+            if real(paths, row).is_dir():
+                made += _link(link_path(paths, row), row['id'])
         except (OSError, DomainError):
             continue
     return made
 
 
 def write_record(paths, row: dict) -> None:
-    """Rewrite ``session.json``: the record as it is now."""
     path = real(paths, row)
     if not path.is_dir():
         return

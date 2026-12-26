@@ -1,5 +1,3 @@
-"""Persistent session records and the updates delivered to their manager."""
-
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 

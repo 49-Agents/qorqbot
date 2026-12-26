@@ -1,4 +1,3 @@
-"""Shared timing calculations for unified schedules (cron with DST fold skip, interval, once)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,8 +11,7 @@ MAX_SKIPPED_COUNT = 10000
 
 @dataclass(frozen=True)
 class FirstSlotDecision:
-    """Outcome of evaluating ``first_slot(schedule, now)`` when ``next_at`` is NULL."""
-
+    """``end`` means the schedule never fires again."""
     fire_slot: datetime | None
     next_at: datetime | None
     last_slot: datetime | None
@@ -22,140 +20,125 @@ class FirstSlotDecision:
 
 
 def stamp(value: datetime) -> str:
-    """Format an aware datetime as canonical microsecond UTC ISO-8601 with trailing Z."""
     return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
 def parse_instant(value: str | datetime) -> datetime:
-    """Parse an aware ISO timestamp into UTC, raising ``RoutineError`` when malformed or naive."""
     try:
         return instant(value)
     except ValueError as exc:
         raise RoutineError(f'invalid timestamp: {value}') from exc
 
 
-def wall_slot_for(slot: datetime, tz_name: str | None) -> str | None:
-    """Local wall-clock minute ``YYYY-MM-DDTHH:MM`` in ``tz_name``, or None when no zone is given."""
-    if not tz_name:
-        return None
-    return slot.astimezone(zone(tz_name)).strftime('%Y-%m-%dT%H:%M')
+def wall_slot_for(slot, tz_name):
+    return slot.astimezone(zone(tz_name)).strftime('%Y-%m-%dT%H:%M') if tz_name else None
 
 
-def interval_period(when: dict) -> timedelta:
-    """Validate and convert an interval ``when_json`` payload into a ``timedelta``."""
-    every = when.get('every')
-    unit = when.get('unit')
+def interval_period(when):
+    every, unit = when.get('every'), when.get('unit')
     if type(every) is not int or every < 1 or unit not in UNIT_SECONDS:
         raise RoutineError('interval requires integer every >= 1 and unit in minutes, hours or days')
     return timedelta(seconds=every * UNIT_SECONDS[unit])
 
 
-def prev_non_fold_slot(cron: str, before: datetime, tz_name: str) -> datetime:
-    """Latest cron slot at or before ``before`` in ``tz_name``, skipping repeated DST fold=1 minutes."""
+def _non_fold(find, cron, moment, tz_name, back=timedelta(0)):
     tz = zone(tz_name)
-    slot = prev_slot(cron, before, tz)
+    slot = find(cron, moment, tz)
     while slot.astimezone(tz).fold:
-        slot = prev_slot(cron, slot - timedelta(minutes=1), tz)
+        slot = find(cron, slot - back, tz)
     return slot
+
+
+def prev_non_fold_slot(cron, before, tz_name):
+    """At or before ``before``."""
+    return _non_fold(prev_slot, cron, before, tz_name, timedelta(minutes=1))
 
 
 def next_non_fold_slot(cron: str, after: datetime, tz_name: str) -> datetime:
-    """Next cron slot strictly after ``after`` in ``tz_name``, skipping repeated DST fold=1 minutes."""
-    tz = zone(tz_name)
-    slot = next_slot(cron, after, tz)
-    while slot.astimezone(tz).fold:
-        slot = next_slot(cron, slot, tz)
-    return slot
+    """Strictly after ``after``."""
+    return _non_fold(next_slot, cron, after, tz_name)
+
+
+def _cron(when):
+    cron, tz_name = when['cron'], when['timezone']
+    if not tz_name:
+        raise RoutineError('cron schedule requires timezone')
+    return cron, tz_name
+
+
+def _check_zone(when):
+    if when.get('timezone'):
+        zone(when['timezone'])
 
 
 def first_slot_with_grace(when: dict, now: datetime, grace: timedelta) -> FirstSlotDecision:
-    """Evaluate a newly created/changed schedule according to a grace window for immediate catch-up."""
     kind = when.get('kind')
     if kind == 'cron':
-        cron, tz_name = when['cron'], when['timezone']
-        if not tz_name:
-            raise RoutineError('cron schedule requires timezone')
+        cron, tz_name = _cron(when)
         slot = prev_non_fold_slot(cron, now, tz_name)
         following = next_non_fold_slot(cron, now, tz_name)
-        if now - slot <= grace:
-            return FirstSlotDecision(fire_slot=slot, next_at=following, last_slot=slot)
-        return FirstSlotDecision(fire_slot=None, next_at=following, last_slot=slot)
-    if kind == 'interval':
+    elif kind == 'interval':
         period = interval_period(when)
-        if when.get('timezone'):
-            zone(when['timezone'])
-        anchor_raw = when.get('at')
-        if anchor_raw is None:
-            return FirstSlotDecision(fire_slot=now, next_at=now + period, last_slot=now)
-        anchor = parse_instant(anchor_raw)
+        _check_zone(when)
+        if when.get('at') is None:
+            return FirstSlotDecision(now, now + period, now)
+        anchor = parse_instant(when['at'])
         if anchor > now:
-            return FirstSlotDecision(fire_slot=None, next_at=anchor, last_slot=None)
-        steps = int((now - anchor) // period)
-        slot = anchor + steps * period
+            return FirstSlotDecision(None, anchor, None)
+        slot = anchor + (now - anchor) // period * period
         following = slot + period
-        if now - slot <= grace:
-            return FirstSlotDecision(fire_slot=slot, next_at=following, last_slot=slot)
-        return FirstSlotDecision(fire_slot=None, next_at=following, last_slot=slot)
-    if kind == 'once':
-        if when.get('timezone'):
-            zone(when['timezone'])
+    elif kind == 'once':
+        _check_zone(when)
         at = parse_instant(when['at'])
         if at > now:
-            return FirstSlotDecision(fire_slot=None, next_at=at, last_slot=None)
+            return FirstSlotDecision(None, at, None)
         if now - at <= grace:
-            return FirstSlotDecision(fire_slot=at, next_at=None, last_slot=at, end=True)
-        return FirstSlotDecision(fire_slot=None, next_at=None, last_slot=None,
-                                 invalid_detail='time has passed', end=True)
-    raise RoutineError(f'unknown schedule kind: {kind!r}')
+            return FirstSlotDecision(at, None, at, end=True)
+        return FirstSlotDecision(None, None, None, invalid_detail='time has passed', end=True)
+    else:
+        raise RoutineError(f'unknown schedule kind: {kind!r}')
+    return FirstSlotDecision(slot if now - slot <= grace else None, following, slot)
 
 
-def next_due_slot(when: dict, last_slot: str | None, stored_next_at: str, now: datetime):
-    """Return ``(due_slot, skipped_count, following_dt, should_end)`` or ``None`` if not yet due."""
+def next_due_slot(when, last_slot, stored_next_at, now):
+    """``(due_slot, skipped_count, following, should_end)``; ``due_slot`` None: not due."""
     kind = when.get('kind')
     if kind == 'cron':
-        cron, tz_name = when['cron'], when['timezone']
-        if not tz_name:
-            raise RoutineError('cron schedule requires timezone')
-        due_slot = prev_non_fold_slot(cron, now, tz_name)
-        if last_slot is not None:
-            last_dt = parse_instant(last_slot)
-            if due_slot <= last_dt:
-                return None, 0, next_non_fold_slot(cron, now, tz_name), False
-            cursor = next_non_fold_slot(cron, last_dt, tz_name)
-        else:
+        cron, tz_name = _cron(when)
+        due = prev_non_fold_slot(cron, now, tz_name)
+        if last_slot is None:
             cursor = parse_instant(stored_next_at)
+        else:
+            last = parse_instant(last_slot)
+            if due <= last:
+                return None, 0, next_non_fold_slot(cron, now, tz_name), False
+            cursor = next_non_fold_slot(cron, last, tz_name)
         skipped = 0
-        while cursor < due_slot and skipped < MAX_SKIPPED_COUNT:
+        while cursor < due and skipped < MAX_SKIPPED_COUNT:
             skipped += 1
             cursor = next_non_fold_slot(cron, cursor, tz_name)
-        return due_slot, skipped, next_non_fold_slot(cron, now, tz_name), False
+        return due, skipped, next_non_fold_slot(cron, now, tz_name), False
     if kind == 'interval':
         period = interval_period(when)
-        if when.get('timezone'):
-            zone(when['timezone'])
+        _check_zone(when)
         if last_slot is not None:
             anchor = parse_instant(last_slot)
-            steps = int((now - anchor) // period)
+            steps = (now - anchor) // period
             if steps < 1:
                 return None, 0, anchor + period, False
-            due_slot = anchor + steps * period
-            skipped = steps - 1
+            due, skipped = anchor + steps * period, steps - 1
         else:
             anchor = parse_instant(when['at'] if when.get('at') is not None else stored_next_at)
             if now < anchor:
                 return None, 0, anchor, False
-            steps = int((now - anchor) // period)
-            due_slot = anchor + steps * period
-            first_due = max(anchor, parse_instant(stored_next_at))
-            skipped = max(0, int((due_slot - first_due) // period))
-        return due_slot, skipped, due_slot + period, False
+            due = anchor + (now - anchor) // period * period
+            skipped = max(0, (due - max(anchor, parse_instant(stored_next_at))) // period)
+        return due, skipped, due + period, False
     if kind == 'once':
-        if when.get('timezone'):
-            zone(when['timezone'])
+        _check_zone(when)
         at = parse_instant(when['at'])
         if now < at:
             return None, 0, at, False
-        if last_slot is not None and parse_instant(last_slot) >= at:
-            return None, 0, None, True
-        return at, 0, None, True
+        done = last_slot is not None and parse_instant(last_slot) >= at
+        return None if done else at, 0, None, True
     raise RoutineError(f'unknown schedule kind: {kind!r}')

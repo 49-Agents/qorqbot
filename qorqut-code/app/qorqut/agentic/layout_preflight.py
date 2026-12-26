@@ -1,85 +1,71 @@
-"""Read-only checks for the Git state supported by layout publication."""
-from __future__ import annotations
-
 import os
-import re
-import stat
 
+from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
 
+from .layout_git import _FILTERS, _index_entries
+from .layout_intent import read_held, stamp as _identity
+from .support import is_hex
 
-def _identity(info):
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+_LIMIT = 96 * 1024 * 1024
+
+
+def _refuse(condition):
+    if condition:
+        raise OSError("unsupported or changed Git metadata")
 
 
 def _read_at(directory, name, limit):
-    fd = private_files.open_read(directory, name, nonblock=True)
+    descriptor, info, raw = read_held(directory, name, "", "", "", limit=limit)
+    os.close(descriptor)
+    return raw, _identity(info)
+
+
+def _read(gitfd):
+    return [_read_at(gitfd, "HEAD", 4096), _read_at(gitfd, "index", _LIMIT)]
+
+
+def _check_head(head, run):
+    if is_hex(head[:-1].decode("ascii", "replace"), 40) and head.endswith(b"\n"):
+        destination = "HEAD"
+    else:
+        _refuse(not head.startswith(b"ref: refs/heads/") or not head.endswith(b"\n") or head.count(b"\n") != 1)
+        destination = os.fsdecode(head[5:-1])
+        run(["check-ref-format", destination])
+        _refuse(run(["symbolic-ref", "--no-recurse", "HEAD"]) != head[5:])
+        _refuse(run(["symbolic-ref", "-q", "--no-recurse", destination], allow_missing=True))
+    oid = run(["rev-parse", "--verify", "--end-of-options", destination]).strip()
+    _refuse(not is_hex(oid.decode("ascii"), 40) or run(["rev-parse", "--verify", "HEAD"]).strip() != oid)
+    _refuse(destination == "HEAD" and head != oid + b"\n")
+
+
+def _check(rootfd, run):
+    gitfd = private_files.open_child_folder(rootfd, ".git")
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-            raise OSError('unsafe Git metadata')
-        chunks, size = [], 0
-        while chunk := os.read(fd, min(65536, limit + 1 - size)):
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > limit:
-                raise OSError('oversized Git metadata')
-        if (_identity(before) != _identity(os.fstat(fd)) or
-                _identity(before) != _identity(private_files.stat_entry(directory, name))):
-            raise OSError('Git metadata changed')
-        return b''.join(chunks), _identity(before)
+        identity = _identity(private_files.stat_folder(gitfd))
+        try:
+            _read_at(gitfd, "packed-refs", _LIMIT)
+        except FileNotFoundError:
+            pass
+        before = _read(gitfd)
+        _index_entries(before[1][0])
+        _refuse(run(_FILTERS, allow_missing=True))
+        _refuse(run(["rev-parse", "--show-object-format"]).strip() != b"sha1")
+        _check_head(before[0][0], run)
+        _refuse(_identity(private_files.stat_folder(gitfd)) != identity or _identity(private_files.stat_entry(rootfd, ".git")) != identity
+                or _read(gitfd) != before)
     finally:
-        os.close(fd)
+        gitfd.close()
 
 
 def check(root, run):
-    """Return conflicts before any command that inspects the worktree."""
-    from qorqut_operations.contracts import DomainError
-    from .layout_git import _index_entries
-
+    """The conflicts of a Git state that must be refused before any command inspects the worktree."""
     try:
         rootfd = private_files.open_folder(root)
         try:
-            gitfd = private_files.open_child_folder(rootfd, '.git')
-            try:
-                git_identity = _identity(private_files.stat_folder(gitfd))
-                try:
-                    _read_at(gitfd, 'packed-refs', 96 * 1024 * 1024)
-                except FileNotFoundError:
-                    pass
-                head, head_identity = _read_at(gitfd, 'HEAD', 4096)
-                index, index_identity = _read_at(gitfd, 'index', 96 * 1024 * 1024)
-                _index_entries(index)
-                if run(['config', '--local', '--includes', '--name-only', '--null', '--get-regexp',
-                        r'^filter\..*\.(clean|smudge|process|required)$'], allow_missing=True):
-                    raise OSError('Git filter drivers are unsupported')
-                if run(['rev-parse', '--show-object-format']).strip() != b'sha1':
-                    raise OSError('unsupported Git object format')
-                if re.fullmatch(rb'[0-9a-f]{40}\n', head):
-                    destination = 'HEAD'
-                elif head.startswith(b'ref: refs/heads/') and head.endswith(b'\n') and head.count(b'\n') == 1:
-                    destination = os.fsdecode(head[5:-1])
-                    run(['check-ref-format', destination])
-                    if run(['symbolic-ref', '--no-recurse', 'HEAD']) != head[5:]:
-                        raise OSError('invalid Git HEAD')
-                    if run(['symbolic-ref', '-q', '--no-recurse', destination], allow_missing=True):
-                        raise OSError('nested Git symbolic ref')
-                else:
-                    raise OSError('unsupported Git HEAD')
-                oid = run(['rev-parse', '--verify', '--end-of-options', destination]).strip()
-                if not re.fullmatch(rb'[0-9a-f]{40}', oid) or run(['rev-parse', '--verify', 'HEAD']).strip() != oid:
-                    raise OSError('Git HEAD identity diverged')
-                if destination == 'HEAD' and head != oid + b'\n':
-                    raise OSError('Git HEAD identity diverged')
-                if (_identity(private_files.stat_folder(gitfd)) != git_identity or
-                        _identity(private_files.stat_entry(rootfd, '.git')) != git_identity or
-                        _read_at(gitfd, 'HEAD', 4096) != (head, head_identity) or
-                        _read_at(gitfd, 'index', 96 * 1024 * 1024) != (index, index_identity)):
-                    raise OSError('Git metadata changed')
-            finally:
-                gitfd.close()
+            _check(rootfd, run)
         finally:
             rootfd.close()
     except (OSError, UnicodeError, DomainError):
-        return [{'code': 'git_preflight_failed', 'reason': 'Unsupported or unsafe Git state'}]
+        return [{"code": "git_preflight_failed", "reason": "Unsupported or unsafe Git state"}]
     return []

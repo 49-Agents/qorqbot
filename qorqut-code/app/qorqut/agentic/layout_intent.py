@@ -1,8 +1,3 @@
-"""Private preparation evidence for a future offline layout application.
-
-This module does not publish authored content, update Git, or alter runtime state.
-The offline application coordinator uses this as its first durable stage.
-"""
 from __future__ import annotations
 
 import base64
@@ -16,31 +11,32 @@ import re
 import stat
 import subprocess
 
+from qorqut import native_paths, source_snapshot
+from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
 from qorqut_agentic.changes import normalize_attribution
+from qorqut_agentic.layout import AREAS
 from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
-from qorqut import source_snapshot
-from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
 from qorqut_system import private_files, programs
-from .layout_inspection import read_legacy_tree
-from .support import canonical, digest
-from .upgrade import (MAX_RECORD, _unique, _write_private_temp, history_directory,
-                      history_snapshot, read_binding_bytes, retain_prior_binding, prepare_upgrade)
 
-# A single bounded receipt contains the plan and all recoverable bytes, encoded.
+from .layout_inspection import read_legacy_tree
+from .support import canonical, crosses_link, digest, encoded, is_hex, read_chunks, sealed, signature, without
+from .upgrade import (MAX_RECORD, _unique, _write_private_temp, history_directory, history_snapshot, prepare_upgrade,
+                      read_binding_bytes, retain_prior_binding)
+
 MAX_INTENT_BYTES = 512 * 1024 * 1024
 MAX_CAPTURE_BYTES = 96 * 1024 * 1024
-_INTENT_RE = re.compile(r'layout-([0-9a-f]{64})\.json\Z')
-_retained_read = ContextVar('agentic_retained_layout_read', default=None)
+MAX_HISTORY_ENTRIES = 10000
+PREFERENCES = "qorqut-agentic/src/qorqut_agentic/resources/defaults/user-preferences"
+_KEYS = {"schema_version", "phase", "plan", "attribution", "prior_binding_sha256", "authored", "absent", "index", "head", "staged",
+         "receipt_sha256"}
+_INTENT_RE = re.compile(r"layout-([0-9a-f]{64})\.json\Z")
+_retained_read = ContextVar("agentic_retained_layout_read", default=None)
 
 
 @contextmanager
 def _retained_reads():
-    """Reuse validation of one immutable receipt within one locked open.
-
-    Every access still reads the private file and its prior binding. The memo
-    holds only the last exact byte string and is discarded before the next open.
-    """
+    """Within one locked open, bytes that were already validated are only parsed again; every file is still read."""
     token = _retained_read.set({})
     try:
         yield
@@ -49,115 +45,166 @@ def _retained_reads():
 
 
 def _conflict(message):
-    return DomainError('operation_conflict', message)
+    return DomainError("operation_conflict", message)
 
 
 def _safe_ancestors(path):
     path = Path(path)
-    if not path.is_absolute() or '..' in path.parts or any(p.is_symlink() for p in (path, *path.parents)):
-        raise _conflict('Unsafe path in offline layout preparation')
+    if not path.is_absolute() or ".." in path.parts or crosses_link(path):
+        raise _conflict("Unsafe path in offline layout preparation")
+
+
+def stamp(info):
+    """What stays the same of an untouched file or folder."""
+    return info.st_mode, *signature(info)
+
+
+def item_of(body):
+    return {"sha256": digest(body), "content_base64": encoded(body)}
+
+
+def body_of(item):
+    return base64.b64decode(item["content_base64"], validate=True)
+
+
+def object_id(body, kind="blob"):
+    return hashlib.sha1(f"{kind} {len(body)}\0".encode() + body).hexdigest()
+
+
+def parse_sealed(raw):
+    """The JSON object whose canonical line ``raw`` is and whose ``receipt_sha256`` is right, else a ValueError or KeyError."""
+    value = json.loads(raw, object_pairs_hook=_unique)
+    if (not isinstance(value, dict) or raw != canonical(value) + b"\n"
+            or value["receipt_sha256"] != digest(without(value, "receipt_sha256"))):
+        raise ValueError("invalid receipt")
+    return value
+
+
+def sealed_plan(plan):
+    return (isinstance(plan, dict) and is_hex(plan.get("plan_digest"))
+            and digest(without(plan, "plan_digest")) == plan["plan_digest"])
+
+
+def complete_plan(plan):
+    return (isinstance(plan, dict) and plan.get("kind") == "agentic_layout_v2" and type(plan.get("schema_version")) is int
+            and plan["schema_version"] == 2 and plan.get("layout_change") is True and plan.get("complete") is True
+            and plan.get("conflicts") == [] and sealed_plan(plan))
+
+
+def place(directory, name, raw, move):
+    """Write ``raw`` durably, then give it its name with ``move`` (a rename replaces, a link refuses an existing name)."""
+    temporary = _write_private_temp(directory, raw)
+    try:
+        move(directory, temporary.name, name)
+        fsync_directory(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_held(folder, name, unsafe, oversized, changed, *, limit=96 * 1024 * 1024, mode=0o7777):
+    """The open descriptor, stat and bytes of a regular file that did not change meanwhile; the messages refuse it."""
+    descriptor = private_files.open_read(folder, name, nonblock=True)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit or private_files.mode_of(before, mask=0o7777) & ~mode:
+            raise _conflict(unsafe)
+        raw = b"".join(read_chunks(descriptor, limit, _conflict(oversized)))
+        if (len(raw) != before.st_size or stamp(os.fstat(descriptor)) != stamp(before)
+                or stamp(private_files.stat_entry(folder, name)) != stamp(before)):
+            raise _conflict(changed)
+        return descriptor, before, raw
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def _manifest(raw, plan):
     if len(raw) > source_snapshot.MAX_MANIFEST:
-        raise ValueError('retained export manifest exceeds bound')
+        raise ValueError("retained export manifest exceeds bound")
     manifest = source_snapshot.validate_manifest(json.loads(raw, object_pairs_hook=source_snapshot.unique_object))
-    if digest(raw) != plan['export']['source_manifest_sha256']:
-        raise ValueError('retained export manifest digest mismatch')
-    seed = plan.get('preference_seed')
+    sha = digest(raw)
+    if sha != plan["export"]["source_manifest_sha256"]:
+        raise ValueError("retained export manifest digest mismatch")
+    seed = plan.get("preference_seed")
     if seed is not None:
-        components = [c for c in manifest['components'] if c['name'] == 'qorqut-agentic']
-        if (len(components) != 1 or seed.get('source_manifest_sha256') != digest(raw)
-                or seed.get('resource') != 'qorqut-agentic/src/qorqut_agentic/resources/defaults/user-preferences'
-                or seed.get('supplier_commit') != components[0]['commit']
-                or seed.get('supplier_tree') != components[0]['tree']):
-            raise ValueError('retained export preference supplier mismatch')
+        suppliers = [row for row in manifest["components"] if row["name"] == "qorqut-agentic"]
+        if len(suppliers) != 1 or any(seed.get(key) != value for key, value in (
+                ("source_manifest_sha256", sha), ("resource", PREFERENCES), ("supplier_commit", suppliers[0]["commit"]),
+                ("supplier_tree", suppliers[0]["tree"]))):
+            raise ValueError("retained export preference supplier mismatch")
     return manifest
 
 
 def _capture_manifest(plan):
-    # source_snapshot does not use the system layer: on Linux and Mac this is a plain descriptor, and where the system
-    # has no folder handle it is the folder's path, which is what the layer's open_read takes there.
-    directory = source_snapshot._directory(plan['export']['root'])
+    directory = source_snapshot._directory(plan["export"]["root"])
     try:
-        fd = private_files.open_read(directory, 'SOURCE-MANIFEST.json', nonblock=True)
-        with os.fdopen(fd, 'rb') as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ValueError('export manifest is not a regular file')
-            raw = handle.read(source_snapshot.MAX_MANIFEST + 1)
+        with os.fdopen(private_files.open_read(directory, "SOURCE-MANIFEST.json", nonblock=True), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("export manifest is not a regular file")
+            raw = stream.read(source_snapshot.MAX_MANIFEST + 1)
     finally:
-        if isinstance(directory, int):      # a folder handle that must be closed; a path has nothing to close
+        if isinstance(directory, int):  # A path where the system has no folder descriptors.
             os.close(directory)
     _manifest(raw, plan)
-    return {'sha256': digest(raw), 'content_base64': base64.b64encode(raw).decode('ascii')}
+    return item_of(raw)
 
 
 def _read_intent(path, expected=None):
     raw = read_private_file(path, max_bytes=MAX_INTENT_BYTES)
     memo = _retained_read.get()
     try:
-        if memo is not None and memo.get('path') == path and memo.get('raw') == raw:
-            # Parsing again is cheap and gives each caller an independent value.
-            # Duplicate keys and all nested checks were verified for these bytes.
-            value = json.loads(raw)
-        else:
-            value = _decode_intent(path, raw)
+        known = memo is not None and (memo.get("path"), memo.get("raw")) == (path, raw)
+        value = json.loads(raw) if known else _decode_intent(path, raw)
         if expected is not None and value != expected:
-            raise ValueError('unexpected intent receipt')
-        prior = read_private_file(path.parent / (value['prior_binding_sha256'] + '.json'), max_bytes=MAX_RECORD)
-        if digest(prior) != value['prior_binding_sha256']:
-            raise ValueError('prior binding mismatch')
-        if memo is not None:
-            memo.update(path=path, raw=raw)
-        return value
+            raise ValueError("unexpected intent receipt")
+        sha = value["prior_binding_sha256"]
+        if digest(read_private_file(path.parent / f"{sha}.json", max_bytes=MAX_RECORD)) != sha:
+            raise ValueError("prior binding mismatch")
     except (KeyError, TypeError, ValueError) as exc:
-        raise _conflict('Invalid or changed layout intent') from exc
+        raise _conflict("Invalid or changed layout intent") from exc
+    if memo is not None:
+        memo.update(path=path, raw=raw)
+    return value
 
 
 def _decode_intent(path, raw):
-    try:
-        value = json.loads(raw, object_pairs_hook=_unique)
-        if not isinstance(value, dict) or type(value.get('schema_version')) is not int or value.get('schema_version') not in (1, 2) or set(value) != ({'schema_version', 'phase', 'plan', 'attribution', 'prior_binding_sha256', 'authored', 'absent', 'index', 'head', 'staged', 'receipt_sha256'} | ({'export_manifest'} if value.get('schema_version') == 2 else set())):
-            raise ValueError('invalid intent shape')
-        checksum = value['receipt_sha256']
-        body = {k: v for k, v in value.items() if k != 'receipt_sha256'}
-        if (value['phase'] != 'prepared' or checksum != digest(body)
-                or raw != canonical(value) + b'\n' or not _INTENT_RE.fullmatch(path.name)
-                or path.name != 'layout-' + value['plan']['plan_digest'] + '.json'
-                or digest({k: v for k, v in value['plan'].items() if k != 'plan_digest'}) != value['plan']['plan_digest']):
-            raise ValueError('invalid intent receipt')
-        if value['schema_version'] == 2:
-            item = value['export_manifest']
-            if not isinstance(item, dict) or set(item) != {'sha256', 'content_base64'}:
-                raise ValueError('invalid retained export manifest')
-            raw_manifest = base64.b64decode(item['content_base64'], validate=True)
-            if item['sha256'] != digest(raw_manifest):
-                raise ValueError('retained export manifest checksum mismatch')
-            _manifest(raw_manifest, value['plan'])
-        for item in [value['index'], *value['authored'].values(), *value['staged']]:
-            data = base64.b64decode(item['content_base64'], validate=True)
-            if digest(data) != item['sha256']:
-                raise ValueError('captured content mismatch')
-            if 'object_id' in item and hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() != item['object_id']:
-                raise ValueError('captured Git object mismatch')
-        for name, evidence in value['plan']['existing_authored_files'].items():
-            item = value['authored'][name]
-            if (item['sha256'] != evidence['sha256'] or item['mode'] != evidence['mode']
-                    or len(base64.b64decode(item['content_base64'], validate=True)) != evidence['bytes']):
-                raise ValueError('existing authored evidence mismatch')
-        if (value['head'] != value['plan']['git']['head']
-                or value['index']['sha256'] != value['plan']['git']['index_sha256']
-                or value['prior_binding_sha256'] != value['plan']['binding']['record_sha256']
-                or not isinstance(value['prior_binding_sha256'], str)
-                or not re.fullmatch(r'[0-9a-f]{64}', value['prior_binding_sha256'])):
-            raise ValueError('captured identity mismatch')
-        return value
-    except (KeyError, TypeError, ValueError) as exc:
-        raise _conflict('Invalid or changed layout intent') from exc
+    value = parse_sealed(raw)
+    version, plan = value["schema_version"], value["plan"]
+    if (type(version) is not int or version not in (1, 2) or set(value) != _KEYS | ({"export_manifest"} if version == 2 else set())
+            or value["phase"] != "prepared" or not sealed_plan(plan) or path.name != f"layout-{plan['plan_digest']}.json"):
+        raise ValueError("invalid intent")
+    captured = [value["index"], *value["authored"].values(), *value["staged"]]
+    if version == 2:
+        if set(value["export_manifest"]) != {"sha256", "content_base64"}:
+            raise ValueError("invalid retained export manifest")
+        _manifest(body_of(value["export_manifest"]), plan)
+        captured.append(value["export_manifest"])
+    for item in captured:
+        body = body_of(item)
+        if digest(body) != item["sha256"] or "object_id" in item and object_id(body) != item["object_id"]:
+            raise ValueError("captured content mismatch")
+    for name, evidence in plan["existing_authored_files"].items():
+        item = value["authored"][name]
+        if (item["sha256"], item["mode"], len(body_of(item))) != (evidence["sha256"], evidence["mode"], evidence["bytes"]):
+            raise ValueError("existing authored evidence mismatch")
+    if ((value["head"], value["index"]["sha256"], value["prior_binding_sha256"])
+            != (plan["git"]["head"], plan["git"]["index_sha256"], plan["binding"]["record_sha256"])
+            or not is_hex(value["prior_binding_sha256"])):
+        raise ValueError("captured identity mismatch")
+    return value
+
+
+def history_names(directory):
+    names = []
+    for name in private_files.walk_entries(directory):
+        if len(names) >= MAX_HISTORY_ENTRIES:
+            raise _conflict("History directory exceeds inspection bound")
+        names.append(name)
+    return sorted(names)
 
 
 def retained_intents(paths):
-    """Read all retained intents without interpreting completion evidence."""
+    """Every retained layout intent, completed or not."""
     directory = history_directory(paths)
     _safe_ancestors(directory.parent)
     if not os.path.lexists(directory):
@@ -165,174 +212,140 @@ def retained_intents(paths):
     _safe_ancestors(directory)
     require_private_directory(directory)
     result = []
-    entries = []
-    for name in private_files.walk_entries(directory):
-        if len(entries) >= 10000:
-            raise _conflict('History directory exceeds inspection bound')
-        entries.append(name)
-    for name in sorted(entries):
-        if name.startswith('layout-'):
+    for name in history_names(directory):
+        if name.startswith("layout-"):
             if not _INTENT_RE.fullmatch(name):
-                raise _conflict('Unknown layout intent path')
+                raise _conflict("Unknown layout intent path")
             result.append(_read_intent(directory / name))
     return result
 
 
-
 def incomplete_intents(paths):
     from . import layout_activation
-    intents = retained_intents(paths)
-    return layout_activation.incomplete(paths, intents)
+
+    return layout_activation.incomplete(paths, retained_intents(paths))
+
 
 def _read_index(root, expected):
-    path = Path(root) / '.git' / 'index'
-    _safe_ancestors(path)
-    fd = private_files.open_read(path.parent, path.name)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CAPTURE_BYTES:
-            raise _conflict('Unsafe or oversized Git index')
-        chunks, count = [], 0
-        while chunk := os.read(fd, 1024 * 1024):
-            count += len(chunk)
-            if count > MAX_CAPTURE_BYTES:
-                raise _conflict('Git index exceeds capture bound')
-            chunks.append(chunk)
-        after = os.fstat(fd)
-        named = private_files.stat_folder(path)
-        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-        data = b''.join(chunks)
-        if identity(info) != identity(after) or identity(info) != identity(named) or digest(data) != expected:
-            raise _conflict('Git index changed during capture')
-        return data
-    finally:
-        os.close(fd)
+    folder, changed = Path(root) / ".git", "Git index changed during capture"
+    _safe_ancestors(folder / "index")
+    descriptor, _, raw = read_held(folder, "index", "Unsafe or oversized Git index", "Git index exceeds capture bound", changed,
+                                   limit=MAX_CAPTURE_BYTES)
+    os.close(descriptor)
+    if digest(raw) != expected:
+        raise _conflict(changed)
+    return raw
 
 
-def _git(root, args, *, limit=MAX_CAPTURE_BYTES):
-    env = {'PATH': programs.system_path(), 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
-           'GIT_CONFIG_GLOBAL': '/dev/null', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
-    from qorqut.native_paths import environment, executable
-    env = environment(env)
-    # Size is checked before reading blobs, and this helper is used only for fixed,
-    # bounded metadata commands or one known object.
-    result = subprocess.run([executable('git'), '--no-optional-locks', '-C', str(root), *args], env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+def _git(root, *arguments, limit):
+    result = subprocess.run(
+        [native_paths.executable("git"), "--no-optional-locks", "-C", str(root), *arguments], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        env=native_paths.environment({"PATH": programs.system_path(), "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+                         "GIT_CONFIG_GLOBAL": "/dev/null", "LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1"}))
     if result.returncode or len(result.stdout) > limit:
-        raise _conflict('Cannot safely capture staged Git object')
+        raise _conflict("Cannot safely capture staged Git object")
     return result.stdout
 
 
-def _capture(paths, plan, attribution):
-    metadata = {}
-    legacy, issues = read_legacy_tree(paths.agentic_root, metadata=metadata)
-    if issues or set(legacy) != set(plan['path_map']) or metadata != plan['legacy_authored_files']:
-        raise _conflict('Authored files changed during capture')
-    existing, existing_metadata = {}, {}
-    for area in ('roles', 'operations', 'overseer', 'plugins', 'user-preferences'):
-        if os.path.lexists(Path(paths.agentic_root) / area):
-            found, issues = read_legacy_tree(paths.agentic_root, area, metadata=existing_metadata)
-            if issues:
-                raise _conflict('Existing authored area changed during capture')
-            existing.update(found)
-    if existing_metadata != plan['existing_authored_files']:
-        raise _conflict('Existing authored area changed since preparation')
-    metadata.update(existing_metadata)
-    authored = {**legacy, **existing}
-    encoded = {p: {'sha256': digest(b), 'mode': metadata[p]['mode'], 'content_base64': base64.b64encode(b).decode('ascii')}
-               for p, b in sorted(authored.items())}
-    index = _read_index(paths.agentic_root, plan['git']['index_sha256'])
-    staged, total = [], sum(map(len, authored.values())) + len(index)
-    if total > MAX_CAPTURE_BYTES:
-        raise _conflict('Layout capture exceeds bound')
-    for entry in plan['git']['index_entries']:
+def _capture_staged(root, entries, total):
+    staged = []
+    for entry in entries:
         try:
-            header, path = entry.split('\t', 1)
-            mode, oid, stage = header.split(' ')
-            if not re.fullmatch(r'[0-9a-f]{40}', oid) or mode not in ('100644', '100755') or stage != '0':
-                raise ValueError('unsupported index entry')
-            size = int(_git(paths.agentic_root, ['cat-file', '-s', oid], limit=128))
-            if size < 0 or size > MAX_CAPTURE_BYTES or total + size > MAX_CAPTURE_BYTES:
-                raise ValueError('capture bound')
-            body = _git(paths.agentic_root, ['cat-file', 'blob', oid], limit=size)
-            if len(body) != size or hashlib.sha1(b'blob ' + str(size).encode() + b'\0' + body).hexdigest() != oid:
-                raise ValueError('object identity mismatch')
+            header, path = entry.split("\t", 1)
+            mode, oid, stage = header.split(" ")
+            if not is_hex(oid, 40) or mode not in ("100644", "100755") or stage != "0":
+                raise ValueError("unsupported index entry")
+            # The size is known to be bounded before the object is read.
+            size = int(_git(root, "cat-file", "-s", oid, limit=128))
             total += size
-            staged.append({'path': path, 'mode': mode, 'object_id': oid, 'sha256': digest(body),
-                           'content_base64': base64.b64encode(body).decode('ascii')})
+            if size < 0 or total > MAX_CAPTURE_BYTES:
+                raise ValueError("capture bound")
+            body = _git(root, "cat-file", "blob", oid, limit=size)
+            if len(body) != size or object_id(body) != oid:
+                raise ValueError("object identity mismatch")
         except (ValueError, TypeError) as exc:
-            raise _conflict('Invalid or oversized authored index entry') from exc
-    tracked = _git(paths.agentic_root, ['ls-tree', '-r', '-z', '--name-only', plan['git']['head'], '--',
-                                       'packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences'])
+            raise _conflict("Invalid or oversized authored index entry") from exc
+        staged.append({"path": path, "mode": mode, "object_id": oid, **item_of(body)})
+    return staged
+
+
+def _capture(paths, plan, attribution):
+    root, git, metadata, found = paths.agentic_root, plan["git"], {}, {}
+    legacy, issues = read_legacy_tree(root, metadata=metadata)
+    if issues or set(legacy) != set(plan["path_map"]) or metadata != plan["legacy_authored_files"]:
+        raise _conflict("Authored files changed during capture")
+    authored = dict(legacy)
+    for area in AREAS:
+        if os.path.lexists(Path(root) / area):
+            files, issues = read_legacy_tree(root, area, metadata=found)
+            if issues:
+                raise _conflict("Existing authored area changed during capture")
+            authored.update(files)
+    if found != plan["existing_authored_files"]:
+        raise _conflict("Existing authored area changed since preparation")
+    metadata.update(found)
+    index = _read_index(root, git["index_sha256"])
+    total = sum(map(len, authored.values())) + len(index)
+    if total > MAX_CAPTURE_BYTES:
+        raise _conflict("Layout capture exceeds bound")
+    staged = _capture_staged(root, git["index_entries"], total)
+    tracked = _git(root, "ls-tree", "-r", "-z", "--name-only", git["head"], "--", "packages", *AREAS, limit=MAX_CAPTURE_BYTES)
     try:
-        tracked_paths = {p.decode('utf-8') for p in tracked.split(b'\0') if p}
+        known = {path.decode("utf-8") for path in tracked.split(b"\0") if path}
     except UnicodeError as exc:
-        raise _conflict('Unsupported tracked Git path') from exc
-    absent = sorted(({x['old_path'] for x in plan['preservation'].get('locally_absent_files', [])} |
-                     {x['path'] for x in staged} | tracked_paths) - authored.keys())
-    body = {'schema_version': 2, 'phase': 'prepared', 'plan': plan, 'attribution': attribution,
-            'export_manifest': _capture_manifest(plan),
-            'prior_binding_sha256': plan['binding']['record_sha256'], 'authored': encoded, 'absent': absent,
-            'index': {'sha256': digest(index), 'content_base64': base64.b64encode(index).decode('ascii')},
-            'head': plan['git']['head'], 'staged': staged}
-    return {**body, 'receipt_sha256': digest(body)}
+        raise _conflict("Unsupported tracked Git path") from exc
+    known.update(item["old_path"] for item in plan["preservation"].get("locally_absent_files", []))
+    known.update(item["path"] for item in staged)
+    return sealed({
+        "schema_version": 2, "phase": "prepared", "plan": plan, "attribution": attribution, "export_manifest": _capture_manifest(plan),
+        "prior_binding_sha256": plan["binding"]["record_sha256"],
+        "authored": {path: {**item_of(body), "mode": metadata[path]["mode"]} for path, body in sorted(authored.items())},
+        "absent": sorted(known - authored.keys()), "index": item_of(index), "head": git["head"], "staged": staged}, "receipt_sha256")
 
 
 def begin(paths, plan, *, attribution):
-    """Validate and retain a prepared intent under the initialized authoring lock."""
-    normalize_attribution(attribution, trust='host_installer')
-    if (not isinstance(plan, dict) or plan.get('kind') != 'agentic_layout_v2' or plan.get('schema_version') != 2
-            or plan.get('layout_change') is not True or plan.get('complete') is not True or plan.get('conflicts') != []
-            or not isinstance(plan.get('plan_digest'), str) or not re.fullmatch(r'[0-9a-f]{64}', plan['plan_digest'])
-            or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']
-            or not isinstance(plan.get('state'), dict) or not isinstance(plan['state'].get('database_fingerprint'), dict)
-            or not isinstance(plan.get('existing_authored_files'), dict)
-            or not isinstance(plan.get('legacy_authored_files'), dict)):
-        raise DomainError('invalid_plan', 'A complete fingerprinted legacy layout plan is required')
+    """Capture and retain the intent of a complete plan, or confirm the one that is already retained."""
+    from .layout_binding import project
+
+    normalize_attribution(attribution, trust="host_installer")
+    if (not complete_plan(plan) or not isinstance(plan.get("state"), dict)
+            or not isinstance(plan["state"].get("database_fingerprint"), dict)
+            or not isinstance(plan.get("existing_authored_files"), dict) or not isinstance(plan.get("legacy_authored_files"), dict)):
+        raise DomainError("invalid_plan", "A complete fingerprinted legacy layout plan is required")
     _safe_ancestors(paths.agentic_runtime)
     _safe_ancestors(paths.agentic_root)
+    name, prior_sha256 = f"layout-{plan['plan_digest']}.json", plan["binding"]["record_sha256"]
+
+    def current():
+        return prepare_upgrade(paths, plan["export"]["root"], plan["selected_extensions"])
+
     with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
-        current = prepare_upgrade(paths, plan['export']['root'], plan['selected_extensions'])
-        if current != plan:
-            raise _conflict('The instance changed since layout preparation')
+        if current() != plan:
+            raise _conflict("The instance changed since layout preparation")
         existing = incomplete_intents(paths)
-        if any(item['plan']['plan_digest'] != plan['plan_digest'] for item in existing):
-            raise _conflict('Another layout intent is incomplete')
+        if any(item["plan"]["plan_digest"] != plan["plan_digest"] for item in existing):
+            raise _conflict("Another layout intent is incomplete")
         binding = read_binding_bytes(paths)
-        if digest(binding) != plan['binding']['record_sha256']:
-            raise _conflict('The prior binding changed')
+        if digest(binding) != prior_sha256:
+            raise _conflict("The prior binding changed")
         intent = _capture(paths, plan, attribution)
-        from .layout_binding import derive_record
-        try:
-            derive_record(json.loads(binding, object_pairs_hook=_unique), binding, plan, intent)
-        except (ValueError, KeyError, TypeError) as exc:
-            raise _conflict('Unsupported projected binding: ' + str(exc)) from exc
-        raw = canonical(intent) + b'\n'
+        project(binding, plan, intent)
+        raw = canonical(intent) + b"\n"
         if len(raw) > MAX_INTENT_BYTES:
-            raise _conflict('Layout intent exceeds capture bound')
-        # Recheck after capturing; no private metadata has yet been created.
-        if prepare_upgrade(paths, plan['export']['root'], plan['selected_extensions']) != plan:
-            raise _conflict('The instance changed during layout capture')
+            raise _conflict("Layout intent exceeds capture bound")
+        if current() != plan:
+            raise _conflict("The instance changed during layout capture")
+        directory = history_directory(paths)
         if existing:
-            saved = _read_intent(history_directory(paths) / ('layout-' + plan['plan_digest'] + '.json'))
-            comparable = dict(intent)
-            if saved['schema_version'] == 1:
-                comparable.pop('export_manifest')
-                comparable['schema_version'] = 1
-                comparable['receipt_sha256'] = digest({k: v for k, v in comparable.items() if k != 'receipt_sha256'})
-            if saved != comparable:
-                raise _conflict('Retained layout intent changed')
-            if read_private_file(history_snapshot(paths, plan['binding']['record_sha256']), max_bytes=MAX_RECORD) != binding:
-                raise _conflict('Retained prior binding changed')
-            return {'phase': 'prepared', 'plan_digest': plan['plan_digest'], 'created': False}
-        retain_prior_binding(paths, binding, plan['binding']['record_sha256'])
-        directory = require_private_directory(history_directory(paths))
-        target = directory / ('layout-' + plan['plan_digest'] + '.json')
-        temp = _write_private_temp(directory, raw)
-        try:
-            private_files.link_entry(temp.parent, temp.name, target.name)
-            fsync_directory(directory)
-        finally:
-            temp.unlink(missing_ok=True)
-        _read_intent(target, intent)
-        return {'phase': 'prepared', 'plan_digest': plan['plan_digest'], 'created': True}
+            saved = _read_intent(directory / name)
+            if saved["schema_version"] == 1:
+                intent = sealed({**without(intent, "export_manifest", "receipt_sha256"), "schema_version": 1}, "receipt_sha256")
+            if saved != intent:
+                raise _conflict("Retained layout intent changed")
+            if read_private_file(history_snapshot(paths, prior_sha256), max_bytes=MAX_RECORD) != binding:
+                raise _conflict("Retained prior binding changed")
+        else:
+            retain_prior_binding(paths, binding, prior_sha256)
+            place(require_private_directory(directory), name, raw, private_files.link_entry)
+            _read_intent(directory / name, intent)
+        return {"phase": "prepared", "plan_digest": plan["plan_digest"], "created": not existing}

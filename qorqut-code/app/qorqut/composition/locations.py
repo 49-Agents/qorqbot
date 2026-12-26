@@ -1,17 +1,3 @@
-"""Registered rows resolved to target locations through the one ``InstancePaths``.
-
-A project is located by its registered ``slug``, which is its folder (a subproject by its stored ``folder``, inside its
-parent's folder); an agent by its registered
-agent identity. An Expert class is no registered row: its own folder is ``expert-agents/work/<class id>``, beside its
-sessions, and it is selected by the deterministic principal of a loaded class. The stored
-``workspace`` column, display names, tags and role names never select a
-location, and no probing of an older root happens here. Every function only derives and validates a path (symlinks
-of existing parts are refused by ``InstancePaths``); nothing is created.
-
-Document files keep their path relative to the document root of their scope: a project's folder (project notes,
-research, assets); a global document is relative to ``operations``, so a document can never be resolved outside the
-scope the plan was issued for."""
-
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
@@ -22,75 +8,57 @@ from qorqut_operations.projects.hierarchy import folder_of
 from qorqut.instance_paths import GRAPH_DIRECTORY, PROJECTS_DIRECTORY, InstancePathError, InstancePaths
 
 
-def _selected(paths, call, *arguments, **options):
+def _located(paths, locate):
     if not isinstance(paths, InstancePaths):
         raise DomainError("invalid_configuration", "Locations require the explicit instance paths")
     try:
-        return call(*arguments, **options)
+        return locate()
     except InstancePathError as exc:
         raise DomainError("invalid_configuration", f"Registered location is unavailable: {exc}") from exc
 
 
-def project_folder(project) -> str:
-    """The folder below ``projects`` of a registered row: its slug, or a subproject's stored nested folder."""
+def _folder(project):
     folder = folder_of(project) if hasattr(project, "keys") else None
-    if not isinstance(folder, str) or not folder:
-        raise DomainError("invalid_configuration", "A registered project folder is required")
-    return folder
+    if folder and isinstance(folder, str):
+        return folder
+    raise DomainError("invalid_configuration", "A registered project folder is required")
 
 
 def project_root(paths, project) -> Path:
-    return _selected(paths, lambda: paths.project_root(project_folder(project)))
+    return _located(paths, lambda: paths.project_root(_folder(project)))
 
 
 def project_code(paths, project) -> Path:
-    return _selected(paths, lambda: paths.project_code(project_folder(project)))
+    return _located(paths, lambda: paths.project_code(_folder(project)))
 
 
 def agent_workspace(paths, agent_id) -> Path:
-    """The registered agent's workspace below ``operations/agents``, or an Expert class's own folder.
-
-    A class is no registered agent: the exports of the extensions it holds and every file it names live in its own folder,
-    ``expert-agents/work/<class id>``, which its sessions are beside. Every other identity keeps ``operations/agents``."""
-    class_id = _expert_class(paths, agent_id)
-    if class_id is not None:
-        return _selected(paths, lambda: paths.expert_workspace(class_id))
-    return _selected(paths, lambda: paths.agent_workspace(agent_id))
-
-
-def _expert_class(paths, agent_id):
-    """The id of the Expert class whose principal ``agent_id`` is, or None.
-
-    The policy answers the same question the same way (``expert_agents.identity.class_for``): a directory listing of the
-    loaded classes, and a class is read only when one matches. A registered agent therefore never reaches a class folder."""
+    """The workspace of a registered agent, or the folder of the Expert class whose principal ``agent_id`` is."""
+    expert = None
     try:
-        root = getattr(paths, "expert_agents", None)
+        classes = getattr(paths, "expert_agents", None)
     except InstancePathError:
-        return None
-    if root is None:
-        return None
-    from qorqut.expert_agents.identity import class_for
-    class_def = class_for(Path(root), agent_id)
-    return class_def.id if class_def is not None else None
+        classes = None
+    if classes is not None:
+        from qorqut.expert_agents.identity import class_for
+        expert = class_for(Path(classes), agent_id)
+    return _located(paths, lambda: paths.agent_workspace(agent_id) if expert is None else paths.expert_workspace(expert.id))
 
 
-def reserve_graph_root(project, relative_path) -> None:
-    """A Global authored path never names the published Context's engine root (``operations/context-graph``).
-
-    Graph files change only through the Context queue and edit authority, so a managed document can neither be registered
-    nor written there. Project documents resolve below their own folder and are unaffected."""
-    if project is None and PurePosixPath(relative_path).parts[:1] == (GRAPH_DIRECTORY,):
-        raise DomainError("forbidden", "That location belongs to the published Context and cannot hold managed documents")
+def agent_workspace_of(paths, agent_id) -> Path:
+    return agent_workspace(paths, agent_id)
 
 
 def document_root(paths, project, relative_path) -> Path:
-    """The root a registered document path is relative to: ``operations`` for Global, else the project's folder."""
-    reserve_graph_root(project, relative_path)
-    return paths.operations if project is None else project_root(paths, project)
+    if project is not None:
+        return project_root(paths, project)
+    # Graph files change only through the Context queue and edit authority.
+    if PurePosixPath(relative_path).parts[:1] == (GRAPH_DIRECTORY,):
+        raise DomainError("forbidden", "That location belongs to the published Context and cannot hold managed documents")
+    return paths.operations
 
 
 def relative_to_operations(paths, path) -> str:
-    """An absolute target location as the operations-relative POSIX path the owner's file viewer addresses."""
     try:
         return Path(path).relative_to(paths.operations).as_posix()
     except ValueError as exc:
@@ -98,24 +66,15 @@ def relative_to_operations(paths, path) -> str:
 
 
 def document_location(paths, project, relative_path) -> str:
-    """The operations-relative location of a registered document path in its scope."""
     return relative_to_operations(paths, document_root(paths, project, relative_path) / relative_path)
 
 
 def document_path_at(paths, project, location):
-    """The registered document path of an operations-relative location in a project, or ``None`` outside it.
-
-    Inverse of ``document_location``: a location below the project's folder."""
-    folder = relative_to_operations(paths, project_root(paths, project))
-    return location[len(folder) + 1:] if location.startswith(folder + "/") else None
+    """The inverse of ``document_location``; None for a location outside the project's folder."""
+    folder = relative_to_operations(paths, project_root(paths, project)) + "/"
+    return location[len(folder):] if location.startswith(folder) else None
 
 
 def document_path_at_global(paths, location):
-    """A Global document's path: any operations-relative location outside the projects, runtime and Context graph trees."""
-    first = location.split("/", 1)[0]
-    return None if first in {PROJECTS_DIRECTORY, ".runtime", GRAPH_DIRECTORY} else location
-
-
-def agent_workspace_of(paths, agent_id) -> Path:
-    """The workspace of a registered agent."""
-    return agent_workspace(paths, agent_id)
+    """None for a location in the projects, runtime or Context graph tree."""
+    return None if location.split("/", 1)[0] in (PROJECTS_DIRECTORY, ".runtime", GRAPH_DIRECTORY) else location

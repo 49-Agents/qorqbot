@@ -1,9 +1,5 @@
-"""What holds on a session's Tasks, as the session is told when it opens and when it is reopened.
-
-Read as the message is composed: the goal, decisions and facts of its Tasks and the decisions of their parent Tasks and
-Projects, each only where the session may read it itself. ``tasks-told.json`` in the session's folder records when it was
-told of which records; a reopening tells what changed since."""
-
+"""The goal, decisions and facts of a session's Tasks, their parents and Projects, told at opening and, as changes, at
+reopening; each only where the session may read it itself."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -34,7 +30,6 @@ def added(message: str, block: str) -> str:
 
 
 def named(runtime, ctx, uow, task_ids) -> list[dict]:
-    """Linked Tasks as a caller is shown them: title and status where the caller may read the Task, else the id alone."""
     timeline = Timeline(runtime)
     shown = []
     for task_id in task_ids:
@@ -47,7 +42,6 @@ def named(runtime, ctx, uow, task_ids) -> list[dict]:
 
 
 def read(sessions, row, *, reopened=False) -> Told:
-    """The block for ``row``'s opening message, or for a reopening what changed since it was last told. No Tasks: nothing."""
     task_ids = json.loads(row['task_ids_json'])
     if not task_ids:
         return Told()
@@ -58,29 +52,27 @@ def read(sessions, row, *, reopened=False) -> Told:
         shut, levels = _levels(sessions.runtime, ctx, uow, task_ids)
         if reopened:
             since = before.get('at') or row['turn_seen_at'] or row['created_at']
-            known = before.get('levels')
-            sections = [(level, _changed(uow.connection, level, since, known)) for level in levels]
+            sections = [(level, _changed(uow.connection, level, since, before.get('levels'))) for level in levels]
             head = f'Changes on your Tasks since {timeline_state.day(since)}:'
         else:
             brief_at = _brief_at(uow.connection, row)
             sections = [(level, _standing(uow.connection, level, brief_at)) for level in levels]
             head = 'What holds on your Tasks:'
-    parts, told = [], False
+    parts = []
     for level, lines in sections:
         if lines:
             parts.append('\n'.join([f'{level.name}:', *lines]))
-            told = True
         elif level.own and (not reopened or level.closed):
             parts.append(level.name)
-    parts.extend(shut)
+    parts += shut
     record = {'at': at, 'levels': [level.key for level in levels]}
     if not parts:
         return Told('', record)
+    told = any(lines for _, lines in sections)
     return Told('\n'.join([head, *parts, RULE] if told else ['Your Tasks:', *parts]), record)
 
 
 def remember(paths, row, told: Told) -> None:
-    """Keep what the message that was just delivered told."""
     path = folder.real(paths, row)
     if told.record is not None and path.is_dir():
         atomic_write(path / TOLD_FILE, json.dumps(told.record).encode(), mode=0o600)
@@ -121,7 +113,6 @@ def _state(task) -> str:
 
 
 def _readable(timeline, ctx, item, uow) -> bool:
-    """The caller's own read of the item succeeds (``Timeline.readable``, the check of ``timeline_get``)."""
     try:
         timeline.readable(ctx, item, uow)
     except DomainError as error:
@@ -132,8 +123,7 @@ def _readable(timeline, ctx, item, uow) -> bool:
 
 
 def _levels(runtime, ctx, uow, task_ids):
-    """``(lines, levels)``: a line for each Task the session cannot read, and the levels it can, Projects first (from the root
-    down), then parent Tasks, then its own Tasks."""
+    """``(lines for unreadable Tasks, levels)``; Projects come first (from the root down), then parent Tasks, then own Tasks."""
     timeline = Timeline(runtime)
     projects, parents, own, shut = {}, {}, {}, []
     for task_id in task_ids:
@@ -142,13 +132,13 @@ def _levels(runtime, ctx, uow, task_ids):
             shut.append(f'Task {task_id}: you cannot read it.')
             continue
         for item, title in TimelineDelivery.levels(task, uow)[:-1]:
-            found = projects if item['type'] == 'project' else parents
+            project = item['type'] == 'project'
+            found = projects if project else parents
             if item['id'] not in found and _readable(timeline, ctx, item, uow):
-                label = 'Project' if item['type'] == 'project' else 'Parent Task'
-                found[item['id']] = _Level(item, f'{label} "{title}"')
-        closed = task['archived'] or task['status'] in CLOSED
+                found[item['id']] = _Level(item, f'{"Project" if project else "Parent Task"} "{title}"')
+        closed = bool(task['archived'] or task['status'] in CLOSED)
         name = f'Task {task_id} "{task["title"]}"' + (f' (closed: {_state(task)})' if closed else '')
-        own[task_id] = _Level(_item(task), name, own=True, closed=bool(closed))
+        own[task_id] = _Level(_item(task), name, own=True, closed=closed)
     return shut, [*projects.values(), *(level for key, level in parents.items() if key not in own), *own.values()]
 
 
@@ -180,8 +170,7 @@ def _standing(connection, level, brief_at=None) -> list[str]:
 
 
 def _changed(connection, level, since, known) -> list[str]:
-    """What was added to or removed from a level after ``since``. A level the session was never told of (its Task moved) is
-    told as it stands."""
+    """Added or removed after ``since``; a level never told of (its Task moved) is told as it stands."""
     if known is not None and level.key not in known:
         return _standing(connection, level)
     lines = [f'- New {kind}: {_dated(entry)}' for kind, entry in _held(connection, level) if entry['created_at'] > since]
@@ -195,8 +184,6 @@ def _changed(connection, level, since, known) -> list[str]:
 
 
 def _brief_at(connection, row) -> str:
-    """When the brief the session works from was saved: with the card its schedule stands on, else when the schedule was
-    made; for any other session when it was started."""
     if not row['schedule_id']:
         return row['created_at']
     schedule = connection.execute('SELECT approval_json, created_at FROM schedules WHERE id=?', (row['schedule_id'],)).fetchone()

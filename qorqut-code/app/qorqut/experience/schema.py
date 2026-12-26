@@ -1,61 +1,20 @@
-"""The stores of the Learning Applier's two workflows.
-
-``experience_runs`` is the queue of workflow runs: one row per run of the daily experience extraction or the weekly review
-and application. A run is made when its schedule comes due (``runs.py``), is started in a fresh conversation when no
-other run is running, and ends when the agent finishes it or it is given up as abandoned.
-
-``experience_observations`` holds what an extraction filed: one issue, complaint or problem each, in the agent's words,
-with pointers to where it was seen. An observation states what went wrong and never a change to make. A rule an agent
-filed from the owner's words (kind ``owner_complaint``, filed with ``experience_observation_file``) carries the owner's
-check of its wording: ``owner_check`` is ``unchecked`` while the card ``check_signoff_id`` waits, ``approved`` once the
-owner approved it (an edited text then replaces the agent's), or ``rejected`` for a rule the owner rejected after a delta
-proposal already named it; any other rejected rule is deleted. Every other observation has no check and is never edited.
-Every observation is filed under one row of ``experience_clusters``, chosen when it is filed: an existing
-cluster that states the same problem, or a new one. A cluster's rank is the number of observations filed under it.
-
-``experience_classes`` names the kinds of problem an observation can be: each has a ``slug`` (the label in lowercase with
-underscores), a ``label`` and a ``definition``. Six are there from the start (``SEED_CLASSES``); the Learning Applier adds
-more when none fits. A class says what kind of problem an observation is, where a cluster says which one problem it is.
-An observation carries ``class_id`` and ``events_json``, the ids of the Trace events that show it. An observation filed
-before classes existed carries a class only where its ``kind`` maps to one (``KIND_CLASSES``), and no events (the
-``observation_classes`` step of the ordered upgrade added the table and the columns).
-
-``agentic_delta_proposals`` holds the solution proposals of the review: what to change in the agentic layer and why.
-``agentic_delta_proposal_links`` names the observations and clusters a proposal addresses. A proposal is
-``waiting_for_approval`` until the owner decides its approval request (a Signoff, ``signoff_id``), then ``approved`` or
-``rejected``. Every proposal has one target, where its change lands: ``target_kind`` is ``core`` (Qorqbot itself),
-``plugin`` or ``extension``, and ``target_name`` is the plugin's or extension's id, none for ``core``. A proposal filed
-before the targets existed has neither (the ``delta_proposal_targets`` step of the ordered upgrade added the columns).
-"""
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
 OWNER = 'experience'
-RUNS = 'experience_runs'
-CLUSTERS = 'experience_clusters'
-OBSERVATIONS = 'experience_observations'
-PROPOSALS = 'agentic_delta_proposals'
-LINKS = 'agentic_delta_proposal_links'
-CLASSES = 'experience_classes'
-FLARES = 'flares'
-FLARE_ITEMS = 'flare_items'
-FLARE_OBSERVATIONS = 'flare_observations'
-DIRECTIVES = 'owner_directives'
-RECEIPTS = 'instruction_receipts'
-TABLES = (DIRECTIVES, RECEIPTS, RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS, FLARES, FLARE_ITEMS, FLARE_OBSERVATIONS)
+TABLES = (DIRECTIVES, RECEIPTS, RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS, FLARES, FLARE_ITEMS,
+          FLARE_OBSERVATIONS) = (
+    'owner_directives', 'instruction_receipts', 'experience_runs', 'experience_clusters', 'experience_classes',
+    'experience_observations', 'agentic_delta_proposals', 'agentic_delta_proposal_links', 'flares', 'flare_items',
+    'flare_observations')
 INDEXES = ('experience_runs_state', 'experience_clusters_label', 'experience_classes_label', 'experience_observations_cluster',
            'experience_observations_run', 'experience_observations_class', 'agentic_delta_proposals_state',
            'agentic_delta_proposals_signoff', 'agentic_delta_proposal_links_target', 'flares_state_raised')
 
 OBSERVATION_KINDS = ('owner_complaint', 'agent_failure', 'tool_problem', 'tool_pattern', 'other')
-WAITING, APPROVED, REJECTED = 'waiting_for_approval', 'approved', 'rejected'
-PROPOSAL_STATES = (WAITING, APPROVED, REJECTED)
-# Where a proposal's change lands: Qorqbot itself, an agent plugin, or an installed extension.
-CORE, PLUGIN, EXTENSION = 'core', 'plugin', 'extension'
-TARGET_KINDS = (CORE, PLUGIN, EXTENSION)
+PROPOSAL_STATES = (WAITING, APPROVED, REJECTED) = ('waiting_for_approval', 'approved', 'rejected')
+TARGET_KINDS = (CORE, PLUGIN, EXTENSION) = ('core', 'plugin', 'extension')
 
-# The classes every installation starts with: (slug, label, definition). The slug is the label in lowercase with underscores
-# (``slug_of`` in ``operations.py``). The first three are what the observation kinds of the same name meant.
 SEED_CLASSES = (
     ('owner_complaint', 'Owner complaint',
      'The owner\'s complaint: the owner said that something went wrong, or gave a rule or a correction.'),
@@ -69,26 +28,15 @@ SEED_CLASSES = (
     ('wasted_effort', 'Wasted effort',
      'Work that was repeated, thrown away or not needed, or done by hand when it could be avoided.'),
 )
-# Who and when the seeded classes were made, the same on a new store and on one the upgrade step reached. Each is one
-# microsecond after the one before, so that classes listed by when they were made come in the order given above.
 SEED_AUTHOR = 'system'
+# A microsecond apart, so that a listing by creation time keeps the order above.
 SEEDED_AT = tuple(f'2026-12-04T00:00:00.00000{number}Z' for number in range(len(SEED_CLASSES)))
-# The class an observation filed before classes existed gets from its kind; the other kinds get none. A seeded class's id is
-# its slug.
-KIND_CLASSES = {'owner_complaint': 'owner_complaint', 'agent_failure': 'agent_failure', 'tool_problem': 'tool_problem'}
+KIND_CLASSES = {kind: kind for kind in ('owner_complaint', 'agent_failure', 'tool_problem')}
 
-
-def _quoted(value):
-    return "'" + value.replace("'", "''") + "'"
-
-
-# The two columns an observation gained with classes, and the table, indexes and seed rows that come with them. The
-# ``observation_classes`` step of the ordered upgrade makes these same statements on a store that predates them.
 OBSERVATION_COLUMNS = (
     'class_id TEXT REFERENCES experience_classes(id)',
     "events_json TEXT NOT NULL DEFAULT '[]' "
     "CHECK(CASE WHEN json_valid(events_json) THEN json_type(events_json)='array' ELSE 0 END)")
-# What follows ``checked_at`` in the observations table's definition once it carries them.
 OBSERVATIONS_TAIL = ''.join(f',\n {column}' for column in OBSERVATION_COLUMNS)
 CLASSES_TABLE = '''CREATE TABLE experience_classes (
  id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
@@ -102,9 +50,8 @@ CLASSES_LABEL_INDEX = 'CREATE UNIQUE INDEX experience_classes_label ON experienc
 OBSERVATIONS_CLASS_INDEX = 'CREATE INDEX experience_observations_class ON experience_observations(class_id, created_at)'
 SEED_ROWS = tuple(
     'INSERT INTO experience_classes(id, slug, label, definition, created_by, created_at) VALUES(' + ', '.join(
-        _quoted(value) for value in (slug, slug, label, definition, SEED_AUTHOR, seeded)) + ')'
-    for (slug, label, definition), seeded in zip(SEED_CLASSES, SEEDED_AT))
-# The statements the ``observation_classes`` step adds or, for the observations table, changes: ``strip`` there takes them out.
+        "'" + value.replace("'", "''") + "'" for value in (slug, slug, label, definition, SEED_AUTHOR, at)) + ')'
+    for (slug, label, definition), at in zip(SEED_CLASSES, SEEDED_AT))
 CLASSES_STATEMENTS = (CLASSES_TABLE, CLASSES_LABEL_INDEX, OBSERVATIONS_CLASS_INDEX, *SEED_ROWS)
 
 FLARE_STATEMENTS = (
@@ -118,7 +65,6 @@ FLARE_STATEMENTS = (
  PRIMARY KEY (flare_id, observation_id))""",
 )
 
-# References only. The original conversation remains subject to its current read policy.
 INSTRUCTION_SQL = (
     """CREATE TABLE owner_directives (
  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES principals(id),
@@ -223,12 +169,8 @@ SCHEMA = (
 
 
 def storage_contribution() -> StorageContribution:
-    plain = TableSpec(('id',), mutable=True, revision_column=None)
-    return StorageContribution(OWNER, {
-        DIRECTIVES: TableSpec(('id',), mutable=False, revision_column=None),
-        RECEIPTS: TableSpec(('id',), mutable=False, revision_column=None),
-        RUNS: plain, CLUSTERS: plain, CLASSES: TableSpec(('id',), mutable=False, revision_column=None), OBSERVATIONS: plain,
-        PROPOSALS: plain,
-        LINKS: TableSpec(('proposal_id', 'target_type', 'target_id'), mutable=True, revision_column=None),
-        FLARES: plain, FLARE_ITEMS: TableSpec(('flare_id', 'kind', 'item_id'), mutable=True, revision_column=None),
-        FLARE_OBSERVATIONS: TableSpec(('flare_id', 'observation_id'), mutable=True, revision_column=None)}, schema=SCHEMA)
+    keys = {LINKS: ('proposal_id', 'target_type', 'target_id'), FLARE_ITEMS: ('flare_id', 'kind', 'item_id'),
+            FLARE_OBSERVATIONS: ('flare_id', 'observation_id')}
+    specs = {table: TableSpec(keys.get(table, ('id',)), mutable=table not in (DIRECTIVES, RECEIPTS, CLASSES),
+                              revision_column=None) for table in TABLES}
+    return StorageContribution(OWNER, specs, schema=SCHEMA)

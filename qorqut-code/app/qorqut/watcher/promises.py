@@ -1,12 +1,4 @@
-"""``watcher_promises_list``: the individual promises that went wrong, worked out by the server.
-
-``unmet`` alone decides what is listed. It takes neutral ``Record`` values and reads nothing, so another source of promises
-only has to build records. ``Promises`` reads the Signoff intake and the Tasks into them: the inputs handled inside the
-run's window and the Tasks closed inside it, each only through the Watcher's own authorized reads. Nothing is stored.
-
-No text of the owner leaves this read: a clause shows the agent's label, an outcome its description, and an outcome a
-person wrote the fixed ``OWNER_OUTCOME``.
-"""
+"""No text of the owner leaves this read: a clause shows the agent's label, an outcome a person wrote ``OWNER_OUTCOME``."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -26,7 +18,6 @@ from qorqut.native_chat.fresh_runs import moment, stamp
 LIMIT = 50
 TEXT_MAX = 200
 OWNER_OUTCOME = 'Outcome added by the owner'
-# The item kind each disposition records (see ``qorqut/intake_contracts.py``).
 ITEM_KIND = {'done': 'result', 'answered': 'answer', 'tracked': 'track', 'waiting': 'dependency', 'blocked': 'blocker',
              'no_action': 'information'}
 GONE_STATES = ('cancelled', 'rejected', 'failed', 'conflicted')
@@ -49,14 +40,14 @@ class Outcome:
 
 @dataclass(frozen=True)
 class Target:
-    """The Signoff a waiting clause names. ``state`` is that of the last Signoff that replaced it, None when there is none."""
+    """The Signoff a waiting clause names; ``state`` is that of the last one that replaced it, None when there is none."""
     id: str
     state: str | None
 
 
 @dataclass(frozen=True)
 class Record:
-    """One promise. A clause has ``source`` (kind, id) and ``clause``; a Task's outcome on its own has neither."""
+    """One promise: a clause has ``source`` (kind, id) and ``clause``, a Task's outcome on its own has neither."""
     at: str
     text: str
     source: tuple[str, str] | None = None
@@ -68,35 +59,28 @@ class Record:
 
 
 def target_gone(target: Target) -> bool:
-    """Whether nothing is left to wait for."""
     return target.state is None or target.state in GONE_STATES
 
 
 def _reason(record: Record, proof) -> str | None:
-    task, outcome = record.task, record.outcome
-    if outcome and outcome.state in SETTLED:
-        return None
-    if task and task.status == 'cancelled' and task.waived:
+    task, outcome, disposition = record.task, record.outcome, record.disposition
+    if outcome and outcome.state in SETTLED or task and task.status == 'cancelled' and task.waived:
         return None
     closed = bool(task) and task.status in CLOSED_STATES
     if record.clause is None:
         return 'unsettled_on_closed_task' if closed and outcome else None
-    if record.disposition is None:
+    if disposition is None:
         return 'no_disposition'
-    if record.disposition in ('answered', 'no_action'):     # a stored answer was checked against its reply when written
-        return None
-    if record.disposition == 'done':                        # with no proof rule the server does not know, so says nothing
+    if disposition == 'done':           # with no proof rule the server does not know, so says nothing
         return 'closed_without_proof' if proof and not proof(record) else None
-    if record.disposition == 'tracked':
+    if disposition == 'tracked':
         return 'closed_without_proof' if task and (task.status == 'cancelled' or closed and outcome) else None
-    if record.disposition == 'waiting':
-        return 'target_gone' if record.target and target_gone(record.target) else None
+    if disposition == 'waiting' and record.target and target_gone(record.target):
+        return 'target_gone'
     return None
 
 
 def unmet(records, proof: Callable[[Record], bool] | None = None) -> list[tuple[str, Record]]:
-    """``(reason, record)`` for every promise that went wrong, newest first. ``proof`` says whether a ``done`` record is
-    proven; with none connected no ``done`` record is listed. An outcome a clause row already covers is not repeated."""
     found = [(reason, record) for record in records if (reason := _reason(record, proof))]
     covered = {record.outcome.id for _, record in found if record.clause and record.outcome}
     found = [(reason, record) for reason, record in found if record.clause or record.outcome.id not in covered]
@@ -108,14 +92,10 @@ class Promises:
         self.runtime, self.app, self.proof = runtime, runtime.application, proof
 
     def read(self, ctx, window, uow) -> dict:
-        records = self.records(ctx, window['start'], window['end'], uow)
-        found = unmet(records, self.proof)
+        found = unmet(self.records(ctx, window['start'], window['end'], uow), self.proof)
         return {'window': window, 'items': self.items(found[:LIMIT], uow), 'total': len(found), 'more': len(found) > LIMIT}
 
-    # ----- access ------------------------------------------------------------------------------------------------------
-
     def allowed(self, ctx, project_id, operation, uow):
-        """``ctx`` selected on the record's own scope when ``operation`` is allowed there, else None."""
         try:
             scoped = self.app.current_context(replace(ctx, project_id=project_id, review_project_id=project_id), uow)
             decision = self.app.authorize(scoped, self.app.registry.get(operation), (), uow,
@@ -134,10 +114,8 @@ class Promises:
             return False
         return True
 
-    # ----- the records -------------------------------------------------------------------------------------------------
-
     def records(self, ctx, start, end, uow) -> list[Record]:
-        tasks = {}                      # id -> (Task, closed_at) or None when the Watcher may not read it
+        tasks = {}                      # id -> (Task, closed_at), or None when the Watcher may not read it
 
         def task(identity):
             if identity not in tasks:
@@ -148,10 +126,10 @@ class Promises:
             found = task(identity)
             return bool(found and found[1] and start <= found[1] <= end)
 
-        closed = [row['id'] for row in uow.connection.execute(
+        candidates = [row['id'] for row in uow.connection.execute(
             "SELECT t.id FROM tasks t WHERE t.status IN ('done','cancelled') AND t.updated_at>=? "
             'AND EXISTS (SELECT 1 FROM task_outcomes o WHERE o.task_id=t.id) ORDER BY t.id', (start,))]
-        closed = [identity for identity in closed if closed_inside(identity)]
+        closed = [identity for identity in candidates if closed_inside(identity)]
 
         handled = "SELECT submission_id FROM signoff_submission_state WHERE status='handled' AND handled_at>=? AND handled_at<=?"
         inside = {row[0] for row in uow.connection.execute(handled, (start, end))}
@@ -181,20 +159,20 @@ class Promises:
 
         for identity in closed:
             found, closed_at = task(identity)
-            for item in read_items(uow, identity):
-                if item['state'] not in SETTLED:
-                    records.append(Record(at=closed_at, text=self.description(item, uow), task=found,
-                                          outcome=Outcome(item['id'], item['state'])))
+            records += [Record(at=closed_at, text=self.description(item, uow), task=found,
+                               outcome=Outcome(item['id'], item['state']))
+                        for item in read_items(uow, identity) if item['state'] not in SETTLED]
         return records
 
     def clause(self, ctx, clause, disposition, submission_id, task, uow) -> Record | None:
-        """One clause with what it points at, or None when that is something the Watcher may not read."""
         kind = disposition['kind'] if disposition else None
         reference = (disposition or {}).get('ref')
         binding = SubmissionTaskFollowups.binding(uow, submission_id, clause['id'])
-        linked = outcome = target = None
-        task_id = binding['task_id'] if binding else reference['id'] if kind in ('tracked', 'done') and reference \
-            and reference['type'] == 'task' else None
+        linked = outcome = target = task_id = None
+        if binding:
+            task_id = binding['task_id']
+        elif kind in ('tracked', 'done') and reference and reference['type'] == 'task':
+            task_id = reference['id']
         if task_id:
             found = task(task_id)
             if found is None:
@@ -210,7 +188,7 @@ class Promises:
         return Record(at='', text=clause['text'], disposition=kind, task=linked, outcome=outcome, target=target)
 
     def task(self, ctx, identity, uow):
-        """``(Task, closed_at)``, or None when the Watcher may not read it. ``closed_at`` is None while it is open."""
+        """``(Task, closed_at)``, ``closed_at`` None while open; None when the Watcher may not read it."""
         row = uow.connection.execute('SELECT * FROM tasks WHERE id=?', (identity,)).fetchone()
         if row is None or self.allowed(ctx, row['project_id'], 'tasks_get', uow) is None:
             return None
@@ -223,16 +201,12 @@ class Promises:
             (row['project_id'], identity)).fetchone()
         if entry and entry['moved_to'] != row['status']:
             entry = None
-        if entry:
-            closed_at = entry['created_at']
-        else:
-            closed_at = (row['status'] == 'done' and row['latest_completed_at']) or row['updated_at']
+        closed_at = entry['created_at'] if entry else (
+            row['status'] == 'done' and row['latest_completed_at'] or row['updated_at'])
         waived = row['status'] == 'cancelled' and self.owner_waived(entry, identity, uow)
         return Task(identity, row['status'], waived), closed_at
 
     def owner_waived(self, entry, task_id, uow) -> bool:
-        """Whether this cancellation counts as the owner's waiver: the installation owner made it, or approved the one
-        applied Signoff it came from. When the records do not show that, it does not."""
         if entry is None:
             return False
         owner = uow.repository('installation').get('service')['owner_principal_id']
@@ -257,7 +231,6 @@ class Promises:
         return len(matches) == 1 and matches[0].get('kind') == 'approve' and matches[0].get('by') == owner
 
     def target(self, ctx, signoff_id, uow) -> Target | None:
-        """The waiting clause's Signoff, judged at the end of its chain of replacements; None when it may not be read."""
         query = 'SELECT review_project_id,state,superseded_by_id FROM signoffs WHERE id=?'
         row = uow.connection.execute(query, (signoff_id,)).fetchone()
         if row is None:
@@ -277,8 +250,6 @@ class Promises:
     def description(item, uow) -> str:
         creator = uow.repository('principals').get(item['created_by'])
         return item['description'] if creator and creator['kind'] == 'agent' else OWNER_OUTCOME
-
-    # ----- the answer --------------------------------------------------------------------------------------------------
 
     @staticmethod
     def items(found, uow) -> list[dict]:
@@ -305,6 +276,3 @@ class Promises:
                         item[key] = name
             items.append(item)
         return items
-
-
-__all__ = ['OWNER_OUTCOME', 'Outcome', 'Promises', 'Record', 'Target', 'Task', 'target_gone', 'unmet']

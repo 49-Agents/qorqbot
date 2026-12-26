@@ -1,40 +1,35 @@
-"""Offline, journalled publication of a prepared authored layout.
-
-New directories use mode 0755, subject to no process umask (set explicitly).
-An interrupted mkdir before its identity is journalled is deliberately ambiguous.
-"""
-from __future__ import annotations
-
-import base64
-import json
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
 
+from qorqut import file_identity, posix_files
+from qorqut.private_files import read_private_file, require_private_directory
 from qorqut_agentic.changes import normalize_attribution
+from qorqut_agentic.layout import AREAS
 from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
-from qorqut import file_identity
-from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
 from qorqut_system import private_files
-from .layout_inspection import inspect_git, inspect_runtime, read_legacy_tree, validate_catalog
-from .layout_intent import _conflict, _read_index, _safe_ancestors, incomplete_intents
-from .support import canonical, digest, relative
-from .upgrade import _unique, _write_private_temp, history_directory, read_binding_bytes
 
-_AREAS = ('packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences')
+from .layout_inspection import inspect_git, inspect_runtime, read_legacy_tree, validate_catalog
+from .layout_intent import _conflict, _read_index, _safe_ancestors, body_of, incomplete_intents, parse_sealed, place, sealed_plan, stamp
+from .support import canonical, decoded, digest, encoded, is_count, parents, read_chunks, relative, sealed
+from .upgrade import history_directory, read_binding_bytes
+
+_AREAS = ("packages", *AREAS)
 _LIMIT = 512 * 1024 * 1024
+_KEYS = {"schema_version", "phase", "plan_digest", "intent_sha256", "attribution", "root", "gitdir", "head_identity", "initial_dirs",
+         "created_dirs", "effects", "next_effect", "receipt_sha256"}
 
 
 def _identity(info):
-    return {'device': info.st_dev, 'inode': info.st_ino, 'mode': private_files.mode_of(info, mask=0o7777)}
+    return {"device": info.st_dev, "inode": info.st_ino, "mode": private_files.mode_of(info, mask=0o7777)}
 
 
 def _root_matches(rootfd, root, saved):
-    """The open root and the root's name are both still the saved directory (see qorqut.file_identity)."""
+    """Whether both the open root and the folder now at its path are the saved one."""
     volume = file_identity.fd_parent_volume(rootfd)
-    return (file_identity.matches(saved, _identity(private_files.stat_folder(rootfd)), volume)
-            and file_identity.matches(saved, _identity(private_files.stat_folder(root)), volume))
+    return all(file_identity.matches(saved, _identity(private_files.stat_folder(folder)), volume) for folder in (rootfd, root))
 
 
 def _open_root(root):
@@ -43,416 +38,431 @@ def _open_root(root):
 
 
 def _open_dir(rootfd, path, dirs):
-    fd = private_files.duplicate_folder(rootfd)
+    """The open folder ``path`` below the root; every folder on the way must have the identity recorded in ``dirs``."""
+    folder = private_files.duplicate_folder(rootfd)
     try:
-        current = ''
-        for part in path.split('/') if path else ():
-            current = current + '/' + part if current else part
-            volume = private_files.stat_folder(fd).st_dev
-            child = private_files.open_child_folder(fd, part)
-            previous, fd = fd, child
-            previous.close()
-            if current not in dirs or not file_identity.matches(dirs[current], _identity(private_files.stat_folder(fd)), volume):
-                raise _conflict('Authored directory identity changed: ' + current)
-        return fd
+        for current in (*parents(path), path) if path else ():
+            volume = private_files.stat_folder(folder).st_dev
+            child = private_files.open_child_folder(folder, current.rpartition("/")[2])
+            folder.close()
+            folder = child
+            if current not in dirs or not file_identity.matches(dirs[current], _identity(private_files.stat_folder(folder)), volume):
+                raise _conflict("Authored directory identity changed: " + current)
+        return folder
     except BaseException:
-        fd.close()
+        folder.close()
         raise
 
 
 def _directories(rootfd):
+    """The identity of every authored folder by path."""
     result = {}
-    def walk(fd, prefix):
-        names = sorted(private_files.list_entries(fd))
-        for name in names:
-            path = prefix + '/' + name if prefix else name
-            info = private_files.stat_entry(fd, name)
-            if stat.S_ISDIR(info.st_mode):
-                if private_files.mode_of(info, mask=0o7777) & ~0o777:
-                    raise _conflict('Special directory mode is unsupported: ' + path)
-                relative(path)
-                child = private_files.open_child_folder(fd, name)
-                try:
-                    if _identity(private_files.stat_folder(child)) != _identity(info):
-                        raise _conflict('Directory changed during inspection: ' + path)
-                    result[path] = _identity(info)
-                    if len(result) > 100000:
-                        raise _conflict('Directory inspection limit exceeded')
-                    walk(child, path)
-                finally:
-                    child.close()
+
+    def enter(parent, path, info):
+        if private_files.mode_of(info, mask=0o7777) & ~0o777:
+            raise _conflict("Special directory mode is unsupported: " + path)
+        folder = private_files.open_child_folder(parent, relative(path).rpartition("/")[2])
+        try:
+            if _identity(private_files.stat_folder(folder)) != _identity(info):
+                raise _conflict("Directory changed during inspection: " + path)
+            result[path] = _identity(info)
+            if len(result) > 100000:
+                raise _conflict("Directory inspection limit exceeded")
+            for name in sorted(private_files.list_entries(folder)):
+                info = private_files.stat_entry(folder, name)
+                if stat.S_ISDIR(info.st_mode):
+                    enter(folder, f"{path}/{name}", info)
+        finally:
+            folder.close()
+
     for area in _AREAS:
         try:
             info = private_files.stat_entry(rootfd, area)
         except FileNotFoundError:
             continue
         if not stat.S_ISDIR(info.st_mode):
-            raise _conflict('Unsafe authored directory: ' + area)
-        if private_files.mode_of(info, mask=0o7777) & ~0o777:
-            raise _conflict('Special directory mode is unsupported: ' + area)
-        fd = private_files.open_child_folder(rootfd, area)
-        try:
-            if _identity(private_files.stat_folder(fd)) != _identity(info):
-                raise _conflict('Directory changed during inspection: ' + area)
-            result[area] = _identity(info)
-            walk(fd, area)
-        finally:
-            fd.close()
+            raise _conflict("Unsafe authored directory: " + area)
+        enter(rootfd, area, info)
     return result
 
 
 def _authored(root):
-    files, meta = {}, {}
+    """``(files, metadata)`` of every authored area."""
+    files, metadata = {}, {}
     for area in _AREAS:
         if os.path.lexists(Path(root) / area):
-            found, issues = read_legacy_tree(root, area, metadata=meta)
+            found, issues = read_legacy_tree(root, area, metadata=metadata)
             if issues:
-                raise _conflict('Unsafe authored tree: ' + str(issues[0]))
+                raise _conflict("Unsafe authored tree: " + str(issues[0]))
             files.update(found)
-    return files, meta
+    return files, metadata
 
 
 def _journal_write(path, journal):
-    body = {k: v for k, v in journal.items() if k != 'receipt_sha256'}
-    journal['receipt_sha256'] = digest(body)
-    raw = canonical(journal) + b'\n'
+    """Replace the journal durably; its receipt digest is renewed in ``journal`` too."""
+    journal.pop("receipt_sha256", None)
+    raw = canonical(sealed(journal, "receipt_sha256")) + b"\n"
     if len(raw) > _LIMIT:
-        raise _conflict('Relocation journal exceeds bound')
-    temp = _write_private_temp(path.parent, raw)
-    try:
-        private_files.rename_entry(path.parent, temp.name, path.name)
-        fsync_directory(path.parent)
-    finally:
-        temp.unlink(missing_ok=True)
+        raise _conflict("Relocation journal exceeds bound")
+    place(path.parent, path.name, raw, private_files.rename_entry)
+
+
+def is_identity(value, *, mode=0o7777):
+    return (isinstance(value, dict) and set(value) == {"device", "inode", "mode"} and all(map(is_count, value.values()))
+            and value["mode"] <= mode)
 
 
 def _journal_read(path):
     raw = read_private_file(path, max_bytes=_LIMIT)
     try:
-        value = json.loads(raw, object_pairs_hook=_unique)
-        keys = {'schema_version', 'phase', 'plan_digest', 'intent_sha256', 'attribution', 'root', 'gitdir',
-                'head_identity', 'initial_dirs', 'created_dirs', 'effects', 'next_effect', 'receipt_sha256'}
-        if (not isinstance(value, dict) or set(value) != keys or value['schema_version'] != 1
-                or value['phase'] not in ('relocating', 'files_published') or raw != canonical(value) + b'\n'
-                or value['receipt_sha256'] != digest({k: v for k, v in value.items() if k != 'receipt_sha256'})
-                or type(value['next_effect']) is not int or not 0 <= value['next_effect'] <= len(value['effects'])
-                or not isinstance(value['initial_dirs'], dict) or not isinstance(value['created_dirs'], dict)
-                or (value['phase'] == 'files_published') != (value['next_effect'] == len(value['effects']))):
-            raise ValueError('invalid journal')
-        def valid_identity(item):
-            return (isinstance(item, dict) and set(item) == {'device', 'inode', 'mode'}
-                    and all(type(item[k]) is int and item[k] >= 0 for k in item)
-                    and item['mode'] <= 0o7777)
-        if (not valid_identity(value['root']) or not valid_identity(value['gitdir'])
-                or not isinstance(value['effects'], list) or len(value['effects']) > 300000
-                or len(value['initial_dirs']) + len(value['created_dirs']) > 100000
-                or set(value['initial_dirs']) & set(value['created_dirs'])
-                or not all(valid_identity(v) for v in [*value['initial_dirs'].values(), *value['created_dirs'].values()])
-                or len(base64.b64decode(value['head_identity'], validate=True)) > 4096):
-            raise ValueError('invalid journal evidence')
-        for name in [*value['initial_dirs'], *value['created_dirs']]:
-            relative(name)
-            if name.split('/')[0] not in _AREAS:
-                raise ValueError('invalid directory path')
+        value = parse_sealed(raw)
+        effects, step, folders = value["effects"], value["next_effect"], [value["initial_dirs"], value["created_dirs"]]
+        if (set(value) != _KEYS or value["schema_version"] != 1 or not isinstance(effects, list) or len(effects) > 300000
+                or not is_count(step) or step > len(effects) or not all(isinstance(found, dict) for found in folders)
+                or value["phase"] != ("files_published" if step == len(effects) else "relocating")
+                or len(folders[0]) + len(folders[1]) > 100000 or set(folders[0]) & set(folders[1])
+                or not all(map(is_identity, (value["root"], value["gitdir"], *folders[0].values(), *folders[1].values())))
+                or len(decoded(value["head_identity"])) > 4096):
+            raise ValueError("invalid journal")
+        for name in (*folders[0], *folders[1]):
+            if relative(name).split("/")[0] not in _AREAS:
+                raise ValueError("invalid directory path")
         return value
     except (TypeError, ValueError, KeyError) as exc:
-        raise _conflict('Invalid relocation journal') from exc
+        raise _conflict("Invalid relocation journal") from exc
 
 
 def _head_identity(rootfd):
-    gitfd = private_files.open_child_folder(rootfd, '.git')
+    """The identity of ``.git`` and the bytes of its HEAD in base64."""
+    gitfd = private_files.open_child_folder(rootfd, ".git")
     try:
-        fd = private_files.open_read(gitfd, 'HEAD')
+        descriptor = private_files.open_read(gitfd, "HEAD")
         try:
-            info = os.fstat(fd)
+            info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
-                raise _conflict('Unsafe Git HEAD')
-            body = os.read(fd, 4097)
-            return _identity(private_files.stat_folder(gitfd)), base64.b64encode(body).decode('ascii')
+                raise _conflict("Unsafe Git HEAD")
+            return _identity(private_files.stat_folder(gitfd)), encoded(os.read(descriptor, 4097))
         finally:
-            os.close(fd)
+            os.close(descriptor)
     finally:
         gitfd.close()
 
 
+def without_mode(identity):
+    return {key: identity[key] for key in ("device", "inode")}
+
+
+def check_state_folder(paths, plan):
+    info = private_files.stat_folder(paths.agentic_runtime)
+    if not file_identity.matches(plan["identity"]["state"], without_mode(_identity(info)), file_identity.parent_volume(paths.agentic_runtime)):
+        raise _conflict("Runtime directory identity changed")
+
+
 def _environment_facts(paths, plan, journal, rootfd):
+    """Refuse a changed root, state folder, binding or database; gives HEAD as the journal records it."""
     _safe_ancestors(paths.agentic_runtime)
-    runtime_info = private_files.stat_folder(paths.agentic_runtime)
-    if not file_identity.matches(plan['identity']['state'], {'device': runtime_info.st_dev, 'inode': runtime_info.st_ino},
-                                 file_identity.parent_volume(paths.agentic_runtime)):
-        raise _conflict('Runtime directory identity changed')
-    if not file_identity.records_match({'device': journal['root']['device'], 'inode': journal['root']['inode']}, plan['identity']['root']):
-        raise _conflict('Root differs from prepared identity')
-    if not _root_matches(rootfd, paths.agentic_root, journal['root']):
-        raise _conflict('Root directory identity changed')
+    check_state_folder(paths, plan)
+    if not file_identity.records_match(without_mode(journal["root"]), plan["identity"]["root"]):
+        raise _conflict("Root differs from prepared identity")
+    if not _root_matches(rootfd, paths.agentic_root, journal["root"]):
+        raise _conflict("Root directory identity changed")
     gitdir, head = _head_identity(rootfd)
-    if not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev):
-        raise _conflict('Git directory identity changed')
-    if digest(read_binding_bytes(paths)) != plan['binding']['record_sha256']:
-        raise _conflict('Binding changed')
-    state = inspect_runtime(paths.agentic_runtime, paths.agentic_root, plan['binding']['instance_id'])
-    if state != plan['state']:
-        raise _conflict('Runtime evidence changed')
+    if not file_identity.matches(journal["gitdir"], gitdir, private_files.stat_folder(rootfd).st_dev):
+        raise _conflict("Git directory identity changed")
+    if digest(read_binding_bytes(paths)) != plan["binding"]["record_sha256"]:
+        raise _conflict("Binding changed")
+    if inspect_runtime(paths.agentic_runtime, paths.agentic_root, plan["binding"]["instance_id"]) != plan["state"]:
+        raise _conflict("Runtime evidence changed")
     return head
 
 
 def _facts(paths, plan, journal, rootfd):
-    head = _environment_facts(paths, plan, journal, rootfd)
-    _read_index(paths.agentic_root, plan['git']['index_sha256'])
-    if head != journal['head_identity']:
-        raise _conflict('Git directory or HEAD identity changed')
+    head, expected = _environment_facts(paths, plan, journal, rootfd), plan["git"]
+    _read_index(paths.agentic_root, expected["index_sha256"])
+    if head != journal["head_identity"]:
+        raise _conflict("Git directory or HEAD identity changed")
     git = inspect_git(paths.agentic_root)
-    if git['conflicts'] or git['head'] != plan['git']['head'] or git['index_sha256'] != plan['git']['index_sha256']:
-        raise _conflict('Git evidence changed')
+    if git["conflicts"] or any(git[key] != expected[key] for key in ("head", "index_sha256")):
+        raise _conflict("Git evidence changed")
 
 
 def _derive(plan, intent, initial_dirs):
-    originals = {p: (base64.b64decode(v['content_base64'], validate=True), v['mode']) for p, v in intent['authored'].items()}
+    """``(originals, targets, effects)``: the files before and after as ``{path: (bytes, mode)}`` and the steps between."""
+    originals = {path: (body_of(item), item["mode"]) for path, item in intent["authored"].items()}
     if any(type(mode) is not int or mode & ~0o777 for _, mode in originals.values()):
-        raise _conflict('Special authored file mode is unsupported')
-    modes = {}
-    for old, targets in plan['path_map'].items():
+        raise _conflict("Special authored file mode is unsupported")
+    modes, targets, moves = {}, {}, plan["path_map"]
+    for old, destinations in moves.items():
         relative(old)
-        if old not in originals or not isinstance(targets, list) or not targets:
-            raise _conflict('Invalid path mapping')
-        for target in targets:
-            relative(target)
-            if target in modes:
-                raise _conflict('Duplicate target mapping')
-            modes[target] = originals[old][1]
-    targets = {}
-    for path, entry in plan['files'].items():
+        if old not in originals or not isinstance(destinations, list) or not destinations:
+            raise _conflict("Invalid path mapping")
+        for path in map(relative, destinations):
+            if path in modes:
+                raise _conflict("Duplicate target mapping")
+            modes[path] = originals[old][1]
+    for path, item in plan["files"].items():
         relative(path)
-        body = base64.b64decode(entry['content_base64'], validate=True)
-        if digest(body) != entry['sha256'] or path in originals or path in initial_dirs:
-            raise _conflict('Invalid or occupied target: ' + path)
-        if path not in modes and not path.startswith('user-preferences/'):
-            raise _conflict('Unmapped target: ' + path)
-        targets[path] = (body, modes.get(path, 0o644))
-    if set(modes) - targets.keys() or set(plan['path_map']) != {p for p in originals if p.startswith('packages/')}:
-        raise _conflict('Incomplete target mapping')
-    existing = {p: v for p, v in originals.items() if not p.startswith('packages/')}
-    projected = {p: b for p, (b, _) in {**existing, **targets}.items()}
-    if validate_catalog(projected):
-        raise _conflict('Projected catalogue invalid')
-    needed = set()
-    for path in targets:
-        parts = path.split('/')[:-1]
-        needed.update('/'.join(parts[:i]) for i in range(1, len(parts) + 1))
+        body = body_of(item)
+        if digest(body) != item["sha256"] or path in originals or path in initial_dirs:
+            raise _conflict("Invalid or occupied target: " + path)
+        if path not in modes and not path.startswith("user-preferences/"):
+            raise _conflict("Unmapped target: " + path)
+        targets[path] = body, modes.get(path, 0o644)
+    if modes.keys() - targets.keys() or set(moves) != {path for path in originals if path.startswith("packages/")}:
+        raise _conflict("Incomplete target mapping")
+    if validate_catalog({path: body for path, (body, _) in _final(originals, targets).items()}):
+        raise _conflict("Projected catalogue invalid")
+    needed = {folder for path in targets for folder in parents(path)}
     if needed & originals.keys():
-        raise _conflict('A target parent is an authored file')
-    mkdirs = sorted(needed - initial_dirs.keys(), key=lambda p: (p.count('/'), p))
-    effects = ([{'kind': 'mkdir', 'path': p} for p in mkdirs] +
-               [{'kind': 'publish', 'path': p} for p in sorted(targets)] +
-               [{'kind': 'remove', 'path': p, 'targets': sorted(plan['path_map'][p])}
-                for p in sorted(plan['path_map'])])
-    return originals, targets, effects
+        raise _conflict("A target parent is an authored file")
+    return originals, targets, [
+        *({"kind": "mkdir", "path": path} for path in outermost_first(needed - initial_dirs.keys())),
+        *({"kind": "publish", "path": path} for path in sorted(targets)),
+        *({"kind": "remove", "path": path, "targets": sorted(moves[path])} for path in sorted(moves))]
+
+
+def _final(originals, targets):
+    return {**{path: item for path, item in originals.items() if not path.startswith("packages/")}, **targets}
+
+
+def outermost_first(folders):
+    return sorted(folders, key=lambda path: (path.count("/"), path))
+
+
+def folders_of(journal):
+    return {**journal["initial_dirs"], **journal["created_dirs"]}
 
 
 def _verify_tree(paths, rootfd, journal, originals, targets):
+    """The authored files, when they are exactly those of the journal's step or of its one interrupted effect."""
     _safe_ancestors(paths.agentic_root)
-    if not _root_matches(rootfd, paths.agentic_root, journal['root']):
-        raise _conflict('Root directory identity changed')
-    index = journal['next_effect']
-    effects = journal['effects']
-    dirs = {**journal['initial_dirs'], **journal['created_dirs']}
-    actual_dirs = _directories(rootfd)
-    # The current mkdir may have happened before its identity was persisted.
-    if index < len(effects) and effects[index]['kind'] == 'mkdir':
-        path = effects[index]['path']
-        if path in actual_dirs and path not in dirs:
-            raise _conflict('Ambiguous directory creation without recorded identity: ' + path)
-    if not file_identity.tree_matches(dirs, actual_dirs, private_files.stat_folder(rootfd).st_dev):
-        raise _conflict('Authored directory set or identity changed')
+    if not _root_matches(rootfd, paths.agentic_root, journal["root"]):
+        raise _conflict("Root directory identity changed")
+    step, effects, folders, actual_folders = journal["next_effect"], journal["effects"], folders_of(journal), _directories(rootfd)
+    current = effects[step] if step < len(effects) else {"kind": None, "path": None}
+    kind, path = current["kind"], current["path"]
+    if kind == "mkdir" and path in actual_folders and path not in folders:
+        raise _conflict("Ambiguous directory creation without recorded identity: " + path)
+    if not file_identity.tree_matches(folders, actual_folders, private_files.stat_folder(rootfd).st_dev):
+        raise _conflict("Authored directory set or identity changed")
+    files, metadata = _authored(paths.agentic_root)
+    actual = {name: (body, metadata[name]["mode"]) for name, body in files.items()}
+    done = effects[:step]
+    if kind == "publish" and actual.get(path) == targets[path] or kind == "remove" and path not in actual:
+        done.append(current)
     expected = dict(originals)
-    for effect in effects[:index]:
-        if effect['kind'] == 'publish':
-            expected[effect['path']] = targets[effect['path']]
-        elif effect['kind'] == 'remove':
-            expected.pop(effect['path'])
-    files, meta = _authored(paths.agentic_root)
-    actual = {p: (b, meta[p]['mode']) for p, b in files.items()}
-    current = effects[index] if index < len(effects) else None
-    # An interrupted atomic effect can be in its exact post-state.
-    if current and current['kind'] == 'publish' and actual.get(current['path']) == targets[current['path']]:
-        expected[current['path']] = targets[current['path']]
-    elif current and current['kind'] == 'remove' and current['path'] not in actual:
-        expected.pop(current['path'])
+    for effect in done:
+        if effect["kind"] == "publish":
+            expected[effect["path"]] = targets[effect["path"]]
+        elif effect["kind"] == "remove":
+            del expected[effect["path"]]
     if actual != expected:
-        raise _conflict('Authored files differ from recorded intermediate state')
+        raise _conflict("Authored files differ from recorded intermediate state")
     return actual
 
 
+def published_tree(paths, rootfd, journal, originals, targets):
+    """``_verify_tree`` of the published layout, whose catalogue must be valid too."""
+    authored = _verify_tree(paths, rootfd, journal, originals, targets)
+    if validate_catalog({path: body for path, (body, _) in authored.items()}):
+        raise _conflict("Published catalogue invalid")
+    return authored
+
+
 def _expected_file(parent, name, expected, path, *, keep_open=False):
-    """Verify a named regular file through a no-follow handle, or report absence."""
+    """The stamp of a file that is exactly ``expected`` (bytes, mode), after its descriptor with ``keep_open``; None if absent."""
     try:
-        fd = private_files.open_read(parent, name, nonblock=True)
+        descriptor = private_files.open_read(parent, name, nonblock=True)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise _conflict('Cannot safely open expected file: ' + path) from exc
-    retained = False
+        raise _conflict("Cannot safely open expected file: " + path) from exc
     try:
-        before = os.fstat(fd)
         body, mode = expected
-        if not stat.S_ISREG(before.st_mode) or private_files.mode_of(before, mask=0o7777) != mode or before.st_size != len(body):
-            raise _conflict('File type, mode or size changed: ' + path)
-        offset = 0
-        while offset < len(body):
-            chunk = os.read(fd, min(65536, len(body) - offset))
-            if not chunk or chunk != body[offset:offset + len(chunk)]:
-                raise _conflict('File bytes changed: ' + path)
-            offset += len(chunk)
-        if os.read(fd, 1):
-            raise _conflict('File bytes changed: ' + path)
-        after = os.fstat(fd)
-        named = private_files.stat_entry(parent, name)
-        def identity(info):
-            return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-                    info.st_mtime_ns, info.st_ctime_ns)
-        if identity(before) != identity(after) or identity(after) != identity(named):
-            raise _conflict('File identity changed during verification: ' + path)
-        if keep_open:
-            retained = True
-            return fd, identity(after)
-        return identity(after)
-    except FileNotFoundError as exc:
-        raise _conflict('File disappeared during verification: ' + path) from exc
+        before, changed = os.fstat(descriptor), _conflict("File bytes changed: " + path)
+        if (not stat.S_ISREG(before.st_mode) or private_files.mode_of(before, mask=0o7777) != mode
+                or before.st_size != len(body)):
+            raise _conflict("File type, mode or size changed: " + path)
+        if b"".join(read_chunks(descriptor, len(body), changed)) != body:
+            raise changed
+        try:
+            named = private_files.stat_entry(parent, name)
+        except FileNotFoundError as exc:
+            raise _conflict("File disappeared during verification: " + path) from exc
+        if not stamp(before) == stamp(os.fstat(descriptor)) == stamp(named):
+            raise _conflict("File identity changed during verification: " + path)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if keep_open:
+        return descriptor, stamp(before)
+    os.close(descriptor)
+    return stamp(before)
+
+
+def write_all(descriptor, body, refusal="short write"):
+    view = memoryview(body)
+    while view:
+        count = os.write(descriptor, view)
+        if count <= 0:
+            raise OSError(refusal)
+        view = view[count:]
+
+
+def make_folder(parent, name):
+    """Create a 0755 folder durably, whatever the umask is, and return its identity."""
+    private_files.make_folder(parent, name, mode=0o755)
+    folder = private_files.open_child_folder(parent, name)
+    try:
+        private_files.set_private(folder, mode=0o755)
+        private_files.sync_folder(folder)
+        identity = _identity(private_files.stat_folder(folder))
     finally:
-        if not retained:
-            os.close(fd)
+        folder.close()
+    private_files.sync_folder(parent)
+    return identity
+
+
+def _publish(folder, name, path, expected):
+    if _expected_file(folder, name, expected, path) is not None:
+        return
+    # Without a name until it is complete: an interruption leaves nothing at the destination to adopt or delete.
+    pending = posix_files.anonymous_file(folder)
+    try:
+        write_all(pending.fd, expected[0])
+        private_files.set_private(pending.fd, mode=expected[1])
+        private_files.sync_folder(pending.fd)
+        posix_files.publish(pending, folder, name)
+    finally:
+        posix_files.discard(pending)
+
+
+def _remove(folder, name, path, expected):
+    held = _expected_file(folder, name, expected, path, keep_open=True)
+    if held is None:
+        return
+    descriptor, identity = held
+    try:
+        try:
+            named = private_files.stat_entry(folder, name)
+        except FileNotFoundError as exc:
+            raise _conflict("Source disappeared before removal: " + path) from exc
+        if not stamp(named) == stamp(os.fstat(descriptor)) == identity:
+            raise _conflict("Source identity changed before removal: " + path)
+        private_files.remove_entry(folder, name)
+    finally:
+        os.close(descriptor)
 
 
 def _apply_file(rootfd, journal, effect, originals, targets):
-    path = effect['path']
-    parent, name = path.rsplit('/', 1)
-    dirs = {**journal['initial_dirs'], **journal['created_dirs']}
-    fd = _open_dir(rootfd, parent, dirs)
-    try:
-        if effect['kind'] == 'publish':
-            body, mode = targets[path]
-            if _expected_file(fd, name, (body, mode), path) is not None:
-                private_files.sync_folder(fd)
-                return
-            # Never a named partial file at the destination to adopt or delete after interruption (posix_files).
-            from qorqut import posix_files
-            pending = posix_files.anonymous_file(fd)
-            try:
-                view = memoryview(body)
-                while view:
-                    view = view[os.write(pending.fd, view):]
-                private_files.set_private(pending.fd, mode=mode)
-                private_files.sync_folder(pending.fd)
-                posix_files.publish(pending, fd, name)
-                private_files.sync_folder(fd)
-            finally:
-                posix_files.discard(pending)
+    path, folders = effect["path"], folders_of(journal)
+
+    def opened(target, action):
+        parent, _, name = target.rpartition("/")
+        folder = _open_dir(rootfd, parent, folders)
+        try:
+            return action(folder, name)
+        finally:
+            folder.close()
+
+    def finish(folder, name):
+        if effect["kind"] == "publish":
+            _publish(folder, name, path, targets[path])
         else:
-            # The immutable plan fixes all destination copies, including split manifests.
-            for target in effect['targets']:
-                target_parent, target_name = target.rsplit('/', 1)
-                target_fd = _open_dir(rootfd, target_parent, dirs)
-                try:
-                    if _expected_file(target_fd, target_name, targets[target], target) is None:
-                        raise _conflict('Mapped destination is missing: ' + target)
-                finally:
-                    target_fd.close()
-            verified = _expected_file(fd, name, originals[path], path, keep_open=True)
-            if verified is None:
-                private_files.sync_folder(fd)
-                return
-            source_fd, identity = verified
-            try:
-                try:
-                    named = private_files.stat_entry(fd, name)
-                except FileNotFoundError as exc:
-                    raise _conflict('Source disappeared before removal: ' + path) from exc
-                opened = os.fstat(source_fd)
-                identity_of = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-                if identity_of(named) != identity or identity_of(opened) != identity:
-                    raise _conflict('Source identity changed before removal: ' + path)
-                private_files.remove_entry(fd, name)
-                private_files.sync_folder(fd)
-            finally:
-                os.close(source_fd)
-    finally:
-        fd.close()
+            for target in effect["targets"]:
+                if opened(target, lambda parent, final: _expected_file(parent, final, targets[target], target)) is None:
+                    raise _conflict("Mapped destination is missing: " + target)
+            _remove(folder, name, path, originals[path])
+        private_files.sync_folder(folder)
+
+    if effect["kind"] == "mkdir":
+        journal["created_dirs"][path] = opened(path, make_folder)
+    else:
+        opened(path, finish)
 
 
-def relocate(paths, plan, *, attribution):
-    """Publish only authored files under the initialized authoring lock."""
-    normalize_attribution(attribution, trust='host_installer')
-    if not isinstance(plan, dict) or not isinstance(plan.get('plan_digest'), str) or digest({k: v for k, v in plan.items() if k != 'plan_digest'}) != plan['plan_digest']:
-        raise DomainError('invalid_plan', 'A complete prepared layout plan is required')
+@contextmanager
+def prepared(paths, plan, attribution):
+    """``(intent, history folder)`` of the one incomplete intent, which must be the plan's, under the exclusive lock."""
+    normalize_attribution(attribution, trust="host_installer")
+    if not sealed_plan(plan):
+        raise DomainError("invalid_plan", "A complete prepared layout plan is required")
     _safe_ancestors(paths.agentic_runtime)
     _safe_ancestors(paths.agentic_root)
     with Store(paths.agentic_runtime).lock(exclusive=True, timeout=10):
         intents = incomplete_intents(paths)
-        if len(intents) != 1 or intents[0]['plan'] != plan or intents[0]['attribution'] != attribution:
-            raise _conflict('Matching prepared intent and attribution required')
-        intent = intents[0]
-        directory = require_private_directory(history_directory(paths))
-        path = directory / ('relocation-' + plan['plan_digest'] + '.json')
-        for item in directory.iterdir():
-            if item.name.startswith('relocation-') and item != path:
-                raise _conflict('Another or unknown relocation journal exists')
+        if len(intents) != 1 or (intents[0]["plan"], intents[0]["attribution"]) != (plan, attribution):
+            raise _conflict("Matching prepared intent and attribution required")
+        yield intents[0], require_private_directory(history_directory(paths))
+
+
+def journal_path(directory, plan, kind, message, *others):
+    """The path of the plan's journal of this kind; a journal of these kinds for another plan refuses with ``message``."""
+    for item in directory.iterdir():
+        for prefix in (kind, *others):
+            if item.name.startswith(prefix + "-") and item.name != f"{prefix}-{plan['plan_digest']}.json":
+                raise _conflict(message)
+    return directory / f"{kind}-{plan['plan_digest']}.json"
+
+
+def completed(path, plan, intent):
+    """``(journal, originals, targets)`` of the plan's finished relocation."""
+    journal = _journal_read(path)
+    originals, targets, effects = _derive(plan, intent, journal["initial_dirs"])
+    if (journal["phase"] != "files_published" or not _belongs(journal, plan, intent, effects)
+            or set(journal["created_dirs"]) != {effect["path"] for effect in effects if effect["kind"] == "mkdir"}):
+        raise _conflict("Matching completed relocation required")
+    return journal, originals, targets
+
+
+def _belongs(journal, plan, intent, effects):
+    return ((journal["plan_digest"], journal["intent_sha256"], journal["attribution"], journal["effects"])
+            == (plan["plan_digest"], intent["receipt_sha256"], intent["attribution"], effects))
+
+
+def _relocation(paths, plan, intent, path, rootfd):
+    """The journal, new or continued, with the files before and after."""
+    if os.path.lexists(path):
+        journal = _journal_read(path)
+        originals, targets, effects = _derive(plan, intent, journal["initial_dirs"])
+        if not _belongs(journal, plan, intent, effects):
+            raise _conflict("Relocation journal does not match prepared intent")
+        if set(journal["created_dirs"]) != {effect["path"] for effect in effects[:journal["next_effect"]] if effect["kind"] == "mkdir"}:
+            raise _conflict("Invalid recorded directory identities")
+        return journal, originals, targets
+    folders = _directories(rootfd)
+    originals, targets, effects = _derive(plan, intent, folders)
+    gitdir, head = _head_identity(rootfd)
+    journal = {"schema_version": 1, "phase": "relocating", "plan_digest": plan["plan_digest"], "intent_sha256": intent["receipt_sha256"],
+               "attribution": intent["attribution"], "root": _identity(private_files.stat_folder(rootfd)), "gitdir": gitdir,
+               "head_identity": head, "initial_dirs": folders, "created_dirs": {}, "effects": effects, "next_effect": 0}
+    _facts(paths, plan, journal, rootfd)
+    _verify_tree(paths, rootfd, journal, originals, targets)
+    _journal_write(path, journal)
+    return journal, originals, targets
+
+
+def relocate(paths, plan, *, attribution):
+    """Publish the prepared layout's files, one journalled effect at a time, or continue where that stopped."""
+    with prepared(paths, plan, attribution) as (intent, directory):
+        path = journal_path(directory, plan, "relocation", "Another or unknown relocation journal exists")
         rootfd = _open_root(paths.agentic_root)
         try:
-            if os.path.lexists(path):
-                journal = _journal_read(path)
-                originals, targets, effects = _derive(plan, intent, journal['initial_dirs'])
-                if (journal['plan_digest'] != plan['plan_digest'] or journal['intent_sha256'] != intent['receipt_sha256']
-                        or journal['attribution'] != attribution or journal['effects'] != effects):
-                    raise _conflict('Relocation journal does not match prepared intent')
-                done_mkdirs = {e['path'] for e in effects[:journal['next_effect']] if e['kind'] == 'mkdir'}
-                if set(journal['created_dirs']) != done_mkdirs:
-                    raise _conflict('Invalid recorded directory identities')
-            else:
-                initial_dirs = _directories(rootfd)
-                originals, targets, effects = _derive(plan, intent, initial_dirs)
-                gitdir, head = _head_identity(rootfd)
-                journal = {'schema_version': 1, 'phase': 'relocating', 'plan_digest': plan['plan_digest'],
-                           'intent_sha256': intent['receipt_sha256'], 'attribution': attribution,
-                           'root': _identity(private_files.stat_folder(rootfd)), 'gitdir': gitdir, 'head_identity': head,
-                           'initial_dirs': initial_dirs, 'created_dirs': {}, 'effects': effects, 'next_effect': 0}
-                _facts(paths, plan, journal, rootfd)
-                _verify_tree(paths, rootfd, journal, originals, targets)
-                _journal_write(path, journal)
+            journal, originals, targets = _relocation(paths, plan, intent, path, rootfd)
+            effects = journal["effects"]
             _facts(paths, plan, journal, rootfd)
             _verify_tree(paths, rootfd, journal, originals, targets)
-            if journal['phase'] == 'files_published':
-                return {'phase': 'files_published', 'plan_digest': plan['plan_digest'], 'result_sha256': digest({p: {'sha256': digest(b), 'mode': mode} for p, (b, mode) in sorted({**{p: v for p, v in originals.items() if not p.startswith('packages/')}, **targets}.items())}), 'worked': False}
-            while journal['next_effect'] < len(effects):
+            worked = journal["phase"] != "files_published"
+            while journal["next_effect"] < len(effects):
                 _verify_tree(paths, rootfd, journal, originals, targets)
-                effect = effects[journal['next_effect']]
-                if effect['kind'] == 'mkdir':
-                    rel = effect['path']
-                    parent, _, name = rel.rpartition('/')
-                    fd = _open_dir(rootfd, parent, {**journal['initial_dirs'], **journal['created_dirs']})
-                    try:
-                        private_files.make_folder(fd, name, mode=0o755)
-                        child = private_files.open_child_folder(fd, name)
-                        try:
-                            private_files.set_private(child, mode=0o755)
-                            private_files.sync_folder(child)
-                            identity = _identity(private_files.stat_folder(child))
-                        finally:
-                            child.close()
-                        private_files.sync_folder(fd)
-                        journal['created_dirs'][rel] = identity
-                    finally:
-                        fd.close()
-                else:
-                    _apply_file(rootfd, journal, effect, originals, targets)
-                journal['next_effect'] += 1
-                if journal['next_effect'] == len(effects):
-                    # Validate before the final phase transition.
-                    actual = _verify_tree(paths, rootfd, journal, originals, targets)
-                    if validate_catalog({p: b for p, (b, _) in actual.items()}):
-                        raise _conflict('Published catalogue invalid')
+                _apply_file(rootfd, journal, effects[journal["next_effect"]], originals, targets)
+                journal["next_effect"] += 1
+                if journal["next_effect"] == len(effects):
+                    published_tree(paths, rootfd, journal, originals, targets)
                     _facts(paths, plan, journal, rootfd)
-                    journal['phase'] = 'files_published'
+                    journal["phase"] = "files_published"
                 _journal_write(path, journal)
-            return {'phase': 'files_published', 'plan_digest': plan['plan_digest'], 'result_sha256': digest({p: {'sha256': digest(b), 'mode': mode} for p, (b, mode) in sorted({**{p: v for p, v in originals.items() if not p.startswith('packages/')}, **targets}.items())}), 'worked': True}
         finally:
             rootfd.close()
+    files = {name: {"sha256": digest(body), "mode": mode} for name, (body, mode) in _final(originals, targets).items()}
+    return {"phase": "files_published", "plan_digest": plan["plan_digest"], "result_sha256": digest(files), "worked": worked}
