@@ -1,69 +1,79 @@
-// Context graph (mockup): Ordubashy's right-pane view of the Global Context base as a graph. The Map shows every linked
-// record as a dot coloured by family; selecting one lights it and its neighbours and pans to it, and the card under the
-// graph names the record, quotes it and lists its connections. Drawn with the vendored force-graph (js/vendor).
+// Context graph: Ordubashy's right-pane view of the Global Context base, read-only. "Everything" is a map of every record and link
+// (js/context-map.js). "Main" is a chart of the most linked records, each under the bigger one it is linked to, on the Explorer's
+// board (js/explorer-chart.js). In both, a click drops down what is known about a record: its text and the records linked to it.
 //
 // The whole graph comes from one owner read, context_overview: every record as {id, name, type, degree}, most linked
 // first, and every link as {id, from, to, name}. A record's text is read with context_object when it is opened.
-const CBRAIN_FAMILIES = [
-  ['people', 'People', ['person']],
-  ['orgs', 'Organizations', ['organization', 'company']],
-  ['topics', 'Topics', ['topic', 'business_topic', 'business_opportunity']],
-  ['projects', 'Projects', ['project']],
-  ['agents', 'Agents', ['agent']],
-  ['materials', 'Materials', ['note', 'document', 'table', 'directory']],
+const CBRAIN_KINDS = [
+  ['person', 'People', ['person']],
+  ['company', 'Companies', ['organization', 'company', 'group']],
+  ['project', 'Projects', ['project']],
+  ['product', 'Products and services', ['product', 'service', 'software', 'application', 'domain', 'repository', 'social_media_account']],
+  ['topic', 'Topics', ['topic', 'business_topic', 'business_opportunity', 'campaign']],
+  ['note', 'Notes and documents', ['note', 'document', 'table', 'directory']],
   ['other', 'Other', []],
+  ['agent', 'Agents', ['agent']],
 ];
-const CBRAIN_PREFS = 'cbrain:prefs:v2';
+// Records that belong in a list and never stand on the chart themselves.
+const CBRAIN_LISTED = new Set(['agent', 'note', 'document', 'table', 'directory', 'event', 'task', 'story', 'thread']);
+const CBRAIN_SHOWN = 20, CBRAIN_FOUND = 40, CBRAIN_OPEN = 12;
+const CBRAIN_KEY = 'qorqut.context.chart';
 const CBRAIN_REFRESH_MS = 60000;
-const cbrainFamily = type => (CBRAIN_FAMILIES.find(([, , types]) => types.includes(type)) || CBRAIN_FAMILIES[CBRAIN_FAMILIES.length - 1])[0];
+const cbrainKind = type => (CBRAIN_KINDS.find(([, , types]) => types.includes(type)) || CBRAIN_KINDS.find(([key]) => key === 'other'))[0];
 const cbrainFirst = (attributes, key) => Array.isArray(attributes?.[key]) && attributes[key].length ? String(attributes[key][0]) : '';
 const cbrainPlain = text => String(text || '').replace(/^#+\s*/gm, '').replace(/[*_`>]/g, '').replace(/\s+/g, ' ').trim();
-const cbrainTypeLabel = type => String(type || 'record').replace(/_/g, ' ');
-// A short label: cut at a word boundary with an ellipsis.
-function cbrainShort(text, max = 28) {
-  text = String(text || '');
-  if (text.length <= max) return text;
-  const cut = text.slice(0, max - 1), space = cut.lastIndexOf(' ');
-  return (space > max * 0.5 ? cut.slice(0, space) : cut).replace(/[\s,.;:–-]+$/, '') + '…';
-}
+const cbrainTypeLabel = type => { const words = String(type || 'record').replace(/_/g, ' '); return words[0].toUpperCase() + words.slice(1); };
+const cbrainLinks = count => `${count} ${count === 1 ? 'link' : 'links'}`;
 // An excerpt that ends on a sentence (or failing that a word), never mid-word or mid-date.
 function cbrainExcerpt(text, max = 300) {
   if (text.length <= max) return {text, cut: false};
-  const head = text.slice(0, max);
-  const sentence = Math.max(...['. ', '! ', '? '].map(mark => head.lastIndexOf(mark)));
-  if (sentence > max * 0.45) return {text: head.slice(0, sentence + 1), cut: true};
-  return {text: cbrainShort(head, max), cut: true};
+  const part = text.slice(0, max), sentence = Math.max(...['. ', '! ', '? '].map(mark => part.lastIndexOf(mark)));
+  if (sentence > max * 0.45) return {text: part.slice(0, sentence + 1), cut: true};
+  return {text: part.slice(0, Math.max(part.lastIndexOf(' '), max * 0.5)).replace(/[\s,.;:–-]+$/, '') + '…', cut: true};
 }
 
-// The graph read once per page session: reopening the tab, or switching agents and back, draws at once; a copy older
-// than a minute is read again in the background and replaces it from the next opening only if Context changed.
+// The graph read once per page session: reopening the tab draws at once, and a copy older than a minute is read again.
 let cbrainCache = null, cbrainRefreshing = null;
 
-function cbrainStore() {
-  const nodes = new Map(), edges = new Map(), adjacency = new Map(), details = new Map();
-  const addNode = item => {
-    if (!item || typeof item.id !== 'string' || nodes.has(item.id)) return;
-    const type = String(item.type || ''), name = String(item.name || '').trim() || `Unnamed ${cbrainTypeLabel(type)}`;
-    nodes.set(item.id, {id: item.id, ref: `node:${item.id}`, name, label: cbrainShort(name), type, family: cbrainFamily(type),
-      text: null, count: Number(item.degree) || 0, order: nodes.size});
-  };
-  const addEdge = item => {
-    if (!item || typeof item.id !== 'string' || edges.has(item.id)) return;
-    const name = String(item.name || '').replace(/_/g, ' ').trim() || 'related';
-    edges.set(item.id, {id: item.id, source: item.from, target: item.to, name, kind: String(item.tag || '').replace(/_/g, ' ').trim() || name});
-  };
-  const rebuild = () => {
-    adjacency.clear();
-    for (const id of nodes.keys()) adjacency.set(id, []);
-    for (const edge of edges.values()) {
-      if (!nodes.has(edge.source) || !nodes.has(edge.target)) continue;
-      adjacency.get(edge.source).push({edge, other: edge.target});
-      if (edge.target !== edge.source) adjacency.get(edge.target).push({edge, other: edge.source});
+// records: Map(id -> {id, name, type, kind, links: Map(other id -> [what the link says]), count}). `count` leaves agents out.
+function cbrainStore(data = {}) {
+  const records = new Map(), details = new Map();
+  for (const item of data.nodes || []) {
+    if (!item || typeof item.id !== 'string' || records.has(item.id)) continue;
+    const type = String(item.type || '');
+    records.set(item.id, {id: item.id, name: String(item.name || '').trim() || `Unnamed ${cbrainTypeLabel(type).toLowerCase()}`, type, kind: cbrainKind(type), links: new Map(), count: 0});
+  }
+  for (const item of data.edges || []) {
+    const from = records.get(item?.from), to = records.get(item?.to);
+    if (!from || !to || from === to) continue;
+    // A name made from both ends says nothing that the list does not show; its tag may.
+    const named = String(item.name || ''), says = (!named.includes('↔') ? named : item.tag === 'related' ? '' : String(item.tag || '')).replace(/_/g, ' ').trim();
+    for (const [a, b] of [[from, to], [to, from]]) {
+      if (!a.links.has(b.id)) { a.links.set(b.id, []); if (b.kind !== 'agent') a.count++; }
+      if (says && !a.links.get(b.id).includes(says)) a.links.get(b.id).push(says);
     }
-    for (const node of nodes.values()) node.degree = Math.max(adjacency.get(node.id).length, node.count);
-    [...nodes.values()].sort((a, b) => b.degree - a.degree || a.order - b.order).forEach((node, rank) => { node.rank = rank; });
-  };
-  return {nodes, edges, adjacency, details, addNode, addEdge, rebuild, totals: null, revision: null, at: 0, reads: 0};
+  }
+  return {records, details, revision: data.revision ?? null, at: 0};
+}
+
+// What stands on the chart: the most linked records, each under the most linked one it is linked to, or under the one it shares
+// the most records with. Returns Map(id -> node).
+function cbrainChart(store, most = CBRAIN_SHOWN) {
+  const {records} = store;
+  const shown = [...records.values()].filter(record => record.count && !CBRAIN_LISTED.has(record.type)).sort((a, b) => b.count - a.count).slice(0, most);
+  const rank = new Map(shown.map((record, i) => [record.id, i])), nodes = new Map();
+  for (const record of shown) {
+    const bigger = id => rank.has(id) && rank.get(id) < rank.get(record.id);
+    const direct = [...record.links.keys()].filter(bigger).sort((a, b) => rank.get(a) - rank.get(b))[0], shared = new Map();
+    if (!direct) for (const id of record.links.keys()) {
+      if (records.get(id).kind === 'agent') continue;
+      for (const other of records.get(id).links.keys()) if (bigger(other)) shared.set(other, (shared.get(other) || 0) + 1);
+    }
+    const parent = direct ?? [...shared].sort((a, b) => b[1] - a[1] || rank.get(a[0]) - rank.get(b[0]))[0]?.[0] ?? null;
+    nodes.set(record.id, {id: record.id, kind: record.kind === 'other' ? 'topic' : record.kind, title: record.name, sub: cbrainLinks(record.count), parent});
+  }
+  for (const node of nodes.values()) node.big = !node.parent && [...nodes.values()].some(other => other.parent === node.id);
+  return nodes;
 }
 
 // Reads the whole graph into a fresh store with one request.
@@ -73,13 +83,8 @@ async function cbrainLoad(signal) {
     const error = new Error(data?.status === 'not_initialized' ? 'Context is not set up yet.' : 'Context can’t be read right now.');
     error.plain = true; throw error;
   }
-  const store = cbrainStore();
-  store.totals = data.totals; store.revision = data.revision; store.truncated = !!data.truncated;
-  for (const item of data.nodes || []) store.addNode(item);
-  for (const item of data.edges || []) store.addEdge(item);
-  store.rebuild();
+  const store = cbrainStore(data);
   store.at = Date.now();
-  store.reads = 1;
   return store;
 }
 // One record's text (definition, else summary, else body), read once per revision. Null when it can't be read.
@@ -96,486 +101,191 @@ async function cbrainDetail(store, id, signal) {
   return pending;
 }
 
-// ``ref`` is the record an address asks for (``node:<id>``): it is selected once the graph is drawn, and a graph that
+// ``ref`` is the record an address asks for (``node:<id>``): its list opens once the chart is drawn, and a graph that
 // does not hold it says so.
 function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} = {}) {
-  const wanted = ref.startsWith('node:') ? ref.slice('node:'.length) : '';
-  const reads = new AbortController(), mountedAt = performance.now();
-  const disposers = [];
-  // Older saved prefs may also hold `mode` and `last`; only the keys below are read.
-  const prefs = {hidden: [], unlinked: true, card: true};
-  try {
-    const saved = JSON.parse(ls(CBRAIN_PREFS) || '{}') || {};
-    if (Array.isArray(saved.hidden)) prefs.hidden = saved.hidden;
-    if (typeof saved.unlinked === 'boolean') prefs.unlinked = saved.unlinked;
-    if (typeof saved.card === 'boolean') prefs.card = saved.card;
-  } catch (_) { /* defaults */ }
-  const save = () => ls(CBRAIN_PREFS, JSON.stringify({hidden: prefs.hidden, unlinked: prefs.unlinked, card: prefs.card}));
-
-  host.innerHTML = `<section class="cbrain" aria-label="Context graph">
-    <header class="cbrain-head">
-      <div class="cbrain-search">${searchField({placeholder: "Search context", label: "Search context"})}<div class="cbrain-results" role="listbox" hidden></div></div>
-    </header>
-    <div class="cbrain-filters" role="group" aria-label="Families"></div>
-    <div class="cbrain-stage"><div class="cbrain-canvas"></div><p class="cbrain-status" role="status">Loading context…</p>
-      <div class="cbrain-tip" hidden></div>
-      <button type="button" class="cbrain-icon cbrain-fit" aria-label="Fit to view" title="Fit to view" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button></div>
-    <aside class="cbrain-card" hidden></aside>
-  </section>`;
-  const $q = selector => host.querySelector(selector);
-  const root = $q('.cbrain'), stage = $q('.cbrain-stage'), canvasHost = $q('.cbrain-canvas'), status = $q('.cbrain-status');
-  const search = $q('.cbrain-search input'), results = $q('.cbrain-results'), card = $q('.cbrain-card');
-  const tip = $q('.cbrain-tip'), fitButton = $q('.cbrain-fit');
-
-  let store = null, graph = null, palette = {}, selected = null, hover = null, hoverLink = null;
-  let fitPending = false, dead = false, cardMore = false, openGroups = new Set();
-  let pointer = {x: 0, y: 0};
+  const wanted = ref.startsWith('node:') ? ref.slice('node:'.length) : '', reads = new AbortController();
+  // The view, and per view the places after the owner moved something, are kept in this browser.
+  let kept = {};
+  try { kept = JSON.parse(localStorage.getItem(CBRAIN_KEY)) || {}; } catch (_) { /* Works without storage. */ }
+  let view = kept.view === 'main' ? 'main' : 'all';
+  const held = {main: kept.places || null, all: kept.map || null};
+  const keep = () => { try { localStorage.setItem(CBRAIN_KEY, JSON.stringify({view, places: held.main, map: held.all})); } catch (_) { /* Works without storage. */ } };
+  const shell = document.createElement('section');
+  shell.className = 'agfiles agexplorer cbrain';
+  shell.setAttribute('aria-label', 'Context graph');
+  shell.innerHTML = `<div class="agexplorer-top">${searchField({placeholder: 'Search context', label: 'Search context'})}
+      <span class="agexplorer-views" role="group" aria-label="Show"><button type="button" data-view="all">Everything</button><button type="button" data-view="main">Main</button></span></div>
+    <div class="agexplorer-board"><div class="agexplorer-list" role="dialog" tabindex="-1" data-chart-ignore hidden></div><div class="agexplorer-found" data-chart-ignore hidden></div>
+      <div class="agexplorer-note" data-chart-ignore><span role="status">Loading…</span></div>
+      <div class="agexplorer-zoom" data-chart-ignore><button type="button" data-tidy hidden>Tidy up</button><button type="button" data-zoom="out" aria-label="Smaller">−</button><button type="button" data-fit title="Show the whole chart" aria-label="Show the whole chart"></button><button type="button" data-zoom="in" aria-label="Larger">+</button></div>
+      <div class="cbrain-key" data-chart-ignore>${CMAP_KEY.map(([look, label]) => `<span class="cbrain-key-${look}">${label}</span>`).join('')}</div>
+      <div class="cbrain-map" role="img" aria-label="Every record and its links. Search opens a record."></div><div class="agexplorer-chart"></div></div>`;
+  host.replaceChildren(shell);
+  const part = name => shell.querySelector(name);
+  const stage = part('.agexplorer-board'), list = part('.agexplorer-list'), found = part('.agexplorer-found'), note = part('.agexplorer-note');
+  const input = part('input[type=search]'), tidy = part('[data-tidy]'), fitButton = part('[data-fit]');
+  // `open` is the record whose list is shown, `at` the node it hangs from, `back` the records it was reached through.
+  let store = null, nodes = new Map(), open = null, at = null, back = [], folds = new Map(), more = false, dead = false, size = '', drawn = false, lost = false, goal = null;
   const live = () => !dead && isCurrent();
-  // The canvas is sized from the stage's box (the pane may be scaled with CSS zoom), so the layout uses the same box.
-  const size = () => { const box = stage.getBoundingClientRect(); return {w: box.width || 560, h: box.height || 520}; };
+  const say = (text, role = 'status') => { note.innerHTML = text ? `<span role="${role}">${esc(text)}</span>` : ''; };
 
-  // ---- palette: read from CSS so the light and dark themes both apply
-  const readPalette = () => {
-    const style = getComputedStyle(root), v = name => style.getPropertyValue(name).trim();
-    palette = {fg: v('--fg'), fg2: v('--fg-2'), fg3: v('--fg-3'), bg: v('--bg'), line: v('--cb-link'), lineHi: v('--cb-link-hi'),
-      ring: v('--cb-ring'), sans: v('--sans') || 'Inter, sans-serif',
-      family: Object.fromEntries(CBRAIN_FAMILIES.map(([key]) => [key, v(`--cb-${key}`)]))};
-  };
-  const themeWatch = new MutationObserver(() => { readPalette(); paintFilters(); redraw(); });
-  themeWatch.observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
-  disposers.push(() => themeWatch.disconnect());
-
-  // ---- what is shown
-  const familyShown = node => !prefs.hidden.includes(node.family);
-  const linksOf = id => store.adjacency.get(id) || [];
-  function buildMap() {
-    const keep = [...store.nodes.values()].filter(node => familyShown(node) && (!prefs.unlinked || linksOf(node.id).length));
-    const ids = new Set(keep.map(node => node.id));
-    return {nodes: keep.map(node => (node.map ||= {id: node.id, base: node})),
-      links: [...store.edges.values()].filter(edge => ids.has(edge.source) && ids.has(edge.target) && edge.source !== edge.target)
-        .map(edge => ({source: edge.source, target: edge.target, edge}))};
+  // ---- the chart
+  const hands = {
+    pick: id => open === id ? close() : show(id),
+    empty: () => { close(); found.hidden = true; },
+    camera: cam => { fitButton.textContent = Math.round(cam.z * 100) + '%'; placeList(); },
+    moved: () => { held[view] = Object.fromEntries([...board.places()].map(([id, spot]) => [id, [Math.round(spot.x), Math.round(spot.y)]])); keep(); tidy.hidden = false; placeList(); },
+    ready: () => {
+      if (!live()) return;
+      sayState();
+      if (!drawn) { board.fit(); drawn = true; }
+      if (goal) { const id = goal; goal = null; go(id); } else placeList();
+    }};
+  const charts = {main: explorerChart.board(part('.agexplorer-chart'), hands), all: contextMap(part('.cbrain-map'), hands)};
+  let board = charts[view];
+  const placeList = () => { if (open && !list.hidden) board.hang(list, at); };
+  function sayState() {
+    if (lost) say('That record is not in the Context graph.', 'alert');
+    else say(!store.records.size ? 'No context yet.' : view === 'main' && !nodes.size ? 'Nothing is linked yet. Search finds every record.' : '');
   }
-
-  // ---- drawing
-  const radius = node => 1.8 + Math.min(6.5, Math.sqrt(node.base.degree) * 0.72);
-  const neighbourSet = id => new Set([id, ...linksOf(id).map(({other}) => other)]);
-  // The lit records: the hovered one and its neighbours, else the selected one and its neighbours.
-  let lit = null;
-  const relight = () => { const id = hover?.id || selected; lit = id ? neighbourSet(id) : null; };
-  const setHover = node => {
-    hover = node; relight();
-    canvasHost.style.cursor = node ? 'pointer' : '';
-    showTip();
-    redraw();
-  };
-  // force-graph stops repainting once the layout is still; hover and easing ask for a frame this way.
-  const redraw = () => { if (graph) graph.zoom(graph.zoom()); };
-  const nodeColour = node => palette.family[node.base.family] || palette.fg2;
-  function drawNode(node, ctx, scale) {
-    const r = radius(node), picked = node.id === selected;
-    ctx.globalAlpha = lit && !lit.has(node.id) ? 0.12 : 1;
-    if (picked) {
-      ctx.beginPath(); ctx.arc(node.x, node.y, r + 5, 0, 2 * Math.PI); ctx.fillStyle = palette.ring; ctx.fill();
+  function turn(next) {
+    view = next; board = charts[view]; drawn = false;
+    part('.agexplorer-chart').hidden = view !== 'main'; part('.cbrain-map').hidden = part('.cbrain-key').hidden = view !== 'all';
+    for (const button of shell.querySelectorAll('[data-view]')) button.setAttribute('aria-pressed', String(button.dataset.view === view));
+  }
+  function paint({fit = false} = {}) {
+    if (!live() || !store) return;
+    nodes = cbrainChart(store);
+    tidy.hidden = !held[view];
+    if (view === 'all') { if (stage.clientWidth) board.show(store, held.all || {}); } else sayState();
+    if (view === 'main' && stage.clientWidth) {
+      board.show(nodes, held.main ? explorerChart.settle(nodes, held.main) : explorerChart.places(nodes, {width: stage.clientWidth, height: stage.clientHeight || 700}));
+      if (fit || !drawn) board.fit(false, .5);
+      drawn = true;
     }
-    ctx.beginPath(); ctx.arc(node.x, node.y, r, 0, 2 * Math.PI);
-    ctx.fillStyle = nodeColour(node); ctx.fill();
-    if (picked || node === hover) {
-      ctx.lineWidth = 1.5 / scale; ctx.strokeStyle = palette.fg; ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
+    if (open) { if (store.records.has(open)) fill(); else close(); }
   }
 
-  // Labels are drawn after the frame, in priority order, so a label never lands on another label or on a large dot.
-  const font = (weight, px, scale) => `${weight} ${px / scale}px ${palette.sans}`;
-  function fitText(ctx, text, max) {
-    if (ctx.measureText(text).width <= max) return text;
-    let lo = 1, hi = text.length;
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (ctx.measureText(cbrainShort(text, mid)).width <= max) lo = mid; else hi = mid - 1; }
-    return cbrainShort(text, Math.max(4, lo));
+  // ---- the list that drops down: what is known about one record
+  function rowsOf(record) {
+    const groups = new Map(CBRAIN_KINDS.map(([key]) => [key, []]));
+    for (const [id, says] of record.links) groups.get(store.records.get(id).kind).push({record: store.records.get(id), says});
+    for (const rows of groups.values()) rows.sort((a, b) => b.record.count - a.record.count || a.record.name.localeCompare(b.record.name));
+    return groups;
   }
-  const halo = (ctx, text, x, y, scale) => {
-    ctx.lineWidth = 3.5 / scale; ctx.strokeStyle = palette.bg; ctx.lineJoin = 'round'; ctx.strokeText(text, x, y);
-  };
-  const overlaps = (box, boxes) => boxes.some(b => box.x < b.x + b.w && box.x + box.w > b.x && box.y < b.y + b.h && box.y + box.h > b.y);
-  function drawLabels(ctx, scale) {
-    if (!graph) return;
-    const data = graph.graphData();
-    // The hovered and selected records and the lit neighbours first, then hubs by rank; everything once zoomed in far enough.
-    const many = scale > 1.7, hubCount = size().w < 480 ? 7 : 12;
-    const hotOf = node => node === hover || node.id === selected;
-    let candidates = data.nodes.filter(node => node.x !== undefined && (hotOf(node) || (lit ? lit.has(node.id) : (many || node.base.rank < hubCount))));
-    candidates.sort((a, b) => (b === hover) - (a === hover) || (b.id === selected) - (a.id === selected) || a.base.rank - b.base.rank);
-    candidates = candidates.slice(0, lit ? 15 : many ? 80 : hubCount);
-    const boxes = [];
-    // Large dots are obstacles too, so a hub's label never sits on another hub.
-    for (const node of data.nodes) if (node.base.rank < 60 && node.x !== undefined) {
-      const r = radius(node) + 1 / scale; boxes.push({x: node.x - r, y: node.y - r, w: 2 * r, h: 2 * r, id: node.id});
-    }
-    const px = 11, gap = 4 / scale;
-    for (const node of candidates) {
-      const hot = hotOf(node);
-      ctx.font = font(hot ? 600 : 500, px, scale);
-      const text = fitText(ctx, hot ? node.base.name : node.base.label, (hot ? 260 : 150) / scale);
-      const tw = ctx.measureText(text).width, th = (px + 2) / scale, r = radius(node);
-      const spots = [
-        {x: node.x - tw / 2, y: node.y + r + gap, align: 'center', tx: node.x, ty: node.y + r + gap},
-        {x: node.x - tw / 2, y: node.y - r - gap - th, align: 'center', tx: node.x, ty: node.y - r - gap - th},
-        {x: node.x + r + gap, y: node.y - th / 2, align: 'left', tx: node.x + r + gap, ty: node.y - th / 2},
-        {x: node.x - r - gap - tw, y: node.y - th / 2, align: 'right', tx: node.x - r - gap, ty: node.y - th / 2},
-      ];
-      const others = boxes.filter(b => b.id !== node.id);
-      const spot = spots.find(s => !overlaps({x: s.x, y: s.y, w: tw, h: th}, others)) || (hot ? spots[0] : null);
-      if (!spot) continue;
-      boxes.push({x: spot.x - 2 / scale, y: spot.y, w: tw + 4 / scale, h: th});
-      ctx.textAlign = spot.align; ctx.textBaseline = 'top';
-      halo(ctx, text, spot.tx, spot.ty, scale);
-      ctx.fillStyle = hot || node.base.rank < 5 ? palette.fg : palette.fg2;
-      ctx.fillText(text, spot.tx, spot.ty);
-    }
+  const row = (record, said) => `<button type="button" class="agexplorer-row" data-record="${esc(record.id)}"><span class="agexplorer-words"><span class="agexplorer-text">${esc(record.name)}</span>${said ? `<span class="agexplorer-said"><small>${esc(said)}</small></span>` : ''}</span></button>`;
+  function fill() {
+    const record = store.records.get(open), groups = rowsOf(record), scroll = list.querySelector('.agexplorer-rows')?.scrollTop || 0;
+    const focus = list.contains(document.activeElement) ? document.activeElement : null, again = focus?.dataset.fold ? `[data-fold="${focus.dataset.fold}"]` : focus && focus.dataset.more !== undefined ? '[data-more]' : '';
+    const words = record.text ? cbrainExcerpt(record.text) : null, from = store.records.get(back[back.length - 1]);
+    // A long list starts as its headings; what agents did is always folded.
+    const folded = key => !(folds.get(key) ?? (record.count <= CBRAIN_OPEN && key !== 'agent'));
+    list.setAttribute('aria-label', record.name);
+    list.innerHTML = `<header><h2>${esc(record.name)}</h2><p>${esc(cbrainTypeLabel(record.type))}, ${cbrainLinks(record.count)}</p>${from ? `<button type="button" data-back title="Back to ${esc(from.name)}">Back</button>` : ''}</header>
+      <div class="agexplorer-rows">${words ? `<p class="cbrain-text">${esc(more ? record.text : words.text)}${words.cut ? ` <button type="button" data-more>${more ? 'Less' : 'More'}</button>` : ''}</p>`
+          : record.text === undefined ? '<p class="cbrain-text">Loading…</p>' : record.text === null ? '<p class="cbrain-text">The description could not be read.</p>' : ''}
+        ${CBRAIN_KINDS.filter(([key]) => groups.get(key).length).map(([key, label]) => `<button type="button" class="agexplorer-fold" data-fold="${key}" aria-expanded="${!folded(key)}">${agentFilesIcon('chevron')}<span>${label}</span><small>${groups.get(key).length}</small></button>
+          ${folded(key) ? '' : groups.get(key).map(({record: other, says}) => row(other, says.join(', '))).join('')}`).join('')}
+        ${record.links.size ? '' : '<p class="agfiles-status">Not linked to anything.</p>'}</div>`;
+    list.querySelector('.agexplorer-rows').scrollTop = scroll;
+    if (again) list.querySelector(again)?.focus({preventScroll: true});
+    placeList();
   }
-  const linkHot = link => { const id = hover?.id || selected; return link === hoverLink || (!!id && (link.source.id === id || link.target.id === id)); };
-  function drawLinkLabel(link, ctx, scale) {
-    if (link !== hoverLink) return;
-    const {source: a, target: b} = link;
-    if (!a || !b || a.x === undefined) return;
-    const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
-    ctx.font = font(500, 10.5, scale);
-    const text = fitText(ctx, link.edge.name, 220 / scale);
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    const w = ctx.measureText(text).width + 12 / scale, h = 18 / scale;
-    ctx.fillStyle = palette.bg; ctx.strokeStyle = palette.line; ctx.lineWidth = 1 / scale;
-    ctx.beginPath(); ctx.roundRect(x - w / 2, y - h / 2, w, h, 5 / scale); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = palette.fg; ctx.fillText(text, x, y);
+  // Opens a record's list under its own node, or under `under` when it does not stand on the chart.
+  function show(id, {under = null, trail = []} = {}) {
+    const record = store?.records.get(id);
+    if (!record) return;
+    // What was clicked in the list or the search goes away with this, and the map holds no focus, so the list takes it: Escape
+    // still closes it.
+    const inside = view === 'all' || list.contains(document.activeElement) || found.contains(document.activeElement) || document.activeElement === input;
+    open = id; lost = false; back = trail; folds = new Map(); more = false;
+    at = view === 'all' || nodes.has(id) ? id : nodes.has(under) ? under : [...record.links.keys()].find(other => nodes.has(other)) || null;
+    found.hidden = true; list.hidden = false; list.replaceChildren();
+    board.pick(at); fill();
+    if (inside) list.focus({preventScroll: true});
+    if (record.text) return;
+    const from = store;
+    record.text = undefined;
+    cbrainDetail(from, id, reads.signal).then(text => { record.text = text; }, error => { if (error?.name !== 'AbortError') record.text = null; })
+      .then(() => { if (live() && open === id && store === from) fill(); });
+  }
+  function close(focus = false) {
+    if (!open) return;
+    if (focus && at && view === 'main') part(`[data-node="${CSS.escape(at)}"]`)?.focus({preventScroll: true});
+    open = at = null; back = []; list.hidden = true; board.pick(null);
+  }
+  function go(id, options) {
+    show(id, options);
+    if (at) board.reveal(at, !options);
   }
 
-  // A small tooltip with the whole name and type, beside the pointer.
-  function showTip() {
-    if (!hover) { tip.hidden = true; return; }
-    tip.innerHTML = `<strong>${esc(hover.base.name)}</strong><span><em>${esc(cbrainTypeLabel(hover.base.type))}</em> · ${hover.base.degree} ${hover.base.degree === 1 ? 'link' : 'links'}</span>`;
-    tip.hidden = false;
-    placeTip();
+  // ---- search, over every record
+  function search() {
+    const needle = input.value.trim().toLocaleLowerCase();
+    found.hidden = !needle || !store;
+    if (found.hidden) return;
+    close();
+    const score = name => name === needle ? 0 : name.startsWith(needle) ? 1 : name.split(/\s+/).some(word => word.startsWith(needle)) ? 2 : name.includes(needle) ? 3 : 9;
+    const hits = [...store.records.values()].map(record => [score(record.name.toLocaleLowerCase()), record]).filter(([rank]) => rank < 9).sort((a, b) => a[0] - b[0] || b[1].count - a[1].count);
+    found.innerHTML = hits.slice(0, CBRAIN_FOUND).map(([, record]) => row(record, `${cbrainTypeLabel(record.type)}, ${cbrainLinks(record.count)}`)).join('')
+      + (hits.length > CBRAIN_FOUND ? `<p class="agfiles-status">${hits.length - CBRAIN_FOUND} more. Type more to narrow it down.</p>` : '') || '<p class="agfiles-status">No record matches.</p>';
+    found.scrollTop = 0;
   }
-  function placeTip() {
-    if (tip.hidden) return;
-    const w = stage.clientWidth, h = stage.clientHeight, tw = tip.offsetWidth, th = tip.offsetHeight;
-    tip.style.left = Math.max(8, Math.min(w - tw - 8, pointer.x + 14)) + 'px';
-    tip.style.top = Math.max(8, Math.min(h - th - 8, pointer.y + 16)) + 'px';
-  }
-  // Pointer in the stage's own CSS pixels (the pane is drawn with CSS zoom).
-  const onMove = event => {
-    const box = stage.getBoundingClientRect(), f = box.width / (stage.clientWidth || box.width) || 1;
-    pointer = {x: (event.clientX - box.left) / f, y: (event.clientY - box.top) / f}; placeTip();
-  };
-  stage.addEventListener('pointermove', onMove);
-  disposers.push(() => stage.removeEventListener('pointermove', onMove));
+  input.addEventListener('input', search);
+  input.addEventListener('focus', () => { if (found.hidden) search(); });
+  input.addEventListener('keydown', event => { if (event.key === 'Enter' && !found.hidden) { event.preventDefault(); found.querySelector('button')?.click(); } });
 
-  // ---- view
-  let userMoved = false;
-  const fitMap = (ms = 450) => {
-    if (!graph) return;
-    userMoved = false;
-    graph.zoomToFit(ms, 28);
-    setTimeout(() => { if (graph && graph.zoom() > 2.2) graph.zoom(2.2, 200); }, ms + 20);
-  };
-  // Pans to the selected record; zooms in a little only when the Map is far out.
-  const centreOn = (id, ms = 450) => {
-    const node = graph && store.nodes.get(id)?.map;
-    if (!node || node.x === undefined) return;
-    userMoved = true;
-    graph.centerAt(node.x, node.y, ms);
-    const z = graph.zoom();
-    if (z < 0.6) graph.zoom(Math.min(0.9, z * 1.6), ms);
-  };
+  shell.addEventListener('click', event => {
+    const button = event.target.closest('button'), data = button?.dataset;
+    if (!button) return;
+    if (data.zoom) board.zoomBy(data.zoom === 'in' ? 1.2 : 1 / 1.2);
+    else if (data.fit !== undefined) board.fit(true);
+    else if (data.tidy !== undefined) { held[view] = null; keep(); close(); if (view === 'all') { board.reset(); drawn = false; } paint({fit: true}); }
+    else if (data.view) { if (data.view !== view) { close(); turn(data.view); keep(); paint({fit: true}); } }
+    else if (data.retry !== undefined) load();
+    else if (data.fold) { folds.set(data.fold, button.getAttribute('aria-expanded') !== 'true'); fill(); }
+    else if (data.more !== undefined) { more = !more; fill(); }
+    else if (data.back !== undefined) go(back[back.length - 1], {under: at, trail: back.slice(0, -1)});
+    else if (data.record) { if (found.contains(button)) go(data.record); else go(data.record, {under: at, trail: [...back, open]}); }
+  });
+  shell.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (!found.hidden) { input.value = ''; search(); input.focus(); } else if (open) close(true); else return;
+    event.preventDefault(); event.stopPropagation();
+  });
+  // Another size of the pane: a chart nobody moved is laid out for it, and one that was moved keeps its places.
+  const observer = new ResizeObserver(() => {
+    const now = stage.clientWidth + 'x' + stage.clientHeight, first = !size;
+    if (!live() || !stage.clientWidth || now === size) return;
+    size = now;
+    if (view === 'all' && drawn) { board.fitSize(); if (open) placeList(); else board.fit(); } else paint({fit: !first && !held.main});
+  });
+  turn(view);
+  observer.observe(stage);
 
-  // A weak pull to the middle keeps small islands (pairs, little stars) from drifting to the edge of the map.
-  let gravityNodes = [];
-  const gravity = Object.assign(alpha => { for (const node of gravityNodes) { node.vx -= node.x * 0.07 * alpha; node.vy -= node.y * 0.07 * alpha; } },
-    {initialize: list => { gravityNodes = list; }});
-  function start() {
-    readPalette();
-    paintFilters();
-    graph = ForceGraph()(canvasHost);
-    root.__cbrainGraph = graph;   // mockup: lets the browser check read the drawn data
-    graph
-      .backgroundColor('rgba(0,0,0,0)')
-      .nodeId('id')
-      .nodeLabel(() => '')
-      .nodeCanvasObject(drawNode)
-      .nodePointerAreaPaint((node, color, ctx) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(node.x, node.y, radius(node) + 4, 0, 2 * Math.PI); ctx.fill(); })
-      .linkColor(link => linkHot(link) ? palette.lineHi : lit ? 'rgba(0,0,0,0)' : palette.line)
-      .linkWidth(link => linkHot(link) ? 1.3 : 0.5)
-      .linkCanvasObjectMode(() => 'after')
-      .linkCanvasObject(drawLinkLabel)
-      .linkHoverPrecision(3)
-      .linkLabel(() => '')
-      .onRenderFramePost(drawLabels)
-      .onNodeHover(node => setHover(node || null))
-      .onLinkHover(link => { hoverLink = link || null; redraw(); })
-      .onNodeClick(node => select(node.id))
-      .onBackgroundClick(() => unselect())
-      .onEngineStop(() => { if (fitPending) { fitPending = false; if (selected) centreOn(selected); else fitMap(); } })
-      .cooldownTime(3500)
-      .minZoom(0.2).maxZoom(8);
-    let lastSize = '';
-    const resize = () => {
-      const box = stage.getBoundingClientRect();
-      if (!box.width || !box.height) return;
-      const key = `${Math.round(box.width)}x${Math.round(box.height)}`;
-      if (key === lastSize) return;
-      lastSize = key;
-      graph.width(box.width).height(box.height);
-      clearTimeout(refit);
-      refit = setTimeout(() => { if (!graph) return; if (selected) centreOn(selected, 200); else if (!userMoved) fitMap(200); }, 120);
-    };
-    let refit = 0;
-    // A Map the owner has zoomed or dragged keeps its view when the pane is resized; a selected record stays centred.
-    const moved = () => { userMoved = true; };
-    canvasHost.addEventListener('wheel', moved, {passive: true});
-    canvasHost.addEventListener('pointerdown', moved);
-    disposers.push(() => { canvasHost.removeEventListener('wheel', moved); canvasHost.removeEventListener('pointerdown', moved); });
-    const observer = new ResizeObserver(resize);
-    observer.observe(stage); resize();
-    disposers.push(() => observer.disconnect());
-    // Escape clears the selection, unless it is typed into a field (the search handles its own).
-    const onKey = event => {
-      if (event.key !== 'Escape' || !selected || !live() || event.target.closest?.('input, textarea, select, [contenteditable]')) return;
-      unselect();
-    };
-    document.addEventListener('keydown', onKey);
-    disposers.push(() => document.removeEventListener('keydown', onKey));
-    fitButton.hidden = false;
-    showMap();
+  // ---- data: the session copy if there is one, then what changed since, once a minute while the graph is on screen
+  const refresh = () => cbrainRefreshing ||= cbrainLoad(new AbortController().signal)
+    .then(next => { if (!cbrainCache || next.revision !== cbrainCache.revision) cbrainCache = next; else cbrainCache.at = next.at; return cbrainCache; })
+    .finally(() => { cbrainRefreshing = null; });
+  function use(next) {
+    if (!live() || next === store) return;
+    const first = !store;
+    // The text of the open record stays until it is read again.
+    if (open && next.records.has(open)) next.records.get(open).text = store?.records.get(open)?.text;
+    store = next; lost = first ? !!ref && !next.records.has(wanted) : lost && !next.records.has(wanted);
+    paint();
+    if (first && ref && !lost) { if (view === 'main') go(wanted); else goal = wanted; }
   }
-  // The first Map of a session grows in: the most linked records first, a batch per frame, each new record placed beside
-  // a record it links to, so the structure shows at once and fills in while the layout settles.
-  const CBRAIN_BATCH = 150;
-  let growFrame = 0;
-  const endOf = end => end?.id ?? end;
-  function showMap() {
-    cancelAnimationFrame(growFrame);
-    graph.d3Force('radial', gravity);
-    graph.d3Force('charge').strength(-26).distanceMax(260);
-    graph.d3Force('link').distance(26).strength(link => 1 / Math.min(linksOf(endOf(link.source)).length || 1, linksOf(endOf(link.target)).length || 1));
-    const data = buildMap();
-    // A record hidden by a family chip or the Unlinked toggle is no longer selected.
-    if (selected && !data.nodes.some(node => node.id === selected)) selected = null;
-    setHover(null);
-    paintCard();
-    status.classList.remove('cbrain-note');
-    status.hidden = data.nodes.length > 0; status.textContent = 'No records match these filters.';
-    // A layout already settled this session is drawn as it was.
-    if (!data.nodes.some(node => node.x === undefined)) {
-      fitPending = false;
-      graph.cooldownTicks(0).warmupTicks(0).graphData(data);
-      if (selected) centreOn(selected, 0); else fitMap(0);
-      return;
-    }
-    const order = [...data.nodes].sort((a, b) => a.base.rank - b.base.rank), shown = [], placed = new Set();
-    let next = 0;
-    const grow = () => {
-      if (!graph) return;
-      const batch = order.slice(next, next + CBRAIN_BATCH), first = next === 0;
-      next += batch.length;
-      for (const node of batch) {
-        if (node.x === undefined) {
-          const anchor = linksOf(node.id).map(({other}) => store.nodes.get(other)?.map).find(other => other && placed.has(other.id) && other.x !== undefined);
-          const angle = Math.random() * 2 * Math.PI, spread = anchor ? 14 + Math.random() * 18 : 30 + Math.sqrt(shown.length) * 9;
-          node.x = (anchor?.x || 0) + Math.cos(angle) * spread; node.y = (anchor?.y || 0) + Math.sin(angle) * spread;
-          node.vx = node.vy = 0;
-        }
-        placed.add(node.id); shown.push(node);
-      }
-      const links = data.links.filter(link => placed.has(endOf(link.source)) && placed.has(endOf(link.target)));
-      graph.cooldownTicks(Infinity).warmupTicks(first ? 40 : 6).graphData({nodes: shown.slice(), links});
-      root.dataset.drawn = String(shown.length);
-      // While a record is selected the view stays on it instead of following the growth.
-      if (first) {
-        root.dataset.firstDrawMs = String(Math.round(performance.now() - mountedAt));
-        // The rest grows outward from the hubs: start a little wider than the hubs alone need.
-        if (!selected) { graph.zoomToFit(0, 28); graph.zoom(graph.zoom() * 0.6, 0); }
-      }
-      if (next < order.length) { if (!first && !selected) graph.zoomToFit(220, 28); growFrame = requestAnimationFrame(grow); }
-      else { fitPending = true; if (!selected) graph.zoomToFit(260, 28); root.dataset.fullDrawMs = String(Math.round(performance.now() - mountedAt)); }
-    };
-    grow();
-  }
-  // Selects a record on the Map. One hidden by the filters (picked in search or in the card) is shown first.
-  function select(id) {
-    const node = store?.nodes.get(id);
-    if (!node || !graph) return;
-    if (id !== selected) { cardMore = false; openGroups = new Set(); }
-    selected = id;
-    status.hidden = true;
-    const reveal = !familyShown(node) || (prefs.unlinked && !linksOf(id).length);
-    if (reveal) {
-      prefs.hidden = prefs.hidden.filter(key => key !== node.family);
-      if (!linksOf(id).length) prefs.unlinked = false;
-      save(); paintFilters(); showMap();
-    }
-    else { setHover(null); paintCard(); }
-    centreOn(id);
-    loadText(id);
-  }
-  function unselect() {
-    if (!selected) return;
-    selected = null; relight(); paintCard(); redraw();
-  }
-
-  // ---- controls
-  function paintFilters() {
-    if (!store) return;
-    const counts = Object.fromEntries(CBRAIN_FAMILIES.map(([key]) => [key, 0]));
-    let unlinked = 0;
-    for (const node of store.nodes.values()) {
-      const linked = linksOf(node.id).length > 0;
-      if (!linked) unlinked++;
-      if (!prefs.unlinked || linked) counts[node.family]++;
-    }
-    $q('.cbrain-filters').innerHTML = CBRAIN_FAMILIES.filter(([key]) => counts[key]).map(([key, label]) =>
-      `<button type="button" class="cbrain-chip" data-family="${key}" aria-pressed="${!prefs.hidden.includes(key)}" title="${prefs.hidden.includes(key) ? 'Show' : 'Hide'} ${esc(label.toLowerCase())}"><i style="--dot:var(--cb-${key})"></i>${label}<span>${counts[key]}</span></button>`).join('')
-      + `<button type="button" class="cbrain-chip cbrain-unlinked" aria-pressed="${!prefs.unlinked}" title="${prefs.unlinked ? 'Show' : 'Hide'} records with no links">Unlinked<span>${unlinked}</span></button>`;
-  }
-  $q('.cbrain-filters').onclick = event => {
-    const chip = event.target.closest('.cbrain-chip');
-    if (!chip || !graph) return;
-    if (chip.classList.contains('cbrain-unlinked')) prefs.unlinked = !prefs.unlinked;
-    else prefs.hidden = prefs.hidden.includes(chip.dataset.family) ? prefs.hidden.filter(key => key !== chip.dataset.family) : [...prefs.hidden, chip.dataset.family];
-    save(); paintFilters(); showMap();
-  };
-  fitButton.onclick = () => fitMap();
-
-  // ---- search
-  let matches = [], active = 0;
-  const findMatches = query => {
-    const q = query.trim().toLocaleLowerCase();
-    if (!q || !store) return [];
-    const score = node => {
-      const name = node.name.toLocaleLowerCase();
-      if (name === q) return 0;
-      if (name.startsWith(q)) return 1;
-      if (name.split(/\s+/).some(word => word.startsWith(q))) return 2;
-      if (name.includes(q)) return 3;
-      return 9;
-    };
-    return [...store.nodes.values()].map(node => [score(node), node]).filter(([s]) => s < 9)
-      .sort((a, b) => a[0] - b[0] || b[1].degree - a[1].degree).slice(0, 8).map(([, node]) => node);
-  };
-  const paintResults = () => {
-    const query = search.value.trim();
-    results.hidden = !query || document.activeElement !== search;
-    results.innerHTML = matches.length ? matches.map((node, index) => `<button type="button" role="option" class="cbrain-result" data-id="${esc(node.id)}" aria-selected="${index === active}" title="${esc(node.name)}">
-      <i style="--dot:var(--cb-${node.family})"></i><span>${esc(node.name)}</span><small>${esc(cbrainTypeLabel(node.type))} · ${node.degree} ${node.degree === 1 ? 'link' : 'links'}</small></button>`).join('')
-      : `<p class="cbrain-noresult">No records match.</p>`;
-  };
-  const pick = id => { search.value = ''; matches = []; search.blur(); paintResults(); select(id); };
-  search.oninput = () => { matches = findMatches(search.value); active = 0; paintResults(); };
-  search.onfocus = () => { matches = findMatches(search.value); paintResults(); };
-  search.onkeydown = event => {
-    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && matches.length) {
-      event.preventDefault(); active = (active + (event.key === 'ArrowDown' ? 1 : matches.length - 1)) % matches.length; paintResults();
-    }
-    else if (event.key === 'Enter' && matches[active]) { event.preventDefault(); pick(matches[active].id); }
-    else if (event.key === 'Escape') { search.value = ''; matches = []; search.blur(); paintResults(); }
-  };
-  results.onmousedown = event => { const row = event.target.closest('[data-id]'); event.preventDefault(); if (row) pick(row.dataset.id); };
-  search.onblur = () => setTimeout(() => { if (live()) paintResults(); }, 100);
-
-  // ---- the card. Header and connections come from the overview at once; the text is read when the record is opened.
-  function loadText(id) {
-    const node = store.nodes.get(id);
-    if (!node || node.text !== null) return;
-    node.textFailed = false;
-    cbrainDetail(store, id, reads.signal).then(text => {
-      node.text = text ?? null; node.textFailed = text == null;
-      if (live() && selected === id) paintCard();
-    }).catch(error => {
-      if (error?.name === 'AbortError') return;
-      node.textFailed = true;
-      if (live() && selected === id) paintCard();
+  function load() {
+    say('Loading…');
+    refresh().then(use, error => {
+      if (live()) note.innerHTML = `<span role="alert">${esc(error?.plain ? error.message : 'Context could not be read.')}</span> <button type="button" data-retry>Try again</button>`;
     });
   }
-  function paintCard() {
-    const node = selected && store.nodes.get(selected);
-    card.hidden = !node;
-    root.classList.toggle('cbrain-has-card', !!node);
-    if (!node) return;
-    const groups = new Map();
-    for (const {edge, other} of linksOf(node.id)) {
-      if (other === node.id) continue;
-      if (!groups.has(edge.kind)) groups.set(edge.kind, []);
-      if (!groups.get(edge.kind).includes(other)) groups.get(edge.kind).push(other);
-    }
-    const sorted = [...groups].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-    const links = new Set(linksOf(node.id).map(({other}) => other).filter(id => id !== node.id)).size, excerpt = cbrainExcerpt(node.text || '');
-    card.classList.toggle('collapsed', !prefs.card);
-    card.innerHTML = `<header class="cbrain-card-head">
-        <i class="cbrain-dot" style="--dot:var(--cb-${node.family})"></i><h3 title="${esc(node.name)}">${esc(node.name)}</h3>
-        <span class="cbrain-pill">${esc(cbrainTypeLabel(node.type))}</span>
-        <span class="cbrain-count">${links} ${links === 1 ? 'link' : 'links'}</span>
-        <button type="button" class="cbrain-icon cbrain-card-toggle" aria-expanded="${prefs.card}" aria-label="${prefs.card ? 'Collapse details' : 'Expand details'}" title="${prefs.card ? 'Collapse' : 'Expand'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
-      </header>
-      <div class="cbrain-card-body">
-        ${node.text === null ? `<p class="cbrain-text muted cbrain-text-wait">${node.textFailed ? 'Description couldn’t be read.' : 'Reading description…'}</p>`
-          : node.text ? `<p class="cbrain-text${cardMore ? ' open' : ''}">${esc(cardMore ? node.text : excerpt.text)}${excerpt.cut ? ` <button type="button" class="cbrain-more-text">${cardMore ? 'Less' : 'More'}</button>` : ''}</p>`
-          : '<p class="cbrain-text muted">No description yet.</p>'}
-        ${sorted.length ? `<div class="cbrain-groups">${sorted.map(([label, ids]) => {
-          const open = openGroups.has(label), list = open ? ids : ids.slice(0, 5);
-          return `<div class="cbrain-group"><span class="cbrain-rel" title="${esc(label)}">${esc(cbrainShort(label, 22))}</span><div class="cbrain-links">
-            ${list.map(id => { const other = store.nodes.get(id); return `<button type="button" class="cbrain-link" data-id="${esc(id)}" title="${esc(other.name)}"><i style="--dot:var(--cb-${other.family})"></i><span>${esc(other.label)}</span></button>`; }).join('')}
-            ${ids.length > 5 ? `<button type="button" class="cbrain-link cbrain-link-more" data-group="${esc(label)}">${open ? 'Fewer' : `+${ids.length - 5}`}</button>` : ''}</div></div>`;
-        }).join('')}</div>` : ''}
-      </div>`;
-    card.querySelector('.cbrain-card-toggle').onclick = () => { prefs.card = !prefs.card; save(); paintCard(); };
-    card.querySelector('.cbrain-more-text')?.addEventListener('click', () => { cardMore = !cardMore; paintCard(); });
-    card.querySelectorAll('.cbrain-link[data-id]').forEach(button => button.onclick = () => select(button.dataset.id));
-    card.querySelectorAll('[data-group]').forEach(button => button.onclick = () => {
-      const label = button.dataset.group; if (openGroups.has(label)) openGroups.delete(label); else openGroups.add(label); paintCard();
-    });
-  }
-
-  // ---- data: the session copy if there is one, otherwise read now
-  const begin = loaded => {
-    if (!live()) return;
-    store = loaded;
-    root.dataset.reads = String(store.reads || 0);
-    status.hidden = true;
-    start();
-    if (!ref) return;
-    if (store.nodes.has(wanted)) select(wanted);
-    else { status.textContent = 'That record is not in the Context graph.'; status.classList.add('cbrain-note'); status.hidden = false; }
-  };
-  const refresh = () => {
-    if (cbrainRefreshing) return cbrainRefreshing;
-    cbrainRefreshing = cbrainLoad(new AbortController().signal)
-      // Context unchanged: keep the copy (and its settled layout), only mark it fresh.
-      .then(next => { if (!cbrainCache || next.revision !== cbrainCache.revision) cbrainCache = next; else cbrainCache.at = next.at; return cbrainCache; })
-      .finally(() => { cbrainRefreshing = null; });
-    return cbrainRefreshing;
-  };
   // A copy without the record asked for may be older than the record, so the graph is read again before saying so.
-  if (cbrainCache && (!wanted || cbrainCache.nodes.has(wanted))) {
-    begin(cbrainCache);
-    if (Date.now() - cbrainCache.at > CBRAIN_REFRESH_MS) refresh().catch(() => {});
-  } else {
-    (cbrainRefreshing || refresh())
-      .catch(error => { if (cbrainCache) return cbrainCache; throw error; })
-      .then(loaded => {
-        root.dataset.loadMs = String(Math.round(performance.now() - mountedAt));
-        begin(loaded);
-      })
-      .catch(error => {
-        if (!live() || error?.name === 'AbortError') return;
-        status.hidden = false;
-        status.textContent = error?.plain ? error.message : 'Couldn’t load context. Try again later.';
-      });
-  }
-  return () => {
-    dead = true;
-    cancelAnimationFrame(growFrame);
-    reads.abort();
-    for (const dispose of disposers) dispose();
-    if (graph) { graph.pauseAnimation(); graph._destructor?.(); }
-    graph = null;
-    host.replaceChildren();
-  };
+  if (cbrainCache && (!wanted || cbrainCache.records.has(wanted))) use(cbrainCache); else load();
+  const timer = setInterval(() => { if (live() && store && !document.hidden && Date.now() - cbrainCache.at >= CBRAIN_REFRESH_MS) refresh().then(use, () => {}); }, 5000);
+  return () => { dead = true; clearInterval(timer); reads.abort(); observer.disconnect(); charts.all.dispose(); host.replaceChildren(); };
 }
+if (typeof module !== 'undefined') module.exports = {cbrainStore, cbrainChart, cbrainExcerpt, cbrainKind};

@@ -433,6 +433,11 @@ controls. Checks: `node tests/test_learning.js`, `node tests/test_learning_histo
 and the real Chromium acceptance with every response intercepted:
 `PLAYWRIGHT_MODULE=<node_modules/playwright> node tests/test_learning_history_browser.js`.
 
+`js/context-brain.js` is the read-only Context graph in Ordubashy's pane. "Everything" is a map of every record and link, drawn by
+`js/context-map.js` with the vendored force-graph; "Main" is a chart of the 20 most linked records on the Explorer's board
+(`js/explorer-chart.js`). A click drops down what is known about a record: its text and the records linked to it. Both come from one
+`context_overview` read, made again once a minute while the graph is on screen; the view and moved records are kept in the browser.
+
 The published Context graph and People pages read canonical objects through
 `context_home`, `context_find`, `context_object` and `context_expand`
 (`js/context-published.js`). Only stored relationship records create graph edges, and a
