@@ -63,10 +63,10 @@ async function paneWithLateTab(page) {
 
 paneTest('one click on an icon ends in the open card or list when the pane gets another tab while the page still loads', async () => {
   const {page, errors, close} = await open(rig => {
-    rig.add(rig.make.approval('s1')); rig.add(rig.make.approval('s2')); rig.add(rig.make.questionnaire('q1')); rig.add(rig.make.questionnaire('q2'));
+    rig.add(rig.make.approval('s1')); rig.add(rig.make.questionnaire('q1')); rig.add(rig.make.questionnaire('q2'));
   });
   try {
-    for (const [icon, title, shown] of [['[data-signoff-key="s1"]', 'Change s1', '.sg-detail-footer [data-sg="approve"]:not([disabled])'], ['[data-signoff-group="question"]', 'Questions · 2', '.focus-queue-row']]) {
+    for (const [icon, title, shown] of [['[data-signoff-group="approval"]', 'Change s1', '.sg-detail-footer [data-sg="approve"]:not([disabled])'], ['[data-signoff-group="question"]', 'Questions · 2', '.focus-queue-row']]) {
       await page.reload();
       await paneWithLateTab(page);
       await page.click(icon);

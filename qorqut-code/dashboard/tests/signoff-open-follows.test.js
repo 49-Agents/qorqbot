@@ -3,10 +3,9 @@
 // The open Signoff follows changes: while its card is open it reads its own item again when a change arrives, says so when the Signoff
 // changed under the owner (keeping what was typed), moves on when it was decided elsewhere, and stops listening when it closes.
 const assert=require('node:assert/strict');
-const {browserTest,open,sleep}=require('./signoff-speed-harness');
+const {browserTest,open,sleep,STACK,openSignoff,waiting}=require('./signoff-speed-harness');
 
 const APPROVE='.sg-detail-footer [data-sg="approve"]:not([disabled])';
-const chip=id=>`[data-signoff-key="${id}"]`;
 const two=rig=>{rig.add(rig.make.approval('s1'));rig.add(rig.make.approval('s2'));};
 const reads=(page,id,from)=>page.evaluate(([id,from])=>rig.log.slice(from).filter(r=>r.method==='GET' && r.path==='/root/signoffs/'+id).length,[id,from]);
 const mark=page=>page.evaluate(()=>rig.log.length);
@@ -14,8 +13,7 @@ const mark=page=>page.evaluate(()=>rig.log.length);
 browserTest('a change event for the open Signoff makes it read itself again, once however many events arrive',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await sleep(500);
     const from=await mark(page);
@@ -31,8 +29,7 @@ browserTest('a change event for the open Signoff makes it read itself again, onc
 browserTest('a changed revision shows the sentence above the buttons and keeps the typed rejection message',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.fill('.sg-decision-feedback','Not like this');
     await page.evaluate(()=>{rig.signoffs.s1={...rig.signoffs.s1,status_revision:2,attention:{blocking:false,urgent:false,reason:'Changed reason'}};storeNotify('signoffs',null);});
@@ -54,8 +51,7 @@ browserTest('a changed revision shows the sentence above the buttons and keeps t
 browserTest('a revision that did not change shows no sentence',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     const from=await mark(page);
     await page.evaluate(()=>storeNotify('signoffs',null));
@@ -69,13 +65,12 @@ browserTest('a revision that did not change shows no sentence',async()=>{
 browserTest('a Signoff decided elsewhere closes its card and the queue opens the next one',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.evaluate(()=>{rig.signoffs.s1={...rig.signoffs.s1,state:'rejected',status_revision:2,actionable:false};storeNotify('signoffs',null);});
     await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Change s2');
     await page.waitForSelector(APPROVE);
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
@@ -83,7 +78,7 @@ browserTest('a Signoff decided elsewhere closes its card and the queue opens the
 browserTest('a card opened without the queue shows the new state of a Signoff decided elsewhere',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
+    await page.waitForSelector(STACK);
     await page.evaluate(()=>sgFocusOpen('Signoffs',{workspace:()=> 'scope:global',global:true,execution:true,item:()=>({id:'s1',projectId:null})}));
     await page.waitForSelector(APPROVE);
     await page.evaluate(()=>{rig.signoffs.s1={...rig.signoffs.s1,state:'rejected',status_revision:2,actionable:false,decision:{kind:'reject',by:'o1',at:new Date().toISOString(),feedback:'No'}};storeNotify('signoffs',null);});
@@ -97,8 +92,7 @@ browserTest('a card opened without the queue shows the new state of a Signoff de
 browserTest('after the card closes, change events cause no read of its Signoff',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     // While it is open the card does follow.

@@ -3,16 +3,15 @@
 // A decision does not wait for the server: its chip (or list row) leaves and the next Signoff opens at once, and the write carries on
 // from module-level state. A refusal brings the chip back marked "Not saved" with a note saying why.
 const assert=require('node:assert/strict');
-const {browserTest,open,sleep}=require('./signoff-speed-harness');
+const {browserTest,open,sleep,STACK,openSignoff,waiting,waitingIs}=require('./signoff-speed-harness');
 
 const APPROVE='.sg-detail-footer [data-sg="approve"]:not([disabled])';
-const chip=id=>`[data-signoff-key="${id}"]`;
 // Questions share one chip. With one question waiting it opens that question at once, not a list.
 const questions='[data-signoff-group="question"]';
 const two=rig=>{rig.add(rig.make.approval('s1'));rig.add(rig.make.approval('s2'));};
-async function openCard(page,id,ready=APPROVE,at=chip(id)) {
-  await page.waitForSelector(at);
-  await page.click(at);
+async function openCard(page,id,ready=APPROVE,at=null) {
+  if(at){await page.waitForSelector(at);await page.click(at);}
+  else await openSignoff(page,id);
   await page.waitForSelector(ready);
 }
 const toasts=page=>page.evaluate(()=>[...document.querySelectorAll('#toasts .toast')].map(t=>t.querySelector('.reply-name')?.textContent));
@@ -25,16 +24,16 @@ browserTest('the chip is gone and the next Signoff is open before the decision r
     await openCard(page,'s1');
     await hold(page,/s1\/approve$/);
     await page.click(APPROVE);
-    await page.waitForFunction(()=>!document.querySelector('[data-signoff-key="s1"]'));
+    await waitingIs(page,1);
     await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Change s2');
     await page.waitForSelector(APPROVE);
     const held=await posts(page,/s1\/approve$/);
     assert.equal(held.length,1);assert.equal(held[0].status,undefined,'the write is still open');
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'pending');
-    assert.equal(await page.locator(chip('s2')).getAttribute('aria-current'),'true');
+    assert.equal(await page.locator(STACK).getAttribute('aria-current'),'true');
     await page.evaluate(()=>gate.release());await sleep(400);
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'approved');
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.deepEqual(await toasts(page),[]);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
@@ -46,14 +45,14 @@ browserTest('a list read that lands before the write commits does not bring the 
     await openCard(page,'s1');
     await hold(page,/s1\/approve$/);
     await page.click(APPROVE);
-    await page.waitForFunction(()=>!document.querySelector('[data-signoff-key="s1"]'));
+    await waitingIs(page,1);
     const from=await page.evaluate(()=>rig.log.length);
     await page.evaluate(()=>storeNotify('signoffs',null));
     await sleep(700);
     assert.ok(await page.evaluate(from=>rig.log.slice(from).some(r=>/^\/root\/signoffs\?/.test(r.path)),from),'the list was read while the write was open');
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     await page.evaluate(()=>gate.release());await sleep(300);
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
@@ -71,7 +70,7 @@ browserTest('a decision made elsewhere first stays resolved and says so',async()
     await sleep(150);
     assert.deepEqual(await toasts(page),[],'no pop-up: the chip carries Not saved');
     await sleep(300);
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.equal(await page.locator('[data-not-saved="true"]').count(),0);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
@@ -88,7 +87,7 @@ browserTest('a busy answer is checked and sent again with the same key, and stay
     const sent=await posts(page,/s1\/approve$/);
     assert.equal(sent[0].body.idempotency_key,sent[1].body.idempotency_key);
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'approved');
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.deepEqual(await toasts(page),[]);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
@@ -103,7 +102,7 @@ browserTest('a lost connection is checked the same way',async()=>{
     await page.waitForFunction(()=>rig.log.filter(r=>r.method==='POST' && /s1\/approve$/.test(r.path)).length===2);
     await sleep(400);
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'approved');
-    assert.equal(await page.locator(chip('s1')).count(),0);
+    assert.equal(await waiting(page),1);
     assert.deepEqual(await toasts(page),[]);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
@@ -115,20 +114,21 @@ browserTest('a changed Signoff brings its chip back marked Not saved, with a not
     await openCard(page,'s1');
     await page.evaluate(()=>rig.fail('POST',/s1\/approve$/,409,'stale_revision','The revision changed.',{},1));
     await page.click(APPROVE);
-    await page.waitForSelector(`${chip('s1')}[data-not-saved="true"]`);
-    assert.match(await page.locator(`${chip('s1')} .focus-signoff-notsaved`).textContent(),/^Not saved$/);
+    await page.waitForSelector(`${STACK}[data-not-saved="true"]`);
+    assert.match(await page.locator(`${STACK} .focus-signoff-notsaved`).textContent(),/^Not saved$/);
     const reason=await page.evaluate(()=>FAILURE_CHANGED);
     await sleep(150);
     assert.deepEqual(await toasts(page),[],'no pop-up: the chip carries Not saved');
     // The chip shows the card with its error box and Retry.
-    await page.click(chip('s1'));
+    assert.equal(await waiting(page),2);
+    await openSignoff(page,'s1');
     await page.waitForSelector('.sg-detail-footer');
     await page.waitForSelector('.sg-detailnotice .sg-error');
     assert.equal((await page.locator('.sg-detailnotice .sg-error span').textContent()).trim(),reason);
     await page.click('.sg-detailnotice [data-sg="detail"]');
     await page.waitForSelector(APPROVE);
     await page.click(APPROVE);
-    await page.waitForFunction(()=>!document.querySelector('[data-signoff-key="s1"]'));
+    await waitingIs(page,1);
     await sleep(400);
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'approved');
     assert.equal(await page.locator('[data-not-saved="true"]').count(),0);
@@ -142,7 +142,7 @@ browserTest('an auth refusal brings the chip back with the card\'s own error tex
     await openCard(page,'s1');
     await page.evaluate(()=>rig.fail('POST',/s1\/reject$/,401,'unauthenticated','Sign in again.',{},1));
     await page.click('.sg-detail-footer [data-sg="reject"]');
-    await page.waitForSelector(`${chip('s1')}[data-not-saved="true"]`);
+    await page.waitForSelector(`${STACK}[data-not-saved="true"]`);
     await sleep(150);
     assert.deepEqual(await toasts(page),[],'no pop-up: the chip carries Not saved');
     assert.deepEqual(errors,[]);
@@ -224,11 +224,11 @@ browserTest('amend-and-approve still waits for the server',async()=>{
     await page.click('.sg-detail-footer [data-sg="amend-approve"]');
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='POST' && /a1-r2\/approve$/.test(r.path)));
     await sleep(300);
-    assert.equal(await page.locator(chip('a1-r2')).count(),1,'the edited Signoff still waits');
+    assert.equal(await waiting(page),2,'the edited Signoff still waits');
     assert.equal(await page.locator(APPROVE).count(),0);
     assert.notEqual(await page.locator('.agfocus-surface-title').textContent(),'Change s2');
     await page.evaluate(()=>gate.release());
-    await page.waitForFunction(()=>!document.querySelector('[data-signoff-key="a1-r2"]'));
+    await waitingIs(page,1);
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
@@ -236,13 +236,13 @@ browserTest('amend-and-approve still waits for the server',async()=>{
 browserTest('a card opened without the queue (no onResolved) keeps waiting for the server',async()=>{
   const {page,errors,close}=await open(two);
   try {
-    await page.waitForSelector(chip('s1'));
+    await page.waitForSelector(STACK);
     await page.evaluate(()=>sgFocusOpen('Signoffs',{workspace:()=> 'scope:global',global:true,execution:true,item:()=>({id:'s1',projectId:null})}));
     await page.waitForSelector(APPROVE);
     await hold(page,/s1\/approve$/);
     await page.click(APPROVE);
     await sleep(300);
-    assert.equal(await page.locator(chip('s1')).count(),1);
+    assert.equal(await waiting(page),2);
     assert.equal(await page.locator('.sg-detail-footer [data-sg="approve"]').isDisabled(),true);
     await page.evaluate(()=>gate.release());await sleep(300);
     assert.equal(await page.evaluate(()=>rig.signoffs.s1.state),'approved');
@@ -290,8 +290,8 @@ browserTest('a draft review closes at once and comes back with its text when the
     await page.waitForSelector('.sg-detail-footer [data-sg="respond"]:not([disabled])');
     await page.click('.sg-detail-footer [data-sg="respond"]');
     await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Change s2');
-    await page.waitForSelector(`${chip('d1')}[data-not-saved="true"]`);
-    await page.click(chip('d1'));
+    await page.waitForSelector(`${STACK}[data-not-saved="true"]`);
+    await openSignoff(page,'d1');
     await page.waitForSelector('.sg-draft-editor');
     assert.equal(await page.inputValue('.sg-draft-editor[data-sg-draft-field="body"]'),'My edit');
     assert.deepEqual(errors,[]);

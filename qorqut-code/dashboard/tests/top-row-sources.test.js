@@ -57,16 +57,19 @@ function rig() {
     reminderChip: key => ({dataset:{reminderKey:key}, closest(selector){ return selector.includes('[data-reminder-key]') ? this : null; }}),
     changeSignoffs: () => handlers.change.filter(h => h.kinds.includes('signoffs')).forEach(h => h.fn()),
     tabBack: () => handlers.back.forEach(fn => fn()),
-    chip: key => ({dataset:{signoffKey:key}, closest(selector){ return selector.split(',').some(part => part.trim() === '[data-signoff-key]') ? this : null; }}),
+    chip: kind => ({dataset:{signoffGroup:kind}, closest(selector){ return selector.split(',').some(part => part.trim() === '[data-signoff-group]') ? this : null; }}),
     button: attribute => ({dataset:{}, closest(selector){ return selector.split(',').some(part => part.trim() === attribute) ? this : null; }})};
 }
 const counts = r => NAMES.map(name => r.reads[name]);
+
+// The plain approvals share one chip: how many it counts.
+const stacked = host => Number(host.innerHTML.match(/data-signoff-group="approval"[\s\S]*?focus-group-count">(\d+)</)?.[1] || 0);
 
 // ---------------------------------------------------------------- behaviour that must not change
 test('Signoff chips are painted from a completed Signoff read', async () => {
   const r = rig(), host = r.host();
   r.context.queue.mountSignoffs(host); await flush();
-  assert.match(host.innerHTML, /data-signoff-key="s1"/);
+  assert.equal(stacked(host), 1);
   assert.equal(host.hidden, false);
 });
 
@@ -130,11 +133,11 @@ test('a new Signoff is read and painted while the calendar read is still open', 
   const r = rig(), host = r.host();
   r.holds.add('calendar');
   r.context.queue.mountSignoffs(host); await flush();
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s2"/);
+  assert.equal(stacked(host), 1);
   r.data.signoffs.push(second);
   r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/, 'painted before the calendar is released');
+  assert.equal(stacked(host), 2, 'painted before the calendar is released');
   assert.equal(r.reads.calendar, 1);
   r.holds.clear(); r.release('calendar'); await flush();
   assert.equal(r.reads.calendar, 1);
@@ -147,7 +150,7 @@ test('a new Signoff is read and painted while the reminders read is still open',
   r.data.signoffs.push(second);
   r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/);
+  assert.equal(stacked(host), 2);
   assert.equal(r.reads.reminders, 1);
 });
 
@@ -180,18 +183,17 @@ test('a decision in the row leaves its chip at once and reads nothing itself; th
   const handle = {isCurrent:() => true, close:async () => {}, onDispose(){}};
   r.holds.add('calendar');
   r.context.queue.mountSignoffs(host, undefined, (item, h) => { hooks = h; return handle; }); await flush();
-  assert.match(host.innerHTML, /data-signoff-key="s1"/);
-  r.listeners.click({target:r.chip('s1'), currentTarget:host}); await flush();
+  assert.equal(stacked(host), 2);
+  assert.equal(r.context.queue.openSignoff('s1'), true); await flush();
   assert.ok(hooks, 'the Signoff opened');
   r.data.signoffs.splice(0, 1);                       // the server has decided it
   hooks.onResolved();
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s1"/, 'gone before any read ends');
+  assert.equal(stacked(host), 1, 'gone before any read ends');
   await flush();
   assert.equal(r.reads.signoffs, 1, 'the decision itself reads nothing: the change event it announces does');
   r.changeSignoffs(); await flush();
   assert.equal(r.reads.signoffs, 2);
-  assert.match(host.innerHTML, /data-signoff-key="s2"/);
-  assert.doesNotMatch(host.innerHTML, /data-signoff-key="s1"/);
+  assert.equal(stacked(host), 1);
   assert.equal(r.reads.calendar, 1, 'the calendar is still the first read');
 });
 

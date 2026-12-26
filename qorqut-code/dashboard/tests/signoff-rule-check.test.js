@@ -55,11 +55,12 @@ browserTest('the card shows the notice, the rule as filed, whom it applies to an
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    const chipEl = page.locator('[data-signoff-key="rule"]');
+    const chipEl = page.locator('[data-signoff-group="rule"]');
     await chipEl.waitFor();
     assert.equal(await chipEl.locator('.attention-signoff').getAttribute('data-signoff-kind'), 'rule');
-    assert.equal(await chipEl.getAttribute('aria-label'), 'Review Approve proposed learning');
+    assert.equal(await chipEl.getAttribute('aria-label'), 'Rules · 3');
     await chipEl.click();
+    await page.click('.focus-queue-row[data-queue-id="rule"]');
     await page.waitForSelector('.sg-row[data-id="rule"] .sg-detail-footer [data-sg="approve"]:not([disabled])');
     const card = await page.evaluate(() => {
       const row = document.querySelector('.sg-row[data-id="rule"]'), section = row.querySelector('.sg-rule-check');
