@@ -603,8 +603,8 @@ class ProjectScopeTests(ReminderFixture):
     def test_a_session_schedule_cannot_be_created_or_moved_into_a_project(self):
         result = self.in_project('schedules_session_set', {'title': 'Flow', 'brief': 'x',
                                                            'when': {'kind': 'cron', 'cron': '0 9 * * 1', 'timezone': 'UTC'}})
-        # The tool is unchanged: it raises its card as before and the project plays no part in it.
-        self.assertIn(result.status, ('error', 'signoff_required'))
+        # The tool takes effect at once, and the project plays no part in it.
+        self.assertEqual(result.status, 'ok')
         with self.runtime.database.read() as uow:
             self.assertEqual(uow.connection.execute("SELECT COUNT(*) FROM schedules WHERE scope='project' AND action_kind<>'message'").fetchone()[0], 0)
 

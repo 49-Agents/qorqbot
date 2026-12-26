@@ -49,7 +49,7 @@ class SessionPackageTest(unittest.TestCase):
 
     def test_ordubashy_package_contains_the_management_skill(self):
         ordubashy = role("ordubashy")
-        self.assertEqual(ordubashy["version"], "1.140.0")
+        self.assertEqual(ordubashy["version"], "1.141.0")
         self.assertEqual(role("learning-applier")["version"], "1.51.0")
         self.assertEqual(ordubashy["default_tool_policy"]["preference_set"], "signoff")
         self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
@@ -60,7 +60,7 @@ class SessionPackageTest(unittest.TestCase):
             self.assertTrue(any(skill_gate_covers(pattern, operation) for pattern in gated), operation)
         self.assertFalse(any(skill_gate_covers(pattern, "session_report") for pattern in gated))
         for part in ("a Task, your own text or a saved workflow", "Keep linked Tasks with you",
-                     "Gather the evidence", "Write the brief", "with no Signoff", "owner's Signoff",
+                     "Gather the evidence", "Write the brief", "with no Signoff", "needs no Signoff",
                      "do not make a card for the", "`crashed`", "to-read Signoff", "no automatic restart",
                      "browser tab", "close those Tasks", "browser-helper", "single quick page reads"):
             self.assertIn(part, text)

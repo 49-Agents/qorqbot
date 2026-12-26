@@ -81,16 +81,15 @@ WORKFLOW_RUN_READS = _names("workflow_run_get")
 WORKFLOW_RUN_FINISH = _names("workflow_run_finish")
 WORKFLOW_RUN_STEPS = _names("workflow_step_done workflow_run_supply")
 WORKFLOW_RUN_DECISIONS = _names("workflow_step_confirm workflow_step_skip")
-SCHEDULES_SIGNOFF = _names("schedules_session_set schedules_script_set")
+SCHEDULES_SIGNOFF = _names("schedules_script_set")
 _SCHEDULES_RECIPIENT = _names("schedules_message_snooze schedules_message_dismiss")
 SCHEDULES_DIRECT = _SCHEDULES_RECIPIENT | _names("""
-    schedules_message_set schedules_pause schedules_remove schedules_run_now schedules_tasks_set schedules_list
+    schedules_session_set schedules_message_set schedules_pause schedules_remove schedules_run_now schedules_tasks_set schedules_list
     schedules_get schedules_history schedules_script_stop schedules_script_costs schedules_preview""")
 SCHEDULES_OPERATIONS = SCHEDULES_SIGNOFF | SCHEDULES_DIRECT
 SESSION_MANAGER_OPERATIONS = _names("""
     sessions_start sessions_wait sessions_send sessions_stop sessions_list sessions_get sessions_model_set
     sessions_type_save sessions_types_list""")
-SESSION_SIGNOFF_OPERATIONS = _names("sessions_type_save")
 SESSION_MESSAGE_OPERATIONS = _names("agents_message_send agents_messages_list agents_message_recipients")
 # What the coordinator's owner parity does not reach: the Learning Applier's pipeline, the learnings (the owner's wishes
 # reach the coordinator as preferences), the channel to itself, and what belongs to the owner's own sessions and dashboard.
@@ -121,7 +120,7 @@ def _if_known(read):
 def _sessions(name, defaults, overrides, registry, *, role_id, scope, resolve):
     if name in SESSION_MANAGER_OPERATIONS:
         return _unless_denied(name, defaults, overrides, role_id == ORDUBASHY_ROLE, "sessions_manager_only",
-                              "sessions_manager", "signoff" if name in SESSION_SIGNOFF_OPERATIONS else "allow")
+                              "sessions_manager")
     if name in ("session_report", "public_act_check"):
         return PolicyDecision("allow" if role_id == SESSION_ROLE else "deny", "sessions_report_role")
     if role_id != SESSION_ROLE:

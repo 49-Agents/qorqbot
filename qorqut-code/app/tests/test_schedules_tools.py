@@ -29,6 +29,8 @@ class HostPolicyBridge:
         self.roles = {}
         self.overrides = {}
         self.contexts = contexts
+        # Ordubashy saves a session schedule with no card; a test of a card made before that adds its name here.
+        self.held = set()
 
     def add(self, ctx, role, overrides=None):
         self.roles[ctx.principal_id] = role
@@ -43,7 +45,8 @@ class HostPolicyBridge:
         decision = resolve_operation_policy(
             descriptor.name, {}, overrides, self.runtime.registry, role_id=role, scope="global",
         )
-        return PolicyDecision(decision.mode, decision.provenance, {
+        held = decision.mode == "allow" and descriptor.name in self.held
+        return PolicyDecision("signoff" if held else decision.mode, decision.provenance, {
             **descriptor.global_capability_evidence(ctx.global_capabilities),
             "role": role,
         })
@@ -69,6 +72,7 @@ class SchedulesToolsTests(RunCase):
         self.policy_bridge.add(self.other, "session")
         self.policy_bridge.add(self.applier, "learning-applier")
         self.runtime.application.policy = self.policy_bridge
+        self.policy_bridge.held.add("schedules_session_set")
 
     def _signoffs(self, category=None):
         with self.runtime.database.read() as uow:
@@ -464,15 +468,28 @@ class SchedulesToolsTests(RunCase):
         hist = self.ok("schedules_history", {"schedule_id": sched["id"]}, ctx=self.lead_ctx)["firings"]
         self.assertEqual([(f["id"], f["session"]["id"], f["session"]["state"]) for f in hist], [(firing_id, run_id, "running")])
 
-    def test_profile_override_allow_keeps_card_and_deny_refuses(self):
-        self.policy_bridge.add(self.lead_ctx, "ordubashy", overrides={"schedules_session_set": "allow"})
-        staged = self.call("schedules_session_set", {
-            "title": "Plain",
-            "workflow": PLAIN_REF,
-            "when": {"kind": "cron", "cron": "0 3 * * *"},
-        }, ctx=self.lead_ctx)
-        self.assertEqual(staged.status, "signoff_required")
+    def test_ordubashy_creates_and_edits_a_session_schedule_without_a_card(self):
+        self.policy_bridge.held.clear()
+        args = {"title": "Plain", "brief": "Write the report.", "when": {"kind": "cron", "cron": "0 3 * * *"}}
+        made = self.ok("schedules_session_set", args, ctx=self.lead_ctx)["schedule"]
+        self.ok("schedules_session_set", {**args, "brief": "Write it shorter.", "schedule_id": made["id"],
+                                          "expected_revision": made["revision"]}, ctx=self.lead_ctx)
+        row, = self._all_schedules()
+        self.assertEqual((row["status"], row["action_ref_json"]["brief"], row["approval_json"]),
+                         ("active", "Write it shorter.", None))
+        self.assertEqual(self._signoffs(), [])
+        # Saving it is no yes to anything public: that names an approval of its own.
+        self.refused("schedules_session_set", {**args, "public_act": {"what": "Publish the report."}}, ctx=self.lead_ctx)
 
+    def test_a_card_made_before_schedules_went_without_one_still_applies(self):
+        staged = self.call("schedules_session_set", {"title": "Plain", "brief": "Write the report.",
+                                                     "when": {"kind": "cron", "cron": "0 3 * * *"}}, ctx=self.lead_ctx)
+        self.policy_bridge.held.clear()
+        _, applied = self._approve(staged.signoff["id"])
+        self.assertEqual(applied["state"], "applied")
+        self.assertEqual(self._all_schedules()[0]["approval_json"]["signoff_id"], staged.signoff["id"])
+
+    def test_profile_override_deny_refuses(self):
         self.policy_bridge.add(self.lead_ctx, "ordubashy", overrides={"schedules_session_set": "deny"})
         self.refused("schedules_session_set", {
             "title": "Plain",

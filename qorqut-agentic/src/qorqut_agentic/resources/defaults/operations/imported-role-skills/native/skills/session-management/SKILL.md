@@ -94,9 +94,9 @@ operation schema for fields and keep the same idempotency key on an uncertain
 retry.
 
 An immediate start runs right away with no Signoff; do not make a card for the
-brief. A recurring session still needs the owner's card when its schedule is
-created or changed (`schedules_session_set`, see the recurring-work skill); its
-later runs do not need a new card for each run.
+brief. Creating or changing anything about sessions needs no Signoff: a start, a
+recurring session (`schedules_session_set`, see the recurring-work skill), an
+agent type, a model.
 
 ## Follow and direct
 
@@ -120,7 +120,7 @@ stop; its folder and transcript stay. You may use `sessions_model_set` to change
 effort.
 
 Use `sessions_types_list` to see saved types. `sessions_type_save` saves a setup
-as a type after the owner's Signoff; it does not start a session.
+as a type at once; it does not start a session.
 
 Read each report in full. Resolve questions and blockers within your authority;
 take anything needing the owner to the owner yourself. Sessions cannot contact
