@@ -202,8 +202,12 @@ function agpadWorkspaceViewsSync(p) {
   if (views.join("\u0000") === p.views.join("\u0000")) return;
   const before = agpadHeadViews(p).join("\u0000");
   p.views = views;
-  // A nested Browser/Desktop/Calendar surface survives view changes that leave the Focus header as it was.
-  if (agpadFocusSurfaces(p) && p.view === "focus" && before === agpadHeadViews(p).join("\u0000")) return;
+  // Focus stays mounted: the views often change a few seconds after the page opened (workspace types, Testing mode), and mounting
+  // Focus again closed the card or list the owner had just opened from it. Only the tab row is drawn again, if it changed.
+  if (agpadFocusSurfaces(p) && p.view === "focus") {
+    if (before !== agpadHeadViews(p).join("\u0000")) agpadHeadRepaint(p);
+    return;
+  }
   agpadSetView(p, views.includes(p.view) ? p.view : views[0]);
 }
 
@@ -518,6 +522,26 @@ function agpadAnimateContent(host) {
     {duration:180, easing:'cubic-bezier(.2,.8,.2,1)'});
 }
 
+// The tab row for the shown view (with the view's empty body), and its clicks.
+function agpadHeadHtml(p) { return tHead({ view: agpadHeadActive(p, p.view), views: agpadHeadViews(p), bodyId: "agpad-body", taskTools: false }); }
+function agpadHeadWire(p, from) {
+  tWireHead(p.el, agpadHeadActive(p, from), next => {
+    const view = agpadTabView(p, next);
+    if (view !== p.view || (view === "focus" && p.surface)) agpadSetView(p, view);
+  });
+  // The selected Focus entry still closes a nested surface and returns to the Focus items.
+  const focusTab = agpadFocusSurfaces(p) ? $('.ttab[data-v="focus"]', p.el) : null;
+  if (focusTab) focusTab.onclick = () => { if (p.view !== "focus" || p.surface) agpadSetView(p, "focus"); };
+}
+// Draws the tab row again and leaves the view under it alone.
+function agpadHeadRepaint(p) {
+  const next = document.createElement("template");
+  next.innerHTML = agpadHeadHtml(p);
+  $(":scope > .thead", p.el).replaceWith($(".thead", next.content));
+  agpadHeadWire(p, p.view);
+  agfocusPaint(p);
+}
+
 function agpadSetView(p, view, leaveChecked = false) {
   if (_agpad !== p || !p.views.includes(view) || !agentPaneViewAllowed(p.workspaceRole, view)) return;
   if (agpadFocusSurfaces(p)) {
@@ -555,14 +579,8 @@ function agpadSetView(p, view, leaveChecked = false) {
   }
   agpadRememberView(p, view);
   p.bodyHtml = null;
-  p.el.innerHTML = tHead({ view: agpadHeadActive(p, view), views: agpadHeadViews(p), bodyId: "agpad-body", taskTools: false });
-  tWireHead(p.el, agpadHeadActive(p, from), next => {
-    const view = agpadTabView(p, next);
-    if (view !== p.view || (view === "focus" && p.surface)) agpadSetView(p, view);
-  });
-  // The selected Focus entry still closes a nested surface and returns to the Focus items.
-  const focusTab = agpadFocusSurfaces(p) ? $('.ttab[data-v="focus"]', p.el) : null;
-  if (focusTab) focusTab.onclick = () => { if (p.view !== "focus" || p.surface) agpadSetView(p, "focus"); };
+  p.el.innerHTML = agpadHeadHtml(p);
+  agpadHeadWire(p, from);
   // Workspace views (Focus, any discovered type) are mounted by
   // their own renderer; an undeclared view gets the honest placeholder.
   if (agpadWorkspaceView(view)) agpadWorkspaceMount(p, view);
