@@ -31,7 +31,7 @@ from qorqut_telegram.bridge import TelegramBridge
 from qorqut_telegram.config import ChatBinding, TelegramConfig
 from qorqut_telegram.extension import Telegram
 from qorqut_telegram.poller import poll_once
-from qorqut_telegram.signoffs import (BROWSER_ACTION_HELP, CARD_HELP, HELP, SignoffBridge, bridgeable, keyboard, tag)
+from qorqut_telegram.signoffs import (BROWSER_ACTION_HELP, CARD_HELP, HELP, SignoffBridge, keyboard, tag)
 
 NOW = "2026-11-01T09:00:00.000000Z"
 PAST = "2026-10-01T09:00:00.000000Z"
@@ -263,10 +263,29 @@ class PostTextTests(unittest.TestCase):
         self.assertEqual(result[:2], ("ignored", "reaction_not_supported"))
         self.assertEqual(bridge.notice, BROWSER_ACTION_HELP + " https://example.test/signoffs")
 
-    def test_a_personal_send_is_never_posted(self):
-        self.assertFalse(bridgeable({"operation_name": "whatsapp_send"}))
-        self.assertFalse(bridgeable({"operation_name": "slack_send"}))
-        self.assertTrue(bridgeable({"operation_name": "telegram_send"}))
+    def message_card(self, **fields):
+        preview = {"changes": [{"kind": "structured", "resource": {"label": "Personal WhatsApp"},
+                                "fields": [{"path": path, "after": after} for path, after in fields.items()]}]}
+        return self.bridge.compose(approval_dto(preview=preview), "action", "https://example.test/signoffs")
+
+    def test_a_personal_message_shows_its_recipient_and_all_its_words(self):
+        words = "word " * 180 + "end"
+        text, buttons = self.message_card(chat_id="1555@s.whatsapp.net", chat_name="Dana Fields", text=words)
+        self.assertTrue(buttons)
+        self.assertIn("chat_name: Dana Fields", text)
+        self.assertIn(words, text)
+        text, buttons = self.message_card(chat_name="Dana Fields", text=words * 2)
+        self.assertFalse(buttons)  # not shown whole, so it is decided in the app
+        self.assertIn("- Personal WhatsApp text: word", text)
+
+    def test_a_file_card_with_a_warning_keeps_its_caption_and_leaves_out_the_picture_data(self):
+        text, buttons = self.message_card(
+            send_warning="An identical message may already have been sent.", chat_id="1555@s.whatsapp.net", chat_name="Dana Fields",
+            file_name="plan.pdf", file_kind="document", file_mime="application/pdf", file_size=120, file_sha256="a" * 64,
+            caption="The plan we discussed", thumbnail="QUJD" * 2000)
+        self.assertTrue(buttons)
+        self.assertIn("caption: The plan we discussed", text)
+        self.assertNotIn("QUJD", text)
 
 
 class Fixture(unittest.TestCase):

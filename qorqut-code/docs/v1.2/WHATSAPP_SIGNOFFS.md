@@ -141,7 +141,7 @@ make the approval and the single dispatch possible). They are kept out of everyt
 | --- | --- |
 | Titles, staging replies, errors, job summaries, logs | Generic fixed text (`Send personal WhatsApp message`); fixed error messages; the schema checks types only so validation errors cannot quote the message |
 | A proposed file | The frozen name, kind, MIME type, size, digest, caption and thumbnail live in the Signoff plan and the job arguments; the bytes wait in the component's private outbox under their digest, shared by every proposal of that file, and are removed only by the 14-day clean-up of a later proposal. A refusal never quotes the file name, the caption or the chat |
-| Telegram Signoff bridge | `whatsapp_send` approvals are skipped (the bridge would render the preview fields); the owner decides in the dashboard |
+| Telegram Signoff bridge | When the owner has connected Telegram, the card is posted to their own chat like every other card, with the recipient and the text, and they can decide there. A card that does not fit whole has no buttons |
 | Operational Git export | `signoff_notes` of a `whatsapp_send` Signoff are excluded by a table selector; the exported `signoffs` columns are metadata only (no plan, preview, title or decision text) and `jobs` is private-excluded by the existing catalog |
 | Learning sources | `whatsapp_send` Signoff responses are not learning inputs |
 | Shared Context | Never written; the program has no declared outputs |
