@@ -21,10 +21,10 @@ from qorqut.composition.catalog import builtin_registry  # noqa: E402
 from qorqut.composition.policy import (HOST_POLICY_RULES, SCHEDULES_DIRECT, SCHEDULES_OPERATIONS, SCHEDULES_SIGNOFF,
                                        resolve_operation_policy)  # noqa: E402
 
-SIGNOFF_NAMES = ("schedules_session_set", "schedules_script_set")
+SIGNOFF_NAMES = ("schedules_script_set",)
 RECIPIENT_NAMES = ("schedules_message_snooze", "schedules_message_dismiss")
 DIRECT_NAMES = (
-    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now", "schedules_tasks_set",
+    "schedules_session_set", "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now", "schedules_tasks_set",
     "schedules_list", "schedules_get", "schedules_history", *RECIPIENT_NAMES,
     "schedules_script_stop", "schedules_script_costs", "schedules_preview",
 )
@@ -43,7 +43,7 @@ def stub_registry():
             prepare=lambda *args: None, apply=lambda *args: None, **common))
     for name in WRITE_DIRECT_NAMES:
         registry.register(OperationDescriptor(
-            name, schema({}), effect_kind="records", supports_signoff=False,
+            name, schema({}), effect_kind="records", supports_signoff=name == "schedules_session_set",
             prepare=lambda *args: None, apply=lambda *args: None, **common))
     for name in READ_NAMES:
         registry.register(OperationDescriptor(
@@ -71,7 +71,7 @@ class SchedulesPolicyTests(unittest.TestCase):
         self.assertIn(policy._schedules, rules)
         self.assertGreater(rules.index(policy._schedules), rules.index(policy._watcher))
 
-    def test_ordubashy_session_and_script_set_require_signoff_even_with_allow_override(self):
+    def test_ordubashy_script_set_requires_signoff_even_with_allow_override(self):
         for name in SIGNOFF_NAMES:
             for scope in ("global", "project"):
                 decision = self.decide(name, "ordubashy", scope=scope)
@@ -92,7 +92,10 @@ class SchedulesPolicyTests(unittest.TestCase):
         for name in DIRECT_NAMES:
             for scope in ("global", "project"):
                 self.assertEqual(self.decide(name, "ordubashy", scope=scope).mode, "allow", (name, scope))
-            # Direct writes and reads do not support sign-off, so a signoff override cannot be saved.
+            if name == "schedules_session_set":  # it still applies the cards made before it went without one
+                self.assertEqual(self.decide(name, "ordubashy", overrides={name: "signoff"}).mode, "allow")
+                continue
+            # The other direct writes and reads do not support sign-off, so a signoff override cannot be saved.
             with self.assertRaises(DomainError):
                 self.decide(name, "ordubashy", overrides={name: "signoff"})
 

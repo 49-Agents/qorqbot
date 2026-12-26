@@ -16,7 +16,7 @@ from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 from qorqut.composition.catalog import builtin_registry
-from qorqut.composition.policy import SESSION_MANAGER_OPERATIONS, SESSION_SIGNOFF_OPERATIONS, resolve_operation_policy
+from qorqut.composition.policy import SESSION_MANAGER_OPERATIONS, resolve_operation_policy
 from qorqut.migration import upgrade
 
 
@@ -104,7 +104,7 @@ class SessionPolicyTests(unittest.TestCase):
         self.registry = builtin_registry()
         for name in (*SESSION_MANAGER_OPERATIONS, 'session_report'):
             self.registry.register(OperationDescriptor(
-                name, schema({}), effect_kind='records', supports_signoff=name in SESSION_SIGNOFF_OPERATIONS,
+                name, schema({}), effect_kind='records', supports_signoff=name == 'sessions_type_save',
                 scope_kinds=frozenset({'global'}), prepare=lambda *a: None, apply=lambda *a: None))
 
     def decision(self, name, role, overrides=None):
@@ -117,15 +117,12 @@ class SessionPolicyTests(unittest.TestCase):
 
     def test_manager_tools_and_report_are_role_restricted(self):
         for name in SESSION_MANAGER_OPERATIONS:
-            expected = 'signoff' if name in SESSION_SIGNOFF_OPERATIONS else 'allow'
-            self.assertEqual(self.decision(name, 'ordubashy'), expected, name)
+            self.assertEqual(self.decision(name, 'ordubashy'), 'allow', name)
             self.assertEqual(self.decision(name, 'global-worker'), 'deny', name)
             self.assertEqual(self.decision(name, 'session'), 'deny', name)
         with self.assertRaises(DomainError):
             self.decision('sessions_start', 'ordubashy', {'sessions_start': 'signoff'})
         self.assertEqual(self.decision('sessions_start', 'ordubashy', {'sessions_start': 'allow'}), 'allow')
-        for name in SESSION_SIGNOFF_OPERATIONS:
-            self.assertEqual(self.decision(name, 'ordubashy', {name: 'allow'}), 'signoff')
         self.assertEqual(self.decision('session_report', 'session'), 'allow')
         self.assertEqual(self.decision('session_report', 'ordubashy'), 'deny')
 

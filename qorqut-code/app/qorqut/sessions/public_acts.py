@@ -25,7 +25,7 @@ SCHEMA = ('''CREATE TABLE session_public_acts (
  checked_at TEXT
 )''',)
 
-# What a caller names; a scheduled run can also stand on its schedule's own card.
+# What a caller names; a run of a schedule saved with a card before schedules went without one can also stand on that card.
 KINDS = ('signoff_id', 'entry_id', 'preference')
 _STRING = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 _WHAT = {'type': 'string', 'minLength': 1, 'maxLength': 300, 'description': 'One sentence: the act, account, target and time.'}
@@ -47,8 +47,7 @@ def _field(required, note):
 
 FIELD = _field(['what', 'approval'], ' Without it the session only prepares.')
 SEND_FIELD = _field(['what', 'approval'], ' It replaces the one the session keeps; a message without it keeps that one.')
-SCHEDULE_FIELD = _field(['what'], " Leave approval out when the schedule's own card is the yes. Without the field its runs "
-                                  'only prepare.')
+SCHEDULE_FIELD = _field(['what', 'approval'], ' Saving the schedule is not the yes. Without the field its runs only prepare.')
 CHECK_DESCRIPTION = ('Call right before the last step of a public act in the owner\'s name (publish, post, submit, book, launch). '
                      'holds says whether the approval you were given still stands; then do exactly that act, with the approved text.')
 
@@ -168,9 +167,7 @@ class PublicActs:
         return {'what': public_act['what'], 'approval': approval, 'approved_text': text, 'approved_at': at}
 
     def saved_start(self, ctx, public_act, uow) -> dict:
-        """As a schedule keeps it; without an approval the schedule's own card is the yes."""
-        if not public_act.get('approval'):
-            return {'what': public_act['what']}
+        """As a schedule keeps it."""
         return {key: value for key, value in self.named(ctx, public_act, uow).items() if value is not None}
 
     def start_run(self, connection, session_id, schedule, at) -> None:

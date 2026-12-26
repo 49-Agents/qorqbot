@@ -10,7 +10,7 @@ Use the `schedules_*` family for recurring or future work, not self-reminders th
 
 ## Three schedule kinds
 
-- **Session** (`schedules_session_set`): every run is a new session. The saved start takes the arguments of `sessions_start`: `title`, then a `brief` or a saved `workflow` with its `arguments`, and optionally `type`, `toolkits`, `client` or `model`, `effort`, `task_ids` (the Tasks its runs work for; `schedules_tasks_set` changes them later without a card) and `public_act` (without it runs only prepare; approving the schedule's card is the yes); plus `when`. A workflow's package is added to the toolkits for you. Toolkits are only what you hold yourself and are fixed for every run.
+- **Session** (`schedules_session_set`): every run is a new session. The saved start takes the arguments of `sessions_start`: `title`, then a `brief` or a saved `workflow` with its `arguments`, and optionally `type`, `toolkits`, `client` or `model`, `effort`, `task_ids` (the Tasks its runs work for; `schedules_tasks_set` changes them later without a card) and `public_act` with the owner's approval (without it runs only prepare; saving the schedule is not the yes); plus `when`. A workflow's package is added to the toolkits for you. Toolkits are only what you hold yourself and are fixed for every run.
 - **Message** (`schedules_message_set`): delivers an inbox message to selected agents or yourself; sessions cannot be recipients. Only Ordubashy and the owner can set message schedules.
 - **Script** (`schedules_script_set`): runs a registered routine program (project scope for Ordubashy; global scripts require `manage_global_routines`).
 - **Shared controls and reads:** `schedules_pause` (pause or resume), `schedules_remove`, `schedules_run_now`, `schedules_list` (filter by `type`), `schedules_get`, `schedules_history` (each firing shows the session it started).
@@ -19,7 +19,8 @@ Use trigger kind `once` for a single future run.
 
 ## Cards and approvals
 
-- **Session and script** creates or edits (`schedules_session_set`, `schedules_script_set`) always create an owner approval card, which shows the agent type, the brief or workflow, its inputs, toolkits, model and when. Wait for the owner's approval before treating the schedule as active. That card is the only approval: each run then starts its session with no further card.
+- **Session** creates and edits (`schedules_session_set`) take effect at once and need no Signoff: do not ask the owner for one. Each run starts its session with no card either.
+- **Script** creates and edits (`schedules_script_set`) always create an owner approval card. Wait for the owner's approval before treating the schedule as active.
 - **Pause, resume and remove** (`schedules_pause`, `schedules_remove`) take effect at once; session and script schedules automatically send the owner a to-read card. Do not create a second card yourself.
 - **Message schedules** never create a card of any kind.
 

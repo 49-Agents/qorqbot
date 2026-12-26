@@ -260,8 +260,7 @@ def _session_effects(name, action, composed, description, when, now, owner_zone,
     if composed["missing_tools"]:
         effects.append("The workflow uses tools its sessions are not given: " + "; ".join(composed["missing_tools"]))
     if act := action.get("public_act"):
-        consent = "as you already approved" if act.get("approval") else "approving this schedule allows it"
-        effects.append(f"Each run may do in your name: {act['what']} ({consent})")
+        effects.append(f"Each run may do in your name: {act['what']} (as you already approved)")
     if tasks:
         effects.append("Tasks: " + ", ".join(tasks))
     if before is not None:
@@ -370,8 +369,7 @@ class ScheduleOperations:
             "or model, effort, task_ids (the Tasks its runs work for; left out on an edit, the links stay). Each run is a new "
             "session, started with no Signoff; a run is skipped while the schedule's previous "
             "session has not ended. Trigger kind is cron, interval or once; timezone defaults to the owner's operational timezone. "
-            "Edits name schedule_id and expected_revision. For Ordubashy, creates an owner approval card that shows the type, the "
-            "brief or workflow, its inputs, Tasks, toolkits, model and when.",
+            "Edits name schedule_id and expected_revision. It takes effect at once, with no card.",
             {**_GLOBAL, "schedule_id": _ID, "expected_revision": _REVISION, "name": _NAME, **_START, "when": _WHEN},
             ("title", "when"), supports_signoff=True, prepare=self.session_set_prepare, apply=self.session_set_apply,
             validate_targets=self.session_set_validate_targets, **at_global)

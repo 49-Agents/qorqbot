@@ -99,8 +99,8 @@ DESCRIPTIONS = {
     'sessions_get': (
         'Read one session: its state now (as in sessions_list), record, brief, folder and latest updates.'),
     'sessions_type_save': (
-        'Save an agent type (id, title, description, instructions, toolkits, client, model, effort). The owner approves '
-        'it in Signoff.'),
+        'Save an agent type (id, title, description, instructions, toolkits, client, model, effort). It '
+        'takes effect at once, with no Signoff.'),
     'sessions_types_list': 'List the agent types a session can start from, and the models with what each cannot do.',
     'session_report': (
         'Report to your manager: kind done (the work is finished; text says what was done, output is optional), '

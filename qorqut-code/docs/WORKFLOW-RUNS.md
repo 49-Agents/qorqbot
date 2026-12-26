@@ -41,7 +41,7 @@ workflows and its workflow runs, because they go through one driver (below).
 
 * **Asking for runs and keeping schedules:** the installation owner, and the configured Ordubashy in person (no delegated
   identity). The run tools are `workflow_run_request`, `workflow_runs_list` and `workflow_run_cancel`; schedule tools are
-  `schedules_session_set` (sign-off required for Ordubashy, direct for the owner), `schedules_pause`, `schedules_remove`,
+  `schedules_session_set` (direct, no sign-off), `schedules_pause`, `schedules_remove`,
   `schedules_list`, `schedules_get` and `schedules_history` (the `workflow_schedule_*` names are gone). The host's policy allows them to
   the role `ordubashy` and denies every other role, whatever a role file or an override says; each handler proves the
   identity again (`access.requester`). The owner reaches them through the dashboard's operation endpoint.
@@ -202,9 +202,8 @@ confirmation no longer does: what told the coordinator of it is settled.
 ## Schedules
 
 A schedule is a saved `sessions_start` (title, brief, type, workflow, arguments, toolkits, client, model, effort) and a trigger
-(`cron`, `interval` or `once`) with a time zone. `schedules_session_set` makes one, or replaces the one named by `schedule_id`; Ordubashy's
-call needs an owner card (its preview says agent type, brief or workflow, inputs, toolkits, model and when), and the card is the only
-approval: a run starts with no Signoff. Pause, resume and remove take effect at once and leave a to-read card. A replaced or resumed
+(`cron`, `interval` or `once`) with a time zone. `schedules_session_set` makes one, or replaces the one named by `schedule_id`. It
+takes effect at once with no Signoff, and so does each run; a `public_act` on it names the owner's approval. Pause, resume and remove take effect at once and leave a to-read card. A replaced or resumed
 schedule resets its slot cursor (`next_at` and `last_slot` set to `NULL`).
 
 On the reconcile pass (`schedules/engine.py`, handler `handlers/session.py`), each active schedule takes the latest time at or before now:
