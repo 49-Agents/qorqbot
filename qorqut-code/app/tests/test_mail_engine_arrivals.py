@@ -100,6 +100,26 @@ class MailArrivalsCase(unittest.TestCase):
         self.now[0] += seconds
 
 
+class RefusedAccounts(MailArrivalsCase):
+    def test_the_cards_are_brought_up_to_date_only_when_a_refusal_begins_or_ends(self):
+        states, kept = ["ready"], []
+        def accounts():
+            if states[0] is None:
+                raise DomainError("operation_unavailable", "The mail engine is not running")
+            return [{"account_id": "g1", "state": states[0]}]
+        mailbox, other = (SimpleNamespace(id=name, mail_accounts=lambda found=found: found)
+                          for name, found in (("google", ({"kind": "gmail"},)), ("other", ())))
+        runtime = SimpleNamespace(extension_setups=SimpleNamespace(kept=kept.append),
+                                  selection=SimpleNamespace(extensions=(mailbox, other), ready=lambda ext_id: True))
+        arrivals = Arrivals(runtime, engine=SimpleNamespace(accounts=accounts))
+        seen = []
+        for state in ("ready", "ready", "reconnect_required", "reconnect_required", None, "reconnect_required", "ready"):
+            states[0] = state
+            arrivals.look_at_accounts()
+            seen.append(len(kept))
+        self.assertEqual((seen, set(kept)), ([1, 1, 2, 2, 2, 2, 3], {"google"}))
+
+
 class FirstSeen(MailArrivalsCase):
     def test_a_source_seen_first_starts_at_its_latest_and_notes_nothing(self):
         self.source.add(subject="Old one")

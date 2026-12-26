@@ -18,6 +18,9 @@ repeats a note at worst: the event's ``source_id`` names the exact ranges of mai
 already exists for them is not written twice (the next pass only records that it was written). A new epoch never collides with
 an older source's numbers.
 
+Each pass also looks at the built-in engine's own word for its accounts. When an account's saved access begins or ceases to be
+refused, the extensions that list mail accounts report their status anew, so their cards say it without anybody asking.
+
 ``source_handler`` is the SourceHandler of ``mail_arrivals``: only the configured, active, Global, non-delegated Ordubashy
 sees these events, in no project and for nobody else. What the nudge backend does with an event of a source it has no rule for
 (it waits while Ordubashy is on a Todo focus) is left as it is.
@@ -44,6 +47,7 @@ LOGGER = logging.getLogger(__name__)
 SOURCE_TYPE = "mail_arrivals"
 EVENT_TYPE = "new_mail"
 BUILT_IN = "mail_engine"
+REFUSED = "reconnect_required"          # the engine's state of an account whose saved access the provider refuses
 CURSOR_FILE = "arrival-cursors.json"
 INTERVAL_SECONDS = 60.0
 FIRST_PASS_SECONDS = 10.0
@@ -112,6 +116,7 @@ class Arrivals:
         self.stopping = threading.Event()
         self.guard = threading.Lock()
         self.problems = {}
+        self.refused = None                             # the engine's refused accounts at the last look; None before the first
 
     # -- the service -----------------------------------------------------------------------------------------------
     def running(self) -> bool:
@@ -142,6 +147,28 @@ class Arrivals:
                 self.run_once()
             except Exception as problem:  # noqa: BLE001 - a failed pass never ends the loop
                 LOGGER.warning("A mail arrivals pass failed (%s)", type(problem).__name__)
+            try:
+                self.look_at_accounts()
+            except Exception as problem:  # noqa: BLE001 - a card that could not be brought up to date never ends the loop
+                LOGGER.warning("The mail accounts' status could not be read (%s)", type(problem).__name__)
+
+    def look_at_accounts(self):
+        """Have the extensions with mail accounts report their status when the set of refused accounts is another one than at
+        the last look (and at the first, for a card written before a restart). An engine that is down says nothing."""
+        setups = getattr(self.runtime, "extension_setups", None)
+        if self.engine is None or setups is None:
+            return
+        try:
+            refused = frozenset(item.get("account_id") for item in self.engine.accounts() if item.get("state") == REFUSED)
+        except DomainError:
+            return
+        if refused == self.refused:
+            return
+        selection = self.runtime.selection
+        for extension in selection.extensions:
+            if selection.ready(extension.id) and extension.mail_accounts():
+                setups.kept(extension.id)
+        self.refused = refused
 
     # -- one pass --------------------------------------------------------------------------------------------------
     def sources(self):

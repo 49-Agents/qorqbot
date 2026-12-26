@@ -38,6 +38,7 @@ def _poll(bridge):
             return 5.0
         raise
     bridge.recover_component("poller")
+    bridge.token_answer(refused=False)
     items = filter(None, map(normalize_update, raw if isinstance(raw, list) else ()))
     items = bridge.inbound.prepare(sorted(items, key=lambda item: item["update_id"]))
     items = bridge.inbound_media.fetch(items)
@@ -62,6 +63,8 @@ def _failure(bridge, exc):
         return 2.0 + bridge.rng.random() * 3.0
     code = "poller_conflict" if exc.error_code == 409 else f"refused_{exc.error_code}"
     bridge.degrade("poller", code)
+    if exc.error_code == 401:
+        bridge.token_answer(refused=True)
     try:
         with bridge.write("poll.error") as uow:
             store.touch_state(uow, last_error_json={"code": code, "at": bridge.now()})

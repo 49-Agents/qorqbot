@@ -65,7 +65,7 @@ class FakeTelegram:
 
 class FakeBridge:
     def __init__(self):
-        self.starts, self.stops = 0, 0
+        self.starts, self.stops, self.token_refused = 0, 0, None
 
     def start(self):
         self.starts += 1
@@ -352,6 +352,9 @@ class PairingTests(Base):
         for name in ("bot.token", "config.json"):
             self.assertEqual(stat.S_IMODE(os.stat(self.folder.path / name).st_mode), 0o600, name)
         self.assertEqual(self.handler.status(), SetupStatus("ready", linking.READY))
+        self.bridge.token_refused = True
+        self.assertEqual(self.handler.status(), SetupStatus("ready", linking.TOKEN_REFUSED))
+        self.bridge.token_refused = False
         self.assertIsNone(self.handler.status().link)
         # The pairing poller ended; the host's gate is what starts the bridge.
         wait_until(lambda: pairing_threads() == [])

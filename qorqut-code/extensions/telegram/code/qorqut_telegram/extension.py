@@ -103,6 +103,7 @@ class Telegram(Extension):
         self.runtime, folder = runtime, runtime.extension_private(self.id)
         self.bridge = TelegramBridge(runtime, config_path=Path(folder.path) / setup.CONFIG_FILE, authority_check=runtime.require_authority,
                                      state_dir=Path(runtime.paths.instance_root) / "extensions" / self.id)
+        self.bridge.token_changed = lambda: setup.refresh_card(runtime)
         self.operations = TelegramOperations(runtime, self.bridge).register()
         self.bridge.admit_hooks["reminder_occurrence"] = self.notifications.admit
         self.setup = setup.Setup(folder, self.bridge, setup.RuntimeHost(runtime))
