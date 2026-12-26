@@ -550,12 +550,12 @@ class DeliveryTests(Fixture):
 
     def test_replay_a_hold_cleared_by_the_owner_reaches_a_fresh_worker_on_a_sibling_task(self):
         payouts = self.task(self.lead, 'Pay creators for October')
-        self.task(self.lead, 'Pay creator Nadia', parent_id=payouts['id'])
-        sibling = self.task(self.lead, 'Pay creator Rustam', parent_id=payouts['id'])
-        self.file(self.item(payouts), 'fact', 'The payment hold on creator Nadia was cleared by the owner on 13 Nov.')
+        self.task(self.lead, 'Pay creator Mila', parent_id=payouts['id'])
+        sibling = self.task(self.lead, 'Pay creator Oskar', parent_id=payouts['id'])
+        self.file(self.item(payouts), 'fact', 'The payment hold on creator Mila was cleared by the owner on 3 May.')
         # A fresh conversation of the worker opens the sibling payments Task and is told.
         self.conversation(SECOND)
-        self.assertIn('The payment hold on creator Nadia was cleared by the owner on 13 Nov.', self.chain(sibling['id']))
+        self.assertIn('The payment hold on creator Mila was cleared by the owner on 3 May.', self.chain(sibling['id']))
 
     def test_replay_a_reusable_card_decision_filed_on_a_project_survives_a_compaction(self):
         project = {'type': 'project', 'id': self.project, 'project_id': self.project}

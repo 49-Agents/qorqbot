@@ -1,6 +1,9 @@
 """Replay one recorded session up to a compaction and compare what the agent wakes with: native summary or ours.
 
-    python scripts/compaction_harness/run.py --agent ordubashy --session 2625a2ef --boundary 2 --out <folder>
+    python scripts/compaction_harness/run.py --agent ordubashy --session 0a1b2c3d --boundary 2 --out <folder>
+
+The sessions are read from ``projects`` in the Claude Code home of the installation's agents (``CLAUDE_CONFIG_DIR``, else ``~/.claude``),
+the agents' names from the installation's ``operations/agents`` (``QORQBOT_AGENTS``, else below the current folder).
 
 Arms: ``native`` is the summary the CLI wrote at that boundary plus the last messages it kept word for word.
 ``ours`` is the filed handoff with the owner's messages it lists, handoffs chained over every earlier boundary.
@@ -13,6 +16,7 @@ go to the output folder, which holds private conversation text and must stay out
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -21,8 +25,8 @@ if __package__ in {None, ""}:
 
 from scripts.compaction_harness import evaluate, handoff, model, transcripts  # noqa: E402
 
-CLAUDE_PROJECTS = Path("/home/alp/qorqbot-public/previews/pr11/full-native/claude/projects")
-AGENTS = Path("/home/alp/qorqut-v1.2/operations/agents")
+CLAUDE_PROJECTS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude", "projects")
+AGENTS = Path(os.environ.get("QORQBOT_AGENTS") or "operations/agents")
 
 
 def stored(path, make):
@@ -35,7 +39,7 @@ def stored(path, make):
 
 
 def run(agent, session, boundary, out, extra=(), moves=False):
-    found = sorted((CLAUDE_PROJECTS / f"-home-alp-qorqut-v1-2-operations-agents-{agent}").glob(f"{session}*.jsonl"))
+    found = sorted(CLAUDE_PROJECTS.glob(f"*-operations-agents-{agent}/{session}*.jsonl"))
     if len(found) != 1:
         raise SystemExit(f"{len(found)} session files match {agent}/{session}")
     segments = transcripts.segments(found[0])
