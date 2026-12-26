@@ -247,6 +247,11 @@
       "sha256": "sha256:fc0e0cb425ab4077ced6805d9d76f534e32dc1bb78143e94fc69e5c1d7fe068e"
     },
     {
+      "id": "learning-applier",
+      "version": "1.47.1",
+      "sha256": "sha256:4795c3faf619f0ae44bc09533c391d0f31957c281be70ee829de8c29fecf77e4"
+    },
+    {
       "id": "ordubashy",
       "version": "1.74.1",
       "sha256": "sha256:5d946f533f23ebcc334096b65461c18c7a6406eb09c69a281bf274fd2bd0021d"
@@ -670,6 +675,11 @@
       "id": "ordubashy",
       "version": "1.136.0",
       "sha256": "sha256:d3854e2b1aadabaa59e594afdaea6852322cdfa1cff5e8e8a85752bf9acd3bec"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.136.1",
+      "sha256": "sha256:a4341c192ab0427772bfd8a4d486f58bf6a07aa0d8b15ccf49f6f73601ba7c62"
     },
     {
       "id": "session",

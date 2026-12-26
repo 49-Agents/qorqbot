@@ -21,7 +21,7 @@
 <script>
 // The few globals other dashboard files provide; every file below is the real one, and only the network is faked (signoff-speed-rig.js).
 const RW_CHAT_ICON = '', T_VIEW_ICON = {signoffs: ''}, workRelatedChips = () => {}, projectPortraitHtml = () => '';
-const remAttempts = new Map(), remVerifiedOwner = async () => 'o1';
+const remAttempts = new Map(), remVerifiedOwner = async () => 'o1', remSnoozeTime = () => new Date(Date.now() + (window.snoozeFor || 20 * 3600000));
 </script>
 <script src="../../js/signoffs.js"></script>
 <script src="../../js/attention-queue.js"></script>

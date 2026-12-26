@@ -113,10 +113,13 @@ an optional question can still be skipped entirely. Each written answer allows
 normalized form also has a 64 KiB limit. Put only related questions in one request.
 
 Every question on a version-2 card has a built-in **Not now** choice, and every
-question card (version 2, or an unversioned `question` or `request`) has a **Talk
-first** button that answers the whole card with nothing filled in. Do not add choices
-of your own for "later" or "not sure". A question answered Not now has
-`status: not_now` in `decision.answers`; a card answered with Talk first has
+question card (version 2, or an unversioned `question` or `request`) has an **Ask
+tomorrow** button that takes the card out of the owner's queue until 9:00 the next
+day. Do not add choices of your own for "later" or "not sure". Ask tomorrow is no
+answer: the card stays `pending`, `attention.snoozed_until` says when it returns by
+itself, and you do not ask again, replace it or message the owner about it before then.
+A question answered Not now has `status: not_now` in `decision.answers`; a card the
+owner wants to talk about first (in a call, or an older card) has
 `decision.talk_first: true` (and on version 2 every answer `status: not_now`). Read
 either as: do not ask it again until the owner raises it, and note on the Task that
 the question is open.
@@ -260,7 +263,7 @@ owner message without an event is named by `source` instead of `event_id`.
 | Blank acknowledgement | Clear the event quietly. |
 | Courtesy or informational note | Read it, use any fact in it, do not reply just to acknowledge it. |
 | One or more questions | Find every question. Check the records you can read, then answer all of them together in one owner-facing answer. Name any gap in the evidence. |
-| Not now on a question, or Talk first on the card | Do not ask it again until the owner raises it. Write a working note on the Task that the question is open, and keep the rest of the work moving. |
+| Not now on a question, or `talk_first` on the card | Do not ask it again until the owner raises it. Write a working note on the Task that the question is open, and keep the rest of the work moving. |
 | Correction, instruction or work request | Update the plan or Task and do the authorized work. If it continues later, record the concrete next step and its owner before clearing the event. |
 | Edited draft or explicit decision with a note | Use the submitted values and choice under the usual approval rules. Ask when the note and the choice conflict. |
 | Comment while the Signoff is still pending | Handle the comment; the decision state stays as it is. |
