@@ -8,6 +8,8 @@ Context routes in `js/context.js`. The backend contract is the host's reader/ope
 - **One transport.** Global `/root/operations/<op>`, project `/project/<slug>/operations/<op>`; both read the same published graph.
   `state.project` is never replaced by Global and no protected source is proxied. Every response is checked against the closed schema
   (`pubCheck`); an unknown or retired field (`brief`, timeline/attribute-history cursors, `item.kind=person`, XML refs) is an error.
+  The checks follow `qorqut-context/qorqut_context/integration/reading/schemas.py`, with its optional fields (`match`, `near_spellings`, `left_out`,
+  `personal_context`) and stored notes; a field added there has to be added here too.
 - **Fixed bounds.** Home 30, search 50, expansion depth 1 / `both` / 50, history 10, source text 16000, changes 20. Only returned
   opaque cursors are followed; there is no `limit:500` and no whole-graph loop. A search that reports `window_exhausted` asks to
   narrow the query.
@@ -29,7 +31,7 @@ Context routes in `js/context.js`. The backend contract is the host's reader/ope
   endpoint DTO's own summary/ref. The status line says "Bounded view: N of M nodes and … relationships loaded" and never claims
   the complete graph; `relationships_truncated` / `truncated` markers stay visible. "Load more nodes" appends the next
   same-revision page. The renderer's search box searches the loaded records only (the project sidebar search uses `context_find`).
-- **States.** `ready` with `empty` (explicit empty), `not_initialized` and `unavailable` (with Retry) are different views; no fake
+- **States.** `ready` with `empty` (explicit empty), `not_initialized` and `unavailable` (with Try again) are different views; no fake
   nodes. Owner change diagnostics have their own forbidden and unavailable states and never block the record.
 - **Fixtures.** `tests/fixtures/context-published/*.json` are exact answers of the real reader/operation handlers over disposable
   synthetic repositories, validated against the closed input and output schemas; `provenance.json` records the pins and

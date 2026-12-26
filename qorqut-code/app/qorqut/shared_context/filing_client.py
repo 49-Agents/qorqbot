@@ -180,14 +180,14 @@ class FollowingRunner:
         executable = self._locate(client)
         if not executable:
             raise RunnerError(f"Context filing uses {name}, which is not installed for Qorqbot. Download it under Settings > "
-                              f"Model/Provider, or choose the other client for Context filing there, then retry.")
+                              f"Agents, or choose the other client for Context filing there, then retry.")
         try:
             signed_in = bool(ready(client))
         except Exception:  # noqa: BLE001
             signed_in = False
         if not signed_in:
             raise RunnerError(f"Context filing uses {name}, which is not signed in for Qorqbot. Sign in under Settings > "
-                              f"Model/Provider, or choose the other client for Context filing there, then retry.")
+                              f"Agents, or choose the other client for Context filing there, then retry.")
         launch = self._launch(client, executable) or {}
         environment = {**self._environment(), **dict(launch.get("env") or {})}
         arguments = list(launch.get("args") or [])

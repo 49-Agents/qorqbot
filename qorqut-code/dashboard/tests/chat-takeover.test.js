@@ -24,14 +24,14 @@ async function fixture(browser) {
     window.state = {project: 'demo'};
     window.coreData = value => value;
     window.evUrl = value => value;
-    window.toast = () => {};
+    window.toast = window.say = () => {};
     window.EventSource = class extends EventTarget { static CLOSED = 2; close() {} };
     const binding = {provider: 'codex', conversation_id: 'conversation-1', binding_id: 'binding-1'};
     const entries = [{id: 'entry-1', position: 1, speaker: 'agent', text: 'Main chat message', completion_sequence: 1}];
     window.api = async () => ({session: {state: 'live', can_send: true, binding}, conversation: binding, entries: [...entries], cursor: 1, inputs: []});
     window.post = async (url, body) => ({last_read_sequence: body.sequence});
   });
-  for (const file of ['safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   await page.evaluate(() => {
     window.controller = mountAgentView(document.querySelector('#pane'), {agent_id: 'agent-1', name: 'Demo'}, {isCurrent: () => true});
     // A Task thread stand-in: it may refuse to leave, like one with a message still sending.
@@ -196,8 +196,8 @@ test('Chat leaves a thread whose Focus view has gone, but not while it is busy',
   try {
     const {page, errors} = await fixture(browser);
     await page.evaluate(() => {
-      window.threadState={allow:true,toasts:[]};window.toast=message=>threadState.toasts.push(message);
-      window.conversationMount=(host,source)=>{host.textContent='Thread '+source.id;return {canLeave:()=>threadState.allow,expand(){},dispose(){host.replaceChildren();}};};
+      window.threadState={allow:true,said:[]};
+      window.conversationMount=(host,source)=>{host.textContent='Thread '+source.id;return {canLeave:()=>threadState.allow,say:message=>threadState.said.push(message),expand(){},dispose(){host.replaceChildren();}};};
       // The Focus callback refuses once Focus has gone, as it does after the pane left Focus.
       void controller.selectPairedSource({type:'project',id:'demo',label:'Demo'},1,()=>{},null,()=>false);
     });
@@ -205,7 +205,7 @@ test('Chat leaves a thread whose Focus view has gone, but not while it is busy',
     await page.evaluate(()=>{threadState.allow=false});
     await page.click('.gchat-takeover-back');
     assert.equal(await page.locator('.gchat-paired-record').count(),1);
-    assert.match((await page.evaluate(()=>threadState.toasts)).join('\n'),/before leaving this thread/);
+    assert.match((await page.evaluate(()=>threadState.said)).join('\n'),/before leaving this thread/);
     assert.equal(await page.evaluate(()=>controller.pairedCanLeave()),false);
     await page.evaluate(()=>{threadState.allow=true});
     await page.click('.gchat-takeover-back');

@@ -19,7 +19,7 @@ async function fixture({mobile=false,withWatcher=false,terminals=false}={}) {
   await page.evaluate(withWatcher=>{
     window.$=(selector,host=document)=>host.querySelector(selector);
     window.esc=value=>String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    window.state={scope:'global',globalTab:'agents'};window.toast=()=>{};
+    window.state={scope:'global',globalTab:'agents'};window.say=()=>{};
     window.saved=new Map([['ag:scope:global','applier'],['agent-nav:global','0']]);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
@@ -56,6 +56,11 @@ async function fixture({mobile=false,withWatcher=false,terminals=false}={}) {
   return {browser,page,errors};
 }
 
+// The menu closes when an agent is picked in it; this changes the agent with the menu open, as a link would.
+const switchAgent=(page,id)=>page.evaluate(id=>{void document.querySelector('.global-agents').openAgent(id);},id);
+// A report read less than a minute ago is shown again as it is: move the clock past that before a fresh read is expected.
+const minuteLater=(page,time='2026-11-11T18:01:01Z')=>page.clock.setFixedTime(new Date(time));
+
 async function reopenNav(page) {
   const nav=page.locator('.agent-nav-overlay');
   // Closing the popover under the pointer can hover the underlying trigger
@@ -76,8 +81,11 @@ browserTest('navigation is hidden by default and hover overlays without resizing
     assert.equal(await trigger.locator('[data-profile]').getAttribute('data-profile'),'applier');
     const before=await page.locator('.global-agent-session').boundingBox();
     assert.equal(before.x,0);
-    { const box=await trigger.boundingBox(); await page.mouse.move(box.x+box.width/2,box.y+box.height/2); }
-    assert.equal(await nav.isVisible(),true);
+    // Passing over the button opens nothing; resting on it does.
+    { const box=await trigger.boundingBox(); await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+      await page.mouse.move(420,780);await page.waitForTimeout(250);assert.equal(await nav.isVisible(),false);
+      await page.mouse.move(box.x+box.width/2,box.y+box.height/2); }
+    await nav.waitFor({state:'visible'});
     assert.equal(await trigger.getAttribute('aria-expanded'),'true');
     assert.deepEqual(await nav.boundingBox(),{x:0,y:0,width:400,height:page.viewportSize().height});
     assert.equal(await trigger.locator('.agent-nav-caret').count(),0);
@@ -135,7 +143,7 @@ browserTest('the open menu stays inside the window when Appearance text size zoo
   } finally {await browser.close();}
 });
 
-browserTest('the trigger follows agent selection and mouse focus never keeps the menu open',async()=>{
+browserTest('the trigger follows agent selection and picking an agent closes the menu',async()=>{
   const {browser,page,errors}=await fixture();
   try {
     const trigger=page.locator('[data-agent-nav-trigger]'),nav=page.locator('.agent-nav-overlay');
@@ -144,7 +152,7 @@ browserTest('the trigger follows agent selection and mouse focus never keeps the
     assert.equal(await trigger.getAttribute('data-selected-agent'),'ord');
     assert.equal(await trigger.locator('[data-profile]').getAttribute('data-profile'),'ord');
     assert.match(await trigger.getAttribute('aria-label'),/Ordubashy selected/);
-    await page.mouse.move(420,780);await page.waitForFunction(()=>!document.querySelector('.agent-nav-overlay').matches(':popover-open'));
+    await page.waitForFunction(()=>!document.querySelector('.agent-nav-overlay').matches(':popover-open'));
     assert.equal(await nav.isVisible(),false);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
@@ -224,7 +232,7 @@ browserTest('touch opens and dismisses navigation without reserving a mobile sid
     await page.evaluate(()=>{const cover=document.createElement('div');cover.id='cover';cover.style='position:fixed;inset:0;z-index:2147483647';document.body.append(cover);});
     assert.equal(await pane.evaluate(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+20,r.y+20));}),true);
     await page.evaluate(()=>document.querySelector('#cover').remove());
-    await nav.locator('[data-global-agent="ord"]').click();
+    await switchAgent(page,'ord');
     await page.waitForFunction(()=>actionReads.at(-1)?.body.performer==='ord');
     await page.keyboard.press('Escape');assert.equal(await nav.isVisible(),false);
     assert.deepEqual(errors,[]);
@@ -237,7 +245,7 @@ browserTest('late action reads cannot replace another agent and failed reads sta
     await page.evaluate(()=>{window.held=[];window.post=(url,body)=>url.endsWith('/global_progress_get')?Promise.resolve({series:[{date:'2026-11-11',tasks_done:0}],timezone:'UTC'}):new Promise((resolve,reject)=>held.push({body,resolve,reject}));});
     await page.mouse.move(34,32);
     await page.waitForFunction(()=>held.length===1);
-    await page.locator('[data-global-agent="ord"]').click();
+    await switchAgent(page,'ord');
     await page.waitForFunction(()=>held.length===2);
     await page.evaluate(()=>{
       held[1].resolve({actions:[{action_id:'new',text:'Current agent action',occurred:{date:'2026-11-10'}}]});
@@ -245,10 +253,13 @@ browserTest('late action reads cannot replace another agent and failed reads sta
     });
     await page.locator('.agent-nav-events li').waitFor();
     assert.equal(await page.locator('.agent-nav-events').innerText().then(text=>text.includes('Stale action')),false);
+    // Within a minute the kept report is shown without a read. After it, a failed read says so and keeps the report.
     await reopenNav(page);
+    assert.equal(await page.locator('.agent-nav-events li').count(),1);assert.equal(await page.evaluate(()=>held.length),2);
+    await minuteLater(page);await reopenNav(page);
     await page.waitForFunction(()=>held.length===3);await page.evaluate(()=>held[2].reject(Error('Offline')));
-    await page.waitForFunction(()=>document.querySelector('.agent-nav-timeline [data-status]').textContent.includes('unavailable'));
-    assert.equal(await page.locator('.agent-nav-events li').count(),0);
+    await page.waitForFunction(()=>document.querySelector('.agent-nav-timeline [data-status]').textContent.includes('Could not update'));
+    assert.equal(await page.locator('.agent-nav-events li').count(),1);
     await reopenNav(page);
     await page.waitForFunction(()=>held.length===4);
     await page.keyboard.press('Escape');
@@ -312,6 +323,7 @@ browserTest('weekly actions stay anchored to today in the installation timezone,
     assert.equal(await chart.locator('.agent-nav-chart-day').last().getAttribute('aria-label'),'2026-11-11: 0 recorded actions');
     assert.equal(await chart.locator('[aria-label="2026-11-10: 1 recorded actions"]').count(),1);
     await page.evaluate(()=>{const original=post;window.post=(url,body)=>url.endsWith('/actions_list')?Promise.resolve({actions:[]}):original(url,body);});
+    await minuteLater(page,'2026-11-12T02:01:01Z');
     await reopenNav(page);await page.waitForFunction(()=>document.querySelector('[data-status]').textContent.includes('No actions'));
     assert.deepEqual(await chart.locator('.agent-nav-chart-count').allTextContents(),Array(7).fill('0'));
     assert.equal(await pane.locator('[data-status]').innerText(),'No actions recorded in the last 7 days.');
@@ -361,13 +373,13 @@ browserTest('switching agents or closing navigation cancels older weekly action 
       };
     });
     await page.mouse.move(34,32);await page.waitForFunction(()=>weekHeld.length===1);
-    await page.locator('[data-global-agent="ord"]').click();
+    await switchAgent(page,'ord');
     await page.locator('.agent-nav-events li').waitFor();
     assert.equal(await page.evaluate(()=>weekHeld[0].signal.aborted),true);
     await page.evaluate(()=>weekHeld[0].resolve({actions:[{action_id:'stale',text:'Stale action',occurred:{date:'2026-11-10'}}],next_cursor:'never-read'}));
     assert.equal(await page.evaluate(()=>weekReads.length),3);
     assert.equal(await page.locator('.agent-nav-events p').innerText(),'ord');
-    await page.locator('[data-global-agent="applier"]').click();await page.waitForFunction(()=>weekHeld.length===2);
+    await switchAgent(page,'applier');await page.waitForFunction(()=>weekHeld.length===2);
     await page.keyboard.press('Escape');
     await page.waitForFunction(()=>weekHeld[1].signal.aborted);
     assert.equal(await page.evaluate(()=>weekHeld[1].signal.aborted),true);
@@ -419,17 +431,19 @@ browserTest('historical task reads discard stale responses and distinguish error
       window.post=(url,body)=>url.endsWith('/global_progress_get')?new Promise((resolve,reject)=>progressHeld.push({resolve,reject})):original(url,body);
     });
     await page.mouse.move(34,32);await page.waitForFunction(()=>progressHeld.length===1);
-    await page.locator('[data-global-agent="ord"]').click();await page.waitForFunction(()=>progressHeld.length===2);
+    await switchAgent(page,'ord');await page.waitForFunction(()=>progressHeld.length===2);
     await page.evaluate(()=>{
       progressHeld[1].resolve({series:[{date:'2026-11-11',tasks_done:0}]});
       progressHeld[0].resolve({series:[{date:'2026-11-11',tasks_done:99}]});
     });
     const chart=page.locator('.agent-nav-tasks-chart');await chart.waitFor();
     assert.deepEqual(await chart.locator('.agent-nav-chart-count').allTextContents(),['0']);
+    // A failed read keeps the last counts and says that they are not new.
+    await minuteLater(page);
     await reopenNav(page);await page.waitForFunction(()=>progressHeld.length===3);
     await page.evaluate(()=>progressHeld[2].reject(Error('Offline')));
-    await page.waitForFunction(()=>document.querySelector('[data-tasks-status]').textContent.includes('unavailable'));
-    assert.equal(await chart.isVisible(),false);
+    await page.waitForFunction(()=>document.querySelector('[data-tasks-status]').textContent.includes('Could not update'));
+    assert.deepEqual(await chart.locator('.agent-nav-chart-count').allTextContents(),['0']);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

@@ -68,18 +68,18 @@ async function agentTimelineOpenEvidence(p, button) {
   button.disabled = true;
   try {
     if (!['task', 'signoff', 'document', 'upload'].includes(key)) {
-      await navigator.clipboard.writeText(value); toast('Reference copied.'); return;
+      await copyFrom(button, value); return;
     }
     const {record, projectId, slug} = await agentTimelineResolve(action, key, value);
     if (!current()) return;
     if (key === 'task') await taskOpenReference({...record, project_id:projectId, project_slug:slug});
     else if (key === 'signoff') await sgAttentionNavigate(slug, value);
-    else await workOpenLink({project:slug, error:error=>toast(uiFailure(error, {load:true}))}, {
+    else await workOpenLink({project:slug, error:error=>say(uiFailure(error, {load:true}), {at:button, error:true})}, {
       resource_type:'documents', resource_id:value,
       current:{kind:record.kind, label:record.metadata?.title || record.title || 'Document'},
     });
   } catch (error) {
-    if (current()) toast(error.message || uiFailure(error, {load:true}));
+    if (current()) say(error.message || uiFailure(error, {load:true}), {at: button, error: true});
   } finally { button.disabled = false; }
 }
 
@@ -111,17 +111,17 @@ function agentTimelineMount(p) {
     <header class="agent-timeline-header">
       <div class="agent-timeline-title"><h2 class="agent-timeline-heading">Timeline</h2>${typeof ownerTimelineToggleHtml === 'function' ? ownerTimelineToggleHtml() : ''}</div>
       <div class="agent-timeline-nav" role="group" aria-label="Timeline date">
-        <button type="button" class="quiet" data-day="previous" aria-label="Previous day" title="Previous day">${AGENT_TIMELINE_CHEVRON}</button>
+        <button type="button" data-day="previous" aria-label="Previous day" title="Previous day">${AGENT_TIMELINE_CHEVRON}</button>
         <input class="inp" type="date" aria-label="Action date" disabled>
-        <button type="button" class="quiet" data-day="next" aria-label="Next day" title="Next day">${AGENT_TIMELINE_CHEVRON}</button>
-        <button type="button" class="quiet" data-day="today" hidden>Today</button>
+        <button type="button" data-day="next" aria-label="Next day" title="Next day">${AGENT_TIMELINE_CHEVRON}</button>
+        <button type="button" data-day="today" hidden>Today</button>
       </div>
     </header>
     <div class="agent-timeline-caption"><p role="status" aria-live="polite" data-status>Loading actions…</p><span data-zone></span></div>
-    <div class="agent-timeline-error" hidden><p role="alert"></p><button type="button" class="quiet" data-retry>Retry</button></div>
-    <div class="agent-timeline-empty" hidden><button type="button" class="quiet" data-latest>Latest recorded day ${AGENT_TIMELINE_CHEVRON}</button></div>
+    <div class="agent-timeline-error" hidden><p role="alert"></p><button type="button" class="btn-line btn-sm" data-retry>Try again</button></div>
+    <div class="agent-timeline-empty" hidden><button type="button" data-latest>Latest recorded day ${AGENT_TIMELINE_CHEVRON}</button></div>
     <ol class="agent-timeline-list" aria-label="Recorded actions, newest first"></ol>
-    <button type="button" class="quiet" data-more hidden>Load more</button>
+    <button type="button" class="btn-line btn-sm" data-more hidden>Load more</button>
   </section>`;
   const root = body.firstElementChild;
   const timeline = p.timeline = {root, date: p.timelineDate || '', ready: false, loading: false, seq: 0, next: 0, rows: null, cursor:null, cursors:new Set(), moreFailed:false, signature: '', error: '', messages: null, messagesAt: 0, messagesDate: '', messagesError: ''};

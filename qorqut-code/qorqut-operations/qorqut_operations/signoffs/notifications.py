@@ -255,9 +255,8 @@ class SignoffNotifications:
             self.service.app.ensure_writes_open(uow)
             if identity not in {r['id'] for r in rows}:
                 raise DomainError('not_found','Pending signoff does not exist')
-            row = uow.connection.execute('SELECT signoff_id FROM signoff_attention WHERE signoff_id=?',(identity,)).fetchone()
-            if not row:
-                raise DomainError('invalid_transition','This signoff has no notification settings')
+            # A card nobody set a notification for can wait too: its row starts with everything off, so nothing is sent for it.
+            uow.connection.execute('INSERT OR IGNORE INTO signoff_attention(signoff_id,updated_at) VALUES(?,?)', (identity, stamp(now)))
             uow.connection.execute('UPDATE signoff_attention SET snoozed_until=?,next_notify_at=?,updated_at=? WHERE signoff_id=?', (stamp(value),stamp(value),stamp(now),identity))
             uow.connection.execute('''UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='individual'
                 AND dismissed_at IS NULL AND EXISTS(SELECT 1 FROM json_each(signoff_ids_json) WHERE value=?)''', (stamp(now),context.principal_id,identity))

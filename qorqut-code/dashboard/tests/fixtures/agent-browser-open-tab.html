@@ -12,7 +12,7 @@ const coreData = value => value;
 const AGENT = '3f6c1b9e-2a47-4d1e-9b0c-5e8a7d2c4f10', OTHER = '9a8b7c6d-1111-4222-8333-444455556666', A = 'A'.repeat(32), B = 'B'.repeat(32), C = 'C'.repeat(32), GONE = 'D'.repeat(32);
 const storage = new Map(), ls = (key, value) => { if (value === undefined) return storage.get(key) ?? null; storage.set(key, value); };
 const state = {scope: 'global', globalTab: 'agents'};
-const toasts = [], toast = message => toasts.push(message);
+const toasts = [], say = message => toasts.push(message);
 let configured = false, tabs = [{id: A, title: 'Inbox', url: 'https://mail.example/'}, {id: B, title: 'Captcha', url: 'https://shop.example/'}];
 const api = async path => path.endsWith('/browser-surfaces')
   ? {agent_id: AGENT, configured, browsers: configured ? [{id: 'shared', kind: 'browser', label: 'Shared', viewer_url: 'about:blank'}] : [], desktop: null}

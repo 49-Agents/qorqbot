@@ -322,20 +322,20 @@ test('the load failure banner goes once the retry succeeds, and another banner s
   const c = chat(() => { if (offline) throw new Error('offline'); return {conversation: A, entries: [entry('a1', 10)], older: null, session: null, inputs: [], cursor: 1}; });
   await c.load(); await flush();
   offline = true; await c.load(); await flush();
-  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
   offline = false; await c.load(); await flush();
   assert.equal(c.calls.banners.at(-1), '');
-  c.showBanner("Couldn't confirm. Try again");
+  c.showBanner("Couldn't confirm that your message arrived.");
   await c.load(); await flush();
-  assert.equal(c.calls.banners.at(-1), "Couldn't confirm. Try again");
+  assert.equal(c.calls.banners.at(-1), "Couldn't confirm that your message arrived.");
 });
 
 test('a failed read of the earlier conversation shows the usual banner and leaves the button for another try', async () => {
   const c = chat(url => { if (url.includes('conversation=')) throw new Error('offline'); return {conversation: C, entries: [entry('c1', 10)], older: null, session: null, inputs: [], cursor: 1}; });
   await c.load(); await flush();
-  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
   await c.loadOlder();
-  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  assert.equal(c.calls.banners.at(-1), "Couldn't load this chat.");
   assert.deepEqual(c.keys(), [MARK_C, 'c1']);
   assert.equal(c.olderAbove(), true);
 });

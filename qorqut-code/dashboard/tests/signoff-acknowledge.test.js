@@ -26,7 +26,7 @@ test('something to read has its own group, one Acknowledge button, Markdown text
   assert.equal(out.histPending.hasMarkdownHeading,true);
   assert.equal(out.histPending.hasMarkdownStrong,true);
   assert.equal(out.histPending.hasAnswerInput,true);
-  assert.deepEqual(out.histPending.buttons,['Ask tomorrow','Send']);
+  assert.deepEqual(out.histPending.buttons,['Later','Send']);
   assert.equal(out.histAnswered.noCopy,true);
   assert.equal(out.histAnswered.title,'Answered guide');
   assert.equal(out.histAnswered.statusTag,'Answered');

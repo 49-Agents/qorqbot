@@ -59,7 +59,7 @@ test('chat Signoffs: one row with icon, title, state and age that opens Focus', 
     // The row follows a decision made elsewhere on its next read.
     await page.evaluate(async () => {
       items.email = {...items.email, state: 'rejected', actionable: false, status_revision: 2, updated_at: new Date().toISOString(), decision: {at: new Date().toISOString(), kind: 'reject'}};
-      await sgRefresh();
+      await Promise.all([...sgViews].map(v => v.refresh()));
     });
     const decided = await read('email');
     assert.deepEqual([decided.word, decided.waiting, decided.age, decided.label], ['Rejected', false, 'Just now', 'Signoff: Send email to Ada Lindqvist, Rejected']);

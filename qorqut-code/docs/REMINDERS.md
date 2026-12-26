@@ -61,11 +61,11 @@ from its row and schedule (a host read, no tool).
   reaches the saved reminder (an agent no longer reaches one readdressed away from it) and can still read the linked item the
   saved view carried; otherwise the replay is refused.
 
-**Owner dashboard.** The dashboard only reads reminders, apart from the owner's own Snooze and Dismiss. It has no create, edit or
+**Owner dashboard.** The dashboard only reads reminders, apart from the owner's own Later and Done. It has no create, edit or
 cancel control: the owner asks Ordubashy. It lists what is due with one `schedules_list` call (`shape: "reminder"`, `due: true`,
 `recipient_id` = the owner, from Global so every scope is read) every 30 seconds, reads one with `schedules_get`, and writes only
-`schedules_message_snooze` (`reminder_id`, `until`: the notification's "In 1 hour" and "Tomorrow", and the detail's presets) and
-`schedules_message_dismiss` (`reminder_id`, `occurrence_id`: "Done" and Dismiss). A due time-critical reminder still shows its
+`schedules_message_snooze` (`reminder_id`, `until`: the notification's "In 1 hour" and "Tomorrow", and **Later** on the reminder, the same menu every waiting
+card has) and `schedules_message_dismiss` (`reminder_id`, `occurrence_id`: "Done"). A Done that is refused says why under its row. A due time-critical reminder still shows its
 card until it is handled and rings and notifies the desktop. A write that may not have arrived is kept in memory and offered for
 retry with the same request key. The Scheduled tab reads reminders from the `schedules` and `reminders` tables; history is each
 `reminder_occurrences` row once, plus engine firings that did not claim.

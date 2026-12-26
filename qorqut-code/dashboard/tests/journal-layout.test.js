@@ -50,7 +50,7 @@ async function fixture(t, selected = 'morning') {
       window.rows = [made, ...window.rows];
       return made;
     };
-    const toast = () => {}, onChange = () => {}, modal = () => {}, ctxMenu = () => {};
+    const onChange = () => {}, modal = () => {}, ctxMenu = () => {};
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-20');
     const sjToday=()=> '2026-11-20', sjDate=s=>s.slice(0,10);
     const esc = s => String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -59,7 +59,7 @@ async function fixture(t, selected = 'morning') {
     window.posts = posts;
     window.openJournal = sel => { if (sel) ls('nt:/root', sel); window.mount=journalMount(document.querySelector('#host'),{scope:'/root'}); };
   `});
-  for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  for (const file of ['js/feedback.js', 'js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
   await page.evaluate(sel => openJournal(sel), selected);
   await page.waitForSelector('#ntdoc');
   return page;

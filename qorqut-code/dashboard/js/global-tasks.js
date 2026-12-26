@@ -1,19 +1,18 @@
-// Global task UI, also embedded above the project aggregate in the Tasks pane.
-// This uses the same typed task operations and revision checks as project tasks.
-function globalTasksMount(host, {agentId = null, heading = null, compact = false, initialTaskId = null, initialCreate = false, initialParentId = null, session = null, onCreated = null, onBack = null, embedded = false, onNavigate = null, renderRelated = null, onCanonical = null} = {}) {
+// Global Tasks: the page of one Global Task inside an open record (`embedded`), the create form, and an agent's list of assigned
+// Global Tasks. It uses the same typed task operations and revision checks as project Tasks.
+function globalTasksMount(host, {agentId = null, compact = false, initialTaskId = null, initialCreate = false, initialParentId = null, session = null, onCreated = null, embedded = false, onNavigate = null, renderRelated = null, onCanonical = null} = {}) {
   if (!host) return;
   host._globalTasks?.dispose?.();
   const token = {};
   host._globalTasks = token;
   const current = () => host.isConnected && host._globalTasks === token && !token.disposed;
-  // Every controller the open editor mounted (record surface, type editor, task conversation) goes together, once, when
-  // the editor is replaced, the list returns, or this mount is replaced or removed.
+  // Every controller the open editor mounted (type editor, outcomes, related work) goes together, once, when the editor is
+  // replaced, or this mount is replaced or removed.
   function disposeEditor() {
-    const parts = editorParts; editorParts = null; recordSurface = null;
-    try { token.moveDialog?.close(); } catch (_) { /* already gone */ } token.moveDialog = null;
+    const parts = editorParts; editorParts = null;
     token.related?.dispose?.(); token.related = null;
     if (!parts) return;
-    parts.surface?.dispose(); parts.progress?.dispose?.(); parts.typeEditor?.dispose(); parts.outcomes?.dispose();
+    parts.typeEditor?.dispose(); parts.outcomes?.dispose();
   }
   let leavePrompt = null, child = null;
   token.dispose = () => { token.disposed = true; leavePrompt?.finish(false); child?.dispose(); disposeEditor(); token.stateUnsubscribe?.(); token.stateUnsubscribe = null; };
@@ -23,8 +22,7 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
     if (!current()) return;
     const status = host.querySelector('[data-global-task-status]');
     if (status) status.textContent = message;
-    // Reveal the existing deliberately-labelled discard/reload control; do not make a
-    // doomed Save the only way to reach the canonical type.
+    // The way to the latest version stands beside the message, so a Save that must fail is not the only way on.
     const reload = host.querySelector('[data-reload]');
     if (reload) reload.hidden = false;
   };
@@ -33,21 +31,20 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       project_slug:task?.project_slug ?? null, label:label || task?.title || id});
     return taskOpenReference({id, project_id:null, label:label || task?.title, task_type:task?.task_type});
   };
-  let assignees, rows = [], cursor = null, selected = null, recordSurface = null, editorParts = null;
+  let assignees, rows = [], cursor = null, selected = null, editorParts = null;
   let search = '', snoozeFilter = 'active', includeClosed = false, busy = false, attempt = null;
-  let ownerFilter = 'all', filtersPending = false, rowsQuery = null, confirming = false;
+  let ownerFilter = 'all', rowsQuery = null, confirming = false;
   if (initialCreate && session) {
     session.onDispose(() => token.dispose());
     session.setBeforeLeave(() => {
       if (busy || confirming) { message('Please wait for the current save to finish.'); return false; }
       if (!attempt && !token.dirty()) return true;
       if (leavePrompt) return leavePrompt.promise;
-      const box = document.createElement('div');
+      const box = elt('div', 'global-task-leave');
       box.setAttribute('role', 'group'); box.setAttribute('aria-label', 'Discard Global task');
-      const notice = document.createElement('p');
-      notice.textContent = attempt ? 'This create request may have succeeded. Discarding it cannot undo the request, and you will lose the ability to retry it.' : 'Discard your unsaved changes?';
-      const keep = document.createElement('button'); keep.type = 'button'; keep.textContent = 'Keep editing';
-      const discard = document.createElement('button'); discard.type = 'button'; discard.textContent = 'Discard changes';
+      const notice = elt('p', '', attempt ? 'This create request may have succeeded. Discarding it cannot undo the request, and you will lose the ability to retry it.' : 'Discard your unsaved changes?');
+      const keep = elt('button', 'btn-line btn-sm', 'Keep editing'), discard = elt('button', 'btn-main btn-sm', 'Discard changes');
+      keep.type = discard.type = 'button';
       box.append(notice, keep, discard);
       const content = host.firstElementChild, previousFocus = document.activeElement;
       if (content) content.inert = true;
@@ -79,35 +76,36 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
     else if (rowEl) taskStateBind(rowEl.querySelector('.ball'), null, task);
     else if (!closed || includeClosed) list();
   });
-  host.setTaskFilters = (query, visibility) => {
-    if (search === query && snoozeFilter === visibility) return;
-    search = query; snoozeFilter = visibility;
-    if (!assignees || busy || host.querySelector('[data-editor]')) { filtersPending = true; return; }
-    load();
-  };
   // The root route is Global context; the Task operations infer it, so no scope field is sent.
-  const invoke = async (name, args = {}) => coreData(await post(`/root/operations/${name}`, args));
-  const message = text => { if (current()) host.querySelector('[data-global-task-status]').textContent = text; };
+  const invoke = async (name, args = {}) => {
+    const result = await post(`/root/operations/${name}`, args);
+    if (result?.status === 'signoff_required') throw Object.assign(new Error('Waiting for approval.'), {code: 'signoff_required'});
+    return coreData(result);
+  };
+  const message = text => { const line = current() && host.querySelector('[data-global-task-status]'); if (line) line.textContent = text; };
 
-  function shell(content) {
+  // `editor`: its form has the status line beside its own Save button.
+  function shell(content, {editor = false} = {}) {
     disposeEditor();
     token.dirty = () => !!child?.controller?.dirty();
     host.innerHTML = `<section class="global-task-space" aria-label="Global tasks">
-      <p class="global-task-heading">${esc(heading || (agentId ? 'Assigned tasks' : 'Global tasks'))}</p>
-      <div class="global-task-content">${content}</div><p data-global-task-status role="status" aria-live="polite"></p></section>`;
+      ${editor ? '' : `<p class="global-task-heading">${agentId ? 'Assigned tasks' : 'Global tasks'}</p>`}
+      <div class="global-task-content">${content}</div>${editor ? '' : '<p data-global-task-status role="status"></p>'}</section>`;
   }
 
-  const avatar = (id, prefix = '') => {
-    const actor = assignees.find(a => a.id === id);
-    const name = actor?.display_name || actor?.name || 'Unknown';
-    return identityAvatar(actor?.kind === 'agent' ? 'agent' : actor?.kind === 'human' ? 'founder' : 'unknown', name, globalAgentProfile(id) || actor || {}, prefix + name, true);
+  // Someone the assignee list no longer offers is named by the Task itself.
+  const personOf = (id, task) => assignees.find(a => a.id === id) || (task?.assignees || []).find(person => person.id === id) || null;
+  const personName = person => person?.display_name || person?.name || 'Unavailable person';
+  const avatar = (id, task, prefix = '') => {
+    const actor = id === task.created_by ? personOf(id, task) || {name: task.created_by_name, kind: task.created_by_kind} : personOf(id, task);
+    return identityAvatar(actor?.kind === 'agent' ? 'agent' : actor?.kind === 'human' ? 'founder' : 'unknown', personName(actor), globalAgentProfile(id) || actor || {}, prefix + personName(actor), true);
   };
   function row(task) {
     return taskRowLayout(task, {
       attributes: `data-task="${esc(task.id)}" tabindex="0" role="button" aria-label="${esc(task.title)}"`,
       leading: taskProjectLabel('Global', true),
-      assigner: `<span class="task-assigner-column">${avatar(task.created_by, 'Created by ')}</span>`,
-      trailing: (tDue(task) || '<span class="tdl"></span>') + `<span class="task-assignee-column">${task.assignee_ids.slice(0, 2).map(id => avatar(id, 'Assigned to ')).join('')}${task.assignee_ids.length > 2 ? `<span class="task-assignee-more">+${task.assignee_ids.length - 2}</span>` : ''}</span><span class="task-chips" aria-hidden="true"></span>`,
+      assigner: `<span class="task-assigner-column">${avatar(task.created_by, task, 'Created by ')}</span>`,
+      trailing: (tDue(task) || '<span class="tdl"></span>') + `<span class="task-assignee-column">${task.assignee_ids.slice(0, 2).map(id => avatar(id, task, 'Assigned to ')).join('')}${task.assignee_ids.length > 2 ? `<span class="task-assignee-more">+${task.assignee_ids.length - 2}</span>` : ''}</span><span class="task-chips" aria-hidden="true"></span>`,
       closed: tClosed(task),
     });
   }
@@ -116,12 +114,12 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
     if (!current()) return;
     selected = null;
     const visibleRows = rows.filter(task => includeClosed || taskStateSnapshot(null, task.id).pending != null || !tClosed(task));
-    shell(`<div class="global-task-tools">${agentId ? '' : `<div class="global-task-filters" role="group" aria-label="Assigned to">${[['mine','Mine'],['agents','Agents'],['all','All']].map(([v,label])=>`<button type="button" data-owner-filter="${v}" aria-pressed="${ownerFilter===v}">${label}</button>`).join('')}</div>`}${agentId ? '' : '<button type="button" data-new>New task</button>'}<button type="button" class="${agentId ? 'agent-refresh' : ''}" data-refresh aria-label="Refresh tasks">${agentId ? aicon('refresh-cw','currentColor',14) : 'Refresh'}</button></div>
+    shell(`<div class="global-task-tools">${agentId ? '' : `<div class="seg global-task-filters" role="group" aria-label="Assigned to">${[['mine','Mine'],['agents','Agents'],['all','All']].map(([v,label])=>`<button type="button" data-owner-filter="${v}" aria-pressed="${ownerFilter===v}">${label}</button>`).join('')}</div>`}${agentId ? '' : '<button type="button" class="btn-main btn-sm" data-new>New task</button>'}<button type="button" class="${agentId ? 'agent-refresh' : 'btn-line btn-sm'}" data-refresh aria-label="Refresh tasks">${agentId ? aicon('refresh-cw','currentColor',14) : 'Refresh'}</button></div>
       ${compact ? '' : `<form data-search><label>Search Global tasks<input name="search" type="search" maxlength="500" value="${esc(search)}"></label>
       <label>Task visibility<select name="snooze_filter">${['active','snoozed','all'].map(v=>`<option value="${v}" ${snoozeFilter===v?'selected':''}>${v[0].toUpperCase()+v.slice(1)}</option>`).join('')}</select></label>
-      <label><input type="checkbox" name="closed" ${includeClosed ? 'checked' : ''}>Include closed and archived</label><button>Search</button></form>`}
-      <div class="personal-task-list">${visibleRows.length ? visibleRows.map(row).join('') : '<p>No Global tasks found.</p>'}</div>
-      ${cursor ? '<button type="button" data-more>Load more</button>' : ''}`);
+      <label><input type="checkbox" name="closed" ${includeClosed ? 'checked' : ''}>Include closed and archived</label><button class="btn-line btn-sm">Search</button></form>`}
+      <div class="personal-task-list">${visibleRows.length ? visibleRows.map(row).join('') : rowsQuery === null ? '' : '<p>No Global tasks found.</p>'}</div>
+      ${cursor ? '<button type="button" class="btn-line btn-sm" data-more>Load more</button>' : ''}`);
     host.querySelector('[data-new]')?.addEventListener('click', () => window.taskOpenGlobalCreate());
     host.querySelectorAll('[data-owner-filter]').forEach(button => button.onclick = () => { ownerFilter = button.dataset.ownerFilter; load(); });
     host.querySelector('[data-refresh]').onclick = () => load();
@@ -153,7 +151,7 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
 
   async function load(more = false) {
     if (busy) return;
-    busy = true; filtersPending = false; message('Loading…');
+    busy = true; message('Loading…');
     const queryKey = JSON.stringify([search, snoozeFilter, includeClosed, ownerFilter, agentId]);
     const previous = rowsQuery === queryKey ? rows.map(task => ({...task})) : [];
     host.querySelectorAll('input,select,button').forEach(b => b.disabled = true);
@@ -183,12 +181,12 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       rowsQuery = queryKey;
       rows = more ? [...rows, ...data.tasks] : data.tasks; cursor = data.next_cursor; list();
     } catch (error) { message(uiFailure(error, {load: true})); }
-    finally { busy = false; if (current()) { host.querySelectorAll('input,select,button').forEach(b => b.disabled = false); if (filtersPending) load(); } }
+    finally { busy = false; if (current()) { host.querySelectorAll('input,select,button').forEach(b => b.disabled = false); } }
   }
 
   async function open(id, {adoptType = false} = {}) {
     if (busy) return;
-    busy = true; message('Loading task…');
+    busy = true; if (selected) message('Loading task…');
     try {
       const [data, a] = await Promise.all([invoke('tasks_get', {task_id: id}), invoke('assignees_list')]);
       if (current()) {
@@ -200,59 +198,37 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
         }
         edit(data.task);
       }
-    } catch (error) { message(uiFailure(error, {load: true})); }
+    } catch (error) {
+      if (!current()) return;
+      if (selected) message(uiFailure(error, {load: true}));
+      else host.querySelector('.global-task-content').replaceChildren(stateBlock('failed', uiFailure(error, {load: true}), {run: () => open(id)}));
+    }
     finally { busy = false; }
   }
 
-  function edit(task, {recordPanelOpen = false} = {}) {
+  function edit(task) {
     if (!current()) return;
     selected = task;
-    // Story, Customer and Email records open their Ordubashy conversation first, with an optional panel beside it.
-    // The embedded workspace owns the one private Chat tab.
-    const special = !embedded && !!task && TASK_SPECIAL_TYPES.includes(task.task_type) && typeof recordSurfaceMount === 'function';
     const assigned = task?.assignee_ids || [agentId || assignees.find(a => a.is_owner)?.id].filter(Boolean);
-    const choices = [...assignees, ...assigned.filter(id => !assignees.some(a => a.id === id)).map(id => ({id, display_name: 'Unavailable assignee'}))];
-    shell(`<div class="global-task-editor-heading">${embedded ? '' : '<button type="button" data-back>← Back</button>'}<h3>${task ? 'Global task' : 'New Global task'}</h3>${task && !embedded ? '<button type="button" class="quiet" data-task-move>Move to project…</button>' : ''}</div>
-      ${special ? '<section class="record-thread-host" data-record-surface aria-label="Record conversation"><div data-task-progress></div></section>' : ''}
+    const choices = [...assignees, ...assigned.filter(id => !assignees.some(a => a.id === id)).map(id => ({...personOf(id, task), id, gone: true}))];
+    shell(`${embedded ? '' : '<div class="global-task-editor-heading"><button type="button" class="btn-sm" data-back>← Back</button><h3>New Global task</h3></div>'}
       <form data-editor><label class="global-task-wide">Title<input name="title" required maxlength="1000" value="${esc(task?.title || '')}"></label>
       ${taskTypeFields(task || {})}
       <label data-task-status-field>Status<select name="status" aria-label="Status">${T_STATES.map(name => `<option value="${name}" ${name === (task?.status || 'open') ? 'selected' : ''}>${T_LABEL[name]}</option>`).join('')}</select></label>
 
       <label>Due date<input name="due" type="date" value="${esc(task?.due || '')}"></label>
-      <fieldset><legend>Assignees</legend>${choices.map(a => `<label><input type="checkbox" name="assignee" value="${esc(a.id)}" ${assigned.includes(a.id) ? 'checked' : ''}>${esc(a.display_name || a.name)}</label>`).join('')}</fieldset>
+      <fieldset><legend>Assignees</legend>${choices.map(a => `<label><input type="checkbox" name="assignee" value="${esc(a.id)}" ${assigned.includes(a.id) ? 'checked' : ''}>${esc(personName(a))}${a.gone ? ' <small class="muted">no longer available</small>' : ''}</label>`).join('')}</fieldset>
       <div class="global-task-wide">${taskSnoozePicker(task || {})}</div>
       <div class="global-task-wide" data-task-tags></div>
       ${task ? `<label><input name="archived" type="checkbox" ${task.archived ? 'checked' : ''}>Archived</label>` : ''}
-      <button data-save>${task ? 'Save task' : 'Create task'}</button></form>
-      ${task ? '<section data-task-outcomes aria-label="Required outcomes" hidden></section>' : ''}
-      ${task ? `<section aria-label="Related work"><h4>Linked tasks</h4><div class="task-cross-links"></div><h4>Related work</h4>${task.email_conversation_id ? '<button type="button" data-task-read-email>Historical email reference</button>' : ''}<button type="button" data-add-child>Add child task</button><div class="global-task-related"></div><div data-task-family></div></section>` : ''}
-      ${task && !special ? '<section aria-label="Task conversation and activity"><h4>Chat</h4><div data-task-progress></div></section>' : ''}
-      <button type="button" data-retry hidden>Retry exact save</button><button type="button" data-reload hidden>Discard edits and reload current task</button>`);
-    host.querySelector('[data-back]')?.addEventListener('click', () => {
-      if (initialCreate && session) { void session.close(); return; }
-      if(onBack && initialTaskId){onBack();return;}
-      list(); load();
-    });
+      <div class="global-task-wide global-task-save"><button class="btn-main" data-save>${task ? 'Save task' : 'Create task'}</button><p data-global-task-status role="status"></p>
+        <button type="button" class="btn-line btn-sm" data-retry hidden>Send it again</button><button type="button" class="btn-line btn-sm" data-reload hidden>Discard my edits and load the latest</button></div></form>
+      ${task ? `<section data-task-outcomes aria-label="Required outcomes" hidden></section>
+      <section aria-label="Related work"><h4>Linked tasks</h4><div class="task-cross-links"></div><h4>Related work</h4>${task.email_conversation_id ? '<button type="button" class="btn-line btn-sm" data-task-read-email>Historical email reference</button>' : ''}<button type="button" class="btn-line btn-sm" data-add-child>Add child task</button><div class="global-task-related"></div><div data-task-family></div></section>` : ''}`, {editor: true});
+    host.querySelector('[data-back]')?.addEventListener('click', () => { void session?.close(); });
     const typeEditor = taskTypeMount(host, null, task || {});
-    host.querySelector('[data-task-move]')?.addEventListener('click', () => {
-      if (token.dirty()) { message('Save or discard your edits before moving this task.'); return; }
-      if (token.moveDialog) return;
-      const leaveAndOpen = reference => { if (!current()) return; list(); void load(); void taskMoveOpenReference(reference); };
-      const handle = taskMoveOpen({task, sourceProjectId: null, sourceSlug: null, sourceName: 'Global',
-        onClosed: () => { if (token.moveDialog === handle || !handle) token.moveDialog = null; },
-        onSourceLost: () => {
-          if (!current()) return;
-          // Forget the unreadable record before the list repaints, so a stale cached row cannot show its title.
-          rows = rows.filter(item => String(item.id) !== String(task.id));
-          list(); message('This task is no longer available.');
-        },
-        onSourceMoved: () => { if (current()) message('This task has moved. Reopen it from its new project.'); },
-        onMoved: leaveAndOpen, onMovedElsewhere: leaveAndOpen});
-      token.moveDialog = handle;
-    });
     host.querySelector('[data-task-read-email]')?.addEventListener('click', () => taskEmailOpen(task, null));
     host.querySelector('[data-add-child]')?.addEventListener('click', () => {
-      if (!embedded) { taskCreateDialog(null, {parentId:task.id, onCreated:()=>open(task.id)}); return; }
       if (child || !current()) return;
       const parentContent = host.firstElementChild, scrollTop = host.scrollTop, parentEditor = editorParts;
       const childHost = document.createElement('div');
@@ -285,39 +261,15 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
           } catch (_) { if (current() && selected === task && editorParts === parentEditor) message('Child created. Refresh the task to update related work.'); }
         }});
     });
-    const progress = task && !embedded ? taskProgressMount(host.querySelector('[data-task-progress]'), task, null) : null;
     // What the generic controls last agreed with the server on; only a control that differs from it is a user edit.
     const form = host.querySelector('[data-editor]');
     const sortedIds = ids => [...ids].sort();
     const valuesFrom = value => ({title: value.title || '', due: value.due || null, assignee_ids: sortedIds(value.assignee_ids || []), archived: !!value.archived, status: value.status || 'open'});
     const assigneeBoxes = () => [...host.querySelectorAll('[name="assignee"]')];
-    let baseline = task ? valuesFrom(task) : valuesFrom({assignee_ids: assigned}), surface = null;
-    const showValues = values => {
-      const f = form.elements;
-      f.title.value = values.title; f.due.value = values.due || ''; f.status.value = values.status;
-      if (f.archived) f.archived.checked = values.archived;
-      for (const box of assigneeBoxes()) box.checked = values.assignee_ids.includes(box.value);
-    };
-    if (special) {
-      surface = recordSurfaceMount(host.querySelector('[data-record-surface]'), {task: {id: task.id, task_type: task.task_type, project_id: null, email_conversation_id: task.email_conversation_id}, project: null,
-        // A panel save updates this editor's task in place; the conversation beside the panel is never remounted.
-        onTask: fresh => {
-          Object.assign(task, fresh);
-          const index = rows.findIndex(item => item.id === task.id);
-          if (index >= 0) Object.assign(rows[index], fresh);
-          // Title and Archived follow a panel change only while the form has no edit of its own for them.
-          const f = form.elements, next = valuesFrom(task);
-          if (f.title.value.trim() === baseline.title) f.title.value = next.title;
-          if (f.archived && f.archived.checked === baseline.archived) f.archived.checked = next.archived;
-          baseline = {...baseline, title: next.title, archived: next.archived};
-        },
-        openTask: link => link.project_id ? taskLinkOpen(link) : open(link.task_id)});
-      recordSurface = surface;
-      if (recordPanelOpen) surface?.open();
-    } else recordSurface = null;
+    const baseline = task ? valuesFrom(task) : valuesFrom({assignee_ids: assigned});
     const outcomes = task && typeof taskOutcomesMount === 'function'
       ? taskOutcomesMount(host.querySelector('[data-task-outcomes]'), null, task) : null;
-    editorParts = {surface, progress, typeEditor, outcomes};
+    editorParts = {typeEditor, outcomes};
     if (task && typeof taskLinksMount==='function') taskLinksMount(host.querySelector('.task-cross-links'), null, task, {open: link => embedded && typeof onNavigate === 'function'
       ? onNavigate({type:'task', id:link.id || link.task_id, project_id:link.project_id ?? null, project_slug:link.project_slug ?? null, label:link.label || link.title || link.id || link.task_id})
       : taskLinkOpen(link)});
@@ -379,18 +331,6 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       // A new Task's id comes from the server; a retry repeats the same idempotency key and gets the same Task back.
       const args = task ? {task_id: task.id, changes, expected_revision: task.revision} : {...changes};
       attempt = {name: task ? 'tasks_update' : 'tasks_create', args: {...args, idempotency_key: newRequestId()}};
-      attempt.apply = fresh => {
-        // Saving the same Story/Customer/Email record keeps its surface and conversation mounted.
-        if (!task || !recordSurface || fresh.id !== task.id || fresh.task_type !== task.task_type || !TASK_SPECIAL_TYPES.includes(fresh.task_type)) return false;
-        for (const key of Object.keys(task)) if (!(key in fresh)) delete task[key];
-        Object.assign(task, fresh);
-        const index = rows.findIndex(item => item.id === task.id);
-        if (index >= 0) Object.assign(rows[index], fresh);
-        baseline = valuesFrom(task);
-        showValues(baseline);
-        recordSurface.sync(task);
-        return true;
-      };
       save();
     };
     host.querySelector('[data-retry]').onclick = save;
@@ -406,7 +346,6 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       if (initialCreate && attempt.name === 'tasks_create' && (!data?.task || typeof data.task !== 'object' || typeof data.task.id !== 'string' || !data.task.id.trim())) {
         throw Object.assign(new Error('The create response was invalid.'), {code: 'invalid_response'});
       }
-      const apply = attempt.apply;
       const submitted = attempt.args.changes;
       attempt = null;
       if (current()) {
@@ -422,13 +361,20 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
           return;
         }
         if (onCanonical && await onCanonical(fresh, {reload: false, changes: submitted})) return;
-        if (apply?.(fresh)) {
-          host.querySelectorAll('input,select,textarea,button').forEach(e => e.disabled = false);
-          message('Saved.');
-        } else { const panelOpen = !!recordSurface?.isOpen(); edit(fresh, {recordPanelOpen: panelOpen}); message('Saved.'); }
+        const top = host.scrollTop;
+        edit(fresh); host.scrollTop = top; message('Saved.');
       }
     } catch (error) {
       if (!current()) return;
+      if (error.code === 'signoff_required') {
+        // What was sent is with the owner now, so the form goes back to what the Task says and cannot send it twice.
+        attempt = null; busy = false;
+        if (selected) { const top = host.scrollTop; edit(selected); host.scrollTop = top; message('Waiting for approval. This task changes once your edit is approved.'); return; }
+        token.dirty = () => false;
+        say('Waiting for approval. The task is created once it is approved.', {at: host});
+        await session?.close();
+        return;
+      }
       const conflict = error.code === 'revision_conflict';
       const create = initialCreate && attempt?.name === 'tasks_create';
       const uncertain = ['request_timeout', 'invalid_response'].includes(error.code) || [408, 429].includes(error.httpStatus);
@@ -439,28 +385,32 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
         message(uiFailure(error));
         return;
       }
-      message(conflict && !create ? 'Changed since you opened it. Refresh' : "Couldn't confirm. Try again");
+      message(conflict && !create ? 'This task was changed elsewhere after you opened it, so nothing was saved.' : 'Could not confirm that this was saved. Sending it again is safe.');
       const button = host.querySelector(conflict && !create ? '[data-reload]' : '[data-retry]');
       button.hidden = false; button.disabled = false;
     } finally { busy = false; }
   }
 
-  shell('<p>Loading Global tasks…</p>');
+  shell('<p class="muted">Loading…</p>', {editor: !!initialTaskId});
   Promise.all([invoke('assignees_list'), loadGlobalAgentProfiles().catch(() => [])]).then(([a]) => {
     if (!current()) return;
-    assignees = a.assignees; if (initialCreate) edit(null); else { list(); initialTaskId ? open(initialTaskId) : load(); }
+    assignees = a.assignees; if (initialCreate) edit(null); else if (initialTaskId) open(initialTaskId); else { list(); load(); }
   }).catch(error => {
     if (!current()) return;
-    message(uiFailure(error, {load: true}));
-    const retry = document.createElement('button'); retry.textContent = 'Retry'; retry.onclick = () => globalTasksMount(host, {agentId, heading, compact, initialTaskId, initialCreate, initialParentId, session, onCreated, onBack, embedded, onNavigate, renderRelated, onCanonical});
-    host.querySelector('.global-task-content').appendChild(retry);
+    host.querySelector('.global-task-content').replaceChildren(stateBlock('failed', uiFailure(error, {load: true}), {run: () => globalTasksMount(host, {agentId, compact, initialTaskId, initialCreate, initialParentId, session, onCreated, embedded, onNavigate, renderRelated, onCanonical})}));
   });
+  // A newer copy of the open Task replaces a form nobody has changed; a changed form keeps its text and its Save says so.
+  token.refresh = fresh => {
+    if (!current() || busy || attempt || confirming || !selected || fresh?.id !== selected.id || !(fresh.revision > selected.revision) || token.dirty()) return;
+    const top = host.scrollTop;
+    edit(taskStateObserve(null, fresh)); host.scrollTop = top;
+  };
   return token;
 }
 
 window.taskOpenGlobalCreate = function () {
   if (typeof embeddedAgentPane !== 'undefined' && embeddedAgentPane) return window.parent.taskOpenGlobalCreate();
-  if (!window.focusExpansion?.open) { toast('Focus is unavailable.'); return null; }
+  if (!window.focusExpansion?.open) { say('Focus is not available here.', {error: true}); return null; }
   return window.focusExpansion.open({title: 'New Global task', mount(host, session) {
     globalTasksMount(host, {initialCreate: true, session});
   }});

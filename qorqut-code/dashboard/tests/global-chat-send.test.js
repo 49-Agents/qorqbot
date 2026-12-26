@@ -31,7 +31,7 @@ const SCOPE = 'agent-1\ncodex\nconversation-1';
 // One composer holding `draft` and, by default, one attached file; it exercises the real send/session-command code without a browser or server.
 function composer({session, catalog, draft, refuse = null, postRefuse = null, postError = null, terminals = false, attachments = true, confirmClear = false,
   compactResult = {started: true, waits_for_session: false}}) {
-  const calls = {admitted: [], uploads: [], posts: [], banners: [], accepted: [], toasts: [], terminal: 0, loads: 0, confirmChecks: 0};
+  const calls = {admitted: [], uploads: [], posts: [], banners: [], accepted: [], terminal: 0, loads: 0, confirmChecks: 0};
   const sends = new Map(), inflight = new Map(), drafts = new Map([[SCOPE, draft]]);
   const file = {key: 'file-1', file: {name: 'notes.txt'}};
   const files = new Map([[SCOPE, attachments ? [file] : []]]);
@@ -40,7 +40,7 @@ function composer({session, catalog, draft, refuse = null, postRefuse = null, po
   const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner',
     'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT', 'GLOBAL_CHAT_DRAFTS', 'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_MAX', 'GLOBAL_CHAT_REFUSALS',
     'liveBinding', 'newRequestId', 'newestPosition', 'api', 'base', 'coreData', 'admit', 'globalChatAccept', 'post', 'agentRuntime',
-    'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'options', 'toast', 'agentTerminalView',
+    'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'options', 'agentTerminalView',
     'conversationMenu', 'window'];
   let requestId = 0;
   const values = [SCOPE, () => files.get(SCOPE) || [], () => true, session, slashCommands, () => catalog, 'Ada',
@@ -62,9 +62,9 @@ function composer({session, catalog, draft, refuse = null, postRefuse = null, po
       return {data: {cleared: {id: 'clear-1', session: 'conversation-2'}}};
     },
     agentRuntime,
-    () => true, view, () => {}, async () => { calls.loads++; }, () => {}, problem => GLOBAL_CHAT_REFUSAL_TEXT[problem.code] || "Couldn't send. Try again",
+    () => true, view, () => {}, async () => { calls.loads++; }, () => {}, problem => GLOBAL_CHAT_REFUSAL_TEXT[problem.code] || 'That did not go through.',
     {holds: () => false, busy: scope => inflight.has(scope), after: () => null, start: () => false, restore() {}, end() {}, pin: async () => null},
-    {openTerminal: () => { calls.terminal += 1; }}, text => calls.toasts.push(text), terminals ? agentTerminalView : undefined,
+    {openTerminal: () => { calls.terminal += 1; }}, terminals ? agentTerminalView : undefined,
     null, {confirm: message => { calls.confirmChecks++; calls.confirmMessages ||= []; calls.confirmMessages.push(message); return confirmClear; }}];
   const actions = new Function(...names, `let clearAttempt = null; ${sessionActionsSource} ${submitSource}; return {submit, runCompact, runClear};`)(...values);
   return {...actions, calls, sends, inflight, drafts, files, view, file, failPost(error) { currentPostError = error; }};
@@ -118,7 +118,7 @@ test('/compact sends its trimmed note to the compact endpoint and never to messa
   assert.deepEqual(chat.calls.posts, [['/root/agents/agent-1/chat/compact', {expected_binding: 'binding-0001', note: 'keep x'}]]);
   assert.deepEqual(chat.calls.admitted, []);
   assert.deepEqual(chat.calls.uploads, []);
-  assert.deepEqual(chat.calls.banners, ['Compacting: Ada is filing its handoff, then continues in a fresh conversation.']);
+  assert.deepEqual(chat.calls.banners, ['Ada is writing a summary and carries on from it.']);
   assert.equal(chat.calls.loads, 1);
   assert.equal(chat.view.getDraft(), '');
   assert.equal(chat.drafts.has(SCOPE), false);
@@ -129,7 +129,7 @@ test('bare /compact omits note, and a waiting session gets the wake-up wording',
     compactResult: {started: true, waits_for_session: true}});
   await chat.submit('/compact');
   assert.deepEqual(chat.calls.posts, [['/root/agents/agent-1/chat/compact', {}]]);
-  assert.deepEqual(chat.calls.banners, ['Ada compacts its conversation when it wakes.']);
+  assert.deepEqual(chat.calls.banners, ['Ada shortens this conversation when it wakes.']);
   assert.deepEqual(chat.calls.admitted, []);
 });
 
@@ -137,7 +137,7 @@ test('/clear waits for confirmation, then posts once and clears the draft only a
   const declined = composer({session: codexManaged, catalog: CODEX, draft: '/clear', attachments: false, confirmClear: false});
   await declined.submit('/clear');
   assert.equal(declined.calls.confirmChecks, 1);
-  assert.deepEqual(declined.calls.confirmMessages, ['Clear Ada’s conversation? Nothing from it is carried over.']);
+  assert.deepEqual(declined.calls.confirmMessages, ['Start over? Ada forgets this chat.']);
   assert.deepEqual(declined.calls.posts, []);
   assert.equal(declined.view.getDraft(), '/clear');
 
@@ -196,8 +196,8 @@ test('catalog-unknown managed commands use the exact-name fallback; a catalog-un
 test('the contract refusal texts are shown and failed commands keep their drafts', async () => {
   assert.deepEqual([GLOBAL_CHAT_REFUSAL_TEXT.session_command, GLOBAL_CHAT_REFUSAL_TEXT.compaction_off, GLOBAL_CHAT_REFUSAL_TEXT.compaction_running], [
     'Use /compact or /clear from the composer; it isn’t sent to the agent.',
-    'Qorqbot’s compaction is turned off on this installation.',
-    'A compaction is under way. Try again when it finishes.',
+    'Shortening conversations is turned off on this installation.',
+    'This conversation is being shortened. Try again when that finishes.',
   ]);
   for (const code of ['session_command', 'compaction_off', 'compaction_running']) assert.ok(GLOBAL_CHAT_REFUSALS.has(code), code);
   const compact = composer({session: codexManaged, catalog: CODEX, draft: '/compact note', attachments: false, postRefuse: 'compaction_off'});
@@ -219,10 +219,10 @@ test('on a terminal agent a command that opens a menu is sent, and the Terminal 
     const chat = composer({session: claudeTerminal, catalog, draft, terminals: true});
     await chat.submit(draft);
     assert.equal(chat.calls.admitted.length, 1, draft);
-    assert.equal(chat.calls.banners.filter(Boolean).length, 0, `${draft} is not refused`);
     assert.equal(chat.calls.terminal, opens ? 1 : 0, draft);
-    assert.equal(chat.calls.toasts.length, opens ? 1 : 0, draft);
-    if (opens) assert.match(chat.calls.toasts[0], /^Finish \/(model|cost) in Ada’s Terminal\.$/);
+    const said = chat.calls.banners.filter(Boolean);
+    assert.equal(said.length, opens ? 1 : 0, `${draft} is not refused`);
+    if (opens) assert.match(said[0], /^Finish \/(model|cost) in Ada’s Terminal\.$/);
   }
 });
 
@@ -232,7 +232,7 @@ test('a managed agent never opens a Terminal, even when the module is present', 
     await chat.submit(draft);
     assert.equal(chat.calls.admitted.length, 1, draft);
     assert.equal(chat.calls.terminal, 0, draft);
-    assert.deepEqual(chat.calls.toasts, [], draft);
+    assert.deepEqual(chat.calls.banners.filter(Boolean), [], draft);
   }
 });
 

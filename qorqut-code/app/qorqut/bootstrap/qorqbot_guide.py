@@ -46,10 +46,10 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 
 - Qorqbot downloads Claude Code and Codex itself; the owner never installs either one. With managed sessions nobody
   types a command or opens a terminal.
-- The owner connects one of them once, from the dashboard in the browser: **Settings > Model/Provider**, then **Download** if
+- The owner connects one of them once, from the dashboard in the browser: **Settings > Agents**, then **Download** if
   it is shown, then **Connect**, and sign in with their Claude or Codex account. Until one says Ready, no agent can
   start.
-- How agents run is one choice for the whole installation, in **Settings > Model/Provider** under **How agents run**:
+- How agents run is one choice for the whole installation, in **Settings > Agents** under **How agents run**:
   **Managed sessions (recommended)**, the default, or **Terminals (legacy)**. The owner can switch there or ask
   Ordubashy to switch under the current settings permissions. Explain the effect before switching: active sessions
   end and conversations carry over. Terminals require tmux and a Claude Code roster. Ordubashy can see which applies:
@@ -65,9 +65,10 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   a switch to Terminals, Qorqbot starts each agent that was on and has a conversation to continue.
 - **End session** in the session line of Chat turns a managed agent off. An agent that is off stays off until the owner
   sends it a message.
-- Which client an agent uses (Claude Code or Codex), and its model and effort, is set per agent in **Settings > Model/Provider**.
-  A model or effort change applies the next time the session opens. A client change needs the session closed (**End
-  session** first) and starts a separate conversation; the old one stays in history.
+- Which client an agent uses (Claude Code or Codex), and its model and effort, is set per agent in **Settings > Agents**.
+  A chosen model or effort applies from the agent's next message. Choosing the other client for an agent whose session is
+  open asks first, then restarts it there (**Restart on Codex**): what it is doing is interrupted, and it goes on in a
+  separate conversation; the old one stays in history.
 - Agents do not ask the owner for permission to run their tools. The only questions that reach the owner are ones an
   agent asks on purpose, shown in Chat.
 
@@ -90,7 +91,7 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
     lists the connected calendars.
   - **Journal**, **Files**, **Timeline** and **Context graph** appear in **Testing mode**.
 - **Learning Applier** is shown to the owner as **Overseer** and is available only when **Testing mode** is on
-  (**Settings > Model/Provider**). Until then its entry says "Overseer, available in testing mode only" and opens nothing. While
+  (**Settings > Agents**). Until then its entry says "Overseer, available in testing mode only" and opens nothing. While
   testing mode is off he is switched off: his session is closed and he receives no notices or reminders; they are delivered
   when testing mode is on again. With testing mode on, its pane has **Context** (the shared context the agents work from, which
   the owner can read and edit: Graph, People, Learning, Filed context) and **Changes** (proposed changes to how agents work, for review).
@@ -114,13 +115,13 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
 
 ## Settings
 
-Open **Settings** from the menu at the top left. Its sections include Connections, Model/Provider, Appearance, Notifications,
-Environment, Walkthrough and About & privacy; there is a search box at the top.
+Open **Settings** from the menu at the top left. Its sections include Connections, Agents, Appearance, Notifications,
+Environment, Projects and About & privacy; there is a search box at the top.
 
 - **Connections** (the tools the agents can use):
   - **Agent browser** is included with Qorqbot. Agents using Shared Chrome share its website sign-ins and work in separate tabs.
   - For Shared Chrome, Ordubashy can check or repair the browser with `agent_browser_manage` and open a site's sign-in page with `website_sign_in`. The owner signs in through the Shared browser in the **Browser** view. Other agents ask Ordubashy for help.
-  - Shared Chrome sites opened for sign-in are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
+  - Shared Chrome sites opened for sign-in are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. **Connect a website** there opens your Chat with the request written for the owner to send. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
   - **Extensions** are extra tools that run inside Qorqbot, so they work the same in Claude Code and Codex. They are
     listed below the websites, each with its status: OpenRouter, treg, WhatsApp, Google and Slack.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
@@ -163,12 +164,12 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     the owner's Claude account. If a Claude Code agent has one anyway, any connector action that changes something is
     blocked by Qorqbot until the owner approves that exact content in a Signoff: tell the owner in Chat, then repeat the
     identical call after approval.
-- **Model/Provider**: Claude Code and Codex status (**Download**, **Connect**), the client, model and effort of each agent,
+- **Agents**: Claude Code and Codex status (**Download**, **Connect**), the client, model and effort of each agent,
   **How agents run** (see Starting an agent) and **Testing mode** (shows Overseer).
 - **Appearance**: timezone, theme and text size. **Notifications**: desktop alerts for agent replies and Signoffs.
 - **Environment**: variables such as API keys for the agents. Changes apply the next time an agent's session opens.
-- **Walkthrough**: take it again, or replay one chapter.
-- **About & privacy**: version, folders and what stays on this computer.
+- **Projects**: archived projects, each with **Restore**.
+- **About & privacy**: version, **Check now** for updates, the walkthrough again, folders and what stays on this computer.
 
 ## Calendar
 
@@ -178,10 +179,10 @@ approval, then makes the Google app in the owner's Google account and connects i
 
 ## The walkthrough
 
-Three chapters: get started, your workspace, connect your tools. It ends in Chat:
+Three short cards: Ordubashy, Focus, and saying hello. It ends in Chat:
 the owner types "hi, help me get set up" and Ordubashy starts the get-set-up workflow, asking a few questions,
 connecting the tools the owner wants and offering voice input. Reopen it with **Walkthrough** in the menu at the top left, with **Settings >
-Walkthrough**, or in the Mac app with **Help > Show Walkthrough**.
+About & privacy**, or in the Mac app with **Help > Show Walkthrough**.
 
 ## The Mac app and the qorqbot command
 
@@ -199,7 +200,7 @@ Walkthrough**, or in the Mac app with **Help > Show Walkthrough**.
 - **Chat does not answer, or the agent shows as off**: if the owner ended the session, sending the agent a message turns
   it on. If Chat says the session could not open, it gives the reason. With Terminals, an agent that is offline has
   to be started in its Terminal first.
-- **The agent never starts**: open **Settings > Model/Provider**. The client the agent uses must say Ready; press **Download** or
+- **The agent never starts**: open **Settings > Agents**. The client the agent uses must say Ready; press **Download** or
   **Connect** if it does not. If only the other client is ready, set that one for the agent there.
 - **A message shows as not delivered or unconfirmed**: wait a moment, since the session may still be opening, then
   resend from Chat.

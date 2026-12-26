@@ -1,5 +1,5 @@
 // How agents run on this installation: as managed sessions (the default, recommended) or, as a legacy option, each in its own
-// terminal. One setting for the whole installation; only the owner changes it, here in Settings > Model/Provider.
+// terminal. One setting for the whole installation; only the owner changes it, here in Settings > Agents.
 // Server: GET /root/agents/runtime -> {mode, recommended, terminals: {available, reason, detail, agents}, busy, switching, last};
 // POST /root/agents/runtime {mode, force?, trust?} -> the same view, or a refusal (turns_running names the agents mid-turn).
 // `terminals.trusted` says whether the owner already let Qorqbot mark its agent folders as trusted in Claude Code; when not, the
@@ -62,7 +62,7 @@ const agentMode = (() => {
 
   function whyNoTerminals(terminals) {
     if (terminals.reason === 'codex_agents' && terminals.agents.length)
-      return `${listNames(terminals.agents)} ${terminals.agents.length === 1 ? 'uses' : 'use'} Codex. Only Claude Code agents can run in terminals. Set ${terminals.agents.length === 1 ? 'it' : 'them'} to Claude Code under Client, model and effort first.`;
+      return `${listNames(terminals.agents)} ${terminals.agents.length === 1 ? 'uses' : 'use'} Codex. Only Claude Code agents can run in terminals. Set ${terminals.agents.length === 1 ? 'it' : 'them'} to Claude Code under Each agent first.`;
     if (terminals.reason === 'tmux_missing') return NO_TMUX;
     return BROKEN;
   }
@@ -235,7 +235,7 @@ const agentMode = (() => {
     row.progress && [row.progress.text, row.progress.indeterminate]]);
   function rowHtml(row) {
     if (row.key === 'unreadable')
-      return `<p class="ac-load" data-am-unreadable role="status">${esc(row.notice)} <button type="button" class="quiet" data-am-retry>Try again</button></p>`;
+      return `<p class="ac-load" data-am-unreadable role="status">${esc(row.notice)} <button type="button" class="btn-line btn-sm" data-am-retry>Try again</button></p>`;
     const buttons = row.choices.map(choice => `<button type="button" role="radio" aria-checked="${choice.selected}" data-am-choice="${esc(choice.value)}"${choice.disabled ? ' disabled' : ''}${row.notice && choice.value === TERMINAL ? ' aria-describedby="am-notice"' : ''}>${esc(choice.label)}</button>`).join('');
     const bar = row.progress ? `<div class="ac-progress am-progress${row.progress.indeterminate ? ' is-indeterminate' : ''}" role="progressbar" aria-label="Switching" aria-valuemin="0" aria-valuemax="${row.progress.total || 100}"${row.progress.indeterminate ? '' : ` aria-valuenow="${row.progress.done}"`}><i${row.progress.indeterminate ? '' : ` style="width:${Math.round(100 * Math.min(row.progress.done, row.progress.total) / row.progress.total)}%"`}></i></div>` : '';
     return `<div class="st-row-text"><div class="st-label">${esc(row.label)}</div><div class="st-help" data-am-help>${esc(row.help)}</div>
@@ -243,11 +243,11 @@ const agentMode = (() => {
       ${row.notice ? `<p class="am-notice" id="am-notice" data-am-notice><i class="dot warn"></i>${esc(row.notice)}</p>` : ''}
       ${row.done ? `<p class="am-done" data-am-done role="status"><i class="dot ok"></i>${esc(row.done)}</p>` : ''}
       ${row.error ? `<p class="ac-error am-error" role="alert" data-am-error>${esc(row.error)}</p>` : ''}</div>
-      <div class="st-control"><div class="st-choice am-choice" role="radiogroup" aria-label="${esc(row.label)}">${buttons}</div></div>`;
+      <div class="st-control"><div class="seg am-choice" role="radiogroup" aria-label="${esc(row.label)}">${buttons}</div></div>`;
   }
 
   // Draws the row into `container` and drives it. Options (all optional): view (a read the caller has), read, act, onChange,
-  // openModal, toast, reload, delay, schedule, cancel. A server without the route leaves the container empty and hidden.
+  // openModal, reload, delay, schedule, cancel. A server without the route leaves the container empty and hidden.
   function mount(container, options = {}) {
     const root = document.createElement('div');
     root.className = 'am-list';
@@ -280,7 +280,7 @@ const agentMode = (() => {
     }
     const ctl = controller({view: options.view || null, live, onChange: paint, read: options.read, act: options.act, delay: options.delay,
       schedule: options.schedule, cancel: options.cancel, hidden: options.hidden,
-      onDone: (text, info) => { try { options.toast?.(text); } catch (_) { /* The row says it too. */ } reload(info && info.note ? NOTE_RELOAD_MS : RELOAD_MS); }});
+      onDone: (text, info) => { reload(info && info.note ? NOTE_RELOAD_MS : RELOAD_MS); }});
     async function submit(to, force, trust) {
       const outcome = await ctl.request(to, {force, trust});
       if (outcome.refusal) ask(busyDialog(outcome.refusal.names), () => { void submit(to, true, trust); });

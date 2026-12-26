@@ -11,7 +11,7 @@ test('right-click on a Signoff chip toggles read and unread through the attentio
   const context={document:{addEventListener(){}},window:{addEventListener(){}},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
     api:async url=>url.startsWith('/root/signoffs')?{items:[signoff]}:rows(),
     post:async(url,change)=>{posts.push(change);(change.viewed||[]).forEach(id=>viewed.add(id));(change.unviewed||[]).forEach(id=>viewed.delete(id));return rows();},
-    AbortController,coreData:x=>x,esc:String,URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,toast(){},Date};
+    AbortController,coreData:x=>x,esc:String,URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,say(){},Date};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
   const dispose=context.queue.mountSignoffs(host);await tick();await tick();
   const chip={dataset:{signoffKey:'s'},closest:selector=>selector.includes('[data-signoff-key]')?chip:null};

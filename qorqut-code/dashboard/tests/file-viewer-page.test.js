@@ -82,7 +82,7 @@ function editPage(state, {call, confirm} = {}) {
       calls.push({action, extra, options});
       return {path: '', size: 0, sha256: '0'.repeat(64), committed: false, version: null};
     }),
-    main: async () => {}, renderHead() {}, renderTools() {}, renderBody() {}, toast() {},
+    main: async () => {}, renderHead() {}, renderTools() {}, renderBody() {},
     document: {addEventListener() {}}, window: {addEventListener() {}, confirm: confirm || (() => true)},
   };
   vm.createContext(context);
@@ -172,7 +172,7 @@ test('a changed run is one edit with the text the page loaded, its occurrence an
   page.page.changeRunText(two, 'Hello');
   assert.deepEqual(plain(page.page.pageEdits()), [{old: 'Hello', occurrence: 1, new: 'Hello again'}]);
   assert.equal(second.classList.has('fv-page-changed'), false);
-  assert.equal(page.state.pageEdit.count.textContent, '1 texts changed');
+  assert.equal(page.state.pageEdit.count.textContent, '1 text changed');
 });
 
 test('Save sends the path, the hash the page loaded and the edits made to its text', async () => {
@@ -189,6 +189,15 @@ test('Save sends the path, the hash the page loaded and the edits made to its te
     edits: [{old: 'Hello', occurrence: 1, new: 'Hi'}]});
   assert.equal(page.state.pageEdit, null);      // saved: the file's own preview is shown again
   assert.equal(page.notices[0].children[0], 'Saved');
+});
+
+test('a text still open in the small editor is saved with the others', async () => {
+  const root = helloPage(), {page, state, calls} = pageEditing({meta: pageMeta}, root);
+  const [run] = state.pageEdit.runs;
+  state.pageEdit.box = {remove() {}};
+  state.pageEdit.open = {run, area: {value: 'Hello again'}};
+  await page.savePageEdit();
+  assert.deepEqual(JSON.parse(calls[0].options.body).edits, [{old: 'Hello', occurrence: 1, new: 'Hello again'}]);
 });
 
 test('a conflict keeps the frame and its edits and offers the file as it is now', async () => {

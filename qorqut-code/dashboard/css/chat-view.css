@@ -3,7 +3,11 @@
    floating header); they never restyle messages or the composer. */
 .chat-view { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; width: 100%; color: var(--fg); font-size: 15.75px; }
 .chat-view-feed { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.gchat-banner { margin: 8px 0 0; padding: 8px 12px; font-size: 12px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--fg-2); flex: none; }
+/* The chat's message line: its words, at most two buttons and a close button. */
+.gchat-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0 0; padding: 6px 6px 6px 12px; font-size: var(--text-xs); line-height: 1.5; border: 1px solid var(--line-2); border-radius: 8px; color: var(--fg-2); flex: none; }
+.gchat-banner-text { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.gchat-banner button { flex: none; }
+.gchat-banner .gchat-banner-close { width: 28px; height: 28px; padding: 0; color: var(--fg-2); }
 .gchat-banner[role="alert"] { color: var(--danger); }
 .gchat-banner[hidden], .gchat-older[hidden], .gchat-jump[hidden], .gchat-empty[hidden], .gchat-composer[hidden] { display: none; }
 .gchat-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--chat-top-inset, 0px) 2px 14px; overscroll-behavior: contain; }
@@ -11,19 +15,21 @@
 .gchat-scroll { scrollbar-width: none; }
 .gchat-scroll::-webkit-scrollbar { display: none; }
 .gchat-older { display: block; margin: 0 auto 12px; }
-.gchat-log { padding-left: 32px; display: flex; flex-direction: column; gap: 0; }
+.gchat-log { position: relative; padding-left: 32px; display: flex; flex-direction: column; gap: 0; }
 .gchat-log > .gchat-msg + .gchat-msg { margin-top:22px; }
 .gchat-log > .gchat-msg + .gchat-msg.gchat-continuation { margin-top:8px; }
 .gchat-msg { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: min(760px, 88%); }
 .gchat-bubble-row { position: relative; min-width: 0; max-width: 100%; }
 /* An invisible strip over the copy column, so moving the pointer left to them keeps the message hovered. */
 .chat-view .gchat-bubble-row::before { content: ''; position: absolute; top: 0; bottom: 0; right: 100%; width: 40px; }
-.chat-view .gchat-copy { position: absolute; right: calc(100% + 4px); top: 8px; display: grid; place-items: center; width: 28px; height: 28px; min-height: 28px; padding: 6px; border: 0; border-radius: 7px; background: none; color: var(--fg-2); opacity: 0; visibility: hidden; transition: opacity 140ms ease 300ms, visibility 0s linear 440ms; transform: none; }
+.chat-view .gchat-copy { position: absolute; right: calc(100% + 4px); top: 8px; display: grid; place-items: center; width: 28px; height: 28px; min-height: 28px; padding: 6px; border: 0; border-radius: 7px; background: none; color: var(--fg-2); opacity: 0; visibility: hidden; transition: opacity 140ms ease 300ms, visibility 0s linear 440ms; }
 .gchat-copy svg { width: 16px; height: 16px; }
 .chat-view .gchat-msg:hover .gchat-copy, .chat-view .gchat-copy:focus-visible, .chat-view .gchat-copy.copied { opacity: 1; visibility: visible; transition-delay: 0s; }
-.chat-view .gchat-copy:hover { background: var(--hover); color: var(--fg); }
+@media (hover: hover) { .chat-view .gchat-copy:hover { background: var(--hover); color: var(--fg); } }
+/* The exact time of the message, above its Copy button while that is pointed at, focused or just pressed. */
+.gchat-copy[data-when]:is(:hover, :focus-visible, .copied)::after { content: attr(data-when); position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 4; padding: 3px 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--elevated); color: var(--fg-2); font-size: var(--text-xs); font-weight: 400; line-height: 1.4; white-space: nowrap; pointer-events: none; }
 .chat-view .gchat-copy.copied { color: var(--ok); }
-@media (hover: none) { .chat-view .gchat-copy { opacity: .65; visibility: visible; } }
+@media (hover: none) { .chat-view .gchat-copy { opacity: 1; visibility: visible; } }
 @media (prefers-reduced-motion: reduce) { .chat-view .gchat-copy { transition: none; } }
 .gchat-user { align-self: flex-end; align-items: flex-end; }
 .gchat-agent { align-self: flex-start; }
@@ -42,12 +48,12 @@
 .gchat-recorded-by-agent .gchat-body { background: color-mix(in srgb, var(--fg, #f7f7f7) 7%, var(--bg, #090909)); color: inherit; text-align: left; white-space: normal; }
 .gchat-notice .gchat-body { padding: 2px 10px; border: 0; border-radius: 0; background: none; font-size: 12px; line-height: 1.45; text-align: center; white-space: pre-wrap; }
 /* Optional sender label and title: the same primitives for every conversation, never a second message style. */
-.gchat-author { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-width: 0; font-size: 11px; color: var(--fg-2); }
+.gchat-author { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-width: 0; font-size: var(--text-xs); color: var(--fg-2); }
 .gchat-agent .gchat-author { padding-left: 0; }
-.gchat-avatar { display: grid; place-items: center; flex: none; width: 22px; height: 22px; padding: 0; border: 0; font-size: 10px; }
+.gchat-avatar { display: grid; place-items: center; flex: none; width: 22px; height: 22px; padding: 0; border: 0; font-size: var(--text-xs); }
 .gchat-avatar > svg { display: block; width: 100%; height: 100%; }
 .gchat-author-name { min-width: 0; overflow-wrap: anywhere; }
-.gchat-author-name-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.gchat-author-name-hidden, .gchat-reference-state-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .gchat-title { display: block; margin-bottom: .25em; font-weight: 600; }
 /* Qorqut's own label for a system-originated input; it is not a provider role. Unverified lookalikes keep a visibly different mark. */
 .gchat-marker { display: inline; margin-right: 8px; padding: 0; border: 0; font-size: 12px; line-height: 1.45; color: var(--fg-2); vertical-align: baseline; }
@@ -62,8 +68,8 @@
 /* Compact native activity sits with message content, while other notices retain their treatment. */
 .gchat-log > .gchat-msg.gchat-activity-marker { align-self: flex-start; align-items: flex-start; max-width: min(760px, 100%); margin-top: 3px; margin-bottom: 3px; }
 .gchat-log > .gchat-activity-marker + .gchat-msg { margin-top: 3px; }
-.gchat-notice.gchat-activity-marker .gchat-body:has(> .gchat-marker:only-child) { display: block; padding: 0; text-align: left; white-space: normal; font-size: 11px; line-height: 1.4; }
-.gchat-activity-marker .gchat-compact-activity { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.gchat-notice.gchat-activity-marker .gchat-body:has(> .gchat-marker:only-child) { display: block; padding: 0; text-align: left; white-space: normal; font-size: var(--text-xs); line-height: 1.4; }
+.gchat-activity-marker .gchat-compact-activity { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; font-size: var(--text-xs); line-height: 1.4; overflow-wrap: anywhere; }
 .gchat-activity-recipient { display: inline-flex; flex: 0 0 16px; width: 16px; height: 16px; }
 .gchat-activity-recipient svg { display: block; width: 16px; height: 16px; }
 .gchat-pending.gchat-notice .gchat-state { text-align: center; }
@@ -86,10 +92,10 @@
 .gchat-references { display:flex; flex-wrap:wrap; gap:6px; max-width:100%; padding:0 12px 8px; box-sizing:border-box; }
 .gchat-agent .gchat-references { padding-left:0; }
 .gchat-user .gchat-references { justify-content:flex-end; }
-.gchat-reference { display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:100%; padding:5px 8px; border:1px solid var(--line); border-radius:6px; background:var(--hover); color:var(--fg); font:inherit; font-size:11px; }
+.gchat-reference { display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:100%; padding:5px 8px; border:1px solid var(--line); border-radius:6px; background:var(--hover); color:var(--fg); font:inherit; font-size:var(--text-xs); }
 .gchat-reference svg { width:14px; height:14px; flex:none; }
 .gchat-reference>span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.gchat-reference small { flex:none; font-size:10px; color:var(--fg-2); }
+.gchat-reference small { flex:none; font-size:var(--text-xs); color:var(--fg-2); }
 .gchat-reference:disabled { opacity:.6; cursor:not-allowed; }
 /* Pending uploads keep their file cards; saved file references use the flat rows below.
    Type accents reuse the dashboard palette; filenames stay the primary label. */
@@ -98,16 +104,16 @@
 .gchat-file-card[data-file-kind="pdf"] { --file-color:var(--danger); }
 .gchat-file-card[data-file-kind="sheet"] { --file-color:var(--ok); }
 .gchat-file-card[data-file-kind="code"], .gchat-file-card[data-file-kind="archive"] { --file-color:var(--warn); }
-button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9%, var(--surface)); border-color:color-mix(in srgb, var(--file-color) 38%, transparent); color:var(--fg); transform:none; }
+button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9%, var(--surface)); border-color:color-mix(in srgb, var(--file-color) 38%, transparent); color:var(--fg); }
 .gchat-file-card:focus-visible, .gchat-file-card button:focus-visible { outline:2px solid var(--file-color); outline-offset:2px; }
 .gchat-file-card .gchat-file-icon { display:grid; place-items:center; flex:none; width:28px; height:32px; border-radius:5px; background:color-mix(in srgb, var(--file-color) 12%, transparent); color:var(--file-color); }
 .gchat-file-card .gchat-file-icon svg { width:18px; height:18px; }
 .gchat-file-card .gchat-file-label { display:flex; flex-direction:column; align-items:flex-start; gap:1px; min-width:0; overflow:hidden; }
 .gchat-file-name { display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
-.gchat-file-card small { font-size:10px; font-weight:400; color:var(--file-color); }
+.gchat-file-card small { font-size:var(--text-xs); font-weight:400; color:var(--file-color); }
 .gchat-entry-actions { display:flex; flex-wrap:wrap; gap:6px; padding:0 12px; }
 .gchat-agent .gchat-entry-actions { padding-left:0; }
-.gchat-entry-actions button { min-height: 26px; padding: 2px 9px; font-size: 11px; }
+.gchat-entry-actions button { min-height: 26px; padding: 2px 9px; font-size: var(--text-xs); }
 .gchat-preview-window { position:absolute; z-index:5; top:calc(var(--chat-top-inset, 0px) + 10px); right:12px; display:flex; flex-direction:column; width:min(520px,calc(100% - 24px)); height:min(380px,65%); max-width:calc(100% - 24px); max-height:calc(100% - var(--chat-top-inset, 0px) - 20px); min-width:min(240px,calc(100% - 24px)); min-height:min(180px,calc(100% - var(--chat-top-inset, 0px) - 20px)); resize:both; overflow:hidden; box-sizing:border-box; border:1px solid var(--line-2); border-radius:9px; background:var(--bg); color:var(--fg); box-shadow:0 10px 32px #0005; }
 .gchat-preview-window[hidden] { display:none; }
 .gchat-preview-window>header { display:flex; align-items:center; gap:6px; padding:5px 8px; flex:none; border-bottom:1px solid var(--line); }
@@ -115,18 +121,24 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-preview-window>header button, .gchat-preview-open { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; padding:0; border:0; color:var(--fg-2); font-size:18px; text-decoration:none; }
 .gchat-preview-content { flex:1; min-height:0; overflow:auto; }
 .gchat-preview-content>iframe, .gchat-preview-content>img { display:block; width:100%; height:100%; border:0; object-fit:contain; }
-.gchat-state { font-size: 11px; color: var(--fg-2); }
-.gchat-time { padding:0 12px; font-size:10px; line-height:1.4; color:var(--fg-2); font-variant-numeric:tabular-nums; }
+.gchat-state { font-size: var(--text-xs); color: var(--fg-2); }
+.gchat-time { padding:0 12px; font-size:var(--text-xs); line-height:1.4; color:var(--fg-2); font-variant-numeric:tabular-nums; }
 .gchat-agent .gchat-time { padding-left:0; }
+/* The day line spans the whole chat although it belongs to the first message of the day: it is laid over the space kept above that message. */
+.gchat-msg:has(> .gchat-day) { padding-top:30px; }
+.gchat-day { position:absolute; left:0; right:0; margin-top:-30px; display:flex; align-items:center; gap:12px; font-size:var(--text-xs); line-height:20px; color:var(--fg-2); }
+.gchat-day::before, .gchat-day::after { content:''; flex:1; height:1px; background:var(--line); }
 .gchat-state[data-state="failed"], .gchat-state[data-state="uncertain"], .gchat-state[data-state="undelivered"] { color: var(--danger); }
 .gchat-pending .gchat-state { max-width: 100%; }
 .gchat-pending[data-state="waiting"] .gchat-body, .gchat-pending[data-state="submitting"] .gchat-body { opacity: .7; }
 .gchat-pending-list { padding-left: 32px; display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
 .gchat-pending-list:empty { display: none; }
 .gchat-pending-actions { display: inline-flex; gap: 6px; }
-.gchat-pending-actions button { min-height: 26px; padding: 2px 9px; font-size: 11px; }
+.gchat-pending-actions button { min-height: 26px; padding: 2px 9px; font-size: var(--text-xs); }
 .gchat-empty { padding: 24px 8px; color: var(--fg-2); text-align: center; }
-.gchat-jump { position: absolute; right: 18px; bottom: 12px; z-index: 3; }
+/* It lies over the messages, so it has its own solid ground. */
+.chat-view .gchat-jump { position: absolute; right: 18px; bottom: 12px; z-index: 3; min-width: 36px; padding: 0 12px; border: 1px solid var(--line-2); background: var(--elevated); box-shadow: var(--shadow-float); }
+@media (hover: hover) { .chat-view .gchat-jump:hover { background: color-mix(in srgb, var(--fg) 8%, var(--elevated)); } }
 /* The composer carries its own typography so it looks the same when a wrapper hosts the form outside the view. */
 .gchat-composer { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; padding:10px; border:1px solid var(--line-2); border-radius:32px; background:color-mix(in srgb, var(--fg) 9%, var(--bg)); box-sizing:border-box; flex:none; color:var(--fg); font-size:calc(15.75px * .935); line-height:1.55; }
 .gchat-composer:has(.gchat-attach) { grid-template-columns:minmax(0,1fr) auto auto; }
@@ -138,7 +150,7 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-attachments[hidden], .gchat-composer input[type="file"][hidden] { display:none; }
 .gchat-attachments { display:flex; flex-wrap:wrap; gap:6px; grid-column:1 / -1; padding:3px 5px; }
 .gchat-file-choice button { flex:none; border:0; padding:0; min-height:22px; height:22px; width:22px; border-radius:5px; background:none; color:var(--fg-2); font-size:16px; font-weight:400; }
-.gchat-file-choice button:hover { background:var(--hover); color:var(--fg); transform:none; }
+@media (hover:hover) { .gchat-file-choice button:hover { color:var(--fg); } }
 .gchat-composer .gchat-attach { display:inline-flex; align-items:center; justify-content:center; flex:none; width:36px; height:36px; min-height:36px; padding:8px; border:1px solid var(--line); border-radius:50%; background:var(--hover); }
 .gchat-attach:disabled { opacity:.4; }
 /* Voice input: the microphone sits between Attach and Send, and is absent until the OpenRouter extension is installed. */
@@ -157,11 +169,15 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 @media (prefers-reduced-motion:reduce) { .gchat-mic-spinner { animation-duration:2.4s; } }
 @keyframes gchat-mic-pulse { 0%, 100% { box-shadow:0 0 0 0 rgba(255,69,58,.35); } 50% { box-shadow:0 0 0 5px rgba(255,69,58,0); } }
 @media (prefers-reduced-motion:reduce) { .gchat-composer .gchat-mic[data-state="recording"] { animation:none; } }
-/* A floating microphone outside a composer (the Focus notes, js/focus-text.js): same button, pulse, spinner and waveform. */
+/* A floating microphone outside a composer (the Focus notes, js/focus-journal.js): same button, pulse, spinner and waveform. */
 .gchat-voice-float { display:flex; align-items:center; gap:8px; }
 .gchat-voice-float .gchat-mic[hidden], .gchat-voice-float .gchat-wave[hidden] { display:none; }
+/* What went wrong stands beside the button here; in a chat it goes to the message line. */
+.gchat-voice-note { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; box-sizing:border-box; min-width:0; max-width:min(360px, 100%); padding:6px 6px 6px 12px; border:1px solid var(--line-2); border-radius:10px; background:var(--elevated); box-shadow:var(--shadow-float); color:var(--danger); font-size:var(--text-xs); line-height:1.45; }
+.gchat-voice-note > span { flex:1 1 140px; min-width:0; overflow-wrap:anywhere; }
+.gchat-voice-note-close { flex:none; width:28px; height:28px; padding:0; color:var(--fg-2); font-size:16px; font-weight:400; }
 .gchat-voice-float .gchat-mic { display:inline-flex; align-items:center; justify-content:center; flex:none; width:36px; height:36px; min-height:36px; padding:8px; border:1px solid var(--line); border-radius:50%; background:color-mix(in srgb, var(--fg) 9%, var(--bg)); color:var(--fg-2); }
-.gchat-voice-float .gchat-mic:hover { color:var(--fg); }
+@media (hover:hover) { .gchat-voice-float .gchat-mic:hover { color:var(--fg); } }
 .gchat-voice-float .gchat-mic:disabled { opacity:.4; }
 .gchat-voice-float .gchat-mic[data-state="recording"] { border-color:#FF453A; background:color-mix(in srgb, #FF453A 14%, var(--bg)); color:#FF453A; animation:gchat-mic-pulse 1.4s ease-in-out infinite; }
 .gchat-voice-float .gchat-mic[data-state="working"] { opacity:1; color:var(--fg); }
@@ -199,12 +215,10 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-composer.gchat-composer-tucked:not(:has(> .wfpanel:not([hidden]))) { padding-top:0; border-color:transparent; background-color:transparent; }
 @media (prefers-reduced-motion:reduce) { .gchat-composer, .gchat-composer > * { transition:opacity .12s ease; } }
 .gchat-composer:focus-within { border-color:color-mix(in srgb, var(--fg) 22%, transparent); }
-.gchat-send { flex:none; min-height:36px; height:36px; padding:5px 11px; border-radius:18px; }
-/* The primary button look is the shared Send in every host; Focus's secondary-button restyle (.agfocus button) never applies to it. */
-.gchat-composer .gchat-send, .agfocus .gchat-composer .gchat-send { min-height:36px; height:36px; padding:5px 11px; border-radius:18px; border:0; background:var(--accent); color:var(--accent-fg); font-weight:700; font-size:11.5px; line-height:inherit; }
+.gchat-composer .gchat-send { flex:none; min-height:36px; padding:5px 11px; border-radius:18px; background:var(--accent); color:var(--accent-fg); font-weight:700; line-height:inherit; }
 .gchat-composer .gchat-send.gchat-icon-send { width:36px; padding:0; }
 .gchat-send.gchat-icon-send svg { width:22px; height:22px; }
-.gchat-composer .gchat-send:hover, .agfocus .gchat-composer .gchat-send:hover { background: #fff; color: var(--accent-fg); }
+@media (hover: hover) { .gchat-composer .gchat-send:hover { background: var(--fill-hover); } }
 @media (max-width: 800px) { .gchat-msg { max-width: 96%; } }
 
 /* Relayed Telegram input stays compact until the owner opens it. */
@@ -223,27 +237,24 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-typed { display:flex; flex-direction:column; align-items:flex-start; gap:7px; max-width:100%; padding:3px 0 8px; box-sizing:border-box; }
 .gchat-typed:empty { display:none; }
 .gchat-project-reference { cursor:default; }
-.chat-view .gchat-task-reference:not(.gchat-reference-block), .agfocus .chat-view button.gchat-task-reference:not(.gchat-reference-block) { display:inline-flex; align-items:center; min-height:0; height:auto; margin:0; padding:2px 0; border:0; border-radius:4px; background:transparent; box-shadow:none; color:var(--fg); font:inherit; font-size:11px; cursor:default; }
-.chat-view button.gchat-task-reference:not(.gchat-reference-block), .agfocus .chat-view button.gchat-task-reference:not(.gchat-reference-block) { cursor:pointer; }
+.chat-view .gchat-task-reference:not(.gchat-reference-block) { display:inline-flex; align-items:center; min-height:0; height:auto; margin:0; padding:2px 0; border:0; border-radius:4px; background:transparent; box-shadow:none; color:var(--fg); font:inherit; font-size:var(--text-xs); cursor:default; }
+.chat-view button.gchat-task-reference:not(.gchat-reference-block) { cursor:pointer; }
 /* Keep the latest native Task-reference affordance inside the existing box. */
-.chat-view button.gchat-task-reference:not(.gchat-reference-block):hover, .agfocus .chat-view button.gchat-task-reference:not(.gchat-reference-block):hover { background:color-mix(in srgb, var(--fg) 7%, transparent); box-shadow:inset 0 0 0 1px var(--line-2); color:var(--fg); transform:none; }
-.chat-view button.gchat-task-reference:not(.gchat-reference-block):hover > span:not(.gchat-task-state) { text-decoration:underline; }
+@media (hover:hover) {
+  .chat-view button.gchat-task-reference:not(.gchat-reference-block):hover { background:color-mix(in srgb, var(--fg) 7%, transparent); box-shadow:inset 0 0 0 1px var(--line-2); }
+  .chat-view button.gchat-task-reference:not(.gchat-reference-block):hover > span:not(.gchat-task-state) { text-decoration:underline; }
+}
 .chat-view button.gchat-task-reference:not(.gchat-reference-block):focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; border-radius:4px; }
-.gchat-project-reference .gchat-project-icon { display:inline-flex; align-items:center; flex:none; color:var(--fg-2); }
-.gchat-project-reference .gchat-project-icon svg { width:14px; height:14px; }
-/* Tab reference: a button chip. The page title is untrusted text clipped to one line; the agent's name beside it is secondary.
-   The global filled-pill button (fixed height, white hover, scale) is reset here; :not(:disabled) lifts the hover above theme-light.css's
-   `:root[data-theme="light"] button:hover`, which would otherwise make it dark with white text. */
+/* Tab reference: a button chip. The page title is untrusted text clipped to one line; the agent's name beside it is secondary. */
 .chat-view button.gchat-tab-reference, .sg-browser-tab button.gchat-tab-reference { justify-content:flex-start; height:auto; min-height:0; margin:0; line-height:1.35; text-align:left; transition:none; cursor:pointer; box-sizing:border-box; }
-.chat-view button.gchat-tab-reference:hover:not(:disabled), .sg-browser-tab button.gchat-tab-reference:hover:not(:disabled) { background:color-mix(in srgb, var(--fg) 9%, transparent); border-color:var(--line-2); color:var(--fg); transform:none; }
-.chat-view button.gchat-tab-reference:active, .sg-browser-tab button.gchat-tab-reference:active { transform:none; }
+@media (hover:hover) { .chat-view button.gchat-tab-reference:hover, .sg-browser-tab button.gchat-tab-reference:hover { background:color-mix(in srgb, var(--fg) 9%, transparent); border-color:var(--line-2); } }
 .chat-view button.gchat-tab-reference:focus-visible, .sg-browser-tab button.gchat-tab-reference:focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; }
 .gchat-tab-reference .gchat-tab-icon { display:inline-flex; align-items:center; flex:none; overflow:visible; color:var(--fg-2); }
 .gchat-tab-reference .gchat-tab-title { flex:0 1 auto; unicode-bidi:isolate; }
-.gchat-tab-reference .gchat-tab-agent { flex:0 0 auto; max-width:45%; color:var(--fg-2); font-size:10px; unicode-bidi:isolate; }
+.gchat-tab-reference .gchat-tab-agent { flex:0 0 auto; max-width:45%; color:var(--fg-2); font-size:var(--text-xs); unicode-bidi:isolate; }
 .gchat-reference-unavailable { color:var(--fg-2); cursor:not-allowed; }
 .gchat-reference-block { display:flex; align-items:flex-start; justify-content:flex-start; gap:12px; width:100%; max-width:100%; min-width:0; height:auto; min-height:0; margin:0; padding:8px 10px; border:0; border-radius:6px; background:transparent; box-shadow:none; color:var(--fg); font:inherit; font-size:13px; font-weight:400; line-height:1.45; text-align:left; transition:none; cursor:pointer; box-sizing:border-box; }
-.gchat-reference-block:hover:not(:disabled) { color:var(--fg); background:var(--hover); box-shadow:inset 0 0 0 1px var(--line-2); transform:none; }
+@media (hover:hover) { .gchat-reference-block:hover:not(:disabled) { background:var(--hover); box-shadow:inset 0 0 0 1px var(--line-2); } }
 .gchat-reference-block:focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; }
 .gchat-reference-block:disabled { cursor:not-allowed; }
 .gchat-reference-block>.gchat-reference-icon { display:inline-flex; align-items:center; justify-content:center; width:18px; height:20px; flex:none; overflow:visible; color:var(--fg-2); white-space:normal; }
@@ -251,16 +262,15 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-reference-icon .task-type-icon { width:16px; height:16px; }
 .gchat-reference-block>.gchat-reference-content { display:grid; flex:1 1 auto; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:1px 8px; min-width:0; overflow:visible; text-overflow:clip; white-space:normal; }
 .gchat-reference-title { min-width:0; overflow-wrap:anywhere; white-space:normal; }
-.gchat-reference-count { color:var(--fg-2); font-size:11px; white-space:nowrap; }
-.gchat-reference-detail { grid-column:1 / -1; min-width:0; overflow:visible; color:var(--fg-2); font-size:11px; line-height:1.35; overflow-wrap:anywhere; white-space:normal; }
+.gchat-reference-detail { grid-column:1 / -1; min-width:0; overflow:visible; color:var(--fg-2); font-size:var(--text-xs); line-height:1.35; overflow-wrap:anywhere; white-space:normal; }
 .gchat-signoff-reference { width:100%; max-width:none; min-width:0; }
 .gchat-browser-slot { width:360px; max-width:100%; }
 .gchat-browser { display:flex; flex-direction:column; width:100%; border:1px solid var(--line-2); border-radius:9px; overflow:hidden; background:var(--bg); }
 .gchat-browser>header { display:flex; align-items:center; gap:7px; padding:5px 8px; border-bottom:1px solid var(--line); flex:none; }
 .gchat-browser>header>svg { width:14px; height:14px; flex:none; color:var(--fg-2); }
 .gchat-browser-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
-.gchat-browser>header button { display:grid; place-items:center; width:26px; height:26px; padding:0; border:0; border-radius:5px; background:none; color:var(--fg-2); font-size:18px; font-weight:400; transform:none; }
-.gchat-browser>header button:hover { background:var(--hover); color:var(--fg); }
+.gchat-browser>header button { display:grid; place-items:center; width:26px; height:26px; padding:0; border:0; border-radius:5px; background:none; color:var(--fg-2); font-size:18px; font-weight:400; }
+@media (hover:hover) { .gchat-browser>header button:hover { color:var(--fg); } }
 .gchat-browser-page { height:210px; background:#fff; display:flex; align-items:center; justify-content:center; overflow:hidden; }
 .gchat-browser-frame { display:block; width:100%; height:100%; border:0; }
 .gchat-browser.is-expanded { position:fixed; z-index:30; top:12px; left:12px; right:12px; bottom:12px; width:auto; max-width:1100px; margin:0 auto; box-shadow:0 12px 40px rgba(0,0,0,.55); }
@@ -278,17 +288,17 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-attachment > .gchat-reference-block { align-self:stretch; width:100%; }
 .gchat-ref-rows { display:flex; flex-direction:column; min-width:0; }
 .gchat-reference-row { display:block; width:100%; max-width:none; margin:0; align-self:stretch; }
-.chat-view .gchat-ref-row, .agfocus .chat-view .gchat-ref-row { display:flex; align-items:center; gap:12px; width:100%; min-width:0; height:auto; min-height:34px; margin:0; padding:8px 10px; border:0; border-radius:6px; background:none; box-shadow:none; color:var(--fg); font:inherit; font-size:13px; font-weight:400; line-height:1.45; text-align:left; text-decoration:none; transform:none; }
-.chat-view :is(button,a).gchat-ref-row, .agfocus .chat-view :is(button,a).gchat-ref-row { cursor:pointer; }
+.chat-view .gchat-ref-row { display:flex; align-items:center; gap:12px; width:100%; min-width:0; height:auto; min-height:34px; margin:0; padding:8px 10px; border:0; border-radius:6px; background:none; box-shadow:none; color:var(--fg); font:inherit; font-size:13px; font-weight:400; line-height:1.45; text-align:left; text-decoration:none; }
+.chat-view :is(button,a).gchat-ref-row { cursor:pointer; }
 /* No shift: the 1px outline and wash are inset into the row's own box. A disabled row keeps none of them. */
-.chat-view :is(button,a).gchat-ref-row:not(:disabled):hover, .agfocus .chat-view :is(button,a).gchat-ref-row:not(:disabled):hover { background:var(--hover); box-shadow:inset 0 0 0 1px var(--line-2); color:var(--fg); transform:none; }
+@media (hover:hover) { .chat-view :is(button,a).gchat-ref-row:not(:disabled):hover { background:var(--hover); box-shadow:inset 0 0 0 1px var(--line-2); } }
 .chat-view :is(button,a).gchat-ref-row:focus-visible { outline:2px solid var(--fg-2); outline-offset:-2px; border-radius:6px; }
 .gchat-ref-row[disabled] { opacity:.6; cursor:not-allowed; }
 .gchat-ref-row-icon { display:inline-flex; align-items:center; justify-content:center; flex:none; width:18px; height:18px; color:var(--fg-2); }
 .gchat-ref-row-icon svg { width:16px; height:16px; }
 /* The title is the row's flexible text: it wraps instead of truncating, in a record thread and in native chat. */
 .gchat-ref-row > .gchat-ref-row-title, .chat-view .gchat-ref-row > span:not([class]) { flex:1 1 auto; min-width:0; overflow:visible; white-space:normal; text-overflow:clip; overflow-wrap:anywhere; }
-.gchat-ref-row-meta { flex:none; max-width:100%; font-size:11.5px; color:var(--fg-2); }
+.gchat-ref-row-meta { flex:none; max-width:100%; font-size:var(--text-xs); color:var(--fg-2); }
 .gchat-ref-row-host { flex:0 1 auto; max-width:45%; margin-left:auto; text-align:right; overflow-wrap:anywhere; }
 .gchat-ref-row-unavailable { color:var(--fg-2); cursor:not-allowed; }
 .gchat-ref-row-unavailable .gchat-ref-row-title { color:var(--fg-2); }
@@ -324,18 +334,16 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-composer .gchat-model:hover, .gchat-model[aria-expanded="true"] { color:var(--fg); }
 .gchat-model:focus-visible, .gchat-model-menu button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .gchat-model-menu { position:absolute; left:0; bottom:calc(100% + 8px); z-index:20; width:min(330px, calc(100vw - 48px)); max-height:min(60vh, 460px); overflow-y:auto; overscroll-behavior:contain; padding:6px; border:1px solid var(--line-2); border-radius:14px; background:color-mix(in srgb, var(--fg) 7%, var(--bg)); box-shadow:0 12px 32px rgba(0,0,0,.45); font-size:13px; line-height:1.35; }
-.gchat-model-head { margin:8px 8px 4px; color:var(--fg-2); font-size:11px; letter-spacing:.04em; text-transform:uppercase; }
+.gchat-model-head { margin:8px 8px 4px; color:var(--fg-2); font-size:var(--text-xs); letter-spacing:.04em; text-transform:uppercase; }
 .gchat-model-menu .gchat-model-item { display:grid; justify-content:stretch; justify-items:start; gap:1px; width:100%; height:auto; min-height:0; padding:6px 8px; border:0; border-radius:8px; background:none; color:var(--fg); text-align:left; font-size:13px; font-weight:500; }
-.gchat-model-item small { color:var(--fg-2); font-size:11.5px; font-weight:400; }
+.gchat-model-item small { color:var(--fg-2); font-size:var(--text-xs); font-weight:400; }
 .gchat-model-item[aria-pressed="true"], .gchat-model-menu .gchat-model-item:hover { background:var(--hover); }
 .gchat-model-item[aria-pressed="true"] span::after { content:" ✓"; color:var(--fg-2); }
 .gchat-model-menu .gchat-model-older { display:block; text-align:left; height:auto; min-height:0; padding:6px 8px; border:0; background:none; color:var(--fg-2); font-size:12px; font-weight:500; }
 .gchat-model-efforts { display:flex; flex-wrap:wrap; gap:4px; padding:2px 6px 6px; }
 .gchat-model-efforts button { height:26px; min-height:0; padding:0 9px; border:1px solid var(--line); border-radius:13px; background:none; color:var(--fg-2); font-size:12px; font-weight:500; }
-/* The app's button style centres a button's content and grows it on hover; the pill and the menu rows do neither. */
-.gchat-composer .gchat-model:hover, .gchat-composer .gchat-model:active, .gchat-model-menu button:hover, .gchat-model-menu button:active { transform:none; }
 .gchat-model-efforts button[aria-pressed="true"] { background:var(--fg); border-color:var(--fg); color:var(--bg); }
-.gchat-model-note { margin:4px 8px 2px; color:var(--fg-2); font-size:11.5px; }
+.gchat-model-note { margin:4px 8px 2px; color:var(--fg-2); font-size:var(--text-xs); }
 /* The conversation actions button sits after the model pill and before the existing composer controls. */
 .gchat-composer:has(> .gchat-convo-wrap:not([hidden])) { position:relative; grid-template-columns:minmax(0,1fr) auto auto; }
 .gchat-composer:has(> .gchat-convo-wrap:not([hidden])) textarea { grid-column:1 / -1; }
@@ -346,16 +354,15 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-composer:has(.gchat-attach):has(> .gchat-wave:not([hidden])):has(> .gchat-convo-wrap:not([hidden])) { grid-template-columns:minmax(0,1fr) auto auto auto auto auto; }
 .gchat-convo-wrap { grid-column:auto; justify-self:end; align-self:center; }
 .gchat-composer .gchat-convo { display:inline-flex; align-items:center; justify-content:center; flex:none; width:36px; height:36px; min-height:36px; padding:8px; border:1px solid var(--line); border-radius:50%; background:var(--hover); color:var(--fg-2); }
-.gchat-composer .gchat-convo:hover, .gchat-composer .gchat-convo:active, .gchat-composer .gchat-convo[aria-expanded="true"] { color:var(--fg); transform:none; }
+.gchat-composer .gchat-convo:hover, .gchat-composer .gchat-convo[aria-expanded="true"] { color:var(--fg); }
 .gchat-composer .gchat-convo:focus-visible, .gchat-convo-menu button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .gchat-convo-menu[hidden], .gchat-convo-wrap[hidden] { display:none; }
 .gchat-convo-menu { position:absolute; right:8px; bottom:calc(100% + 8px); z-index:20; width:min(330px, calc(100% - 16px)); max-height:min(60vh, 460px); overflow-y:auto; overscroll-behavior:contain; padding:6px; border:1px solid var(--line-2); border-radius:14px; background:color-mix(in srgb, var(--fg) 7%, var(--bg)); box-shadow:0 12px 32px rgba(0,0,0,.45); font-size:13px; line-height:1.35; }
 .gchat-convo-menu .gchat-convo-item { display:grid; justify-content:stretch; justify-items:start; gap:2px; width:100%; height:auto; min-height:0; padding:8px; border:0; border-radius:8px; background:none; color:var(--fg); text-align:left; font-size:13px; font-weight:500; }
-.gchat-convo-item small { color:var(--fg-2); font-size:11.5px; font-weight:400; }
-.gchat-convo-menu .gchat-convo-item:hover, .gchat-convo-menu .gchat-convo-item:focus-visible { background:var(--hover); color:var(--fg); transform:none; }
+.gchat-convo-item small { color:var(--fg-2); font-size:var(--text-xs); font-weight:400; }
+.gchat-convo-menu .gchat-convo-item:focus-visible { background:var(--hover); }
 .gchat-convo-confirm { margin:7px 8px 10px; color:var(--fg); font-size:13px; line-height:1.45; }
 .gchat-convo-actions { display:flex; justify-content:flex-end; gap:6px; padding:0 2px 2px; }
 .gchat-convo-actions button { min-height:32px; height:32px; padding:0 12px; }
-.gchat-convo-actions button:hover, .gchat-convo-actions button:active { transform:none; }
 /* The stop square is 1.6 times its first size (16px). */
 .gchat-composer .gchat-send.gchat-stop svg { width:25.6px; height:25.6px; }

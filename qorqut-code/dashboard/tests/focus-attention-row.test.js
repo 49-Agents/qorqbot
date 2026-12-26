@@ -59,7 +59,7 @@ browserTest('session-creation Signoffs wear the lightning icon and group 3 pendi
       window.esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
       window.coreData = r => r;
       window.accessLost = () => false;
-      window.toast = () => {};
+      window.say = () => {};
       window.remAttempts = new Map();
       window.remVerifiedOwner = async () => 'o1';
       window.api = async url => url.startsWith('/root/signoffs') ? {items: window.__rows.map(r => ({...r})), next_cursor: null} : {items: []};

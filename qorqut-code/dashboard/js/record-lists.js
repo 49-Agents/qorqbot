@@ -115,7 +115,7 @@ function recordListsFileButton(path) {
     event.stopPropagation();
     if (typeof agentFilePreviewOpen !== 'function') return;
     Promise.resolve(agentFilePreviewOpen({href: path, title: String(path).split('/').filter(Boolean).pop() || 'File'}))
-      .catch(() => toast('Could not open the file preview.'));
+      .catch(() => say('Could not open the file preview.', {at: button, error: true}));
   };
   button.onkeydown = event => event.stopPropagation();
   return button;
@@ -187,7 +187,6 @@ function recordListsMount(p) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'attention-chip agfocus-surface-chip';
-    button.dataset.recordList = list.id;
     button.title = list.label;
     button.setAttribute('aria-label', list.label);
     button.setAttribute('aria-pressed', String(list.id === s.selected));

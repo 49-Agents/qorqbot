@@ -81,22 +81,28 @@ function xcSeenReply(sessionId) { return xcSeenReplies.get(String(sessionId || '
 function xcRememberSeen(sessionId, key) { if (key) xcSeenReplies.set(String(sessionId || ''), String(key)); }
 
 // ---- what the composer keeps per session: the unsent draft survives switching sessions, tabs and reloads
-const xcDrafts = new Map();          // session id -> unsent text, as the agent chat keeps its drafts
-function xcDraftKey(sessionId) { return `qorqut.expertChat.draft.${String(sessionId || '')}`; }
-function xcReadDraft(sessionId) {
-  const id = String(sessionId || '');
-  if (xcDrafts.has(id)) return xcDrafts.get(id);
-  try { return localStorage.getItem(xcDraftKey(id)) || ''; } catch (_) { return ''; }
-}
-function xcSaveDraft(sessionId, text) {
-  const id = String(sessionId || ''), value = String(text || '');
-  if (value.trim()) xcDrafts.set(id, value); else xcDrafts.delete(id);
-  // Kept in the browser too, so a reload keeps it; a page without storage keeps it in memory only.
-  try { if (value.trim()) localStorage.setItem(xcDraftKey(id), value); else localStorage.removeItem(xcDraftKey(id)); } catch (_) { /* memory only */ }
-}
+// (js/feedback.js draftStore, kept in this browser).
+let xcDrafts = null;
+function xcDraft() { return xcDrafts ||= draftStore('qorqut.expertChat.draft.'); }
 // Messages this page sent that the conversation does not show yet, kept when their chat closes: the box was already
 // emptied for them, so the next opening of that session shows them again, still waiting or with their Resend.
 const xcUnsent = new Map();          // session id -> pending items
+// How many messages of a session still need the owner: the failed ones, and in a chat that is closed also the waiting
+// ones, because they go again only while their chat is open.
+function xcUnsentCount(sessionId) {
+  const id = String(sessionId || '');
+  if (xcShown?.id === id && !xcShown.closed()) return xcShown.failed();
+  return (xcUnsent.get(id) || []).filter(item => item.state === 'failed' || item.state === 'waiting').length;
+}
+// The session rows show that count (js/expert-agents.js); they are painted again only when one of them changed.
+let xcUnsentTold = '';
+function xcTellRows() {
+  const counts = [...new Set([...xcUnsent.keys(), xcShown?.id].filter(Boolean))].map(id => [id, xcUnsentCount(id)]).filter(([, count]) => count);
+  const now = JSON.stringify(counts);
+  if (now === xcUnsentTold) return;
+  xcUnsentTold = now;
+  window.expertAgentsRepaintRows?.();
+}
 // ---- a message shown the moment it is sent, until the conversation itself shows it
 // How many owner entries already carry this exact text: the sent message is in the conversation once there is one more.
 function xcOwnerCount(entries, text) {
@@ -156,6 +162,7 @@ function expertAgentsOpenChat(session) {
   if (host.querySelector('.gchat-takeover') && view.clearPairedSource?.() === false) return false;
   xcShown?.dispose();
   xcShown = xcChatMount(id, session, host, view);
+  xcTellRows();
   xcPaintTrigger(!!xcShown);
   return !!xcShown;
 }
@@ -164,6 +171,7 @@ function expertAgentsCloseChat() {
   if (!shown) return;
   xcShown = null;
   shown.dispose();
+  xcTellRows();
   xcPaintTrigger(false);
   // Back exactly as the thread path returns: the main chat's own node in its host, then a fresh read of it.
   if (xcActiveView() === shown.area) shown.area.clearPairedSource?.();
@@ -217,6 +225,7 @@ function xcChatMount(id, session, host, area) {
     paintActivity();
     paintElsewhere();
     checkSeen();
+    xcTellRows();
   }
   // While another client holds the conversation, one line above the box says where it is open and that the next message
   // continues it here: the first message sent from Qorqbot takes it over.
@@ -359,7 +368,7 @@ function xcChatMount(id, session, host, area) {
       state: 'waiting', stateLabel: waitingLabel()}];
     chat.files = [];
     view.setDraft('');
-    xcSaveDraft(id, '');
+    xcDraft().clear(id);
     showBanner('');
     paint();
     armWaiting();
@@ -386,7 +395,7 @@ function xcChatMount(id, session, host, area) {
     if (!quiet) Object.assign(item, {state: 'sending', stateLabel: ''});
     if (!chat.pending.includes(item)) chat.pending = [...chat.pending, item];
     // The files belong to this message now: the composer is empty for the next one, and a retry keeps this message's own.
-    if (!again) { chat.files = []; view.setDraft(''); xcSaveDraft(id, ''); }
+    if (!again) { chat.files = []; view.setDraft(''); xcDraft().clear(id); }
     chat.sending = true;
     showBanner('');
     if (quiet) paint('preserve'); else { paint('auto'); view.scrollToBottom(); }
@@ -431,6 +440,7 @@ function xcChatMount(id, session, host, area) {
       } else if (waiting().length) armWaiting();
       // The session was opened again while this send ran: the chat shown now holds the message and shows how it ended.
       if (chat.dead && xcShown?.id === id) xcShown.refresh();
+      xcTellRows();
     }
   }
   // A message held for another client's turn keeps its place in the queue and goes again while this chat is open.
@@ -525,7 +535,7 @@ function xcChatMount(id, session, host, area) {
     logLabel: 'Conversation with this session', composerLabel: 'Message this session', placeholder: 'Message…', maxLength: XC_MAX,
     olderOnScroll: true,
     onSubmit: text => { void submit(text); },
-    onDraft: () => xcSaveDraft(id, view.getDraft()),
+    onDraft: () => xcDraft().save(id, view.getDraft()),
     onPendingAction: (action, key) => pendingAction(action, key),
     onOlder: () => { void loadOlder(); },
     onStop: () => { void stop(); },
@@ -564,7 +574,7 @@ function xcChatMount(id, session, host, area) {
     elsewhereLine.append(elsewhereText);
     form.before(elsewhereLine);
   }
-  view.setDraft(xcReadDraft(id));
+  view.setDraft(xcDraft().read(id));
   document.addEventListener('visibilitychange', onVisibility);
 
   function dispose() {
@@ -587,8 +597,10 @@ function xcChatMount(id, session, host, area) {
   void load('bottom');
   connect();
   armWaiting();
-  return {id, node, area, dispose, refresh: () => { paint(); armWaiting(); void load(); }};
+  return {id, node, area, dispose, closed: () => chat.dead, failed: () => chat.pending.filter(item => item.state === 'failed').length,
+    refresh: () => { paint(); armWaiting(); void load(); }};
 }
 
+window.expertAgentsUnsent = xcUnsentCount;
 window.expertAgentsOpenChat = expertAgentsOpenChat;
 window.expertAgentsCloseChat = expertAgentsCloseChat;

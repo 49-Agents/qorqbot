@@ -22,7 +22,7 @@
 .set-testing-note:empty { display: none; }
 .set-testing-note:not(:empty) { color: var(--fg-2); }
 .set-testing-note.error:not(:empty) { color: var(--danger); }
-.set-testing-retry { height: 26px; margin-left: 6px; padding: 0 10px; font-size: 11px; }
+.set-testing-retry { margin-left: 6px; }
 @media (max-width: 600px) {
   .set-switch { align-self: flex-start; }
 }
@@ -30,21 +30,19 @@
 .envrow { display: grid; grid-template-columns: minmax(130px, 1fr) minmax(100px, 2fr) auto; gap: 8px; align-items: center; }
 .envrow input { font-family: var(--mono); font-size: 13px; }
 .envrow .ek.bad { border-color: var(--danger); }
-.envdel {
-  border: 1px solid transparent; background: none; color: var(--fg-3); cursor: pointer;
-  padding: 4px 8px; border-radius: var(--r-sm); font-size: 15px; line-height: 1;
-}
-.envdel:hover { border-color: var(--line-2); background: var(--hover); color: var(--danger); }
-.envadd { margin: 12px 0 0; font-size: 12px; }
+.envdel { height: 28px; padding: 0 8px; border-radius: var(--r-sm); color: var(--fg-3); font-size: 12px; white-space: nowrap; }
+@media (hover: hover) { .envdel:hover { color: var(--danger); } }
+.envvalue { position: relative; min-width: 0; align-self: start; }
+.envvalue .ev { width: 100%; padding-right: 58px; }
+.envshow { position: absolute; top: 50%; right: 4px; height: 24px; margin-top: -12px; padding: 0 8px; border-radius: var(--r-sm); color: var(--fg-2); font-size: 12px; font-weight: 500; }
+.envactions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0 0; }
 .set-note { margin-top: 10px; min-height: 1.2em; }
 .set-note:not(:empty) { color: var(--danger); }
 
 .envkey { min-width: 0; }
 .envkey input { width: 100%; }
-.envsource { display: block; color: var(--fg-3); font-size: 11px; margin-top: 4px; }
-.envrow .envdel { font-size: 12px; white-space: nowrap; }
-.envrow > .ev { align-self: start; min-width: 0; }
-@media (max-width: 600px) { .envrow { grid-template-columns: minmax(0, 1fr) auto; } .envrow > .ev { grid-column: 1 / -1; grid-row: 2; } .envrow { padding-bottom: 12px; } }
+.envsource { display: block; color: var(--fg-3); font-size: var(--text-xs); margin-top: 4px; }
+@media (max-width: 600px) { .envrow { grid-template-columns: minmax(0, 1fr) auto; } .envrow > .envvalue { grid-column: 1 / -1; grid-row: 2; } .envrow { padding-bottom: 12px; } }
 
 /* ---- Settings layout (js/settings.js): the Explorer's split (css/agent-files.css) with the sections on the left and one section on the right.
    Headings, fields, search, buttons, status dots and link buttons are the app's own classes; only the row grid and spacing are here. ---- */
@@ -60,7 +58,7 @@
 .record-section-head + .st-help { margin: 0 0 8px; }
 .st-miss { display: none !important; }
 /* A setting: text on the left, its control on the right. The Claude Code / Codex and per-agent rows share it. */
-.settingspane :is(.st-row, .ac-row, .ao-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
+.settingspane :is(.st-row, .client-row, .ao-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
 .settingspane :is(.st-rows, .ac-rows, .ao-list) > :last-child { border-bottom: 1px solid var(--line); }
 .settingspane :is(.st-row-text, .ac-main, .ao-main) { min-width: 0; }
 .settingspane :is(.st-label, .ac-name, .ao-name) { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 400; color: var(--fg); }
@@ -68,19 +66,13 @@
 .st-help code { font: 11.5px var(--mono); padding: 1px 5px; border-radius: 4px; background: var(--hover); color: var(--fg); word-break: break-all; }
 ul.st-help { padding-left: 18px; }
 .st-control { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.st-chapters { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 420px; }
-.settingspane :is(button.quiet, .ac-actions button) { height: auto; min-height: 28px; padding: 4px 12px; border-radius: var(--r-sm); font: 500 12px/18px var(--sans); }
+.st-ask { max-width: 460px; margin-top: 8px; }
 .settingspane :is(.ac-pill, .ac-note) { font-size: 12px; color: var(--fg-2); }
 .settingspane :is(.ao-empty, .ao-foot, .ac-load) { padding: 12px 0; }
-/* Segmented choice: the pressed one takes the explorer's selected-row wash. */
-.st-choice { display: flex; gap: 2px; }
-.st-choice button { height: 28px; padding: 0 10px; border-radius: var(--r-sm); background: none; color: var(--fg-2); font: 400 12px var(--sans); letter-spacing: normal; }
-.st-choice button:hover { background: var(--hover); color: var(--fg); transform: none; }
-.st-choice button[aria-checked="true"] { background: var(--nav-selected); color: var(--fg); }
 @media (max-width: 860px) {
   .settingspane .agfiles-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settingspane .agfiles-tree { flex-direction: row; padding: 6px; border-right: 0; border-bottom: 1px solid var(--line); }
   .settingspane .agfiles-split { display: none; }
-  .settingspane :is(.st-row, .ac-row, .ao-row) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .st-control, .st-chapters { justify-content: flex-start; }
+  .settingspane :is(.st-row, .client-row, .ao-row) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .st-control { justify-content: flex-start; }
 }

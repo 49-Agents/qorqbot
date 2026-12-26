@@ -1,8 +1,7 @@
 // ---------------------------------------------------------------- change store
-// Stage 2 PR5: the tab-local record of what events.js's stream has said, and
-// who wants to know. Not a normalised entity cache (Stage 3's job) -- just a
-// per-(kind,scope) version counter and a subscription registry, so a view
-// can react to "something I render changed" instead of polling on a timer.
+// Who wants to know what events.js's stream says. Not a normalised entity
+// cache -- just a subscription registry, so a view can react to "something I
+// render changed" instead of polling on a timer.
 // The ETag cache (js/core.js, PR4) still owns getting the actual fresh data;
 // this only ever decides *when* to ask for it again.
 //
@@ -13,14 +12,6 @@
 // scoped or not. Mirrors PR3's server-side ALSO_GLOBAL_KINDS/GLOBAL_ONLY_KINDS
 // reasoning: over-matching costs an unnecessary refresh and is always safe;
 // under-matching misses a real change and is not.
-const storeVersions = new Map();
-const storeVersionKey = (kind, scope) => kind + " " + (scope ?? "");
-function storeBump(kind, scope) {
-  const key = storeVersionKey(kind, scope);
-  storeVersions.set(key, (storeVersions.get(key) || 0) + 1);
-}
-function storeVersion(kind, scope) { return storeVersions.get(storeVersionKey(kind, scope)) || 0; }
-
 const storeSubs = new Set();
 const storePending = new Set();
 function storeMatches(sub, kind, scope) {
@@ -54,14 +45,13 @@ function onChange(kinds, scope, handler) {
 }
 // events.js's own ingestion API; a view calls onChange, never these directly.
 function storeNotify(kind, scope) {
-  storeBump(kind, scope);
   for (const sub of storeSubs) if (storeMatches(sub, kind, scope)) storeFire(sub);
 }
 // A page's own successful write announces itself the same way the server's change event will, so both land in one debounced run
 // of each subscriber instead of every view reading again by itself.
 function storeLocalChange(kind, scope) { storeNotify(kind, scope); }
 function storeInvalidateAll() {
-  for (const sub of storeSubs) { for (const kind of sub.kinds) storeBump(kind, sub.scope); storeFire(sub); }
+  for (const sub of storeSubs) storeFire(sub);
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;

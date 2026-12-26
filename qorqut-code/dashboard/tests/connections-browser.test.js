@@ -48,7 +48,7 @@ test('Connections renders browser readiness and the extensions, with treg set up
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await assert.doesNotReject(() => page.locator('[data-cx-browser-status]').getByText('Setup needed').waitFor());
     assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['treg']);
     assert.equal(await page.locator('[data-cx-extensions]').isVisible(), true);
@@ -117,7 +117,7 @@ async function pairingPage(browser, first) {
   }, first);
   await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
   await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-  await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+  await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
   // Lets five seconds pass, again and again until the page says `condition` is true.
   const advance = async condition => {
     for (let step = 0; step < 12; step += 1) {
@@ -178,6 +178,8 @@ test('a pairing card links a phone: its code and a refresh every five seconds wh
     assert.equal(server.images, read);
     // Disconnect forgets the pairing and offers to link again.
     await card.getByRole('button', {name: 'Disconnect'}).click();
+    assert.notEqual(await page.evaluate(() => window.sent.at(-1).body.action), 'disconnect', 'the card asks first');
+    await card.locator('[data-ext-ask="disconnect"]').getByRole('button', {name: 'Disconnect'}).click();
     await card.getByRole('button', {name: 'Link a phone'}).waitFor();
     assert.equal(await page.evaluate(() => window.sent.at(-1).body.action), 'disconnect');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -238,16 +240,13 @@ test('without an installed Chrome the card follows the download of Qorqbot’s o
       window.post = async (url, body) => { window.sent.push({url, body}); return window.browserState; };
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const status = page.locator('[data-cx-browser-status]'), detail = page.locator('[data-cx-browser-detail]');
     await status.getByText('Downloading').waitFor();
     assert.match(await detail.textContent(), /downloading its own browser/);
     assert.doesNotMatch(await detail.textContent(), /Install/);
     // The owner's words for a failure replace the old "install Chrome" dead end, and Retry setup is offered.
-    const painted = () => page.evaluate(() => new Promise(done => document.querySelector('#panel').addEventListener('browser-setup-painted', done, {once: true})));
-    let next = painted();
     await page.evaluate(() => { window.browserState = window.setup({state: 'failed', explanation: 'Qorqbot couldn’t download its own browser. Check this computer’s internet connection.'}); });
-    await next;
     await status.getByText('Download failed').waitFor();
     assert.match(await detail.textContent(), /internet connection/);
     assert.equal(await page.locator('[data-cx-browser-retry]').isEnabled(), true);
@@ -266,7 +265,7 @@ test('without an installed Chrome the card follows the download of Qorqbot’s o
   } finally { await browser.close(); }
 });
 
-test('website sign-ins are led by Ordubashy and Settings only lists and signs out', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+test('website sign-ins are led by Ordubashy; Settings lists them, writes the request in Chat and asks before signing out', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {
     const page = await browser.newPage({viewport: {width: 1120, height: 900}});
@@ -275,27 +274,48 @@ test('website sign-ins are led by Ordubashy and Settings only lists and signs ou
     await page.evaluate(() => {
       window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
       window.coreData = value => value;
-      window.sent = [];
+      window.sent = []; window.refuse = true; window.opened = [];
       window.accounts = {sites: [{site: 'slack.com', session_saved: true}, {site: 'notion.so', session_saved: false}]};
+      window.globalRosterAgent = () => true;
+      window.loadGlobalAgentProfiles = async () => [{agent_id: 'lead', role: {id: 'ordubashy'}}];
+      window.selectGlobal = async () => { window.opened.push('agents'); };
+      window.globalAgentsNavigate = async (id, options) => {
+        window.opened.push([id, options]);
+        document.body.insertAdjacentHTML('beforeend', '<div id="global-agent-chat"><form class="gchat-composer"><textarea>half a message</textarea></form></div>');
+        return true;
+      };
       window.api = async url => url === '/root/browser-accounts' ? window.accounts : url === '/root/browser-setup'
         ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', agents: [{name: 'Ordubashy', connected: true}]}
         : {platform: 'linux', clients: [], connectors: []};
       window.post = async (url, body) => {
         window.sent.push(body);
+        if (window.refuse) { window.refuse = false; throw new Error('The browser is busy.'); }
         window.accounts = {sites: window.accounts.sites.filter(item => item.site !== body.site)};
         return window.accounts;
       };
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await page.locator('[data-cx-site="slack.com"]').getByText('Session saved', {exact: true}).waitFor();
-    assert.equal(await page.locator('[data-cx-accounts] input, [data-cx-accounts] form').count(), 0, 'Settings cannot start a sign-in');
-    assert.match(await page.locator('[data-cx-accounts]').textContent(), /ask Ordubashy in Chat/);
     assert.match(await page.locator('[data-cx-accounts]').textContent(), /can’t block those actions in code/);
-    assert.equal(await page.locator('[data-cx-site="notion.so"] [data-cx-site-action]').textContent(), 'Remove');
-    await page.locator('[data-cx-site="slack.com"] [data-cx-site-action]').click();
-    await page.locator('[data-cx-site="slack.com"]').waitFor({state: 'detached'});
-    assert.deepEqual(await page.evaluate(() => window.sent[0]), {action: 'sign_out', site: 'slack.com'});
+    assert.equal(await page.locator('[data-cx-site="notion.so"] [data-cx-site-choose]').textContent(), 'Remove');
+    // Signing out asks in the row; a refusal is said there, with the question still open.
+    const slack = page.locator('[data-cx-site="slack.com"]');
+    await slack.locator('[data-cx-site-choose]').click();
+    await slack.getByText('Sign out of slack.com? Your agents can’t use it until you sign in again.').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.sent), [], 'nothing is sent before the answer');
+    await slack.getByRole('button', {name: 'Sign out'}).click();
+    await slack.locator('[data-cx-site-error]').getByText('The browser is busy.').waitFor();
+    await slack.getByRole('button', {name: 'Sign out'}).click();
+    await slack.waitFor({state: 'detached'});
+    assert.deepEqual(await page.evaluate(() => window.sent), Array(2).fill({action: 'sign_out', site: 'slack.com'}));
+    // Connect a website writes the request in Ordubashy's chat, under text already waiting there, and sends nothing.
+    await page.locator('[data-cx-connect]').click();
+    await page.locator('[data-cx-connect-form] input[name="site"]').fill('Slack');
+    await page.getByRole('button', {name: 'Open Chat'}).click();
+    await page.waitForFunction(() => document.querySelector('#global-agent-chat textarea')?.value === 'half a message\nconnect my Slack');
+    assert.deepEqual(await page.evaluate(() => window.opened), ['agents', ['lead', {chat: true}]]);
+    assert.equal(await page.evaluate(() => window.sent.length), 2);
   } finally { await browser.close(); }
 });
 
@@ -316,7 +336,7 @@ test('every agent uses the one Shared browser, so Settings offers no browser cho
       window.post = async () => window.browserState;
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     await page.locator('[data-cx-browser-status]').getByText('Ready').waitFor();
     assert.match(await page.locator('[data-cx-browser]').innerText(), /share one private browser/);
     assert.equal(await page.locator('#panel select').count(), 0);
@@ -356,7 +376,7 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="keyed"]');
     await card.locator('.cx-status').getByText('Not set up').waitFor();
     assert.deepEqual(await page.locator('[data-cx-list] [data-cx-card]').evaluateAll(cards => cards.map(card => card.dataset.cxCard)), ['keyed', 'linked']);
@@ -367,12 +387,12 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     assert.equal(await card.getByRole('button', {name: 'Set up'}).isVisible(), false);
     await card.getByRole('button', {name: 'Close'}).click();
     assert.equal(await card.getByRole('button', {name: 'Set up'}).isVisible(), true);
-    // A refused token: the card says why and offers Try again.
+    // A refused token: the card says why, and the form stays open with what was typed.
     await card.getByRole('button', {name: 'Set up'}).click();
     await card.locator('input[name="token"]').fill('wrong');
     await card.getByRole('button', {name: 'Save'}).click();
     await card.locator('.cx-note').getByText('Keyed did not accept this token.').waitFor();
-    await card.getByRole('button', {name: 'Try again'}).click();
+    assert.equal(await card.locator('input[name="token"]').inputValue(), 'wrong');
     await card.locator('input[name="token"]').fill('  keyed-test-token  ');
     await card.getByRole('button', {name: 'Save'}).click();
     await card.locator('.cx-status').getByText('Ready').waitFor();
@@ -386,6 +406,7 @@ test('a contract extension gets the generic card: the key is posted once, the fo
     await page.waitForFunction(() => window.sent.at(-1).body.action === 'switch');
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/connections/keyed', body: {action: 'switch', agent_id: 'agent-1', on: false}});
     await card.getByRole('button', {name: 'Disconnect'}).click();
+    await card.locator('[data-ext-ask="disconnect"]').getByRole('button', {name: 'Disconnect'}).click();
     await card.locator('.cx-status').getByText('Not set up').waitFor();
     // A refused code part: the note with its backticked word as code, and nothing to click that would do nothing.
     await page.evaluate(() => {
@@ -440,7 +461,7 @@ test('the owner installs and removes a downloadable extension on its card, and s
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="network"]');
     await card.locator('.cx-status').getByText('Not installed').waitFor();
     await card.getByRole('button', {name: 'Install'}).click();
@@ -450,7 +471,7 @@ test('the owner installs and removes a downloadable extension on its card, and s
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/connections/network', body: {action: 'install', version: '1.0.0'}});
     // Remove opens the same two choices as the card for Ordubashy's ask.
     await card.getByRole('button', {name: 'Remove', exact: true}).click();
-    const choices = card.locator('[data-ext-remove]');
+    const choices = card.locator('[data-ext-ask="remove"]');
     await choices.getByText('Qorqbot restarts once. Projects, tables and records it created stay.').waitFor();
     // Pressing one of the two choices disables both until the answer is back.
     await page.evaluate(() => { window.gate = new Promise(resolve => { window.answer = resolve; }); });
@@ -490,13 +511,13 @@ test('a refused change shows its sentence on the card, no answer says so and is 
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     const card = page.locator('[data-cx-card="keyed"]');
     await card.locator('.cx-status').getByText('Ready').waitFor();
     // The removal choices open in place of the card's own Remove.
     await card.getByRole('button', {name: 'Remove', exact: true}).click();
     assert.equal(await card.locator('[data-ext-action="remove-choose"]').isVisible(), false);
-    await card.locator('[data-ext-remove-cancel]').click();
+    await card.locator('[data-ext-ask="remove"] [data-ext-ask-cancel]').click();
     assert.equal(await card.locator('[data-ext-action="remove-choose"]').isVisible(), true);
     // A change refused before the restart is an ordinary answer: its sentence on the card, as a warning.
     await page.evaluate(() => { window.answer = async () => ({...window.listed[0], failed: true,
@@ -544,7 +565,7 @@ test('lines saying Qorqbot does not answer go once it answers, and a change that
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
     // Opened while Qorqbot restarts: the page and the website sign-ins say it does not answer.
     await page.locator('[data-cx-error]').getByText("Qorqbot isn't responding.").waitFor();
     // (The sign-ins line is checked by its text and its own hidden flag: its section waits for a first list.)
@@ -589,7 +610,7 @@ test('a refused sign-ins list is not read again, and an older answer never paint
     });
     await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
-    await page.evaluate(() => { window.panel = connectorsPanel.mount(document.querySelector('#panel'), {rows: true}); window.panel.reload(); });
+    await page.evaluate(() => { connectorsPanel.mount(document.querySelector('#panel')); window.dispatchEvent(new Event('focus')); });
     const result = page.locator('[data-cx-card="network"] [data-ext-result]');
     await result.getByText('Newer answer.').waitFor();
     await page.waitForTimeout(6500);

@@ -39,13 +39,13 @@ const calls = page => page.evaluate(() => testHarness.calls.map(c => ({url: c.ur
 
 browserTest('the removal card has Remove, Remove and delete its data, and Reject; other cards are as before', () => open(async page => {
   await ready(page, 'removal');
-  assert.deepEqual(await buttons(page, 'removal'), [['Remove', 'approve', true], ['Remove and delete its data', 'amend-approve', false],
+  assert.deepEqual(await buttons(page, 'removal'), [['Later', 'later', false], ['Remove', 'approve', true], ['Remove and delete its data', 'amend-approve', false],
     ['Reject', 'reject', false]]);
   // The card says what happens on approval; the two buttons say what happens to the private data.
   assert.match(await page.locator('.sg-row[data-id="removal"]').textContent(), /Qorqbot restarts once\. Projects, tables and records it created stay\./);
   assert.doesNotMatch(await page.locator('.sg-row[data-id="removal"]').textContent(), /private data stays/);
   await ready(page, 'plain');
-  assert.deepEqual(await buttons(page, 'plain'), [['Approve', 'approve', true], ['Reject', 'reject', false]]);
+  assert.deepEqual(await buttons(page, 'plain'), [['Later', 'later', false], ['Approve', 'approve', true], ['Reject', 'reject', false]]);
 }));
 
 browserTest('Remove sends the ordinary approval of the proposal as it is', () => open(async page => {
@@ -84,7 +84,7 @@ browserTest('when the edit is saved and the approval fails, the card shows the e
   // Reloading it offers the ordinary decision on the edited proposal, whose approval says the data is deleted too.
   await page.evaluate(() => { testHarness.flags.failApprove = false; });
   await ready(page, 'removal-edited');
-  assert.deepEqual(await buttons(page, 'removal-edited'), [['Remove and delete its data', 'approve', true], ['Reject', 'reject', false]]);
+  assert.deepEqual(await buttons(page, 'removal-edited'), [['Later', 'later', false], ['Remove and delete its data', 'approve', true], ['Reject', 'reject', false]]);
 }));
 
 browserTest('when the edit fails, nothing is approved and the card stays the proposal as it was', () => open(async page => {

@@ -85,7 +85,7 @@ browserTest('the card shows the notice, the rule as filed, whom it applies to an
     assert.equal(card.injected, 0);
     assert.equal(card.generic, 0, 'no generic change list under the card');
     assert.equal(card.fields, 1, 'the rule is the one editable field');
-    assert.deepEqual(card.buttons, [['Approve', 'approve', true], ['Reject', 'reject', false]]);
+    assert.deepEqual(card.buttons, [['Later', 'later', false], ['Approve', 'approve', true], ['Reject', 'reject', false]]);
     assert.equal(card.note, 'Message to send with decision (optional)');
     assert.equal(card.compactFlag, undefined, 'a chat card stays compact');
     assert.equal(card.overflow, false);

@@ -17,6 +17,15 @@ const AGFILES_ICONS = {
 function agentFilesIcon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${AGFILES_ICONS[name] || AGFILES_ICONS.file}"/></svg>`;
 }
+// Work and Explorer read again quietly when something they show changes elsewhere, at most once in this time.
+const AGFILES_QUIET_MS = 5000;
+// Runs `run` soon after a call, and never more often than every `ms`; calls in between are answered by the next run.
+function agentFilesPaced(run, ms = AGFILES_QUIET_MS) {
+  let last = -Infinity, timer = null;
+  const call = () => { timer ??= setTimeout(() => { timer = null; last = Date.now(); run(); }, Math.max(0, last + ms - Date.now())); };
+  call.stop = () => { clearTimeout(timer); timer = null; };
+  return call;
+}
 T_VIEW_LABEL.files = 'Files';
 T_VIEW_ICON.files = agentFilesIcon('folder');
 
@@ -32,7 +41,8 @@ function agentFilesEntryIcon(entry) {
   return agentFilesIcon(entry.kind === 'directory' ? entry.name === 'code' ? 'code' : 'folder' : 'file');
 }
 // Projects and notes are the owner's work; everything else at the top, dot files, agent instruction files and a
-// project's own agent folders are system files, shown only while "Show system files" is on.
+// project's own agent folders are system files, shown only while "Show system files" is on. The server's search leaves the same
+// ones out (system_entry in qorqut/file_viewer/explorer.py).
 const AGFILES_TOP_LEVEL = new Set(['projects', 'notes']);
 const AGFILES_SYSTEM_ANYWHERE = new Set(['CLAUDE.md', 'AGENTS.md']);
 const AGFILES_SYSTEM_IN_PROJECT = new Set(['agents', 'browser', 'context', 'tables']);
@@ -53,6 +63,8 @@ function agentFilesInSystem(path) {
 function agentFilesSize(bytes) {
   return bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
+// Search asks the server from this many letters on, this long after the last key.
+const AGFILES_SEARCH_LETTERS = 2, AGFILES_SEARCH_WAIT_MS = 250;
 function agentFilesMount(p) {
   if (!agentPaneViewAllowed(p.workspaceRole, 'files')) return;
   const host = $('#agpad-body', p.el);
@@ -60,18 +72,19 @@ function agentFilesMount(p) {
   host.classList.add('agfiles-host');
   const saved = p.filesState || {};
   const s = {dirs:new Map(), expanded:new Set(saved.expanded || ['', 'projects']), selected:saved.selected || {path:'projects', name:'Projects', kind:'directory'},
-    system:!!saved.system, filter:'', closed:false, generation:0, controllers:new Set()};
+    system:!!saved.system, filter:saved.search || '', found:null, searchRun:0, searchTimer:null, searchControl:null, closed:false, generation:0, controllers:new Set()};
   const shell = document.createElement('section');
   shell.className = 'agfiles';
   shell.setAttribute('aria-label', 'Operations files');
   shell.innerHTML = `<header class="agfiles-head"><div><strong>Files</strong><span data-files-scope></span></div>
     <button type="button" class="agfiles-icon-btn" data-refresh title="Refresh folders and counts" aria-label="Refresh folders and counts">${agentFilesIcon('refresh')}</button></header>
-    <div class="agfiles-searchrow">${searchField({placeholder: "Find a project or folder"})}</div>
+    <div class="agfiles-searchrow">${searchField({placeholder: "Find a project, folder or file", value: saved.search || ''})}</div>
     <nav class="agfiles-crumbs" aria-label="File location"></nav>
     <div class="agfiles-layout"><div class="agfiles-tree" role="tree" aria-label="Operations folder tree"></div><section class="agfiles-detail" aria-label="Selected file or folder"></section></div>
     <footer class="agfiles-footer"><label class="agfiles-system"><input type="checkbox" role="switch" data-system ${s.system ? 'checked' : ''}><span>Show system files</span></label><span title="Open tasks · pending signoffs · subprojects">${agentFilesIcon('tasks')} Tasks ${agentFilesIcon('signoffs')} Signoffs ${agentFilesIcon('subprojects')} Subprojects</span></footer>`;
   host.replaceChildren(shell);
   const tree = shell.querySelector('.agfiles-tree'), detail = shell.querySelector('.agfiles-detail'), crumbs = shell.querySelector('.agfiles-crumbs');
+  const scrollBack = typeof agpadScrollBack === 'function' ? agpadScrollBack(tree, saved.scroll) : () => {};
   let viewerPath = null;
   const live = () => !s.closed && shell.isConnected;
   const parentOf = path => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
@@ -138,24 +151,51 @@ function agentFilesMount(p) {
     return html;
   }
   function findEntry(path) {
+    const match = s.found?.entries?.find(entry => entry.path === path);
+    if (match) return match;
     for (const dir of s.dirs.values()) {
       const found = dir.entries.find(entry => entry.path === path);
       if (found) return found;
     }
     return directoryEntry(path);
   }
+  // ---- search: every folder on the server, by the name of a file, folder or project. One row a match, with its folder under it.
+  function searchRows() {
+    if (s.filter.length < AGFILES_SEARCH_LETTERS) return '<div class="agfiles-status">Type one more letter to search.</div>';
+    if (!s.found) return '<div class="agfiles-status" role="status">Searching…</div>';
+    if (s.found.error) return `<div class="agfiles-status" role="alert">${esc(s.found.error)} <button type="button" data-search-retry>Try again</button></div>`;
+    const {entries, truncated} = s.found;
+    return (entries.map(entry => row(entry, 0, true)).join('') || `<div class="agfiles-status">No file or folder matches.${s.system ? '' : ' System files are not searched.'}</div>`)
+      + (truncated ? '<div class="agfiles-status">There may be more. Type more letters to narrow it.</div>' : '');
+  }
+  function search(text) {
+    s.filter = text; s.found = null;
+    clearTimeout(s.searchTimer); s.searchControl?.abort();
+    const run = ++s.searchRun;
+    paintTree();
+    if (text.length < AGFILES_SEARCH_LETTERS) return;
+    s.searchTimer = setTimeout(async () => {
+      const controller = s.searchControl = new AbortController();
+      let found;
+      try {
+        const response = await fetch(`/api/root/files/search?${new URLSearchParams({q:text, hidden:s.system ? '1' : '0'})}`, {cache:'no-store', signal:controller.signal, headers:{Accept:'application/json'}});
+        const body = await response.json();
+        if (!response.ok || body.status !== 'ok') throw new Error(body.error?.message || 'Could not search the files.');
+        found = {entries:body.data.entries.filter(entry => s.system || !agentFilesInSystem(entry.path) && shown(entry)), truncated:body.data.truncated};
+      } catch (error) { found = {entries:[], error:error?.message || 'Could not search the files.'}; }
+      if (live() && run === s.searchRun) { s.found = found; paintTree(); }
+    }, AGFILES_SEARCH_WAIT_MS);
+  }
   function paintTree() {
     const focused = tree.contains(document.activeElement) ? document.activeElement.closest('[data-row]')?.dataset.row : null;
     const scroll = tree.scrollTop;
-    if (s.filter) {
-      const entries = [...new Map([...s.dirs.values()].flatMap(dir => dir.entries).map(entry => [entry.path, entry])).values()];
-      const matches = entries.filter(entry => inTree(entry) && (s.system || !agentFilesInSystem(entry.path)) && `${entry.name} ${entry.path} ${entry.project?.name || ''} ${entry.project?.description || ''}`.toLocaleLowerCase().includes(s.filter));
-      tree.innerHTML = matches.length ? matches.map(entry => row(entry, 0, true)).join('') : `<div class="agfiles-status">No matches in loaded folders. Expand a folder to include its ${s.system ? 'files' : 'folders'}.</div>`;
-    } else tree.innerHTML = branch('', 0);
+    if (s.filter) tree.innerHTML = searchRows();
+    else tree.innerHTML = branch('', 0);
     const rows = [...tree.querySelectorAll('[data-row]')];
     const current = rows.find(node => node.dataset.row === (focused || s.selected.path)) || rows[0];
     if (current) { current.tabIndex = 0; if (focused) current.focus({preventScroll:true}); }
     tree.scrollTop = scroll;
+    scrollBack();
   }
   function paintCrumbs() {
     const parts = s.selected.path.split('/').filter(Boolean);
@@ -191,7 +231,8 @@ function agentFilesMount(p) {
     const entry = findEntry(path);
     if (!available(entry)) return;
     s.selected = entry;
-    for (let parent = parentOf(path); parent; parent = parentOf(parent)) s.expanded.add(parent);
+    // A match of the search may lie in folders that were not read yet: they open too, so the tree shows where it is.
+    for (let parent = parentOf(path); parent; parent = parentOf(parent)) { s.expanded.add(parent); load(parent); }
     if (entry.kind === 'directory') { s.expanded.add(path); load(path); }
     paint();
   }
@@ -201,6 +242,7 @@ function agentFilesMount(p) {
     paintTree();
   }
   async function refresh() {
+    if (s.filter) search(s.filter);
     const generation = ++s.generation;
     for (const controller of s.controllers) controller.abort();
     s.dirs.clear(); viewerPath = null;
@@ -219,12 +261,10 @@ function agentFilesMount(p) {
     else if (button.hasAttribute('data-folder')) select(button.dataset.folder);
     else if (button.hasAttribute('data-more')) load(button.dataset.more, true);
     else if (button.hasAttribute('data-retry')) { const dir = s.dirs.get(button.dataset.retry); if (dir) dir.loaded = false; load(button.dataset.retry, !!dir?.next_cursor); }
+    else if (button.hasAttribute('data-search-retry')) search(s.filter);
     else if (button.hasAttribute('data-show-system')) { const toggle = shell.querySelector('[data-system]'); toggle.checked = true; setSystem(true); }
     else if (button.hasAttribute('data-refresh')) { button.disabled = true; try { await refresh(); } finally { button.disabled = false; } }
-    else if (button.hasAttribute('data-copy')) {
-      try { await navigator.clipboard.writeText(s.selected.path); toast('File path copied.'); }
-      catch (_) { toast('The path could not be copied.'); }
-    }
+    else if (button.hasAttribute('data-copy')) void copyFrom(button, s.selected.path);
   });
   tree.addEventListener('keydown', event => {
     const current = event.target.closest('[data-row]');
@@ -244,7 +284,7 @@ function agentFilesMount(p) {
     event.preventDefault();
     if (next) { rows.forEach(node => node.tabIndex = -1); next.tabIndex = 0; next.focus(); }
   });
-  shell.querySelector('input[type=search]').addEventListener('input', event => { s.filter = event.target.value.trim().toLocaleLowerCase(); paintTree(); });
+  shell.querySelector('input[type=search]').addEventListener('input', event => { const text = event.target.value.trim(); if (text !== s.filter) search(text); });
   function setSystem(on) {
     s.system = on;
     // Turning system files off leaves no selection inside them.
@@ -254,9 +294,11 @@ function agentFilesMount(p) {
   shell.querySelector('[data-system]').addEventListener('change', event => setSystem(event.target.checked));
   if (!s.system && agentFilesInSystem(s.selected.path)) s.selected = directoryEntry('projects');
   p.workspaceDispose = () => {
-    p.filesState = {selected:s.selected, expanded:[...s.expanded], system:s.system};
+    p.filesState = {selected:s.selected, expanded:[...s.expanded], system:s.system,
+      search:shell.querySelector('input[type=search]').value.trim(), scroll:tree.scrollTop};
     s.closed = true;
     host.classList.remove('agfiles-host');
+    clearTimeout(s.searchTimer); s.searchControl?.abort();
     for (const controller of s.controllers) controller.abort();
   };
   refresh();

@@ -1,4 +1,4 @@
-// Lines editor: the one text surface behind the Journal (js/notes.js) and the Focus notes (js/focus-text.js).
+// Lines editor: the text surface of the Journal's pages (js/notes.js), in Focus and in the Journal, and of plain files (js/file-viewer.js).
 // LF separates blocks. U+2028 stores an explicit soft break inside a block, displayed as LF.
 // Enter starts a block; Shift+Enter continues it. Pasted physical lines remain separate blocks.
 // A block that starts with "-" is a task line with a status ball; its status is kept by its trimmed text.
@@ -437,7 +437,7 @@ function ntLinesEditor(o) {
   doc.ondrop = e => e.preventDefault();
   doc.onmousedown = docMousedown;
   doc.onfocus = () => paintOverlay();
-  doc.onblur = () => setTimeout(paintOverlay, 0);
+  doc.onblur = () => setTimeout(() => { paintOverlay(); o.blur?.(); }, 0);   // by then the focus is where it went
   gutter.onmousedown = e => e.preventDefault();
   const resizeObserver = new ResizeObserver(() => placeBalls());
   resizeObserver.observe(doc);

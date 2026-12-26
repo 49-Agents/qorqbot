@@ -28,6 +28,11 @@ function calendarInputInstant(value) {
   if (!Number.isFinite(+instant)) throw new Error(`Choose a valid time in ${calendarZone()}; this time may fall in a daylight-saving gap.`);
   return instant.toISOString();
 }
+// The last day of a time span given as two local times: a span that ends at midnight does not reach the day it ends on.
+function calendarLastDay(start, end) {
+  const day = end.slice(0,10);
+  return end.startsWith('00:00',11) && day > start.slice(0,10) ? calendarAddDays(day,-1) : day;
+}
 const calendarTarget = event => ({connection_id:event.connection_id, calendar_id:event.calendar_id, event_id:event.id, revision:event.revision});
 const calendarCall = async (operation, args = {}, key) => {
   try { return coreData(await post(`/root/operations/${operation}`, {...args, ...(key ? {idempotency_key:key} : {})})); }
@@ -110,6 +115,11 @@ function calendarRangeTitle(first, last, today = calendarDateString(new Date()))
 // One colour per calendar, by its place in the list; the stylesheet holds the colours.
 const CALENDAR_TONES = 6;
 const calendarTone = index => index < 0 ? 'none' : String(index % CALENDAR_TONES);
+const calendarChevron = path => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+const CALENDAR_BACK = calendarChevron('m15 18-6-6 6-6'), CALENDAR_ON = calendarChevron('m9 18 6-6-6-6'), CALENDAR_DOWN = calendarChevron('m6 9 6 6 6-6');
+// The small month, in the side column and under the title.
+const CALENDAR_MONTH_HTML = `<div class="calendar-month-heading"><h2></h2><div><button type="button" class="calendar-icon" data-month-prev aria-label="Previous month">${CALENDAR_BACK}</button><button type="button" class="calendar-icon" data-month-next aria-label="Next month">${CALENDAR_ON}</button></div></div>
+        <div class="calendar-month" role="group" aria-label="Choose a date"></div>`;
 // Week view starts on Monday, like the mini month.
 const calendarWeekStart = date => calendarAddDays(date,-((new Date(calendarDateString(date)+'T12:00:00Z').getUTCDay()+6)%7));
 
@@ -319,16 +329,14 @@ async function calendarSubmitAttempt(attempt, refresh, surface) {
 
 // A provider write invalidates every mounted calendar view and the shared excerpt cache.
 const calendarChanges = new Set();
-let calendarWriteGeneration = 0;
 function calendarChanged(refresh) {
-  calendarWriteGeneration++;
   for (const listener of [...calendarChanges]) { try { listener(); } catch (error) { console.error(error); } }
   refresh?.();
 }
 
 // Each pane owns its navigation and lifecycle; embedding never changes the route.
-function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
-  let calendarDate = calendarDateString(new Date()), calendarViewDays = embedded ? 1 : 7, calendarGeneration = 0, active = true, repaint = () => {};
+function calendarMount(host, {isCurrent = () => true} = {}) {
+  let calendarDate = calendarDateString(new Date()), calendarViewDays = 1, calendarGeneration = 0, active = true, repaint = () => {};
   let calendarMonth = calendarMonthStart(calendarDate), dispose = () => {}, scrollKey = '', scrollTop = 0;
   const render = async () => {
     // The hour grid element is rebuilt with the page; carry its scroll across refreshes of the same range.
@@ -341,23 +349,21 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const first = count === 7 ? calendarWeekStart(calendarDate) : calendarDate, zone = calendarZone();
     const last = calendarAddDays(first,count), dates = Array.from({length:count},(_,i) => calendarAddDays(first,i));
     const views = [[1,'Day'],[7,'Week']];
-    host.innerHTML = `<section class="pane calendar-page${embedded ? ' calendar-embedded' : ''}" aria-label="Calendar" style="--calendar-columns:${count}">
-      <header class="calendar-toolbar"><div class="calendar-title"><button type="button" class="calendar-icon calendar-rail-toggle" data-calendar-rail-toggle aria-label="Hide the month and calendars" title="Hide the month and calendars" aria-expanded="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
+    host.innerHTML = `<section class="pane calendar-page" aria-label="Calendar" style="--calendar-columns:${count}">
+      <header class="calendar-toolbar"><div class="calendar-title"><button type="button" class="calendar-icon calendar-rail-toggle" data-calendar-rail-toggle aria-label="Hide the month and calendars" title="Hide the month and calendars" aria-expanded="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><h1 class="calendar-range"><button type="button" data-calendar-title aria-haspopup="dialog" aria-expanded="false" title="Choose a date"><span></span>${CALENDAR_DOWN}</button></h1><time class="calendar-clock" aria-label="Current time"></time></div>
         <div class="calendar-controls">
-          <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div>
-          <div class="calendar-view" role="group" aria-label="Calendar view">${views.map(([days,label]) => `<button type="button" data-calendar-view="${days}" aria-pressed="${days === calendarViewDays}">${label}</button>`).join('')}</div>
-          <button type="button" class="ghost" data-calendar-unconfirmed hidden>Unconfirmed changes</button>
+          <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days">${CALENDAR_BACK}</button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days">${CALENDAR_ON}</button></div>
+          <div class="seg calendar-view" role="group" aria-label="Calendar view">${views.map(([days,label]) => `<button type="button" data-calendar-view="${days}" aria-pressed="${days === calendarViewDays}">${label}</button>`).join('')}</div>
+          <button type="button" class="btn-line btn-sm" data-calendar-unconfirmed hidden>Unconfirmed changes</button>
         </div></header>
       <div class="calendar-layout"><aside class="calendar-sidebar" aria-label="Calendar navigation">
-        <div class="calendar-month-heading"><h2></h2><div><button type="button" class="calendar-icon" data-month-prev aria-label="Previous month"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-month-next aria-label="Next month"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div></div>
-        <div class="calendar-month" aria-label="Choose a date"></div><div class="calendar-sources"><h2>Calendars</h2><div></div></div>
+        ${CALENDAR_MONTH_HTML}<div class="calendar-sources"><h2>Calendars</h2><div></div></div>
       </aside><div class="calendar-rail-split" role="separator" aria-orientation="vertical" aria-label="Resize the calendar sidebar" tabindex="0" title="Drag to resize; double-click to reset"></div><main class="calendar-main">
         <div class="calendar-status" role="status">Loading calendars…</div><div class="calendar-dayheads"></div><div class="calendar-all-day" hidden></div><div class="calendar-week" aria-label="Hourly calendar grid"></div><div class="calendar-more"></div>
       </main></div></section>`;
     const page = $('.calendar-page',host);
     const sizePage = () => {
       // The mini month stays down to the width where the grid goes to one day; a drag never widens it past the grid's 380px.
-      page.classList.toggle('calendar-narrow',host.clientWidth <= 600);
       page.classList.toggle('calendar-compact',host.clientWidth <= 600);
     };
     sizePage();
@@ -388,26 +394,57 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const chooseDate = date => { calendarDate = date; calendarMonth = calendarMonthStart(date); reload(); };
     const paintDates = () => {
       const today = calendarDateString(new Date());
-      $('.calendar-range',page).textContent = calendarRangeTitle(first,calendarAddDays(last,-1),today);
+      $('.calendar-range span',page).textContent = calendarRangeTitle(first,calendarAddDays(last,-1),today);
       $('.calendar-dayheads',page).innerHTML = '<span></span>'+dates.map(date => `<div class="calendar-dayhead${date === today ? ' is-today' : ''}"><span class="calendar-dayhead-name">${esc(calendarDateFormat(date,{weekday:'short'}))}</span><span class="calendar-dayhead-num">${Number(date.slice(8))}</span></div>`).join('');
-      $('.calendar-month-heading h2',page).textContent = calendarDateFormat(calendarMonth,{month:'long'});
-      const offset = (new Date(calendarMonth+'T12:00:00Z').getUTCDay()+6)%7, total = Number(calendarAddDays(calendarMonthShift(calendarMonth,1),-1).slice(8));
-      const month = $('.calendar-month',page);
+      // A day chosen in the side column opens that day on its own.
+      paintMonth($('.calendar-sidebar',page),calendarMonth,date => { calendarViewDays = 1; chooseDate(date); });
+      monthPop?.paint();
+    };
+    const paintMonth = (box,shown,choose) => {
+      const today = calendarDateString(new Date()), month = $('.calendar-month',box);
+      $('.calendar-month-heading h2',box).textContent = calendarDateFormat(shown,{month:'long',...(shown.slice(0,4) === today.slice(0,4) ? {} : {year:'numeric'})});
+      const offset = (new Date(shown+'T12:00:00Z').getUTCDay()+6)%7, total = Number(calendarAddDays(calendarMonthShift(shown,1),-1).slice(8));
       month.innerHTML = ['M','T','W','T','F','S','S'].map(day => `<span class="calendar-weekday">${day}</span>`).join('') + (offset ? `<span style="grid-column:span ${offset}"></span>` : '') +
-        Array.from({length:total},(_,i) => { const date = calendarAddDays(calendarMonth,i);
+        Array.from({length:total},(_,i) => { const date = calendarAddDays(shown,i);
           const inRange = day => day >= first && day < last, column = (offset+i)%7;
           const kind = [date === today ? 'is-today' : '', ...(inRange(date) ? ['in-range',
             ...(i === 0 || column === 0 || !inRange(calendarAddDays(date,-1)) ? ['range-start'] : []),
             ...(i === total-1 || column === 6 || !inRange(calendarAddDays(date,1)) ? ['range-end'] : [])] : [])].join(' ');
           return `<button type="button" class="calendar-monthday${kind ? ' '+kind : ''}" data-calendar-date="${date}" aria-label="${esc(calendarDateLabel(date))}" aria-pressed="${inRange(date)}">${i+1}</button>`;
         }).join('');
-      // A day chosen here opens that day on its own.
-      month.querySelectorAll('button').forEach(button => button.onclick = () => { calendarViewDays = 1; chooseDate(button.dataset.calendarDate); });
+      month.querySelectorAll('button').forEach(button => button.onclick = () => choose(button.dataset.calendarDate));
     };
+    // The title opens the small month, in both views and on a phone. A day chosen there, or Today, goes to it in the open view.
+    const title = $('[data-calendar-title]',page);
+    let monthPop = null;
+    const openMonth = () => {
+      const box = document.createElement('div');
+      box.className = 'calendar-month-pop'; box.setAttribute('role','dialog'); box.setAttribute('aria-label','Choose a date');
+      box.innerHTML = `${CALENDAR_MONTH_HTML}<button type="button" class="calendar-month-today" data-month-today><strong>Today</strong><span></span></button>`;
+      let shown = calendarMonthStart(calendarDate);
+      const go = date => { monthPop.close(); chooseDate(date); $('[data-calendar-title]',host)?.focus({preventScroll:true}); };
+      const paint = () => {
+        paintMonth(box,shown,go);
+        $('.calendar-month-today span',box).textContent = calendarDateFormat(new Date(),{weekday:'short',day:'numeric',month:'long'});
+      };
+      const outside = event => { if (!box.contains(event.target) && !title.contains(event.target)) monthPop.close(); };
+      const close = () => {
+        monthPop = null; box.remove(); title.setAttribute('aria-expanded','false');
+        document.removeEventListener('pointerdown',outside,true); document.removeEventListener('focusin',outside,true);
+      };
+      for (const [selector,offset] of [['[data-month-prev]',-1],['[data-month-next]',1]]) $(selector,box).onclick = () => { shown = calendarMonthShift(shown,offset); paint(); };
+      $('[data-month-today]',box).onclick = () => go(calendarDateString(new Date()));
+      box.onkeydown = event => { if (event.key === 'Escape') { event.stopPropagation(); close(); title.focus(); } };
+      monthPop = {paint,close}; paint();
+      title.setAttribute('aria-expanded','true'); $('.calendar-title',page).append(box);
+      document.addEventListener('pointerdown',outside,true); document.addEventListener('focusin',outside,true);
+      $('.calendar-monthday.in-range',box)?.focus({preventScroll:true});
+    };
+    title.onclick = () => { if (monthPop) monthPop.close(); else openMonth(); };
     page.querySelectorAll('[data-calendar-view]').forEach(button => button.onclick = () => { calendarViewDays = Number(button.dataset.calendarView); if (calendarViewDays === 7) calendarRailHidden.set(true); reload(); });
     $('[data-calendar-prev]',page).onclick = () => chooseDate(calendarAddDays(first,-count));
     $('[data-calendar-next]',page).onclick = () => chooseDate(last);
-    for (const [selector,offset] of [['[data-month-prev]',-1],['[data-month-next]',1]]) $(selector,page).onclick = () => {
+    for (const [selector,offset] of [['[data-month-prev]',-1],['[data-month-next]',1]]) $(selector,$('.calendar-sidebar',page)).onclick = () => {
       calendarMonth = calendarMonthShift(calendarMonth,offset); paintDates();
     };
     paintDates();
@@ -419,7 +456,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const syncScrollbar = () => { const grid = $('.calendar-week',page); page.style.setProperty('--calendar-scrollbar',(grid.offsetWidth-grid.clientWidth)+'px'); };
     const cleanup = () => { clearInterval(clockTimer); observer?.disconnect(); };
     const disposeReview = dispose;
-    dispose = () => { cleanup(); disposeReview(); };
+    dispose = () => { cleanup(); monthPop?.close(); disposeReview(); };
     const tick = () => {
       if (!current()) { cleanup(); return; }
       if (zone !== calendarZone()) { reload(); return; }
@@ -433,13 +470,17 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     observer.observe($('.calendar-week',page)); // The all-day row appearing changes the grid's height too.
 
     const status = $('.calendar-status',page), allEvents = [], failures = new Map();
-    let calendars = [], loading = true, fixedMessage = '', unconnected = false;
+    let calendars = [], loading = true, fixedMessage = '', unconnected = false, failed = false;
     const eventButton = (event,allDay) => calendarEventButton(event,calendars,reload,allDay);
     const paint = () => {
       if (!current()) return;
       status.textContent = fixedMessage || [...failures.values(),calendarStatusNotice()].filter(Boolean).join(' · ') || (loading ? 'Loading events…' : '');
       // No calendar yet: the developer guide is offered only in Testing mode; nobody else is sent to it.
       if (unconnected && fixedMessage && typeof testingModeEnabled === 'function' && testingModeEnabled()) status.insertAdjacentHTML('beforeend', ` <a href="${CALENDAR_GUIDE_URL}" target="_blank" rel="noopener noreferrer">Calendar guide</a>`);
+      if (failed || failures.size) {
+        const again = document.createElement('button'); again.type = 'button'; again.className = 'btn-line btn-sm'; again.textContent = 'Try again'; again.onclick = reload;
+        status.append(again);
+      }
       paintedHour = fitHour();
       gridHours = calendarPaintGrid(page,dates,allEvents,eventButton,paintedHour);
       placeNow(); syncScrollbar();
@@ -475,7 +516,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
             if (!current()) return;
             result.events.forEach(event => { const index = allEvents.findIndex(old => calendarStatusKey(calendarStatusTarget(old)) === calendarStatusKey(calendarStatusTarget(event))); if (index < 0) allEvents.push(event); else allEvents[index] = event; });
             cursor = result.next_cursor; failures.delete(failureKey);
-            if (!more) { more = document.createElement('button'); more.type = 'button'; more.onclick = load; $('.calendar-more',page).append(more); }
+            if (!more) { more = document.createElement('button'); more.type = 'button'; more.className = 'btn-line btn-sm'; more.onclick = load; $('.calendar-more',page).append(more); }
             more.textContent = `Load more from ${calendar.name}`; more.hidden = !cursor; more.disabled = false;
           } catch (error) { if (current()) { failures.set(failureKey,`${calendar.name}: ${error.message}`); if (more) more.disabled = false; } }
           paint();
@@ -483,7 +524,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
         await load();
       }));
       loading = false; paint();
-    } catch (error) { if (current()) { fixedMessage = error.message; paint(); } }
+    } catch (error) { if (current()) { fixedMessage = error.message; failed = true; paint(); } }
   };
   const unsubscribe = calendarStatuses.subscribe(() => { if (active) repaint(); });
   const changed = () => { if (active && isCurrent()) void render(); };
@@ -634,7 +675,7 @@ async function calendarQueueLoad(now = Date.now()) {
 
 // Calendar content owns one Focus expansion and replaces its children for nested work.
 async function calendarSurface(title, origin, mount) {
-  if (!window.focusExpansion?.open) { toast('Focus is unavailable.'); return null; }
+  if (!window.focusExpansion?.open) { say('This cannot be opened here.', {at:origin,error:true}); return null; }
   return window.focusExpansion.open({title, mount(host, session) {
     let disposed = false, busy = 0, dirty = () => false, cleanup = () => {}, prompt = null;
     const leave = () => {
@@ -645,8 +686,8 @@ async function calendarSurface(title, origin, mount) {
       box.className = 'calendar-leave-choice'; box.setAttribute('role','group');
       box.setAttribute('aria-label','Unsaved calendar changes');
       const message = document.createElement('p'); message.textContent = 'Discard your unsaved changes?';
-      const keep = document.createElement('button'); keep.type = 'button'; keep.textContent = 'Keep editing';
-      const discard = document.createElement('button'); discard.type = 'button'; discard.textContent = 'Discard changes';
+      const keep = document.createElement('button'); keep.type = 'button'; keep.className = 'btn-main btn-sm'; keep.textContent = 'Keep editing';
+      const discard = document.createElement('button'); discard.type = 'button'; discard.className = 'btn-line btn-sm'; discard.textContent = 'Discard changes';
       box.append(message,keep,discard);
       const content = host.firstElementChild, previousFocus = document.activeElement;
       if (content) content.inert = true;
@@ -669,7 +710,7 @@ async function calendarSurface(title, origin, mount) {
         const el = host.firstElementChild, footer = $('.mfoot',el);
         for (const action of spec.actions || []) {
           const button = document.createElement('button'); button.type = 'button';
-          button.textContent = action.label; if (action.primary) button.className = 'primary';
+          button.textContent = action.label; button.className = action.primary ? 'primary' : 'btn-line';
           button.onclick = async () => {
             if (busy) return;
             let next = false;
@@ -687,8 +728,8 @@ async function calendarSurface(title, origin, mount) {
         return new Promise(resolve => {
           const content = host.firstElementChild, box = document.createElement('div'); box.className = 'calendar-leave-choice'; box.setAttribute('role','group'); box.setAttribute('aria-label','Unconfirmed matching calendar change');
           const text = document.createElement('p'); text.textContent = 'A matching calendar change is unconfirmed. Retry the original request or cancel.';
-          const review = document.createElement('button'); review.type = 'button'; review.textContent = 'Retry same request';
-          const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
+          const review = document.createElement('button'); review.type = 'button'; review.className = 'btn-main btn-sm'; review.textContent = 'Retry same request';
+          const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn-line btn-sm'; cancel.textContent = 'Cancel';
           const finish = value => { box.remove(); if (content) content.inert = false; resolve(value); };
           review.onclick = () => finish('retry'); cancel.onclick = () => finish('cancel');
           box.append(text,review,cancel); if (content) content.inert = true; host.append(box); review.focus();
@@ -696,15 +737,15 @@ async function calendarSurface(title, origin, mount) {
       },
       async review(onBack = null) {
         let owner;
-        try { owner = await calendarOwner(); } catch (error) { toast(error.message); return; }
+        try { owner = await calendarOwner(); } catch (error) { say(error.message, {at:host,error:true}); return; }
         if (!surface.current()) return;
         const content = host.firstElementChild, panel = document.createElement('section');
         panel.className = 'calendar-recovery'; panel.setAttribute('aria-label','Unconfirmed calendar changes');
         const title = document.createElement('h2'); title.textContent = 'Unconfirmed calendar changes'; panel.append(title);
         const note = document.createElement('p'); note.textContent = 'These changes may already have happened. Retry only the same request, or forget its local reminder.'; panel.append(note);
         const list = document.createElement('div'); panel.append(list);
-        const sessionRetry = document.createElement('button'); sessionRetry.type = 'button'; sessionRetry.textContent = 'Retry owner session'; sessionRetry.hidden = true; panel.append(sessionRetry);
-        const back = document.createElement('button'); back.type = 'button'; back.textContent = 'Back'; panel.append(back);
+        const sessionRetry = document.createElement('button'); sessionRetry.type = 'button'; sessionRetry.className = 'btn-line btn-sm'; sessionRetry.textContent = 'Retry owner session'; sessionRetry.hidden = true; panel.append(sessionRetry);
+        const back = document.createElement('button'); back.type = 'button'; back.className = 'btn-line btn-sm'; back.textContent = 'Back'; panel.append(back);
         let panelActive = true, verification = 0;
         const finish = () => { panelActive = false; verification++; window.removeEventListener('focus',reverify); panel.remove(); if (content) content.inert = false; back.onclick = null; onBack?.(); };
         session.onDispose(() => { panelActive = false; verification++; window.removeEventListener('focus',reverify); });
@@ -715,8 +756,8 @@ async function calendarSurface(title, origin, mount) {
           for (const attempt of calendarOwnerAttempts(owner)) {
             const row = document.createElement('div'); row.className = 'calendar-recovery-row';
             const label = document.createElement('p'); label.textContent = `${attempt.title} · ${attempt.start} · ${attempt.calendar} · ${attempt.operation}`;
-            const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry same request';
-            const forget = document.createElement('button'); forget.type = 'button'; forget.textContent = 'Forget';
+            const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn-line btn-sm'; retry.textContent = 'Retry same request';
+            const forget = document.createElement('button'); forget.type = 'button'; forget.className = 'btn-line btn-sm'; forget.textContent = 'Forget';
             const explanation = document.createElement('small'); explanation.textContent = 'Forgetting removes only this local reminder; it does not undo or cancel the calendar operation.';
             const error = document.createElement('p'); error.setAttribute('role','alert');
             retry.onclick = async () => {
@@ -801,20 +842,21 @@ function calendarCardBody(event, calendar, attendee, now = Date.now()) {
     where ? `<p>${where}</p>` : ''].filter(Boolean).join('');
   const button = (label, attrs = '', cls = 'sg-reject') => `<button type="button" class="${cls}" ${attrs}>${cls.includes('primary') ? calendarCheck : ''}${esc(label)}</button>`;
   const status = (label, value, primary) => button(label, `data-calendar-status-choice="${value}"`, primary ? 'sg-approve sg-primary-action' : 'sg-reject');
+  // The private marks stand apart from what changes the calendar itself.
+  const marks = [status('Rescheduled','rescheduled'), ...(ended ? [status("Didn't happen",'cancelled'), status('It happened','completed',true)] : [status('Cancelled','cancelled')])];
   const actions = [
     ...(attendee?.status === 'needsAction' ? [['accepted','Accept'],['tentative','Maybe'],['declined','Decline']].map(([value,label]) => button(label, `data-card-respond="${value}"`)) : []),
     ...(event.series_id && event.series_id !== event.id ? [button('Open series', 'data-card-series')] : []),
     ...(calendar?.writable ? [button('Delete', 'data-card-delete')] : []),
-    ...(ended
-      ? [status('Rescheduled','rescheduled'), status("Didn't happen",'cancelled'), status('It happened','completed',true)]
-      : [...(calendar?.writable ? [button('Edit event', 'data-card-edit')] : []), status('Rescheduled','rescheduled'), status('Cancelled','cancelled'), button('Got it', 'data-card-ack', 'sg-approve sg-primary-action')])];
+    ...(ended ? [] : [...(calendar?.writable ? [button('Edit event', 'data-card-edit')] : []), button('Got it', 'data-card-ack', 'sg-approve sg-primary-action')])];
   return `<div class="sg-focus sg-body sg-single"><div class="sg"><section class="sg-toread"><div class="sg-rows">
     <article class="sg-row sg-open" data-state="pending" data-input="1" data-kind="acknowledge"><div class="sg-detail"><div class="sg-detail-body">
       <div class="sg-attention-meta"><p class="sg-notice">${esc(calendarCardNotice(event, calendar, now))}</p></div>
       ${body ? `<div class="sg-preview"><div class="sg-report">${body}</div></div>` : ''}
       <p class="sg-notice calendar-status-note" role="status"></p><p class="ferr calendar-detail-error" role="alert"></p>
-    </div><div class="sg-detail-footer"><div class="sg-feedbackwrap"><textarea class="sg-feedback calendar-comment" rows="1" spellcheck="true" aria-label="Comment (optional)" placeholder="Add a comment…"></textarea></div>
-      <div class="sg-actionarea"><div class="sg-actions">${actions.join('')}</div></div></div></div></article></div></section></div></div>`;
+    </div><div class="sg-detail-footer"><div class="calendar-card-marks" role="group" aria-label="Your note on this event"><p><strong>Your note on this event</strong> Only for you; guests aren’t notified.</p><div class="sg-actions">${marks.join('')}</div></div>
+      <div class="sg-feedbackwrap"><textarea class="sg-feedback calendar-comment" rows="1" spellcheck="true" aria-label="Comment (optional)" placeholder="Add a comment…"></textarea></div>
+      ${actions.length ? `<div class="sg-actionarea"><div class="sg-actions">${actions.join('')}</div></div>` : ''}</div></div></article></div></section></div></div>`;
 }
 
 // The card's comment is filed into Context as a plain upload: the event's title and day name it, and the guests other than
@@ -863,7 +905,7 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
               const result = await post('/root/context/upload', {...payload, idempotency_key:commentRequest.key});
               if (!result || result.error) throw new Error(result?.error || '');
             } catch (error) { $('.calendar-detail-error',el).textContent = `Comment not saved. ${error.message || 'Try again.'}`; return false; }
-            commentRequest = null; field.value = ''; toast('Comment added to the Context queue.');
+            commentRequest = null; field.value = ''; say('Comment added to the Context queue.', {at:el});
             return true;
           };
           const respond = (response, el) => {
@@ -882,7 +924,7 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
             // Grows with the text, like the other Signoffs' comment fields.
             const fit = () => { comment.style.height = ''; if (comment.offsetParent && comment.scrollHeight > comment.clientHeight) comment.style.height = comment.scrollHeight + comment.offsetHeight - comment.clientHeight + 'px'; };
             comment.addEventListener('input', fit);
-            const finish = async () => { if (!await fileComment(el)) return; try { await opts.onDone?.(); } catch (error) { toast(error.message); } await surface.close(); };
+            const finish = async () => { if (!await fileComment(el)) return; try { await opts.onDone?.(); } catch (error) { say(error.message, {at:el,error:true}); } await surface.close(); };
             const unsubscribe = calendarStatusEditor(el,statusTarget,surface,clicked,calendar,finish);
             const on = (attr, handler) => el.querySelectorAll(`[${attr}]`).forEach(button => { button.onclick = handler; });
             on('data-card-ack', finish);
@@ -929,7 +971,7 @@ function calendarStatusEditor(el, target, surface, clicked, calendar, onSaved = 
   };
   const ensureRetry = () => {
     if (calendarStatuses.state.denied || $('[data-calendar-status-retry]',el)) return;
-    const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'ghost'; retry.textContent = 'Retry'; retry.dataset.calendarStatusRetry = '';
+    const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn-line btn-sm'; retry.textContent = 'Retry'; retry.dataset.calendarStatusRetry = '';
     retry.onclick = async () => { retry.disabled = true; await calendarStatuses.refresh(); retry.disabled = false; sync(); };
     note.after(retry);
   };
@@ -980,7 +1022,8 @@ function calendarEdit(event, calendars, refresh, origin = document.activeElement
   if (!surface) return calendarSurface('Edit event',origin, current => calendarEdit(event,calendars,refresh,origin,current,() => current.close()));
   const writable = calendars.filter(c => c.writable);
   const active = calendars.find(c => c.id === event.calendar_id && c.connection_id === event.connection_id);
-  const start = event.start, end = event.end;
+  // An all-day event is stored with the day after its last one; the form shows and takes the last day.
+  const start = event.start, allDay = start.length === 10, end = allDay ? calendarAddDays(event.end,-1) : event.end;
   const repeatOptions = [['','Does not repeat'],['RRULE:FREQ=DAILY','Every day'],['RRULE:FREQ=WEEKLY','Every week'],['RRULE:FREQ=MONTHLY','Every month']];
   const recurrence = event.recurrence.join('\n');
   if (!repeatOptions.some(([value]) => value === recurrence)) repeatOptions.push([recurrence,'Current repeat pattern']);
@@ -994,16 +1037,16 @@ function calendarEdit(event, calendars, refresh, origin = document.activeElement
     <label>Calendar<select class="inp" aria-label="Calendar" name="calendar" disabled>${writable.map(c => `<option value="${selection(c)}" ${c === active ? 'selected' : ''}>${esc(c.name)} (${esc(c.provider)})</option>`).join('')}</select></label>
     <label>Invitation from<select class="inp" aria-label="Invitation from" name="organizer" disabled></select></label>
     <label>Title<input class="inp" name="title" required maxlength="1000" value="${esc(event.title || '')}"></label>
-    <label class="calendar-inline"><input type="checkbox" name="allDay" ${start.length === 10 ? 'checked' : ''}> All day</label>
-    <div class="calendar-form-pair"><label>Start<input class="inp" name="start" required type="${start.length === 10 ? 'date' : 'datetime-local'}" value="${calendarLocalInput(start)}"></label>
-    <label>End <small>(all-day end date excluded)</small><input class="inp" name="end" required type="${start.length === 10 ? 'date' : 'datetime-local'}" value="${calendarLocalInput(end)}"></label></div>
+    <label class="calendar-inline"><input type="checkbox" name="allDay" ${allDay ? 'checked' : ''}> All day</label>
+    <div class="calendar-form-pair"><label>Start<input class="inp" name="start" required type="${allDay ? 'date' : 'datetime-local'}" value="${calendarLocalInput(start)}"></label>
+    <label>End<input class="inp" name="end" required type="${allDay ? 'date' : 'datetime-local'}" value="${calendarLocalInput(end)}"></label></div>
     <label>Location or meeting link<input class="inp" name="location" value="${esc(event.location || '')}"></label>
     <label>Guests<input class="inp" name="attendees" placeholder="Email addresses, separated by commas" value="${esc(event.attendees.map(a => a.email).join(', '))}"></label>
     <div class="calendar-form-pair"><label>Repeat<select class="inp" aria-label="Repeat" name="recurrence">${repeatOptions.map(([value,label]) => `<option value="${esc(value)}" ${value === recurrence ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
     <label>Reminder<select class="inp" aria-label="Reminder" name="reminders">${reminderOptions.map(([value,label]) => `<option value="${esc(value)}" ${value === reminder ? 'selected' : ''}>${label}</option>`).join('')}</select></label></div>
     <label class="calendar-inline" data-meet-option><input type="checkbox" name="meet"> Add Google Meet link</label>
     <label>Description<textarea class="inp" name="description">${esc(event.description || '')}</textarea></label>
-    <p class="calendar-detail-error" role="alert"></p><button type="button" class="ghost" data-calendar-review>Review unconfirmed changes</button></form>`, actions:[
+    <p class="calendar-detail-error" role="alert"></p><button type="button" class="btn-line btn-sm" data-calendar-review>Review unconfirmed changes</button></form>`, actions:[
     {label:'Cancel',navigation:true,onClick:() => surface.back(back)}, {label:'Save',primary:true,onClick:async (close,el) => {
       const form = $('form',el), f = form.elements;
       if (!form.reportValidity()) return;
@@ -1015,7 +1058,7 @@ function calendarEdit(event, calendars, refresh, origin = document.activeElement
         try {
           for (const name of ['start','end']) {
             // Retain unchanged instants, including seconds and the second occurrence of a repeated DST minute.
-            changes[name] = f.allDay.checked ? values[name] : values[name] === initial[name] && values.allDay === initial.allDay ? event[name] : calendarInputInstant(values[name]);
+            changes[name] = f.allDay.checked ? (name === 'end' ? calendarAddDays(values.end,1) : values.start) : values[name] === initial[name] && values.allDay === initial.allDay ? event[name] : calendarInputInstant(values[name]);
           }
           if (new Date(changes.end) <= new Date(changes.start)) throw new Error('Event end must follow start.');
         } catch (error) { $('.calendar-detail-error',el).textContent = error.message; return; }
@@ -1045,7 +1088,19 @@ function calendarEdit(event, calendars, refresh, origin = document.activeElement
         f.meet.checked = false;
       };
       update(); f.calendar.onchange = update;
-      f.allDay.onchange = () => { for (const name of ['start','end']) { const old = f[name].value; f[name].type = f.allDay.checked ? 'date' : 'datetime-local'; f[name].value = f.allDay.checked ? old.slice(0,10) : old+'T10:00'; } };
+      // The times held while All day is on: switching it off again gives them back, unless the days were changed.
+      let timed = null;
+      f.allDay.onchange = () => {
+        const on = f.allDay.checked, from = f.start.value, to = f.end.value;
+        f.start.type = f.end.type = on ? 'date' : 'datetime-local';
+        if (on) {
+          timed = {start:from,end:to,first:from.slice(0,10),last:calendarLastDay(from,to)};
+          f.start.value = timed.first; f.end.value = timed.last;
+        } else {
+          const same = timed?.first === from && timed?.last === to;
+          f.start.value = same ? timed.start : from+'T10:00'; f.end.value = same ? timed.end : to+'T11:00';
+        }
+      };
       initial = Object.fromEntries(new FormData(form));
       surface.setDirty(() => JSON.stringify(Object.fromEntries(new FormData(form))) !== JSON.stringify(initial));
       form.onsubmit = e => { e.preventDefault(); $('.mfoot .primary',el).click(); };

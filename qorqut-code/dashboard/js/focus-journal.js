@@ -1,5 +1,5 @@
 // Notes in the Focus area: the Global Journal's pages, the same for every agent's pane (js/notes.js `journalMount`).
-// The old per-pane text (js/focus-text.js, saved under /root/agents/<id>/focus-layout) is carried over once as a pinned
+// The old per-pane text (saved under /root/agents/<id>/focus-layout) is carried over once as a pinned
 // Journal page called "Notes" and left untouched where it was. The pinned Notes page opens by default; the owner's last open
 // page is remembered by the Journal itself. The microphone floats at the page's bottom right, as it did over the old text.
 const focusJournal = (() => {
@@ -69,6 +69,10 @@ const focusJournal = (() => {
   // A second agent's old text gets "Notes · <role>" (e.g. "Notes · Learning applier"); the role id is what the pane knows.
   const agentName = p => String(p.workspaceRole || '').replace(/[-_]+/g, ' ').trim().replace(/^./, c => c.toUpperCase());
 
+  // Opening reads the list twice, here and in the Journal itself. The read that notices a change paints it: the other one, landing
+  // a moment later, finds nothing new, and the kept copy would stay on screen.
+  async function reread(handle, isLive) { if (await handle.fetch() && isLive()) ntRepaint(); }
+
   // The agent's old text becomes one pinned page, once. A page of the same title already there (made from another
   // browser or pane) counts as carried, so nothing is copied twice.
   async function carryOver(p, handle, isLive) {
@@ -78,7 +82,7 @@ const focusJournal = (() => {
     if (!isLive() || !Array.isArray(layout?.blocks)) return;
     const raw = layout.blocks.map(b => b.text).join('\n\n');
     if (!raw.trim() || raw.trim() === SAMPLE) { markCarried(p.agentId); return; }
-    await handle.fetch();
+    await reread(handle, isLive);
     if (!isLive()) return;
     const name = agentName(p), title = ntNotes.some(n => n.title === TITLE) && name ? `${TITLE} · ${name}` : TITLE;
     if (ntNotes.some(n => n.title === title)) { markCarried(p.agentId); return; }
@@ -87,13 +91,13 @@ const focusJournal = (() => {
     if (!made) return;                                  // not saved: tried again the next time Notes opens
     if (Object.keys(statuses).length) await ntPatch('/root', made.id, {statuses});
     markCarried(p.agentId);
-    await ntFetch();
+    await reread(handle, isLive);
   }
 
   async function open(p, handle, isLive) {
     try { await carryOver(p, handle, isLive); } catch { /* The Journal still opens. */ }
     if (!isLive()) return;
-    await handle.fetch().catch(() => {});
+    await reread(handle, isLive).catch(() => {});
     if (!isLive()) return;
     await pickDefault(handle);
   }
@@ -149,7 +153,7 @@ const focusJournal = (() => {
     return entry.handle.fetch().then(changed => {
       // "Loading notes" is still up when the first reply landed while the pane was on another view; the list is in, so paint it.
       const stuck = !!entry.root.querySelector('.nt-loading');
-      if ((changed || stuck) && !entry.handle.dirty() && typeof ntRender === 'function') ntRender();
+      if (stuck) ntRender(); else if (changed) ntRepaint();
       if (stuck) return pickDefault(entry.handle);
     }).catch(() => {});
   }
@@ -158,5 +162,5 @@ const focusJournal = (() => {
     if (!mounts.has(p) || typeof ntEditor === 'undefined' || !ntEditor) return;
     if (!ntEditor.placeCaret(ntEditor.caret())) ntEditor.focusLine(Infinity, Infinity);
   }
-  return {mount, load, paint() {}, focus, state: () => ({}), open, remember};
+  return {mount, load, focus, remember};
 })();

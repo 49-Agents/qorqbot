@@ -175,7 +175,7 @@ function contextGraph(el, graph, opts = {}) {
   });
   const labelCanvas = document.createElement("canvas"), measure = labelCanvas.getContext("2d");
   const measureLabels = () => nodes.forEach(n => {
-    measure.font = "500 11.5px Inter, sans-serif";
+    measure.font = "500 12px Inter, sans-serif";
     n.labelW = Math.min(132, Math.max(...n.lines.map(line => measure.measureText(line).width))) + 2;
     n.labelH = n.lines.length * 16;
   });
@@ -356,8 +356,8 @@ function contextGraph(el, graph, opts = {}) {
     else if (action === "open" && selected && opts.onOpen) opts.onOpen(byId.get(selected));
     else if (action === "copy") {
       const text = ctxGraphMermaid(graph);
-      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast("Context graph copied"), () => {
-        if (!destroyed) modal({ title: "Context graph · Mermaid", body: `<pre>${esc(text)}</pre>`, width: 620 });
+      copyFrom(b, text).then(copied => {
+        if (!copied && !destroyed) modal({ title: "Context graph · Mermaid", body: `<pre>${esc(text)}</pre>`, width: 620 });
       });
     }
   });

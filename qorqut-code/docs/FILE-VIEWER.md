@@ -94,6 +94,7 @@ nosniff`. File queries use the same selectors as the page; directory queries are
 | Route | Answer |
 |---|---|
 | `/api/root/files/directory` | One operations directory, with paged entries and available project metadata. |
+| `/api/root/files/search` | Files, folders and projects matching a text by name, in every operations folder. |
 | `/api/root/files/metadata` | filename, root-relative `path`, size, mtime, preview kind, `binary`, `editable`, `edit_modes` and the current `sha256` when the owner may edit it, optional `managed` (document id, scope, project name, `history_available`, `stable_url`), and the URLs to copy, content, download. Never an absolute host path. |
 | `/api/root/files/content` | A bounded preview (see below), with the same `editable`, `edit_modes` and `sha256`. |
 | `/api/root/files/download` | The bytes, always `application/octet-stream` with `Content-Disposition: attachment` (ASCII fallback plus RFC 5987 `filename*`; no quote, separator or line break can be carried). Current files stream from the opened descriptor. A saved version downloads its exact saved text as `name.vN.ext`. |
@@ -123,7 +124,7 @@ exactly when that list is not empty, and a content answer that came back `trunca
 | `["page_text", "text"]` | HTML (`.html`, `.htm`) | the page's own text (**Edit text**) or the whole source (**Edit source**) |
 
 **Edit** / **Edit source** swaps the preview for a plain textarea holding the file's exact text, with **Save** and
-**Cancel**. Ctrl+S or Cmd+S saves; Cancel, or leaving the page, asks first when the text has changed. **Save** posts
+**Cancel**. Ctrl+S or Cmd+S saves, also while editing the text of an HTML page; Cancel, or leaving the page, asks first when the text has changed. **Save** posts
 `{"path", "text", "expected_sha256"}` to `POST /api/root/files/save`, the one writing route here: it is protected
 like the reads (no `Authorization` header is accepted) and like the owner's other saves — an `application/json` body
 of bounded size, checked fields and a `private, no-store` answer. The write is atomic (a temporary file in the same
@@ -182,7 +183,8 @@ Ordubashy's **Files** tab is available only while **Testing mode** is enabled. T
 mode off removes the tab and closes an open explorer. The tab browses the actual operations folders.
 Expanding a folder lazily reads one directory; selecting a file embeds the existing reader, with preview/source, copy and download
 controls. The pane follows the dashboard appearance and stacks tree above preview in narrow panes.
-Search filters **loaded** folders and files. Refresh reloads expanded folders and project counts.
+From the second letter on, search asks the server for files, folders and projects by name in every folder and lists each match with
+its folder; system files are searched only while they are shown. Refresh reloads expanded folders and project counts.
 
 `GET /api/root/files/directory` accepts `path` (empty or omitted means the operations root),
 `limit` (1–100, default 100), `hidden` (`0` or `1`, default `0`) and an optional `cursor` from
@@ -192,6 +194,12 @@ and hidden-file setting. Results sort folders first, then names, and include `to
 (unsupported names) and `next_cursor`. Paging reads the current directory, not a frozen snapshot;
 refresh after concurrent file changes. A directory exceeding 50,000 entries returns `directory_too_large`.
 Hidden files are omitted by default. Symlinks and special files are listed as unavailable and never opened.
+
+`GET /api/root/files/search` accepts `q` (2–200 letters) and `hidden` (`0` or `1`, default `0`). A file or folder matches when its name
+holds every word, whatever the case; a project's folder also matches by the project's name, if the owner can see that project; with a
+slash in `q` the path is matched instead. `hidden=0` leaves out what the tab calls system files. The walk opens every folder from the
+operations root, follows no symlink, and stops after 200,000 entries or 3 seconds; at most 100 matches are returned, and `truncated`
+says that there may be more.
 
 Project rows match active authorized registry records by folder slug. Their descriptions come from
 the current project record. Icon badges show nonarchived, unfinished records of type `task`, including
@@ -224,10 +232,10 @@ content edit above, and **Edit** (or **Edit text** / **Edit source** for an HTML
 server answered as editable. The page has a strict content security policy (`script-src 'self'`, no inline script,
 no frames except the inert HTML preview and the script-less edit frame, no form targets); the save request is a
 same-origin `fetch`, which the existing `connect-src 'self'` already allows, so the policy is unchanged. The header
-shows the filename, an understated root-relative path, a **Current file** / **Historical version N** indicator, the
-edit buttons (when allowed), **Copy link**, **Download**, and **History** only when the file is a managed document
-with saved versions. The clipboard falls back to a selection copy, then to a selectable field, because the dashboard
-is plain HTTP.
+shows the filename, an understated root-relative path, the edit buttons (when allowed), **Copy link**, **Copy text**,
+**Download**, and **History** only when the file is a managed document with saved versions. A saved version says so in a
+banner. A copy button shows a tick for two seconds (`js/feedback.js`). The clipboard falls back to a selection copy, then
+to a selectable field, because the dashboard is plain HTTP.
 
 | Kind | Presentation |
 |---|---|
@@ -283,9 +291,8 @@ same whether the page is framed or standalone.
 A managed document's **History** panel lists saved versions newest first, with date and author, 20 per
 page and **Older versions** by cursor. **View** opens `…&version=N`: the banner says it is a saved
 version, with **Back to current**, **Copy version link** and a download of the saved bytes. Two checked
-versions give an escaped unified diff. The page can label drift honestly: if the file on disk no longer
-matches the latest saved version it says **Edited since the latest saved version**. Outside edits are
-never attributed to an author.
+versions give an escaped unified diff. The panel says that the file shown as current is the file on disk.
+Outside edits are never attributed to an author.
 
 There is no restore, and **reading records nothing**; the only write is the edit described above, which is always
 the owner's own and is committed in the piece folder's repository when it has one. Working memory is excluded from

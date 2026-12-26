@@ -715,7 +715,8 @@ def receipt_summary(ctx: Ctx, op: str, data: dict) -> str:
     doc = d.get("document") if isinstance(d.get("document"), dict) else None
     if op.startswith("notes_") and doc:
         meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-        what = {"notes_create": "created", "notes_register": "registered", "notes_update": "edited", "notes_delete": "deleted"}.get(op, verb)
+        what = {"notes_create": "created", "notes_register": "registered", "notes_update": "edited",
+                "notes_delete": "deleted" if doc.get("archived", 1) else "restored"}.get(op, verb)
         return f"{what} note: {meta.get('title') or doc.get('path')}"
     if op == "agents_update":
         overrides = d.get("overrides") if isinstance(d.get("overrides"), dict) else {}

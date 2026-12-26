@@ -40,6 +40,7 @@ function harness() {
     when: value => value ? String(value).slice(0, 16).replace('T', ' ') + ' UTC' : '',
     count: (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`,
     button: (label, action) => Object.assign(new Node(), {textContent: label, onclick: action}),
+    loadMore: action => Object.assign(new Node(), {dataset: {more: 'true'}, onclick: action}),
     choices: (_box, label, options, current, pick) => filters.push({label, options, current, pick}),
     op: async (name, args) => { calls.push({name, ...args}); const key = `${name}:${args.state || args.flare_id}:${args.cursor || ''}`; assert.ok(responses[key], key); return responses[key]; },
     run: (_tab, _title, loader, paint) => { const box = new Node(); boxes.push(box); pending = Promise.resolve().then(loader).then(data => paint(box, data)); },

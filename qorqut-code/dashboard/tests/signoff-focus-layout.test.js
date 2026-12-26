@@ -101,7 +101,7 @@ browserTest('rows of a Focus list keep their own look, not the one of every Focu
     await mountQueue(page);
     await page.locator('[data-signoff-group="email"]').click();
     await page.waitForSelector('.focus-queue-row[data-queue-id="long"]');
-    // app.css's grey bordered pill for every Focus button (`.agfocus button:not(.btn)`) does not reach them.
+    // The plain button's own height and weight (app.css) do not reach them.
     const look=await page.locator('.focus-queue-row').first().evaluate(row=>{const probe=document.createElement('span');probe.style.color='var(--fg)';row.parentNode.append(probe);
       const fg=getComputedStyle(probe).color;probe.remove();const s=getComputedStyle(row);return {color:s.color,fg,height:s.height,weight:s.fontWeight};});
     assert.equal(look.color,look.fg);assert.equal(look.height,'48px');assert.equal(look.weight,'300');

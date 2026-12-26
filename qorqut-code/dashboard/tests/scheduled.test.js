@@ -1,5 +1,5 @@
 'use strict';
-// The read-only Scheduled tab: registration, the three views, the owner's time zone, opened rows, and strict read-only invariants.
+// The read-only Scheduled tab: registration, the three views, the owner's time zone, opened rows, and what its buttons may do.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -262,17 +262,25 @@ test('History lists runs by day, says only what went wrong, and keeps schedules 
   assert.equal(html.includes(`data-history-id="${run.schedule_id}"`), false);
 });
 
-test('the tab stays read-only, and the agent filter narrows every view', () => {
+test('the tab changes nothing, its rows open their own record, and the agent filter narrows every view', () => {
   const loaded = load();
   for (const view of ['upcoming', 'repeating', 'history']) {
     const html = loaded.scheduledRenderShell(SAMPLE_DATA, { view, filters: {} });
     assert.doesNotMatch(html, /<(a|form|input|textarea)\b/i);
-    for (const tag of html.match(/<button\b[^>]*>/gi)) assert.match(tag, /data-sched-view="/);
+    for (const tag of html.match(/<button\b[^>]*>/gi)) assert.match(tag, /data-sched-(view|open)="/);
   }
+  const opens = (view, attr) => /data-sched-open="(\w+)" data-open-id="([^"]+)" data-open-project="([^"]*)"/.exec(rowOf(loaded.scheduledRenderSections(SAMPLE_DATA, { view, now: NOW }), attr))?.slice(1) || null;
+  assert.deepEqual(opens('upcoming', 'data-id="t-1"'), ['task', 't-1', 'studio']);
+  assert.deepEqual(opens('upcoming', 'data-id="t-due"'), ['task', 't-due', 'studio']);
+  assert.deepEqual(opens('upcoming', 'data-id="rem-later"'), ['reminder', 'rem-later', '']);
+  assert.equal(opens('upcoming', 'data-id="wf-1"'), null);
+  assert.equal(opens('history', 'data-history-id="rtr-1"'), null);
   const source = read('js/scheduled.js');
-  for (const forbidden of ['post(', 'reminders_', 'broadcasts_', 'routines_', 'tasks_', 'tOpenTask', 'openReminder']) {
-    assert.equal(source.includes(forbidden), false, `Forbidden mutating/editor reference: ${forbidden}`);
+  for (const forbidden of ['reminders_', 'broadcasts_', 'routines_', 'tasks_', 'schedules_message_', 'schedules_update', 'schedules_cancel']) {
+    assert.equal(source.includes(forbidden), false, `Forbidden mutating reference: ${forbidden}`);
   }
+  // The one request besides the list itself is the read that opens a reminder.
+  assert.deepEqual(source.match(/post\([^;]*?'(\w+)'/g).map(call => /'(\w+)'$/.exec(call)[1]), ['schedules_get']);
   const byAgent = loaded.scheduledRenderSections(SAMPLE_DATA, { view: 'upcoming', filters: { agent: 'meter-1' }, now: NOW });
   assert.match(byAgent, /reports\/next-draft/);
   assert.doesNotMatch(byAgent, /Follow up with Helga/);
@@ -286,7 +294,7 @@ test('browser DOM: a repaint keeps the opened row and the reader\'s place', { sk
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     await page.setContent('<body style="margin:0"><aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:260px;width:1000px"><div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div></aside></body>');
-    for (const file of ['app.css', 'css/tasks.css', 'css/agent-work.css', 'css/scheduled.css', 'css/theme-light.css']) await page.addStyleTag({ path: path.join(root, file) });
+    for (const file of ['app.css', 'css/shared.css', 'css/tasks.css', 'css/scheduled.css', 'css/theme-light.css']) await page.addStyleTag({ path: path.join(root, file) });
     await page.evaluate(sample => {
       window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       window.$ = (selector, host = document) => host.querySelector(selector);
@@ -295,8 +303,10 @@ test('browser DOM: a repaint keeps the opened row and the reader\'s place', { sk
       window.T_VIEW_ICON = {};
       window.identityAvatar = (kind, name) => `<span class="identity-avatar identity-${kind}">${name}</span>`;
       window.agentPaneViewAllowed = (role, view) => role === 'ordubashy' && view === 'scheduled';
-      window.api = async () => sample;
+      window.uiFailure = () => 'The schedule could not be loaded.';
+      window.api = async () => { if (window.down) throw new Error('down'); return sample; };
     }, SAMPLE_DATA);
+    await page.addScriptTag({ path: path.join(root, 'js/feedback.js') });
     await page.addScriptTag({ path: path.join(root, 'js/scheduled.js') });
     await page.evaluate(() => {
       window.p = { workspaceRole: 'ordubashy', el: document.querySelector('#agpad'), view: 'scheduled' };
@@ -312,6 +322,14 @@ test('browser DOM: a repaint keeps the opened row and the reader\'s place', { sk
     assert.equal(await row.getAttribute('open'), '');
     assert.equal(await page.locator('.sched-item[open]').count(), 1);
     assert.match(await row.locator('.sched-detail').textContent(), /Created by\s*Ordubashy/);
+
+    // A refresh that fails keeps the list, says so above it, and Retry reads again.
+    await page.evaluate(() => { window.down = true; return window.p.scheduledMount.load(); });
+    assert.match(await page.locator('.sched-stale').textContent(), /Could not refresh\. Retry/);
+    assert.equal(await row.count(), 1);
+    await page.evaluate(() => { window.down = false; });
+    await page.click('[data-sched-retry]');
+    await page.waitForFunction(() => !document.querySelector('.sched-stale'));
 
     await page.click('[data-sched-view="repeating"]');
     assert.equal(await page.locator('.sched-item[open]').count(), 0);

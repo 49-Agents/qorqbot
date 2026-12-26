@@ -31,7 +31,7 @@ function rig(list,extra={}){
       createElement:()=>({listeners:{},addEventListener(t,fn){this.listeners[t]=fn;}})},window:{addEventListener(){},focusExpansion},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
     api:async url=>url.startsWith('/root/signoffs')?{items:rows.map(s=>({...s})),next_cursor:null}:queue(),
     post:async(url,change)=>{urls.push(url);posts.push(JSON.parse(JSON.stringify(change)));(change.viewed||[]).forEach(id=>viewed.add(id));(change.unviewed||[]).forEach(id=>viewed.delete(id));return queue();},
-    AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,toast(){},Date,Promise,Map,Set,...extra};
+    AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,say(){},Date,Promise,Map,Set,...extra};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
   const opener=(item,hooks)=>{opened.push(item.id);const handle=makeSurface(item.title);state.handles.push({handle,hooks});return handle;};
   const dispose=context.queue.mountSignoffs(host,null,opener);
@@ -243,13 +243,15 @@ test('plain approvals open from their list, step among themselves, and wear the 
   r.dispose();
 });
 
-test('the filings chip carries its count as the top-right badge and an unread mark', async()=>{
+test('the filings chip carries its count, a top-right badge once the strip is tight, and an unread mark', async()=>{
   const f=(id,n)=>sig(id,{operation_name:'timeline_file'},n);
   const r=rig([f('f1',1),f('f2',2)]);await tick();await tick();
   const chip=r.host.innerHTML.match(/<button[^>]*data-filings-group[^>]*>.*?<\/button>/)[0];
   assert.match(chip,/data-unread="true"/);assert.match(chip,/<span class="focus-filings-count">2<\/span>/);
   const css=fs.readFileSync(path.join(__dirname,'../css/agent-focus.css'),'utf8');
-  assert.match(css,/\.focus-group-count,\.focus-filings-count\{position:absolute;top:2px;right:2px;[^}]*height:14px/);
+  assert.match(css,/\.focus-signoff-queue\[data-tight\] :is\(\.focus-group-count,\.focus-filings-count\)\{position:absolute;top:2px;right:2px\}/);
+  // The count's line is as tall as its badge, so the number stands in the middle of it.
+  assert.match(css,/\.focus-group-count,\.focus-filings-count\{[^}]*;height:18px;[^}]*font:600 var\(--text-xs\)\/18px /);
   r.dispose();
 });
 
@@ -347,18 +349,19 @@ test('a message or email row has an Approve button for hover; other kinds have n
 test('a question row answers with its first choice, named on the button; an Approve or Reject answers Approve; a written answer has no button', async()=>{
   const ask=(id,n,form)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question',...form}},n);
   const pick=(...labels)=>labels.map((label,i)=>({id:`c${i}`,label,explanation:'why'}));
-  const toasts=[];
   const r=rig([ask('q1',1,{selection_mode:'single',choices:pick('Short and plain','Long')}),
     ask('q2',2,{selection_mode:'single',choices:[{id:'reject',label:'No'},{id:'approve',label:'Yes'}]}),
     ask('q3',3,{selection_mode:'multiple',choices:pick('X','Email')}),
     ask('q4',4,{selection_mode:'single',notes_required:true,choices:pick('A','B')}),
     ask('q5',5,{selection_mode:'none',choices:[]}),
-    ask('q6',6,{schema_version:2,questions:[]})],{toast:m=>toasts.push(m)});await tick();await tick();
+    ask('q6',6,{schema_version:2,questions:[]})]);await tick();await tick();
   await r.click({signoffGroup:'question'});
   const html=r.list().box.innerHTML,button=id=>html.match(new RegExp(`<button[^>]*data-approve-id="${id}"[^>]*>(?:<span class="focus-queue-answer-name">)?([^<]*)(?:</span>)?</button>`));
   assert.match(button('q1')[0],/class="focus-queue-approve focus-queue-answer"[^>]*data-row-action="answer" data-choice-id="c0" title="Short and plain"/);
   assert.equal(button('q1')[1],'Short and plain','the name alone, no letter');
-  assert.equal(button('q2')[1],'Approve','approve, though Reject is listed first');assert.equal(button('q3')[1],'X');
+  assert.equal(button('q2')[1],'Approve','approve, though Reject is listed first');
+  // Only an answer with real choices carries the class a touch screen hides; there it is given on the card.
+  assert.doesNotMatch(button('q2')[0],/focus-queue-answer"/);assert.equal(button('q3')[1],'X');
   for(const id of ['q4','q5','q6'])assert.equal(button(id),null,`${id} is answered on its card`);
   const answer=async(id,choiceId)=>{r.list().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id,rowAction:'answer',choiceId}}:null}});await tick();await tick();};
   await answer('q1','c0');
@@ -369,7 +372,8 @@ test('a question row answers with its first choice, named on the button; an Appr
   // The agent rewrote the first choice after the list was painted: nothing is sent, the owner is told to open it.
   r.set([ask('q3',3,{selection_mode:'multiple',choices:pick('Telegram','Email')})]);
   await answer('q3','c0');
-  assert.ok(!r.urls.includes('/root/signoffs/q3/respond'),'the changed question is not answered');assert.equal(toasts.at(-1),'The question changed. Open it to answer.');
+  assert.ok(!r.urls.includes('/root/signoffs/q3/respond'),'the changed question is not answered');
+  assert.match(r.list().box.innerHTML,/<p class="focus-queue-error" role="alert">The question changed\. Open it to answer\.<\/p>/);
   r.dispose();
 });
 

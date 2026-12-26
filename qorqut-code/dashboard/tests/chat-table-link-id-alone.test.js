@@ -28,6 +28,7 @@ async function fixture(run) {
       window.post = (url, args) => new Promise(resolve => pendingReads.push({url, args, resolve}));
     }, PROJECT);
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(() => {
       window.view = mountChatView(document.querySelector('#chat'), {onReference: ref => opened.push(ref)});

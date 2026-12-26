@@ -9,6 +9,8 @@ const executable = process.env.CHROME_PATH || chromium?.executablePath();
 const available = !!chromium && fs.existsSync(executable);
 const browserTest = (name, run) => test(name, {skip: !available && 'Local Playwright Chromium is unavailable'}, run);
 
+// The page's own icon for Reconnect: agent-browser.js defines it beside the live view, and the word in its place would lie over Full screen.
+const reconnectIcon = /const AGBROWSER_ICON_RECONNECT = '(<svg[^']*<\/svg>)'/.exec(fs.readFileSync(path.join(__dirname, '../js/agent-browser.js'), 'utf8'))[1];
 // The real live view, the real size and full-screen code and the real stylesheets, in the shape a Signoff card gives them: a pane that
 // scrolls (the Focus Signoff's body), some text above the live view, and the view's host (`.sg-browser-tab`) below it.
 async function mounted(browser, {viewport = {width: 1600, height: 1100}, scroller = 'width:1500px;height:800px', above = 200, host = 'sg-browser-tab', frame = {width: 1280, height: 800}} = {}) {
@@ -20,7 +22,8 @@ async function mounted(browser, {viewport = {width: 1600, height: 1100}, scrolle
   await page.addStyleTag({path: path.join(__dirname, '../app.css')});
   await page.addStyleTag({path: path.join(__dirname, '../css/agent-focus.css')});
   await page.addStyleTag({path: path.join(__dirname, '../css/signoffs.css')});
-  await page.evaluate(() => {
+  await page.evaluate(icon => {
+    window.AGBROWSER_ICON_RECONNECT = icon;
     window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
     window.coreData = value => value;
     window.evUrl = p => '/api' + p;
@@ -32,7 +35,7 @@ async function mounted(browser, {viewport = {width: 1600, height: 1100}, scrolle
       close() { this.closed = true; }
       emit(name, data) { this.dispatchEvent(new MessageEvent(name, {data: JSON.stringify(data)})); }
     };
-  });
+  }, reconnectIcon);
   await page.addScriptTag({path: path.join(__dirname, '../js/agent-browser-live.js')});
   await page.addScriptTag({path: path.join(__dirname, '../js/signoff-live.js')});
   // What paintBrowserTab does for a live card: fit the view to the pane, and offer the full-screen button.

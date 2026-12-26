@@ -121,6 +121,35 @@ class DirectoryTests(unittest.TestCase):
         with self.assertRaises(DomainError):
             self.read(path='pipe')
 
+    def test_search_finds_files_and_folders_by_name_and_leaves_system_files_out_until_asked(self):
+        for name in ['projects/example/plans', 'projects/example/context', 'projects/example/agents/helper', 'agents/worker', 'notes', '.cache']:
+            (self.root / name).mkdir(parents=True)
+        for name in ['projects/example/plans/launch plan.md', 'projects/example/context/plan.md', 'projects/example/agents/helper/plan.md',
+                     'projects/example/AGENTS.md', 'agents/worker/plan.md', 'notes/plan.txt', '.cache/plan.md', 'plan.md']:
+            (self.root / name).write_text('note')
+        paths = lambda text, hidden=False: {row['path'] for row in explorer.find(self.root, text, hidden)['entries']}
+        self.assertEqual(paths('PLAN'), {'projects/example/plans', 'projects/example/plans/launch plan.md', 'notes/plan.txt'})
+        self.assertEqual(paths('plan launch'), {'projects/example/plans/launch plan.md'})
+        self.assertEqual(paths('notes/pl'), {'notes/plan.txt'})
+        self.assertEqual(paths('agents.md'), set())
+        self.assertTrue({'plan.md', '.cache/plan.md', 'agents/worker/plan.md', 'projects/example/context/plan.md'} <= paths('plan', True))
+        for query in [[('q', 'a')], [('q', 'plan'), ('q', 'other')], [('q', 'plan'), ('path', 'notes')], [('q', 'plan'), ('hidden', 'yes')], []]:
+            with self.subTest(query=query), self.assertRaises(DomainError):
+                explorer.search_query(query)
+        with patch.object(explorer, 'SEARCH_ENTRIES', 2):
+            self.assertTrue(explorer.find(self.root, 'plan', False)['truncated'])
+
+    @unittest.skipIf(sys.platform == "win32", "Creating a symbolic link needs a privilege on Windows")
+    def test_search_never_follows_a_link(self):
+        outside = Path(self.temp.name) / 'outside'
+        outside.mkdir()
+        (outside / 'private plan.txt').write_text('outside root')
+        (self.root / 'projects').mkdir()
+        (self.root / 'projects/linked').symlink_to(outside, target_is_directory=True)
+        (self.root / 'projects/plan.txt').symlink_to(outside / 'private plan.txt')
+        self.assertEqual(explorer.find(self.root, 'plan', True)['entries'], [])
+        self.assertEqual(explorer.find(self.root, 'linked', True)['entries'], [])
+
     def test_component_replaced_by_a_link_during_open_cannot_escape(self):
         (self.root / 'folder').mkdir()
         outside = Path(self.temp.name) / 'outside'
@@ -222,6 +251,16 @@ class ProjectBadgesTests(unittest.TestCase):
             request = Request({'type':'http', 'method':method, 'path':'/api/root/files/directory', 'query_string':b'', 'headers':headers})
             with self.assertRaises(DomainError):
                 asyncio.run(api.files_route(request, None, ['directory']))
+            with self.assertRaises(DomainError):
+                asyncio.run(api.files_route(request, None, ['search']))
+
+    def test_search_matches_only_the_names_of_projects_the_owner_may_see(self):
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE projects SET name='Quiet harbour' WHERE slug IN ('example','archived','denied')")
+        result = explorer.search(self.viewer, [('q', 'harbour')])
+        self.assertEqual([(row['path'], row['project']['name']) for row in result['entries']], [('projects/example', 'Quiet harbour')])
+        # A folder stays findable by its own name, as in a listing, but says nothing about a project the owner cannot see.
+        self.assertIsNone(next(row for row in explorer.search(self.viewer, [('q', 'denied')])['entries'])['project'])
 
     def test_owner_route_is_read_only_and_uncached(self):
         api = HTTPAPI.__new__(HTTPAPI)

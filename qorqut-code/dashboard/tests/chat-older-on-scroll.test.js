@@ -23,6 +23,7 @@ async function fixture(run) {
     });
     await page.addStyleTag({content: '.gchat-msg { min-height: 120px; }'});  // tall rows so the feed really scrolls
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(() => {
       window.asked = 0;

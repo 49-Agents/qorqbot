@@ -39,6 +39,7 @@ COMMERCIAL_FREE_UNTIL = "2027-01-01"
 TIMEOUT = 10
 HEARTBEAT_EVERY = 20 * 3600     # at most one a day; the service also counts one per installation per day
 RELEASE_EVERY = 6 * 3600
+CHECK_NOW_EVERY = 10            # between the owner's own "Check now" requests, apart from the six-hourly check
 LICENSE_EVERY = 6 * 3600        # how long a fetched licence stays current
 LICENSE_RETRY = 15 * 60         # between background attempts, so an offline installation does not retry on every view
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -48,7 +49,9 @@ EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,63}$")
 USES = {"personal", "work"}
 
 _lock = threading.Lock()
-_release_cache: dict = {}        # {"checked": monotonic, "latest": {...} | None}
+# {"checked": monotonic time of the last six-hourly attempt, "asked": the same for "Check now", "latest": {...} | None,
+#  "succeeded": epoch seconds of the last answer, "failed": whether the last attempt got none}
+_release_cache: dict = {}
 _heartbeat_started: dict = {}    # runtime directory -> monotonic time of the last background heartbeat attempt
 _license_started: dict = {}      # runtime directory -> monotonic time of the last background licence attempt
 
@@ -356,12 +359,30 @@ def _version_key(text):
 
 
 def _refresh_release(environ=None):
+    """Ask for the latest release. No answer leaves the last known release and the time of the last answer as they were."""
     try:
         latest = _call("GET", "/v1/releases/latest", environ=environ)
-        if isinstance(latest, dict) and isinstance(latest.get("version"), str):
-            _release_cache["latest"] = latest
     except DomainError:
-        pass
+        latest = None
+    answered = isinstance(latest, dict) and isinstance(latest.get("version"), str)
+    if answered:
+        _release_cache.update(latest=latest, succeeded=time.time())
+    _release_cache["failed"] = not answered
+
+
+def check_release_now(environ=None):
+    """The owner's "Check now". It waits for the answer, and a second press within CHECK_NOW_EVERY seconds asks nothing."""
+    now = time.monotonic()
+    with _lock:
+        if now - _release_cache.get("asked", -CHECK_NOW_EVERY) < CHECK_NOW_EVERY:
+            return
+        _release_cache["asked"] = now
+    _refresh_release(environ)
+
+
+def release_check():
+    """When the release check last got an answer (epoch seconds, or None), and whether the last attempt got none."""
+    return {"at": _release_cache.get("succeeded"), "failed": bool(_release_cache.get("failed"))}
 
 
 def update_view(environ=None):

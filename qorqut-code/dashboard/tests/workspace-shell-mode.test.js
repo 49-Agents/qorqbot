@@ -25,7 +25,7 @@ async function fixture({mode='absent',remembered=SHELL,link=null}={}) {
     window.$=(selector,host=document)=>host.querySelector(selector);
     window.esc=value=>String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     window.state={scope:'global',globalTab:'agents'};
-    window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.toasts=[];window.toast=text=>toasts.push(text);
+    window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.said=[];window.say=text=>said.push(text);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
       {agent_id:'applier',display_name:'Learning Applier',role:{id:'learning-applier'},scope:{kind:'ecosystem'}}];
@@ -68,7 +68,7 @@ browserTest('managed mode, with or without agentMode: no shell entry, and a save
       assert.equal(await page.locator('.global-workspace-terminal').count(),0,mode);
       assert.equal(await page.locator('[data-agent-focus]').count(),0,mode);
       assert.deepEqual(await page.evaluate(()=>mounts),['ord'],mode);
-      assert.deepEqual(await page.evaluate(()=>toasts),[],mode);
+      assert.deepEqual(await page.evaluate(()=>said),[],mode);
       assert.deepEqual(errors,[],mode);
     } finally { await browser.close(); }
   }
@@ -82,7 +82,7 @@ browserTest('Terminals mode: the entry is in the menu and a saved shell id selec
       assert.deepEqual(await page.evaluate(()=>mounts),['shell:/root/workspace-terminal'],id);
       assert.equal(await page.locator(entry).getAttribute('aria-pressed'),'true');
       assert.match(await page.locator('[data-agent-nav-trigger]').getAttribute('aria-label'),/Terminal selected/);
-      assert.deepEqual(await page.evaluate(()=>toasts),[]);
+      assert.deepEqual(await page.evaluate(()=>said),[]);
       assert.deepEqual(errors,[]);
     } finally { await browser.close(); }
   }
@@ -146,7 +146,7 @@ browserTest('the mode turns managed: the entry goes and an open shell gives way 
     assert.equal(await page.locator(entry).count(),0);
     assert.deepEqual(await page.evaluate(()=>mounts),['shell:/root/workspace-terminal','ord']);
     assert.equal(await page.evaluate(()=>torn),1);
-    assert.deepEqual(await page.evaluate(()=>toasts),[]);
+    assert.deepEqual(await page.evaluate(()=>said),[]);
     assert.doesNotMatch(await page.locator('[data-agent-nav-trigger]').getAttribute('aria-label'),/Terminal/);
     assert.deepEqual(errors,[]);
   } finally { await browser.close(); }

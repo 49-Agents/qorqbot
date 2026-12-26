@@ -725,7 +725,7 @@ class HTTPAPI:
                 if request.method == "POST":
                     body = await read_json(request, limit=1024)
                     checked_fields(body, {"action"}, {"action"})
-                    if not isinstance(body["action"], str) or body["action"] not in {"download", "cancel", "restart", "dismiss"}:
+                    if not isinstance(body["action"], str) or body["action"] not in {"check", "download", "cancel", "restart", "dismiss"}:
                         raise DomainError("validation_error", "Choose a valid update action.")
                     call = partial(app_update.act, runtime_directory, body["action"])
                 data = await anyio.to_thread.run_sync(call)
@@ -1228,7 +1228,8 @@ class HTTPAPI:
         return await surface.route(request, tail, request_id)
 
     async def files_route(self, request, actor, tail):
-        """The owner's file viewer reads directories, metadata, previews, downloads and saved history, and saves one edit.
+        """The owner's file viewer reads directories, searches them by name, reads metadata, previews, downloads and saved
+        history, and saves one edit.
 
         Reached only after the Host/Origin checks, by the private tokenless owner dashboard, which acts as the
         installation owner. ``credential_kind`` only classifies a stored token (a revoked or another person's human
@@ -1243,7 +1244,7 @@ class HTTPAPI:
             raise DomainError("forbidden", "The file viewer is for the owner's dashboard and takes no bearer credential")
         if request.method == "POST":
             return await self.files_save(request, actor, tail)
-        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video", "page"}:
+        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "search", "metadata", "content", "download", "history", "image", "pdf", "video", "page"}:
             raise DomainError("not_found", "File endpoint is not registered")
         from qorqut.file_viewer import service as file_service
         from qorqut.file_viewer.paths import reject_bad_escapes
@@ -1252,9 +1253,9 @@ class HTTPAPI:
 
         def read():
             viewer = file_service.FileViewer(self.runtime, self._file_scope(actor))
-            if action == "directory":
-                from qorqut.file_viewer.explorer import directory
-                return directory(viewer, items)
+            if action in {"directory", "search"}:
+                from qorqut.file_viewer import explorer
+                return getattr(explorer, action)(viewer, items)
             if action == "history":
                 return viewer.history(*file_service.parse_history_query(items, viewer.roots))
             return getattr(viewer, action)(viewer.selector(items))

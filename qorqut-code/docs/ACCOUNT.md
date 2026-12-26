@@ -15,7 +15,7 @@ browser never does, and never sees the token.
 | Sign-in | email; personal or work use, and the company for work; whether the owner wants product emails; a random installation ID; Qorqbot version; platform |
 | At most once a day, while the dashboard is open | installation ID, version, platform |
 | After sign-in, then at most every six hours while the dashboard is open | a licence check, `GET /v1/me` with the token and no body, to learn whether the signed-in email has a paid licence |
-| Every six hours | a request for the latest release number (no identifiers) |
+| Every six hours, and when the owner presses **Check now** in Settings > About & privacy | a request for the latest release number (no identifiers) |
 | Sign out | the token, so the service can revoke it |
 
 Nothing else is sent: no conversations, prompts, files, records, agent names or activity, URLs or errors.

@@ -10,7 +10,7 @@ no ids, revisions, fact grids, attempt/filing history or input controls; those s
   Cancelling, Cancelled, Finishing, Needs attention, Added to Context, Removed, Unavailable). A blank title reads "Untitled source".
   No diagnostic reads (`context_upload_map`, `context_filings`, `context_queue_get`) are made.
 * **Commands.** `context_retry` / `context_retract` `{upload_id}` + `expected_revision` + `idempotency_key`; the command binds the revision displayed when the owner made the decision. A read immediately before submission only verifies that same revision; if it differs, nothing is sent and the refreshed view requires a new decision. Uncertain outcomes repeat the stored request unchanged; a conflict rereads and needs a
-  new decision (new key). Actions are "Add to Context", "Retry" and "Remove from Context" (with a short confirmation). Per-input
+  new decision (new key). Actions are "Add to Context", "Try again" and "Remove from Context" (with a short confirmation). Per-input
   retry/discard controls are not in the dashboard. No `force` field is sent anywhere.
 * **Queue.** Footer and process tray read `context_queue` from `/project/<slug>/context?view=processes` and
   `/root/context?view=processes`; it shows only "Updating Context" or "Context needs attention"; a missing queue is an error, and a vanished row is never reported as finished.

@@ -30,8 +30,6 @@ ol.steps li.active { font-weight: 600; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: var(--code); border-radius: 6px; }
 code { padding: 1px 5px; }
 pre { padding: 10px 12px; margin: 0 0 12px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
-.card ul { margin: 0 0 12px; padding-left: 20px; }
-.card ul li { padding: 2px 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }

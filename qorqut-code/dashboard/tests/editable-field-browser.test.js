@@ -40,7 +40,7 @@ test('Story overview is a click-to-edit field with Save and Discard only while c
       window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k' + Math.random();
       window.taskTypeIcon = () => ''; window.TASK_TYPE_LABELS = {task: 'Task'};
     });
-    await page.addScriptTag({path: path.join(root, 'js/editable-field.js')});
+    for (const file of ['js/feedback.js', 'js/editable-field.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.addScriptTag({content: customerSource});
     await page.evaluate(() => { window.taskLinksMount = () => ({refresh() {}, dispose() {}}); window.taskLinkOpen = () => {}; });
     await page.addScriptTag({path: path.join(root, 'js/record-panel.js')});
@@ -103,7 +103,7 @@ test('Customer panel fields share the field and one Save / Discard pair', {skip:
       window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k' + Math.random();
       window.taskTypeIcon = () => ''; window.TASK_TYPE_LABELS = {task: 'Task'};
     });
-    await page.addScriptTag({path: path.join(root, 'js/editable-field.js')});
+    for (const file of ['js/feedback.js', 'js/editable-field.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.addScriptTag({content: customerSource});
     await page.evaluate(() => { window.taskLinksMount = () => ({refresh() {}, dispose() {}}); window.taskLinkOpen = () => {}; });
     await page.addScriptTag({path: path.join(root, 'js/record-panel.js')});
@@ -153,16 +153,16 @@ test('Task detail: every field shares the look and the approved gaps hold at res
     for (const file of ['app.css', 'css/global-tasks.css', 'css/tasks.css', 'css/editable-field.css', 'css/record-panel.css', 'css/record-workspace.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(() => {
       window.esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-      window.workCall = async () => ({items: [], tags: []}); window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k'; window.toast = () => {};
+      window.workCall = async () => ({items: [], tags: []}); window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k'; window.workDate = String; window.identityAvatar = () => ''; window.globalAgentProfile = () => null;
       window.state = {project: 'p', projects: [{slug: 'p', id: 'p1', name: 'P'}], tasks: [], myTasks: []};
       window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
       for (const name of ['NAV_PROGRESS_ICON', 'AICONS', 'ICO_UPLOAD', 'ls']) window[name] = name === name.toUpperCase() ? '' : () => '';
     });
-    for (const file of ['js/task-snooze.js', 'js/task-state.js', 'js/tags.js', 'js/editable-field.js', 'js/tasks.js']) await page.addScriptTag({path: path.join(root, file)});
+    for (const file of ['js/feedback.js', 'js/task-snooze.js', 'js/task-state.js', 'js/tags.js', 'js/editable-field.js', 'js/tasks.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.evaluate(async () => {
-      window.taskProgressMount = () => ({dispose() {}}); window.workRelatedChips = () => {}; window.refreshTasks = () => {}; window.taskLinksMount = () => ({refresh() {}, dispose() {}});
+      window.refreshTasks = () => {}; window.taskLinksMount = () => ({refresh() {}, dispose() {}});
       await tDetail({id: 't1', title: 'A task title that is fairly long', status: 'open', revision: 1, project: {slug: 'p', id: 'p1', name: 'P'}, project_id: 'p1', task_type: 'task', overview: 'Some overview',
-        tags: [], created: '2026-01-01T00:00', updated: '2026-01-01T00:00', by: 'x', children: [], blocked_by: [], blocks: []}, {host: document.querySelector('#host')});
+        tags: [], created: '2026-01-01T00:00', updated: '2026-01-01T00:00', children: [], blocked_by: [], blocks: []}, {host: document.querySelector('#host')});
     });
     const measure = () => page.evaluate(() => {
       const q = s => document.querySelector(s), box = e => e.getBoundingClientRect();
@@ -221,26 +221,28 @@ async function openTaskDetail(browser) {
   await page.setContent('<main id="host" style="width:620px;padding:20px"></main>');
   await page.evaluate(() => {
     window.esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-    window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k'; window.toast = () => {};
+    window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k'; window.workDate = String; window.identityAvatar = () => ''; window.globalAgentProfile = () => null;
     window.uiReads = {read: (key, loader) => loader(), invalidate() {}};
     window.saves = []; window.created = []; window.creating = [];
     window.served = {id: 't1', title: 'Old title', status: 'open', revision: 1, project_id: 'p1', task_type: 'task', overview: 'Old overview', tags: ['one'], following: false,
-      created: '2026-01-01T00:00', updated: '2026-01-01T00:00', by: 'x', children: [], blocked_by: [], blocks: []};
+      assignee_ids: ['ann', 'gone'], assignees: [{id: 'ann', kind: 'human', name: 'Ann'}, {id: 'gone', kind: 'agent', name: 'Old agent'}],
+      created: '2026-01-01T00:00', updated: '2026-01-01T00:00', children: [], blocked_by: [], blocks: []};
     window.post = async (url, body) => { window.saves.push(body.set); Object.assign(window.served, body.set, {revision: window.served.revision + 1}); return {task: {...window.served}}; };
     window.workCall = async (project, name, args) => {
       if (name === 'tasks_create') { window.created.push(args.title); await new Promise(resolve => window.creating.push(resolve)); return {task: {id: 'c1'}}; }
       if (name === 'tasks_get') return {task: {...window.served}};
+      if (name === 'assignees_list') return {assignees: [{id: 'ann', kind: 'human', name: 'Ann', is_owner: true}, {id: 'bot', kind: 'agent', name: 'Bot'}]};
       return {items: [], tags: []};
     };
     window.state = {project: 'p', projects: [{slug: 'p', id: 'p1', name: 'P'}], tasks: [], myTasks: []};
     window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     for (const name of ['NAV_PROGRESS_ICON', 'AICONS', 'ICO_UPLOAD', 'ls']) window[name] = name === name.toUpperCase() ? '' : () => '';
   });
-  for (const file of ['js/task-snooze.js', 'js/task-state.js', 'js/tags.js', 'js/editable-field.js', 'js/tasks.js']) await page.addScriptTag({path: path.join(root, file)});
+  for (const file of ['js/feedback.js', 'js/task-snooze.js', 'js/task-state.js', 'js/tags.js', 'js/editable-field.js', 'js/tasks.js']) await page.addScriptTag({path: path.join(root, file)});
   await page.evaluate(() => {
-    window.taskProgressMount = () => ({dispose() {}}); window.workRelatedChips = () => {}; window.refreshTasks = () => {}; window.taskLinksMount = () => ({refresh() {}, dispose() {}});
+    window.refreshTasks = () => {}; window.taskLinksMount = () => ({refresh() {}, dispose() {}});
     window.tRefreshInBackground = () => {}; window.tFetchTask = async () => ({...window.served, project: {slug: 'p', id: 'p1', name: 'P'}});
-    tDetail({...window.served, project: {slug: 'p', id: 'p1', name: 'P'}}, {host: document.querySelector('#host'), embedded: true, onMount: next => { window.detail = next; }});
+    tDetail({...window.served, project: {slug: 'p', id: 'p1', name: 'P'}}, {host: document.querySelector('#host'), onMount: next => { window.detail = next; }});
   });
   return {page, errors};
 }
@@ -252,27 +254,45 @@ test('saving one Task field keeps what is typed and not saved in the others', {s
     const {page, errors} = await openTaskDetail(browser);
     const view = () => page.evaluate(() => ({title: document.querySelector('.dtitle').value, overview: document.querySelector('[data-task-overview]').value,
       tags: [...document.querySelectorAll('.tag-chip > span')].map(n => n.textContent), dirty: window.detail.dirty(),
-      titleSave: !document.querySelector('.dtitle-wrap .ef-actions').hidden, typeSave: !document.querySelector('.task-type-detail .ef-actions').hidden, tagSave: !document.querySelector('[data-tags-save]').hidden}));
+      titleSave: !document.querySelector('.dtitle-wrap .ef-actions').hidden, typeSave: !document.querySelector('.task-type-detail .ef-actions').hidden}));
+    const saved = count => page.waitForFunction(n => window.saves.length === n && window.served.revision === n + 1 && document.querySelector('#td-due').value === (window.served.due || ''), count);
     await page.locator('.dtitle').click(); await page.locator('.dtitle').fill('New title');
     await page.locator('[data-task-overview]').click(); await page.locator('[data-task-overview]').fill('New overview');
+    const typed = {title: 'New title', overview: 'New overview', tags: ['one'], dirty: true, titleSave: true, typeSave: true};
+    assert.deepEqual(await view(), typed);
+    // A due date and a tag save at once.
+    await page.evaluate(() => { const due = document.querySelector('#td-due'); due.value = '2027-01-15'; due.dispatchEvent(new Event('change', {bubbles: true})); });
+    await saved(1);
     await page.locator('.tag-picker-input').fill('two'); await page.locator('.tag-picker-input').press('Enter');
-    const typed = {title: 'New title', overview: 'New overview', tags: ['one', 'two'], dirty: true, titleSave: true, typeSave: true, tagSave: true};
-    assert.deepEqual(await view(), typed);
-    // The due date saves at once and draws the detail again.
-    await page.evaluate(() => { const due = document.querySelector('#td-due'); due.value = '2027-01-15'; due.dispatchEvent(new Event('change')); });
-    await page.waitForFunction(() => window.detail.el.querySelector('#td-due').defaultValue === '2027-01-15');
-    assert.deepEqual(await page.evaluate(() => window.saves), [{due: '2027-01-15'}]);
-    assert.deepEqual(await view(), typed);
-    // Saving one of them leaves the other two; what was saved is no longer an unsaved edit.
+    await saved(2);
+    assert.deepEqual(await view(), {...typed, tags: ['one', 'two']});
+    // Saving the title leaves the overview; what was saved is no longer an unsaved edit, and the same field stays on the page.
+    await page.evaluate(() => { window.field = document.querySelector('[data-task-overview]'); });
     await page.locator('.dtitle-wrap .ef-save').click();
-    await page.waitForFunction(() => window.saves.length === 2 && document.querySelector('.dtitle').defaultValue === 'New title');
-    assert.deepEqual(await view(), {...typed, titleSave: false});
+    await saved(3);
+    await page.waitForFunction(() => document.querySelector('.dtitle-wrap .ef-actions').hidden);
+    assert.deepEqual(await view(), {...typed, tags: ['one', 'two'], titleSave: false});
+    assert.equal(await page.evaluate(() => window.field.isConnected), true);
     await page.locator('[data-save-type]').click();
-    await page.waitForFunction(() => window.saves.length === 3 && document.querySelector('[data-task-overview]').defaultValue === 'New overview');
-    assert.deepEqual(await view(), {...typed, titleSave: false, typeSave: false});
-    await page.locator('[data-tags-save]').click();
     await page.waitForFunction(() => window.saves.length === 4 && !window.detail.dirty());
-    assert.deepEqual(await page.evaluate(() => window.saves.slice(1)), [{title: 'New title'}, {overview: 'New overview'}, {tags: ['one', 'two']}]);
+    assert.deepEqual(await page.evaluate(() => window.saves), [{due: '2027-01-15'}, {tags: ['one', 'two']}, {title: 'New title'}, {overview: 'New overview'}]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('picking an assignee keeps someone the project no longer offers', {skip: noBrowser}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await openTaskDetail(browser);
+    await page.locator('#td-who').click();
+    const choices = () => page.evaluate(() => [...document.querySelectorAll('.task-assignee-choices label')].map(label => [label.querySelector('.tn').textContent, label.querySelector('input').checked]));
+    await page.waitForFunction(() => document.querySelector('.task-assignee-choices'));
+    assert.deepEqual(await choices(), [['Ann', true], ['Bot', false], ['Old agent', true]]);
+    await page.locator('.task-assignee-choices input[value="bot"]').click();
+    await page.waitForFunction(() => window.saves.length === 1);
+    await page.locator('.task-assignee-choices input[value="ann"]').click();
+    await page.waitForFunction(() => window.saves.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.saves), [{assignee_ids: ['ann', 'gone', 'bot']}, {assignee_ids: ['gone', 'bot']}]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

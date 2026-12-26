@@ -2,8 +2,6 @@
 const replyNotifications=(()=>{
   let communicationCursor=null,loaded=false,inflight=null,trailing=false,items=[],signature='',seen=new Set(),timer;
   try{seen=new Set(JSON.parse(sessionStorage.getItem('reply-notifications:seen') || '[]'));}catch(_){}
-  const key=s=>`${s?.type}:${s?.project_id || 'global'}:${s?.id}`;
-  const unread=source=>loaded?items.some(item=>item.kind==='thread' && item.unread && key(item.source)===key(source)):null;
   // Main chats and task DMs share the same per-agent unread marker, for every scope.
   const unreadReply=item=>(item.chat===true || item.kind==='thread') && item.unread;
   const unreadAgent=agentId=>loaded?items.some(item=>unreadReply(item) && item.agent_id===agentId):null;
@@ -21,6 +19,17 @@ const replyNotifications=(()=>{
       const id=row.dataset.globalAgent;
       dot(row.querySelector('.agent-nav-status') || row.querySelector('.nm'),eligible(id) && !!unreadAgent(id),'Unread reply');
     });
+    // The menu is usually closed: its button says that another agent than the one on screen has replied. On a phone that shows
+    // the Screens side, the Chat button says that any agent has.
+    const first=selector=>document.querySelectorAll(selector)[0];
+    const trigger=first('[data-agent-nav-trigger]'),shown=trigger?.dataset.selectedAgent;
+    const replied=(items || []).filter(item=>unreadReply(item) && eligible(item.agent_id)).map(item=>item.agent_id);
+    const other=replied.some(id=>id!==shown),chat=first('[data-phone-chat]');
+    dot(trigger,other,'Another agent has replied');
+    if(other)trigger?.setAttribute('aria-description','Another agent has replied');else trigger?.removeAttribute('aria-description');
+    const away=!!first('.agsplit.phone-show-work') && replied.length>0;
+    dot(chat,away,'Unread reply');
+    if(away)chat?.setAttribute('aria-description','Unread reply');else chat?.removeAttribute('aria-description');
   }
   async function open(item){
     if(item.kind==='global'){
@@ -41,7 +50,7 @@ const replyNotifications=(()=>{
       return;
     }
     await window.focusExpansion.open({title:`${item.agent_name} · ${item.source.type} thread`,agentId:item.agent_id,mount(host,session){
-      const conversation=conversationMount(host,{type:item.source.type,id:item.source.id,project:item.project,project_id:item.source.project_id},{dismissOnOutside:false});
+      const conversation=conversationMount(host,{type:item.source.type,id:item.source.id,project:item.project,project_id:item.source.project_id});
       session.setBeforeLeave(async()=>!conversation.state.sending);
       conversation.expand();
       return ()=>{conversation.dispose();void refresh();};
@@ -60,9 +69,8 @@ const replyNotifications=(()=>{
         if(seen.has(item.id))continue;
         seen.add(item.id);
         // Establish a baseline on first load; existing unread markers still appear.
-        // The owner already looking at that chat does not need a toast for what is on screen.
+        // The owner already looking at that chat needs no desktop notification for what is on screen.
         if(!first && eligible(item.agent_id) && !viewing(item)){
-          notify({replyAgentId:item.agent_id,text:item.agent_name,sub:item.text,onClick:()=>open(item)});
           if(typeof desktopNotify!=='undefined')desktopNotify.send({kind:'replies',title:item.agent_name,body:item.text,tag:'reply:'+item.id,onClick:()=>open(item)});
         }
       }
@@ -78,7 +86,7 @@ const replyNotifications=(()=>{
         paintDots();
         document.dispatchEvent(new Event('reply-notifications-changed'));
       }
-    }catch(_){/* Retain the last known unread state; retry without toast spam. */}
+    }catch(_){/* Retain the last known unread state; the next read tries again. */}
   }
   // One request at a time. An explicit refresh arriving in flight records a single trailing
   // read and resolves after it; timer ticks never do.
@@ -103,5 +111,5 @@ const replyNotifications=(()=>{
   onTabBack(()=>void refresh(),{focus:false});
   // The server says when a reply source changed (the change kind `attention`); the poll above goes on at its own pace.
   if(typeof onChange==='function')onChange(['attention'],null,()=>void refresh());
-  return {start:poll,refresh,unread,paint:paintDots,open};
+  return {start:poll,refresh,paint:paintDots,open};
 })();

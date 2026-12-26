@@ -5,32 +5,19 @@
 // attachment list and a message's own Task/Action references share the same rows inside that message. Grouping is presentation only.
 // Presentation only: this module makes no request, stores no draft, never sorts, never decides who may write and never acknowledges
 // anything. Controllers hand it normalized data and receive plain callbacks.
-const CHAT_VIEW_TIME = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+// Times: a clock above the first message of an hour, a day line where the date changes, and the exact time beside Copy.
+const CHAT_VIEW_TIME = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit'});
 const CHAT_VIEW_FULL_TIME = new Intl.DateTimeFormat(undefined, {dateStyle:'full', timeStyle:'long'});
-function chatViewTimestamp(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return '';
+const CHAT_VIEW_EXACT_TIME = new Intl.DateTimeFormat(undefined, {dateStyle:'medium', timeStyle:'medium'});
+function chatViewDayLabel(date, now = new Date()) {
+  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === now.toDateString()) return 'Today';
+  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
+  return new Intl.DateTimeFormat(undefined, {weekday:'long', month:'long', day:'numeric', ...(date.getFullYear() === now.getFullYear() ? {} : {year:'numeric'})}).format(date);
+}
+function chatViewTimestamp(date) {
   const full = esc(CHAT_VIEW_FULL_TIME.format(date));
   return `<time class="gchat-time" datetime="${date.toISOString()}" title="${full}" aria-label="${full}">${esc(CHAT_VIEW_TIME.format(date))}</time>`;
-}
-
-// The live private host may be HTTP, where the Clipboard API is unavailable.
-async function chatViewCopyText(text) {
-  try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; } } catch (_) {}
-  const active = document.activeElement, selection = window.getSelection();
-  const ranges = selection ? Array.from({length: selection.rangeCount}, (_, i) => selection.getRangeAt(i).cloneRange()) : [];
-  const input = document.createElement('textarea');
-  input.value = text; input.readOnly = true;
-  input.style.cssText = 'position:fixed;left:0;top:0;opacity:0;pointer-events:none';
-  document.body.append(input);
-  try {
-    input.select();
-    if (!document.execCommand('copy')) throw new Error('Copy failed');
-  } finally {
-    input.remove(); active?.focus({preventScroll: true});
-    if (selection && ranges.length) { selection.removeAllRanges(); ranges.forEach(range => selection.addRange(range)); }
-  }
 }
 
 // ---- Markdown (headings, lists, quotes, tables, code, emphasis, and the shared safe links)
@@ -200,7 +187,7 @@ function chatViewLinkRow(target, label, glyph, metadata, {newTab=false}={}) {
   return row;
 }
 function chatViewWebsiteRow(target, label) {
-  const row = chatViewLinkRow(target, label, typeof AGVB_ICON !== 'undefined' ? AGVB_ICON.web : '', target.url.hostname, {newTab:true});
+  const row = chatViewLinkRow(target, label, '', target.url.hostname, {newTab:true});
   row.lastElementChild.classList.add('gchat-ref-row-host');
   return row;
 }
@@ -239,7 +226,6 @@ function chatViewReferenceChips(body, {includeExternalLinks = true} = {}) {
     chip.type = 'button'; chip.className = 'gchat-reference';
     chip.dataset.previewHref = target.url.href; chip.dataset.previewTitle = link.textContent;
     chip.setAttribute('aria-label', `Preview ${link.textContent}`);
-    if (typeof AGVB_ICON !== 'undefined') chip.innerHTML = AGVB_ICON[target.kind === 'Table' ? 'table' : 'web'];
     const label = document.createElement('span'); label.textContent = link.textContent;
     const kind = document.createElement('small'); kind.textContent = target.kind;
     chip.append(label, kind);
@@ -525,17 +511,11 @@ function chatViewTypedMount(ref, host, options, entryKey) {
     return item;
   };
   if (ref.available === false || ref.unavailable) return unavailable();
-  // Optional review renderer. The caller owns reads, revisions and decisions; ordinary
-  // product mounts retain their existing controllers until an adapter is supplied.
-  if (options.mountReviewReference && ['signoff', 'delta'].includes(ref.type)) {
-    const review = options.mountReviewReference(ref);
-    if (review) return review;
-  }
   if (ref.type === 'table' || ref.type === 'task' || ref.type === 'project') {
     let current=ref;
     const opener=ref.type === 'task' ? (options.onTask === undefined ? options.onReference : options.onTask) : options.onReference;
     const button=document.createElement(typeof opener === 'function' ? 'button' : 'span');
-    if(button.tagName==='BUTTON') { button.type='button'; button.onclick=()=>{const selected=current;Promise.resolve().then(()=>opener(selected,entryKey)).catch(()=>toast(uiFailure(new Error('Couldn’t open this reference.'))));}; }
+    if(button.tagName==='BUTTON') { button.type='button'; button.onclick=()=>options.openRef(opener,current,entryKey); }
     const paint=(result,requestedKey=chatViewReferenceKey(current))=>{if(chatViewReferenceKey(current)!==requestedKey)return;chatViewPaintReference(button,current,result,opener);};
     const update=next=>{current=next;const requestedKey=chatViewReferenceKey(next);const notify=result=>paint(result,requestedKey);
       paint(options.referenceRuntime.read(next,button,notify),requestedKey);
@@ -623,6 +603,11 @@ function mountChatView(host, options = {}) {
   // olderOnScroll: the reader asks for older messages by moving up at the top; the button is never shown. Nothing loads on mount, render or resize.
   const olderOnScroll = options.olderOnScroll === true, OLDER_EDGE = 80, OLDER_DRAG = 24;
   let lastTop = 0;     // scrollTop at the last scroll event or programmatic move: a prepend restores the anchor downward and must not read as "up"
+  // The message line shows the newer of two lines: what the controller says (`model.banner`) and what the view itself has to say
+  // (`ownLine`: a failed copy, a link that did not open, the microphone). Closing the one on show brings back the other.
+  const BRIEF_MS = 6000, BRIEF_ERROR_MS = 9000;
+  let ownLine = null, ownFirst = false, closedText = '', lineShown = null, lineTimer = 0;
+  cleanups.push(() => clearTimeout(lineTimer));
   const copyTimers = new Set();
   cleanups.push(() => { copyTimers.forEach(clearTimeout); copyTimers.clear(); });
   let disposed = false, ready = false, initial = true, atBottom = true, unseen = 0, deferBottom = false, pendingState = null;
@@ -661,7 +646,7 @@ function mountChatView(host, options = {}) {
   const input = form.querySelector('textarea'), send = form.querySelector('.gchat-send');
   // Voice input (js/voice-input.js) adds its microphone beside Send when the OpenRouter extension is part of this Qorqbot.
   const mic = options.voiceInput !== false && typeof voiceInput !== 'undefined'
-    ? voiceInput.attach({form, input, before: send, maxLength: defaults.maxLength, onChange: () => { if (ready) { paintSend(); tuck(); } }}) : null;
+    ? voiceInput.attach({form, input, before: send, maxLength: defaults.maxLength, onChange: () => { if (ready) { paintSend(); tuck(); } }, say: sayLine}) : null;
   host.append(root);
   if (options.composerHost) options.composerHost.append(form);
   else { if (options.footer) root.append(options.footer); root.append(form); }
@@ -776,7 +761,15 @@ function mountChatView(host, options = {}) {
   }
   function toBottom() {
     scroller.scrollTop = scroller.scrollHeight; lastTop = scroller.scrollTop;
-    atBottom = true; unseen = 0; jump.hidden = true; initial = false; pendingState = null; deferBottom = false;
+    atBottom = true; unseen = 0; paintJump(); initial = false; pendingState = null; deferBottom = false;
+  }
+  // The way back to the end: a plain arrow once the reader is more than a screen above it, in words when something new arrived.
+  function paintJump() {
+    const above = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const words = unseen > 1 ? `${unseen} new messages ↓` : unseen ? 'New messages ↓' : '↓';
+    if (jump.textContent !== words) jump.textContent = words;
+    if (unseen) jump.removeAttribute('aria-label'); else jump.setAttribute('aria-label', 'Jump to the latest message');
+    jump.hidden = atBottom || !(unseen || above > scroller.clientHeight);
   }
   function applyState(saved) {
     if (saved.atBottom) toBottom();
@@ -789,6 +782,7 @@ function mountChatView(host, options = {}) {
     if (pendingState && (model.entries.length || pendingState.atBottom)) { const saved = pendingState; pendingState = null; initial = false; deferBottom = false; applyState(saved); }
     else if (deferBottom || (initial && !pendingState && model.entries.length)) toBottom();
     atBottom = nearBottom();
+    paintJump();
     lastState = capture();
   }
   const askOlder = () => { if (olderOnScroll && model.older.visible && !model.older.disabled && scroller.scrollTop <= OLDER_EDGE) emit('onOlder'); };
@@ -796,11 +790,13 @@ function mountChatView(host, options = {}) {
     const up = scroller.scrollTop < lastTop; lastTop = scroller.scrollTop;
     if (up) askOlder();
     atBottom = nearBottom();
-    if (atBottom) { unseen = 0; jump.hidden = true; }
+    if (atBottom) unseen = 0;
+    paintJump();
     if (shown()) lastState = capture();
     emit('onViewportChange');
   });
-  jump.onclick = () => { toBottom(); input.focus(); emit('onViewportChange'); };
+  // Without a mouse the caret stays where it is: focusing the text line would open the phone's keyboard over the messages.
+  jump.onclick = () => { toBottom(); if (hoverDevice) input.focus(); emit('onViewportChange'); };
   cleanups.push(() => { jump.onclick = null; });
   if (olderOnScroll) {
     // A feed too short to scroll, or one resting at 0, fires no scroll event: wheel, touch and keys at the top cover it.
@@ -885,7 +881,7 @@ function mountChatView(host, options = {}) {
     return `<span class="gchat-marker gchat-agent-message" role="group" aria-label="${esc(`${notice.label} ${names}, ${bots.length} ${bots.length === 1 ? 'Bot' : 'Bots'}`)}">${esc(notice.label)}<span class="gchat-recipients">${bots.map(bot => `<span class="gchat-recipient" role="img" title="${esc(bot.name)}" aria-label="${esc(bot.name)}">${bot.glyphHtml || ''}</span>`).join('')}</span>${bots.length > 1 ? `${bots.length} Bots` : ''}</span>`;
   };
   const telegramBody = text => `<details class="gchat-body gchat-telegram"><summary><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21.4 3.6 18.1 20c-.2 1.2-.9 1.5-1.8.9l-5-3.7-2.4 2.3c-.3.3-.5.5-1 .5l.4-5.1L17.6 6.5c.4-.4-.1-.6-.6-.3L5.5 13.4.6 11.9c-1.1-.4-1.1-1.1.2-1.6L20 2.9c.9-.3 1.7.2 1.4.7Z"/></svg><span>Telegram</span></summary><span class="gchat-text">${esc(text)}</span></details>`;
-  function addCopyButton(node, text, markerOnly = false) {
+  function addCopyButton(node, text, timestamp, markerOnly = false) {
     const body = node.querySelector('.gchat-body');
     if (!body || body.hidden || markerOnly || !String(text || '').trim()) return;
     const row = document.createElement('div'); row.className = 'gchat-bubble-row';
@@ -894,27 +890,36 @@ function mountChatView(host, options = {}) {
     button.type = 'button'; button.className = 'gchat-copy';
     button.setAttribute('aria-label', 'Copy message');
     button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></svg>';
+    // The exact time stands beside Copy (css/chat-view.css) while that button is pointed at, focused or just pressed.
+    const at = new Date(timestamp || NaN);
+    if (Number.isFinite(at.getTime())) button.dataset.when = CHAT_VIEW_EXACT_TIME.format(at);
     row.append(button);
   }
   function paintTimestamps() {
-    let previous = NaN, previousEntry = null;
+    // A clock is shown when an hour has passed since the last one shown, and a day line with it when the date changes. Consecutive
+    // messages of one agent stand closer together while no time comes between them. A missing time shows nothing and starts afresh.
+    const now = new Date();
+    let day = '', shownAt = NaN, previous = NaN, previousEntry = null;
     for (const entry of model.entries) {
-      // A reference-only entry carries no message, author or time and does not break an author run.
-      if (entry.referenceOnly) { previousEntry = null; continue; }
-      const at = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
-      const show = Number.isFinite(at) && (!Number.isFinite(previous) || at < previous || at - previous >= 3600000);
-      const node = nodes.get(entry.key), time = node.querySelector('.gchat-time');
+      // References carry no time, and an activity row shows its own; neither belongs to an author's run.
+      if (entry.referenceOnly || entry.activity) { previousEntry = null; continue; }
+      const date = new Date(entry.timestamp || NaN), at = date.getTime(), known = Number.isFinite(at);
+      const newDay = known && date.toDateString() !== day;
+      const show = known && (newDay || !Number.isFinite(shownAt) || at < previous || at - shownAt >= 3600000);
+      const node = nodes.get(entry.key);
       const sameAgent = (entry.speaker || 'agent') === 'agent' && previousEntry
         && (previousEntry.speaker || 'agent') === 'agent'
         && (entry.author?.id || entry.author?.name || '') === (previousEntry.author?.id || previousEntry.author?.name || '')
         && (entry.author?.avatarHtml || '') === (previousEntry.author?.avatarHtml || '');
-      node.classList.toggle('gchat-continuation', !!sameAgent && Number.isFinite(at) && Number.isFinite(previous)
-        && at >= previous && at - previous < 3600000);
-      const iso = show ? new Date(at).toISOString() : null;
-      if (time?.getAttribute('datetime') !== iso) {
-        time?.remove();
-        if (show) node.insertAdjacentHTML('afterbegin', chatViewTimestamp(entry.timestamp));
+      node.classList.toggle('gchat-continuation', !!sameAgent && known && Number.isFinite(previous) && !show);
+      const dayLabel = show && newDay ? chatViewDayLabel(date, now) : '';
+      const time = node.querySelector(':scope > .gchat-time'), dayLine = node.querySelector(':scope > .gchat-day');
+      if ((time?.getAttribute('datetime') ?? null) !== (show ? date.toISOString() : null) || (dayLine?.textContent || '') !== dayLabel) {
+        time?.remove(); dayLine?.remove();
+        if (show) node.insertAdjacentHTML('afterbegin', (dayLabel ? `<div class="gchat-day">${esc(dayLabel)}</div>` : '') + chatViewTimestamp(date));
       }
+      if (known && newDay) day = date.toDateString();
+      if (show || !known) shownAt = at;
       previous = at; previousEntry = entry;
     }
   }
@@ -980,7 +985,7 @@ function mountChatView(host, options = {}) {
     const opener = options.onTask === undefined ? options.onReference : options.onTask;
     if (available && typeof opener === 'function') {
       const button = referenceRowButton('task', ref.label, ref.state, true, null);
-      button.onclick = () => { const selected = ref; Promise.resolve().then(() => opener(selected, entry.key)).catch(() => toast(uiFailure(new Error('Couldn’t open this Task.')))); };
+      button.onclick = () => openRef(opener, ref, entry.key);
       node.append(button);
       return;
     }
@@ -1061,7 +1066,7 @@ function mountChatView(host, options = {}) {
       seen.add(key); return true;
     });
     if (node) node._referenceByKey = new Map(ordinary.map(ref => [ref.key,ref]));
-    let run = null, previousKind = '';
+    let run = null;
     for (const ref of ordinary) {
       const kind = referenceRows && !entry.referenceOnly ? chatViewReferenceKind(ref) : '';
       if (kind) {
@@ -1166,7 +1171,7 @@ function mountChatView(host, options = {}) {
       }
       node.append(actions);
     }
-    addCopyButton(node, entry.text, notice?.markerOnly);
+    addCopyButton(node, entry.text, entry.timestamp, notice?.markerOnly);
     return {node, isNew};
   }
   function disposeTyped(node) {
@@ -1217,7 +1222,7 @@ function mountChatView(host, options = {}) {
       }
       if (!item) {
         const onBrowserOpen = () => { (node._opened ||= new Set()).add(key); if (node._entry) paintTyped(node, node._entry); };
-        item = chatViewTypedMount(ref, node._typedHost, {...options, referenceRuntime, browserLive: live, onBrowserOpen}, entry.key);
+        item = chatViewTypedMount(ref, node._typedHost, {...options, referenceRuntime, browserLive: live, onBrowserOpen, openRef}, entry.key);
         item.signature = signature; item.available = available; item.route = route;
       }
       next.set(key, item);
@@ -1300,7 +1305,7 @@ function mountChatView(host, options = {}) {
     node.dataset.inputId = item.key; node.dataset.state = item.state || ''; node.dataset.inputType = item.inputType || '';
     node.dataset.resendable = String(!!item.resendable);
     const signature = JSON.stringify([item.state, item.stateLabel, item.text, item.notice?.label, !!item.resendable, item.collapsedSource,
-      (item.actions || []).map(action => [action.key, action.label, !!action.disabled, action.title || ''])]);
+      item.timestamp, (item.actions || []).map(action => [action.key, action.label, !!action.disabled, action.title || ''])]);
     if (node.chatSignature !== signature) {
       node.chatSignature = signature;
       const actions = (item.actions || []).map(action => `<button type="button" class="quiet" data-pending-action="${esc(action.key)}" data-${esc(action.key)}="${esc(item.key)}" ${action.disabled ? `disabled${action.title ? ` title="${esc(action.title)}"` : ''}` : ''}>${esc(action.label)}</button>`).join('');
@@ -1311,7 +1316,7 @@ function mountChatView(host, options = {}) {
         const refs = chatViewOwnerReferences(node.querySelector('.gchat-body'));
         if (refs) node.insertBefore(refs, node.querySelector('.gchat-state'));
       }
-      addCopyButton(node, item.text);
+      addCopyButton(node, item.text, item.timestamp);
     }
     return {node};
   }
@@ -1365,10 +1370,62 @@ function mountChatView(host, options = {}) {
     olderButton.disabled = !!model.older.disabled;
     olderButton.textContent = model.older.label;
   }
+  // ---- the message line: {text, role, actions: [{label, run}], brief}. A brief line goes by itself or on the next key press.
+  const lineOf = () => {
+    const theirs = model.banner.text && model.banner.text !== closedText ? model.banner : null;
+    return ownFirst ? ownLine || theirs : theirs || ownLine;
+  };
+  const lineMark = line => JSON.stringify([line.text, line.role, !!line.brief, (line.actions || []).map(action => action.label)]);
   function paintBanner() {
-    const {text, role} = model.banner;
-    banner.hidden = !text; banner.textContent = text || '';
-    banner.setAttribute('role', role || 'status');
+    const line = lineOf(), same = !!line && !!lineShown && lineMark(line) === lineMark(lineShown);
+    lineShown = line;
+    banner.hidden = !line;
+    if (same) return;                              // the buttons read `lineShown`, so the same words keep them and their focus
+    clearTimeout(lineTimer);
+    banner.replaceChildren();
+    if (!line) return;
+    banner.setAttribute('role', line.role || 'status');
+    banner.append(elt('span', 'gchat-banner-text', line.text));
+    (line.actions || []).forEach((action, index) => {
+      const button = elt('button', 'btn-line btn-sm', action.label); button.type = 'button';
+      button.onclick = () => pressLine(button, index);
+      banner.append(button);
+    });
+    const shut = elt('button', 'gchat-banner-close'); shut.type = 'button'; shut.setAttribute('aria-label', 'Close message');
+    shut.innerHTML = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>';
+    shut.onclick = () => { closeLine(); (hoverDevice && !input.disabled && !form.hidden ? input : scroller).focus({preventScroll: true}); };
+    banner.append(shut);
+    if (line.brief) waitLine();
+  }
+  function waitLine() {
+    lineTimer = setTimeout(() => { if (banner.matches(':hover, :focus-within')) waitLine(); else closeLine(); },
+      lineShown?.role === 'alert' ? BRIEF_ERROR_MS : BRIEF_MS);
+  }
+  // A closed controller line stays closed until the controller says something else, or nothing.
+  function closeLine() {
+    if (lineShown && lineShown === ownLine) { ownLine = null; ownFirst = false; } else closedText = model.banner.text;
+    paintBanner();
+  }
+  function pressLine(button, index) {
+    const action = lineShown?.actions?.[index];
+    if (!action) return;
+    if (lineShown === ownLine) closeLine(); else button.disabled = true;
+    Promise.resolve().then(() => action.run()).catch(() => {}).finally(() => { button.disabled = false; });
+  }
+  // The view's own line. `stay` keeps it until it is closed; the returned function takes it away.
+  function sayLine(text, {error = false, stay = false, actions = []} = {}) {
+    if (disposed || !text) return () => {};
+    const mine = ownLine = {text, role: error ? 'alert' : 'status', brief: !stay, actions};
+    ownFirst = true; lineShown = null; paintBanner();
+    return () => { if (!disposed && ownLine === mine) { ownLine = null; ownFirst = false; paintBanner(); } };
+  }
+  // Opens a reference. An opener that fails, or answers `false`, says so here while this chat is still on screen.
+  function openRef(opener, ref, entryKey) {
+    const failed = () => { if (shown()) sayLine(ref?.type === 'task' ? 'Couldn’t open this task.' : 'Couldn’t open this link.', {error: true}); };
+    if (disposed) return;
+    let opening;
+    try { opening = opener(ref, entryKey); } catch (_) { failed(); return; }
+    Promise.resolve(opening).then(opened => { if (opened === false) failed(); }, failed);
   }
   function paintEmpty() {
     const {text, action} = model.empty;
@@ -1393,7 +1450,12 @@ function mountChatView(host, options = {}) {
     const before = new Set(nodes.keys());
     if (patch.composer) { Object.assign(model.composer, patch.composer); paintComposer(); }
     if (patch.older) { Object.assign(model.older, patch.older); paintOlder(); }
-    if (patch.banner) { model.banner = {text: '', role: 'status', ...patch.banner}; paintBanner(); }
+    if (patch.banner) {
+      const next = {text: '', role: 'status', ...patch.banner};
+      if (next.brief || next.text !== closedText) closedText = '';
+      if (next.text && next.text !== model.banner.text) ownFirst = false;
+      model.banner = next; paintBanner();
+    }
     if (patch.empty) {
       model.empty = {text: '', action: null, ...patch.empty};
       const signature = JSON.stringify(model.empty);
@@ -1425,9 +1487,11 @@ function mountChatView(host, options = {}) {
     else if (initial && model.entries.length) toBottom();
     else if (anchor) {
       restoreAnchor(anchor);
-      if (mode === 'auto' && appended) { unseen += appended; jump.hidden = false; jump.textContent = unseen > 1 ? `${unseen} new messages ↓` : 'New messages ↓'; }
+      if (mode === 'auto') unseen += appended;
     } else if (mode === 'auto' && wasBottom) toBottom();
     atBottom = nearBottom();
+    if (atBottom) unseen = 0;
+    paintJump();
     lastState = capture();
     emit('onViewportChange');
   }
@@ -1448,14 +1512,14 @@ function mountChatView(host, options = {}) {
     if (copy) {
       const text = copy.closest('.gchat-msg')?._entry?.text;
       if (typeof text !== 'string') return;
-      chatViewCopyText(text).then(() => {
+      copyText(text).then(() => {
         if (disposed || !copy.isConnected) return;
         copy.setAttribute('aria-label', 'Copied'); copy.classList.add('copied');
         const timer = setTimeout(() => {
           copyTimers.delete(timer); copy.setAttribute('aria-label', 'Copy message'); copy.classList.remove('copied');
         }, 1400);
         copyTimers.add(timer);
-      }).catch(() => { if (!disposed) toast('Couldn’t copy message.'); });
+      }).catch(() => { sayLine('Couldn’t copy the message. Select the text and copy it yourself.', {error: true}); });
       return;
     }
     const chip = event.target.closest('[data-preview-href]');
@@ -1470,7 +1534,7 @@ function mountChatView(host, options = {}) {
         const project = referenceRuntime.projectOf(value);
         value = project === undefined ? null : {...value, project_id: project};
       }
-      if (reference && value && !reference.disabled && !ref.disabled) emit('onReference', value, entryNode.dataset.id);
+      if (reference && value && !reference.disabled && !ref.disabled && typeof options.onReference === 'function') openRef(options.onReference, value, entryNode.dataset.id);
       return;
     }
     const entryAction = event.target.closest('[data-entry-action]');
@@ -1482,7 +1546,7 @@ function mountChatView(host, options = {}) {
   });
   olderButton.onclick = () => emit('onOlder');
   cleanups.push(() => { olderButton.onclick = null; });
-  listen(input, 'input', () => { resizeComposer(); paintSend(); emit('onDraft', input.value); });
+  listen(input, 'input', () => { if (lineShown?.brief) closeLine(); resizeComposer(); paintSend(); emit('onDraft', input.value); });
   listen(send, 'click', () => { if (send.type === 'button' && stopMode() && !send.disabled) emit('onStop'); });
   if (picker) {
     listen(input, 'paste', event => {
@@ -1516,11 +1580,13 @@ function mountChatView(host, options = {}) {
     }
     cleanups.push(clearDrop);
   }
+  // Read at the key press, so a mouse connected later counts.
+  const touchOnly = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
   listen(input, 'keydown', event => {
-    // Enter sends, Shift+Enter inserts a newline, Ctrl/Meta+Enter always sends, and a composition in progress (IME) is never interrupted.
-    if (event.key === 'Enter' && !event.isComposing && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
-      event.preventDefault(); form.requestSubmit();
-    }
+    // Enter sends and Shift+Enter makes a new line. On a touch screen without a mouse Enter makes the new line and the round button sends,
+    // because its keyboard has no Shift+Enter. Ctrl/Meta+Enter always sends, and a composition in progress (IME) is never interrupted.
+    if (event.key !== 'Enter' || event.isComposing) return;
+    if (event.ctrlKey || event.metaKey || (!event.shiftKey && !touchOnly())) { event.preventDefault(); form.requestSubmit(); }
   });
   // ArrowUp in an empty composer recalls the owner's previous message here; further presses walk back, ArrowDown walks forward
   // to the empty draft. A key another handler took (the command menu), a modifier, an IME composition or a locked input is left alone.
@@ -1549,12 +1615,13 @@ function mountChatView(host, options = {}) {
     emit('onSubmit', input.value);
   });
 
-  paintComposer(); paintOlder(); paintBanner();
+  paintComposer(); paintOlder();
   ready = true; tuck();
   return {
     root,
     elements: {scroll: scroller, log, pending: pendingHost, composer: form, input, send, older: olderButton, jump, banner, empty: emptyNote},
     render,
+    say: sayLine,
     setDraft(text) { const value = String(text ?? ''); if (!disposed && input.value !== value) { input.value = value; recall = null; resizeComposer(); paintSend(); } },
     getDraft: () => input.value,
     focusComposer() { if (!disposed && !input.disabled && !form.hidden) input.focus(); },

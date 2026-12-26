@@ -1,6 +1,7 @@
 // The read-only Scheduled tab: what will happen next, what repeats, and what already ran, across session schedules, broadcasts,
 // reminders, routines, approved messages with a send time, task snoozes, task due dates and system timers. One line per item, grouped
-// by day; opening a row shows the rest. No mutating controls; a message opens its Signoff, where it is sent now or cancelled.
+// by day; opening a row shows the rest and, for a task, a reminder or a message, a button that opens it. Nothing is changed from here:
+// a message is sent now or cancelled in its Signoff, a reminder is snoozed or dismissed in its own view.
 const SCHED_ENDPOINT = '/root/scheduled';
 const SCHED_POLL_MS = 30000;
 
@@ -23,6 +24,8 @@ const SCHED_KIND_LABEL = {
   task_due: 'Task due date',
   system: 'System',
 };
+
+const SCHED_OPEN_LABEL = { signoff: 'Open the Signoff', task: 'Open task', reminder: 'Open reminder' };
 
 const SCHED_COLLAPSE_LABEL = {
   browser_cleanup: count => count === 1 ? 'Daily tab cleanup' : `${count} daily tab cleanups`,
@@ -327,7 +330,7 @@ function scheduledOutcomeWords(outcome) {
 
 // One row: when, what, one quiet note, who. Opened, it shows its whole title, `text` (the wording behind the title), `lines` and
 // the `details` pairs.
-function scheduledRowHtml({ key, attrs = '', lead = '', title, note = '', problem = '', who, text = '', details = [], lines = [], signoff = '' }) {
+function scheduledRowHtml({ key, attrs = '', lead = '', title, note = '', problem = '', who, text = '', details = [], lines = [], open = null }) {
   const e = scheduledSafeEsc;
   const pairs = details.filter(([, value]) => value).map(([label, value]) => `<dt>${e(label)}</dt><dd>${e(value)}</dd>`).join('');
   return `<details class="sched-item" data-key="${e(key)}"${attrs}>
@@ -342,9 +345,26 @@ function scheduledRowHtml({ key, attrs = '', lead = '', title, note = '', proble
       ${text ? `<p>${e(text)}</p>` : ''}
       ${lines.length ? `<ul>${lines.map(line => `<li>${e(line)}</li>`).join('')}</ul>` : ''}
       ${pairs ? `<dl>${pairs}</dl>` : ''}
-      ${signoff ? `<button type="button" class="quiet" data-sched-signoff="${e(signoff)}">Open the Signoff</button>` : ''}
+      ${open ? `<button type="button" class="btn-line btn-sm" data-sched-open="${e(open.kind)}" data-open-id="${e(open.id)}" data-open-project="${e(open.project)}">${e(SCHED_OPEN_LABEL[open.kind])}</button>` : ''}
     </div>
   </details>`;
+}
+
+// The record behind a row, for the kinds that have one of their own; `id` is that record's.
+function scheduledOpens(item, id) {
+  const kind = item.kind === 'send' ? 'signoff' : item.kind.startsWith('task_') ? 'task' : item.kind === 'reminder' ? 'reminder' : '';
+  return kind && id ? { kind, id, project: item.project?.slug || '' } : null;
+}
+
+async function scheduledOpen(kind, id, slug, title) {
+  if (kind === 'signoff') return sgAttentionNavigate(null, id);
+  const project = slug ? (state.projects || []).find(entry => entry.slug === slug) : null;
+  if (slug && !project) throw new Error('Its project is archived or not available to you.');
+  if (kind === 'task') return taskOpenReference({ id, project_id: project ? project.id ?? project.project_id : null, project_slug: slug || null, label: title });
+  const read = coreData(await post(remPath(null, 'schedules_get', slug || null), { schedule_id: id, ...(slug ? {} : { scope: 'global' }) }));
+  const reminder = remFromResult(read);
+  if (!reminder) throw new Error('This reminder is no longer there.');
+  return remindersOpenDetail(reminder, { project: slug || null });
 }
 
 // Browser cleanups and calendar alerts come in numbers: more than one in a section is one row that lists them when opened.
@@ -386,7 +406,7 @@ function scheduledItemRow(item, zoneName, now, { lead = '', full = false, label 
     note: paused ? reason.charAt(0).toUpperCase() + reason.slice(1) || cadence : [item.project?.name, cadence].filter(Boolean).join(' · '),
     problem: paused ? '' : scheduledLastProblem(item),
     text: item.text === item.name ? '' : item.text || '', details: scheduledItemDetails(item, zoneName, now),
-    signoff: item.kind === 'send' ? item.id : '',
+    open: scheduledOpens(item, item.id),
   });
 }
 
@@ -483,7 +503,7 @@ function scheduledRenderHistory(data, filters, now) {
       key: `history:${entry.id}`, attrs: ` data-kind="${e(entry.kind)}" data-history-id="${e(entry.id)}"`,
       lead: timeOf(entry), title: label || scheduledTitle(entry), who: entry.who,
       note: [entry.project?.name, quiet || failed ? '' : outcome].filter(Boolean).join(' · '), problem: failed ? outcome : '',
-      details: scheduledHistoryDetails(entry, tz),
+      details: scheduledHistoryDetails(entry, tz), open: scheduledOpens(entry, entry.kind === 'send' ? '' : entry.schedule_id || (entry.ended_at ? entry.id : '')),
     });
   };
   return [...days].map(([day, rows]) => scheduledSectionHtml(day, scheduledDayLabel(day, today), scheduledSectionRows(rows, row, tz, timeOf))).join('');
@@ -492,23 +512,24 @@ function scheduledRenderHistory(data, filters, now) {
 function scheduledRenderSections(data, { view = 'upcoming', filters = {}, now = Date.now() } = {}) {
   const render = { upcoming: scheduledRenderUpcoming, repeating: scheduledRenderRepeating, history: scheduledRenderHistory }[view];
   const empty = filters.agent ? 'Nothing here for this agent.' : SCHED_VIEWS.find(v => v.id === view)?.empty;
-  return render(data, filters, now) || `<div class="sched-empty">${scheduledSafeEsc(empty)}</div>`;
+  return render(data, filters, now) || `<div class="state-block" data-kind="empty"><p>${scheduledSafeEsc(empty)}</p></div>`;
 }
 
 function scheduledRenderShell(data, stateObj) {
   const e = scheduledSafeEsc;
   const agents = data?.facets?.agents || [];
   const viewTabs = SCHED_VIEWS.map(v =>
-    `<button type="button" class="sched-vbtn" data-sched-view="${e(v.id)}" aria-pressed="${stateObj.view === v.id}">${e(v.label)}</button>`
+    `<button type="button" data-sched-view="${e(v.id)}" aria-pressed="${stateObj.view === v.id}">${e(v.label)}</button>`
   ).join('');
   const agentOpts = ['<option value="">All agents</option>',
     ...agents.map(a => `<option value="${e(a.id)}"${stateObj.filters.agent === a.id ? ' selected' : ''}>${e(a.name)}</option>`)].join('');
   return `<section class="sched" aria-label="Scheduled">
     <header class="sched-head">
-      <div class="sched-views" role="group" aria-label="Scheduled views">${viewTabs}</div>
-      ${agents.length > 1 ? `<select class="sched-select" data-sched-filter="agent" aria-label="Filter by agent">${agentOpts}</select>` : ''}
+      <div class="seg" role="group" aria-label="Scheduled views">${viewTabs}</div>
+      ${agents.length > 1 ? `<select class="picker" data-sched-filter="agent" aria-label="Filter by agent">${agentOpts}</select>` : ''}
     </header>
-    <div class="sched-body">${data ? scheduledRenderSections(data, stateObj) : '<div class="sched-empty">Loading…</div>'}</div>
+    ${data && stateObj.error ? `<p class="sched-stale" role="alert">Could not refresh. <button type="button" class="btn-line btn-sm" data-sched-retry>Retry</button></p>` : ''}
+    <div class="sched-body">${data ? scheduledRenderSections(data, stateObj) : '<div class="state-block" data-kind="loading" role="status"><p>Loading…</p></div>'}</div>
   </section>`;
 }
 
@@ -535,10 +556,16 @@ function scheduledMount(p) {
     host.classList.remove('sched-host');
   };
 
+  // A pressed Retry waits for its answer; a failure puts the line and its button back.
+  function retry(button) {
+    button.disabled = true;
+    void load().then(() => { if (button.isConnected) button.disabled = false; });
+  }
+
   function paint() {
     if (s.closed || !host.isConnected) return;
     if (s.error && !s.data) {
-      host.innerHTML = `<div class="sched-error">${scheduledSafeEsc(s.error)}</div>`;
+      host.replaceChildren(stateBlock('failed', s.error, { label: 'Retry', run: retry }));
       return;
     }
     // The list repaints every half minute; the reader keeps their place and the rows they opened.
@@ -555,7 +582,16 @@ function scheduledMount(p) {
         paint();
       };
     });
-    host.querySelectorAll('[data-sched-signoff]').forEach(btn => { btn.onclick = () => void sgAttentionNavigate(null, btn.dataset.schedSignoff); });
+    host.querySelectorAll('[data-sched-open]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try { await scheduledOpen(btn.dataset.schedOpen, btn.dataset.openId, btn.dataset.openProject, btn.closest('.sched-item').querySelector('.sched-title').textContent); }
+        catch (error) { say(error.code ? uiFailure(error, { load: true }) : error.message, { at: btn, error: true }); }
+        btn.disabled = false;
+      };
+    });
+    const again = host.querySelector('[data-sched-retry]');
+    if (again) again.onclick = () => retry(again);
     host.querySelectorAll('[data-sched-filter]').forEach(sel => {
       sel.onchange = () => {
         s.filters[sel.dataset.schedFilter] = sel.value || '';
@@ -580,8 +616,8 @@ function scheduledMount(p) {
       paint();
     } catch (error) {
       if (s.closed) return;
-      s.error = typeof uiFailure === 'function' ? uiFailure(error, { load: true }) : (error?.message || 'Unable to load scheduled items.');
-      if (!s.data) paint();
+      s.error = uiFailure(error, { load: true });
+      paint();
     } finally {
       s.loading = false;
     }

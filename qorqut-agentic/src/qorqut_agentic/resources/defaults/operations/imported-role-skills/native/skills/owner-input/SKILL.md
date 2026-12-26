@@ -113,11 +113,11 @@ an optional question can still be skipped entirely. Each written answer allows
 normalized form also has a 64 KiB limit. Put only related questions in one request.
 
 Every question on a version-2 card has a built-in **Not now** choice, and every
-question card (version 2, or an unversioned `question` or `request`) has an **Ask
-tomorrow** button that takes the card out of the owner's queue until 9:00 the next
-day. Do not add choices of your own for "later" or "not sure". Ask tomorrow is no
-answer: the card stays `pending`, `attention.snoozed_until` says when it returns by
-itself, and you do not ask again, replace it or message the owner about it before then.
+waiting card (a question, an approval, something to read) has a **Later** button that
+takes the card out of the owner's queue until a time the owner picks, at most 30 days
+on. Do not add choices of your own for "later" or "not sure". Later is no answer: the
+card stays `pending`, `attention.snoozed_until` says when it returns by itself, and
+you do not ask again, replace it or message the owner about it before then.
 A question answered Not now has `status: not_now` in `decision.answers`; a card the
 owner wants to talk about first (in a call, or an older card) has
 `decision.talk_first: true` (and on version 2 every answer `status: not_now`). Read

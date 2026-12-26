@@ -4,14 +4,18 @@
 // pane works in text. While a call runs in this tab and these controls are off screen, a bar shows it. Leaving the tab never
 // ends a session.
 const OC_ENDPOINT = '/root/oncall';
-const OC_PAGE = 30;             // the newest page the state answers
 const OC_OLDER = 10;            // one older page per scroll to the top
 const OC_MAX = 20000;           // the composer's limit; the server checks the text again
 
 T_VIEW_LABEL.oncall = 'On-call';
 T_VIEW_ICON.oncall = '<svg class="ai" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>';
 
-let ocDraft = '';               // unsent text survives leaving the tab and coming back
+// Unsent text survives leaving the tab, and a reload.
+const ocDrafts = typeof draftStore === 'function' ? draftStore('qorqut.draft.') : null;
+let ocDraft = ocDrafts?.read('oncall') || '';
+const ocKeepDraft = text => { ocDraft = text; ocDrafts?.save('oncall', text); };
+let ocSay = null;               // the pane's message line, while it is mounted
+const ocHangUpFailure = error => `Couldn't hang up.${error?.code ? ` ${error.message}` : ''}`;
 const ocCall = () => typeof onCallCall !== 'undefined' ? onCallCall : null;
 const OC_PHASES = {connecting: 'Connecting', listening: 'Listening', hearing: 'Hearing you', thinking: 'Thinking',
   speaking: 'Speaking', ending: 'Ending…'};
@@ -82,8 +86,8 @@ function oncallMount(p) {
   line.className = 'gchat-session oncall-line';
   line.innerHTML = `<span class="gchat-working-tag" role="img" aria-label="On-call is working" hidden><span class="gchat-working-dots" aria-hidden="true"><i></i><i></i><i></i></span></span>
     <span class="gchat-session-text" role="status">Loading…</span>
-    <button type="button" class="quiet mchat-stop oncall-mute" hidden>Mute</button>
-    <button type="button" class="quiet mchat-stop oncall-toggle" disabled>Call</button>`;
+    <button type="button" class="btn-line btn-sm mchat-stop oncall-mute" hidden>Mute</button>
+    <button type="button" class="btn-line btn-sm mchat-stop oncall-toggle" disabled>Call</button>`;
   const statusText = line.querySelector('.gchat-session-text'), dots = line.querySelector('.gchat-working-tag');
   const mute = line.querySelector('.oncall-mute'), toggle = line.querySelector('.oncall-toggle');
   const call = ocCall();
@@ -92,7 +96,7 @@ function oncallMount(p) {
 
   const chat = {loaded: false, active: false, starting: false, session: null, working: false, activity: '', models: [],
     model: '', entries: [], older: null, olderLoaded: false, pending: [], attempt: null, sending: false, stopping: false,
-    interrupting: false, banner: '', loading: false, again: false, olderBusy: false, generation: 0, dead: false,
+    interrupting: false, banner: null, loading: false, again: false, olderBusy: false, generation: 0, dead: false,
     reconnecting: false, voiceProblem: '', call: false};
   let stream = null, retryTimer = null, retryDelay = 1000, activityLine = null, activityText = null, picker = null, pickerSeen = '';
   let unsubscribe = null, unlisten = null;
@@ -118,7 +122,8 @@ function oncallMount(p) {
   // Why the call is text only, or has no spoken answers. An error of this page's own comes first.
   const problem = () => callState?.problem
     || (chat.call && chat.active && chat.voiceProblem ? chat.voiceProblem : '');
-  const paintBanner = () => view.render({banner: {text: chat.banner || problem(), role: 'status'}});
+  const banner = () => chat.banner || {text: problem(), role: 'status'};
+  const paintBanner = () => view.render({banner: banner()});
   function paintLine() {
     const here = ocHere(callState);
     const on = running();
@@ -129,7 +134,8 @@ function oncallMount(p) {
       : starting ? 'Connecting' : chat.active ? (chat.call ? 'On a call in another tab.' : 'On-call is on') : 'On-call is off';
     toggle.textContent = on ? 'Hang up' : 'Call';
     toggle.disabled = callState?.phase === 'ending' || (!here && (!chat.loaded || chat.stopping));
-    toggle.classList.toggle('gchat-start', !on);
+    toggle.classList.toggle('btn-main', !on);
+    toggle.classList.toggle('btn-line', on);
     mute.hidden = !here;
     mute.textContent = callState?.muted ? 'Unmute' : 'Mute';
     mute.setAttribute('aria-pressed', String(!!callState?.muted));
@@ -155,13 +161,14 @@ function oncallMount(p) {
         stop: on && (chat.working || (ocHere(callState) && callState.voice)), stopDisabled: chat.interrupting, stopTitle: 'Stop this reply',
         placeholder: on ? 'Message On-call…' : 'On-call is off'},
       older: {visible: chat.older != null, disabled: chat.olderBusy},
-      banner: {text: chat.banner || problem(), role: 'status'},
+      banner: banner(),
       empty: {text: entries.length || chat.pending.length || !chat.loaded ? ''
         : connecting ? 'Connecting…' : chat.active ? 'On-call is listening. Ask it anything.' : 'Press Call to begin.'},
     }, {scroll});
   }
-  function showBanner(text) {
-    chat.banner = text || '';
+  // `again` puts a "Try again" button beside the words; `load` marks words that a later successful read takes away.
+  function showBanner(text, {error = false, again = null, load = false} = {}) {
+    chat.banner = text ? {text, role: error ? 'alert' : 'status', load, actions: again ? [{label: 'Try again', run: again}] : []} : null;
     if (!chat.dead) paintBanner();
   }
 
@@ -201,9 +208,9 @@ function oncallMount(p) {
       if (!live()) return;
       // A read begun before a Start or Stop answered says nothing about now.
       if (generation !== chat.generation) chat.again = true;
-      else { applyState(data); paint(scroll); }
+      else { if (chat.banner?.load) chat.banner = null; applyState(data); paint(scroll); }
     } catch (error) {
-      if (live()) showBanner(uiFailure(error, {load: true}));
+      if (live()) showBanner(uiFailure(error, {load: true}), {error: true, again: () => load(scroll), load: true});
     } finally {
       chat.loading = false;
       if (chat.again && live()) { chat.again = false; void load(); }
@@ -220,9 +227,10 @@ function oncallMount(p) {
       chat.entries = ocMerge(chat.entries, data.entries || [], null).entries;
       chat.olderLoaded = true;
       chat.older = data.older ?? null;
+      if (chat.banner?.load) chat.banner = null;
       paint('prepend');
     } catch (error) {
-      if (live()) showBanner(uiFailure(error, {load: true}));
+      if (live()) showBanner(uiFailure(error, {load: true}), {error: true, again: loadOlder, load: true});
     } finally {
       chat.olderBusy = false;
       if (live()) paint();
@@ -261,7 +269,7 @@ function oncallMount(p) {
       chat.generation += 1;
       if (stopping) chat.stopping = false;
       else chat.starting = false;
-      if (error?.code !== 'already_active') showBanner(stopping ? uiFailure(error) : ocStartFailure(error, callState?.problem));
+      if (error?.code !== 'already_active') showBanner(stopping ? ocHangUpFailure(error) : ocStartFailure(error, callState?.problem), {error: true});
       paint();
       void load();
     }
@@ -275,7 +283,7 @@ function oncallMount(p) {
       chat.attempt = xcAttempt(chat.attempt, typed, newRequestId);
       item = {key: chat.attempt.key, attempt: chat.attempt, text: typed, shown: typed};
       view.setDraft('');
-      ocDraft = '';
+      ocKeepDraft('');
     }
     Object.assign(item, {state: 'sending', match: typed,
       base: chat.entries.filter(entry => entry.speaker === 'owner' && entry.text.trim() === typed.trim()).length});
@@ -295,7 +303,7 @@ function oncallMount(p) {
       if (generation === chat.generation) applyState(data);
     } catch (error) {
       item.state = 'failed';
-      if (live()) { showBanner(uiFailure(error)); void load(); }
+      if (live()) { showBanner(uiFailure(error), {error: true}); void load(); }
     } finally {
       chat.sending = false;
       if (live()) paint('auto');
@@ -316,7 +324,7 @@ function oncallMount(p) {
     try {
       coreData(await post(`${OC_ENDPOINT}/interrupt`, {}));
     } catch (error) {
-      if (live()) showBanner(uiFailure(error));
+      if (live()) showBanner(uiFailure(error), {error: true});
     } finally {
       chat.interrupting = false;
       if (live()) { paint(); void load(); }
@@ -370,7 +378,7 @@ function oncallMount(p) {
     footer: line, logLabel: 'On-call conversation', composerLabel: 'Message On-call', placeholder: 'Message On-call…', maxLength: OC_MAX,
     olderOnScroll: true,
     onSubmit: text => { void submit(text); },
-    onDraft: () => { ocDraft = view.getDraft(); },
+    onDraft: () => { ocKeepDraft(view.getDraft()); },
     onPendingAction: pendingAction,
     onOlder: () => { void loadOlder(); },
     onStop: () => { void interrupt(); },
@@ -394,10 +402,12 @@ function oncallMount(p) {
       write: async (_, body) => {
         chat.model = body.model || chat.defaultModel;
         return {model: chat.model === chat.defaultModel ? '' : chat.model, applied: false};
-      }, onError: showBanner});
+      }, onError: text => showBanner(text, {error: true})});
     form.insertBefore(picker.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
   }
   view.setDraft(ocDraft);
+  const say = text => showBanner(text, {error: true});
+  ocSay = say;
   toggle.onclick = () => { void startOrStop(); };
   mute.onclick = () => call?.setMuted(!callState?.muted);
   document.addEventListener('visibilitychange', onVisibility);
@@ -415,6 +425,7 @@ function oncallMount(p) {
   function dispose() {
     if (chat.dead) return;
     chat.dead = true;
+    if (ocSay === say) ocSay = null;
     stream?.close();
     unsubscribe?.();
     unlisten?.();
@@ -446,16 +457,23 @@ function ocControlsSeen() {
 let ocBarCheck = () => {};     // set by `ocBarWatch`; the pane calls it when it goes away
 
 // The call belongs to the page, not the pane: while one runs in this tab and the pane's controls are not on screen, a bar
-// has its state, its time, Mute and Hang up.
+// has its state, its time, Mute and Hang up. A Hang up that failed leaves the bar with what went wrong, until it is closed or
+// the pane, whose message line says the same, is on screen.
 function ocBarWatch(call) {
-  let bar = null, timer = null, watch = null;
+  let bar = null, timer = null, watch = null, failed = '';
   const time = () => {
+    if (failed) return;
     const seconds = Math.max(0, Math.floor((Date.now() - (call.state.startedAt || Date.now())) / 1000));
     bar.querySelector('.oncall-bar-time').textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   };
   function fill() {
-    const word = ocWord(call.state), label = bar.querySelector('.oncall-bar-state');
+    const word = failed || ocWord(call.state), label = bar.querySelector('.oncall-bar-state');
     if (label.textContent !== word) label.textContent = word;
+    bar.classList.toggle('oncall-bar-failed', !!failed);
+    bar.querySelector('.oncall-bar-time').hidden = bar.querySelector('[data-oncall="mute"]').hidden = !!failed;
+    bar.querySelector('[data-oncall="close"]').hidden = !failed;
+    const hangUp = bar.querySelector('[data-oncall="hang-up"]'), action = failed ? 'Try again' : 'Hang up';
+    if (hangUp.textContent !== action) hangUp.textContent = action;
     const mute = bar.querySelector('[data-oncall="mute"]'), muted = !!call.state.muted;
     if (mute.getAttribute('aria-pressed') === String(muted)) return;
     mute.textContent = muted ? 'Unmute' : 'Mute';
@@ -463,7 +481,8 @@ function ocBarWatch(call) {
   }
   // Adds or removes the bar, and writes nothing when nothing changes.
   function place() {
-    if (!ocHere(call.state) || ocControlsSeen()) {
+    if ((!ocHere(call.state) && !failed) || ocControlsSeen()) {
+      failed = '';
       if (!bar) return;
       clearInterval(timer);
       bar.remove();
@@ -477,12 +496,18 @@ function ocBarWatch(call) {
     bar.setAttribute('role', 'region');
     bar.setAttribute('aria-label', 'On-call');
     bar.innerHTML = `<span class="oncall-bar-state" role="status"></span><span class="oncall-bar-time"></span>
-      <button type="button" class="quiet mchat-stop" data-oncall="mute">Mute</button>
-      <button type="button" class="quiet mchat-stop" data-oncall="hang-up">Hang up</button>`;
+      <button type="button" class="btn-line btn-sm mchat-stop" data-oncall="mute">Mute</button>
+      <button type="button" class="btn-line btn-sm mchat-stop" data-oncall="hang-up">Hang up</button>
+      <button type="button" class="oncall-bar-close" data-oncall="close" aria-label="Close message" hidden>×</button>`;
     bar.addEventListener('click', event => {
-      const action = event.target.closest('[data-oncall]')?.dataset.oncall;
+      const button = event.target.closest('[data-oncall]'), action = button?.dataset.oncall;
       if (action === 'mute') call.setMuted(!call.state.muted);
-      else if (action === 'hang-up') void Promise.resolve(call.hangUp()).catch(error => toast(uiFailure(error)));
+      else if (action === 'close') { failed = ''; paint(call.state); }
+      else if (action === 'hang-up') {
+        button.disabled = true;
+        void Promise.resolve(call.hangUp()).then(() => { failed = ''; }, error => { failed = ocHangUpFailure(error); ocSay?.(failed); })
+          .finally(() => { button.disabled = false; paint(call.state); });
+      }
     });
     document.body.append(bar);
     document.body.classList.add('oncall-calling');
@@ -492,7 +517,8 @@ function ocBarWatch(call) {
   }
   function paint(state) {
     // The page can move the pane off the screen in many ways, so during a call it is looked at a few times a second.
-    if (!ocHere(state)) { clearInterval(watch); watch = null; }
+    if (ocHere(state) && state.phase !== 'ending') failed = '';     // another call began
+    if (!ocHere(state) && !failed) { clearInterval(watch); watch = null; }
     else if (!watch) watch = setInterval(place, 250);
     // After every listener has run: at Call the pane is one of them, and it shows its Mute only then.
     queueMicrotask(() => { place(); if (bar) fill(); });

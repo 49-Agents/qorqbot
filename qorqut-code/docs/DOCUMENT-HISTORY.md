@@ -43,6 +43,10 @@ writers with no human author use `system:<operation>`.
 - A new document gets version 1. The first tracked edit of an older document first saves
   its pre-edit text as a `system:history-baseline` version when the frozen plan preview
   hashes to the verified before bytes; otherwise the history says it starts at this edit.
+- The dashboard saves an open note about a second after each pause in typing. The file takes every save; the history does
+  not. While the newest version of a note is by the same person and under ten minutes old, their next `notes_update` adds
+  no version, unless that one save takes away more than 200 characters. The text such a stretch of writing ended with is
+  saved, under its author, just before the next version. So the current file can be newer than the newest version.
 - An owner edit that explicitly accepts an observed out-of-band hash saves that observed
   text as a `system:external-content` checkpoint first. Drift is never attributed to the
   previous author, and there is no watcher or read-time scan.

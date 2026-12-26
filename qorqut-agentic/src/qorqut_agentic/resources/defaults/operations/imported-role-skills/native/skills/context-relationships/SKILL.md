@@ -143,7 +143,7 @@ As Ordubashy, when the notice arrives or you find the queue blocked:
    Say the reason the error gives, for example a usage limit and when it resets.
    A sign-in or install error names the client Context filing uses (Claude Code or Codex):
    the owner signs it in, or picks the other client for Context filing, under
-   Settings > Model/Provider; say which, in those words.
+   Settings > Agents; say which, in those words.
 
 The blocking Signoff is one `signoffs_input_create` in the input's scope (`scope: global`
 for a Global input): request key `context-blocked-<input id>`, `response_policy:

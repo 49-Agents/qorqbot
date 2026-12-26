@@ -150,6 +150,7 @@ def view(runtime_directory, environ=None):
     root, installed, platform, supported = _installation(environ)
     available = account.update_view(environ)
     result = {"supported": bool(supported), "installed": installed, "available": available,
+              "checked": account.release_check(),
               "phase": "idle", "progress": None, "received": 0, "size": None, "message": None, "last": None}
     if not supported:
         return result
@@ -454,6 +455,9 @@ def act(runtime_directory, action, environ=None):
     """Apply an owner's update action and return its new state."""
     global _job
     root, _, platform, supported = _installation(environ)
+    if action == "check" and supported:
+        account.check_release_now(environ)      # outside the lock: it waits for the network
+        return view(runtime_directory, environ)
     with _lock:
         current = view(runtime_directory, environ)
         if not supported:

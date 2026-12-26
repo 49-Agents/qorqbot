@@ -4,27 +4,24 @@
 // drawn and set up by js/extension-cards.js, and a card that pairs by a code (such as WhatsApp) reads its code image and its
 // status again from here while it is setting up. An entry of any other kind draws nothing.
 const connectorsPanel = (() => {
-  const PRIVACY = `<section class="cx-privacy" aria-labelledby="cx-privacy-title">
-      <div class="cx-privacy-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12.2l2.2 2.2 4.3-4.6"/></svg></div>
-      <div><h2 id="cx-privacy-title">Private by design. Your work stays on this computer.</h2>
-      <p>Qorqbot’s servers know only your sign-in email, whether you use it for personal or work, and a daily check that it is running. Never your conversations, files, records or what your agents do.</p>
-      <ul><li>Browser sessions stay in each agent’s private local profile.</li>
-      <li>Extensions are optional. Each one says what it can see before you turn it on.</li>
-      <li>What you ask your agents goes to Claude or Codex under your own account, the same as when you use them directly.</li></ul></div>
-    </section>`;
-  // `options.onChange(view)` is called after every read; `options.compact` drops the privacy banner (the walkthrough shows its own).
-  function mount(container, options = {}) {
+  function mount(container) {
     const root = document.createElement('div');
-    root.className = 'cx-panel' + (options.rows ? ' cx-panel-rows' : '');
-    root.innerHTML = `${options.compact ? '' : PRIVACY}
-      <div class="cx-browser-area" data-cx-browser-area>${options.rows ? '<div class="record-section-head"><h4>Agent browser</h4></div>' : ''}<div class="cx-browser" data-cx-browser aria-live="polite"><div class="cx-browser-copy">
+    root.className = 'cx-panel';
+    root.innerHTML = `
+      <div class="cx-browser-area" data-cx-browser-area><div class="record-section-head"><h4>Agent browser</h4></div><div class="cx-browser" data-cx-browser aria-live="polite"><div class="cx-browser-copy">
         <h3>Agent browser <span class="cx-status" data-cx-browser-status>Checking…</span></h3>
         <p>Included with Qorqbot. Your agents share one private browser to work on websites for you: they share its website sign-ins and each works in its own tabs. It sets itself up.</p>
         <p class="cx-browser-detail" data-cx-browser-detail>Checking browser readiness…</p></div>
-        <button type="button" class="quiet" data-cx-browser-retry hidden>Retry setup</button></div>
+        <button type="button" class="btn-line btn-sm" data-cx-browser-retry hidden>Retry setup</button></div>
       <section class="cx-accounts" data-cx-accounts hidden>
-        ${options.rows ? '<div class="record-section-head"><h4>Websites your agents can use as you</h4></div>' : '<h3>Websites your agents can use as you</h3>'}
-        <p>To connect a website, ask Ordubashy in Chat, for example “connect my Slack”. It opens the website’s sign-in page in the agent browser, and you sign in yourself through the agent’s Browser tab: your password goes only to that website, and your agent keeps just the signed-in session.</p>
+        <div class="record-section-head"><h4>Websites your agents can use as you</h4></div>
+        <p>Ordubashy opens the website’s sign-in page in the agent browser, and you sign in yourself through the agent’s Browser tab: your password goes only to that website, and your agent keeps just the signed-in session.</p>
+        <div class="cx-connect"><button type="button" class="btn-line btn-sm" data-cx-connect aria-expanded="false">Connect a website</button>
+          <form class="cx-key" data-cx-connect-form hidden><label><span>Which website?</span>
+            <input type="text" name="site" placeholder="Slack" autocomplete="off" maxlength="120" required></label>
+            <p class="cx-note" data-tone="info">Chat with Ordubashy opens with the request written for you. You send it.</p>
+            <div class="cx-key-actions"><button type="submit" class="btn-main btn-sm">Open Chat</button><button type="button" class="btn-line btn-sm" data-cx-connect-cancel>Close</button></div>
+            <p class="cx-note" data-cx-connect-error role="alert" hidden></p></form></div>
         <p class="cx-accounts-empty" data-cx-accounts-empty hidden>No websites connected yet.</p>
         <p class="cx-error" data-cx-accounts-error role="alert" hidden></p>
         <div class="cx-rows" data-cx-accounts-list hidden></div>
@@ -32,9 +29,9 @@ const connectorsPanel = (() => {
       </section></div>
       <p class="cx-error" data-cx-error role="alert" hidden></p>
       <section class="cx-extensions" data-cx-extensions>
-        ${options.rows ? '<div class="record-section-head"><h4>Extensions</h4></div>' : '<h2>Extensions</h2>'}
+        <div class="record-section-head"><h4>Extensions</h4></div>
         <p>Extra tools that run inside Qorqbot, so they work the same for agents in Claude Code and Codex.</p>
-        <div class="${options.rows ? 'cx-rows' : 'cx-grid'}" data-cx-list><p class="muted small">Loading extensions…</p></div>
+        <div class="cx-rows" data-cx-list><p class="muted small">Loading extensions…</p></div>
       </section>`;
     container.appendChild(root);
     let view = null, browserView = null, browserTimer = 0, browserChecks = 0;
@@ -51,30 +48,65 @@ const connectorsPanel = (() => {
     // opens the panel.
     const openPanels = new Map();
     const panelBox = id => root.querySelector(`[data-ext-panel="${CSS.escape(id)}"]`);
+    const questionBox = (name, id) => root.querySelector(`[data-ext-ask="${name}"][data-cx-id="${CSS.escape(id)}"]`);
     const panelExpanded = (id, open) => {
       const button = root.querySelector(`[data-ext-action="panel"][data-cx-id="${CSS.escape(id)}"]`);
       if (button) button.setAttribute('aria-expanded', String(open));
     };
+    // The fields forms whose values are on their way: their buttons stay off, also in a card drawn again meanwhile.
+    const savingForms = new Set();
+    const fieldsFormOf = id => root.querySelector(`[data-ext-form="${CSS.escape(id)}"]`);
+    const paintSaving = id => fieldsFormOf(id)?.querySelectorAll('button').forEach(button => { button.disabled = savingForms.has(id); });
     // A request that got no answer from Qorqbot at all, as opposed to one it answered with a refusal.
     const unreached = failure => !failure?.code || failure.code === 'network_unavailable' || failure.code === 'invalid_response'
       || failure.httpStatus >= 500;
     const SIGN_IN_STATUS = {true: ['Session saved', 'ok'], false: ['No session', 'warn'], null: ['Status unavailable while the browser is off', '']};
+    // The site whose sign-out question is open, and what the list last showed: a read that brings the same list draws
+    // nothing, so the keyboard focus and an open question stay where they are.
+    let askedSite = null, accountsShown = '';
+    function accountRow(item) {
+      const [label, tone] = SIGN_IN_STATUS[item.session_saved ?? null], site = esc(item.site), saved = item.session_saved !== false;
+      const word = saved ? 'Sign out' : 'Remove', open = askedSite === item.site;
+      return `<div class="cx-row cx-account-row" data-cx-site="${site}"><div class="cx-row-main"><div class="cx-row-title"><h3>${site}</h3><span class="cx-status" data-tone="${tone}">${label}</span></div>
+          <div class="cx-key" data-cx-site-ask ${open ? '' : 'hidden'}><p class="cx-note" data-tone="info">${saved ? `Sign out of ${site}? Your agents can’t use it until you sign in again.`
+            : `Remove ${site} from this list? Your agents have no session there.`}</p>
+            <div class="cx-key-actions"><button type="button" class="btn-main btn-sm" data-cx-site-action="sign_out" data-cx-site-name="${site}">${word}</button>
+            <button type="button" class="btn-line btn-sm" data-cx-site-keep>Keep it</button></div>
+            <p class="cx-note" data-cx-site-error role="alert" hidden></p></div></div>
+          <div class="cx-row-action"><button type="button" class="btn-line btn-sm" data-cx-site-choose="${site}" aria-expanded="${open}">${word}</button></div></div>`;
+    }
     function paintAccounts() {
       const section = root.querySelector('[data-cx-accounts]'), rows = accountsView?.sites;
       section.hidden = !rows;
       if (section.hidden) return;
-      const list = root.querySelector('[data-cx-accounts-list]');
-      list.hidden = !rows.length;
-      root.querySelector('[data-cx-accounts-empty]').hidden = !!rows.length;
-      list.innerHTML = rows.map(item => {
-        const [label, tone] = SIGN_IN_STATUS[item.session_saved ?? null];
-        return `<div class="cx-row cx-account-row" data-cx-site="${esc(item.site)}"><div class="cx-row-main"><div class="cx-row-title"><h3>${esc(item.site)}</h3><span class="cx-status" data-tone="${tone}">${label}</span></div></div>
-          <div class="cx-row-action"><button type="button" class="quiet" data-cx-site-action="sign_out" data-cx-site-name="${esc(item.site)}">${item.session_saved === false ? 'Remove' : 'Sign out'}</button></div></div>`;
-      }).join('');
       clearTimeout(accountsTimer);
       // Ordubashy starts sign-ins from Chat, so this list has to notice them on its own.
       if (live()) accountsTimer = setTimeout(loadAccounts, 5000);
+      const shown = JSON.stringify(rows);
+      if (shown === accountsShown) return;
+      accountsShown = shown;
+      const list = root.querySelector('[data-cx-accounts-list]');
+      if (!rows.some(item => item.site === askedSite)) askedSite = null;
+      // A list that did change keeps the focus on the same button of the same website.
+      const held = list.contains?.(document.activeElement) ? document.activeElement : null;
+      const heldSite = held?.closest('[data-cx-site]')?.dataset.cxSite, heldAt = held ? siteButtons(held).indexOf(held) : -1;
+      list.hidden = !rows.length;
+      root.querySelector('[data-cx-accounts-empty]').hidden = !!rows.length;
+      list.innerHTML = rows.map(accountRow).join('');
+      if (heldSite) siteButtons(siteRow(heldSite))[heldAt]?.focus();
       root.dispatchEvent(new CustomEvent('connectors-painted', {bubbles: true}));
+    }
+    const siteRow = site => root.querySelector(`[data-cx-site="${CSS.escape(site)}"]`);
+    const siteButtons = node => [...(node?.closest('[data-cx-site]')?.querySelectorAll('button') || [])];
+    // The question under one website's row; opening one closes the other.
+    function askSite(site) {
+      askedSite = site;
+      root.querySelectorAll('[data-cx-site]').forEach(row => {
+        const open = row.dataset.cxSite === site;
+        row.querySelector('[data-cx-site-ask]').hidden = !open;
+        row.querySelector('[data-cx-site-choose]').setAttribute('aria-expanded', String(open));
+        if (!open) row.querySelector('[data-cx-site-error]').hidden = true;
+      });
     }
     const accountsError = text => { const el = root.querySelector('[data-cx-accounts-error]'); el.textContent = text || ''; el.hidden = !text; };
     async function loadAccounts(change) {
@@ -85,13 +117,55 @@ const connectorsPanel = (() => {
         accountsView = next; accountsError(''); paintAccounts();
         return true;
       } catch (failure) {
+        if (change) throw failure;   // said in the row of that website
         if (live() && mine === accountsRead) {
           accountsError(failure.message || 'Website sign-ins could not be loaded.');
           // While Qorqbot gives no answer the list keeps being read, so the sentence goes once it answers again.
-          if (!change && unreached(failure)) { clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000); }
+          if (unreached(failure)) { clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000); }
         }
         return false;
       }
+    }
+    async function signOutSite(button) {
+      const site = button.dataset.cxSiteName, buttons = siteButtons(button);
+      buttons.forEach(other => { other.disabled = true; });
+      try { await loadAccounts({action: button.dataset.cxSiteAction, site}); if (live()) askSite(null); }
+      catch (failure) {
+        if (!live()) return;
+        const said = siteRow(site)?.querySelector('[data-cx-site-error]');
+        if (said) { said.textContent = failure.message || 'The sign-out did not work. Try again.'; said.hidden = false; }
+        clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000);
+      } finally { siteButtons(siteRow(site)).forEach(other => { other.disabled = false; }); }
+    }
+    // "Connect a website": Ordubashy's chat opens with the request written in its box, and the owner sends it.
+    async function connectWebsite(form) {
+      const site = form.elements.site.value.trim(), problem = form.querySelector('[data-cx-connect-error]'), buttons = form.querySelectorAll('button');
+      if (!site) return;
+      problem.hidden = true; buttons.forEach(button => { button.disabled = true; });
+      try {
+        if (typeof settingsCanLeave === 'function' && !await settingsCanLeave()) return;
+        const lead = (await loadGlobalAgentProfiles()).find(agent => (agent.role?.id || agent.role_id) === 'ordubashy' && globalRosterAgent(agent));
+        if (!lead) throw new Error('Ordubashy isn’t available right now.');
+        // The agents page carries Chat; it is opened first, then Ordubashy's chat on it.
+        if (!document.querySelector('.global-agents')) await selectGlobal('agents');
+        if (!await globalAgentsNavigate(lead.agent_id, {chat: true})) throw new Error('Chat could not be opened. Open it yourself and ask Ordubashy to connect the website.');
+        await writeInChat(`connect my ${site}`);
+      } catch (failure) {
+        if (live()) { problem.textContent = failure.message || 'Chat could not be opened.'; problem.hidden = false; }
+        else say(failure.message || 'Chat could not be opened.', {error: true});
+      } finally { buttons.forEach(button => { button.disabled = false; }); }
+    }
+    // Text already waiting in the box stays: the request goes under it.
+    async function writeInChat(text) {
+      let input = null;
+      for (let tries = 0; tries < 100 && !input; tries++) {
+        input = document.querySelector('#global-agent-chat .gchat-composer textarea:not(:disabled)');
+        if (!input) await new Promise(done => setTimeout(done, 100));
+      }
+      if (!input) throw new Error(`Chat didn’t open in time. Write “${text}” to Ordubashy there.`);
+      input.value = input.value.trim() ? `${input.value.trimEnd()}\n${text}` : text;
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      input.focus({preventScroll: true});
     }
     const live = () => root.isConnected;
     const error = text => { const el = root.querySelector('[data-cx-error]'); el.textContent = text || ''; el.hidden = !text; };
@@ -118,7 +192,6 @@ const connectorsPanel = (() => {
         browserView.explanation || 'Preparing the agent browser…';
       retry.hidden = ready || !browserView.tool_installed;
       retry.disabled = downloading || (!browserView.chrome_installed && !ownChrome.state);
-      root.dispatchEvent(new CustomEvent('browser-setup-painted', {bubbles: true}));
     }
     async function loadBrowser(retry = false) {
       const button = root.querySelector('[data-cx-browser-retry]');
@@ -144,18 +217,24 @@ const connectorsPanel = (() => {
       // A repaint must not close an open panel or draw it again: its node is put back into the card (see below).
       const keptPanels = [...openPanels];
       const focusedBefore = document.activeElement;
+      // Nor an open question of a card (remove, disconnect).
+      const asked = [...root.querySelectorAll('[data-ext-ask]:not([hidden])')].map(box => [box.dataset.extAsk, box.dataset.cxId]);
       // A repaint must not close the fields form of a contract extension the owner is typing in.
       const openFields = root.querySelector('[data-ext-form]:not([hidden])');
-      const fields = openFields && {id: openFields.dataset.extForm, focused: document.activeElement?.name,
+      const problem = openFields?.querySelector('[data-ext-error]:not([hidden])')?.textContent;
+      const fields = openFields && {id: openFields.dataset.extForm, focused: openFields.contains(document.activeElement) ? document.activeElement.name : '',
         values: [...openFields.querySelectorAll('input')].map(input => [input.name, input.value])};
       root.querySelector('[data-cx-list]').innerHTML = view.connectors.map(item => item.kind === 'contract' && typeof extensionCards !== 'undefined'
-        ? extensionCards.render(item, {rows: options.rows, esc, image: pairImages.get(item.id)}) : '').join('');
-      const fieldsAgain = fields && root.querySelector(`[data-ext-form="${CSS.escape(fields.id)}"]`);
+        ? extensionCards.render(item, {esc, image: pairImages.get(item.id)}) : '').join('');
+      const fieldsAgain = fields && fieldsFormOf(fields.id);
       if (fieldsAgain) {
         fieldsAgain.hidden = false;
         for (const [name, value] of fields.values) { const input = fieldsAgain.elements[name]; if (input) input.value = value; }
+        if (problem) { const line = fieldsAgain.querySelector('[data-ext-error]'); line.textContent = problem; line.hidden = false; }
+        paintSaving(fields.id);
         if (fields.focused && fieldsAgain.elements[fields.focused]) fieldsAgain.elements[fields.focused].focus();
       }
+      for (const [name, id] of asked) { const box = questionBox(name, id); if (box) box.hidden = false; }
       for (const [id, box] of keptPanels) {
         const fresh = panelBox(id);
         if (!fresh) { openPanels.delete(id); continue; }   // the card is gone: the panel closes with it
@@ -165,7 +244,6 @@ const connectorsPanel = (() => {
       // The panel kept its caret: put the focus back in it after its node was moved into the new card.
       if (focusedBefore && typeof focusedBefore.focus === 'function' && keptPanels.some(([, box]) => box.contains?.(focusedBefore)))
         focusedBefore.focus();
-      options.onChange?.(view);
       root.dispatchEvent(new CustomEvent('connectors-painted', {bubbles: true}));
       watchPairing();
       watchRestart();
@@ -302,22 +380,34 @@ const connectorsPanel = (() => {
     const panelRegistered = () => { if (live()) load(); };
     document.addEventListener('extension-panel-registered', panelRegistered);
     // A contract extension's action: one POST to its connection route, answered with its entry as it is then.
-    async function connection(id, body) {
+    // `taken` runs with that entry before the card is drawn again.
+    async function connection(id, body, taken) {
       const next = coreData(await post(extensionCards.path(id), body));
       if (!live() || !view) return;
+      taken?.(next);
       view.connectors = view.connectors.map(item => item.kind === 'contract' && item.id === id ? next : item);
       error(''); paint();
+    }
+    function openConnect(open) {
+      const form = root.querySelector('[data-cx-connect-form]'), button = root.querySelector('[data-cx-connect]');
+      form.hidden = !open; button.hidden = open; button.setAttribute('aria-expanded', String(open));
+      (open ? form.elements.site : button).focus();
     }
     root.addEventListener('click', async event => {
       const fieldsForm = event.target.closest('[data-ext-form]');
       if (fieldsForm && event.target.closest('[data-ext-form-cancel]')) { fieldsForm.reset(); fieldsForm.hidden = true; return; }
-      const choices = event.target.closest('[data-ext-remove]');
-      if (choices && event.target.closest('[data-ext-remove-cancel]')) { choices.hidden = true; return; }
+      const question = event.target.closest('[data-ext-ask]');
+      if (question && event.target.closest('[data-ext-ask-cancel]')) {
+        const {extAsk, cxId} = question.dataset;
+        question.hidden = true;
+        root.querySelector(`[data-ext-action="${extAsk}-choose"][data-cx-id="${CSS.escape(cxId)}"]`)?.focus();
+        return;
+      }
       const extAction = event.target.closest('[data-ext-action]');
       if (extAction) {
         const id = extAction.dataset.cxId;
         if (extAction.dataset.extAction === 'key') {
-          const form = root.querySelector(`[data-ext-form="${CSS.escape(id)}"]`);
+          const form = fieldsFormOf(id);
           form.hidden = !form.hidden;
           if (!form.hidden) form.querySelector('input')?.focus();
           return;
@@ -328,25 +418,34 @@ const connectorsPanel = (() => {
           catch (failure) { cardFailure(id, failure, 'Signing in could not be started.'); }
           return;
         }
-        if (extAction.dataset.extAction === 'remove-choose') {
-          const panel = root.querySelector(`[data-ext-remove="${CSS.escape(id)}"]`);
-          panel.hidden = !panel.hidden;
+        const asks = {'remove-choose': 'remove', 'disconnect-choose': 'disconnect'}[extAction.dataset.extAction];
+        if (asks) {
+          const box = questionBox(asks, id);
+          box.hidden = !box.hidden;
+          if (!box.hidden) box.querySelector('[data-ext-ask-cancel]')?.focus();
           return;
         }
         if (extAction.dataset.extAction === 'panel') { togglePanel(id); return; }
-        // The two removal choices are one question: pressing either disables both until the answer is back.
-        const pressed = extAction.closest('[data-ext-remove]') ? [...extAction.closest('[data-ext-remove]').querySelectorAll('[data-ext-action]')] : [extAction];
+        // The choices of one question belong together: pressing any disables all until the answer is back.
+        const asking = extAction.closest('[data-ext-ask]');
+        const pressed = asking ? [...asking.querySelectorAll('[data-ext-action]')] : [extAction];
         pressed.forEach(button => { button.disabled = true; });
         try { await connection(id, extensionCards.request[extAction.dataset.extAction](extAction.dataset.extVersion)); }
         catch (failure) { cardFailure(id, failure, 'The extension could not be changed.'); }
         return;
       }
-      const siteAction = event.target.closest('[data-cx-site-action]');
-      if (siteAction) {
-        siteAction.disabled = true;
-        if (!await loadAccounts({action: siteAction.dataset.cxSiteAction, site: siteAction.dataset.cxSiteName})) siteAction.disabled = false;
+      const choose = event.target.closest('[data-cx-site-choose]');
+      if (choose) {
+        const site = choose.dataset.cxSiteChoose;
+        askSite(askedSite === site ? null : site);
+        if (askedSite) siteRow(site).querySelector('[data-cx-site-keep]').focus();
         return;
       }
+      if (event.target.closest('[data-cx-site-keep]')) { const site = askedSite; askSite(null); siteRow(site)?.querySelector('[data-cx-site-choose]').focus(); return; }
+      const siteAction = event.target.closest('[data-cx-site-action]');
+      if (siteAction) { await signOutSite(siteAction); return; }
+      if (event.target.closest('[data-cx-connect]')) { openConnect(true); return; }
+      if (event.target.closest('[data-cx-connect-cancel]')) { openConnect(false); return; }
       if (event.target.closest('[data-cx-browser-retry]')) { await loadBrowser(true); return; }
     });
     root.addEventListener('change', async event => {
@@ -357,20 +456,28 @@ const connectorsPanel = (() => {
       catch (failure) { cardFailure(toggle.dataset.cxId, failure, 'The extension could not be switched.'); }
     });
     root.addEventListener('submit', async event => {
+      const connectForm = event.target.closest('[data-cx-connect-form]');
+      if (connectForm) { event.preventDefault(); await connectWebsite(connectForm); return; }
       const fieldsForm = event.target.closest('[data-ext-form]');
       if (fieldsForm) {
         event.preventDefault();
-        const problem = fieldsForm.querySelector('[data-ext-error]'), buttons = fieldsForm.querySelectorAll('button');
+        const id = fieldsForm.dataset.extForm;
+        if (savingForms.has(id)) return;   // sent once, also when the card was drawn again meanwhile
         const values = Object.fromEntries([...fieldsForm.querySelectorAll('input')].map(input => [input.name, input.value.trim()]));
-        problem.hidden = true;
-        buttons.forEach(button => { button.disabled = true; });
-        try { fieldsForm.reset(); fieldsForm.hidden = true; await connection(fieldsForm.dataset.extForm, extensionCards.request.accept(values)); }
+        fieldsForm.querySelector('[data-ext-error]').hidden = true;
+        savingForms.add(id); paintSaving(id);
+        // The typed values go only once they were taken: a refused key stays in the form, to be corrected.
+        const taken = next => {
+          const form = fieldsFormOf(id);
+          if (form && next.status !== 'needs_attention') { form.reset(); form.hidden = true; }
+        };
+        try { await connection(id, extensionCards.request.accept(values), taken); }
         catch (failure) {
-          if (!live()) return;
-          fieldsForm.hidden = false;
-          problem.textContent = failure.message || 'The values could not be saved.'; problem.hidden = false;
-          buttons.forEach(button => { button.disabled = false; });
-        }
+          const form = live() && fieldsFormOf(id);
+          if (!form) return;
+          const problem = form.querySelector('[data-ext-error]');
+          form.hidden = false; problem.textContent = failure.message || 'The values could not be saved.'; problem.hidden = false;
+        } finally { savingForms.delete(id); paintSaving(id); }
         return;
       }
     });
@@ -388,7 +495,6 @@ const connectorsPanel = (() => {
     });
     watch.observe(container.ownerDocument.body, {childList: true, subtree: true});
     load(); loadBrowser(); loadAccounts();
-    return {root, reload: () => load(), get view() { return view; }};
   }
-  return {mount, PRIVACY};
+  return {mount};
 })();

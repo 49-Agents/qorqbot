@@ -43,7 +43,7 @@ test('a client that is not connected says so and offers the other one', () => {
     clients: {claude: {ready: true}, codex: {ready: false}}}));
   assert.equal(model.client, 'codex');
   assert.equal(model.choices[2].label, 'Codex (not connected)');
-  assert.match(model.notice, /^Codex isn’t connected yet, so nothing can be filed into Context\. Connect it under Clients above, or choose Claude Code\.$/);
+  assert.match(model.notice, /^Codex isn’t connected yet, so nothing can be filed into Context\. Connect it under Claude Code and Codex above, or choose Claude Code\.$/);
 });
 
 test('a model of the other client is shown as the default with the reason', () => {

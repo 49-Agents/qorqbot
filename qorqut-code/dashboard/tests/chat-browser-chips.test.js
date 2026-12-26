@@ -18,6 +18,7 @@ async function fixture(run) {
     for (const file of ['app.css', 'css/chat-view.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(() => { window.esc = v => String(v ?? ''); window.agentGlyph = () => ''; });
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(() => {
       // A local address nothing answers on: the iframes never reach a real browser viewer.

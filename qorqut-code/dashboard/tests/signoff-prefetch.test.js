@@ -295,6 +295,8 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     // Deciding r3 opens r2, the most recent one older than it. Count from before the click so an extra read cannot escape.
     await hold(page,/^\/root\/signoffs\/r2$/);
     const from=await mark(page);
+    // The decision tells every subscriber at once; counted here with a wrapper around the store's own function.
+    await page.evaluate(()=>{rig.announced=0;const notifyStore=storeNotify;storeNotify=(kind,scope)=>{if(kind==='signoffs')rig.announced++;return notifyStore(kind,scope);};});
     await page.click(respond);
     await page.waitForSelector('.sg-row[data-id="r2"] '+respond);
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Report r2');
@@ -305,7 +307,7 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     assert.equal(typeof during[0].ifNoneMatch,'string');
     assert.equal(during[0].ifNoneMatch,etag);
     assert.equal(during[0].status,undefined);
-    await page.waitForFunction(()=>rig.signoffs.r3.state==='answered' && storeVersion('signoffs',null)>0);
+    await page.waitForFunction(()=>rig.signoffs.r3.state==='answered' && rig.announced>0);
     const actions=await page.evaluate(from=>rig.log.slice(from).filter(r=>r.path.startsWith('/root/signoffs/'))
       .map(r=>[r.method,r.path,r.status,r.body?.expected_status_revision]),from);
     assert.deepEqual(actions,[['POST','/root/signoffs/r3/respond',200,1],['GET','/root/signoffs/r2',undefined,undefined]]);

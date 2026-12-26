@@ -6,11 +6,40 @@ receipt is marked applied."""
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
 from qorqut_operations.contracts import DomainError, plain, utc_now
 from .text import EXTERNAL_AUTHOR, UNTRACKED_KINDS, append_event, latest, namespace, save_text
+
+# Notes a person writes in the dashboard, which saves the open page about a second after each pause in typing. The file takes
+# every save. The history takes the first save of a stretch of writing, and the text that stretch ended with when the next change
+# is recorded; the saves in between add no version, so a page does not gain one for every pause.
+WRITTEN_KINDS = frozenset({"global_note", "project_note", "journal", "project_owned_note"})
+WRITING_STRETCH = timedelta(minutes=10)
+# One save that takes away more characters than this records the text before it at once, whatever the stretch.
+WRITING_LOSS = 200
+
+
+def registered_text(plan, row, before_hash):
+    """Whether the note's text before this plan is the text the service itself had registered, not one changed outside it."""
+    if row["kind"] not in WRITTEN_KINDS or not before_hash:
+        return False
+    for item in plain(plan.preview).get("changes", ()):
+        resource = item.get("resource", {})
+        if item.get("kind") == "structured" and (resource.get("resource_type"), resource.get("resource_id")) == ("documents", row["id"]):
+            held = next((field["before"] for field in item["fields"] if field["path"] == "content_hash"), None)
+            return bool(held) and held.removeprefix("sha256:") == before_hash.removeprefix("sha256:")
+    return False
+
+
+def continues_writing(plan, newest, before, text):
+    """Whether this save belongs to the stretch of writing the newest version began: the same person's edit, within
+    ``WRITING_STRETCH`` of that version, that loses no passage. ``before`` is the registered text before it, or None."""
+    return (plan.operation_name == "notes_update" and plan.proposer_agent_id is None and newest is not None
+            and before is not None and newest.author_id == plan.principal_id and len(before) - len(text) <= WRITING_LOSS
+            and datetime.now(timezone.utc) - datetime.fromisoformat(newest.created_at) < WRITING_STRETCH)
 
 
 def _plan_previews(plan):
@@ -80,13 +109,20 @@ class DocumentReceiptHistory:
             if row["kind"] in self.byte_capture:
                 version = self.byte_capture[row["kind"]](connection, row, text, receipt["id"])
             else:
-                before = proven_before(previews, document_id, before_hash or deleted.get(document_id))
-                reason = f"{plan.operation_name}; documents revision {row['revision']}; receipt {receipt['id']}"
-                if before is None and latest(connection, namespace(row["project_id"]), document_id) is None and before_hash:
-                    reason += "; earlier content was not recorded, history starts here"
-                version = save_text(connection, namespace(row["project_id"]), document_id, text, plan.principal_id, reason,
-                    before=before, drift_author=EXTERNAL_AUTHOR,
-                    drift_reason="Observed external content accepted by the next edit; author unknown")
+                space, before_hash = namespace(row["project_id"]), before_hash or deleted.get(document_id)
+                before, newest = proven_before(previews, document_id, before_hash), latest(connection, space, document_id)
+                registered = registered_text(plan, row, before_hash)
+                if registered and continues_writing(plan, newest, before, text):
+                    version = newest
+                else:
+                    reason = f"{plan.operation_name}; documents revision {row['revision']}; receipt {receipt['id']}"
+                    if before is None and newest is None and before_hash:
+                        reason += "; earlier content was not recorded, history starts here"
+                    # Text the history has not seen: the end of the newest version's stretch of writing, or a change made outside.
+                    drift = ((newest.author_id, "The text this stretch of writing ended with") if registered and newest is not None
+                             else (EXTERNAL_AUTHOR, "Observed external content accepted by the next edit; author unknown"))
+                    version = save_text(connection, space, document_id, text, plan.principal_id, reason,
+                        before=before, drift_author=drift[0], drift_reason=drift[1])
             event = pending.pop(document_id, None)
             if event is not None:
                 event["data"].update(history_version=version.version, receipt_id=receipt["id"], signoff_id=receipt["signoff_id"])

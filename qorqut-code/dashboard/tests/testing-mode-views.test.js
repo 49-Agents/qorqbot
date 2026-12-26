@@ -95,7 +95,8 @@ test('a Journal route is dropped while Testing mode is off, and the help text na
 
 test('the Learning Applier’s pane offers its Context page and the same Context graph Ordubashy has', () => {
   const source = read('js/agent-workspace.js');
-  const start = source.indexOf('function agentWorkspaceViews'), end = source.indexOf('// Ordubashy opens Focus and Learning Applier Context');
+  const start = source.indexOf('function agentWorkspaceViews'), end = source.indexOf('// The view a new visit opens', start);
+  assert.ok(start >= 0 && end > start);
   const context = vm.createContext({});
   vm.runInContext(source.slice(start, end) + '\nthis.views = agentWorkspaceViews;', context);
   assert.deepEqual([...context.views('global', 'learning-applier')], ['global_context', 'context_graph']);

@@ -12,6 +12,8 @@ const RW_PROJECT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentCol
 const RW_LINK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14 14 10M8 16l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0M16 8l1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>';
 const RW_FILE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H5v18h14V8zM14 3v5h5M8 13h8M8 17h8"/></svg>';
 const RW_TABLE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg>';
+// The page that lists every table (js/tables.js tablesListMount), opened like a record so that Back returns to it.
+const RW_TABLES_REF = {type: 'tables', id: 'all', project_id: null, label: 'Tables', can_thread: false};
 // A record gets a Chat tab only when the private channel already supports that source type,
 // or when the typed contract says this exact inventory target is an existing private source.
 const RW_THREAD_TYPES = new Set(['task', 'signoff', 'project', 'reference', 'table']);
@@ -27,14 +29,8 @@ function rwAutomationProject(record) {
   return record?.source?.type === 'project' && !record.scopeMissing ? {id: record.source.id} : null;
 }
 // The Folder tab of a Project is simply "Project"; other records keep "<Type> dashboard".
-const rwDashboardLabel = record => record?.source?.type === 'project' ? 'Project' : `${rwTypeLabel(record)} dashboard`;
+const rwDashboardLabel = record => ({project: 'Project', tables: 'Tables'})[record?.source?.type] || `${rwTypeLabel(record)} dashboard`;
 function rwEsc(value) { return esc(value == null ? '' : value); }
-function rwNode(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
 // The scoped canonical identity: a bare id is never enough to tell two scopes apart.
 function rwSourceKey(source) {
   if (!source) return '';
@@ -51,6 +47,8 @@ function rwDirty(dashboard) {
 function rwTypeLabel(record) {
   const source = record.source || {};
   if (source.type === 'project') return 'Project';
+  if (source.type === 'tables') return 'Tables';
+  if (source.type === 'table') return 'Table';
   if (source.type === 'signoff') return 'Signoff';
   if (source.type === 'task') {
     const task = {task_type: record.task_type || source.task_type, record_type: record.record_type ?? source.record_type};
@@ -75,7 +73,7 @@ function rwTypeIcon(record) {
   if (special) return special;
   if (source.type === 'task') return T_VIEW_ICON.tasks;
   if (source.type === 'email') return `<span class="task-type-icon task-type-icon-email" role="img" aria-label="Email"></span>`;
-  if (record.resource_type === 'data_tables') return RW_TABLE_ICON;
+  if (['table', 'tables'].includes(source.type) || record.resource_type === 'data_tables') return RW_TABLE_ICON;
   if (record.resource_type === 'documents') return RW_FILE_ICON;
   if (source.type === 'action' || record.resource_type === 'action_logs') return T_VIEW_ICON.activity;
   if (record.resource_type === 'owner_reminders') return T_VIEW_ICON.calendar;
@@ -175,12 +173,12 @@ function rwConfirmDiscard(entry) {
 // host receives the workspace. options:
 //   visible(): whether the workspace is on screen for unread acknowledgment
 //   onClose(): hide the surrounding pane after the record was closed by the owner
-//   onRead(source), onUnread(source), onTitleChange(record)
+//   onRead(source), onUnread(source)
 function recordWorkspaceMount(host, options = {}) {
   if (!host) return null;
   host.classList.add('rw');
   host.replaceChildren();
-  const recordsHost = rwNode('div', 'rw-records');
+  const recordsHost = elt('div', 'rw-records');
   host.append(recordsHost);
   let stack = [], disposed = false, pendingEviction = false;
   // The Chat area that shows record threads: this window's, or the parent's when Focus runs in its frame.
@@ -207,10 +205,10 @@ function recordWorkspaceMount(host, options = {}) {
     for (const recordEl of guarded) for (const child of recordEl.children) {
       inertStates.push([child, child.inert]); child.inert = true;
     }
-    const panel = rwNode('section', 'rw-leave-choice');
+    const panel = elt('section', 'rw-leave-choice');
     panel.setAttribute('role', 'group'); panel.setAttribute('aria-label', 'Unsaved work');
-    panel.append(rwNode('p', '', message));
-    const error = rwNode('p', 'ferr'); error.hidden = true; panel.append(error);
+    panel.append(elt('p', '', message));
+    const error = elt('p', 'ferr'); error.hidden = true; panel.append(error);
     const settle = value => {
       if (item.leaveChoice?.panel !== panel) return;
       item.leaveChoice = null; panel.remove();
@@ -220,7 +218,7 @@ function recordWorkspaceMount(host, options = {}) {
     };
     item.leaveChoice = {promise, panel, settle};
     for (const choice of choices) {
-      const button = rwNode('button', 'quiet', choice.label); button.type = 'button';
+      const button = elt('button', 'btn-line btn-sm', choice.label); button.type = 'button';
       button.onclick = async () => {
         if (panel.dataset.busy) return;
         panel.dataset.busy = 'yes'; panel.querySelectorAll('button').forEach(b => { b.disabled = true; });
@@ -280,7 +278,7 @@ function recordWorkspaceMount(host, options = {}) {
   }
   function entry() { return stack[stack.length - 1] || null; }
   function current() { const item = entry(); return item && item.alive ? item.record : null; }
-  // A Task or a Project has a timeline, and its reader opens on it. Story, Customer and Email records open on their own page.
+  // A Task or a Project has a timeline.
   function timelineItem(record) {
     const source = record?.source || {};
     if (record?.scopeMissing || typeof timelineJournalMount !== 'function') return null;
@@ -289,7 +287,7 @@ function recordWorkspaceMount(host, options = {}) {
     return null;
   }
   function defaultTab(record) {
-    // A Project opens on its Folder tab; a Task on its timeline.
+    // A Project opens on its Folder tab; a Task on its timeline, or on its own page when that is empty (mountTimeline).
     if (record?.source?.type === 'project') return 'dashboard';
     if (timelineItem(record) && !taskTypeIcon(record.task_type || record.source?.task_type)) return 'timeline';
     return options.paired || !record.can_thread ? 'dashboard' : 'chat';
@@ -301,22 +299,18 @@ function recordWorkspaceMount(host, options = {}) {
   function makeEntry(record) {
     const item = {
       record, alive: true, tab: defaultTab(record), dashboardLoaded: false, dashboard: null,
+      // The tab is still the one it opened on by itself: nobody has asked for one.
+      tabUnchosen: true,
       scroll: 0, recordEl: null, dashHost: null, chatHost: null, chat: null,
     };
-    item.recordEl = rwNode('article', 'rw-record');
-    item.recordEl.dataset.rwKey = rwRecordKey(record);
+    item.recordEl = elt('article', 'rw-record');
     item.recordEl.dataset.rwType = record.source.type;
-    // Focus expands a record in its board, so that header leads with the pill Close the owner uses to leave it.
-    const closeButton = options.closeFirst
-      ? `<button type="button" class="quiet rw-close" aria-label="Close record"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span class="rw-close-label">Close</span></button>`
-      : '';
-    const closeIcon = options.closeFirst ? '' : `<button type="button" class="quiet rw-close" aria-label="Close record"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>`;
-    item.recordEl.innerHTML = `<header class="rw-head${options.closeFirst ? ' rw-close-first' : ''}">${closeButton}
-      <button type="button" class="quiet rw-back" aria-label="Back" hidden>← Back</button>
+    item.recordEl.innerHTML = `<header class="rw-head">
+      <button type="button" class="rw-back" aria-label="Back" hidden>← Back</button>
       <span class="rw-context" hidden>CRM /</span><span class="rw-title" role="heading" aria-level="2"></span>
-      <button type="button" class="quiet rw-move" hidden>Move to project…</button>
       <div class="rw-tabs" role="tablist" aria-label="Record views"></div>
-      <button type="button" class="quiet rw-open-thread" aria-pressed="false" hidden>${RW_CHAT_ICON}</button>${closeIcon}
+      <button type="button" class="rw-open-thread" aria-pressed="false" hidden>${RW_CHAT_ICON}</button>
+      <button type="button" class="rw-close" aria-label="Close record"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span class="rw-close-label">Close</span></button>
     </header><div class="rw-body"><div class="rw-pane rw-timeline" role="tabpanel" tabindex="0" hidden><section class="agent-timeline" aria-label="Timeline"></section></div><div class="rw-pane rw-dashboard" role="tabpanel" tabindex="0" hidden></div><div class="rw-pane rw-activity" role="tabpanel" tabindex="0" hidden></div><div class="rw-pane rw-tasks" role="tabpanel" tabindex="0" hidden></div><div class="rw-pane rw-automation" role="tabpanel" tabindex="0" hidden></div><div class="rw-pane rw-chat" role="tabpanel" tabindex="0" hidden><div class="agfocus-conversation rw-conversation"></div></div></div>`;
     item.dashHost = item.recordEl.querySelector('.rw-dashboard');
     item.chatHost = item.recordEl.querySelector('.rw-chat');
@@ -338,8 +332,14 @@ function recordWorkspaceMount(host, options = {}) {
     titlePaint(item);
     item.back = item.recordEl.querySelector('.rw-back');
     item.back.onclick = () => { void back(); };
-    item.moveButton = item.recordEl.querySelector('.rw-move');
-    item.moveButton.onclick = () => { void moveRecord(item); };
+    // The last line of the record's own page, below everything on it.
+    item.moveRow = elt('p', 'rw-move-row');
+    const move = elt('button', 'btn-line btn-sm rw-move', 'Move to project…'); move.type = 'button';
+    move.onclick = () => { void moveRecord(item); };
+    // A record opened from a CRM can leave that CRM here; in a narrow pane its grid has no room for the ✕.
+    item.crmRemove = elt('button', 'btn-line btn-sm'); item.crmRemove.type = 'button'; item.crmRemove.hidden = true;
+    item.crmRemove.onclick = () => { void removeFromCrm(item); };
+    item.moveRow.append(move, item.crmRemove);
     paintMove(item);
     item.openThreadButton = item.recordEl.querySelector('.rw-open-thread');
     paintOpenThread(item);
@@ -352,7 +352,7 @@ function recordWorkspaceMount(host, options = {}) {
         if (button.getAttribute('aria-pressed') === 'true') await options.onPairedSource?.(null, null);
         else await openOwnThread(item);
       }
-      catch (error) { toast(error.message || 'This thread is unavailable.'); }
+      catch (error) { say(error.message || 'This thread is unavailable.', {at: button, error: true}); }
       finally { if (item.alive) button.disabled = false; }
     };
     item.recordEl.querySelector('.rw-close').onclick = () => { void close(); };
@@ -368,16 +368,16 @@ function recordWorkspaceMount(host, options = {}) {
     });
   }
   function timelineTabHtml(item) {
-    return `<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="timeline" id="${item.timelineHost.id}-tab" aria-controls="${item.timelineHost.id}" aria-label="Timeline" title="Timeline">${T_VIEW_ICON.timeline || ''}</button>`;
+    return `<button type="button" class="rw-tab" role="tab" data-rw-tab="timeline" id="${item.timelineHost.id}-tab" aria-controls="${item.timelineHost.id}" aria-label="Timeline" title="Timeline">${T_VIEW_ICON.timeline || ''}</button>`;
   }
   function tabsHtml(record, item) {
     const tabs = [];
     if (timelineItem(record)) tabs.push(timelineTabHtml(item));
-    tabs.push(`<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="dashboard" id="${item.dashHost.id}-tab" aria-controls="${item.dashHost.id}" aria-label="${rwEsc(rwDashboardLabel(record))}" title="${rwEsc(rwDashboardLabel(record))}">${tabTypeIcon(record)}</button>`);
-    if (rwTasksProject(record)) tabs.push(`<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="tasks" id="${item.tasksHost.id}-tab" aria-controls="${item.tasksHost.id}" aria-label="Tasks" title="Tasks">${agentFilesIcon('tasks')}</button>`);
-    if (rwAutomationProject(record)) tabs.push(`<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="automation" id="${item.automationHost.id}-tab" aria-controls="${item.automationHost.id}" aria-label="Automation" title="Automation">${T_VIEW_ICON.routines || ''}</button>`);
-    if (record.can_thread && !options.paired) tabs.push(`<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="chat" id="${item.chatHost.id}-tab" aria-controls="${item.chatHost.id}" aria-label="Chat" title="Chat">${RW_CHAT_ICON}</button>`);
-    if (record.source.type === 'task') tabs.push(`<button type="button" class="quiet rw-tab" role="tab" data-rw-tab="activity" id="${item.activityHost.id}-tab" aria-controls="${item.activityHost.id}" aria-label="Activity" title="Activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.7-6.4L3 8M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></button>`);
+    tabs.push(`<button type="button" class="rw-tab" role="tab" data-rw-tab="dashboard" id="${item.dashHost.id}-tab" aria-controls="${item.dashHost.id}" aria-label="${rwEsc(rwDashboardLabel(record))}" title="${rwEsc(rwDashboardLabel(record))}">${tabTypeIcon(record)}</button>`);
+    if (rwTasksProject(record)) tabs.push(`<button type="button" class="rw-tab" role="tab" data-rw-tab="tasks" id="${item.tasksHost.id}-tab" aria-controls="${item.tasksHost.id}" aria-label="Tasks" title="Tasks">${agentFilesIcon('tasks')}</button>`);
+    if (rwAutomationProject(record)) tabs.push(`<button type="button" class="rw-tab" role="tab" data-rw-tab="automation" id="${item.automationHost.id}-tab" aria-controls="${item.automationHost.id}" aria-label="Automation" title="Automation">${T_VIEW_ICON.routines || ''}</button>`);
+    if (record.can_thread && !options.paired) tabs.push(`<button type="button" class="rw-tab" role="tab" data-rw-tab="chat" id="${item.chatHost.id}-tab" aria-controls="${item.chatHost.id}" aria-label="Chat" title="Chat">${RW_CHAT_ICON}</button>`);
+    if (record.source.type === 'task') tabs.push(`<button type="button" class="rw-tab" role="tab" data-rw-tab="activity" id="${item.activityHost.id}-tab" aria-controls="${item.activityHost.id}" aria-label="Activity" title="Activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.7-6.4L3 8M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></button>`);
     return tabs.join('');
   }
   function paintTabs(item) {
@@ -402,12 +402,40 @@ function recordWorkspaceMount(host, options = {}) {
     tab.innerHTML = tabTypeIcon(item.record);
     paintMove(item);
   }
+  // The page under the row redraws itself; the row goes back below it each time.
+  function keepMoveRow(item) {
+    if (item.record?.source?.type !== 'task') return;
+    const place = () => { if (item.dashboardLoaded && item.dashHost.lastElementChild !== item.moveRow) item.dashHost.append(item.moveRow); };
+    place();
+    if (item.moveWatch) return;
+    item.moveWatch = new MutationObserver(place);
+    item.moveWatch.observe(item.dashHost, {childList: true});
+  }
   // Move to project belongs to a saved ordinary Task, Story or Customer; its scope is the record's own canonical project_id.
   function paintMove(item) {
     const source = item.record?.source;
     const movable = !!source && source.type === 'task' && (item.record.task_type || source.task_type) !== 'email'
       && source.project_id !== undefined && !item.record.scopeMissing && !(source.project_id == null && item.record.project);
-    item.moveButton.hidden = !movable;
+    const crm = item.pairedParent?.entry_id ? item.pairedParent : null;
+    item.moveRow.querySelector('.rw-move').hidden = !movable;
+    item.crmRemove.hidden = !crm;
+    if (crm) item.crmRemove.textContent = `Remove from ${crm.label || 'this CRM'}`;
+    item.moveRow.hidden = !movable && !crm;
+  }
+  async function removeFromCrm(item) {
+    const crm = item.pairedParent, button = item.crmRemove;
+    if (disposed || !item.alive || !crm?.entry_id || button.disabled || !await crmConfirmRemove()) return;
+    button.disabled = true;
+    try {
+      const slug = crm.project_id == null ? null : workspaceProjects().find(project => workspaceProjectId(project) === crm.project_id)?.slug;
+      if (slug === undefined) throw new Error('This CRM’s project is unavailable.');
+      const {table} = await crmCall(slug, 'tables_get', {table_id: crm.id});
+      await crmCall(slug, 'crm_entries_remove', {table_id: crm.id, entry_id: crm.entry_id, expected_revision: table.revision, idempotency_key: newRequestId()});
+      item.pairedParent = {...crm, entry_id: null}; paintMove(item);
+      say(`Removed from ${crm.label || 'the CRM'}.`);
+      if (item.alive && entry() === item) await back();
+    } catch (error) { say(`Not removed. ${uiFailure(error)}`, {at: button, error: true}); }
+    finally { button.disabled = false; }
   }
   async function moveRecord(item) {
     if (disposed || !item.alive || item.moveDialog) return;
@@ -422,7 +450,7 @@ function recordWorkspaceMount(host, options = {}) {
     if (options.entry === 'focus') {
       previousFocus = document.activeElement; dashboardScroll = item.dashHost.scrollTop;
       body = item.recordEl.querySelector('.rw-body');
-      panel = rwNode('section', 'rw-move-panel');
+      panel = elt('section', 'rw-move-panel');
       body.hidden = true; body.inert = true;
       body.after(panel);
     }
@@ -467,10 +495,10 @@ function recordWorkspaceMount(host, options = {}) {
     const where = taskMoveDestination(error);
     if (!where) return;
     item.recordEl.querySelector('.rw-moved')?.remove();
-    const notice = rwNode('p', 'rw-moved ferr');
+    const notice = elt('p', 'rw-moved ferr');
     notice.setAttribute('role', 'alert');
-    notice.append(rwNode('span', '', `This record moved to ${where.destination.name || 'another project'}. `));
-    const open = rwNode('button', 'quiet', 'Open in new project'); open.type = 'button';
+    notice.append(elt('span', '', `This record moved to ${where.destination.name || 'another project'}. `));
+    const open = elt('button', 'btn-line btn-sm', 'Open in new project'); open.type = 'button';
     open.onclick = async () => {
       if (!await beforeLeave(item)) return;
       if (disposed || !item.alive) return;
@@ -593,12 +621,11 @@ function recordWorkspaceMount(host, options = {}) {
     captureScroll(entry());
     const item = makeEntry(record);
     item.pairedParent = parentTable;
-    titlePaint(item);
+    paintMove(item); titlePaint(item);
     stack.push(item);
     recordsHost.append(item.recordEl);
     showEntry(item, {tab});
     paintBack();
-    options.onTitleChange?.(record);
     return true;
   }
   // Prompt only for entries that would actually be removed; cancellation keeps the stack intact.
@@ -628,17 +655,15 @@ function recordWorkspaceMount(host, options = {}) {
     if (item.tab === 'timeline') mountTimeline(item);
     if (item.tab === 'tasks') mountTasks(item);
     if (item.tab === 'automation') mountAutomation(item);
-    options.onTitleChange?.(item.record);
     syncChatVisibility();
   }
   function showEntry(item, {tab = null} = {}) {
     stack.forEach(other => { other.recordEl.hidden = other !== item; });
     paintTabs(item);
     paintBack();
-    if (tab) item.tab = tab;
+    if (tab) { item.tab = tab; item.tabUnchosen = false; }
     else if (item.tab === 'chat' && (!item.record.can_thread || options.paired)) item.tab = defaultTab(item.record);
     selectTab(item, item.tab, {initial: true});
-    options.onTitleChange?.(item.record);
   }
   function paintBack() {
     const item = entry();
@@ -692,8 +717,7 @@ function recordWorkspaceMount(host, options = {}) {
     item.leaveChoice?.settle(false);
     try { item.moveDialog?.close(); } catch (_) { /* a dead dialog cannot keep the stack alive */ }
     item.moveDialog = null;
-    item._scrollSave?.();
-    item._scrollSave = null;
+    item.moveWatch?.disconnect();
     try { item.dashboard?.dispose?.(); } catch (_) { /* a dead dashboard cannot keep the stack alive */ }
     item.dashboard = null;
     try { item.chat?.dispose?.(); } catch (_) { /* idem */ }
@@ -746,7 +770,6 @@ function recordWorkspaceMount(host, options = {}) {
     paintBack();
     paintTabs(item);
     selectTab(item, item.tab, {initial: true, restore: true});
-    options.onTitleChange?.(item.record);
     try { item.dashboard?.onShow?.(); } catch (_) { /* its own error state */ }
     if (item.tab === 'chat') void item.chat?.refresh?.();
     item.tabs.querySelector('[data-rw-tab]')?.focus({preventScroll: true});
@@ -819,6 +842,7 @@ function recordWorkspaceMount(host, options = {}) {
     if (!restore) captureScroll(item);
     const previous = item.tab;
     item.tab = tab;
+    if (!initial) item.tabUnchosen = false;
     item.recordEl.dataset.tab = tab;
     item.dashHost.hidden = tab !== 'dashboard';
     item.chatHost.hidden = tab !== 'chat';
@@ -843,7 +867,6 @@ function recordWorkspaceMount(host, options = {}) {
     if (tab === 'tasks') { mountTasks(item); restoreScroll(item); }
     if (tab === 'automation') { mountAutomation(item); restoreScroll(item); }
     syncChatVisibility();
-    options.onToggleTab?.(tab);
   }
   function showChat(item) {
     item.chat?.expand?.();
@@ -879,7 +902,12 @@ function recordWorkspaceMount(host, options = {}) {
       // A Project's Actions and Signoffs join the journal as dated rows; a row opens like the old Project sections did.
       ...(target.type === 'project' ? {extra: () => rwProjectTimelineRows(target.id), open: row => { const record = row?.item && rwRecordFromProjectItem(row.item, {id: target.id}); if (record) void api.navigate(record); }} : {}),
     });
-    void item.timeline.refresh();
+    // A Task that opened here by itself and has nothing on its timeline shows its own page instead, unless a tab was picked meanwhile.
+    void Promise.resolve(item.timeline.refresh()).then(() => {
+      const empty = item.timelineHost.querySelector('.agent-timeline-empty');
+      if (item.alive && item.tabUnchosen && item.tab === 'timeline' && entry() === item && empty && !empty.hidden) selectTab(item, 'dashboard');
+      item.tabUnchosen = false;
+    });
   }
 
   function mountActivity(item) {
@@ -939,7 +967,7 @@ function recordWorkspaceMount(host, options = {}) {
       if (item.dashboard?.changed) { item.dashboard.changed(message); return; }
       let notice = item.dashHost.querySelector('.rw-changed');
       if (!notice) {
-        notice = rwNode('p', 'rw-changed ferr'); notice.setAttribute('role', 'alert');
+        notice = elt('p', 'rw-changed ferr'); notice.setAttribute('role', 'alert');
         item.dashHost.prepend(notice);
       }
       notice.textContent = message;
@@ -960,7 +988,6 @@ function recordWorkspaceMount(host, options = {}) {
         label: fresh.title || item.record.label};
       titlePaint(item);
       paintTypeTab(item);
-      options.onTitleChange?.(item.record);
     };
     // A successful canonical write/reload may change the Task subtype. Replace only this
     // dashboard in place, preserving the entry, source scope, Chat/draft, selected tab and
@@ -990,7 +1017,6 @@ function recordWorkspaceMount(host, options = {}) {
       item.dashHost.replaceChildren();
       titlePaint(item);
       paintTypeTab(item);
-      options.onTitleChange?.(item.record);
       mountDashboard(item);
       return true;
     };
@@ -1008,13 +1034,13 @@ function recordWorkspaceMount(host, options = {}) {
             if (next.label && next.label !== item.record.label) {
               item.record.label = next.label;
               titlePaint(item);
-              options.onTitleChange?.(item.record);
             }
           },
         });
         if (!alive()) { try { dashboard?.dispose?.(); } catch (_) { /* late */ } return; }
         item.dashboard = dashboard || {};
         item.dashboardLoaded = true;
+        keepMoveRow(item);
         if (item.scroll) host.scrollTop = item.scroll;
       } catch (failure) {
         if (!alive()) return;
@@ -1029,11 +1055,10 @@ function recordWorkspaceMount(host, options = {}) {
           return;
         }
         host.replaceChildren();
-        const message = rwNode('p', 'ferr', uiFailure(failure, {load: true}));
-        message.setAttribute('role', 'alert');
-        const retry = rwNode('button', 'quiet', 'Retry'); retry.type = 'button';
-        retry.onclick = () => { if (!item.alive) return; host.replaceChildren(); item.dashboardLoaded = false; mountDashboard(item); };
-        host.append(message, retry);
+        host.append(stateBlock('failed', uiFailure(failure, {load: true}), {run: () => {
+          if (!item.alive) return;
+          host.replaceChildren(); item.dashboardLoaded = false; mountDashboard(item);
+        }}));
         item.dashboardLoaded = false;
       } finally {
         if (attempt === item.dashboardGeneration) item.dashboardMounting = false;
@@ -1051,14 +1076,14 @@ function recordWorkspaceMount(host, options = {}) {
     const privateSource = {type: source.type, id: source.id, ...(source.project_id != null ? {project_id: source.project_id} : {})};
     const host = item.conversationHost;
     item.chat = conversationMount(host, binding, {
-      inlineComposer: true, related: true, dismissOnOutside: false,
+      inlineComposer: true, related: true,
       // The related-work header may name the record already open here; it is a presentation field, not a read.
       sourceTitle: record.label,
       // Focus is a Global projection; the canonical source names the owning Project.
       privateGlobal: true, privateSource,
       isVisible: () => item.alive && item.tab === 'chat' && !item.chatHost.hidden && !document.hidden
         && options.visible?.() !== false && item.recordEl.isConnected && !item.recordEl.hidden,
-      openReference: ref => { void rwOpenChatReference(item, ref); },
+      openReference: ref => rwOpenChatReference(item, ref),
       onRead: () => options.onRead?.(source),
       onUnread: () => options.onUnread?.(source),
       onSent: () => options.onSent?.(source),
@@ -1131,7 +1156,7 @@ function recordWorkspaceMount(host, options = {}) {
         if (dto) canThread = !!(dto.conversation && (dto.conversation.type || dto.conversation.id));
       } catch (failure) {
         if (!item.alive) return;
-        if (accessLost(failure) || sourceGone(failure)) return;
+        if (accessLost(failure) || sourceGone(failure)) return false;
       }
     }
     const source = ref.type === 'reference' && dto
@@ -1140,7 +1165,8 @@ function recordWorkspaceMount(host, options = {}) {
     const target = dto && ref.type === 'reference'
       ? rwRecordFromItem({...dto, source: dto.resolved_source || dto.source || source, conversation: dto.conversation}, {can_thread: canThread})
       : rwRecordFromItem({source}, {can_thread: canThread ?? (ref.type === 'task' || ref.type === 'signoff' || ref.type === 'project')});
-    if (target) void navigate(target);
+    if (!target) return false;
+    void navigate(target);
   }
 }
 // ---------------------------------------------------------------- dashboards
@@ -1162,6 +1188,7 @@ async function rwDashboardMount(host, record, ctx) {
   const path = !record.project ? '/root' : `/project/${encodeURIComponent(record.project)}`;
   const call = async (operation, args = {}, options = {}) => coreData(await post(`${path}/operations/${operation}`, {...args, ...options}));
   if (source.type === 'project') return rwProjectDashboard(host, record, ctx, call);
+  if (source.type === 'tables') return tablesListMount(host, {navigate: target => ctx.navigate(target)});
   if (source.type === 'signoff') return rwSignoffDashboard(host, record, ctx);
   if (source.type === 'action' && !record.project_id) return rwActionDashboard(host, record, ctx, call);
   if ((source.type === 'table' || record.resource_type === 'data_tables') && !record.project_id) return rwTableDashboard(host, record, ctx, call);
@@ -1179,9 +1206,9 @@ async function rwDashboardMount(host, record, ctx) {
 // messages) sits below its editor. It loads only when opened; the editor, its drafts and the private Chat tab are untouched.
 function rwWithActivity(host, record, ctx, controller) {
   if (!controller || typeof crmActivityMount !== 'function') return controller;
-  const section = rwNode('details', 'rw-activity-section');
-  section.append(rwNode('summary', '', 'Related history'));
-  const body = rwNode('div', 'rw-activity-body');
+  const section = elt('details', 'rw-activity-section');
+  section.append(elt('summary', '', 'Related history'));
+  const body = elt('div', 'rw-activity-body');
   section.append(body);
   let activity = null;
   section.addEventListener('toggle', () => {
@@ -1211,7 +1238,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
   // A related item may arrive with only its identifier; the authoritative Task title fills the header.
   if (task.title && (!record.label || record.label === 'Record' || record.label === record.source.id)) ctx.title?.({label: task.title});
   const type = task.task_type || 'task';
-  let outcomes = null;
+  let outcomes = null, page = null;
   // The incoming descriptor is presentation only; this authorized read supplies the subtype
   // used by both the body and the type tab before the dashboard finishes mounting.
   ctx.normalizeTaskType?.(task);
@@ -1237,6 +1264,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
         return false;
       }
       outcomes?.sync(fresh.task);
+      page?.refresh?.(fresh.task);
       return true;
     } catch (failure) {
       if (!ctx.alive()) return false;
@@ -1286,7 +1314,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
     task_type: target.task_type}}, {project: null}));
   const relatedMount = (relatedHost, fresh) => rwTaskRelatedMount(relatedHost, record, fresh, ctx);
   if (record.source.project_id == null && typeof globalTasksMount === 'function') {
-    const token = globalTasksMount(host, {initialTaskId: task.id, onBack: () => {}, embedded: true, onNavigate: navigate,
+    const token = globalTasksMount(host, {initialTaskId: task.id, embedded: true, onNavigate: navigate,
       renderRelated: relatedMount,
       onCanonical: async (fresh, {reload = false, changes = null} = {}) => {
         const nextType = fresh.task_type || 'task';
@@ -1300,13 +1328,13 @@ async function rwTaskDashboard(host, record, ctx, call) {
         token.changed?.('This task changed type elsewhere. Reload to read the latest version.');
         return true;
       }});
+    page = token;
     return {dirty: () => !!token?.dirty?.(), hasUnsaved: () => !!token?.dirty?.(), onShow: revalidateTask,
       beforeLeave: () => token?.beforeLeave?.() ?? true,
       changed(message) { token?.changed?.(message); },
       dispose() { token?.dispose?.(); host.replaceChildren(); }};
   }
-  // tDetail repaints itself after a successful write. Keep one stable adapter and point it at
-  // the newest controller, so Close/dirty checks never consult a torn-down type editor.
+  // The page updates itself in place after a save, so one controller lives as long as the page does.
   let live = null;
   const adapter = {
     get el() { return live?.el || null; },
@@ -1332,9 +1360,7 @@ async function rwTaskDashboard(host, record, ctx, call) {
     adapter.changed('This task changed type elsewhere. Reload to read the latest version.');
     return true;
   };
-  const mounted = tDetail(task, {host, onClose: () => {}, embedded: true, navigate, relatedMount,
-    onMount: next => { live = next; }, onCanonical});
-  live = mounted;
+  page = live = tDetail(task, {host, navigate, relatedMount, onMount: next => { page = live = next; }, onCanonical});
   return adapter;
 }
 
@@ -1358,8 +1384,8 @@ function rwTaskRelatedMount(host, record, task, ctx) {
         const key = `${other.type}:${other.project_id ?? 'global'}:${other.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const row = rwNode('div', 'rw-related-row');
-        const open = rwNode('button', 'quiet rw-related-open');
+        const row = elt('div', 'rw-related-row');
+        const open = elt('button', 'rw-related-open');
         open.type = 'button';
         open.innerHTML = `${rwTypeIcon({source: {type: other.type}, resource_type: other.resource_type, task_type: other.task_type})}<span>${esc(rwTypeLabel({source: {type: other.type}, resource_type: other.resource_type, task_type: other.task_type}))}</span> ${esc(other.label || other.title || other.id)}`;
         open.onclick = () => {
@@ -1375,11 +1401,7 @@ function rwTaskRelatedMount(host, record, task, ctx) {
       if (!host.children.length) host.innerHTML = '<p class="muted">No related records.</p>';
     } catch (error) {
       if (own !== generation || !host.isConnected) return;
-      host.replaceChildren();
-      host.append(rwNode('span', 'muted', uiFailure(error, {load: true}) + ' '));
-      const retry = rwNode('button', 'quiet', 'Retry related records'); retry.type = 'button';
-      retry.onclick = () => { void load(); };
-      host.append(retry);
+      host.replaceChildren(stateBlock('failed', uiFailure(error, {load: true}), {run: () => { void load(); }}));
     }
   }
   void load();
@@ -1393,7 +1415,7 @@ function rwSignoffDashboard(host, record, ctx) {
   const view = sgCreateView({
     active: () => ctx.alive() && host.isConnected,
     body: () => host,
-    focusLayout: true, execution: true, waitingOnly: false,
+    focusLayout: true,
     workspace: () => slug || 'scope:global',
     global: record.source.project_id == null,
     category: record.category,
@@ -1448,20 +1470,20 @@ function rwFormatTime(value) {
   catch (_) { return String(value); }
 }
 // The shared reminder detail (js/reminders.js): the same view and controls as the owner strip, read with schedules_get; the
-// only controls are Snooze and Dismiss (no edit, no cancel: the owner asks Ordubashy). A result without an id/revision stays
+// only controls are Later and Done (no edit, no cancel: the owner asks Ordubashy). A result without an id/revision stays
 // read-only there; without that module this falls back to the plain text/time/state view.
 function rwReminderReader(host, record, item, reminder) {
-  const box = rwNode('section', 'rw-reader rw-reminder');
-  box.append(rwNode('h3', '', 'Reminder'));
+  const box = elt('section', 'rw-reader rw-reminder');
+  box.append(elt('h3', '', 'Reminder'));
   host.append(box);
   if (typeof remindersDetailMount === 'function') {
     const view = remindersDetailMount(box, {text: item.label || record.label, ...reminder}, {project: record.project || null});
     return {dirty: () => false, hasUnsaved: () => false, onShow: () => view.refresh(), dispose() { view.dispose(); host.replaceChildren(); }};
   }
-  box.append(rwNode('p', 'rw-reminder-text', reminder.text || item.label || record.label || 'Reminder'));
+  box.append(elt('p', 'rw-reminder-text', reminder.text || item.label || record.label || 'Reminder'));
   const fields = [['Scheduled for', rwFormatTime(reminder.at)], ['State', reminder.state || '—']];
   if (reminder.revision != null) fields.push(['Revision', String(reminder.revision)]);
-  box.append(rwNode('p', 'muted rw-reminder-meta', fields.map(([label, value]) => `${label}: ${value}`).join(' · ')));
+  box.append(elt('p', 'muted rw-reminder-meta', fields.map(([label, value]) => `${label}: ${value}`).join(' · ')));
   return {dirty: () => false, hasUnsaved: () => false, dispose() { host.replaceChildren(); }};
 }
 // A routine is the Project automation item; its runs are read from the existing scoped routine history,
@@ -1471,10 +1493,10 @@ function rwRoutineReader(host, record, ctx, routine) {
   const routineId = routine.id || record.source.id;
   const base = record.project ? `/project/${encodeURIComponent(record.project)}` : '/root';
   const scopeArgs = record.project ? {} : {scope: 'global'};
-  const shell = rwNode('section', 'rw-reader rw-routine');
+  const shell = elt('section', 'rw-reader rw-routine');
   shell.innerHTML = `<h3></h3><dl class="rw-routine-meta"></dl><div class="rw-routine-history"><h4>Run history</h4>
     <div class="rw-run-list"></div><p class="muted rw-run-empty">Loading runs…</p>
-    <div class="rw-run-actions"><button type="button" class="quiet" data-routine-more hidden>More runs</button><button type="button" class="quiet" data-routine-retry hidden>Retry</button></div>
+    <div class="rw-run-actions"><button type="button" class="btn-line btn-sm" data-routine-more hidden>More runs</button><button type="button" class="btn-line btn-sm" data-routine-retry hidden>Try again</button></div>
     <p class="ferr" role="alert" data-routine-error hidden></p></div>`;
   host.append(shell);
   shell.querySelector('h3').textContent = routine.name || record.label || 'Routine';
@@ -1487,7 +1509,7 @@ function rwRoutineReader(host, record, ctx, routine) {
   if (routine.unavailable_reason) lines.push(['Scheduling', routine.unavailable_reason]);
   if (routine.why) lines.push(['About', routine.why]);
   for (const [label, value] of lines) {
-    const dt = rwNode('dt', '', label); const dd = rwNode('dd', '', String(value));
+    const dt = elt('dt', '', label); const dd = elt('dd', '', String(value));
     meta.append(dt, dd);
   }
   meta.hidden = !lines.length;
@@ -1496,15 +1518,15 @@ function rwRoutineReader(host, record, ctx, routine) {
   const empty = shell.querySelector('.rw-run-empty'), error = shell.querySelector('[data-routine-error]');
   const stateLabel = state => ({queued: 'Queued', running: 'Running', succeeded: 'Succeeded', failed: 'Failed', cancelled: 'Cancelled'}[state] || state || 'Unknown');
   function runRow(run) {
-    const row = rwNode('div', 'rw-run-row');
-    const state = rwNode('span', 'rw-run-state ' + (run.state === 'failed' ? 'bad' : ''), stateLabel(run.state));
-    const time = rwNode('time', 'rw-run-time', rwFormatTime(run.started_at || run.created_at || run.start));
+    const row = elt('div', 'rw-run-row');
+    const state = elt('span', 'rw-run-state ' + (run.state === 'failed' ? 'bad' : ''), stateLabel(run.state));
+    const time = elt('time', 'rw-run-time', rwFormatTime(run.started_at || run.created_at || run.start));
     if (run.started_at || run.created_at || run.start) time.dateTime = run.started_at || run.created_at || run.start;
     row.append(state, time);
-    if (run.trigger) row.append(rwNode('span', 'rw-run-trigger', run.trigger));
+    if (run.trigger) row.append(elt('span', 'rw-run-trigger', run.trigger));
     const jobId = run.job_id || run.result_json?.job_id;
     if (jobId) {
-      const button = rwNode('button', 'quiet rw-run-job', 'View job');
+      const button = elt('button', 'btn-sm rw-run-job', 'View job');
       button.type = 'button';
       button.setAttribute('aria-label', 'View job ' + jobId);
       button.onclick = () => void ctx.navigate(rwRecordFromItem({source: {type: 'job', id: jobId, project_id: routine.project_id ?? record.source.project_id ?? null,
@@ -1557,16 +1579,16 @@ async function rwJobDashboard(host, record, ctx) {
   if (!ctx.alive()) return null;
   const job = data.job;
   if (!job) throw new Error('This job is no longer available.');
-  const box = rwNode('section', 'rw-reader rw-job');
-  box.append(rwNode('h3', '', 'Job'));
+  const box = elt('section', 'rw-reader rw-job');
+  box.append(elt('h3', '', 'Job'));
   const lines = [['Kind', job.kind], ['State', job.state], ['Updated', job.updated_at && rwFormatTime(job.updated_at)], ['Attempts', job.attempts]]
     .filter(([, value]) => value != null && value !== '');
-  const meta = rwNode('dl', 'rw-routine-meta');
-  for (const [label, value] of lines) meta.append(rwNode('dt', '', label), rwNode('dd', '', String(value)));
+  const meta = elt('dl', 'rw-routine-meta');
+  for (const [label, value] of lines) meta.append(elt('dt', '', label), elt('dd', '', String(value)));
   box.append(meta);
   const code = job.error_json?.code;
-  if (code) box.append(rwNode('p', 'ferr', 'Error: ' + code));
-  if (data.details_available === false) box.append(rwNode('p', 'muted', 'Full output is only available to the initiating agent and the owner.'));
+  if (code) box.append(elt('p', 'ferr', 'Error: ' + code));
+  if (data.details_available === false) box.append(elt('p', 'muted', 'Full output is only available to the initiating agent and the owner.'));
   host.append(box);
   return {dirty: () => false, hasUnsaved: () => false, dispose() { host.replaceChildren(); }};
 }
@@ -1613,6 +1635,13 @@ async function rwReferenceDashboard(host, record, ctx, call) {
     if (target?.url) record.url = target.url;
     else if (focused.item?.reference?.title) record.summary = 'This Reference has no openable target.';
   }
+  // A routine opened outside a Project's inventory (a row of the Work tab) is read in its own scope as the schedule it is.
+  if (record.source.type === 'routine' && !record.project_id) {
+    const {schedule} = await call('schedules_get', {schedule_id: record.source.id, ...(record.project ? {} : {scope: 'global'})});
+    if (!ctx.alive()) return null;
+    if (!schedule?.routine) throw new Error('This routine is no longer available.');
+    return rwRoutineReader(host, record, ctx, {...schedule.routine, next: schedule.routine.next_at});
+  }
   // Ordinary (non-Project) documents, Context entities and people use the same authorized readers,
   // mounted in this pane instead of a modal. Project inventory records were authorized above.
   if (!record.project_id && ['document', 'documents', 'material', 'topic', 'person', 'entity', 'context_entities'].includes(record.source.type)
@@ -1635,9 +1664,9 @@ async function rwReferenceDashboard(host, record, ctx, call) {
     // preserved; only the paged projection wrapper and heading live here.
     const sourceRef = {id: record.source.id, type: record.source.type, label: record.label,
       resource_type: record.resource_type};
-    const wrapper = rwNode('section', 'rw-reader rw-document');
-    wrapper.append(rwNode('h3', '', doc.title || item.label || record.label || 'Document'));
-    const mount = rwNode('div', 'rw-document-mount');
+    const wrapper = elt('section', 'rw-reader rw-document');
+    wrapper.append(elt('h3', '', doc.title || item.label || record.label || 'Document'));
+    const mount = elt('div', 'rw-document-mount');
     wrapper.append(mount);
     host.append(wrapper);
     const initial = content.document ? {document: doc, complete: content.complete, next_cursor: content.next_cursor}
@@ -1652,8 +1681,8 @@ async function rwReferenceDashboard(host, record, ctx, call) {
       dispose() { reader?.dispose?.(); wrapper.remove(); host.replaceChildren(); }};
   }
   if (content.table) {
-    const box = rwNode('section', 'rw-reader rw-table-reader');
-    box.append(rwNode('h3', '', content.table.title || item.label || record.label || 'Table'));
+    const box = elt('section', 'rw-reader rw-table-reader');
+    box.append(elt('h3', '', content.table.title || item.label || record.label || 'Table'));
     host.append(box);
     const controller = await rwTableBody(box, record, ctx, call);
     return {...rwForwardEdits(controller), onShow: async () => { if (!await revalidate()) return; await controller?.onShow?.(); },
@@ -1661,20 +1690,20 @@ async function rwReferenceDashboard(host, record, ctx, call) {
   }
   if (content.asset || content.entity || content.person) {
     const nested = content.asset || content.entity || content.person;
-    const box = rwNode('section', 'rw-reader');
-    box.append(rwNode('h3', '', nested.label || nested.title || item.label || 'Context'));
+    const box = elt('section', 'rw-reader');
+    box.append(elt('h3', '', nested.label || nested.title || item.label || 'Context'));
     const body = nested.body || nested.summary || nested.about || nested.text;
-    if (body) box.append(rwNode('div', 'work-source', String(body)));
+    if (body) box.append(elt('div', 'work-source', String(body)));
     const lines = [];
     for (const [label, key] of [['Kind', 'kind'], ['Role', 'role'], ['Organisation', 'org'], ['Email', 'email'], ['Phone', 'phone'], ['Revision', 'revision']]) {
       const value = nested[key];
       if (value != null && value !== '') lines.push(`${label}: ${value}`);
     }
-    if (lines.length) box.append(rwNode('p', 'muted', lines.join(' · ')));
+    if (lines.length) box.append(elt('p', 'muted', lines.join(' · ')));
     if (/^https?:\/\//.test(nested.url || '')) {
-      const link = rwNode('a', '', 'Open link'); link.href = nested.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; box.append(link);
+      const link = elt('a', '', 'Open link'); link.href = nested.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; box.append(link);
     }
-    if (!body && !lines.length) box.append(rwNode('p', 'muted', 'No further detail is recorded.'));
+    if (!body && !lines.length) box.append(elt('p', 'muted', 'No further detail is recorded.'));
     host.append(box);
     return {dirty: () => false, onShow: revalidate, dispose() { host.replaceChildren(); }};
   }
@@ -1692,8 +1721,8 @@ async function rwReferenceDashboard(host, record, ctx, call) {
     return {dirty: () => false, hasUnsaved: () => false, dispose() { host.replaceChildren(); }};
   }
   if ((record.resource_type || item.resource_type) === 'data_tables') {
-    const box = rwNode('section', 'rw-reader rw-table-reader');
-    box.append(rwNode('h3', '', item.label || record.label || 'Table'));
+    const box = elt('section', 'rw-reader rw-table-reader');
+    box.append(elt('h3', '', item.label || record.label || 'Table'));
     host.append(box);
     const controller = await rwTableBody(box, record, ctx, call);
     return {...rwForwardEdits(controller), onShow: async () => { if (await revalidate?.()) await controller?.onShow?.(); },
@@ -1702,22 +1731,22 @@ async function rwReferenceDashboard(host, record, ctx, call) {
   if (authorized) {
     if (content.reminder) { const reader = rwReminderReader(host, record, item, content.reminder); if (revalidate) reader.onShow = revalidate; return reader; }
     if (content.routine) { const reader = rwRoutineReader(host, record, ctx, content.routine); if (revalidate) reader.onShow = revalidate; return reader; }
-    const box = rwNode('section', 'rw-reader');
-    box.append(rwNode('h3', '', item.label || record.label || 'Record'));
+    const box = elt('section', 'rw-reader');
+    box.append(elt('h3', '', item.label || record.label || 'Record'));
     const summary = content.summary || content.overview || content.body || item.summary || '';
-    if (summary) box.append(rwNode('div', 'work-source', String(summary)));
+    if (summary) box.append(elt('div', 'work-source', String(summary)));
     const lines = [];
     for (const [label, key] of [['Scope', 'project_name'], ['State', 'state'], ['Type', 'task_type'], ['Kind', 'kind'], ['Revision', 'revision']]) {
       const value = content[key] ?? item[key];
       if (value != null && value !== '') lines.push(`${label}: ${value}`);
     }
-    if (lines.length) box.append(rwNode('p', 'muted', lines.join(' · ')));
-    if (!summary && !lines.length) box.append(rwNode('p', 'muted', 'No preview available.'));
+    if (lines.length) box.append(elt('p', 'muted', lines.join(' · ')));
+    if (!summary && !lines.length) box.append(elt('p', 'muted', 'No preview available.'));
     host.append(box);
     return {dirty: () => false, hasUnsaved: () => false, onShow: revalidate, dispose() { host.replaceChildren(); }};
   }
-  const box = rwNode('section', 'rw-reader');
-  box.append(rwNode('p', 'work-source', record.summary || 'No preview available.'));
+  const box = elt('section', 'rw-reader');
+  box.append(elt('p', 'work-source', record.summary || 'No preview available.'));
   host.append(box);
   return {dirty: () => false, hasUnsaved: () => false, dispose() { host.replaceChildren(); }};
 }
@@ -1736,17 +1765,16 @@ function rwForwardEdits(controller) {
     ...(typeof controller?.discard === 'function' ? {discard: () => controller.discard()} : {})};
 }
 
-// The existing Tables workspace writes to the global drawer. A record dashboard keeps the
-// canonical table read in this pane instead: same operations and columns, no exit button.
+// A table in the pane: a CRM is its own grid (js/tables-crm.js); any other table is read here, with search, sort and Export CSV.
 async function rwTableBody(host, record, ctx, call) {
   const id = record.source.id;
   const tableData = await call('tables_get', {table_id: id, ...(record.project ? {} : {scope: 'global'})});
   if (!ctx.alive()) return null;
-  const table = tableData.table;
+  let table = tableData.table;
   if (!table) throw new Error('This table is no longer available.');
   if(table.title)ctx.title?.({label:table.title});
-  const title = rwNode('h4', '', table.title || record.label || 'Table');
-  const description = table.description ? rwNode('p', 'muted', table.description) : null;
+  const title = elt('h4', '', table.title || record.label || 'Table');
+  const description = table.description ? elt('p', 'muted', table.description) : null;
   const project = record.project || null;
   const tableProjectId=Object.hasOwn(table,'project_id') ? table.project_id
     : (project ? (state.projects || []).find(candidate=>candidate.slug===project)?.id : null);
@@ -1761,7 +1789,7 @@ async function rwTableBody(host, record, ctx, call) {
   };
   const parentCrm={type:'table',id:table.id,project_id:tableProjectId,label:table.title || record.label || 'CRM'};
   // The Table team thread is the shared discussion; the private Chat tab stays its own conversation.
-  const teamHost = rwNode('section', 'rw-table-team');
+  const teamHost = elt('section', 'rw-table-team');
   const teamNavigate = ref => {
     const scope=canonicalScope(ref);
     if(scope.invalid)return null;
@@ -1771,7 +1799,7 @@ async function rwTableBody(host, record, ctx, call) {
   const crmReady = typeof crmThreadMount === 'function' && typeof crmTableMount === 'function';
   if (crmReady && crmIsCrm(table)) {
     ctx.markCrmTable?.({...parentCrm});
-    const crmHost = rwNode('div', 'crm-host');
+    const crmHost = elt('div', 'crm-host');
     host.append(crmHost);
     const mount = crmTableMount(crmHost, {project, table, draftKey: JSON.stringify(['rw', project, table.id]), drafts: rwCrmDrafts,
       onOpenRecord: entry => {
@@ -1781,90 +1809,133 @@ async function rwTableBody(host, record, ctx, call) {
         if(scope.invalid)return;
         const target=rwRecordFromItem({source:{type:'task',id:ref.id,project_id:scope.projectId,project_slug:scope.projectSlug,
           label:entry.record?.title,task_type:entry.record?.task_type,state:entry.record?.status}}, {can_thread:true});
-        if(target)void ctx.navigate(target,{parentTable:crmIsCrm(table)?parentCrm:null});
+        if(target)void ctx.navigate(target,{parentTable:{...parentCrm,entry_id:entry.id}});
       },
       isActive: () => ctx.alive() && host.isConnected, onUnavailable: () => { void ctx.unavailable?.(); }});
     return {dirty: () => mount.dirty(), hasUnsaved: () => mount.dirty(), save: () => mount.save(), discard: () => mount.discard(), onShow: () => mount.refresh(),
       dispose() { mount.dispose(); host.replaceChildren(); }};
   }
-  const status = rwNode('p', 'muted', 'Loading rows…');
-  const wrap = rwNode('div', 'rw-table-wrap');
-  const grid = rwNode('table', 'rw-table');
-  const more = rwNode('button', 'quiet', 'More rows'); more.type = 'button'; more.hidden = true;
-  const retry = rwNode('button', 'quiet', 'Retry'); retry.type = 'button'; retry.hidden = true;
+  // Search and sort are the server's, over every row; the grid shows the pages read so far.
+  const view = {query: '', order: '', descending: false};
+  const filter = () => ({...(view.query ? {query: view.query} : {}), ...(view.order ? {order_by: view.order, descending: view.descending} : {})});
+  const tools = elt('div', 'rw-table-tools');
+  tools.innerHTML = searchField({placeholder: 'Search rows'});
+  const search = tools.querySelector('input');
+  const count = elt('span', 'rw-table-count'); count.setAttribute('role', 'status');
+  const csv = elt('button', 'btn-line btn-sm', 'Export CSV'); csv.type = 'button';
+  tools.append(count, csv);
+  const wrap = elt('div', 'rw-table-wrap'); wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', table.title || 'Table');
+  const grid = elt('table', 'rw-table'), head = elt('thead'), body = elt('tbody');
+  grid.append(head, body); wrap.append(grid);
+  const place = elt('div', 'rw-table-state');
+  const more = elt('button', 'btn-line btn-sm', 'Load more'); more.type = 'button'; more.hidden = true;
   // The Project reader already prints the table title as its h3; do not repeat it.
   const alreadyTitled = [...host.children].some(child => child.tagName === 'H3');
-  host.append(...(alreadyTitled ? [] : [title]), ...(description ? [description] : []), status, wrap, more, retry, teamHost);
+  host.append(...(alreadyTitled ? [] : [title]), ...(description ? [description] : []), tools, wrap, place, more, teamHost);
   const team = crmReady ? crmThreadMount(teamHost, {project, table, navigate: teamNavigate}) : {dispose() {}};
-  wrap.append(grid);
-  let cursor = null, rows = [], generation = 0, disposed = false, loading = false;
+  let cursor = null, rows = [], generation = 0, disposed = false, loading = false, timer = null;
   const value = raw => raw == null ? '' : typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
-  const paint = () => {
-    grid.replaceChildren();
-    const head = rwNode('thead'), hr = rwNode('tr');
-    for (const column of table.columns || []) { const th = rwNode('th', '', column.name || column.id); hr.append(th); }
-    head.append(hr); grid.append(head);
-    const body = rwNode('tbody');
-    for (const row of rows) {
-      const tr = rwNode('tr');
-      for (const column of table.columns || []) {
-        const td = rwNode('td', '', value(row.cells && Object.hasOwn(row.cells, column.id) ? row.cells[column.id] : null));
-        tr.append(td);
+  const paintHead = () => {
+    const focused = head.contains(document.activeElement) ? document.activeElement.dataset.sort : null;
+    const line = elt('tr');
+    for (const column of table.columns || []) {
+      const on = view.order === column.id, th = elt('th', column.type === 'number' ? 'rw-number' : ''); th.scope = 'col';
+      if (on) th.setAttribute('aria-sort', view.descending ? 'descending' : 'ascending');
+      // The server cannot order free-form values.
+      if (column.type === 'json') th.textContent = column.name || column.id;
+      else {
+        const sort = elt('button', 'rw-table-sort', column.name || column.id); sort.type = 'button'; sort.dataset.sort = column.id;
+        sort.title = `Sort by ${column.name || column.id}`;
+        const arrow = elt('span', '', on ? (view.descending ? '↓' : '↑') : ''); arrow.setAttribute('aria-hidden', 'true');
+        sort.append(arrow);
+        sort.onclick = () => { view.descending = on && !view.descending; view.order = column.id; paintHead(); void loadRows(); };
+        th.append(sort);
       }
-      body.append(tr);
+      line.append(th);
     }
-    grid.append(body);
-    status.textContent = rows.length ? `${rows.length}${cursor ? '+' : ''} rows` : 'No rows';
+    head.replaceChildren(line);
+    if (focused) [...head.querySelectorAll('[data-sort]')].find(button => button.dataset.sort === focused)?.focus({preventScroll: true});
   };
-  let retryIsAppend = false;
+  const rowOf = row => {
+    const tr = elt('tr');
+    for (const column of table.columns || [])
+      tr.append(elt('td', column.type === 'number' ? 'rw-number' : '', value(row.cells && Object.hasOwn(row.cells, column.id) ? row.cells[column.id] : null)));
+    return tr;
+  };
+  const paintCount = () => {
+    const shown = `${rows.length} ${rows.length === 1 ? 'row' : 'rows'}`;
+    count.textContent = !cursor ? shown : view.query ? `${shown} shown, more match`
+      : Number.isFinite(table.row_count) && table.row_count > rows.length ? `${rows.length} of ${table.row_count} rows` : `${shown} shown, more available`;
+    more.hidden = !cursor;
+    wrap.hidden = !rows.length;
+  };
+  const readTable = async () => { const fresh = (await call('tables_get', {table_id: id, ...(record.project ? {} : {scope: 'global'})})).table; if (fresh) table = fresh; };
+  // One page. A table that changed since its columns were read is read again first, from the top.
+  const readPage = async after => {
+    const args = {table_id: id, limit: 50, ...filter(), ...(record.project ? {} : {scope: 'global'})};
+    let data = null;
+    try { data = await call('tables_rows_list', {...args, ...(after ? {cursor: after} : {})}); }
+    catch (failure) {
+      // A page mark is good for one version of the table only.
+      const revision = table.revision;
+      if (!after || failure.code !== 'validation_error') throw failure;
+      await readTable();
+      if (table.revision === revision) throw failure;
+    }
+    for (let again = 0; !data || (data.table_revision != null && table.revision != null && data.table_revision !== table.revision); again++) {
+      if (again === 3) throw new Error('This table is being changed right now.');
+      await readTable();
+      data = {...await call('tables_rows_list', args), fromTop: true};
+    }
+    return data;
+  };
+  // A newer search or sort takes over from one still being read; another page waits for the one before it.
   const loadRows = async (append = false) => {
-    if (loading || disposed || !ctx.alive()) return;
+    if (disposed || !ctx.alive() || (append && loading)) return;
+    clearTimeout(timer);
     loading = true;
-    const own = ++generation;
-    retryIsAppend = append;
-    retry.hidden = true;
+    const own = ++generation, current = () => !disposed && own === generation && ctx.alive();
     more.disabled = true;
-    if (!append) status.textContent = 'Loading rows…';
-    const previousRows = rows.slice(), previousCursor = cursor;
+    if (!rows.length) place.replaceChildren(stateBlock('loading', 'Loading rows…'));
     try {
-      const data = await call('tables_rows_list', {table_id: id, limit: 50,
-        ...(append && cursor ? {cursor} : {}), ...(record.project ? {} : {scope: 'global'})});
-      if (disposed || own !== generation || !ctx.alive()) return;
-      if (data.table_revision != null && table.revision != null && data.table_revision !== table.revision)
-        throw new Error('This table changed while loading. Open it again to read the current version.');
-      rows = append ? [...previousRows, ...(data.items || [])] : (data.items || []);
+      const data = await readPage(append ? cursor : null);
+      if (!current()) return;
+      const items = data.items || [], add = append && !data.fromTop;
+      rows = add ? [...rows, ...items] : items;
       cursor = data.next_cursor || null;
-      paint();
-      more.hidden = !cursor;
+      if (!add) { paintHead(); body.replaceChildren(); wrap.scrollTop = 0; }
+      body.append(...items.map(rowOf));
+      place.replaceChildren(...(rows.length ? [] : [stateBlock('empty', view.query ? `No row has “${view.query}”.` : 'This table has no rows yet.')]));
+      paintCount();
     } catch (failure) {
-      if (disposed || own !== generation || !ctx.alive()) return;
+      if (!current()) return;
       if (accessLost(failure) || sourceGone(failure)) { await ctx.unavailable?.(); return; }
-      // An append failure retains already-authorized rows and the same cursor. A failed
-      // first/refresh read likewise keeps any prior authorized rows and exposes Retry.
-      rows = previousRows; cursor = previousCursor;
-      status.textContent = uiFailure(failure, {load: true});
-      more.hidden = true;
-      retry.hidden = false;
+      // The rows already read stay on screen.
+      place.replaceChildren(stateBlock('failed', uiFailure(failure, {load: true}), {run: () => { void loadRows(append); }}));
     } finally {
-      if (disposed || own !== generation) return;
-      loading = false;
-      more.disabled = false;
+      if (own === generation) { loading = false; more.disabled = false; }
     }
   };
-  more.onclick = () => { if (!loading) void loadRows(true); };
-  retry.onclick = () => { if (!loading) void loadRows(retryIsAppend); };
-  await loadRows(false);
-  const controller = {dirty: () => false, hasUnsaved: () => false,
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { const query = search.value.trim(); if (query !== view.query) { view.query = query; void loadRows(); } }, 300);
+  };
+  more.onclick = () => { void loadRows(true); };
+  csv.onclick = () => { void dataExportCsv(project, table, csv, filter()); };
+  paintHead();
+  await loadRows();
+  return {dirty: () => false, hasUnsaved: () => false,
+    // Shown again: the rows stay as they are, with the search and the place in them, unless the table changed.
     async onShow() {
+      const revision = table.revision;
       try {
-        await call('tables_get', {table_id: id, ...(record.project ? {} : {scope: 'global'})});
+        await readTable();
         if (!ctx.alive() || disposed) return;
-        await loadRows(false);
+        if (table.revision !== revision) await loadRows();
       } catch (failure) {
         if (!disposed && ctx.alive() && (accessLost(failure) || sourceGone(failure))) await ctx.unavailable?.();
       }
-    }, dispose() { disposed = true; generation++; team.dispose(); host.replaceChildren(); }};
-  return controller;
+    }, dispose() { disposed = true; generation++; clearTimeout(timer); team.dispose(); host.replaceChildren(); }};
 }
 async function rwTableDashboard(host, record, ctx, call) {
   host.classList.add('record-panel');
@@ -1904,25 +1975,25 @@ function rwProjectInventory(host, project, sections, {navigate, label = 'items'}
   const projectId = project.id;
   const states = new Map(sections.map(section => [section, {items: [], cursor: null, loaded: false}]));
   let generation = 0, disposed = false, loading = false;
-  host.innerHTML = `<div class="rw-project-list"></div><button type="button" class="quiet rw-project-more" data-project-more hidden>More</button><p class="muted rw-project-empty" hidden>Nothing here yet.</p><p class="ferr" role="alert" data-project-error hidden></p>`;
+  host.innerHTML = `<div class="rw-project-list"></div><button type="button" class="btn-line btn-sm rw-project-more" data-project-more hidden>More</button><p class="muted rw-project-empty" hidden>Nothing here yet.</p><p class="ferr" role="alert" data-project-error hidden></p>`;
   const list = host.querySelector('.rw-project-list'), more = host.querySelector('[data-project-more]');
   const empty = host.querySelector('.rw-project-empty'), errorBox = host.querySelector('[data-project-error]');
   const stamp = item => { const at = Date.parse(item.updated_at || item.created_at || ''); return Number.isFinite(at) ? at : 0; };
   function rowFor(item) {
-    const row = rwNode('div', 'rw-project-row');
+    const row = elt('div', 'rw-project-row');
     row.dataset.rwItemType = item.type;
-    const open = rwNode('button', 'quiet rw-project-open');
+    const open = elt('button', 'rw-project-open');
     open.type = 'button';
-    const icon = rwNode('span', 'rw-project-icon');
+    const icon = elt('span', 'rw-project-icon');
     icon.innerHTML = rwTypeIcon({source: {type: item.type}, task_type: item.task_type, resource_type: item.resource_type});
-    const name = rwNode('span', 'rw-project-label', item.label || 'Untitled');
+    const name = elt('span', 'rw-project-label', item.label || 'Untitled');
     const scope = item.project_id == null ? 'Global' : item.project_id !== projectId ? (item.project_name || item.project_slug || 'Other Project') : '';
-    const scopeEl = rwNode('span', 'rw-project-scope', scope);
+    const scopeEl = elt('span', 'rw-project-scope', scope);
     scopeEl.hidden = !scope;
     const status = item.state || (item.association?.owned ? 'Owned' : '');
-    const stateEl = rwNode('span', 'rw-project-state', status);
+    const stateEl = elt('span', 'rw-project-state', status);
     stateEl.hidden = !status;
-    const assoc = rwNode('span', 'rw-project-assoc', item.association?.linked ? (item.association.owned ? 'Owned · Linked' : 'Linked') : '');
+    const assoc = elt('span', 'rw-project-assoc', item.association?.linked ? (item.association.owned ? 'Owned · Linked' : 'Linked') : '');
     assoc.hidden = !item.association?.linked;
     open.append(icon, name, scopeEl, stateEl, assoc);
     open.setAttribute('aria-label', [item.label, scope, item.state].filter(Boolean).join(', '));
@@ -1932,7 +2003,7 @@ function rwProjectInventory(host, project, sections, {navigate, label = 'items'}
     };
     row.append(open);
     if (item.association?.linked && item.association?.link_id) {
-      const unlink = rwNode('button', 'quiet rw-project-unlink', 'Unlink');
+      const unlink = elt('button', 'btn-sm rw-project-unlink', 'Unlink');
       unlink.type = 'button';
       unlink.setAttribute('aria-label', 'Unlink ' + (item.label || 'item'));
       let key = null, pending = false;
@@ -1983,8 +2054,8 @@ function rwProjectInventory(host, project, sections, {navigate, label = 'items'}
       // A denied read revokes the whole inventory; a transient failure keeps the rows already authorized, with a Retry.
       const denied = accessLost(failure) || sourceGone(failure);
       for (const state of states.values()) { if (denied) Object.assign(state, {items: [], cursor: null}); state.loaded = true; }
-      errorBox.replaceChildren(rwNode('span', '', denied ? `This project's ${label} are unavailable.` : uiFailure(failure, {load: true}) + ' '));
-      const retry = rwNode('button', 'quiet', 'Retry'); retry.type = 'button';
+      errorBox.replaceChildren(elt('span', '', denied ? `This project's ${label} are unavailable.` : uiFailure(failure, {load: true}) + ' '));
+      const retry = elt('button', 'btn-line btn-sm', 'Try again'); retry.type = 'button';
       retry.onclick = () => { if (!disposed) void load(append && !denied); };
       errorBox.append(retry);
       errorBox.hidden = false;
@@ -2009,13 +2080,13 @@ function rwProjectHierarchy(shell, project, ctx) {
   const box = shell.querySelector('.rw-project-subprojects'), list = box.querySelector('.rw-project-list');
   const children = Array.isArray(project.subprojects) ? project.subprojects : [];
   list.replaceChildren(...children.map(child => {
-    const row = rwNode('div', 'rw-project-row');
+    const row = elt('div', 'rw-project-row');
     row.dataset.rwItemType = 'project';
-    const open = rwNode('button', 'quiet rw-project-open');
+    const open = elt('button', 'rw-project-open');
     open.type = 'button';
-    const icon = rwNode('span', 'rw-project-icon');
+    const icon = elt('span', 'rw-project-icon');
     icon.innerHTML = rwTypeIcon({source: {type: 'project'}});
-    open.append(icon, rwNode('span', 'rw-project-label', child.name || child.slug));
+    open.append(icon, elt('span', 'rw-project-label', child.name || child.slug));
     open.setAttribute('aria-label', 'Subproject ' + (child.name || child.slug));
     open.onclick = () => {
       const target = rwRecordFromItem({source: {type: 'project', id: child.id, project_id: child.id, project_slug: child.slug, label: child.name}}, {can_thread: true});
@@ -2041,7 +2112,7 @@ async function rwProjectDashboard(host, record, ctx) {
     if (record.label !== project.name) record.label = project.name;
   }
   // The Folder tab: the title and description, then Documents and Tables as one list.
-  const shell = rwNode('div', 'rw-project');
+  const shell = elt('div', 'rw-project');
   shell.innerHTML = `<section class="rw-project-head"><h3 class="rw-project-name"></h3><span class="rw-project-archived" hidden>Archived</span><p class="rw-project-parent muted small" hidden></p><p class="rw-project-summary muted"></p></section><section class="rw-project-subprojects" aria-label="Subprojects" hidden><p class="muted small">Subprojects</p><div class="rw-project-list"></div></section><div class="rw-project-body"></div>`;
   host.append(shell);
   shell.querySelector('.rw-project-name').textContent = project.name || record.label || 'Project';

@@ -17,7 +17,7 @@ function overseerMount(p) {
   const TABS = [['proposals', 'Delta proposals'], ['clusters', 'Observations'], ['flares', 'Flares'], ['runs', 'Runs'], ['batches', 'Review batches'], ['deltas', 'Deltas'], ['queue', 'Accepted queue'], ['applications', 'Application history']];
   const openTab = tab => tab === 'proposals' ? proposals() : tab === 'clusters' ? clusters() : tab === 'flares' ? flares() : tab === 'runs' ? runs() : list(tab);
   function shell(tab, title) {
-    stopSignoff(); root.innerHTML = `<nav aria-label="Changes">${TABS.map(([id, label]) => `<button data-tab="${id}" aria-pressed="${tab === id}">${label}</button>`).join('')}</nav><div class="overseer-content"><h2>${e(title)}</h2><p>Loading…</p></div>`;
+    stopSignoff(); root.innerHTML = `<nav class="seg overseer-tabs" aria-label="Changes">${TABS.map(([id, label]) => `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${label}</button>`).join('')}</nav><div class="overseer-content"><h2>${e(title)}</h2><p>Loading…</p></div>`;
     root.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => openTab(b.dataset.tab));
     return root.querySelector('.overseer-content');
   }
@@ -26,6 +26,17 @@ function overseerMount(p) {
     Promise.resolve().then(loader).then(data => { if (!disposed && stamp === generation) paint(box, data); }).catch(error => { if (!disposed && stamp === generation) box.innerHTML = `<h2>${e(title)}</h2><p role="alert">${e(error.message || 'Unavailable')}</p>`; });
   }
   const button = (label, action) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'overseer-item'; b.textContent = label; b.onclick = action; return b; };
+  // "Load more" under a list: `load` reads and draws the next page. A failure stands beside the button, which stays usable.
+  function loadMore(load) {
+    const b = document.createElement('button'), problem = document.createElement('span');
+    b.type = 'button'; b.className = 'btn-line btn-sm'; b.textContent = 'Load more'; problem.setAttribute('role', 'alert');
+    b.onclick = async () => {
+      b.disabled = true; problem.textContent = '';
+      try { await load(); } catch (err) { b.disabled = false; problem.textContent = err.message; }
+    };
+    const row = document.createElement('div'); row.className = 'overseer-more'; row.dataset.more = 'true'; row.append(b, problem);
+    return row;
+  }
   function paged(box, path, draw, first) {
     const area = document.createElement('div'); box.append(area);
     let page = first;
@@ -33,7 +44,7 @@ function overseerMount(p) {
       page = data; area.insertAdjacentHTML('beforeend', pageNote(data));
       (data.items || []).forEach(item => draw(area, item));
       area.querySelector('[data-more]')?.remove();
-      if (data.next_cursor) { const more = button('Load more', async () => { more.disabled = true; try { append(await read(path + (path.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(data.next_cursor))); } catch (err) { more.disabled = false; more.after(document.createTextNode(err.message)); } }); more.dataset.more = 'true'; area.append(more); }
+      if (data.next_cursor) area.append(loadMore(async () => append(await read(path + (path.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(data.next_cursor)))));
     };
     if (first) append(first); else read(path).then(append).catch(err => { area.textContent = err.message; });
   }
@@ -45,7 +56,7 @@ function overseerMount(p) {
       box.innerHTML = `<h2>${e(title)}</h2>`;
       if (kind === 'deltas' || kind === 'queue' || kind === 'applications') {
         const search = document.createElement('input'); search.type = 'search'; search.placeholder = 'Filter loaded items'; search.setAttribute('aria-label', 'Filter loaded items');
-        search.oninput = () => box.querySelectorAll('.overseer-item').forEach(b => { if (!b.dataset.more) b.hidden = !b.textContent.toLowerCase().includes(search.value.toLowerCase()); }); box.append(search);
+        search.oninput = () => box.querySelectorAll('.overseer-item').forEach(b => { b.hidden = !b.textContent.toLowerCase().includes(search.value.toLowerCase()); }); box.append(search);
       }
       if (!page.items?.length) box.insertAdjacentHTML('beforeend', '<p>No items available.</p>');
       paged(box, path, (area, item) => {
@@ -72,7 +83,7 @@ function overseerMount(p) {
     const project = ref.review_scope?.kind === 'project' ? (state.projects || []).find(b => (b.id || b.project_id) === ref.review_scope.project_id) : null;
     if (ref.review_scope?.kind === 'project' && !project?.slug) { box.insertAdjacentHTML('beforeend', '<p>Signoff workspace unavailable.</p>'); return; }
     const node = document.createElement('div'); box.append(node);
-    signoff = sgCreateView({active: () => !disposed && node.isConnected, body: () => node, inline: true, execution: true, waitingOnly: false, global: !project,
+    signoff = sgCreateView({active: () => !disposed && node.isConnected, body: () => node, inline: true, global: !project,
       workspace: () => project?.slug || 'scope:global', item: () => ({id:ref.signoff_id,projectId:project ? ref.review_scope.project_id : null}), expectedBinding: ref, readOnly: readonly});
     signoff.paint();
   }
@@ -137,7 +148,7 @@ function overseerMount(p) {
   const STATES = {waiting_for_approval: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected'};
   const KINDS = {owner_complaint: 'The owner said', agent_failure: 'An agent did', tool_problem: 'A tool failed', tool_pattern: 'Repeated manual work', other: 'Other'};
   const choices = (box, label, options, current, pick) => {
-    const bar = document.createElement('nav'); bar.setAttribute('aria-label', label); box.append(bar);
+    const bar = document.createElement('nav'); bar.className = 'seg'; bar.setAttribute('aria-label', label); box.append(bar);
     for (const [id, text] of options) { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.setAttribute('aria-pressed', String(current === id)); b.onclick = () => pick(id); bar.append(b); }
   };
   function more(box, first, key, next, draw) {
@@ -145,7 +156,7 @@ function overseerMount(p) {
     const append = data => {
       (data[key] || []).forEach(item => draw(area, item));
       area.querySelector('[data-more]')?.remove();
-      if (data.next_cursor) { const b = button('Load more', async () => { b.disabled = true; try { append(await next(data.next_cursor)); } catch (err) { b.disabled = false; b.after(document.createTextNode(err.message)); } }); b.dataset.more = 'true'; area.append(b); }
+      if (data.next_cursor) area.append(loadMore(async () => append(await next(data.next_cursor))));
     };
     append(first);
   }
@@ -180,12 +191,12 @@ function overseerMount(p) {
       // The approval request and its thread are shown here, so the owner decides and talks without leaving the proposal.
       if (request.signoff_id) {
         const node = document.createElement('div'); box.querySelector('[data-request]').append(node);
-        signoff = sgCreateView({active: () => !disposed && node.isConnected, body: () => node, inline: true, execution: true, waitingOnly: false, global: true,
+        signoff = sgCreateView({active: () => !disposed && node.isConnected, body: () => node, inline: true, global: true,
           workspace: () => 'scope:global', item: () => ({id: request.signoff_id, projectId: null}),
           onResolved: () => { if (!disposed && selected?.kind === 'proposal' && selected.id === id) proposal(id); }});
         signoff.paint();
         if (typeof conversationMount === 'function') {
-          thread = conversationMount(box.querySelector('[data-thread]'), {type: 'signoff', id: request.signoff_id, project: null, project_id: null}, {dismissOnOutside: false});
+          thread = conversationMount(box.querySelector('[data-thread]'), {type: 'signoff', id: request.signoff_id, project: null, project_id: null});
           thread?.expand?.();
         }
       } else box.querySelector('[data-thread]').textContent = 'This proposal has no approval request.';
@@ -250,10 +261,7 @@ function overseerMount(p) {
         }
         if (data.before?.length) trace.insertAdjacentHTML('beforeend', `<pre>${e(data.before.join('\n'))}</pre>`);
         pages.querySelector('[data-more]')?.remove();
-        if (data.next_cursor) {
-          const b = button('Load more', async () => { b.disabled = true; try { append(await op('flare_get', {flare_id: id, cursor: data.next_cursor})); } catch (err) { b.disabled = false; b.after(document.createTextNode(err.message)); } });
-          b.dataset.more = 'true'; pages.append(b);
-        }
+        if (data.next_cursor) pages.append(loadMore(async () => append(await op('flare_get', {flare_id: id, cursor: data.next_cursor}))));
       };
       append(first);
     });
@@ -266,10 +274,10 @@ function overseerMount(p) {
       const at = cron => { const m = /^(\d{1,2}) (\d{1,2}) \* \* (\*|[0-7])$/.exec(cron || ''); if (!m) return cron; const time = m[2].padStart(2, '0') + ':' + m[1].padStart(2, '0'); return m[3] === '*' ? `every day at ${time}` : `every ${DAYS[m[3] % 7]} at ${time}`; };
       const line = r => `${e(r.workflow)} · ${e(RUN_STATES[r.state] || r.state)} · due ${e(when(r.scheduled_for))}${r.started_at ? ' · started ' + e(when(r.started_at)) : ''}${r.finished_at ? ' · ended ' + e(when(r.finished_at)) : ''}${r.result?.summary ? '\n' + e(r.result.summary) : ''}${r.result?.reason ? '\n' + e(r.result.reason) : ''}${r.result?.skipped ? '\nskipped: ' + e(r.result.skipped) : ''}`;
       const schedule = Object.values(data.schedule || {}).map(x => `${e(x.workflow)} ${e(at(x.cron))}`).join(' · ') || 'Both workflows are switched off.';
-      box.innerHTML = `<h2>Runs</h2><p class="overseer-notice">Schedule (${e(data.time_zone)}): ${schedule}\nEach run is a fresh conversation of the Learning Applier; one runs at a time.</p><nav aria-label="Run now"></nav><p role="status" data-note></p><h3>Running</h3><div data-running></div><h3>Waiting</h3><div data-waiting></div><h3>Finished</h3><div data-finished></div>`;
-      const bar = box.querySelector('nav'), note = box.querySelector('[data-note]');
+      box.innerHTML = `<h2>Runs</h2><p class="overseer-notice">Schedule (${e(data.time_zone)}): ${schedule}\nEach run is a fresh conversation of the Learning Applier; one runs at a time.</p><div class="overseer-run" role="group" aria-label="Run now"></div><p role="status" data-note></p><h3>Running</h3><div data-running></div><h3>Waiting</h3><div data-waiting></div><h3>Finished</h3><div data-finished></div>`;
+      const bar = box.querySelector('.overseer-run'), note = box.querySelector('[data-note]');
       for (const [kind, label] of [['extraction', 'Run the experience extraction now'], ['review', 'Run the review and application now']]) {
-        const b = document.createElement('button'); b.type = 'button'; b.textContent = label; bar.append(b);
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'btn-line btn-sm'; b.textContent = label; bar.append(b);
         b.onclick = async () => { b.disabled = true; try { await op('experience_run_request', {kind, idempotency_key: newRequestId()}); if (!disposed && selected?.kind === 'runs') runs(); } catch (err) { b.disabled = false; note.textContent = err.message || 'The run could not be queued.'; } };
       }
       box.querySelector('[data-running]').innerHTML = data.running ? `<p>${line(data.running)}\nFiled so far: ${e(Object.entries(data.running.filed_so_far || {}).map(([k, v]) => v + ' ' + k.replaceAll('_', ' ')).join(', '))}</p>` : '<p class="overseer-notice">Nothing is running.</p>';
@@ -284,7 +292,7 @@ function overseerMount(p) {
 window.overseerOpenDelta = async id => {
   try {
     await testingModeReady();
-    if (!testingModeEnabled()) { if (typeof toast === 'function') toast('Overseer is available in testing mode.'); return; }
+    if (!testingModeEnabled()) { say('Overseer is available in testing mode.'); return; }
     let p = typeof _agpad !== 'undefined' && _agpad;
     if (!p || p.workspaceRole !== 'learning-applier') {
       const overview = coreData(await api('/overseer/overview'));
@@ -297,5 +305,5 @@ window.overseerOpenDelta = async id => {
     if (!p || p.workspaceRole !== 'learning-applier') throw Error('Overseer is unavailable.');
     if (p.view !== 'changes') await agpadSetView(p, 'changes');
     p.overseerOpenDelta?.(id);
-  } catch (error) { if (typeof toast === 'function') toast(error.message || 'Change unavailable.'); }
+  } catch (error) { say(error.message || 'Change unavailable.', {error: true}); }
 };

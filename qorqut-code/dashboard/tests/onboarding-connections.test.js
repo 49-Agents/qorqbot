@@ -18,7 +18,6 @@ test('the tour goes from Focus straight to the first message in Chat', () => {
   const ids = [...tour.matchAll(/\{id: '([a-z-]+)'/g)].map(match => match[1]);
   assert.equal(ids.at(-1), 'chat');
   assert.match(step('chat'), /hi, help me get set up/);
-  assert.match(step('chat'), /Neither Claude Code nor Codex|neither is connected/);
 });
 
 test('a first walkthrough types the hello and done sends it, only while the owner has never written to Ordubashy', () => {

@@ -9,7 +9,7 @@ function renderProjectTasks(c) {
   btSig = null;
   c.innerHTML = `<section class="pane tasks project-tasks" data-project-task-page aria-label="Tasks">
     <header class="project-tasks-head"><h1>Tasks</h1></header>
-    <div class="task-toolbar">${searchField({label: "Search tasks", value: btSearch, attrs: {"data-project-task-search": true}})}<select data-project-task-visibility aria-label="Task visibility">${['active', 'snoozed', 'all'].map(v => `<option value="${v}" ${btVisibility === v ? 'selected' : ''}>${v[0].toUpperCase() + v.slice(1)}</option>`).join('')}</select><button class="btn" type="button" data-project-task-new>${SVG_TPLUS}New task</button></div>
+    <div class="task-toolbar">${searchField({label: "Search tasks", value: btSearch, attrs: {"data-project-task-search": true}})}<select data-project-task-visibility aria-label="Task visibility">${['active', 'snoozed', 'all'].map(v => `<option value="${v}" ${btVisibility === v ? 'selected' : ''}>${v[0].toUpperCase() + v.slice(1)}</option>`).join('')}</select><button class="btn-main btn-sm" type="button" data-project-task-new>${SVG_TPLUS}New task</button></div>
     <div class="project-task-list" data-project-task-list></div></section>`;
   const page = btPage(), project=state.project, search = page.querySelector('[data-project-task-search]');
   let searchTimer;
@@ -58,12 +58,11 @@ function projectTasksLoad(more=false, current=()=>true) {
       for(const task of data.tasks)byId.set(task.id,task);
       state.tasks=[...byId.values()];
       state.tasks.forEach(task=>Object.assign(task,taskStateObserve(project,task)));
-      state.tasksProject=project;state.tasksError=null;btCursor=data.next_cursor;
+      state.tasksProject=project;btCursor=data.next_cursor;
     } catch(error) {
       if(stale())return;
       btError=error;
       if(accessLost(error)){state.tasks=[];state.tasksProject=null;btCursor=null;uiReads.invalidate(key,{drop:true});}
-      state.tasksError=project;
     } finally {
       if(btLoad===run){btLoad=null;projectTasksPaint();}
     }

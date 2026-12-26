@@ -1,7 +1,8 @@
-"""Owner-only, read-only folder listings beneath the file viewer's operations root.
+"""Owner-only, read-only folder listings and file search beneath the file viewer's operations root.
 
-One directory per request, bounded response and memory, no recursive walk or
-symlink following. Project badges use the same owner visibility as Signoffs.
+A listing reads one directory per request; a search walks the folders by name, within a fixed
+number of entries and seconds. Both are bounded in response and memory, never follow a symlink
+and open every folder from the root. Project badges use the same owner visibility as Signoffs.
 Folders without an active accessible project have unknown counts, never zero.
 """
 from __future__ import annotations
@@ -9,7 +10,10 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import re
 import stat
+import time
+from collections import deque
 
 from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
@@ -23,6 +27,16 @@ from .service import positive
 
 PAGE_SIZE = 100
 MAX_ENTRIES = 50_000
+SEARCH_LETTERS = (2, 200)
+SEARCH_RESULTS = 100
+SEARCH_KEPT = 2_000          # matches held for ranking
+SEARCH_ENTRIES = 200_000     # names looked at
+SEARCH_SECONDS = 3.0
+# What the Files tab calls system files (``agentFilesIsSystem`` in dashboard/js/agent-files.js): shown and searched only on request.
+SYSTEM_ANYWHERE = frozenset({"CLAUDE.md", "AGENTS.md"})
+SYSTEM_IN_PROJECT = frozenset({"agents", "browser", "context", "tables"})
+OWNER_FOLDERS = frozenset({"projects", "notes"})
+PROJECT_FOLDER = re.compile(rf"projects/[^/]+(?:/{re.escape(SUBPROJECTS)}/[^/]+)*")
 
 
 def query(items, roots):
@@ -176,4 +190,84 @@ def directory(viewer, items):
         for row in entries:
             if row["kind"] == "directory":
                 row["project"] = projects.get(listing_parent + row["name"])
+    return result
+
+
+def system_entry(parent, name, is_folder):
+    """Whether an entry of the folder ``parent`` is a system file or folder, by its name and place."""
+    if name.startswith("."):
+        return True
+    if not parent:
+        return not (is_folder and name in OWNER_FOLDERS)
+    return name in SYSTEM_ANYWHERE or bool(name in SYSTEM_IN_PROJECT and PROJECT_FOLDER.fullmatch(parent))
+
+
+def search_query(items):
+    values = {}
+    for key, value in items:
+        if key not in {"q", "hidden"} or key in values:
+            raise DomainError("validation_error", "Unknown or duplicate search query field")
+        values[key] = value
+    text = values.get("q", "").strip()
+    if not SEARCH_LETTERS[0] <= len(text) <= SEARCH_LETTERS[1]:
+        raise DomainError("validation_error", "Search needs 2 to 200 letters")
+    if values.get("hidden", "0") not in {"0", "1"}:
+        raise DomainError("validation_error", "hidden must be 0 or 1")
+    return text, values.get("hidden") == "1"
+
+
+def find(root, text, hidden, names=None):
+    """Files and folders whose name holds every word of ``text`` (their path, when ``text`` has a slash), shallow folders first.
+
+    ``names`` gives a project folder's own name (path to name), which counts as part of the folder's. ``truncated`` says that
+    the walk stopped at a limit or that more matched than are returned."""
+    names, wanted, by_path = names or {}, text.casefold().split(), "/" in text
+    found, folders, scanned, deadline, truncated = [], deque([""]), 0, time.monotonic() + SEARCH_SECONDS, False
+    while folders and not truncated:
+        parent = folders.popleft()
+        try:
+            with files.open_directory(root, parent) as descriptor, private_files.scan_folder(descriptor) as children:
+                for child in children:
+                    scanned += 1
+                    if scanned > SEARCH_ENTRIES or len(found) >= SEARCH_KEPT or time.monotonic() > deadline:
+                        truncated = True
+                        break
+                    relative = f"{parent}/{child.name}" if parent else child.name
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                        is_folder = stat.S_ISDIR(info.st_mode)
+                        if not is_folder and not stat.S_ISREG(info.st_mode):
+                            continue
+                        if not hidden and system_entry(parent, child.name, is_folder):
+                            continue
+                        normalize_path(relative, ())
+                        relative.encode("utf-8")
+                    except (DomainError, UnicodeError, OSError):
+                        continue      # a name the viewer cannot show, or an entry that has just gone
+                    if is_folder:
+                        folders.append(relative)
+                    searched = (relative if by_path else f"{child.name} {names.get(relative, '')}").casefold()
+                    if all(word in searched for word in wanted):
+                        found.append({"name": child.name, "path": relative, "kind": "directory" if is_folder else "file",
+                                      "size": None if is_folder else info.st_size, "modified_at": files.iso(info.st_mtime)})
+        except (DomainError, OSError):
+            continue      # a folder that has gone, became a link or cannot be read holds nothing to show
+    first = wanted[0]
+    found.sort(key=lambda entry: (not entry["name"].casefold().startswith(first), entry["path"].count("/"), order(entry)))
+    return {"query": text, "entries": found[:SEARCH_RESULTS], "truncated": truncated or len(found) > SEARCH_RESULTS}
+
+
+def search(viewer, items):
+    text, hidden = search_query(items)
+    with viewer.runtime.database.read() as uow:
+        allowed = viewer.runtime.signoffs._context(viewer.scope(None), uow).allowed_project_ids
+        names = {"projects/" + folder_of(row): row["name"] for row in uow.connection.execute(
+            "SELECT id,slug,name,config_json,folder FROM projects WHERE archived_at IS NULL") if row["id"] in allowed}
+    result = find(viewer.root, text, hidden, names)
+    folders = {entry["path"][len("projects/"):] for entry in result["entries"]
+               if entry["kind"] == "directory" and PROJECT_FOLDER.fullmatch(entry["path"])}
+    projects = project_metadata(viewer.runtime, viewer.scope, folders)
+    for entry in result["entries"]:
+        if entry["kind"] == "directory" and PROJECT_FOLDER.fullmatch(entry["path"]):
+            entry["project"] = projects.get(entry["path"][len("projects/"):])
     return result

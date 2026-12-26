@@ -38,7 +38,7 @@ async function panelFixture({sessions,theme='dark',clock=false}={}) {
     workingTag.className='gchat-working-tag';workingTag.hidden=true;
     composer.append(workingTag);
     window.opened=[];
-    window.panelCtrl=chatSessionsPanelMount(composer,'ord',{
+    window.panelCtrl=chatSessionsPanelMount(composer,{
       agent:{agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},
       visible:()=>true,onChange:()=>{},workingTag,openSession:item=>opened.push(item.id),
     });
@@ -236,7 +236,7 @@ browserTest('durations format <1 min, min, h min from started_at else created_at
       const workingTag=document.createElement('span');
       workingTag.className='gchat-working-tag';workingTag.hidden=true;
       composer.append(workingTag);
-      window.panelCtrl=chatSessionsPanelMount(composer,'ord',{
+      window.panelCtrl=chatSessionsPanelMount(composer,{
         agent:{agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},
         visible:()=>true,onChange:()=>{},workingTag,openSession:()=>{},
       });

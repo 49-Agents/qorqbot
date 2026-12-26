@@ -34,7 +34,7 @@ async function page(browser, saved) {
     window.coreData = value => value;
     window.api = async () => saved;
     window.post = async (url, body) => { window.posts.push({url, body}); return {...saved, ...body}; };
-    window.toast = () => {}; window._modal = null; window.state = {scope: 'global', globalTab: 'agents'};
+    window.say = () => {}; window._modal = null; window.state = {scope: 'global', globalTab: 'agents'};
     window.agentWorkspaceEmbedded = () => false; window.globalAgentProfiles = []; window.globalRosterAgent = () => true;
     document.querySelector('[data-signoff-key="s1"]').addEventListener('click', () => { window.opened += 1; });
   }, saved);

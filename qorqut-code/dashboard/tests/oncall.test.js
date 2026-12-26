@@ -71,7 +71,7 @@ test('without the call: Call, a message, the three note kinds, stopping a reply 
     await status(page, 'On-call is off');
     assert.equal(await page.locator('.oncall textarea').isDisabled(), true);
     assert.equal(await page.textContent('.oncall-toggle'), 'Call');
-    assert.equal(await page.locator('.oncall-toggle.gchat-start').count(), 1);
+    assert.equal(await page.locator('.oncall-toggle.btn-main').count(), 1);
     await openChatInput(page, '.oncall');
     assert.match(await page.textContent('.oncall .gchat-model'), /Sonnet/);
     await page.click('.oncall .gchat-model');
@@ -354,7 +354,7 @@ async function fixture(browser, {call = false} = {}) {
       said(text) { fake.log.push(['said', text]); },
     };
   });
-  for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/chat-model-picker.js', 'js/expert-chat.js', 'js/oncall.js']) {
+  for (const file of ['js/feedback.js', 'js/safe-links.js', 'js/chat-view.js', 'js/chat-model-picker.js', 'js/expert-chat.js', 'js/oncall.js']) {
     await page.addScriptTag({path: path.join(root, file)});
   }
   await page.evaluate(() => { window.pane = {el: document.getElementById('agpad'), workspaceRole: 'ordubashy'}; oncallMount(pane); });

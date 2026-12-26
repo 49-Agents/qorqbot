@@ -9,7 +9,8 @@
 // with `?code=`, which the tab that started it hands over) and "Paste a key". Every action is one POST to
 // /root/connections/<id>, answered with the entry as it is then. A typed value is posted once and never shown again.
 // A downloadable extension also has the owner's own Install, Update and Remove from its `offers`; his click is the
-// approval. Remove opens the same two choices as the card for Ordubashy's ask. While its change waits for the restart
+// approval. Remove opens the same two choices as the card for Ordubashy's ask, and Disconnect asks once more in the same way.
+// While its change waits for the restart
 // the card says so (`result`), and after the restart it shows what happened.
 const extensionCards = (() => {
   const icon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4M15 3v4M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/></svg>';
@@ -65,23 +66,26 @@ const extensionCards = (() => {
       ? {kind: 'remove-choose', label: 'Remove', quiet: true}
       : {kind: offer.action, label: offer.action === 'update' ? `Update to ${offer.version}` : 'Install', version: offer.version});
   }
-  function removal(item, esc) {
-    if (!(item.offers || []).some(offer => offer.action === 'remove')) return '';
-    return `<div class="cx-key" data-ext-remove="${esc(item.id)}" hidden><p class="cx-note" data-tone="info">${esc(REMOVE_AFTER)}</p>
-      <div class="cx-key-actions"><button type="button" data-ext-action="remove" data-cx-id="${esc(item.id)}">Remove</button>
-      <button type="button" data-ext-action="remove-delete" data-cx-id="${esc(item.id)}">Remove and delete its data</button>
-      <button type="button" class="quiet" data-ext-remove-cancel>Close</button></div></div>`;
+  // A question on the card, opened by its '-choose' button in place of that button: what it means, the choices, and Close.
+  const question = (item, esc, name, text, choices) => `<div class="cx-key" data-ext-ask="${name}" data-cx-id="${esc(item.id)}" hidden><p class="cx-note" data-tone="info">${esc(text)}</p>
+      <div class="cx-key-actions">${choices.map(([action, label], at) => `<button type="button" class="${at ? 'btn-line' : 'btn-main'} btn-sm" data-ext-action="${action}" data-cx-id="${esc(item.id)}">${esc(label)}</button>`).join('')}
+      <button type="button" class="btn-line btn-sm" data-ext-ask-cancel>Close</button></div></div>`;
+  function questions(item, esc) {
+    const remove = (item.offers || []).some(offer => offer.action === 'remove');
+    return (steps(item).some(step => step.kind === 'disconnect-choose')
+        ? question(item, esc, 'disconnect', `Disconnect ${item.name}? Your agents can’t use it until you set it up again.`, [['disconnect', 'Disconnect']]) : '')
+      + (remove ? question(item, esc, 'remove', REMOVE_AFTER, [['remove', 'Remove'], ['remove-delete', 'Remove and delete its data']]) : '');
   }
   // The set-up step: 'sign-in' (with `setup.sign_in`) leaves for the service, 'key' opens the fields form, 'cancel' ends a
-  // set-up that was started, 'disconnect' forgets the key. A `sign-in` extension without a key form only ends what is there.
+  // set-up that was started, 'disconnect-choose' asks before 'disconnect' forgets the key. A `sign-in` extension without a key form only ends what is there.
   function steps(item) {
     if (kind(item) === 'pairing') return pairingSteps(item);
     if (usable(item) && kind(item) === 'sign-in' && item.setup.sign_in !== true) {
-      if (['ready', 'needs_attention'].includes(item.status)) return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
+      if (['ready', 'needs_attention'].includes(item.status)) return [{kind: 'disconnect-choose', label: 'Disconnect', quiet: true}];
       return item.status === 'setting_up' ? [{kind: 'cancel', label: 'Cancel', quiet: true}] : [];
     }
     if (!usable(item) || kind(item) !== 'key') return [];
-    if (item.status === 'ready') return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
+    if (item.status === 'ready') return [{kind: 'disconnect-choose', label: 'Disconnect', quiet: true}];
     const open = item.setup.sign_in === true
       ? [{kind: 'sign-in', label: 'Sign in'}, {kind: 'key', label: 'Paste a key', quiet: true}]
       : [{kind: 'key', label: item.status === 'needs_attention' ? 'Try again' : 'Set up'}];
@@ -116,8 +120,8 @@ const extensionCards = (() => {
     const fields = (item.setup.fields || []).map(field => `<label><span>${esc(field.label)}</span>
         <input type="${field.secret ? 'password' : 'text'}" name="${esc(field.id)}" autocomplete="off" spellcheck="false" required></label>`).join('');
     return `<form class="cx-key" data-ext-form="${esc(item.id)}" hidden>${fields}
-      <div class="cx-key-actions"><button type="submit">Save</button><button type="button" class="quiet" data-ext-form-cancel>Close</button></div>
-      <p class="cx-note" data-ext-error hidden></p></form>`;
+      <div class="cx-key-actions"><button type="submit" class="btn-main btn-sm">Save</button><button type="button" class="btn-line btn-sm" data-ext-form-cancel>Close</button></div>
+      <p class="cx-note" data-ext-error role="alert" hidden></p></form>`;
   }
   function agentRows(item, esc) {
     const rows = switches(item);
@@ -136,7 +140,7 @@ const extensionCards = (() => {
   // pairing for one whose values were given another way.
   function pairingSteps(item) {
     if (!usable(item)) return [];
-    if (item.status === 'ready') return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
+    if (item.status === 'ready') return [{kind: 'disconnect-choose', label: 'Disconnect', quiet: true}];
     if (item.status === 'setting_up') return [{kind: 'cancel', label: 'Cancel', quiet: true}];
     if (item.status === 'not_set_up') {
       return fieldsAtStart(item)
@@ -169,22 +173,20 @@ const extensionCards = (() => {
       : address ? '' : `<p class="cx-note" data-tone="info" data-ext-pair-wait>${esc(WAITING_FOR_CODE)}</p>`;
     return `<div class="cx-pair" data-ext-pair="${esc(item.id)}">${code}${target}</div>`;
   }
-  // The card; `rows` draws it as a Settings row, otherwise as a grid card. `esc` is the dashboard's escaping function.
-  function render(item, {rows = false, esc, image = null}) {
+  // The card, drawn as a Settings row. `esc` is the dashboard's escaping function.
+  function render(item, {esc, image = null}) {
     const shown = status(item), told = note(item), panel = panelStep(item);
-    const buttons = [...steps(item), ...(panel ? [panel] : []), ...downloads(item)].map(step => `<button type="button" class="${step.quiet ? 'quiet' : ''}" data-ext-action="${esc(step.kind)}" data-cx-id="${esc(item.id)}"${step.version ? ` data-ext-version="${esc(step.version)}"` : ''}${step.kind === 'panel' ? ' aria-expanded="false"' : ''}>${esc(step.label)}</button>`).join('');
+    const look = step => step.quiet || step.kind === 'panel' ? 'btn-line btn-sm' : 'btn-main btn-sm';
+    const buttons = [...steps(item), ...(panel ? [panel] : []), ...downloads(item)].map(step => `<button type="button" class="${look(step)}" data-ext-action="${esc(step.kind)}" data-cx-id="${esc(item.id)}"${step.version ? ` data-ext-version="${esc(step.version)}"` : ''}${step.kind === 'panel' ? ' aria-expanded="false"' : ''}>${esc(step.label)}</button>`).join('');
     const title = `<h3>${esc(item.name)}</h3><span class="cx-status" data-tone="${shown.tone}">${esc(shown.label)}</span>`;
     const result = item.result ? `<p class="cx-note" data-tone="${item.failed ? 'warn' : 'info'}" data-ext-result>${noteHtml(item.result, esc)}</p>` : '';
     const panelBox = panel ? `<div class="cx-ext-panel" data-ext-panel="${esc(item.id)}" hidden></div>` : '';
-    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${pairing(item, esc, image)}${form(item, esc)}${removal(item, esc)}${agentRows(item, esc)}${panelBox}`;
+    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${pairing(item, esc, image)}${form(item, esc)}${questions(item, esc)}${agentRows(item, esc)}${panelBox}`;
     const search = [item.name, item.summary, shown.label].join(' ').toLowerCase();
-    if (rows) return `<div class="cx-row" data-cx-card="${esc(item.id)}" data-cx-contract data-tone="${shown.tone}" data-search="${esc(search)}">
+    return `<div class="cx-row" data-cx-card="${esc(item.id)}" data-cx-contract data-tone="${shown.tone}" data-search="${esc(search)}">
       <span class="cx-icon">${icon}</span>
       <div class="cx-row-main"><div class="cx-row-title">${title}</div><p class="cx-row-does">${esc(item.summary)}</p>${body}</div>
       <div class="cx-row-action">${buttons}</div></div>`;
-    return `<article class="cx-card" data-cx-card="${esc(item.id)}" data-cx-contract data-tone="${shown.tone}">
-      <div class="cx-card-head"><span class="cx-icon">${icon}</span><div class="cx-card-title">${title}</div>${buttons}</div>
-      <p class="cx-does">${esc(item.summary)}</p>${body}</article>`;
   }
   // Signing in. The server keeps the secret half of the sign-in and answers the address to open (`open_url`); this page keeps
   // only the id of the extension, in this tab's session storage, so only the tab that started a sign-in finishes it.
@@ -222,9 +224,8 @@ const extensionCards = (() => {
   }
   // The result of the last sign-in that finished on this page, once; null when there is none.
   function takeSignInResult() { const result = finished; finished = null; return result; }
-  return {STATUS, NOT_YET, REMOVE_AFTER, UNREACHED, PAIRING_EVERY, WAITING_FOR_CODE, status, steps, downloads, note, noteHtml,
-    switches, path, request, linked, pairingPolls, render, startSignIn, finishSignInFromAddress, takeSignInResult,
-    registerConnectionPanel, connectionPanel, panelStep};
+  return {UNREACHED, PAIRING_EVERY, status, steps, downloads, note, switches, path, request, linked, pairingPolls, render,
+    startSignIn, finishSignInFromAddress, takeSignInResult, registerConnectionPanel, connectionPanel, panelStep};
 })();
 if (typeof window !== 'undefined') window.registerConnectionPanel = extensionCards.registerConnectionPanel;
 if (typeof module !== 'undefined') module.exports = extensionCards;

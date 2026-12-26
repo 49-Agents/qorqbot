@@ -83,12 +83,20 @@ const appUpdate = (() => {
     return {state, refresh, run, stop};
   }
 
+  const lastText = last => last.ok ? `Qorqbot was updated to ${last.version}.`
+    : `The update to ${last.version} was not installed. ${last.message || ''}`.trim();
+  // "Up to date" is said only for a check that got an answer. `checked` is {at: epoch seconds or null, failed}.
+  function checkedText({at = null, failed = false} = {}) {
+    const age = at ? ageText(at * 1000) : '';
+    if (failed) return `Couldn’t check for updates.${age ? ` The last check was ${age}.` : ''}`;
+    return age ? `Up to date, checked ${age}.` : 'Not checked for updates yet.';
+  }
+
   function rowState(view, {pending = null, error = ''} = {}) {
     if (!view?.supported) return null;
     const version = view.available?.version || '', row = {text: '', action: null, label: '', notes: '', progress: null, error};
     if (view.last) {
-      row.text = view.last.ok ? `Qorqbot was updated to ${view.last.version}.`
-        : `The update to ${view.last.version} was not installed. ${view.last.message || ''}`.trim();
+      row.text = lastText(view.last);
       row.action = 'dismiss'; row.label = 'OK';
     } else if (view.phase === 'downloading') {
       row.text = `Downloading Qorqbot ${version}…`; row.action = 'cancel'; row.label = 'Cancel';
@@ -104,8 +112,10 @@ const appUpdate = (() => {
     } else if (view.available && view.phase === 'idle') {
       row.text = `Qorqbot ${version} is available.`; row.action = 'download'; row.label = 'Download update';
       row.notes = view.available.notes_url || '';
+    } else if (view.phase === 'idle') {
+      row.text = checkedText(view.checked); row.action = 'check'; row.label = pending === 'check' ? 'Checking…' : 'Check now';
     } else {
-      row.text = 'Qorqbot is up to date.';
+      row.text = 'Updating Qorqbot…';
     }
     row.phase = view.phase; row.pending = pending;
     return row;
@@ -116,8 +126,9 @@ const appUpdate = (() => {
     const notes = safeNotes ? ` <a href="${esc(safeNotes)}" target="_blank" rel="noopener noreferrer">What's new</a>` : '';
     const bar = row.phase === 'downloading' || row.phase === 'verifying'
       ? `<div class="ac-progress${row.progress === null ? ' is-indeterminate' : ''}" role="progressbar" aria-label="Qorqbot download" aria-valuemin="0" aria-valuemax="100"${row.progress === null ? '' : ` aria-valuenow="${row.progress}"`}><i${row.progress === null ? '' : ` style="width:${row.progress}%"`}></i></div>${row.progress === null ? '' : `<p class="ac-percent">${row.progress}%</p>`}` : '';
-    const button = row.action ? `<button type="button" data-update-action="${esc(row.action)}"${row.pending ? ' disabled' : ''}>${esc(row.label)}</button>` : '';
-    return `<div class="st-row" data-search="update version download release"><div class="st-row-text"><div class="st-label">Update</div><div class="st-help">${esc(row.text)}${notes}</div>${bar}${row.error ? `<p class="ac-error" role="alert">${esc(row.error)}</p>` : ''}</div><div class="st-control">${button}</div></div>`;
+    const kind = ['download', 'restart'].includes(row.action) ? 'btn-main' : 'btn-line';
+    const button = row.action ? `<button type="button" class="${kind} btn-sm" data-update-action="${esc(row.action)}"${row.pending ? ' disabled' : ''}>${esc(row.label)}</button>` : '';
+    return `<div class="st-row" data-search="update version download release check now up to date"><div class="st-row-text"><div class="st-label">Update</div><div class="st-help">${esc(row.text)}${notes}</div>${bar}${row.error ? `<p class="ac-error" role="alert">${esc(row.error)}</p>` : ''}</div><div class="st-control">${button}</div></div>`;
   }
 
   const STEPS = [
@@ -168,11 +179,15 @@ const appUpdate = (() => {
     if (created) section.focus({preventScroll: true});
   }
 
-  let shared = null, rowHost = null, rowPainted = () => {};
+  let shared = null, rowHost = null, rowPainted = () => {}, rowFocus = false;
   function paintRow(state) {
     if (!rowHost) return;
     if (!rowHost.isConnected) { rowHost = null; return; }
+    // The row is drawn again on every change: a keyboard stays on its button, also after the wait for an answer.
+    rowFocus = !!rowHost.contains?.(document.activeElement) || (rowFocus && document.activeElement === document.body);
     rowHost.innerHTML = rowHtml(rowState(state.view, state));
+    const button = rowFocus && rowHost.querySelector('[data-update-action]:not(:disabled)');
+    if (button) { button.focus({preventScroll: true}); rowFocus = false; }
     rowPainted();
   }
   const sharedController = () => shared || (shared = controller({onChange: state => { paintRow(state); paintCard(state); }}));
@@ -183,9 +198,7 @@ const appUpdate = (() => {
     if (!startPromise) startPromise = (async () => {
       const first = await refresh();
       if (first?.supported && first.last) {
-        const text = first.last.ok ? `Qorqbot was updated to ${first.last.version}.`
-          : `The update to ${first.last.version} was not installed. ${first.last.message || ''}`.trim();
-        notify({update: true, text, sub: 'Update', actions: [{label: 'OK', run: () => sharedController().run('dismiss')}]});
+        notify({update: true, text: lastText(first.last), sub: 'Update', actions: [{label: 'OK', run: () => sharedController().run('dismiss')}]});
       }
       return first;
     })();

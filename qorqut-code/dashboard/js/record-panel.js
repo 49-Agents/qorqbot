@@ -1,9 +1,5 @@
-// One optional information panel for Story, Customer and Email Tasks. Every opening route (Focus, project and
-// Global Task details, linked records) mounts the same surface: the record's own Ordubashy conversation stays
-// where it is, and a labelled button reveals this panel on its left. Nothing here touches the conversation
-// mount, so its draft, scroll position and exact source survive opening, closing and saving.
-const RECORD_PANELS = {story: 'Story dashboard', customer: 'Customer context', email: 'Email reference'};
-let recordPanelSequence = 0;
+// The pages of Story, Customer and Email Tasks inside an open record (js/record-workspace.js mounts them from RECORD_RENDERERS),
+// and the reader for the Context items linked to them.
 
 // Global reads of relationships and Context items name their scope; Task operations never do.
 const recordScope = project => project ? {} : {scope: 'global'};
@@ -33,7 +29,8 @@ function recordSaver(ctx, {error, latest, setBusy}) {
   return {
     show,
     get busy() { return busy; },
-    async run(changes, onSaved) {
+    // `onWaiting` puts the fields back when the change now waits for approval, so it is not sent a second time.
+    async run(changes, onSaved, onWaiting) {
       if (busy) return false;
       busy = true; setBusy(true); show('');
       try {
@@ -43,9 +40,10 @@ function recordSaver(ctx, {error, latest, setBusy}) {
         return true;
       } catch (failure) {
         if (!ctx.current()) return false;
-        if (failure.code === 'revision_conflict') { submission.signature = null; show('This record changed since you opened it. Your unsaved edits are kept.', true); }
+        if (failure.code === 'signoff_required') { submission.signature = null; onWaiting?.(); show('Waiting for approval. This page changes once it is approved.'); }
+        else if (failure.code === 'revision_conflict') { submission.signature = null; show('This was changed elsewhere after you opened it. What you typed is still here.', true); }
         else if (['validation_error', 'forbidden', 'policy_denied', 'not_found'].includes(failure.code)) { submission.signature = null; show(uiFailure(failure)); }
-        else show(submission.signature ? "Couldn't confirm. Save again to retry the same change." : uiFailure(failure));
+        else show(submission.signature ? 'Could not confirm that this was saved. Saving again is safe.' : uiFailure(failure));
         return false;
       } finally { busy = false; if (ctx.current()) setBusy(false); }
     },
@@ -55,20 +53,15 @@ function recordSaver(ctx, {error, latest, setBusy}) {
         const fresh = await recordLoadTask(ctx);
         if (!ctx.current()) return;
         adopt(fresh); ctx.task.revision = fresh.revision; ctx.apply(fresh, {keepLocal: true});
-        show('Loaded the latest revision. Your edits are still in the form; review them and save again.');
+        show('This is the latest version. What you typed is still here; check it and save again.');
       } catch (failure) { if (ctx.current()) show(uiFailure(failure, {load: true}), true); }
     },
   };
 }
 
-const recordNode = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text != null) node.textContent = text; return node; };
 // Stored email links of either kind are historical references; they are never fetched, offered or opened as Context.
 const recordIsEmail = other => ['email_conversations', 'email_messages'].includes(other?.resource_type);
-function recordRetry(box, message, retry) {
-  box.replaceChildren(recordNode('span', 'muted', message + ' '));
-  const button = recordNode('button', 'quiet', 'Retry'); button.type = 'button'; button.onclick = retry;
-  box.append(button);
-}
+const recordRetry = (box, message, retry) => box.replaceChildren(stateBlock('failed', message, {run: retry}));
 
 // ---------------------------------------------------------------- Story
 // A Story's children use the Focus row presentation: the same type, Story and status markers, a compact
@@ -76,14 +69,14 @@ function recordRetry(box, message, retry) {
 // Story's own children. Nothing here pins, snoozes, drags or writes a Task.
 const RECORD_CHILD_PAGE = 25;
 function recordChildRow(ctx, task, depth, { expandable, expanded, onToggle }) {
-  const row = recordNode('article', 'record-child-row');
+  const row = elt('article', 'record-child-row');
   row.tabIndex = 0;
   row.setAttribute('role', 'group');
   row.setAttribute('aria-label', task.title || 'Untitled task');
   row.style.setProperty('--record-depth', String(depth));
-  const marker = recordNode('span', 'record-child-marker');
+  const marker = elt('span', 'record-child-marker');
   if (expandable) {
-    const toggle = recordNode('button', 'task-subtasks-toggle record-child-toggle');
+    const toggle = elt('button', 'task-subtasks-toggle record-child-toggle');
     toggle.type = 'button';
     toggle.setAttribute('aria-expanded', String(expanded));
     toggle.setAttribute('aria-label', (expanded ? 'Collapse' : 'Expand') + ' subtasks');
@@ -92,19 +85,19 @@ function recordChildRow(ctx, task, depth, { expandable, expanded, onToggle }) {
     marker.append(toggle);
   } else if (taskShowsState(task)) {
     const status = task.status || 'open';
-    const ball = recordNode('span', 'ball ' + status);
+    const ball = elt('span', 'ball ' + status);
     ball.setAttribute('role', 'img');
     ball.setAttribute('aria-label', 'Status: ' + (T_LABEL[status] || status));
-    ball.append(recordNode('span', 'core'));
+    ball.append(elt('span', 'core'));
     marker.append(ball);
   } else marker.innerHTML = taskTypeIcon(task.task_type);
-  const head = recordNode('span', 'record-child-head');
-  head.append(recordNode('strong', 'record-child-title', task.title || 'Untitled task'));
+  const head = elt('span', 'record-child-head');
+  head.append(elt('strong', 'record-child-title', task.title || 'Untitled task'));
   const chip = customerStateChip(task);
   if (chip) head.insertAdjacentHTML('beforeend', chip);
-  if (task.archived) head.append(recordNode('span', 'record-child-flag', 'Archived'));
+  if (task.archived) head.append(elt('span', 'record-child-flag', 'Archived'));
   row.append(marker, head);
-  const open = () => Promise.resolve(ctx.openTask(recordTaskLink(ctx, task))).catch(error => toast(uiFailure(error, {load: true})));
+  const open = () => Promise.resolve(ctx.openTask(recordTaskLink(ctx, task))).catch(error => say(uiFailure(error, {load: true}), {at: row, error: true}));
   row.onclick = event => { if (!event.target.closest('button')) open(); };
   row.onkeydown = event => { if (event.target === row && ['Enter', ' '].includes(event.key)) { event.preventDefault(); open(); } };
   return row;
@@ -116,7 +109,7 @@ function recordChildren(box, ctx) {
   box.innerHTML = `<div class="record-child-list" role="tree" aria-label="Child tasks"></div>
     <p class="muted record-child-status" data-children-loading>Loading child tasks…</p>
     <p class="muted" data-children-empty hidden>No child tasks.</p>
-    <div class="record-actions"><button type="button" class="quiet" data-children-more hidden>More child tasks</button><button type="button" class="quiet" data-children-retry hidden>Retry child tasks</button></div>
+    <div class="record-actions"><button type="button" class="btn-line btn-sm" data-children-more hidden>More child tasks</button><button type="button" class="btn-line btn-sm" data-children-retry hidden>Retry child tasks</button></div>
     <p class="ferr" role="alert" data-children-error hidden></p>`;
   const list = box.querySelector('.record-child-list'), loading = box.querySelector('[data-children-loading]');
   const empty = box.querySelector('[data-children-empty]'), more = box.querySelector('[data-children-more]');
@@ -148,19 +141,19 @@ function recordChildren(box, ctx) {
     const expandable = task.task_type === 'story', opened = expandable && expanded.has(task.id);
     container.append(recordChildRow(ctx, task, depth, {expandable, expanded: opened, onToggle: () => toggle(task)}));
     if (!opened) return;
-    const branch = branchOf(task.id), tree = recordNode('div', 'record-child-branch');
+    const branch = branchOf(task.id), tree = elt('div', 'record-child-branch');
     container.append(tree);
     if (branch.error) {
-      const failure = recordNode('p', 'ferr', branch.error); failure.setAttribute('role', 'alert');
-      const again = recordNode('button', 'quiet record-child-more', 'Retry child tasks'); again.type = 'button';
+      const failure = elt('p', 'ferr', branch.error); failure.setAttribute('role', 'alert');
+      const again = elt('button', 'btn-line btn-sm record-child-more', 'Retry child tasks'); again.type = 'button';
       again.onclick = () => loadBranch(task, false);
       tree.append(failure, again);
       return;
     }
     for (const child of branch.items) paintTask(tree, child, depth + 1);
-    if (branch.loading && !branch.loaded) tree.append(recordNode('p', 'muted record-child-status', 'Loading child tasks…'));
+    if (branch.loading && !branch.loaded) tree.append(elt('p', 'muted record-child-status', 'Loading child tasks…'));
     if (branch.cursor) {
-      const next = recordNode('button', 'quiet record-child-more', 'More child tasks'); next.type = 'button';
+      const next = elt('button', 'btn-line btn-sm record-child-more', 'More child tasks'); next.type = 'button';
       next.onclick = () => loadBranch(task, true);
       tree.append(next);
     }
@@ -243,7 +236,7 @@ function recordRelated(box, ctx, kind) {
   const email = kind === 'email';
   let generation = 0, cursor = null, edges = [];
   box.innerHTML = `<div class="record-link-list"></div><p class="muted" data-related-empty hidden>${email ? 'No historical email references.' : 'No linked Context.'}</p>
-    <div class="record-actions">${email ? '' : '<button type="button" class="quiet" data-related-add>Link Context</button>'}<button type="button" class="quiet" data-related-more hidden>More links</button></div><p class="ferr" role="alert" data-related-error hidden></p>`;
+    <div class="record-actions">${email ? '' : '<button type="button" class="btn-line btn-sm" data-related-add>Link Context</button>'}<button type="button" class="btn-line btn-sm" data-related-more hidden>More links</button></div><p class="ferr" role="alert" data-related-error hidden></p>`;
   const list = box.querySelector('.record-link-list'), empty = box.querySelector('[data-related-empty]'), more = box.querySelector('[data-related-more]'), error = box.querySelector('[data-related-error]');
   const item = () => ({type: 'task', id: ctx.task.id});
     const matches = other => other && other.type !== 'task' && (email ? recordIsEmail(other) : !recordIsEmail(other) && other.type !== 'agent');
@@ -252,15 +245,15 @@ function recordRelated(box, ctx, kind) {
     for (const edge of edges) {
       const other = edge.source?.type === 'task' && edge.source.id === ctx.task.id ? edge.target_item : edge.source_item;
       if (!matches(other)) continue;
-      const row = recordNode('div', 'record-link');
-      const open = recordNode('button', 'quiet record-link-open', other.label || 'Unavailable'); open.type = 'button';
+      const row = elt('div', 'record-link');
+      const open = elt('button', 'btn-line btn-sm record-link-open', other.label || 'Unavailable'); open.type = 'button';
       open.onclick = () => {
         // Presence selects the route: a callback that returns nothing must never fall through to a modal.
         const routed = ctx.openRelated ? ctx.openRelated(other) : (email ? historicalEmailOpen(other.label) : recordOpenContext(ctx, other));
-        return Promise.resolve(routed).catch(failure => toast(uiFailure(failure, {load: true})));
+        return Promise.resolve(routed).catch(failure => say(uiFailure(failure, {load: true}), {at: row, error: true}));
       };
-      const kindLabel = recordNode('span', 'muted', email ? 'Historical email' : contextItemType(other));
-      const remove = recordNode('button', 'quiet record-link-remove', 'Unlink'); remove.type = 'button'; remove.setAttribute('aria-label', 'Unlink ' + (other.label || 'item'));
+      const kindLabel = elt('span', 'muted', email ? 'Historical email' : contextItemType(other));
+      const remove = elt('button', 'btn-sm record-link-remove', 'Unlink'); remove.type = 'button'; remove.setAttribute('aria-label', 'Unlink ' + (other.label || 'item'));
       let key = null;
       remove.onclick = async () => {
         remove.disabled = true; key ||= newRequestId();
@@ -320,7 +313,7 @@ async function recordOpenContext(ctx, other, options = {}) {
   const host = options.host || null;
   const unavailable = message => {
     if (host) {
-      host.replaceChildren(recordNode('p', 'muted', message || 'This item is unavailable. It may have been removed, or you may not have access to it.'));
+      host.replaceChildren(elt('p', 'muted', message || 'This item is unavailable. It may have been removed, or you may not have access to it.'));
       host.firstChild.dataset.recordUnavailable = '';
       options.onUnavailable?.();
       return {dirty: () => false, dispose() { host.replaceChildren(); }};
@@ -342,7 +335,7 @@ async function recordOpenContext(ctx, other, options = {}) {
   if (isDocument && RECORD_SOURCE_KINDS.includes(kind) && typeof srcMountSource === 'function') {
     const scope = ctx.project ? {kind: 'project', id: ctx.project} : {kind: 'root'};
     if (host) {
-      const box = recordNode('div', 'record-context-source');
+      const box = elt('div', 'record-context-source');
       host.replaceChildren(box);
       srcMountSource(box, scope, other.id, {live: () => box.isConnected});
       return {dirty: () => false, dispose() { host.replaceChildren(); }};
@@ -356,13 +349,13 @@ async function recordOpenContext(ctx, other, options = {}) {
   if (['person', 'entity'].includes(item.type || other.type)) {
     const lines = [item.role, item.org, item.about, item.summary, item.email, item.phone].filter(Boolean);
     const paintDetail = box => {
-      box.append(recordNode('p', '', lines.join(' · ') || 'No further detail is recorded.'));
+      box.append(elt('p', '', lines.join(' · ') || 'No further detail is recorded.'));
       if (/^https?:\/\//.test(item.url || '')) {
-        const link = recordNode('a', '', 'Open link'); link.href = item.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; box.append(link);
+        const link = elt('a', '', 'Open link'); link.href = item.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; box.append(link);
       }
     };
     if (host) {
-      const box = recordNode('div', 'record-context-detail');
+      const box = elt('div', 'record-context-detail');
       host.replaceChildren(box); paintDetail(box);
       return {dirty: () => false, dispose() { host.replaceChildren(); }};
     }
@@ -384,7 +377,7 @@ function recordOpenDocument(ctx, other, item, options = {}) {
   function mount(box) {
     const alive = () => box.isConnected && (options.alive ? options.alive() : ctx.current());
     const unavailable = () => {
-      box.replaceChildren(recordNode('p', 'muted', 'This item is unavailable. It may have been removed, or you may not have access to it.'));
+      box.replaceChildren(elt('p', 'muted', 'This item is unavailable. It may have been removed, or you may not have access to it.'));
       box.firstChild.dataset.recordUnavailable = '';
       if (options.host) options.onUnavailable?.();
     };
@@ -419,23 +412,23 @@ function recordOpenDocument(ctx, other, item, options = {}) {
       paint(note ? true : data.complete !== false && !data.next_cursor, data.next_cursor);
     };
     const paint = (complete, cursor) => {
-      box.replaceChildren(recordNode('div', 'work-source', text));
-      if (complete) { box.append(recordNode('p', 'muted small', 'End of document.')); box.lastChild.dataset.recordComplete = ''; return; }
-      const more = recordNode('button', 'quiet', 'Read more'); more.type = 'button'; more.dataset.recordMore = '';
+      box.replaceChildren(elt('div', 'work-source', text));
+      if (complete) { box.append(elt('p', 'muted small', 'End of document.')); box.lastChild.dataset.recordComplete = ''; return; }
+      const more = elt('button', 'btn-line btn-sm', 'Read more'); more.type = 'button'; more.dataset.recordMore = '';
       more.onclick = () => read(true, cursor);
-      box.append(recordNode('p', 'muted small', 'Showing the first part of this document.'), more);
+      box.append(elt('p', 'muted small', 'Showing the first part of this document.'), more);
     };
     const conflict = () => {
-      box.replaceChildren(recordNode('p', 'muted', 'This document changed while you were reading, so the rest cannot be joined to what is shown. '));
+      box.replaceChildren(elt('p', 'muted', 'This document changed while you were reading, so the rest cannot be joined to what is shown. '));
       box.firstChild.dataset.recordChanged = '';
-      const again = recordNode('button', 'quiet', 'Read from the start'); again.type = 'button'; again.onclick = () => read(false);
+      const again = elt('button', 'btn-line btn-sm', 'Read from the start'); again.type = 'button'; again.onclick = () => read(false);
       box.append(again);
     };
     read(false);
     return {onShow: () => read(false)};
   }
   if (options.host) {
-    const box = recordNode('div', 'record-context-document'); box.setAttribute('aria-live', 'polite');
+    const box = elt('div', 'record-context-document'); box.setAttribute('aria-live', 'polite');
     options.host.replaceChildren(box);
     const mounted = mount(box);
     return {dirty: () => false, onShow: mounted?.onShow, dispose() { own++; options.host?.replaceChildren(); }};
@@ -457,7 +450,7 @@ function recordPickContext(ctx, onChoose) {
           if (!el.isConnected || own !== generation) return;
           list.replaceChildren();
           for (const found of (data.items || []).filter(other => !recordIsEmail(other))) {
-            const button = recordNode('button', 'quiet record-pick-option', found.label || 'Untitled'); button.type = 'button';
+            const button = elt('button', 'record-pick-option', found.label || 'Untitled'); button.type = 'button';
             button.onclick = async () => {
               if (busy) return; busy = true; button.disabled = true;
               try { await onChoose({type: found.type, id: found.id}); el.querySelector('.mx')?.click(); }
@@ -482,7 +475,7 @@ function recordAssociated(section, box, ctx, type) {
   const noun = type === 'signoff' ? 'Signoffs' : 'Actions';
   let generation = 0, cursor = null, items = [], loaded = false;
   box.innerHTML = `<p class="muted" data-associated-loading>Loading ${noun.toLowerCase()}…</p><div class="record-link-list"></div>
-    <div class="record-actions"><button type="button" class="quiet" data-associated-more hidden>More ${noun.toLowerCase()}</button><button type="button" class="quiet" data-associated-retry hidden>Retry ${noun.toLowerCase()}</button></div>
+    <div class="record-actions"><button type="button" class="btn-line btn-sm" data-associated-more hidden>More ${noun.toLowerCase()}</button><button type="button" class="btn-line btn-sm" data-associated-retry hidden>Retry ${noun.toLowerCase()}</button></div>
     <p class="ferr" role="alert" data-associated-error hidden></p>`;
   const list = box.querySelector('.record-link-list'), loading = box.querySelector('[data-associated-loading]');
   const more = box.querySelector('[data-associated-more]'), retry = box.querySelector('[data-associated-retry]'), error = box.querySelector('[data-associated-error]');
@@ -490,16 +483,16 @@ function recordAssociated(section, box, ctx, type) {
   const present = () => {
     list.replaceChildren();
     for (const item of items) {
-      const row = recordNode('div', 'record-link');
-      const open = recordNode('button', 'quiet record-link-open', item.label || 'Unavailable'); open.type = 'button';
+      const row = elt('div', 'record-link');
+      const open = elt('button', 'btn-line btn-sm record-link-open', item.label || 'Unavailable'); open.type = 'button';
       // A canonical item carries its own scope; an omitted one inherits the Story's.
       const other = {...item, resource_type: type === 'signoff' ? 'signoffs' : 'action_logs',
         project_id: Object.hasOwn(item, 'project_id') ? item.project_id : (ctx.task.project_id ?? null)};
       open.onclick = () => {
         const routed = ctx.openRelated ? ctx.openRelated(other) : (typeof taskProgressOpenReference === 'function' ? taskProgressOpenReference(ctx.project, other) : null);
-        return Promise.resolve(routed).catch(failure => toast(uiFailure(failure, {load: true})));
+        return Promise.resolve(routed).catch(failure => say(uiFailure(failure, {load: true}), {at: row, error: true}));
       };
-      row.append(open, recordNode('span', 'muted', [type === 'signoff' ? 'Signoff' : 'Action', item.state].filter(Boolean).join(' · ')));
+      row.append(open, elt('span', 'muted', [type === 'signoff' ? 'Signoff' : 'Action', item.state].filter(Boolean).join(' · ')));
       list.append(row);
     }
     loading.hidden = true; error.hidden = true; retry.hidden = true;
@@ -569,7 +562,7 @@ function recordActivityActor(note) {
 function recordActivity(box, ctx) {
   let generation = 0, cursor = null;
   const notes = new Map();
-  box.innerHTML = '<ol class="record-activity" aria-label="Recent activity"></ol><p class="muted" data-activity-empty hidden>No activity yet.</p><div class="record-actions"><button type="button" class="quiet" data-activity-older hidden>Older activity</button><button type="button" class="quiet" data-activity-refresh>Refresh activity</button></div><p class="ferr" role="alert" data-activity-error hidden></p>';
+  box.innerHTML = '<ol class="record-activity" aria-label="Recent activity"></ol><p class="muted" data-activity-empty hidden>No activity yet.</p><div class="record-actions"><button type="button" class="btn-line btn-sm" data-activity-older hidden>Older activity</button><button type="button" class="btn-line btn-sm" data-activity-refresh>Refresh activity</button></div><p class="ferr" role="alert" data-activity-error hidden></p>';
   const list = box.querySelector('.record-activity'), empty = box.querySelector('[data-activity-empty]'), older = box.querySelector('[data-activity-older]'), error = box.querySelector('[data-activity-error]');
   const present = () => {
     list.replaceChildren();
@@ -579,16 +572,16 @@ function recordActivity(box, ctx) {
     for (const note of rows) {
       const actor = recordActivityActor(note), stamp = recordActivityStamp(note.created_at, previous);
       previous = stamp?.day || previous;
-      const entry = recordNode('li', 'record-activity-entry' + (note.entry_kind === 'system' ? ' record-activity-system' : ''));
-      const avatar = recordNode('span', 'record-activity-avatar'); avatar.setAttribute('aria-hidden', 'true'); avatar.innerHTML = actor.html;
-      const main = recordNode('div', 'record-activity-main'), head = recordNode('div', 'record-activity-head');
-      head.append(recordNode('strong', 'record-activity-actor', actor.name));
-      if (note.title && note.title !== 'Message') head.append(recordNode('span', 'record-activity-title', note.title));
-      main.append(head, recordNode('div', 'record-activity-body', note.body || ''));
-      const time = recordNode('time', 'record-activity-stamp');
+      const entry = elt('li', 'record-activity-entry' + (note.entry_kind === 'system' ? ' record-activity-system' : ''));
+      const avatar = elt('span', 'record-activity-avatar'); avatar.setAttribute('aria-hidden', 'true'); avatar.innerHTML = actor.html;
+      const main = elt('div', 'record-activity-main'), head = elt('div', 'record-activity-head');
+      head.append(elt('strong', 'record-activity-actor', actor.name));
+      if (note.title && note.title !== 'Message') head.append(elt('span', 'record-activity-title', note.title));
+      main.append(head, elt('div', 'record-activity-body', note.body || ''));
+      const time = elt('time', 'record-activity-stamp');
       if (note.created_at) { time.dateTime = note.created_at; time.title = workDate(note.created_at); }
-      if (stamp?.label) time.append(recordNode('span', 'record-activity-date', stamp.label));
-      if (stamp?.day.time) time.append(recordNode('span', 'record-activity-clock', stamp.day.time));
+      if (stamp?.label) time.append(elt('span', 'record-activity-date', stamp.label));
+      if (stamp?.day.time) time.append(elt('span', 'record-activity-clock', stamp.day.time));
       entry.append(avatar, main, time);
       list.append(entry);
     }
@@ -612,12 +605,12 @@ function recordActivity(box, ctx) {
 }
 
 function recordSection(title) {
-  const section = recordNode('section', 'record-section');
-  const head = recordNode('div', 'record-section-head');
-  head.append(recordNode('h4', '', title));
-  const tools = recordNode('span', 'record-section-tools'); head.append(tools);
+  const section = elt('section', 'record-section');
+  const head = elt('div', 'record-section-head');
+  head.append(elt('h4', '', title));
+  const tools = elt('span', 'record-section-tools'); head.append(tools);
   section.append(head);
-  const body = recordNode('div', 'record-section-body'); section.append(body);
+  const body = elt('div', 'record-section-body'); section.append(body);
   return {section, body, tools};
 }
 
@@ -627,7 +620,7 @@ function recordSection(title) {
 // by field id. With no record type active for its base there is nothing to choose, so only those values are shown; with
 // none on the record either the section is not shown.
 function recordTypeSection(ctx) {
-  const section = recordNode('section', 'record-section record-type-section');
+  const section = elt('section', 'record-section record-type-section');
   let shown = null, editor = null, actions = null, saver = null, commit = null;
   const types = () => typeof taskRecordTypes !== 'undefined' ? taskRecordTypes : [];
   const relevant = task => !!task.record_type || types().some(item => item.based_on === (task.task_type || 'task'));
@@ -646,14 +639,14 @@ function recordTypeSection(ctx) {
     }
     section.innerHTML = `<div class="task-type-detail">${taskTypeFields(task, {sameBase: true})}${efActionsHtml({save: 'data-record-type-save', discard: 'data-record-type-discard'})}</div>
       ${list}
-      <div class="record-actions"><button type="button" class="quiet" data-record-type-latest hidden>Use latest revision</button></div><p class="ferr" role="alert" data-record-type-error hidden></p>`;
+      <div class="record-actions"><button type="button" class="btn-line btn-sm" data-record-type-latest hidden>Load the latest</button></div><p class="ferr" role="alert" data-record-type-error hidden></p>`;
     const box = section.querySelector('.task-type-detail');
     editor = taskTypeMount(box, ctx.project, task, {saved: true, sameBase: true});
     const discard = () => { saver.show(''); editor.reset(); actions.sync(); };
     const save = commit = async () => {
       const changes = taskTypeChanges(shown, editor.values());
       if (!Object.keys(changes).length) { saver.show('There are no type changes to save.'); return true; }
-      return saver.run(changes, () => { paint(); ctx.typeShown?.(); });
+      return saver.run(changes, () => { paint(); ctx.typeShown?.(); }, discard);
     };
     actions = efActions(box.querySelector('.ef-actions'), {isDirty: dirty, onSave: save, onDiscard: discard});
     saver = recordSaver(ctx, {error: section.querySelector('[data-record-type-error]'), latest: section.querySelector('[data-record-type-latest]'),
@@ -682,11 +675,11 @@ function recordTypeSection(ctx) {
 
 function recordStoryMount(el, ctx) {
   const parts = {};
-  const overview = recordNode('section', 'record-section record-story-overview');
+  const overview = elt('section', 'record-section record-story-overview');
   overview.innerHTML = `<div class="record-section-head"><h4>Overview</h4><span class="record-section-tools"></span></div>
     <textarea class="editable-field" data-story-overview aria-label="Story overview" rows="3" maxlength="20000" placeholder="No overview yet."></textarea>
     ${efActionsHtml({save: 'data-story-save', discard: 'data-story-discard'})}
-    <div class="record-actions"><button type="button" class="quiet" data-story-latest hidden>Use latest revision</button></div>
+    <div class="record-actions"><button type="button" class="btn-line btn-sm" data-story-latest hidden>Load the latest</button></div>
     <p class="ferr" role="alert" data-story-error hidden></p>`;
   const field = overview.querySelector('[data-story-overview]');
   let base = ctx.task.overview || '';
@@ -696,7 +689,7 @@ function recordStoryMount(el, ctx) {
   const saveOverview = async () => {
     if (field.value === base) { saver.show('The overview has no changes to save.'); return true; }
     const value = field.value;
-    const saved = await saver.run({overview: value}, () => { base = value; parts.links?.refresh(); parts.activity?.refresh(); });
+    const saved = await saver.run({overview: value}, () => { base = value; parts.links?.refresh(); parts.activity?.refresh(); }, discardEdit);
     if (saved) { fieldApi.set(base); overviewActions.sync(); }
     return saved;
   };
@@ -738,18 +731,18 @@ function recordStoryMount(el, ctx) {
 // ---------------------------------------------------------------- Customer
 function recordCustomerMount(el, ctx) {
   const task = ctx.task;
-  const form = recordNode('section', 'record-section');
+  const form = elt('section', 'record-section');
   form.innerHTML = `<h4 class="ef-section-title">Customer</h4><p class="record-archived" data-customer-archived hidden>Archived</p>
     <div class="ef-stack"><label class="ef-label">Name<input class="editable-field ef-title" data-customer-name maxlength="1000" autocomplete="off" value="${esc(task.title || '')}"></label>
     ${customerFieldsHtml(task)}
     <label class="ef-label">Summary<textarea class="editable-field" data-customer-summary rows="3" maxlength="20000">${esc(task.overview || '')}</textarea></label></div>
     ${efActionsHtml({save: 'data-customer-save', discard: 'data-customer-discard'})}
-    <div class="record-actions"><button type="button" class="quiet" data-customer-archive></button><button type="button" class="quiet" data-customer-latest hidden>Use latest revision</button></div><p class="ferr" role="alert" data-customer-error hidden></p>`;
+    <div class="record-actions"><button type="button" class="btn-line btn-sm" data-customer-archive></button><button type="button" class="btn-line btn-sm" data-customer-latest hidden>Load the latest</button></div><p class="ferr" role="alert" data-customer-error hidden></p>`;
   const fields = form.querySelector('[data-task-customer]');
   fields.hidden = false;
   const input = {name: form.querySelector('[data-customer-name]'), summary: form.querySelector('[data-customer-summary]'), kind: fields.querySelector('[data-customer-kind]'), state: fields.querySelector('[data-customer-state]')};
   const states = customerStatesMount(fields, ctx.project);
-  const stateButton = recordNode('button', 'quiet ef-inline-btn', 'Set state'); stateButton.type = 'button'; stateButton.dataset.customerSaveState = '';
+  const stateButton = elt('button', 'btn-line btn-sm ef-inline-btn', 'Set state'); stateButton.type = 'button'; stateButton.dataset.customerSaveState = '';
   input.state.after(stateButton);
   const archive = form.querySelector('[data-customer-archive]');
   let base;
@@ -794,7 +787,7 @@ function recordCustomerMount(el, ctx) {
       if ('overview' in changes) base.overview = changes.overview;
       adopt(fresh);
       parts.links?.refresh(); parts.activity?.refresh();
-    });
+    }, discardDetails);
   };
   const discardDetails = () => {
     saver.show('');
@@ -811,7 +804,8 @@ function recordCustomerMount(el, ctx) {
     input.state.value = value;
     if (value === base.customer_state) { saver.show('The state is unchanged.'); return; }
     // The engine answers with the label's canonical spelling (an equal existing label keeps its first spelling).
-    saver.run({customer_state: value}, fresh => { base.customer_state = value; adopt(fresh); states.load(); parts.links?.refresh(); parts.activity?.refresh(); });
+    saver.run({customer_state: value}, fresh => { base.customer_state = value; adopt(fresh); states.load(); parts.links?.refresh(); parts.activity?.refresh(); },
+      () => { input.state.value = base.customer_state; settleFields(); });
   };
   archive.onclick = () => {
     // Archiving is its own explicit write on the existing flag; a state label never does it.
@@ -864,105 +858,3 @@ function recordEmailMount(el) {
 }
 
 const RECORD_RENDERERS = {story: recordStoryMount, customer: recordCustomerMount, email: recordEmailMount};
-
-// Wraps a record region once: [button bar] over [panel | main], where `main` keeps the region's existing children
-// (the conversation) untouched. Returns the controller kept on the host.
-function recordSurfaceMount(host, options) {
-  const existing = host._recordSurface;
-  if (existing) return existing.update(options);
-  if (!RECORD_PANELS[options?.task?.task_type]) return null;
-  let opts = options, open = false, disposed = false, content = null, loadGeneration = 0;
-  const task = {...opts.task}, scope = opts.project || null, type = task.task_type, id = ++recordPanelSequence;
-  const main = recordNode('div', 'record-main');
-  while (host.firstChild) main.append(host.firstChild);
-  host.classList.add('record-surface');
-  host.dataset.recordType = type;
-  const bar = recordNode('div', 'record-bar');
-  const toggle = recordNode('button', 'quiet record-toggle'); toggle.type = 'button';
-  toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-controls', `record-panel-${id}`);
-  toggle.innerHTML = `${taskTypeIcon(type)}<span>${esc(RECORD_PANELS[type])}</span>`;
-  toggle.querySelector('.task-type-icon')?.removeAttribute('role'); toggle.querySelector('.task-type-icon')?.removeAttribute('aria-label'); toggle.querySelector('.task-type-icon')?.setAttribute('aria-hidden', 'true');
-  bar.append(toggle);
-  const panel = document.createElement('aside');
-  panel.id = `record-panel-${id}`; panel.className = 'record-panel'; panel.hidden = true; panel.setAttribute('aria-label', RECORD_PANELS[type]);
-  const body = recordNode('div', 'record-body');
-  body.append(panel, main);
-  host.append(bar, body);
-  const ctx = {
-    task, project: scope,
-    current: () => !disposed && host.isConnected && host._recordSurface === controller,
-    // A saved change updates the shared snapshot and tells the opening surface (title, revision, Focus row).
-    apply(fresh, {keepLocal = false} = {}) {
-      Object.assign(task, fresh);
-      if (!keepLocal) opts.onTask?.(task);
-    },
-    openTask: link => opts.openTask?.(link),
-    beforeNavigate: () => opts.beforeNavigate?.(),
-  };
-  function paintMessage(text, retry) {
-    panel.replaceChildren();
-    if (retry) recordRetry(panel, text, retry); else panel.append(recordNode('p', 'muted', text));
-  }
-  async function load() {
-    const own = ++loadGeneration;
-    paintMessage('Loading…');
-    try {
-      const fresh = await recordLoadTask(ctx);
-      if (own !== loadGeneration || !ctx.current()) return;
-      Object.assign(task, fresh);
-      panel.replaceChildren();
-      content = RECORD_RENDERERS[type](panel, ctx);
-    } catch (error) {
-      if (own === loadGeneration && ctx.current()) paintMessage(uiFailure(error, {load: true}), load);
-    }
-  }
-  function show() {
-    if (open || disposed) return;
-    open = true; panel.hidden = false; host.classList.add('record-panel-open'); toggle.setAttribute('aria-expanded', 'true');
-    if (content) content.onShow(); else load();
-  }
-  // Closing only hides: unsaved edits and the conversation beside it are left exactly as they are.
-  function hide() {
-    if (!open) return;
-    open = false; panel.hidden = true; host.classList.remove('record-panel-open'); toggle.setAttribute('aria-expanded', 'false');
-  }
-  toggle.onclick = () => (open ? hide() : show());
-  function dispose() {
-    if (disposed) return;
-    disposed = true; loadGeneration++;
-    content?.dispose?.();
-    while (main.firstChild) host.append(main.firstChild);
-    bar.remove(); body.remove();
-    host.classList.remove('record-surface', 'record-panel-open'); delete host.dataset.recordType;
-    if (host._recordSurface === controller) delete host._recordSurface;
-  }
-  // A different linked email conversation replaces the chain being read.
-  function adoptEmail(id) {
-    if (type !== 'email' || !id || id === task.email_conversation_id) return;
-    task.email_conversation_id = id;
-    content?.dispose?.(); content = null;
-    if (open) load();
-  }
-  const controller = host._recordSurface = {
-    open: show, close: hide, isOpen: () => open, hasUnsaved: () => !!content?.dirty(), dispose,
-    update(next) {
-      const nextTask = next?.task;
-      if (!nextTask || nextTask.id !== task.id || (next.project || null) !== scope || nextTask.task_type !== type) {
-        dispose();
-        return recordSurfaceMount(host, next);
-      }
-      opts = next;
-      adoptEmail(nextTask.email_conversation_id);
-      return controller;
-    },
-    // A newer authoritative snapshot of this Task (from a save made elsewhere): the write revision and every clean control
-    // move to it, while unsaved panel edits stay exactly as typed.
-    sync(fresh) {
-      if (disposed || !fresh || String(fresh.id) !== String(task.id)) return;
-      for (const key of ['revision', 'title', 'overview', 'archived', 'customer_kind', 'customer_state', 'customer_profile']) if (key in fresh) task[key] = fresh[key];
-      content?.adopt?.(fresh);
-      adoptEmail(fresh.email_conversation_id);
-    },
-  };
-  return controller;
-}

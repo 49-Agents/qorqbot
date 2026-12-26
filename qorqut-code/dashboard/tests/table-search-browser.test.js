@@ -30,7 +30,7 @@ test('typing goes on where it was after the rows found are drawn', {skip}, async
         return {items: [table], next_cursor: null};
       };
     });
-    await page.addScriptTag({path: path.join(root, 'js/tables.js')});
+    for (const file of ['feedback', 'tables']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
     await page.evaluate(async () => { await renderTables(document.querySelector('#content')); await dataOpenTable('t1'); });
     await page.locator('#data-row-query').click();
     await page.keyboard.type('inv');

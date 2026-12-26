@@ -21,11 +21,11 @@ test('pills have no outline, read nothing until clicked, and open a PDF over the
     await page.addStyleTag({content: ':root{--fg:#eeeeee;--fg-2:#aaaaaa;--bg:#111111;--line:#333;--line-2:#444;--hover:#222;--sans:sans-serif}'});
     for (const file of ['app.css', 'css/signoffs.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(() => {
-      window.esc = v => String(v ?? ''); window.coreData = x => x; window.toast = () => {}; window.reads = [];
+      window.esc = v => String(v ?? ''); window.coreData = x => x; window.reads = [];
       const meta = {preview_kind: 'pdf', binary: true, name: 'contract.pdf', urls: {pdf: '/api/root/files/pdf?path=files%2Fcontract.pdf'}};
       window.fetch = async url => { reads.push(String(url)); return new Response(JSON.stringify({status: 'ok', data: meta}), {headers: {'Content-Type': 'application/json'}}); };
     });
-    for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
+    for (const file of ['js/feedback.js', 'js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.evaluate(() => {
       const source = document.createElement('div');
       source.innerHTML = '<div class="sg-rationale"><a class="safe-link" href="/files/view?path=files/contract.pdf">Linden contract</a></div>';
@@ -86,11 +86,11 @@ test('a video attachment opens as a player from the video route', {skip: (!chrom
     await page.setContent('<div class="agpad" style="height:900px"><section class="agfocus" style="height:100%"><div class="sg sg-focus"><div class="sg-detail"><div class="sg-attachments" id="host"></div></div></div></section></div>');
     for (const file of ['app.css', 'css/signoffs.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(() => {
-      window.esc = v => String(v ?? ''); window.coreData = x => x; window.toast = () => {}; window.reads = [];
+      window.esc = v => String(v ?? ''); window.coreData = x => x; window.reads = [];
       const meta = {preview_kind: 'video', binary: true, name: 'walkthrough.mp4', urls: {video: '/api/root/files/video?path=notes%2Fwalkthrough.mp4'}};
       window.fetch = async url => { reads.push(String(url)); return new Response(JSON.stringify({status: 'ok', data: meta}), {headers: {'Content-Type': 'application/json'}}); };
     });
-    for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
+    for (const file of ['js/feedback.js', 'js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.evaluate(() => {
       const source = document.createElement('div');
       source.innerHTML = '<div class="sg-rationale"><a class="safe-link" href="/files/view?path=notes/walkthrough.mp4">Walkthrough</a></div>';
@@ -118,11 +118,11 @@ test('the cover lines up with its pane under the text-size and pane zoom', {skip
     await page.addStyleTag({content: '.sg-detail { transform: translateZ(0); margin: 40px 15px }'});
     for (const file of ['app.css', 'css/signoffs.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(() => {
-      window.esc = v => String(v ?? ''); window.coreData = x => x; window.toast = () => {};
+      window.esc = v => String(v ?? ''); window.coreData = x => x;
       const meta = {preview_kind: 'pdf', binary: true, name: 'contract.pdf', urls: {pdf: '/api/root/files/pdf?path=files%2Fcontract.pdf'}};
       window.fetch = async () => new Response(JSON.stringify({status: 'ok', data: meta}), {headers: {'Content-Type': 'application/json'}});
     });
-    for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
+    for (const file of ['js/feedback.js', 'js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
     await page.evaluate(() => {
       const source = document.createElement('div');
       source.innerHTML = '<div class="sg-rationale"><a class="safe-link" href="/files/view?path=files/contract.pdf">Contract</a></div>';
@@ -171,7 +171,7 @@ test('a Signoff HTML link opens the sandboxed file reader with Preview, Source a
       {kind: 'html', text: html, rendered: html, frame_prefix: '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'});
     await page.setContent('<main class="agfocus" style="height:90vh"><div class="sg-attachments"></div></main>');
     await page.addStyleTag({path: path.join(root, 'css/signoffs.css')});
-    for (const file of ['chat-view.js', 'signoff-attachments.js']) await page.addScriptTag({path: path.join(root, 'js', file)});
+    for (const file of ['feedback.js', 'chat-view.js', 'signoff-attachments.js']) await page.addScriptTag({path: path.join(root, 'js', file)});
     await page.evaluate(href => {
       const source = document.createElement('div'), report = document.createElement('div'), link = document.createElement('a');
       report.className = 'sg-report'; link.className = 'safe-link'; link.href = href; link.textContent = 'Operating map';

@@ -4,7 +4,7 @@ function globalProgressMount(host) {
   const signal = pageReads.signal;
   const metrics = [['tasks_done','Tasks done','gp-tasks'],['inbox_messages','Inbox messages','gp-inbox'],['learnings_accepted','Accepted learnings','gp-learnings']];
   let days = 30, rows = null;
-  host.innerHTML = `<section class="global-progress" aria-label="Project activity"><header><div class="global-progress-periods" role="group" aria-label="Chart period">${[30,120,365].map(n=>`<button type="button" data-days="${n}" aria-pressed="${n===days}">${n} days</button>`).join('')}</div><div class="global-progress-legend">${metrics.map(([,label,cls])=>`<span class="${cls}">${label}</span>`).join('')}</div></header><div class="global-progress-plot" role="status">Loading activity…</div></section>`;
+  host.innerHTML = `<section class="global-progress" aria-label="Project activity"><header><div class="seg" role="group" aria-label="Chart period">${[30,120,365].map(n=>`<button type="button" data-days="${n}" aria-pressed="${n===days}">${n} days</button>`).join('')}</div><div class="global-progress-legend">${metrics.map(([,label,cls])=>`<span class="${cls}">${label}</span>`).join('')}</div></header><div class="global-progress-plot" role="status">Loading activity…</div></section>`;
   const plot = host.querySelector('.global-progress-plot');
   const current = () => host.isConnected && !signal.aborted;
   const dateLabel = date => sjDayLabel(date);   // server dates are installation calendar days
@@ -59,7 +59,7 @@ function globalProgressMount(host) {
       draw();
     } catch(error) {
       if(!current())return;plot.textContent='Activity unavailable. ';
-      const retry=document.createElement('button');retry.type='button';retry.textContent='Retry';retry.onclick=load;plot.appendChild(retry);
+      const retry=document.createElement('button');retry.type='button';retry.className='btn-line btn-sm';retry.textContent='Try again';retry.onclick=load;plot.appendChild(retry);
     }
   }
   let lastWidth = plot.clientWidth;

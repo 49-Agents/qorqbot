@@ -20,6 +20,7 @@ test('rows removed by a trim leave the page and the feed stays at the bottom', {
     await page.addStyleTag({content: '.gchat-msg { min-height: 60px; }'});
     await page.evaluate(() => { window.esc = v => String(v ?? ''); window.agentGlyph = () => ''; });
     await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+    await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     const result = await page.evaluate(async () => {
       const rows = (from, to) => Array.from({length: to - from}, (_, i) => ({key: 'e' + (from + i), id: 'e' + (from + i), position: from + i, speaker: 'user', text: 'message ' + (from + i), timestamp: 1700000000000}));

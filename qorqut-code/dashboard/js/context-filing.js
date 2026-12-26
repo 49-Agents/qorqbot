@@ -1,4 +1,4 @@
-// Which client and model file into shared Context: one row in Settings > Model/Provider, right under the agents' rows.
+// Which client and model file into shared Context: one row in Settings > Agents, right under the agents' rows.
 // Server (qorqut/shared_context/filing_settings.py), owner only:
 //   GET  /root/context-filing -> {client, model, effective_client, effective_model, model_default, model_fits, coordinator_client,
 //                                 automatic_client, clients: {claude: {ready}, codex: {ready}}, defaults, suggestions, fixed}
@@ -61,7 +61,7 @@ const contextFiling = (() => {
     const stale = !v.fits && !!v.model;
     const model = v.effectiveModel || v.defaults[using];
     let notice = `Files with ${NAMES[using]}, ${model}.`;
-    if (!v.ready[using]) notice = `${NAMES[using]} isn’t connected yet, so nothing can be filed into Context. Connect it under Clients above${v.ready[using === 'claude' ? 'codex' : 'claude'] ? `, or choose ${NAMES[using === 'claude' ? 'codex' : 'claude']}` : ''}.`;
+    if (!v.ready[using]) notice = `${NAMES[using]} isn’t connected yet, so nothing can be filed into Context. Connect it under Claude Code and Codex above${v.ready[using === 'claude' ? 'codex' : 'claude'] ? `, or choose ${NAMES[using === 'claude' ? 'codex' : 'claude']}` : ''}.`;
     if (stale) notice = `“${v.model}” is not a ${NAMES[using]} model, so ${NAMES[using]} files with ${v.defaults[using]}. Choose a model for it below.`;
     if (v.fixed) notice = `This service was started with its own Context configuration (${NAMES[v.fixed.client]}, ${v.fixed.model}), which decides until Qorqbot starts without it. Your choice here is kept for then.`;
     return {client: v.client, model: stale ? '' : v.model, placeholder: v.defaults[using], choices,

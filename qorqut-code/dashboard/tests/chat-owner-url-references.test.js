@@ -19,6 +19,7 @@ async function openChatPage(browser) {
     window.post = () => new Promise(() => {});
   });
   await page.addScriptTag({path: path.join(root, 'js/safe-links.js')});
+  await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
   await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
   return page;
 }

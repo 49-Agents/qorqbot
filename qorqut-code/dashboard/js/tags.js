@@ -35,10 +35,8 @@ function tagPickerMount(host, {project = null, labels = [], onChange = null, dis
   const paintChips = () => {
     chips.replaceChildren();
     for (const tag of value) {
-      const chip = document.createElement('span'); chip.className = 'chip tag-chip';
-      const text = document.createElement('span'); text.textContent = tag;
-      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'quiet tag-remove';
-      remove.setAttribute('aria-label', `Remove tag ${tag}`); remove.textContent = '×'; remove.disabled = disabled;
+      const chip = elt('span', 'chip tag-chip'), text = elt('span', '', tag), remove = elt('button', 'tag-remove', '×');
+      remove.type = 'button'; remove.disabled = disabled; remove.setAttribute('aria-label', `Remove tag ${tag}`);
       remove.onclick = () => { value = value.filter(item => item !== tag); paintChips(); emit(); };
       chip.append(text, remove); chips.append(chip);
     }
@@ -56,15 +54,14 @@ function tagPickerMount(host, {project = null, labels = [], onChange = null, dis
     const own = ++generation, query = input.value.trim();
     let found = [];
     try { found = await tagCatalogSearch(project, query); error.hidden = true; }
-    catch (failure) { if (own === generation && host.isConnected) { error.textContent = "Couldn't load. Retry"; error.hidden = false; } }
+    catch (failure) { if (own === generation && host.isConnected) { error.textContent = 'Could not load the tags.'; error.hidden = false; } }
     if (own !== generation || !host.isConnected) return;
     found = found.filter(item => !value.some(have => tagKey(have) === tagKey(item)));
     const exact = query && (found.some(item => tagKey(item) === tagKey(query)) || value.some(item => tagKey(item) === tagKey(query)));
     const options = [...found.map(item => ({label: item, create: false})), ...(query && !exact && tagValid(query) ? [{label: query, create: true}] : [])];
     menu.replaceChildren();
     for (const option of options) {
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'quiet tag-option'; button.setAttribute('role', 'option');
-      button.textContent = option.create ? `Create “${option.label}”` : option.label; button.dataset.tag = option.label;
+      const button = elt('button', 'tag-option', option.create ? `Create “${option.label}”` : option.label); button.type = 'button'; button.setAttribute('role', 'option');
       button.onmousedown = event => event.preventDefault();
       button.onclick = () => add(option.label);
       menu.append(button);

@@ -29,7 +29,7 @@ test('the page loads the card after the corner stack it stands in', () => {
 const STYLES = [...fs.readFileSync(path.join(__dirname, '../index.html'), 'utf8').matchAll(/<link rel="stylesheet" href="\/([^"]+)">/g)]
   .map(found => path.join(__dirname, '..', found[1]));
 
-async function open(t, notices, refuse = false, chrome = true) {
+async function open(t, notices, refuse = false) {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   t.after(() => browser.close());
   const page = await browser.newPage({viewport: {width: 1120, height: 800}});
@@ -37,13 +37,13 @@ async function open(t, notices, refuse = false, chrome = true) {
   await page.setContent('<main class="app">Dashboard</main>');
   assert.ok(STYLES.length > 50);
   for (const file of STYLES) await page.addStyleTag({path: file});
-  await page.evaluate(([values, refused, chrome]) => {
+  await page.evaluate(([values, refused]) => {
     window.esc = value => String(value ?? '');
     window.coreData = value => { if (value.error) throw new Error(value.error); return value; };
     window.PAUSE = 'Qorqbot is paused for maintenance. Try again in a minute.';
     Object.assign(window, {notices: values, posts: [], reads: 0, refused, failing: false});
     window.api = async url => {
-      if (url !== '/root/backup-notices') return {chrome_installed: chrome};
+      if (url !== '/root/backup-notices') return {};
       window.reads += 1;
       if (window.failing) throw new Error('restarting');
       return {notices: window.notices};
@@ -54,7 +54,7 @@ async function open(t, notices, refuse = false, chrome = true) {
       window.notices = window.notices.filter(item => item.id !== body.close);
       return {notices: window.notices};
     };
-  }, [notices, refuse, chrome]);
+  }, [notices, refuse]);
   await page.addScriptTag({path: path.join(__dirname, '../js/setup-notice.js')});
   await page.addScriptTag({path: path.join(__dirname, '../js/backup-notice.js')});
   return {page, bars: page.locator('.setup-notices .backup-notice')};
@@ -79,22 +79,20 @@ test('cards stay until each is closed, and closing is saved', {skip}, async t =>
   assert.deepStrictEqual(await page.evaluate(() => window.posts), [['/root/backup-notices', {close: 'a'}]]);
 });
 
-test('only the cards about backups show in the corner; the Chrome notice and the Signoff notices stay hidden beside them', {skip}, async t => {
-  const {page, bars} = await open(t, [], false, false);
-  await page.locator('.chrome-notice').waitFor({state: 'attached'});
+test('only the cards about backups show in the corner; the Signoff notices stay hidden beside them', {skip}, async t => {
+  const {page, bars} = await open(t, []);
   await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<div id="sg-toast-host"><div>A signoff waits</div></div>'));
-  const others = async () => [await page.locator('.chrome-notice').isVisible(), await page.locator('#sg-toast-host > div').isVisible()];
-  assert.deepStrictEqual(await others(), [false, false]);
+  const others = () => page.locator('#sg-toast-host > div').isVisible();
+  assert.strictEqual(await others(), false);
   assert.strictEqual(await page.locator('.setup-notices').isVisible(), false);
   await page.evaluate(item => { window.notices = [item]; }, FAILED);
   await page.clock.runFor(notice.CHECK_MS);
   await bars.getByText(FAILED.text).waitFor();
-  assert.strictEqual(await page.locator('.chrome-notice').count(), 1);
-  assert.deepStrictEqual(await others(), [false, false]);
+  assert.strictEqual(await others(), false);
   await bars.getByRole('button', {name: 'Dismiss'}).click();
   await bars.waitFor({state: 'detached'});
   assert.strictEqual(await page.locator('.setup-notices').isVisible(), false);
-  assert.deepStrictEqual(await others(), [false, false]);
+  assert.strictEqual(await others(), false);
 });
 
 test('a later failure is a new card, and a good backup takes the old one away', {skip}, async t => {

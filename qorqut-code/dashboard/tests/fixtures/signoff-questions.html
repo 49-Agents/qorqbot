@@ -13,7 +13,7 @@ const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
 let sequence=0;
 const newRequestId = () => 'request-'+(++sequence);
 const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
-const taskProjectLabel=()=> 'Demo', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const taskProjectLabel=()=> 'Demo', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
 const choice = id => ({id,label:id === 'yes' ? 'Yes' : 'No',explanation:id === 'yes' ? 'Use this option.' : 'Choose another approach.'});
 const form = () => ({schema_version:2,kind:'question',title:'Plan the workshop',explanation:'Confirm the room and materials together.',response_policy:'owner_only',questions:[
   {id:'location',prompt:'Use the main room?',selection_mode:'single',required:true,notes_required:false,choices:[choice('yes'),choice('no')]},
@@ -29,7 +29,7 @@ items.draft.draft_review={values:{body:'Initial draft'},revision:1}; items.draft
 for(const id of ['legacy','request','decision','talked','ack']) items[id].input={title:'One question',explanation:'Answer it.',kind:id==='ack'?'acknowledge':id==='request'?'request':'question',selection_mode:'none',notes_required:id!=='ack',choices:[],response_policy:'owner_only'};
 items.decision.input={...items.decision.input,selection_mode:'single',notes_required:false,choices:[{id:'approve',label:'Approve',explanation:'Yes'},{id:'reject',label:'Reject',explanation:'No'}]};
 Object.assign(items.talked,{state:'answered',actionable:false,decision:{kind:'respond',by:'owner',at:'2026-11-10T12:15:00Z',selected_choices:[],message_id:null,talk_first:true}});
-const TOMORROW=new Date(Date.now()+20*3600000), remSnoozeTime=()=>TOMORROW, storeLocalChange=()=>{};
+const TOMORROW=new Date(Date.now()+20*3600000), laterMenu=(button,choose)=>choose(TOMORROW), storeLocalChange=()=>{};
 const api = async url => url === '/session' ? {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}} : {data:{signoff:structuredClone(items[url.split('/').pop()])}};
 const posts=[], attempts={}, pending={};
 const finalized = (id,body) => {
@@ -57,18 +57,19 @@ const post = async (url,body) => {
 let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
 const failureError=code=>Object.assign(new Error(code),{code,details:{}});
 </script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/signoffs.js"></script>
 <script>
 const refs=document.getElementById('refs'), hosts={}, views={};
 // Each request in its own single-item Focus view, where questions are answered (a chat shows only a row that opens it).
-const mount=id=>{const view=sgCreateView({active:()=>hosts[id].isConnected,body:()=>hosts[id],focusLayout:true,execution:true,waitingOnly:false,
-  workspace:()=> 'demo',item:()=>({id,projectId:'b1'}),prefix:id+'-'});view.paint();return view;};
+const mount=id=>{const view=sgCreateView({active:()=>hosts[id].isConnected,body:()=>hosts[id],focusLayout:true,
+  workspace:()=> 'demo',item:()=>({id,projectId:'b1'})});view.paint();return view;};
 for(const id of Object.keys(items)) {
   hosts[id]=document.createElement('div');hosts[id].className='ref sg-focus';refs.append(hosts[id]);
   views[id]=mount(id);
 }
 hosts.peer=document.createElement('div');hosts.peer.className='ref';refs.prepend(hosts.peer);
-views.peer=sgCreateView({active:()=>true,body:()=>hosts.peer,global:true,workspace:()=> 'scope:global',item:()=>({id:'main',projectId:'b1'}),prefix:'peer-'});
+views.peer=sgCreateView({active:()=>true,body:()=>hosts.peer,global:true,workspace:()=> 'scope:global',item:()=>({id:'main',projectId:'b1'})});
 views.peer.paint();
 const wait = ms => new Promise(r=>setTimeout(r,ms));
 const q=(id,selector)=>hosts[id].querySelector(selector);
@@ -146,17 +147,20 @@ const fill=id=>{enter(id,'location','Use the garden.');enter(id,'materials','Bri
     done('notnow').click();await wait(100);
     const setAside=posts.find(p=>p.id==='notnow');out.notNowPayload=setAside?.body.answers && setAside.body.answers[0].not_now===true && setAside.body.answers[1].not_now===true && !setAside.body.answers[2].not_now && setAside.body.answers[0].notes==='' && setAside.body.answers[0].selected_choices.length===0;
     out.notNowSaved=items.notnow.state==='answered' && q('notnow','[data-question-id="location"] .sg-question-saved').textContent==='Not now';
-    const tomorrow=id=>q(id,'[data-sg="ask-tomorrow"]');
-    fill('later');tomorrow('later').click();await wait(100);
-    const put=posts.filter(p=>p.id==='later');out.tomorrowRequest=put.length===1 && put[0].url==='/me/attention/signoffs/later/snooze' && JSON.stringify(put[0].body)===JSON.stringify({until:TOMORROW.toISOString()});
-    out.tomorrowWaits=items.later.state==='pending' && !tomorrow('later') && !done('later').disabled && q('later','.sg-attention-meta').textContent==='Returns in 20 hours';
-    out.tomorrowDraft=field('later','materials').value==='Bring paper.';
-    tomorrow('laterfail').click();await wait(100);
-    out.tomorrowRefused=!tomorrow('laterfail').disabled && !q('laterfail','.sg-attention-meta').textContent;
-    for(const id of ['legacy','request','decision']) tomorrow(id).click();
+    const later=id=>q(id,'[data-sg="later"]');
+    fill('later');later('later').click();await wait(100);
+    const put=posts.filter(p=>p.id==='later');out.laterRequest=put.length===1 && put[0].url==='/me/attention/signoffs/later/snooze' && JSON.stringify(put[0].body)===JSON.stringify({until:TOMORROW.toISOString()});
+    out.laterWaits=items.later.state==='pending' && !later('later') && !done('later').disabled && q('later','.sg-attention-meta').textContent==='Returns in 20 hours';
+    out.laterDraft=field('later','materials').value==='Bring paper.';
+    later('laterfail').click();await wait(100);
+    out.laterRefused=!later('laterfail').disabled && !q('laterfail','.sg-attention-meta').textContent;
+    for(const id of ['legacy','request','decision']) later(id).click();
     await wait(100);
-    out.tomorrowOneQuestion=['legacy','request','decision'].every(id=>items[id].state==='pending' && !!items[id].attention?.snoozed_until && !tomorrow(id));
-    out.noTomorrowOnOther=!tomorrow('draft') && !tomorrow('ack');
+    out.laterOneQuestion=['legacy','request','decision'].every(id=>items[id].state==='pending' && !!items[id].attention?.snoozed_until && !later(id));
+    // While a draft holds an unsaved edit its card offers only Save and Discard; the edit made above is discarded first.
+    out.laterAfterEdit=!later('draft') && !!q('draft','[data-sg="discard-draft"]');
+    q('draft','[data-sg="discard-draft"]').click();await wait(100);
+    out.laterOnEveryCard=!!later('draft') && !!later('ack');
     out.talkHistory=q('talked','.sg-savedresponse').textContent==='Talk first';
   } catch(error) {out.error=error.stack;}
   document.getElementById('out').textContent=JSON.stringify(out);

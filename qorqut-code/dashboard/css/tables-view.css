@@ -6,10 +6,13 @@ html, body { margin: 0; background: var(--tv-bg); color: var(--tv-fg); font: 13p
 .tv-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .tv-head h1 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
 .tv-note, .tv-status, .tv-foot { color: var(--tv-mute); font-size: 12px; margin: 6px 0; }
-.tv-wrap { overflow: auto; border: 1px solid var(--tv-line); border-radius: 6px; max-width: 100%; }
-.tv-grid { border-collapse: collapse; width: 100%; }
-.tv-grid th, .tv-grid td { padding: 5px 9px; border-bottom: 1px solid var(--tv-line); text-align: left; vertical-align: top; max-width: 360px; overflow-wrap: anywhere; }
-.tv-grid th { position: sticky; top: 0; background: var(--tv-head); font-weight: 600; white-space: nowrap; }
+.tv-open { margin-left: auto; color: inherit; }
+/* The table scrolls inside its own frame, both ways, so its headings stay and no column is squeezed until words break. */
+.tv-wrap { overflow: auto; max-width: 100%; max-height: calc(100vh - 110px); max-height: calc(100dvh - 110px); border: 1px solid var(--tv-line); border-radius: 6px; }
+.tv-wrap:focus-visible { outline: 2px solid var(--tv-mute); outline-offset: -2px; }
+.tv-grid { border-collapse: separate; border-spacing: 0; width: 100%; }
+.tv-grid th, .tv-grid td { box-sizing: border-box; min-width: 120px; max-width: 360px; padding: 5px 9px; border-bottom: 1px solid var(--tv-line); text-align: left; vertical-align: top; overflow-wrap: break-word; }
+.tv-grid th { position: sticky; top: 0; background: var(--tv-head); font-weight: 600; }
 .tv-foot { display: flex; align-items: center; gap: 12px; }
 .tv-foot button { font: inherit; padding: 3px 10px; border: 1px solid var(--tv-line); border-radius: 6px; background: transparent; color: var(--tv-fg); cursor: pointer; }
 .tv-foot button:disabled { opacity: .5; cursor: default; }

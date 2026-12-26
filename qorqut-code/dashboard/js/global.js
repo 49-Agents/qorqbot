@@ -38,12 +38,10 @@ async function selectGlobal(tab = ls('global-tab') || 'agents') {
     }
     if (navigation !== workspaceNavigation) return;
     jClearTimers(); clearTimeout(_ctxTimer);
-    if (rtDialog) { rtDialog.close(); rtDialog = null; }
     state.scope = 'global'; state.project = null; state.ctx = null;
     clearEtagCache();
-    tLastProject = null; tGen++; rtGeneration++; rtProject = null;
+    tGen++;
     state.tasks = [];
-    if (typeof sgProjectChanged === 'function') sgProjectChanged();
   }
   return goGlobalTab(tab);
 }
@@ -62,7 +60,7 @@ async function goGlobalTab(tab) {
     location.hash = '/global/context/learning';
     tab = 'context';
   }
-  // Retired drawer destinations no longer expose their management screens.
+  // These have no page here: Signoffs, routines and costs have their own places, and Tables is listed and opened in Focus.
   if (!embeddedAgentPane && ['routines', 'signoffs', 'costs', 'tables'].includes(tab)) tab = 'agents';
   const navigation=++workspaceNavigation;
   if(['notes', 'globalNotes', 'projectNotes'].includes(tView) && !await ntFlush())return;

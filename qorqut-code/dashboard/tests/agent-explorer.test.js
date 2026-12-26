@@ -44,12 +44,12 @@ async function fixture(browser, {paired = false, kept = null, mount = true} = {}
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.setContent('<body style="margin:0"><aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:700px;width:1100px"><div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div></aside></body>');
-  for (const file of ['app.css', 'css/search-field.css', 'css/tasks.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
+  for (const file of ['app.css', 'css/shared.css', 'css/search-field.css', 'css/tasks.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
     await page.addStyleTag({path: path.join(root, file)});
   await page.evaluate(({paired, kept}) => {
     window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     window.$ = (selector, host = document) => host.querySelector(selector);
-    window.coreData = value => value; window.toast = message => { (window.toasts ||= []).push(message); };
+    window.coreData = value => value;
     window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {tasks: '<svg data-icon="tasks"></svg>', signoffs: '', timeline: '<svg data-icon="timeline"></svg>'};
     window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.taskTypeIcon = type => ['story', 'customer', 'email'].includes(type) ? `<span class="task-type-icon task-type-icon-${type}"></span>` : '';
@@ -97,7 +97,7 @@ async function fixture(browser, {paired = false, kept = null, mount = true} = {}
       window.agfocusPairedSource = (record, parent) => { pairedCalls.push(record ? record.source : null); return true; };
     }
   }, {paired, kept});
-  for (const file of ['search-field', 'agent-files', 'explorer-chart', 'agent-explorer', 'timeline-panel', 'record-workspace']) {
+  for (const file of ['feedback', 'search-field', 'agent-files', 'explorer-chart', 'agent-explorer', 'timeline-panel', 'record-workspace']) {
     // The Files script registers its tab on load; only its icon helper is used here.
     await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   }

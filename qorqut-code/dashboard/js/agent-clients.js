@@ -1,6 +1,6 @@
 // Claude Code and Codex, set up from the dashboard: one row per product, one button that moves Download, Connect,
 // Ready. Qorqbot downloads each product and opens its sign-in page in the owner's browser.
-// Shown in Settings (Model/Provider) and, when neither product is both installed and signed in, as a screen after the Qorqbot
+// Shown in Settings (Agents) and, when neither product is both installed and signed in, as a screen after the Qorqbot
 // sign-in and before the walkthrough (`preflight`, called from main.js).
 // Server: GET /root/agent-clients -> {claude, codex}; POST /root/agent-clients {provider, action} -> the same view,
 // where action is download, cancel_download, connect, switch (sign in as another account), cancel_connect or submit_code
@@ -101,12 +101,12 @@ const agentClients = (() => {
   // `actions` is the caller's own buttons for this step (Cancel): they sit at the bottom right, before Connect, the way a Signoff
   // puts its quiet button before the filled one.
   function signInHtml(s, actions = '') {
-    const link = s.pageUrl ? `<a class="ac-open" href="${esc(s.pageUrl)}" target="_blank" rel="noopener noreferrer" data-ac-open
+    const link = s.pageUrl ? `<a class="btn-line btn-sm ac-open" href="${esc(s.pageUrl)}" target="_blank" rel="noopener noreferrer" data-ac-open
       aria-label="Open the ${esc(s.name)} sign-in page in a new tab">Open sign-in page</a>` : '';
     const device = s.userCode ? `<span class="ac-usercode"><span class="ac-usercode-label">Code to type on the page</span><code data-ac-user-code>${esc(s.userCode)}</code></span>
-      <button type="button" class="ac-copy" data-ac-copy aria-label="Copy the ${esc(s.name)} sign-in code">Copy</button>` : '';
+      <button type="button" class="btn-line btn-sm ac-copy" data-ac-copy aria-label="Copy the ${esc(s.name)} sign-in code">Copy</button>` : '';
     const field = s.acceptsCode ? `<input type="text" data-ac-code maxlength="512" placeholder="Paste the code from the page" aria-label="Code from the ${esc(s.name)} sign-in page" autocomplete="off" spellcheck="false">` : '';
-    const connect = s.acceptsCode ? `<button type="button" class="ac-connect" data-ac-finish aria-label="Connect ${esc(s.name)} with this code">Connect</button>` : '';
+    const connect = s.acceptsCode ? `<button type="button" class="btn-main btn-sm ac-connect" data-ac-finish aria-label="Connect ${esc(s.name)} with this code">Connect</button>` : '';
     return `${device}${field}<p class="ac-checking" data-ac-checking role="status" hidden>Checking the code…</p>
       <div class="ac-signin-actions">${link}<span class="ac-signin-gap"></span>${actions}${connect}</div>`;
   }
@@ -155,9 +155,7 @@ const agentClients = (() => {
     if (event.target.closest('[data-ac-finish]')) { if (!event.target.closest('[data-ac-finish]').disabled) finish(); return true; }
     const copy = event.target.closest('[data-ac-copy]');
     if (copy) {
-      const code = host.querySelector('[data-ac-user-code]')?.textContent || '';
-      try { void globalThis.navigator?.clipboard?.writeText(code); } catch (_) { /* The code stays on screen to copy by hand. */ }
-      copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+      void copyFrom(copy, host.querySelector('[data-ac-user-code]')?.textContent || '');
       return true;
     }
     return false;
@@ -312,7 +310,7 @@ const agentClients = (() => {
     return {state, refresh, run, resume, stop};
   }
 
-  const buttonHtml = (row, action) => `<button type="button" class="${action.kind === 'quiet' ? 'quiet' : ''}" data-ac-action="${esc(action.id)}" data-provider="${esc(row.provider)}"${action.disabled ? ' disabled aria-busy="true"' : ''}
+  const buttonHtml = (row, action) => `<button type="button" class="${action.kind === 'quiet' ? 'btn-line' : 'btn-main'} btn-sm" data-ac-action="${esc(action.id)}" data-provider="${esc(row.provider)}"${action.disabled ? ' disabled aria-busy="true"' : ''}
     aria-label="${esc(action.busy ? action.label : action.aria || action.label)}">${esc(action.label)}</button>`;
   // Everything that changes the row's shape; the progress bar alone is updated in place so a button keeps focus.
   // The sign-in part counts only by its shape (see signInShape): a code being checked is updated in place.
@@ -341,14 +339,14 @@ const agentClients = (() => {
     function paint(state) {
       const loadFailed = !state.view && state.loadError;
       load.hidden = !!state.view;
-      load.innerHTML = loadFailed ? `${esc(state.loadError)} <button type="button" class="quiet" data-ac-reload>Try again</button>` : 'Checking Claude Code and Codex…';
+      load.innerHTML = loadFailed ? `${esc(state.loadError)} <button type="button" class="btn-line btn-sm" data-ac-reload>Try again</button>` : 'Checking Claude Code and Codex…';
       if (!state.view) return;
-      const stale = state.loadError ? `<p class="ac-error" role="alert" data-ac-stale>${esc(state.loadError)} <button type="button" class="quiet" data-ac-reload>Try again</button></p>` : '';
+      const stale = state.loadError ? `<p class="ac-error" role="alert" data-ac-stale>${esc(state.loadError)} <button type="button" class="btn-line btn-sm" data-ac-reload>Try again</button></p>` : '';
       root.querySelector('[data-ac-stale]')?.remove();
       for (const row of rows(state.view, state)) {
         let el = list.querySelector(`[data-ac-row="${row.provider}"]`);
         if (!el) {
-          el = document.createElement('div'); el.className = 'ac-row'; el.dataset.acRow = row.provider;
+          el = document.createElement('div'); el.className = 'client-row'; el.dataset.acRow = row.provider;
           if (options.search !== false) el.dataset.search = `${row.name} claude codex agents model provider install download sign in connect account switch limit usage ready`.toLowerCase();
           list.append(el);
         }
@@ -494,8 +492,8 @@ const agentClients = (() => {
           <p id="ac-gate-lead">Your agents work through Claude Code or Codex. Set up one of them below. You only do this once.</p>
           <div class="ac-gate-rows" data-ac-gate-rows></div>
           <p class="ac-gate-hint" id="ac-gate-hint" data-ac-gate-hint role="status"></p>
-          <div class="ac-gate-actions"><button type="button" class="ghost ac-later" data-ac-later>Set up later</button>
-            <button type="button" data-ac-continue aria-describedby="ac-gate-hint" disabled>Continue</button></div>
+          <div class="ac-gate-actions"><button type="button" class="ac-later" data-ac-later>Set up later</button>
+            <button type="button" class="btn-main" data-ac-continue aria-describedby="ac-gate-hint" disabled>Continue</button></div>
         </section>`;
         document.body.append(gate);
         // Nothing behind the screen can be reached, by mouse or keyboard, until it is gone. The dashboard notices

@@ -1,6 +1,6 @@
 /* Context graph (js/context-brain.js). The board, the list and the search are the Explorer's (css/agent-explorer.css). */
 .cbrain-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
-.cbrain-text { margin: 0; padding: 6px 8px 8px; color: var(--fg-2); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.cbrain-text { margin: 0; padding: 6px 8px 8px; color: var(--fg-2); font-size: var(--text-xs); line-height: 1.55; overflow-wrap: anywhere; }
 .agfiles .cbrain-text button { display: inline; color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
 .cbrain .agexplorer-list:focus { outline: none; }
 
@@ -8,9 +8,32 @@
 .cbrain-map { position: absolute; top: 0; left: 0; overflow: hidden; touch-action: none; }
 .cbrain { --cmap-person: #4f9fd6; --cmap-company: #c98500; --cmap-subject: #f2f2f2; --cmap-note: #7d7d7d; --cmap-agent: #a3a3a3; --cmap-line: rgba(255, 255, 255, .26); --cmap-faint: rgba(255, 255, 255, .08); }
 :root[data-theme="light"] .cbrain { --cmap-person: #1f74ad; --cmap-company: #a86a00; --cmap-subject: #1b1b1b; --cmap-note: #8a8a8a; --cmap-agent: #6b6b6b; --cmap-line: rgba(0, 0, 0, .28); --cmap-faint: rgba(0, 0, 0, .09); }
-.cbrain-key { position: absolute; z-index: 1; top: 6px; left: 12px; display: flex; flex-wrap: wrap; gap: 3px 14px; max-width: calc(100% - 24px); padding: 4px 6px; box-sizing: border-box; border-radius: var(--r-sm); background: color-mix(in srgb, var(--bg) 80%, transparent); font-size: 11px; color: var(--fg-2); pointer-events: none; }
+.cbrain-key { position: absolute; z-index: 1; top: 6px; left: 12px; display: flex; flex-wrap: wrap; gap: 3px 14px; max-width: calc(100% - 24px); padding: 4px 6px; box-sizing: border-box; border-radius: var(--r-sm); background: color-mix(in srgb, var(--bg) 80%, transparent); font-size: var(--text-xs); color: var(--fg-2); pointer-events: none; }
 .cbrain-key span::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--cmap-subject); }
 .cbrain-key .cbrain-key-person::before { background: var(--cmap-person); }
 .cbrain-key .cbrain-key-company::before { background: var(--cmap-company); }
 .cbrain-key .cbrain-key-note::before { background: var(--cmap-note); }
 .cbrain-key .cbrain-key-agent::before { background: none; box-shadow: inset 0 0 0 1.4px var(--cmap-agent); }
+
+/* Sources and history of the record, drawn with the parts of js/context-published.js. */
+.cbrain-facts { padding: 0 8px; overflow-wrap: anywhere; color: var(--fg-2); font-size: var(--text-xs); line-height: 1.5; }
+.cbrain-facts .state-block { padding: 14px 0; font-size: var(--text-xs); }
+.cbrain-facts .cbrain-text { padding: 6px 0; }
+.cbrain-facts .sh { margin: 8px 0 2px; color: var(--fg-2); font-size: var(--text-xs); }
+.cbrain-facts .card { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.cbrain-facts .card:last-child { border-bottom: 0; }
+.cbrain-facts .pub-evidence { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.cbrain-facts .pub-evidence .kd { display: none; }
+.cbrain-facts .pub-evidence .cs { flex: none; }
+.cbrain-facts .pub-history .ct { display: flex; gap: 8px; }
+.cbrain-facts .pub-history .kd { color: var(--fg); font-weight: 500; }
+.agfiles .cbrain-facts .pub-ref { height: auto; padding: 0; border-radius: 0; background: none; color: var(--fg); text-align: left; white-space: normal; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+.cbrain-facts summary { width: fit-content; cursor: pointer; }
+.cbrain-facts .pub-stored { padding: 4px 0; }
+.cbrain-facts .pub-attrs { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.cbrain-facts .pub-attr b { margin-right: 4px; font-weight: 500; }
+.cbrain-facts .empty { padding: 4px 0; }
+.cbrain-source-head { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.cbrain-source-head strong { flex: 1; min-width: 0; color: var(--fg); font-weight: 600; }
+.cbrain-source-head small { flex: none; font-size: var(--text-xs); }
+.cbrain-facts .pub-source-text { margin: 8px 0; padding: 10px 12px; max-height: 40vh; overflow: auto; white-space: pre-wrap; border: 1px solid var(--line); border-radius: var(--r-sm); font: 400 var(--text-xs)/1.55 var(--sans); }

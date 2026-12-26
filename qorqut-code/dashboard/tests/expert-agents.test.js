@@ -246,6 +246,7 @@ async function fixture(browser, {pane = false} = {}) {
   if (pane) await preparePane(page);
   // The Files script registers its own tab on load; only its icon helpers and classes are reused here. The Explorer's
   // script carries the work folder's tree/reader divider (`agentSplitMount`), which the tab reuses.
+  await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
   await page.addScriptTag({path: path.join(root, 'js/agent-files.js')});
   await page.addScriptTag({path: path.join(root, 'js/agent-explorer.js')});
   await page.addScriptTag({path: path.join(root, 'js/expert-agents.js')});
@@ -543,6 +544,49 @@ test('a double-click renames in the row; a poll while typing keeps the text and 
   } finally { await browser.close(); }
 });
 
+test('a refused rename or New chat keeps the typed name and says why where it was asked', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => {
+      const write = window.post;
+      window.refuse = true;
+      window.post = async (url, body) => {
+        if (!refuse) return url === '/root/expert-agents/sessions' ? {status: 'ok', data: {...sessions[1]}} : write(url, body);
+        writes.push([url, body]);
+        throw new Error('The service is not answering.');
+      };
+      // A dialog that draws its body and its last button, as the page's own does.
+      window.modal = ({body, actions}) => {
+        const el = document.createElement('div'); el.id = 'dialog';
+        el.innerHTML = `<div>${body}</div><div class="mfoot"><button type="button" class="primary"></button></div>`;
+        const button = el.querySelector('.primary'), action = actions.at(-1);
+        button.textContent = action.label;
+        button.onclick = () => action.onClick(() => el.remove(), el);
+        document.body.append(el);
+      };
+    });
+    await page.locator('.xa-row[data-id="s1"]').dblclick();
+    await page.locator('.xa-row[data-id="s1"] .xa-namein').fill('Quarterly plan');
+    await page.keyboard.press('Enter');
+    await page.locator('#xa-note', {hasText: 'The service is not answering.'}).waitFor();
+    assert.equal(await page.locator('.xa-row[data-id="s1"] .xa-namein').inputValue(), 'Quarterly plan');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#xa-note').isHidden(), true);
+
+    await page.click('#xa-new');
+    await page.locator('#dialog #xa-newin').fill('Budget');
+    await page.click('#dialog .primary');
+    await page.locator('#dialog .xa-error', {hasText: 'The service is not answering.'}).waitFor();
+    assert.equal(await page.locator('#dialog #xa-newin').inputValue(), 'Budget');
+    assert.equal(await page.locator('#dialog .primary').textContent(), 'Start');
+    await page.evaluate(() => { window.refuse = false; });
+    await page.click('#dialog .primary');
+    await page.waitForFunction(() => !document.querySelector('#dialog') && document.querySelector('.xa-row.on')?.dataset.id === 's2');
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('a session that appears in the answer is drawn by the next poll, and a found one is dragged to a group', {skip: !available}, async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
@@ -619,7 +663,7 @@ test('the work folder is the selected session’s, read with the Files route and
     assert.equal(await page.locator('.agfiles-viewer').getAttribute('title'), 'Preview: plan.md');
 
     // Leaving the tab hands the left side back once, and stops the client's mark on the pane.
-    await page.evaluate(() => { p.workspaceDispose(); expertAgentsDispose(p); });
+    await page.evaluate(() => { p.workspaceDispose(); });
     assert.equal(await page.evaluate(() => closeCalls), 1);
     assert.equal(await page.evaluate(() => document.querySelector('#agpad-body').classList.contains('xagents-host')), false);
 
@@ -641,7 +685,6 @@ test('the work folder is the selected session’s, read with the Files route and
 // tab's head, tree and reader, and (in tests/expert-chat.test.js) the thread head.
 const XA_BEFORE_PAIRS = {
   'the session’s name': ['.xa-row .ntrttl', '[data-ref="name"]'],
-  'the summary under it': ['.xa-row .xa-sum', '[data-ref="time"]'],
   'the “New chat” control': ['#xa-new', '[data-ref="new"]'],
   'its icon': ['#xa-new svg', '[data-ref="new"] svg'],
   'the footer count': ['#xa-foot', '[data-ref="foot"]'],

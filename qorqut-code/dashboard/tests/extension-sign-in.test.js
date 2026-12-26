@@ -21,30 +21,28 @@ test('a sign-in card offers Sign in and Paste a key, and Disconnect once it is r
     [{kind: 'sign-in', label: 'Sign in'}, {kind: 'key', label: 'Paste a key', quiet: true}, {kind: 'cancel', label: 'Cancel', quiet: true}]);
   assert.deepEqual(cards.steps(entry('needs_attention', {note: 'Keyed did not accept this token.'})),
     [{kind: 'sign-in', label: 'Sign in'}, {kind: 'key', label: 'Paste a key', quiet: true}]);
-  assert.deepEqual(cards.steps(entry('ready')), [{kind: 'disconnect', label: 'Disconnect', quiet: true}]);
+  assert.deepEqual(cards.steps(entry('ready')), [{kind: 'disconnect-choose', label: 'Disconnect', quiet: true}]);
   for (const status of ['unsupported', 'not_installed']) assert.deepEqual(cards.steps(entry(status, {can_set_up: false})), []);
   assert.deepEqual(cards.steps(entry('not_set_up', {restarting: true})), []);
 });
 
 test('the card draws both actions and the form that Paste a key opens', () => {
-  for (const rows of [true, false]) {
-    const html = cards.render(entry('not_set_up'), {rows, esc});
-    assert.match(html, /<button type="button" class="" data-ext-action="sign-in" data-cx-id="keyed">Sign in<\/button>/);
-    assert.match(html, /<button type="button" class="quiet" data-ext-action="key" data-cx-id="keyed">Paste a key<\/button>/);
-    assert.match(html, /<form class="cx-key" data-ext-form="keyed" hidden>/);
-    assert.match(html, /type="password" name="token"/);
-  }
-  const ready = cards.render(entry('ready'), {rows: true, esc});
+  const html = cards.render(entry('not_set_up'), {esc});
+  assert.match(html, /<button type="button" class="btn-main btn-sm" data-ext-action="sign-in" data-cx-id="keyed">Sign in<\/button>/);
+  assert.match(html, /<button type="button" class="btn-line btn-sm" data-ext-action="key" data-cx-id="keyed">Paste a key<\/button>/);
+  assert.match(html, /<form class="cx-key" data-ext-form="keyed" hidden>/);
+  assert.match(html, /type="password" name="token"/);
+  const ready = cards.render(entry('ready'), {esc});
   assert.doesNotMatch(ready, /data-ext-action="sign-in"|Paste a key|data-ext-form/);
 });
 
 test('a key card without sign_in is drawn as before, and a card that is not a key never offers it', () => {
   const plain = entry('not_set_up', {setup: {kind: 'key', fields: [{id: 'token', label: 'Token', secret: true}]}});
   assert.deepEqual(cards.steps(plain), [{kind: 'key', label: 'Set up'}]);
-  assert.doesNotMatch(cards.render(plain, {rows: true, esc}), /sign-in|Sign in|Paste a key/);
+  assert.doesNotMatch(cards.render(plain, {esc}), /sign-in|Sign in|Paste a key/);
   const pairing = entry('not_set_up', {setup: {kind: 'pairing', sign_in: true, fields: []}});
   assert.deepEqual(cards.steps(pairing), [{kind: 'start', label: 'Link a phone'}], 'only its own step, never Sign in');
-  assert.doesNotMatch(cards.render(pairing, {rows: true, esc}), /sign-in|Sign in|Paste a key/);
+  assert.doesNotMatch(cards.render(pairing, {esc}), /sign-in|Sign in|Paste a key/);
 });
 
 test('the requests follow the shapes of qorqut.extension_connections', () => {

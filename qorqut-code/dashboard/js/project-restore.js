@@ -1,5 +1,5 @@
-// Owner restore of archived projects (Charts in the shared drawer). Restore returns the
-// project and its resources; no agent is restored or started.
+// Settings > Projects: the owner's archived projects, each with Restore. Restore returns the project and its resources; no agent
+// is restored or started. The list, an empty list and a failed read are all said in the host.
 const projectRestoreKeys = new Map();   // project id -> idempotency key kept until success
 
 function projectRestoreRows(data) {
@@ -8,33 +8,29 @@ function projectRestoreRows(data) {
   return items.map(item => ({...item, id: item.project_id || item.id})).filter(item => item.id);
 }
 
-async function projectRestoreMount(host, restored) {
+// `painted` is called whenever the host has new rows, so the Settings search can filter them.
+async function projectRestoreMount(host, {painted = () => {}} = {}) {
   if (!host) return;
-  host.hidden = true;
-  if (state.session?.is_owner === false) return;
+  if (state.session?.is_owner === false) { host.replaceChildren(stateBlock('empty', 'Only the owner can restore projects.')); return; }
+  if (!host.childElementCount) host.replaceChildren(stateBlock('loading'));
   let rows;
-  try {
-    const response = await api('/root/projects/archived');
-    // A core without the archived listing offers no restore here.
-    if (response?.coreError?.code === 'not_found' || response?.httpStatus === 404) return;
-    rows = projectRestoreRows(coreData(response));
-  } catch (error) {
-    if (!host.isConnected) return;
-    host.hidden = false;
-    host.innerHTML = `<h2>Archived projects</h2><p role="alert">${esc(uiFailure(error, {load: true}))}</p>`;
+  try { rows = projectRestoreRows(coreData(await api('/root/projects/archived'))); }
+  catch (error) {
+    if (host.isConnected) host.replaceChildren(stateBlock('failed', uiFailure(error, {load: true}), {run: () => projectRestoreMount(host, {painted})}));
     return;
   }
-  if (!host.isConnected || !rows.length) return;
-  host.hidden = false;
-  host.innerHTML = `<h2>Archived projects</h2><ul class="global-archived-list">${rows.map(row => `<li data-archived-project="${esc(row.id)}">
-    <span class="global-archived-name"><strong>${esc(row.name || row.slug)}</strong><span class="muted small">${esc(row.slug || '')}${row.archived_at ? ' · archived ' + esc(String(row.archived_at).slice(0, 10)) : ''}</span></span>
-    <button class="btn" type="button" data-restore-project="${esc(row.id)}">Restore</button></li>`).join('')}</ul>`;
+  if (!host.isConnected) return;
+  if (!rows.length) { host.replaceChildren(stateBlock('empty', 'No archived projects.')); return; }
+  host.innerHTML = rows.map(row => settingsRow({label: esc(row.name || row.slug), keywords: 'archived project restore bring back ' + (row.slug || ''),
+    help: row.archived_at ? `Archived ${esc(sjDateTime(row.archived_at, {dateStyle: 'medium'}))}` : '',
+    control: `<button type="button" class="btn-line btn-sm" data-restore-project="${esc(row.id)}" aria-label="Restore ${esc(row.name || row.slug)}">Restore</button>`})).join('');
   host.querySelectorAll('[data-restore-project]').forEach(button => {
-    button.onclick = () => projectRestoreConfirm(rows.find(row => row.id === button.dataset.restoreProject), host, restored);
+    button.onclick = () => projectRestoreConfirm(rows.find(row => row.id === button.dataset.restoreProject), host, painted);
   });
+  painted();
 }
 
-function projectRestoreConfirm(row, host, restored) {
+function projectRestoreConfirm(row, host, painted) {
   if (!row) return;
   const name = row.name || row.slug;
   let busy = false;
@@ -57,10 +53,9 @@ function projectRestoreConfirm(row, host, restored) {
             idempotency_key: projectRestoreKeys.get(row.id)}));
           projectRestoreKeys.delete(row.id);
           close();
-          toast(`${name} restored`);
+          say(`${name} is back in the project menu.`, {at: host});
           await loadProject({preserveNavigation: true});
-          if (restored) restored();
-          else if (host.isConnected) projectRestoreMount(host);
+          if (host.isConnected) void projectRestoreMount(host, {painted});
         } catch (failure) {
           // A changed project needs a fresh read and a new attempt.
           if (failure.code === 'revision_conflict' || failure.code === 'project_not_archived') projectRestoreKeys.delete(row.id);

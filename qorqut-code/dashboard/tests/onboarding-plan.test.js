@@ -6,76 +6,23 @@ const path = require('node:path');
 const { test } = require('node:test');
 const plan = require('../js/onboarding-plan.js');
 
-const steps = [
-  {id: 'assistant', chapter: 'online'}, {id: 'intro', chapter: 'online'},
-  {id: 'intro-more', progressStep: 'intro', chapter: 'online'}, {id: 'chat', chapter: 'online'},
-  {id: 'focus', chapter: 'workspace'}, {id: 'projects', chapter: 'workspace'},
-  {id: 'learning', chapter: 'yours'},
-];
-
-test('chapters group consecutive steps', () => {
-  assert.deepEqual(plan.chapters(steps), [
-    {id: 'online', start: 0, end: 3}, {id: 'workspace', start: 4, end: 5}, {id: 'yours', start: 6, end: 6}]);
-  assert.deepEqual(plan.chapters([]), []);
-});
-
-test('chapterAt reports the chapter number and the step within it', () => {
-  assert.deepEqual(plan.chapterAt(steps, 5), {id: 'workspace', start: 4, end: 5, number: 2, total: 3, step: 2, count: 2});
-  assert.equal(plan.chapterAt(steps, 0).step, 1);
-  assert.equal(plan.chapterAt(steps, 6).count, 1);
-});
-
-test('nextChapter jumps to the next chapter start and ends after the last', () => {
-  assert.equal(plan.nextChapter(steps, 1), 4);
-  assert.equal(plan.nextChapter(steps, 4), 6);
-  assert.equal(plan.nextChapter(steps, 6), -1);
-});
+const steps = [{id: 'assistant'}, {id: 'focus'}, {id: 'chat'}];
 
 test('resumeIndex continues an interrupted walkthrough at its saved step', () => {
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'focus'}), 4);
-  // A step that shares saved progress resumes at the first step saved under that id.
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'intro'}), 1);
+  steps.forEach((step, index) => assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: step.id}), index));
 });
 
 test('resumeIndex starts over for new, finished or unknown progress', () => {
-  for (const saved of [null, {status: 'new', step: 'focus'}, {status: 'completed', step: 'learning'},
+  for (const saved of [null, {status: 'new', step: 'focus'}, {status: 'completed', step: 'chat'},
     {status: 'skipped', step: 'focus'}, {status: 'in_progress', step: 'removed-step'}]) {
     assert.equal(plan.resumeIndex(steps, saved), 0);
   }
 });
 
-test('resumeIndex maps the retired activity step to projects unless activity exists', () => {
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'activity'}), 5);
-  const withActivity = [...steps.slice(0, 5), {id: 'activity', chapter: 'workspace'}, ...steps.slice(5)];
-  assert.equal(plan.resumeIndex(withActivity, {status: 'in_progress', step: 'activity'}), 5);
-  assert.equal(plan.resumeIndex(steps, {status: 'completed', step: 'activity'}), 0);
-});
-
-test('resumeIndex maps the retired Todo board step to projects', () => {
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'attention'}), 5);
-  assert.equal(plan.resumeIndex(steps, {status: 'completed', step: 'attention'}), 0);
+test('the Focus step points at the feather that returns to the notes, and no Todo board step is left', () => {
   const tour = fs.readFileSync(path.join(__dirname, '../js/onboarding.js'), 'utf8');
   assert.doesNotMatch(tour, /\{id: 'attention'|attentionBoard/);
-  // The Focus step points at the feather that returns to the notes.
   assert.match(tour, /\{id: 'focus'[^\n]*\n\s*body: '[^']*feather beside Browser/);
-});
-
-test('resumeIndex maps the retired connector steps to the browser step', () => {
-  const withBrowser = [...steps, {id: 'browser-setup', chapter: 'connect'}];
-  for (const step of ['connectors', 'connect-more'])
-    assert.equal(plan.resumeIndex(withBrowser, {status: 'in_progress', step}), withBrowser.length - 1);
-});
-
-test('resumeIndex continues the retired Calendar step at the step that followed it', () => {
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'calendar'}), 5);
-  const withCalendar = [...steps.slice(0, 5), {id: 'calendar', chapter: 'workspace'}, ...steps.slice(5)];
-  assert.equal(plan.resumeIndex(withCalendar, {status: 'in_progress', step: 'calendar'}), 5);
-  assert.equal(plan.resumeIndex(steps, {status: 'completed', step: 'calendar'}), 0);
-});
-
-test('saveId uses the shared progress id when present', () => {
-  assert.equal(plan.saveId(steps[2]), 'intro');
-  assert.equal(plan.saveId(steps[4]), 'focus');
 });
 
 // Key handling: a stand-in for the tour's DOM. An element is a name; `inside` lists the ones the highlighted area holds.
@@ -145,13 +92,6 @@ test('the retired Activity step stays gone and the tour uses the plan’s key ha
   assert.match(source, /onboardingPlan\.handleKey\(/);
 });
 
-test('resumeIndex continues the retired Learning Applier steps at settings', () => {
-  const current = [...steps.slice(0, 6), {id: 'settings', chapter: 'yours'}];
-  assert.equal(plan.resumeIndex(current, {status: 'in_progress', step: 'learning'}), 6);
-  assert.equal(plan.resumeIndex(current, {status: 'in_progress', step: 'context'}), 6);
-  assert.equal(plan.resumeIndex(steps, {status: 'in_progress', step: 'learning'}), 6);
-});
-
 test('refused agent navigation stops before changing views or waiting for a target', async () => {
   const vm = require('node:vm');
   const source = fs.readFileSync(path.join(__dirname, '../js/onboarding.js'), 'utf8');
@@ -189,9 +129,15 @@ const ids = list => list.map(step => step.id);
 test('the tour is one list: no start, consent, terminal or managed-start step', () => {
   assert.deepEqual(ids(real), ['assistant', 'focus', 'chat']);
   assert.ok(real.every(step => !step.variant && !step.managed && !step.terminal && !step.launch && !step.consent && !step.managedStart));
-  assert.deepEqual(plan.chapters(real).map(c => c.id), ['online', 'workspace', 'connect']);
-  assert.doesNotMatch(JSON.stringify(real.map(({target, run, setup, terminals, ...step}) => step)) + JSON.stringify(real.at(-1).setup.none), /terminal|type <code>|type claude|folder/i);
+  assert.doesNotMatch(JSON.stringify(real.map(({target, terminals, ...step}) => step)), /terminal|type <code>|type claude|folder/i);
   for (const gone of ['variantSteps', 'chooseVariant', 'launchPhase', 'managedStartPhase', 'terminalOpenRefusal']) assert.equal(plan[gone], undefined, gone);
+});
+
+test('every card says its place, "2 of 3", with one segment for each card and no chapters', () => {
+  const show = source.slice(source.indexOf('  async function showStep(next)'), source.indexOf('  // The first Signoff after'));
+  assert.match(show, /`\$\{index \+ 1\} of \$\{steps\.length\}`/);
+  assert.match(show, /steps\.map\(\(_, i\) => `<i class="\$\{i <= index \? 'done' : ''\}">/);
+  assert.doesNotMatch(source, /chapter/i);
 });
 
 test('progress saved at a retired start step continues at the step after Ordubashy’s introduction', () => {
@@ -243,16 +189,16 @@ test('the hello does not depend on Ordubashy’s session being open: an asleep o
 test('the last step says which client is missing or signed out, and where to fix it', () => {
   const none = plan.helloReadiness({claude: signedOut, codex: missing});
   assert.equal(plan.helloMissing({claude: signedOut, codex: missing}, none),
-    'Ordubashy needs Claude Code or Codex to answer, and neither is ready: Claude Code isn’t signed in, and Codex isn’t installed. Open Settings > Model/Provider to fix one, then come back and say hello.');
+    'Ordubashy needs Claude Code or Codex to answer, and neither is ready: Claude Code isn’t signed in, and Codex isn’t installed. Open Settings > Agents to fix one, then come back and say hello.');
   const chosen = plan.helloReadiness({claude: ready, codex: signedOut}, {effective_client: 'codex'});
   assert.equal(plan.helloMissing({claude: ready, codex: signedOut}, chosen),
-    'Ordubashy is set to use Codex, and Codex isn’t signed in. Open Settings > Model/Provider to fix it, or switch Ordubashy to Claude Code there, then say hello.');
+    'Ordubashy is set to use Codex, and Codex isn’t signed in. Open Settings > Agents to fix it, or switch Ordubashy to Claude Code there, then say hello.');
   assert.equal(plan.helloMissing({claude: ready, codex: missing}, plan.helloReadiness({claude: ready, codex: missing})), '', 'ready: nothing is missing');
   assert.equal(plan.helloMissing(null, {state: 'none'}), '');
 });
 
-test('the last step offers Settings > Model/Provider, steps aside, and comes back to the same step', () => {
-  assert.match(source, /data-tour-settings hidden>open Settings &gt; Model\/Provider/);
+test('the last step offers Settings > Agents, steps aside, and comes back to the same step', () => {
+  assert.match(source, /data-tour-settings hidden>open Settings &gt; Agents/);
   const aside = source.slice(source.indexOf('  async function openSettings()'), source.indexOf('  async function showStep(next)'));
   assert.match(aside, /dispose\(\);/, 'the tour is removed from the screen, so nothing of it blocks a click');
   assert.match(aside, /settingsShowSection\('agents'\)/);
@@ -270,8 +216,6 @@ const plain = value => JSON.stringify(value, (key, v) => typeof v === 'function'
 test('managed mode gets the very same list, and Terminals mode the same steps in the same order', () => {
   assert.equal(plan.stepsFor(real, false), real);
   assert.deepEqual(ids(withTerminals), ids(real));
-  assert.deepEqual(withTerminals.map(plan.saveId), real.map(plan.saveId));
-  assert.deepEqual(plan.chapters(withTerminals), plan.chapters(real));
   for (const step of real) if (!overridden.includes(step.id)) assert.equal(by(withTerminals, step.id), step, step.id);
 });
 

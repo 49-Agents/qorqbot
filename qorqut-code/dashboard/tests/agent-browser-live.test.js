@@ -369,9 +369,20 @@ test('switching tabs, a closed tab and a broken stream each leave exactly one st
     await page.locator('[data-live-reconnect]').click();
     await page.locator('[data-live-screen]').waitFor();
     assert.equal(await page.evaluate(() => window.sources.length), 3);
+    // A broken stream closes its view first and opens one new one by itself; if that breaks too, the owner is asked.
     await page.evaluate(() => window.sources[2].onerror());
+    assert.equal(await page.evaluate(() => window.sources[2].closed && window.sources.length === 3), true);
+    await page.getByText('Connection lost.').waitFor();
+    await page.waitForFunction(() => window.sources.length === 4);
+    await page.evaluate(() => window.sources[3].onerror());
     await page.getByText('The live view stopped.').waitFor();
-    assert.equal(await page.evaluate(() => window.sources[2].closed), true, 'the view does not reconnect by itself');
+    await page.waitForTimeout(1300);
+    assert.deepEqual(await page.evaluate(() => [window.sources.length, window.sources.every(source => source.closed)]), [4, true]);
+    // The network coming back opens one more, once.
+    await page.evaluate(() => { window.dispatchEvent(new Event('online')); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => window.sources.length === 5);
+    await page.evaluate(() => window.sources[4].onerror());
+    await page.getByText('The live view stopped.').waitFor();
     // Leaving the Browser tab closes whatever is open.
     await page.locator('[data-live-reconnect]').click();
     await page.locator('[data-live-screen]').waitFor();
@@ -411,7 +422,7 @@ async function launcher(browser, live) {
       throw Object.assign(new Error('This agent has no browser'), {code: live === 'stopped' ? 'browser_not_ready' : 'not_found'});
     };
   }, live);
-  for (const name of ['agent-focus-surfaces.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
+  for (const name of ['feedback.js', 'agent-focus-surfaces.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
   await page.evaluate(() => {
     const pane = window.pane = {agentId: 'agent-1', workspaceScope: 'global', workspaceRole: 'global-worker'};
     _agpad = pane;
@@ -434,9 +445,10 @@ test('the Focus launcher opens Browser for an agent with a built-in browser and 
       assert.equal(await page.locator('[data-focus-surface="desktop"]').getAttribute('aria-disabled'), 'true', live);
     }
     const none = await launcher(browser, 'none');
-    await none.waitForFunction(() => document.querySelector('[data-focus-surface="browser"]').title.includes('no configured browser'));
+    await none.waitForFunction(() => document.querySelector('[data-focus-surface="browser"]').title === 'This agent has no browser yet.');
     await none.locator('[data-focus-surface="browser"]').click({force: true});
     assert.deepEqual(await none.evaluate(() => window.requested), []);
+    assert.equal(await none.locator('.agfocus-why').innerText(), 'This agent has no browser yet.');
   } finally { await browser.close(); }
 });
 
@@ -455,7 +467,7 @@ test('the feather left of Browser carries the Journal icon and returns to the no
       let record = true;
       pane.focusWorkspace = {isOpen: () => record, close: async () => { steps.push('record'); record = false; }};
       window.agpadSurfaceClose = async p => { steps.push('surface'); p.surface = null; };
-      window.focusText = {focus: p => steps.push(p === pane ? 'notes' : 'other')};
+      window.focusJournal = {focus: p => steps.push(p === pane ? 'notes' : 'other')};
     });
     await page.locator('[data-focus-notes]').click();
     await page.waitForFunction(() => steps.includes('notes'));

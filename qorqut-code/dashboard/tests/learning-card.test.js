@@ -37,7 +37,7 @@ test('a note goes on being typed when the decision on another card is saved', {s
       window.$ = selector => document.querySelector(selector);
       window.esc = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       window.state = {scope: 'project', project: 'demo', ctx: '_learning'};
-      window.COLORS = {}; window.AICONS = {}; window.ls = () => null; window.toast = window.notify = () => {}; window.newRequestId = () => 'key';
+      window.COLORS = {}; window.AICONS = {}; window.ls = () => null; window.say = () => {}; window.newRequestId = () => 'key';
       const items = ['one', 'two'].map(id => ({id, text: id, tag: 'fact', bucket: 'context', scope: 'project', origin_scope: 'project'}));
       window.api = async () => ({items});
       window.post = (url, body) => new Promise(resolve => { window.finish = () => resolve({item: {id: 'one', state: body.state, decision: {state: body.state}}}); });

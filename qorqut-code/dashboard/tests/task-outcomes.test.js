@@ -19,7 +19,7 @@ const sample = {id:'t12345', revision:7, outcomes:[{id:'outcome-1', revision:3, 
   evidence_label:'worker_reported', evidence_reference:'Job accepted only', next_actor_id:'worker'}]};
 function harness({scope='alpha', session=asOwner, task=sample}={}) {
   const host=new Node('section'), calls=[], pending=[]; let keys=0;
-  const context={document:{createElement: tag=>new Node(tag)},state:{session},newRequestId:()=>`request-${++keys}`,
+  const context={elt: (tag,_cls,text)=>{const node=new Node(tag);if(text)node.textContent=text;return node;},sjDateTime:String,state:{session},newRequestId:()=>`request-${++keys}`,
     workCall: (...args)=>{ calls.push(plain(args)); return new Promise((yes,no)=>pending.push({yes,no})); },
     accessLost:e=>e.code==='forbidden',sourceGone:e=>e.code==='not_found',uiFailure:e=>e.message};
   vm.createContext(context); vm.runInContext(source,context);
@@ -107,6 +107,14 @@ test('an outcome decision after a second writer does not rebase an open Task edi
   assert.ok(h.text('Reopen outcome'));
   assert.ok(h.host.find(n=>n.textContent?.startsWith('Task details changed.')));
 });
+test('the older-fields note goes once the page around the outcomes shows the newer Task',async()=>{
+  const h=harness();
+  const host=h.host, fresh={...sample,revision:8,outcomes:[{...sample.outcomes[0],revision:4,state:'satisfied',evidence_label:'owner_confirmed'}]};
+  h.select('Confirm result','Checked');const sent=h.submit();h.pending.shift().yes({task:fresh});await sent;
+  assert.ok(host.find(n=>n.textContent?.startsWith('Task details changed.')));
+  h.controller.sync(fresh,{adopted:true});
+  assert.equal(host.find(n=>n.textContent?.startsWith('Task details changed.')),null);
+});
 test('similarly described requirements display distinct exact sources and evidence targets beside controls', ()=>{
   const base=sample.outcomes[0];
   const h=harness({task:{...sample,outcomes:[base,{...base,id:'outcome-2',revision:5,
@@ -118,4 +126,12 @@ test('similarly described requirements display distinct exact sources and eviden
     for (const expected of ['Requirement: '+key+' · revision '+rev,'Source: ref:'+key,'Evidence target: artifact:'+(i+1),'Confirm result'])
       assert.ok(row.find(n=>n.textContent===expected));
   }
+});
+test('a decision that waits for approval is not offered for sending again',async()=>{
+  const h=harness();
+  h.select('Confirm result','Checked');const sent=h.submit();
+  h.pending.shift().no(Object.assign(Error('Waiting for approval.'),{code:'signoff_required'}));await sent;
+  assert.equal(h.calls.length,1);
+  assert.equal(h.text('Retry exact decision'),null);
+  assert.ok(h.host.find(n=>n.textContent?.startsWith('Waiting for approval.')));
 });

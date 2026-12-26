@@ -67,15 +67,16 @@ async function fixture(browser, {paired = false} = {}) {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.setContent('<body style="margin:0"><aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:700px;width:900px"><div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div></aside></body>');
-  for (const file of ['app.css', 'css/search-field.css', 'css/tasks.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/agent-work.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
+  for (const file of ['app.css', 'css/shared.css', 'css/search-field.css', 'css/tasks.css', 'css/routines.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/agent-work.css', 'css/status-ball.css', 'css/record-workspace.css', 'css/agent-timeline.css'])
     await page.addStyleTag({path: path.join(root, file)});
   await page.evaluate(paired => {
     window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     window.$ = (selector, host = document) => host.querySelector(selector);
-    window.coreData = value => value; window.toast = message => { (window.toasts ||= []).push(message); };
+    window.coreData = value => value; window.newRequestId = () => 'request';
     window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {tasks: '<svg data-icon="tasks"></svg>', signoffs: '', timeline: '<svg data-icon="timeline"></svg>', routines: '<svg data-icon="routines"></svg>'};
     window.AICONS = {globe: '<circle cx="12" cy="12" r="10"/>'};
     window.T_LABEL = {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled'};
+    window.T_STATES = Object.keys(T_LABEL); window.tDotHtml = state => `<span class="sdot ${state}"></span>`;
     window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.taskShowsState = task => !['story', 'customer', 'email'].includes(task?.task_type);
     window.taskTypeIcon = type => !type || type === 'task' ? '' : `<span class="task-type-icon task-type-icon-${type}"></span>`;
@@ -108,8 +109,8 @@ async function fixture(browser, {paired = false} = {}) {
       beta: [task('b1', 'Beta task')],
     };
     window.ROUTINES = {
-      '/root/routines': [{name: 'Weekly review', scope: 'global', status: 'active', next: '2099-01-01T00:00:00Z'}, {name: 'Not global', scope: 'project', status: 'active'}],
-      '/project/alpha/routines': [{name: 'Alpha paused', scope: 'project', status: 'paused'}, {name: 'Needs a key', scope: 'project', status: 'active', scheduling_available: false, scheduling_unavailable_reason: 'Scheduling needs a key'}, {name: 'Global leak', scope: 'global', status: 'active'}],
+      '/root/routines': [{id: 'r1', name: 'Weekly review', scope: 'global', status: 'active', next: '2099-01-01T00:00:00Z'}, {id: 'r2', name: 'Not global', scope: 'project', status: 'active'}],
+      '/project/alpha/routines': [{id: 'r3', name: 'Alpha paused', scope: 'project', status: 'paused'}, {id: 'r4', name: 'Needs a key', scope: 'project', status: 'active', scheduling_available: false, scheduling_unavailable_reason: 'Scheduling needs a key'}, {id: 'r5', name: 'Global leak', scope: 'global', status: 'active'}],
       '/project/beta/routines': [],
     };
     window.INVENTORY = {
@@ -139,14 +140,14 @@ async function fixture(browser, {paired = false} = {}) {
       if (!match) throw new Error('unexpected ' + url);
       const scope = match[2] || '';
       if (fail.has(scope)) throw new Error('down');
-      return {tasks: (LAYER[scope] || []).map(row => ({...row})), next_cursor: null};
+      return {tasks: (LAYER[scope] || []).filter(row => !body.statuses || body.statuses.includes(row.status)).map(row => ({...row})), next_cursor: null};
     };
     if (paired) {
       window.agfocusLeftChatReady = () => true;
       window.agfocusPairedSource = () => true;
     }
   }, paired);
-  for (const file of ['search-field', 'agent-files', 'agent-work', 'timeline-panel', 'record-workspace']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'store', 'task-state', 'search-field', 'agent-files', 'agent-work', 'timeline-panel', 'record-workspace']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   return {page, errors};
 }
 const mount = async (page, workState) => {
@@ -156,7 +157,8 @@ const mount = async (page, workState) => {
   }, workState || null);
 };
 const titles = (page, group) => page.evaluate(group => [...document.querySelectorAll(`[data-group="${group}"] .agwork-row .ttl, [data-group="${group}"] .agwork-card .ttl`)].map(node => node.textContent), group);
-const groups = page => page.evaluate(() => [...document.querySelectorAll('.agwork-body > [data-group]')].map(node => `${node.dataset.group}:${node.querySelector('.tsh .c').textContent}`));
+// The Finished group is always last and folded, and its count is not known before it is opened.
+const groups = page => page.evaluate(() => [...document.querySelectorAll('.agwork-body > [data-group]:not([data-group="finished"])')].map(node => `${node.dataset.group}:${node.querySelector('.tsh .c').textContent}`));
 const withBrowser = fn => async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try { await fn(browser); } finally { await browser.close(); }
@@ -175,18 +177,22 @@ test('groups, order, counts, leftovers and the second line', {skip: !available},
   await page.click('[data-fold]');
   assert.deepEqual(await titles(page, 'parked'), ['Later thing', 'Wait for vendor']);
   assert.equal(await page.locator('[data-fold]').textContent(), 'Hide');
-  // A row is its title; only a snoozed one has a second line. The project sits at the right, the status line is the tooltip.
+  // A row is its title; only a snoozed one has a second line (the status line shows as one only without a pointer). The project
+  // sits at the right, the status line is the tooltip.
   const lines = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('.agwork-row')].map(row => [row.querySelector('.ttl').textContent,
-    [row.querySelector('.agwork-line')?.textContent ?? null, row.querySelector('.agwork-tail .agwork-project')?.textContent ?? null, row.getAttribute('title')]])));
+    [row.querySelector('.agwork-line:not(.agwork-said)')?.textContent ?? null, row.querySelector('.agwork-where .agwork-project')?.textContent ?? null, row.getAttribute('title')]])));
   assert.deepEqual(lines['Launch plan'], [null, 'Alpha', 'On track']);
   assert.deepEqual(lines['Later thing'], ['Snoozed until 2099-01-01', 'Alpha', null]);
   assert.deepEqual(lines['Global chore'], [null, 'Global', null]);
   assert.equal(await page.locator('[data-task="alpha:a1"] .task-workers .identity-avatar').count(), 1);
   assert.equal(await page.locator('[data-task="alpha:a7"] .tdl').count(), 1);
-  // A Story shows its type marker; a Task shows the status ball (a span, not a button).
+  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-said').isVisible(), false);
+  // A Story shows its type marker; a Task shows its status circle, a button that opens the status menu.
+  await page.click('[data-task="alpha:a2"] button.ball');
+  assert.deepEqual(await page.evaluate(() => [menu.items.map(item => item.value), menu.current]), [['open', 'working', 'blocked', 'waiting', 'done', 'cancelled'], 'blocked']);
   assert.equal(await page.locator('[data-task="alpha:a1"] .task-type-marker').count(), 1);
   assert.equal(await page.locator('[data-task="alpha:a1"] .ball').count(), 0);
-  assert.equal(await page.locator('span.ball.blocked[role=img][data-task], [data-task="alpha:a2"] span.ball.blocked[role=img]').count(), 1);
+  assert.equal(await page.locator('[data-task="alpha:a2"] button.ball.blocked').count(), 1);
   await page.click('[data-fold]');
   assert.equal(await page.locator('[data-group="parked"] .agwork-row').count(), 0);
   // Tasks and routines were read once, 4 at a time at most; nothing is read again by layout or search.
@@ -215,7 +221,11 @@ test('the subtasks chip counts active children and opens them; search filters ev
   assert.equal(await page.locator('.agwork-children .record-child-row').count(), 2);
   await page.click('[data-task="alpha:a1"] [data-children]');
   assert.equal(await page.locator('.agwork-children').count(), 0);
-  // Search: titles, status lines and project names; the parked group opens while a search is typed; routine names too.
+  // A subtask's title finds its parent and opens it.
+  await page.fill('.agwork input[type=search]', 'write copy');
+  assert.deepEqual(await groups(page), ['working:1']);
+  assert.equal(await page.locator('.agwork-children [data-task="alpha:a1a"]').count(), 1);
+  // Search: titles and project names; the parked group opens while a search is typed; routine names too.
   await page.fill('.agwork input[type=search]', 'vendor');
   assert.deepEqual(await groups(page), ['parked:1']);
   assert.deepEqual(await titles(page, 'parked'), ['Wait for vendor']);
@@ -224,7 +234,7 @@ test('the subtasks chip counts active children and opens them; search filters ev
   await page.fill('.agwork input[type=search]', 'paused');
   assert.deepEqual(await groups(page), ['routines:1']);
   await page.fill('.agwork input[type=search]', 'nothing matches');
-  assert.equal((await page.locator('.agwork-body').textContent()).trim(), 'Nothing matches.');
+  assert.equal((await page.locator('.agwork-body .state-block').textContent()).trim(), 'Nothing matches.');
   assert.deepEqual(errors, []);
 }));
 
@@ -249,7 +259,7 @@ test('a finished row is left out, an unknown status counts as Open, and one proj
   // A project with nothing active says so, once its routines have answered too.
   await page.evaluate(() => { LAYER.beta = []; menu.pick('alpha'); menu.pick('beta'); });
   await page.fill('.agwork input[type=search]', '');
-  await page.waitForFunction(() => document.querySelector('.agwork-body').textContent.trim() === 'No active work here.');
+  await page.waitForFunction(() => document.querySelector('.agwork-body .state-block')?.textContent === 'No active work here.');
   assert.deepEqual(errors, []);
 }));
 
@@ -264,7 +274,7 @@ test('the scope menu limits to one project and drops the project name from the s
   await page.waitForFunction(() => document.querySelector('.agwork-scope-name').textContent === 'Alpha');
   await page.locator('[data-group="routines"]').waitFor();
   assert.deepEqual(await page.evaluate(() => calls.map(call => call[0]).sort()), ['/project/alpha/operations/tasks_list', '/project/alpha/routines']);
-  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-line, [data-task="alpha:a1"] .agwork-project').count(), 0);
+  assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-line:not(.agwork-said), [data-task="alpha:a1"] .agwork-project').count(), 0);
   assert.equal(await page.locator('[data-task="beta:b1"]').count(), 0);
   // Routines of one project: its own, never Global's; no project name in their line.
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Needs a key', 'Alpha paused']);
@@ -310,7 +320,7 @@ test('the Board shows four columns with the same tasks, then the parked group an
   await page.click('[data-scope]');
   await page.evaluate(() => menu.pick('alpha'));
   await page.waitForFunction(() => document.querySelector('[data-group="blocked"] .c')?.textContent === '0');
-  assert.match(await page.locator('.agwork-column[data-group="blocked"]').textContent(), /Nothing here\./);
+  assert.match(await page.locator('.agwork-column[data-group="blocked"]').textContent(), /No tasks\./);
   assert.deepEqual(errors, []);
 }));
 
@@ -349,7 +359,7 @@ test('a row opens the record reader in place of the list; closing it brings the 
   // The state survives leaving the tab.
   await page.click('[data-layout="board"]');
   await page.evaluate(() => p.workspaceDispose());
-  assert.deepEqual(await page.evaluate(() => p.workState), {scope: '*', layout: 'board', parkedOpen: false, expanded: []});
+  assert.deepEqual(await page.evaluate(() => p.workState), {scope: '*', layout: 'board', parkedOpen: false, expanded: [], search: '', scroll: 0});
   assert.deepEqual(errors, []);
 }));
 
@@ -375,7 +385,7 @@ test('a project that fails shows a notice; the rest stays, and Try again reads a
   assert.deepEqual(errors, []);
 }));
 
-test('routine reads never delay the task list: a late answer still shows up and a failed one changes nothing', {skip: !available}, withBrowser(async browser => {
+test('routine reads never delay the task list: a late answer still shows up and a failed one says so under the Routines', {skip: !available}, withBrowser(async browser => {
   const {page, errors} = await fixture(browser);
   await page.evaluate(() => { window.routineFail.add('/project/alpha/routines'); window.routineGate = new Promise(resolve => { window.releaseRoutines = resolve; }); });
   await mount(page);
@@ -386,10 +396,10 @@ test('routine reads never delay the task list: a late answer still shows up and 
   const before = await groups(page);
   await page.evaluate(() => releaseRoutines());
   await page.locator('[data-group="routines"]').waitFor();
-  // Alpha's read failed silently; Global's late answer is there.
+  // Global's late answer is there; Alpha's failed read is named, with a way to try again.
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Weekly review']);
   assert.deepEqual((await groups(page)).slice(0, -1), before);
-  assert.equal(await page.locator('[role=alert]').count(), 0);
+  assert.match(await page.locator('[data-group="routines"] [role=alert]').textContent(), /Some routines could not be loaded\. Try again/);
   // Every Task read was sent before the first Routine read.
   const order = await page.evaluate(() => calls.map(([url]) => url.endsWith('/tasks_list') ? 't' : url.endsWith('/routines') ? 'r' : '').join(''));
   assert.match(order, /^t{3}r{3}$/);
@@ -416,10 +426,10 @@ test('a Project record has a Tasks tab after its page tab and before Chat; a Tas
   assert.equal(await page.getAttribute('.rw-tab[data-rw-tab="tasks"]', 'aria-label'), 'Tasks');
   assert.equal(await page.getAttribute('.rw-tab[data-rw-tab="tasks"]', 'title'), 'Tasks');
   assert.equal(await page.locator('.rw-tab[data-rw-tab="tasks"] svg path').first().getAttribute('d'), 'm3 6 1 1 2-2m-3 8 1 1 2-2m-3 8 1 1 2-2M10 6h11M10 13h11M10 20h11');
-  // The project's open work, grouped, with search and the List/Board toggle, but no project picker.
+  // The project's open work, grouped, with search and the List/Board switch, but no project picker and no "New task".
   await page.click('.rw-tab[data-rw-tab="tasks"]');
   await page.locator('.rw-tasks [data-task="alpha:a2"]').waitFor();
-  assert.equal(await page.locator('.rw-tasks button[data-scope]').count(), 0);
+  assert.equal(await page.locator('.rw-tasks button[data-scope], .rw-tasks [data-new]').count(), 0);
   assert.equal(await page.locator('.rw-tasks [data-layout]').count(), 2);
   assert.equal(await page.locator('.rw-tasks input[type=search]').count(), 1);
   assert.equal(await page.locator('.rw-tasks [data-task^="beta:"], .rw-tasks [data-task^=":"]').count(), 0);

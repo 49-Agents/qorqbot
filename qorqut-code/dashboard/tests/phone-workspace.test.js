@@ -54,7 +54,7 @@ const browserTest = (name, fn) => test(name, {skip: !available && 'Local Playwri
   try { await fn(browser); } finally { await browser.close(); }
 });
 
-browserTest('phone workspace switches between Chat and Work, survives rotation and preserves the draft', async browser => {
+browserTest('phone workspace switches between Chat and Screens, survives rotation and preserves the draft', async browser => {
   const {page, errors} = await fixture(browser);
   try {
     const work = page.locator('[data-phone-work]');
@@ -128,7 +128,7 @@ browserTest('phone controls stay out of gated mode and respect the pane-off stat
   }
 });
 
-browserTest('in Work the work views menu replaces the agent menu and lists the pane tabs', async browser => {
+browserTest('on the Screens side the menu of views replaces the agent menu and lists the pane tabs', async browser => {
   const {page, errors} = await fixture(browser);
   try {
     await page.evaluate(() => {
@@ -199,7 +199,7 @@ browserTest('rotation keeps the newest reply visible without pulling readers out
       document.querySelector('#global-agent-chat').innerHTML =
         '<div class="gchat-view-host"><div class="gchat" data-global-chat="atlas"></div></div>';
     });
-    for (const name of ['safe-links','chat-view']) await page.addScriptTag({path:path.join(root,'js',name+'.js')});
+    for (const name of ['feedback','safe-links','chat-view']) await page.addScriptTag({path:path.join(root,'js',name+'.js')});
     await page.evaluate(() => {
       const view = mountChatView(document.querySelector('.gchat'), {onFiles(){}, olderOnScroll:true});
       const entries = Array.from({length:30}, (_,i) => ({
@@ -238,7 +238,7 @@ browserTest('a file tapped in Chat shows at once, and Close or Back returns to t
     await page.evaluate(code => {
       document.querySelector('#agpad').innerHTML = '<section class="agfocus-surface"><button type="button" data-surface-close>Close</button><div data-host></div></section>';
       window.embeddedAgentPane = false;
-      window.toast = () => {};
+      window.say = () => {};
       // As in agentpane.js: Close lets go of the mounted content, and what it registered, in a microtask of its own click handler.
       window.focusExpansion = {async open(spec) {
         const host = document.querySelector('[data-host]'), cleanups = [];

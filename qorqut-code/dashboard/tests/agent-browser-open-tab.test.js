@@ -43,7 +43,7 @@ test('a request is spent by the mount it caused, expires, and is dropped when th
   assert.deepEqual([out.afterwards.open, out.afterwards.picker], [[A], A]);
   // A tab that has closed meanwhile falls back to the live view's usual pick, without an error or a notice.
   assert.deepEqual([out.gone.result, out.gone.open, out.gone.picker, out.gone.toasts], [true, [A], A, []]);
-  // The owner stayed where they were (cancelled the unsaved-changes prompt): no toast, and the request is gone.
+  // The owner stayed where they were (cancelled the unsaved-changes prompt): nothing is said, and the request is gone.
   assert.deepEqual(out.cancelled, {result: false, spent: true, toasts: []});
   // A mount that comes long after the request is an ordinary open.
   assert.deepEqual([out.late.open, out.late.picker], [[A], A]);

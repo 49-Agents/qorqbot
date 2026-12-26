@@ -27,7 +27,7 @@ async function open(browser) {
     window.dataParseCell = value => value;
     window.renderSafeLinks = window.sjDateTime = value => esc(value);
   });
-  for (const file of ['crm', 'tables-crm']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+  for (const file of ['feedback', 'crm', 'tables-crm']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
   return {page, errors};
 }
 

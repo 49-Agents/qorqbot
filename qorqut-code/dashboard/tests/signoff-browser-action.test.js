@@ -51,7 +51,7 @@ test('a browser action chip wears the browser icon, says Browser and leaves othe
   assert.equal(q.askKind({input: {kind: 'draft_review'}}), null);
 });
 
-browserTest('the chip opens the browser action panel: heading, live view, note and two answers, no radios', async () => {
+browserTest('the chip opens the browser action panel: heading, live view, note, Later and two answers, no radios', async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable, args: ['--allow-file-access-from-files']});
   try {
     const page = await browser.newPage({viewport: {width: 800, height: 700}}), errors = [];
@@ -84,7 +84,7 @@ browserTest('the chip opens the browser action panel: heading, live view, note a
     assert.equal(panel.live, true); assert.equal(panel.chip, 0);
     assert.deepEqual(panel.mounts, [[AGENT, TAB, false]]);
     assert.equal(panel.injected, 0); assert.equal(panel.pwned, false);
-    assert.deepEqual(panel.buttons, [['Could not do it', 'respond', 'not_done', false], ['Done', 'respond', 'done', true]]);
+    assert.deepEqual(panel.buttons, [['Later', 'later', undefined, false], ['Could not do it', 'respond', 'not_done', false], ['Done', 'respond', 'done', true]]);
     assert.equal(panel.note, 'Add a note (optional)'); assert.equal(panel.noteLabel, 'Note (optional)');
     assert.equal(panel.asks, true); assert.equal(panel.overflow, false);
     // A repaint keeps the same live view (no remount) and the typed note.
@@ -142,7 +142,7 @@ browserTest('a tab that closes while the panel is open swaps the live view for t
     await page.goto(fixture);
     await page.evaluate(() => openItem('browser'));
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-browser-tab .aglive');
-    await page.evaluate(() => { items.browser.__tab = tabs.closed; return sgRefresh(); });
+    await page.evaluate(() => { items.browser.__tab = tabs.closed; return Promise.all([...sgViews].map(v => v.refresh())); });
     await page.waitForFunction(() => document.querySelector('.sg-row[data-id="browser"] .sg-browser-tab')?.textContent === 'This tab is no longer open.');
     assert.equal(await page.locator('.sg-browser-tab .aglive').count(), 0);
     assert.equal(await page.evaluate(() => liveMounts[0].disposed), true);

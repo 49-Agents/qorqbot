@@ -25,7 +25,7 @@ async function fixture({remembered='__qorqut_workspace_terminal__',link=null}={}
     window.$=(selector,host=document)=>host.querySelector(selector);
     window.esc=value=>String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     window.state={scope:'global',globalTab:'agents'};
-    window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.toasts=[];window.toast=text=>toasts.push(text);
+    window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.said=[];window.say=text=>said.push(text);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
       {agent_id:'atlas',display_name:'Atlas',role:{id:'session'},scope:{kind:'ecosystem'}}];
@@ -64,7 +64,7 @@ browserTest('a saved selection of the retired workspace shell falls back to Ordu
   try {
     assert.equal(await page.locator('[data-global-agent="__qorqut_workspace_terminal__"]').count(),0);
     assert.deepEqual(await page.evaluate(()=>mounts),['ord']);
-    assert.deepEqual(await page.evaluate(()=>toasts),[]);
+    assert.deepEqual(await page.evaluate(()=>said),[]);
     assert.equal(await page.locator('[data-agent-focus]').count(),0);
     assert.equal(await page.locator('.global-agent-session').innerText(),'Chat with Ordubashy');
     assert.deepEqual(errors,[]);
@@ -75,7 +75,7 @@ browserTest('an old shell link, or a Terminal 2 or 3 selection, falls back witho
   for(const id of OLD_IDS){
     for(const options of [{remembered:id},{remembered:'ord',link:id}]){
       const {browser,page,errors}=await fixture(options);
-      try { assert.deepEqual(await page.evaluate(()=>mounts),['ord'],id); assert.deepEqual(await page.evaluate(()=>toasts),[],id); assert.deepEqual(errors,[],id); }
+      try { assert.deepEqual(await page.evaluate(()=>mounts),['ord'],id); assert.deepEqual(await page.evaluate(()=>said),[],id); assert.deepEqual(errors,[],id); }
       finally { await browser.close(); }
     }
   }
@@ -83,6 +83,6 @@ browserTest('an old shell link, or a Terminal 2 or 3 selection, falls back witho
 
 browserTest('an id that was never an agent still says so',async()=>{
   const {browser,page}=await fixture({remembered:'gone-agent'});
-  try { assert.deepEqual(await page.evaluate(()=>toasts),['This agent is no longer active. Its history is kept.']); }
+  try { assert.deepEqual(await page.evaluate(()=>said),['This agent is no longer active. Its history is kept.']); }
   finally { await browser.close(); }
 });

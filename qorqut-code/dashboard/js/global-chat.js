@@ -2,13 +2,33 @@
 // conversation (qorqut-code docs/v1.2/NATIVE_CHAT_DTO.md): opening, switching or reading never starts, resumes, stops or types
 // into an agent; a message from the owner starts or wakes the agent's session, and it rests again by itself. One mount owns
 // one SSE stream, its timers and listeners, and releases all of them in dispose().
-// Composer state is bound to the exact agent and conversation, and outlives a mount so a switch never leaks or loses it.
+// Composer state is bound to the exact agent and conversation, and outlives a mount so a switch never leaks or loses it. Unsent text,
+// and the identity of a send whose answer never came, also outlive a reload (`globalChatKept`); chosen files cannot.
 // When agents run in terminals (the legacy option) a payload with `session.execution === 'terminal'` takes the small guarded calls into
 // js/agent-terminal-view.js (Terminal view, live/offline wording); every other payload is a managed session and never reaches them.
-const GLOBAL_CHAT_DRAFTS = new Map();           // scope -> unsent composer text
+// A Map kept in this browser too (js/feedback.js `draftStore`). `write` gives a value's stored text ('' stores nothing), `read` gives it back.
+// Without that file it is a plain Map.
+function globalChatKept(name, write = value => value, read = text => text) {
+  const memory = new Map();
+  if (typeof draftStore !== 'function') return memory;
+  const store = draftStore(`qorqut.draft.chat.${name}.`);
+  const get = key => {
+    if (memory.has(key)) return memory.get(key);
+    const kept = store.read(key);
+    let value;
+    try { value = kept ? read(kept) : undefined; } catch (_) { value = undefined; }
+    if (value !== undefined) memory.set(key, value);
+    return value;
+  };
+  return {get, has: key => get(key) !== undefined, set(key, value) { memory.set(key, value); store.save(key, write(value)); },
+    delete(key) { memory.delete(key); store.clear(key); }};
+}
+const GLOBAL_CHAT_DRAFTS = globalChatKept('text');       // scope -> unsent composer text
 const GLOBAL_CHAT_FILES = new Map();            // scope -> selected browser Files; copied only when Send is pressed
-const GLOBAL_CHAT_COMPOSER = new Map();         // agent id -> the scope its unsent draft and files were last bound to (`carryComposer`)
-const GLOBAL_CHAT_SENDS = new Map();            // scope -> {text, key, pin}: the frozen identity of an unconfirmed send, reused by a retry
+const GLOBAL_CHAT_COMPOSER = globalChatKept('scope');    // agent id -> the scope its unsent draft and files were last bound to (`carryComposer`)
+// scope -> {text, fileKey, files, key, pin}: the frozen identity of an unconfirmed send, reused by a retry. The files themselves do not
+// outlive a reload; `fileKey` does, so what is sent after one without them is a new message.
+const GLOBAL_CHAT_SENDS = globalChatKept('send', ({files, ...send}) => JSON.stringify(send), text => ({...JSON.parse(text), files: []}));
 const GLOBAL_CHAT_INFLIGHT = new Map();         // scope -> {text, promise} of a send still waiting for its response
 const GLOBAL_CHAT_RESENDS = new Map();          // undelivered input id -> {key, pin}: identity of an explicit resend
 const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position, key}: a message (or file) that is opening a closed session, shown at once as a pending bubble
@@ -113,8 +133,8 @@ const GLOBAL_CHAT_REFUSAL_TEXT = {
   terminal_changed: 'Not delivered. Check the agent and try again.',
   managed_command: 'This command isn’t available when Qorqbot runs the agent.',
   session_command: 'Use /compact or /clear from the composer; it isn’t sent to the agent.',
-  compaction_off: 'Qorqbot’s compaction is turned off on this installation.',
-  compaction_running: 'A compaction is under way. Try again when it finishes.',
+  compaction_off: 'Shortening conversations is turned off on this installation.',
+  compaction_running: 'This conversation is being shortened. Try again when that finishes.',
   session_closed: 'Not running. Send the message again to start it.',
   driver_unavailable: 'Couldn’t start. Check in Settings that Claude Code or Codex is connected, then send again.',
 };
@@ -208,7 +228,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   let stream = null, retryTimer = null, retryDelay = 1000, readTimer = null, streamDown = false, parked = false, parkTimer = null;
   let disposed = false, loading = false, again = false, generation = 0, finished = false, reading = 0;
   let bannerText = '', reconnecting = false, olderBusy = false, view = null, clearAttempt = null;
-  let contextStatus = null, timelineBlock = null;
+  let contextStatus = null;
   let pairedHost = null, pairedConversation = null, pairedGeneration = 0;
   // A thread can take over this Chat area under a small header whose "Chat" button returns here.
   let takeover = null;   // {node, dead}
@@ -225,7 +245,6 @@ function mountGlobalChat(pane, agent, options = {}) {
   const controls = options.openTerminal && typeof agentTerminalView !== 'undefined' ? `<div class="gchat-session-switch">${agentTerminalView.toggleHtml()}</div>` : '';
   pane.innerHTML = `<div class="gchat" data-global-chat="${esc(agentId)}">${controls}</div>`;
   const root = pane.firstElementChild;
-  const $q = selector => root.querySelector(selector);
   const sessionLine = document.createElement('div');
   sessionLine.className = 'gchat-session'; sessionLine.setAttribute('role', 'status'); sessionLine.setAttribute('aria-live', 'polite'); sessionLine.dataset.state = 'loading';
   sessionLine.innerHTML = `<span class="gchat-working-tag" role="img" aria-label="${esc(label)} is working" hidden><span class="gchat-working-dots" aria-hidden="true"><i></i><i></i><i></i></span></span><span class="gchat-session-text">Loading…</span>`;
@@ -562,7 +581,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     if (session && !terminal && !managedBar && sessionLine.parentNode) {
       // Stop lives in the composer (Send turns into Stop while the agent works and nothing is typed), not on the activity line.
       managedBar = agentRuntime.createBar({label, send: runtimeSend, binding: () => liveBinding()?.binding_id || null,
-        onChange: () => { paintSession(); void load(); }, onError: showBanner, stopHere: false,
+        onChange: () => { paintSession(); void load(); }, onError: text => showBanner(text, {error: true}), stopHere: false,
         // The notice for a usage limit or a lost sign-in (js/agent-clients.js reads the products' sign-in only while it is up).
         clients: typeof agentClients !== 'undefined' ? agentClients : null,
         useOther: async client => coreData(await post(`${base}/use-other-product`, {client}))});
@@ -572,12 +591,12 @@ function mountGlobalChat(pane, agent, options = {}) {
       const form = view?.elements?.composer;
       if (form && typeof chatModelPicker !== 'undefined') {
         const picker = chatModelPicker.mount({base, label, read: async path => coreData(await api(path)), write: async (path, body) => coreData(await post(path, body)),
-          onError: showBanner});
+          onError: text => showBanner(text, {error: true})});
         form.insertBefore(picker.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
         cleanups.push(() => picker.dispose());
       }
       if (form && typeof chatConversationMenu !== 'undefined') {
-        conversationMenu = chatConversationMenu.mount({label, compact: runCompact, clear: runClear, onError: problem => showBanner(refusalText(problem)), input: view?.elements?.input});
+        conversationMenu = chatConversationMenu.mount({label, compact: runCompact, clear: runClear, onError: problem => showBanner(refusalText(problem), {error: true}), input: view?.elements?.input});
         form.insertBefore(conversationMenu.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
         cleanups.push(() => conversationMenu?.dispose());
       }
@@ -636,7 +655,11 @@ function mountGlobalChat(pane, agent, options = {}) {
   const paintEntries = scroll => paint({entries: orderedEntries(loadedParts())}, scroll);
   const paintInputs = () => paint();
   const paintSession = () => paint();
-  const showBanner = text => { bannerText = text || ''; reconnecting = false; view.render({banner: {text: bannerText}}); };
+  // The chat's message line. `actions` are its buttons; `brief` is the result of what the owner just did, which goes by itself.
+  const showBanner = (text, {error = false, brief = false, actions = []} = {}) => {
+    bannerText = text || ''; reconnecting = false;
+    view.render({banner: {text: bannerText, role: error ? 'alert' : 'status', brief, actions}});
+  };
   function clearSessionCommandDraft(scope, text) {
     if (GLOBAL_CHAT_DRAFTS.get(scope) === text) GLOBAL_CHAT_DRAFTS.delete(scope);
     if (composerScope && GLOBAL_CHAT_DRAFTS.get(composerScope) === text) GLOBAL_CHAT_DRAFTS.delete(composerScope);
@@ -646,11 +669,11 @@ function mountGlobalChat(pane, agent, options = {}) {
     const binding = liveBinding()?.binding_id;
     const body = {...(binding ? {expected_binding: binding} : {}), ...(String(note ?? '').trim() ? {note: String(note).trim()} : {})};
     const result = coreData(await post(`${base}/compact`, body));
-    const message = result.waits_for_session ? `${label} compacts its conversation when it wakes.`
-      : result.started === false ? 'A compaction is already under way.'
-      : `Compacting: ${label} is filing its handoff, then continues in a fresh conversation.`;
+    const message = result.waits_for_session ? `${label} shortens this conversation when it wakes.`
+      : result.started === false ? 'This conversation is already being shortened.'
+      : `${label} is writing a summary and carries on from it.`;
     await load();
-    if (live()) showBanner(message);
+    if (live()) showBanner(message, {brief: true});
     return true;
   }
   async function runClear() {
@@ -660,7 +683,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       const result = coreData(await post(`${base}/clear`, {idempotency_key: attempt.key, ...(attempt.pin ? {expected_binding: attempt.pin} : {})}));
       if (clearAttempt === attempt) clearAttempt = null;
       await load();
-      if (live()) showBanner('Conversation cleared.');
+      if (live()) showBanner('Conversation cleared.', {brief: true});
       return result;
     } catch (problem) {
       if (GLOBAL_CHAT_REFUSALS.has(problem?.code) && !agentRuntime.isRetryable(problem?.code)) clearAttempt = null;
@@ -685,6 +708,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   function bindComposer() {
     if (readOnly) return;
     const next = globalChatScope(agentId, conversation) || (session?.compaction != null || agentRuntime.canOpen(session) ? `${agentId}\nmanaged` : null);
+    if (next && next === composerScope) { settleSend(next); return; }
     if (next === composerScope) return;
     // Unbound for a moment (no conversation yet): what is typed stays in the composer and is kept under the last bound scope.
     if (!next) { saveDraft(); composerScope = null; return; }
@@ -692,13 +716,31 @@ function mountGlobalChat(pane, agent, options = {}) {
     composerScope = next; GLOBAL_CHAT_COMPOSER.set(agentId, next);
     view.setDraft(GLOBAL_CHAT_DRAFTS.get(next) || '');      // the same text leaves the composer (and its caret) untouched
     watchInflight(next);
+    settleSend(next);
+  }
+  // A send without an answer (a dropped connection, a reload) whose message the server lists has arrived: its text and files leave the
+  // composer. One that is still waiting for its answer is left to it.
+  function settleSend(scope) {
+    const send = GLOBAL_CHAT_SENDS.get(scope);
+    if (!send || GLOBAL_CHAT_INFLIGHT.has(scope) || ![...inputs, ...held].some(item => item?.idempotency_key === send.key)) return;
+    GLOBAL_CHAT_SENDS.delete(scope);
+    if (GLOBAL_CHAT_DRAFTS.get(scope) === send.text) GLOBAL_CHAT_DRAFTS.delete(scope);
+    if (view.getDraft() === send.text) view.setDraft('');
+    const remaining = (GLOBAL_CHAT_FILES.get(scope) || []).filter(file => !send.files.includes(file));
+    if (remaining.length) GLOBAL_CHAT_FILES.set(scope, remaining); else GLOBAL_CHAT_FILES.delete(scope);
+    showBanner('');
   }
   // Moves the unsent draft and files from the scope they were bound to onto `to`, unless `to` already holds its own or they are
-  // the message still being sent from `from` (its outcome clears them there).
+  // the message still being sent from `from` (its outcome clears them there). The identity of an unconfirmed send goes with its text,
+  // so a retry from the new scope is still the same request.
   function carryComposer(from, to) {
     if (!from || from === to) return;
     const inflight = GLOBAL_CHAT_INFLIGHT.get(from), text = GLOBAL_CHAT_DRAFTS.get(from), files = GLOBAL_CHAT_FILES.get(from);
-    if (text && !GLOBAL_CHAT_DRAFTS.has(to) && inflight?.text !== text) { GLOBAL_CHAT_DRAFTS.set(to, text); GLOBAL_CHAT_DRAFTS.delete(from); }
+    if (text && !GLOBAL_CHAT_DRAFTS.has(to) && inflight?.text !== text) {
+      GLOBAL_CHAT_DRAFTS.set(to, text); GLOBAL_CHAT_DRAFTS.delete(from);
+      const send = GLOBAL_CHAT_SENDS.get(from);
+      if (send?.text === text && !GLOBAL_CHAT_SENDS.has(to)) { GLOBAL_CHAT_SENDS.set(to, send); GLOBAL_CHAT_SENDS.delete(from); }
+    }
     if (files?.length && !GLOBAL_CHAT_FILES.get(to)?.length && !inflight) { GLOBAL_CHAT_FILES.set(to, files); GLOBAL_CHAT_FILES.delete(from); }
   }
   // A send started from an earlier mount of this composer finishes on its own; this mount only shows its outcome.
@@ -718,7 +760,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     if (text) GLOBAL_CHAT_DRAFTS.set(scope, text); else GLOBAL_CHAT_DRAFTS.delete(scope);
   };
   const refusalText = problem => problem.offered ? '' : (typeof agentTerminalView !== 'undefined' && agentTerminalView.refusalText(session, problem.code))
-    || agentRuntime.refusalText(problem.code, problem.serverMessage) || GLOBAL_CHAT_REFUSAL_TEXT[problem.code] || "Couldn't send. Try again";
+    || agentRuntime.refusalText(problem.code, problem.serverMessage) || GLOBAL_CHAT_REFUSAL_TEXT[problem.code] || 'That did not go through.';
   // One admission request. The result is recorded in module state so a mount that was left meanwhile loses nothing.
   // A closed managed agent has no session to pin: the message goes without a binding and opens one.
   // The owner's explicit choice to start a fresh conversation instead of the one that can't be continued: the next request (and its
@@ -838,23 +880,23 @@ function mountGlobalChat(pane, agent, options = {}) {
     const terminalSession = typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session);
     const sessionAction = slashCommands.sessionCommand(slash)
       || (!catalog && !terminalSession ? slashCommands.sessionCommandByName(text) : null);
-    const refusal = slashCommands.refusal(session, slash, label);
-    if (refusal) { showBanner(refusal); return; }
+    const refusal = slashCommands.unavailableRefusal(slash, label);
+    if (refusal) { showBanner(refusal, {error: true}); return; }
     if (sessionAction) {
       const commandName = sessionAction === 'compact' ? '/compact' : '/clear';
-      if (files.length) { showBanner(`Remove the attachments to run ${commandName}.`); return; }
+      if (files.length) { showBanner(`Remove the attachments to run ${commandName}.`, {error: true}); return; }
       if (sessionAction === 'compact') {
         const trimmed = String(text).trim(), typedCommand = /^\/[^\s]+/.exec(trimmed)?.[0] || commandName;
         try { await runCompact(trimmed.slice(typedCommand.length).trim()); clearSessionCommandDraft(mine, text); }
-        catch (problem) { if (live()) showBanner(refusalText(problem)); }
+        catch (problem) { if (live()) showBanner(refusalText(problem), {error: true, actions: [{label: 'Try again', run: () => submit(text)}]}); }
         return;
       }
-      const confirmation = `Clear ${label}’s conversation? Nothing from it is carried over.`;
+      const confirmation = `Start over? ${label} forgets this chat.`;
       if (conversationMenu) {
         void conversationMenu.confirmClear().then(cleared => { if (cleared) clearSessionCommandDraft(mine, text); });
       } else if (typeof window !== 'undefined' && typeof window.confirm === 'function' && window.confirm(confirmation)) {
         try { await runClear(); clearSessionCommandDraft(mine, text); }
-        catch (problem) { if (live()) showBanner(refusalText(problem)); }
+        catch (problem) { if (live()) showBanner(refusalText(problem), {error: true}); }
       }
       return;
     }
@@ -878,7 +920,7 @@ function mountGlobalChat(pane, agent, options = {}) {
                 headers: {'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(item.file.name),
                   'Idempotency-Key': `${item.key}:${attempt.pin}`, ...(attempt.pin ? {'X-Chat-Binding': attempt.pin} : {})}, body: item.file}));
               item.savedPin = attempt.pin;
-            } catch (error) { error.attachment = true; throw error; }
+            } catch (error) { error.fileName = item.file.name; throw error; }
             // The first file for a sleeping agent opened its session: the files after it, and the message, name the binding that came up.
             if (attempt.pin === null && item.saved.held === true) attempt.heldUpload = true;
             if (attempt.pin === null && !attempt.heldUpload) {
@@ -894,13 +936,12 @@ function mountGlobalChat(pane, agent, options = {}) {
         }
         const payload = references.length ? [text, references.join('\n')].filter(part => part.trim()).join('\n\n') : text;
         if (payload.length > GLOBAL_CHAT_MAX) {
-          const error = new Error('Message too long'); error.attachment = true; error.code = 'message_too_long'; throw error;
+          const error = new Error('Message too long'); error.code = 'message_too_long'; throw error;
         }
         const result = await admitCompactionAttempt(payload, attempt);
         if (opened) opened.sent = true;
         if (result.held === true) takeHeld(result.input);
         else globalChatAccept(mine, payload, result.input, attempt.position, !!slash);
-        if (typeof agentTerminalView !== 'undefined') agentTerminalView.finishInTerminal(slash, text, session, label, options.openTerminal, toast);
         // A first message opens the conversation, so the composer may have moved to its scope meanwhile: the bubble follows it.
         if (result.held !== true && composerScope && composerScope !== mine) globalChatAccept(composerScope, payload, result.input, attempt.position, !!slash);
         if (GLOBAL_CHAT_SENDS.get(mine) === attempt) GLOBAL_CHAT_SENDS.delete(mine);
@@ -909,6 +950,7 @@ function mountGlobalChat(pane, agent, options = {}) {
         const remaining = (GLOBAL_CHAT_FILES.get(mine) || []).filter(file => !sent.has(file.key));
         if (remaining.length) GLOBAL_CHAT_FILES.set(mine, remaining); else GLOBAL_CHAT_FILES.delete(mine);
         if (live() && composerScope === mine) { if (view.getDraft() === text) view.setDraft(''); showBanner(''); }
+        if (typeof agentTerminalView !== 'undefined') agentTerminalView.finishInTerminal(slash, text, session, label, options.openTerminal, words => showBanner(words, {brief: true}));
         if (result.held !== true) takeInput(result.input);
         if (live()) { view.scrollToBottom(); void load(); }
       } catch (problem) {
@@ -917,9 +959,13 @@ function mountGlobalChat(pane, agent, options = {}) {
         // session is still starting, or the host is busy): that request keeps its key, so the retry is the same message, never a
         // second one and never a second open.
         if (GLOBAL_CHAT_REFUSALS.has(problem.code) && !problem.keepAttempt) { if (GLOBAL_CHAT_SENDS.get(mine) === attempt) GLOBAL_CHAT_SENDS.delete(mine); }
-        if (live() && composerScope === mine) showBanner(problem.code === 'message_too_long' ? 'Shorten your message and try again.'
-          : problem.attachment ? "Couldn't attach the file. Try again."
-          : GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm. Try again");
+        // "Try again" sends what the composer holds, as Send does: the same text is the same request.
+        if (live() && composerScope === mine) {
+          if (problem.code === 'message_too_long') showBanner('Shorten your message and send it again.', {error: true});
+          else showBanner(problem.fileName ? `Couldn't attach ${problem.fileName}.${problem.code ? ` ${problem.message}` : ''}`
+            : GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm that your message arrived.",
+          {error: true, actions: [{label: 'Try again', run: () => submit(view.getDraft())}]});
+        }
         if (problem.code === 'capture_not_ready' || problem.code === 'terminal_changed' || problem.code === 'terminal_offline') void load();
       } finally {
         if (GLOBAL_CHAT_INFLIGHT.get(mine) === flight) GLOBAL_CHAT_INFLIGHT.delete(mine);
@@ -949,7 +995,8 @@ function mountGlobalChat(pane, agent, options = {}) {
     } catch (problem) {
       resend.pending = false;
       if (GLOBAL_CHAT_REFUSALS.has(problem.code) && !problem.keepAttempt) GLOBAL_CHAT_RESENDS.delete(id);
-      if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm. Try again");
+      if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm that your message arrived.",
+        {error: true, actions: [{label: 'Try again', run: () => resendInput(id)}]});
     } finally { if (live()) paintSession(); }
   }
   // A held row that became undelivered is retried as a new owner send, so a new hold cannot reuse the settled request key.
@@ -975,7 +1022,8 @@ function mountGlobalChat(pane, agent, options = {}) {
     } catch (problem) {
       resend.pending = false;
       if (GLOBAL_CHAT_REFUSALS.has(problem.code) && !problem.keepAttempt) GLOBAL_CHAT_RESENDS.delete(resendId);
-      if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm. Try again");
+      if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm that your message arrived.",
+        {error: true, actions: [{label: 'Try again', run: () => resendHeld(id)}]});
     } finally { if (live()) paintSession(); }
   }
 
@@ -985,7 +1033,11 @@ function mountGlobalChat(pane, agent, options = {}) {
     onDraft: () => {
       saveDraft();
       const pending = GLOBAL_CHAT_SENDS.get(composerScope);
-      if (pending && pending.text !== view.getDraft() && !GLOBAL_CHAT_INFLIGHT.has(composerScope)) GLOBAL_CHAT_SENDS.delete(composerScope);
+      // Changed text is a new message, so what was said about the earlier one, with its "Try again", goes too.
+      if (pending && pending.text !== view.getDraft() && !GLOBAL_CHAT_INFLIGHT.has(composerScope)) {
+        GLOBAL_CHAT_SENDS.delete(composerScope);
+        if (!reconnecting) showBanner('');
+      }
     },
     onSubmit: text => { if (!readOnly) void submit(text); },
     onStop: () => { if (readOnly || !managedBar) return; void managedBar.stop(); paintSession(); },
@@ -995,7 +1047,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     onFiles: files => {
       if (!composerScope || !canSend() || session?.compaction == null && (opening.busy(composerScope) || opening.holds()) || !files.length) return;
       if (files.length + selectedFiles().length > 10 || files.some(file => file.size > 25 * 1024 * 1024)) {
-        showBanner('Choose up to 10 files, each 25 MB or smaller.'); return;
+        showBanner('Choose up to 10 files, each 25 MB or smaller.', {error: true}); return;
       }
       GLOBAL_CHAT_FILES.set(composerScope, [...selectedFiles(), ...files.map(file => ({key: newRequestId(), file}))]);
       // The opening message still being confirmed keeps its request (and key) for a retry.
@@ -1021,7 +1073,13 @@ function mountGlobalChat(pane, agent, options = {}) {
     },
   });
   // A new mount shows the agent's unsent draft at once; the conversation it is bound to follows with the first state (`bindComposer`).
-  if (!readOnly && GLOBAL_CHAT_COMPOSER.has(agentId)) view.setDraft(GLOBAL_CHAT_DRAFTS.get(GLOBAL_CHAT_COMPOSER.get(agentId)) || '');
+  if (!readOnly && GLOBAL_CHAT_COMPOSER.has(agentId)) {
+    const scope = GLOBAL_CHAT_COMPOSER.get(agentId), send = GLOBAL_CHAT_SENDS.get(scope);
+    // A message that was opening its session left the composer at once. After a reload its answer never comes, so its text is back until
+    // the server lists it (`settleSend`).
+    if (send?.text && !GLOBAL_CHAT_DRAFTS.has(scope) && !GLOBAL_CHAT_INFLIGHT.has(scope)) GLOBAL_CHAT_DRAFTS.set(scope, send.text);
+    view.setDraft(GLOBAL_CHAT_DRAFTS.get(scope) || '');
+  }
   paint();
   // Slash commands: the running CLI's catalog, loaded once per provider (native_chat/commands.py).
   if (!readOnly && view.elements?.input && view.elements?.composer) {
@@ -1032,14 +1090,15 @@ function mountGlobalChat(pane, agent, options = {}) {
   if (typeof testingModeSubscribe === 'function') cleanups.push(testingModeSubscribe(() => { if (live()) { paintEntries('preserve'); fillShown(); } }));
   // The focus board keeps Ordubashy first without changing this chat's input or session identity.
   if (hasContext && view.elements?.composer) {
-    contextStatus=chatSessionsPanelMount(view.elements.composer,agentId,{agent,visible:contextVisible,onChange:paintSession,workingTag,openSession});
+    contextStatus=chatSessionsPanelMount(view.elements.composer,{agent,visible:contextVisible,onChange:paintSession,workingTag,openSession});
     cleanups.push(()=>contextStatus.dispose());
   }
 
   // ---- loading: a state fetch is idempotent, so every "changed" event just reads it again (coalesced)
   // Chat always follows the backend's current conversation.
   const stateUrl = () => `${base}?limit=${GLOBAL_CHAT_PAGE}`;
-  const LOAD_FAILED = "Couldn't load. Retry";
+  const LOAD_FAILED = "Couldn't load this chat.";
+  const loadFailed = again => showBanner(LOAD_FAILED, {error: true, actions: [{label: 'Try again', run: again}]});
   async function load(reset = false) {
     if (loading) { again = true; return; }
     loading = true;
@@ -1076,14 +1135,13 @@ function mountGlobalChat(pane, agent, options = {}) {
       paintEntries(fresh ? 'bottom' : 'auto');
       trimLoaded();
       void contextStatus?.refresh();
-      void timelineBlock?.refresh();
       if (!stream) connect();
       // Chat reads on across a compaction by itself: a conversation loaded to its own top that continues one not on screen brings
       // in that one's newest page at once, when Chat opens on it and when its link arrives after it.
       if (bring && older == null && !earlier.length && linked) void loadOlder(GLOBAL_CHAT_PAGE);
       fillShown();
     } catch (problem) {
-      if (live() && mine === generation) { paintSession(); showBanner(LOAD_FAILED); retry(() => load()); }
+      if (live() && mine === generation) { paintSession(); loadFailed(() => load()); retry(() => load()); }
     } finally {
       if (mine === generation) { loading = false; if (again && live()) { again = false; void load(); } }
     }
@@ -1124,7 +1182,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       if (bannerText === LOAD_FAILED) showBanner('');
       unseen = (data.entries || []).length > 0 && !data.entries.some(shownInChat);
       paintEntries('prepend');
-    } catch (problem) { if (live()) showBanner(LOAD_FAILED); }
+    } catch (problem) { if (live()) loadFailed(() => loadOlder(limit)); }
     finally { olderBusy = false; if (live()) paint(); }
     if (unseen && live() && olderAbove()) await loadOlder(limit);
   }
@@ -1226,7 +1284,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       closeStream(); generation++; loading = false; again = false;
       cursor = 0; lastRead = 0; invalidatePage(); void load(true);
     });
-    source.addEventListener('done', () => { closeStream(); finished = true; streamDown = false; showBanner('This chat is no longer available.'); paintSession(); });
+    source.addEventListener('done', () => { closeStream(); finished = true; streamDown = false; showBanner('This chat is no longer available.', {error: true}); paintSession(); });
     source.onerror = () => {
       if (!live()) return;
       streamDown = true; paintSession();
@@ -1239,7 +1297,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   function takeoverShell(title, onBack) {
     const node = document.createElement('div');
     node.className = 'gchat-takeover'; node.dataset.takeover = 'paired';
-    node.innerHTML = `<div class="gchat-takeover-head"><button type="button" class="quiet gchat-takeover-back" title="Back to Chat"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span>Chat</span></button><span class="gchat-takeover-title"></span></div><div class="gchat-takeover-body"></div>`;
+    node.innerHTML = `<div class="gchat-takeover-head"><button type="button" class="btn-line btn-sm gchat-takeover-back" title="Back to Chat"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span>Chat</span></button><span class="gchat-takeover-title"></span></div><div class="gchat-takeover-body"></div>`;
     const titleNode = node.querySelector('.gchat-takeover-title');
     titleNode.textContent = title || '';
     node.querySelector('.gchat-takeover-back').onclick = () => onBack?.();
@@ -1247,7 +1305,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   }
   function pairedLeavable() {
     if (pairedConversation?.canLeave?.() !== false) return true;
-    toast(PAIRED_THREAD_BUSY);
+    pairedConversation.say?.(PAIRED_THREAD_BUSY, {error: true});
     return false;
   }
   function endTakeover(t) {
@@ -1297,7 +1355,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       });
       takeover = thread = {node: shell.node, dead: false};
       if (onReference) {
-        const details=document.createElement('button');details.type='button';details.className='quiet gchat-thread-details';
+        const details=document.createElement('button');details.type='button';details.className='btn-line btn-sm gchat-thread-details';
         details.textContent=source.type==='project'?'Open project':'Open details';
         details.onclick=()=>onReference({...source});shell.head.append(details);
       }
@@ -1307,7 +1365,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       const projectId = source.project_id ?? null;
       const privateSource = {type: source.type, id: source.id, ...(projectId == null ? {} : {project_id: projectId})};
       pairedConversation = conversationMount(pairedHost, {type: source.type, id: source.id, project, revision: null}, {
-        inlineComposer: true, related: true, dismissOnOutside: false, privateGlobal: true, privateSource,
+        inlineComposer: true, related: true, privateGlobal: true, privateSource,
         isVisible: () => live() && pairedHost?.isConnected && !pane.closest('[hidden]') && !document.hidden,
         onUnavailable: () => onUnavailable?.(privateSource),
         openReference: ref => onReference?.(ref),

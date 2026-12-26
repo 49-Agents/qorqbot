@@ -36,7 +36,7 @@ async function renderGlobalCosts(c) {
       costsPaintBackground($('#costs-background', c), data.background_ai || []);
     } catch (error) {
       if (!current()) return;
-      $('#costs-summary', c).innerHTML = `<p role="alert">Couldn't load. Retry</p><button type="button" id="costs-retry">Retry</button>`;
+      $('#costs-summary', c).innerHTML = `<p role="alert">Couldn't load the costs.</p><button type="button" class="btn-line btn-sm" id="costs-retry">Try again</button>`;
       $('#costs-retry', c).onclick = load;
     }
   };

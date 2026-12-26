@@ -49,7 +49,7 @@ async function fixture() {
     };
     window.post=async(url,body)=>{posts.push({url,body});return {last_read_sequence:body.sequence};};
   });
-  for(const file of ['safe-links','san-juan-time','chat-view','slash-commands','workflow-panel','agent-runtime','global-chat'])await page.addScriptTag({path:path.join(root,'js',file+'.js')});
+  for(const file of ['feedback','safe-links','san-juan-time','chat-view','slash-commands','workflow-panel','agent-runtime','global-chat'])await page.addScriptTag({path:path.join(root,'js',file+'.js')});
   await page.evaluate(()=>{
     window.mount=()=>{window.controller?.dispose();window.controller=mountGlobalChat(document.querySelector('#pane'),
       {agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},{});};

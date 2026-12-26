@@ -4,7 +4,7 @@
 // `filing` projection and the owner diagnostics (see context-source.js).
 let _ctxTimer = null, _ctxUnwatch = null, _ctxData = null, _ctxGeneration = 0;
 const ctxPageCache = new Map();
-let _ctxGraph = null, _ctxNavigation = 0;
+let _ctxGraph = null;
 function ctxClearGraph() { if (_ctxGraph) { _ctxGraph.destroy(); _ctxGraph = null; } }
 const SVG_FILE = `<svg class="fi" width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M3 1.5h5l3 3v8h-8z"/><path d="M8 1.5v3h3"/></svg>`;
 // bottom-of-sidebar / row icons, lucide 15px stroke 1.75
@@ -47,7 +47,7 @@ async function ctxLoadData(project, full = !ctxIndependentPage(state.ctx)) {
   if (ctxFullRead?.project === project && ctxFullRead.signal === signal && ctxFullRead.view === view) return ctxFullRead.promise;
   // The root Graph pages the published graph itself (pubMountGraph); only the sidebar navigation counts are read here.
   const baseGraph = async () => ({...coreData(await pageReadPost(`/project/${encodeURIComponent(project)}/operations/context_navigation_get`, {}, signal)),
-    navigation_only: false, graph_only: true, canonical_graph: true, tree: {path: "", children: []}, people: [], inbox: [], dumps: []});
+    navigation_only: false, graph_only: true, tree: {path: "", children: []}, people: [], inbox: [], dumps: []});
   const read = {project, signal, view, promise: view === '?view=graph' ? baseGraph() : pageRead(`/project/${encodeURIComponent(project)}/context${view}`)};
   ctxFullRead = read;
   try { return await read.promise; } finally { if (ctxFullRead === read) ctxFullRead = null; }
@@ -81,7 +81,7 @@ async function renderContext(c) {
     } catch (error) {
       if (!current()) return;
       const q = $('#ctxq', c);
-      q.innerHTML = `<span class="bad" role="alert">${esc(error.message || 'Could not load context.')}</span> <button type="button" class="quiet" data-context-reload>Reload context</button>`;
+      q.innerHTML = `<span class="bad" role="alert">${esc(error.message || 'Could not load context.')}</span> <button type="button" class="btn-line btn-sm" data-context-reload>Try again</button>`;
       q.querySelector('[data-context-reload]').onclick = event => {
         event.currentTarget.disabled = true;
         event.currentTarget.textContent = 'Reloading…';
@@ -240,8 +240,8 @@ function ctxTree(d) {
 }
 
 async function ctxGo(p) {
-  const pane = $("#ctxview"), project = state.project, navigation = ++_ctxNavigation;
-  if (navigation !== _ctxNavigation || !pane?.isConnected || state.project !== project || state.tab !== 'context') return;
+  const pane = $("#ctxview"), project = state.project;
+  if (!pane?.isConnected || state.project !== project || state.tab !== 'context') return;
   clearTimeout(_ctxSearchTimer);
   const search = $("#ctxsearch"); if (search) search.value = '';
   state.ctx = p;
@@ -267,14 +267,9 @@ async function ctxShow(p) {
       if (state.project !== project || state.ctx !== p || !pane.isConnected) return;
       ctxPaint(data); ctxWatch();
     } catch (error) {
-      if (state.project === project && state.ctx === p && pane.isConnected) pane.innerHTML = '<p class="empty pad">Could not load context. Select the page to retry.</p>';
+      if (state.project === project && state.ctx === p && pane.isConnected) pane.replaceChildren(stateBlock('failed', 'Could not load this page.', {run: () => ctxShow(p)}));
       return;
     }
-  }
-  if (!_ctxData && !ctxIndependentPage(p)) {
-    const pane = $('#ctxview');
-    if (pane) pane.innerHTML = '<p class="empty pad" role="status">Loading context…</p>';
-    return;
   }
   if (p === "_learning") {                                   // learning.js loads after this file; it may not be there at all
     _ctxLastSig = ctxSig(_ctxData, p);                       // a constant, so the tree watcher leaves this pane alone
@@ -357,7 +352,7 @@ async function openPerson(slug) {
   const notesText = (r && r.notes_text) || "";
   const head = `<div class="crumbs"><a data-p="">context</a><span class="sep">›</span><a data-p="_people">People</a><span class="sep">›</span><span class="cur">${esc(person.name)}</span></div>
     <div class="th"><h2>${esc(person.name)}</h2>
-      <div class="pa"><button class="ghost sm" id="ctxpedit">Edit details</button><button class="ghost sm" id="ctxpnotes">Edit notes</button></div></div>`;
+      <div class="pa"><button type="button" class="btn-line btn-sm" id="ctxpedit">Edit details</button><button type="button" class="btn-line btn-sm" id="ctxpnotes">Edit notes</button></div></div>`;
   const contact = person.contact || {};
   const metaLine = [person.affiliation || "external", person.role, person.org, contact.email, contact.phone].filter(Boolean).join(" · ");
   const meta = metaLine ? `<div class="meta">${esc(metaLine)}</div>` : "";
@@ -377,11 +372,11 @@ async function openPerson(slug) {
   v.innerHTML = head + meta + aka + about + contactNotes + notesSec + ment;
   if(d.graph){
     const related=document.createElement('div');related.className='work-associations';v.appendChild(related);
-    contextRelatedChips(related,state.project,{type:'person',id:person.document_id}).catch(e=>toast(e.message));
+    contextRelatedChips(related,state.project,{type:'person',id:person.document_id}).catch(e=>{related.textContent=uiFailure(e,{load:true});});
   }
   wireCrumbs(v);
   v.querySelectorAll(".card").forEach(el => el.onclick = () => ctxGo(el.dataset.p));
-  const ed = $("#ctxpedit"); if (ed) ed.onclick = () => editPersonDetails(state.project, person.document_id, () => openPerson(slug)).catch(e => toast(e.message));
+  const ed = $("#ctxpedit"); if (ed) ed.onclick = () => editPersonDetails(state.project, person.document_id, () => openPerson(slug)).catch(e => say(uiFailure(e, {load: true}), {at: ed, error: true}));
   const ne = $("#ctxpnotes"); if (ne) ne.onclick = () => ctxGo(`_people/${slug}.md`);
 
 }
@@ -408,8 +403,7 @@ async function openPeople() {
   try { items = (await ctxReadFindAll({kind: "project", id: project}, "")).items.map(pubPerson).filter(Boolean); }
   catch (error) {
     if (state.project === project && state.ctx === "_people" && v.isConnected) {
-      v.innerHTML = `<div class="empty">Could not load people.<br><button type="button" class="quiet" data-context-people-reload>Reload people</button></div>`;
-      v.querySelector('[data-context-people-reload]').onclick = event => { event.currentTarget.disabled = true; openPeople(); };
+      v.replaceChildren(stateBlock('failed', 'Could not load people.', {run: openPeople}));
     }
     return;
   }
@@ -489,15 +483,15 @@ async function jSave() {
     const r = await post(`/project/${encodeURIComponent(s.project)}/context/save`, { path: s.path, text: s.fm + s.sep + submitted,
       expected_revision: s.revision, expected_content_hash: s.content_hash });
     if (_jState !== s) return;           // navigated away while saving
-    if (r.error) { toast(r.error); if (el) el.textContent = "save failed"; return; }
-    if (r.warn) toast(r.warn);
+    if (r.error) { say(`Not saved. ${r.error}`, { at: ta, error: true }); if (el) el.textContent = "not saved"; return; }
+    if (r.warn) say(r.warn, { at: ta });
     s.revision = r.document.revision; s.content_hash = r.document.content_hash;
     s.dirty = ta.value !== submitted; s.body0 = submitted;
     if (s.dirty) jSchedule();
     if (el) { el.textContent = "saved"; setTimeout(() => { if ($("#jsave") === el && el.textContent === "saved") el.textContent = ""; }, 2000); }
   } catch (e) {
-    toast(`save failed: ${(e && e.message) || e}`);
-    if (_jState === s) { const el2 = $("#jsave"); if (el2) el2.textContent = "save failed"; }
+    say(uiFailure(e), { at: ta, error: true });
+    if (_jState === s) { const el2 = $("#jsave"); if (el2) el2.textContent = "not saved"; }
     // keep dirty true so the next trigger (input, blur, Ctrl+S) retries
   } finally {
     s.saving = false;
@@ -519,7 +513,7 @@ async function openCtx(p) {
     (r.material?.material_type ? `<span class="chip"><b>type</b>${esc(r.material.material_type)}</span><span class="chip"><b>origin</b>${esc(r.material.origin)}</span>${(r.material.tags || []).map(tag=>`<span class="chip">${esc(tag)}</span>`).join('')}` : '');
   const title = meta.title || (p.endsWith("/_topic.md") ? "description" : p.split("/").pop());
   v.innerHTML = `${ctxCrumbs(dir, p.split("/").pop())}
-    <div class="jcol"><div class="jhead"><h2 class="jt">${esc(title)}</h2>${ro ? `<span class="ro">${p === "INDEX.md" ? "authored template index · static" : "read only"}</span>` : `<span class="jsave" id="jsave"></span><button class="jbtn" id="jsavebtn" type="button">Save</button><button class="jbtn" id="jdiscard" type="button">Discard</button>`}</div>
+    <div class="jcol"><div class="jhead"><h2 class="jt">${esc(title)}</h2>${ro ? `<span class="ro">authored template index · static</span>` : `<span class="jsave" id="jsave"></span><button class="btn-main btn-sm" id="jsavebtn" type="button">Save</button><button class="btn-line btn-sm" id="jdiscard" type="button">Discard</button>`}</div>
     ${chips ? `<div class="chips">${chips}</div>` : ""}<hr class="jhr">
     <div id="ctx-work" class="small" aria-label="Related work"></div>
         ${ro ? `<div class="jbody">${esc(body)}</div>` : `<textarea class="jta" id="jta" spellcheck="false" placeholder="Start writing…"></textarea>`}</div>`;

@@ -19,7 +19,7 @@ async function fixture() {
     window.TASK_TYPE_LABELS={task:'Task'}; window.T_VIEW_ICON={tasks:'<svg></svg>'};
     window.taskTypeIcon=()=>''; window.esc=s=>String(s); window.modal=()=>{throw Error('overlay');};
     window.accessLost=()=>false;window.sourceGone=()=>false;window.uiFailure=e=>e.message || 'Failed';
-    window.toast=()=>{};window.newRequestId=()=> 'same-key';window.coreData=x=>x;
+    window.newRequestId=()=> 'same-key';window.coreData=x=>x;
     window.clearEtagCache=()=>{};window.taskStateForget=()=>{};window.storeInvalidateAll=()=>{};
     window.calls=[];window.movedEvents=[]; document.addEventListener('qorqut-task-moved',e=>movedEvents.push(e.detail));
     window.mode='success';window.dirty=false;window.hookResult=true;window.hookCount=0;
@@ -35,13 +35,13 @@ async function fixture() {
       throw Error(url);
     };
   });
-  for (const file of ['task-move.js','record-workspace.js']) await page.addScriptTag({path:path.join(__dirname,'../js',file)});
+  for (const file of ['feedback.js','task-move.js','record-workspace.js']) await page.addScriptTag({path:path.join(__dirname,'../js',file)});
   await page.evaluate(() => {
     rwDashboardMount=async host=>{
       host.innerHTML='<input value="draft" aria-label="Draft">';
       return {dirty:()=>dirty,discard:()=>{dirty=false;},beforeLeave:async()=>{hookCount++;return hookResult;},dispose(){}};
     };
-    window.ws=recordWorkspaceMount(document.querySelector('#host'),{entry:'focus',closeFirst:true});
+    window.ws=recordWorkspaceMount(document.querySelector('#host'),{entry:'focus'});
     window.openTask=scope=>ws.open({source:{type:'task',id:'t1',project_id:scope},project:scope?'one':null,label:'Parent',task_type:'task',can_thread:false});
   });
   return {browser,page};

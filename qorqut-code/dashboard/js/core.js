@@ -376,81 +376,57 @@ function loadSession(force = false) {
 }
 const evUrl = p => "/api" + p;
 // ---------------------------------------------------------------- notifications
-// One queue for every toast: bottom-right, newest at the bottom, up to NOTE_MAX on screen, the rest
-// wait in FIFO order. Each note expires after NOTE_MS, including its exit animation; hover, focus and
-// reply updates never extend that deadline. Its close button, or a click on the card, dismisses it early. A backlog longer than
-// NOTE_QUEUE_MAX folds its tail into one "N more" note so a burst never floods the corner.
-// `notify({text, update: true, sub?, icon?, actions?})` shows an update card, `urgent: true` an urgent one; any other note is dropped. `toast(text)` is the short form and is therefore silent.
+// The corner cards: bottom-right, newest at the bottom, up to NOTE_MAX on screen, the rest wait in order. Each card goes after
+// NOTE_MS, including its exit animation; hover and focus never extend that. Its close button, or a click on it, takes it away early.
+// There are two kinds: an update card, `notify({text, update: true, sub?, icon?, actions?})`, and an urgent note, `urgent: true`
+// (a time-critical reminder, js/reminders.js). Any other note is dropped here, so no caller needs its own pop-up style.
+// The result of something the owner just did is not a note: js/feedback.js `say` shows it.
 // `actions` is a list of `{label, run}` shown as a Signoff action row under the text (the last one primary); a note with
-// actions stays until it is handled or closed. A `run` that rejects keeps the note and shows its error.
-const NOTE_MAX = 3, NOTE_MS = 10000, NOTE_EXIT_MS = 260, NOTE_QUEUE_MAX = 6;
-const _notes = { queue: [], live: 0, replies: new Map() };
+// actions stays until it is handled or closed. A `run` that rejects keeps the note and says why.
+const NOTE_MAX = 3, NOTE_MS = 10000, NOTE_EXIT_MS = 260;
+const _notes = { queue: [], live: 0 };
 function notify(n) {
-  if (typeof n === "string") n = { text: n };
-  // The one notification cards are the update card and an urgent note (a time-critical reminder, js/reminders.js): only a note
-  // marked `update: true` or `urgent: true` is shown. Every other note (replies, ordinary reminders, calendar, errors, "decided
-  // elsewhere") is dropped here, so no caller needs its own pop-up style.
   if (!n || !n.text || (n.update !== true && n.urgent !== true)) return;
-  // A reply card is keyed by agent: a newer reply updates the pending or visible card instead of stacking.
-  if (n.replyAgentId) {
-    const shown = _notes.replies.get(n.replyAgentId);
-    if (shown) { shown.update(n); return; }
-    const pending = _notes.queue.find(note => note.replyAgentId === n.replyAgentId);
-    if (pending) { Object.assign(pending, n); return; }
-  }
   _notes.queue.push(n);
-  const ordinary = _notes.queue;
-  if (ordinary.length > NOTE_QUEUE_MAX && !ordinary.some(note=>note.onClick)) {
-    const keep = ordinary.slice(0, NOTE_QUEUE_MAX - 1), rest = ordinary.slice(NOTE_QUEUE_MAX - 1);
-    const folded = rest.reduce((k, x) => k + (x.n || 1), 0);
-    _notes.queue = keep.concat([{ text: `${folded} more`, sub: "in the log", n: folded, fold: true }]);
-  }
   notePump();
 }
-// Every note is the same card as a Signoff notice (signoff-attention.js): an icon, a bold heading and one grey line under it.
-// Text is escaped; the icons are fixed markup or come from the trusted glyph renderer.
+// Every note is the same card: an icon, a bold heading and one grey line under it.
+// Text is escaped; the icons are fixed markup.
 const NOTE_BELL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg>';
 const NOTE_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>';
 function noteCardHTML(icon, heading, line) {
   return `<span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name" title="${esc(heading)}">${esc(heading)}</span>${line ? `<span class="reply-preview">${esc(line)}</span>` : ""}</span>`;
 }
-// A reply: the agent's glyph, its name, and one preview line of the reply.
-const replyToastHTML = n => noteCardHTML(agentGlyph({agent_id:n.replyAgentId}, 28), n.text, n.sub || "");
-// A reminder: a bell, the reminder's text and one grey line ("Reminder · due now"); the accessible label keeps the full text.
+// A reminder: a bell, the reminder's text and one grey line ("Time-critical · due now"); the accessible label keeps the full text.
 const reminderToastHTML = n => noteCardHTML(NOTE_BELL, n.text, n.sub || "Reminder");
-// Any other note: its text as the heading and `sub` under it; `color` tints the icon (an error is red).
-// `icon` is trusted fixed markup (the calendar glyph), never text from a provider.
+// An update card: its text as the heading and `sub` under it. `icon` is trusted fixed markup.
 const plainToastHTML = n => noteCardHTML(n.icon || NOTE_INFO, n.text, n.sub || "");
 // The action row of a note: the same Signoff buttons as a chat card, on their own line under the text.
 const toastActionsHTML = actions => `<div class="toast-actions sg-body sg-chat"><div class="sg"><div class="sg-actions">${actions.map((a, i) => `<button type="button" class="${i === actions.length - 1 ? "sg-approve sg-primary-action" : "sg-reject"}" data-note-action="${i}">${esc(a.label)}</button>`).join("")}</div></div></div>`;
 // The close button on the right of every note; it only closes the note and never opens or changes anything.
 const TOAST_X = `<button type="button" class="toast-x" aria-label="Close notification"><svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg></button>`;
+const noteFailed = (error, fallback) => { if (typeof say === "function") say(error?.message || fallback, {error: true}); };
 function notePump() {
   const box = $("#toasts"); if (!box) return;
   while (_notes.live < NOTE_MAX && _notes.queue.length) {
     const n = _notes.queue.shift(); _notes.live++;
     const el = document.createElement("div");
     const actions = Array.isArray(n.actions) ? n.actions.filter(a => a && a.label && typeof a.run === "function") : [];
-    el.className = "toast in has-x reply-toast" + (n.fold ? " fold" : "") + (n.reminder ? " reminder-toast" : n.replyAgentId ? "" : " plain-toast") + (actions.length ? " has-actions" : "");
-    if (n.color) el.style.setProperty("--c", n.color);
+    el.className = "toast in has-x reply-toast" + (n.reminder ? " reminder-toast" : " plain-toast") + (actions.length ? " has-actions" : "");
     if (n.reminder) { el.setAttribute("aria-label", `Reminder: ${n.text}`); }
-    el.innerHTML = n.reminder ? reminderToastHTML(n) : n.replyAgentId ? replyToastHTML(n) : plainToastHTML(n);
+    el.innerHTML = n.reminder ? reminderToastHTML(n) : plainToastHTML(n);
     el.innerHTML += TOAST_X + (actions.length ? toastActionsHTML(actions) : "");
     box.appendChild(el);
     requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("in")));
     let t, gone = false, dismissing = false;
-    const go = () => { if (gone) return; gone = true; clearTimeout(t); if (n.replyAgentId && _notes.replies.get(n.replyAgentId)?.el === el) _notes.replies.delete(n.replyAgentId); el.classList.add("out"); setTimeout(() => { el.remove(); _notes.live--; notePump(); }, NOTE_EXIT_MS); };
-    if (n.replyAgentId) _notes.replies.set(n.replyAgentId, { el, update(next) {
-      Object.assign(n, next);
-      el.innerHTML = replyToastHTML(n) + TOAST_X;
-    } });
-    const activate=()=>{if(gone||acting)return;go();if(n.onClick)Promise.resolve().then(()=>n.onClick()).catch(error=>toast(error.message));};
+    const go = () => { if (gone) return; gone = true; clearTimeout(t); el.classList.add("out"); setTimeout(() => { el.remove(); _notes.live--; notePump(); }, NOTE_EXIT_MS); };
+    const activate=()=>{if(gone||acting)return;go();if(n.onClick)Promise.resolve().then(()=>n.onClick()).catch(error=>noteFailed(error,"Could not open this."));};
     let acting = false;
     const act = (index, button) => {
       if (acting || gone) return; acting = true;
       const buttons = [...(el.querySelectorAll?.("[data-note-action]") || [])]; buttons.forEach(b => { b.disabled = true; });
       Promise.resolve().then(() => actions[index].run()).then(result => { if (result !== false) go(); })
-        .catch(error => toast(error?.message || "That did not work."))
+        .catch(error => noteFailed(error, "That did not work."))
         .finally(() => { acting = false; buttons.forEach(b => { b.disabled = false; }); });
     };
     el.addEventListener("click", event => {
@@ -462,14 +438,13 @@ function notePump() {
     if (n.reminder && n.onDismiss) el.addEventListener("contextmenu", event => {
       event.preventDefault(); if (gone || dismissing) return;
       dismissing = true;
-      Promise.resolve().then(() => n.onDismiss()).then(go).catch(error => { toast(error.message || 'Could not dismiss reminder.'); })
+      Promise.resolve().then(() => n.onDismiss()).then(go).catch(error => noteFailed(error, "Could not dismiss the reminder."))
         .finally(() => { dismissing = false; });
     });
     if(n.onClick){el.tabIndex=0;el.setAttribute('role','button');el.addEventListener('keydown',event=>{if(event.target===el&&['Enter',' '].includes(event.key)){event.preventDefault();activate();}});}
     if (!actions.length) t = setTimeout(go, NOTE_MS - NOTE_EXIT_MS);
   }
 }
-const toast = m => notify(m);
 
 // ---------------------------------------------------------------- byte formatting
 // 204800 -> "200 KB" | 18874368 -> "18 MB" | 900 -> "900 B"
@@ -635,7 +610,11 @@ function _tipQuietControl(el) {
   if (!control || control.classList.contains('data-cell')) return null;
   const quiet = control.closest('.agpad,.agsplit > .listcol,[role="navigation"],[role="tablist"],.ttabs')
     || document.body?.classList.contains('agent-pane-embedded');
-  return quiet ? control : null;
+  return quiet && !_tipNames(control) ? control : null;
+}
+// Tabs and the Focus strip are icons, so a pointer resting on one is told its name. A touch screen has no pointer to rest.
+function _tipNames(control) {
+  return !!control.closest?.('[role="tab"],.ttab,.attention-queue') && matchMedia('(hover: hover)').matches;
 }
 function tip(el, htmlOrFn) {
   if (!el) return;
@@ -646,7 +625,8 @@ function tip(el, htmlOrFn) {
     if (_tipQuietControl(el)) { _tipHide(); return; }
     clearTimeout(_tipT);
     _tipT = setTimeout(() => {
-      if (!el.isConnected) return;
+      // A control hidden by the click that was on it has no place to point at.
+      if (!el.isConnected || !el.getClientRects().length) return;
       const src = el._tipHtml;
       let html; try { html = typeof src === "function" ? src(el) : src; } catch (e) { html = ""; }
       if (html == null || html === "") return;
@@ -656,7 +636,7 @@ function tip(el, htmlOrFn) {
       document.body.appendChild(t); _tipEl = t;
       const r = el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight, gap = 8;
       let left, top;
-      if (r.left > window.innerWidth * 0.6) { left = r.left - w - gap; top = r.top; }
+      if (r.left > window.innerWidth * 0.6 && !_tipNames(el)) { left = r.left - w - gap; top = r.top; }
       else { left = r.left; top = r.bottom + gap; }
       if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - gap);
       left = Math.min(Math.max(8, left), window.innerWidth - w - 8);
@@ -666,7 +646,8 @@ function tip(el, htmlOrFn) {
   };
   el._tipShow = show;
   el.addEventListener("mouseenter", show);
-  el.addEventListener("focusin", show);
+  // A click focuses too; the name is for focus that came from the keyboard.
+  el.addEventListener("focusin", () => { if (el.contains(document.activeElement) && document.activeElement.matches(":focus-visible")) show(); });
   el.addEventListener("focusout", _tipHide);
   el.addEventListener("mouseleave", _tipHide);
   el.addEventListener("mousedown", _tipHide);
@@ -717,7 +698,6 @@ async function selectProject(slug) {
   state.project = slug;
   clearEtagCache();
   syncWorkspaceNav();
-  if (typeof sgProjectChanged === "function") sgProjectChanged();
   state.ctx = null; location.hash = slug;
   ls('workspace-route', location.hash);
   renderTab(); refreshSide();
@@ -785,7 +765,6 @@ const pageReadPost = (path, body, signal = pageReads.signal) => post(path, body,
 function renderTab() {
   pageReads.abort(); pageReads = new AbortController();
   globalAgentsGeneration++;
-  if (typeof rtSuspend === 'function') rtSuspend();
   if (typeof ctxClearGraph === "function") ctxClearGraph();
   if (typeof agpadDispose === "function") agpadDispose();
   if (typeof agentViewDispose === "function") agentViewDispose();

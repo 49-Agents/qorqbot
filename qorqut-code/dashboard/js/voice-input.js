@@ -89,12 +89,20 @@ const voiceInput = (() => {
   }
   // Reads again without hiding the button meanwhile; the last known answer stands until the new one arrives.
   const refresh = () => readStatus();
-  const say = text => { if (typeof toast === 'function') toast(text); };
+  // Settings, Connections: where OpenRouter is connected. An agent's pane in its own frame asks the page around it.
+  async function openConnections() {
+    const page = typeof embeddedAgentPane !== 'undefined' && embeddedAgentPane ? window.parent : window;
+    ls('qorqbot:settings-section', 'connections');
+    await page.selectGlobal('settings');
+    if (page === window && typeof settingsShowSection === 'function') settingsShowSection('connections');
+  }
+  const BESIDE_MS = 9000;
 
-  // options: {form, input, before, maxLength, onChange, insertText, hotkeyFallback}. The button is inserted before `before` inside `form`;
+  // options: {form, input, before, maxLength, onChange, insertText, hotkeyFallback, say}. The button is inserted before `before` inside `form`;
   // `onChange` is called whenever the recording state changes. `insertText(text)`, for a field that is not a textarea (the
   // Focus notes), puts the words in itself and returns whether it could. `hotkeyFallback: false` leaves it out of the
-  // hotkey's choice unless it has the caret or is recording.
+  // hotkey's choice unless it has the caret or is recording. `say(text, {error, stay, actions})` shows what went wrong and returns
+  // what takes it away (the chat's message line); without it the words stand beside the button.
   function attach(options) {
     const {form, input} = options;
     const button = document.createElement('button');
@@ -109,8 +117,30 @@ const voiceInput = (() => {
     form.insertBefore(wave, form.querySelector(':scope > .gchat-attach') || button);
     const bars = [...wave.querySelector('.gchat-wave-bars').children], clock = wave.querySelector('.gchat-wave-time');
     let state = 'idle', recorder = null, stream = null, chunks = [], timer = 0, locked = false, lockedWhy = '', cancelled = false, disposed = false;
-    let after = null, transcribing = false;
+    let after = null, transcribing = false, clearWords = () => {};
     let waving = false, audio = null, analyser = null, samples = null, ticker = 0, history = [], startedAt = 0;
+    // One message at a time. A recording or words that were not used live only in the buttons of their message: closing it, starting a
+    // new recording or leaving the chat lets them go.
+    function tell(text, {stay = false, actions = []} = {}) {
+      clearWords();
+      if (!disposed) clearWords = (options.say || sayBeside)(text, {error: true, stay, actions});
+    }
+    function sayBeside(text, {stay, actions}) {
+      const line = elt('div', 'gchat-voice-note'); line.setAttribute('role', 'alert');
+      let timeout = 0;
+      const close = () => { clearTimeout(timeout); line.remove(); };
+      line.append(elt('span', '', text));
+      for (const action of actions) {
+        const press = elt('button', 'btn-line btn-sm', action.label); press.type = 'button';
+        press.onclick = () => { close(); void action.run(); };
+        line.append(press);
+      }
+      const shut = elt('button', 'gchat-voice-note-close', '×'); shut.type = 'button'; shut.setAttribute('aria-label', 'Close message');
+      shut.onclick = close; line.append(shut);
+      form.insertBefore(line, wave);
+      if (!stay) timeout = setTimeout(close, BESIDE_MS);
+      return close;
+    }
     const label = () => state === 'recording' ? 'Stop and insert what you said' : state === 'working' ? 'Turning your words into text…'
       : locked && state === 'idle' && lockedWhy ? `Voice input is off. ${lockedWhy}` : `Voice input (${voiceInputModel.hotkeyLabel(navigator.platform)})`;
     function paint() {
@@ -166,27 +196,43 @@ const voiceInput = (() => {
       const blob = new Blob(chunks, {type});
       release();
       // A send pressed meanwhile goes ahead once the words are in; a discarded recording drops it.
-      let then = cancelled ? null : after;
+      const then = cancelled ? null : after;
       after = null;
       if (cancelled || !blob.size) { state = 'idle'; paint(); then?.(); return; }
+      await transcribe(blob, type, then);
+    }
+    // Puts the words where the cursor is and answers whether they went in. Words that do not fit stay with their message.
+    function place(text) {
+      const keep = {stay: true, actions: [{label: 'Try again', run: () => place(text)}, {label: 'Discard', run() {}}]};
+      if (options.insertText) {
+        if (options.insertText(text)) return true;
+        tell('Your words could not be put in.', keep); return false;
+      }
+      if (input.disabled) { tell('Your words are kept. Put them in when this chat takes text again.', keep); return false; }
+      const next = voiceInputModel.insert(input.value, input.selectionStart, input.selectionEnd, text, options.maxLength);
+      if (!next.inserted.trim()) { tell('The message is full. Send it or shorten it, then try again.', keep); return false; }
+      input.value = next.value; input.setSelectionRange(next.cursor, next.cursor);
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      return true;
+    }
+    async function transcribe(blob, type, then = null) {
+      if (disposed || (state !== 'idle' && state !== 'recording')) return;
       state = 'working'; transcribing = true; paint();
       try {
         const data = coreData(await api('/root/extensions/openrouter/transcribe',
           {method: 'POST', headers: {'Content-Type': voiceInputModel.mediaType(type) || 'audio/webm'}, body: blob}));
         if (disposed) return;
-        if (!String(data.text || '').trim()) say('Nothing was heard. Try again a little closer to the microphone.');
-        else if (options.insertText) { if (!options.insertText(data.text)) say('Your words could not be put in. Try again.'); }
-        else {
-          const next = voiceInputModel.insert(input.value, input.selectionStart, input.selectionEnd, data.text, options.maxLength);
-          input.value = next.value; input.setSelectionRange(next.cursor, next.cursor);
-          input.dispatchEvent(new Event('input', {bubbles: true}));
-          if (!next.inserted.trim()) say('The message is full. Send it or shorten it first.');
-        }
         // A send pressed during transcription is taken too.
         then = after || then;
+        if (!String(data.text || '').trim()) tell('Nothing was heard. Try again a little closer to the microphone.');
+        else if (!place(data.text)) then = null;
       // The service's own sentence (OpenRouter's balance, a refused key) says what to do; the generic wording for a
-      // server-side refusal would not.
-      } catch (failure) { then = null; if (!disposed) say(failure.serverMessage || failure.message || 'Your words could not be turned into text. Try again.'); }
+      // server-side refusal would not. The recording is kept so it need not be said again.
+      } catch (failure) {
+        then = null;
+        tell(failure.serverMessage || failure.message || 'Your words could not be turned into text.',
+          {stay: true, actions: [{label: 'Try again', run: () => transcribe(blob, type)}, {label: 'Discard', run() {}}]});
+      }
       after = null; transcribing = false;
       state = 'idle'; paint();
       if (!disposed && !input.disabled) input.focus();
@@ -194,27 +240,31 @@ const voiceInput = (() => {
     }
     async function start() {
       if (state !== 'idle' || locked || input.disabled) return;
+      clearWords();
       if (!voiceInputModel.canRecord(status)) await refresh();
       if (disposed) return;
-      if (!voiceInputModel.canRecord(status)) { say('Voice input needs OpenRouter. Connect it in Settings, Connections.'); return; }
+      if (!voiceInputModel.canRecord(status)) {
+        tell('Voice input needs OpenRouter. Connect it in Settings, Connections.', {stay: true, actions: [{label: 'Open Connections', run: openConnections}]});
+        return;
+      }
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-        say(window.isSecureContext ? 'This browser cannot record audio.' : 'Voice input needs this page opened on this computer or over https.');
+        tell(window.isSecureContext ? 'This browser cannot record audio.' : 'Voice input needs this page opened on this computer or over https.');
         return;
       }
       // Turning the button off while the microphone starts drops its focus, and Escape is only heard from inside the composer.
       const focused = document.activeElement === button;
       state = 'working'; paint();
       try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
-      catch (failure) { state = 'idle'; paint(); say(voiceInputModel.microphoneProblem(failure)); return; }
+      catch (failure) { state = 'idle'; paint(); tell(voiceInputModel.microphoneProblem(failure)); return; }
       if (disposed) { release(); return; }
       const wanted = voiceInputModel.pickRecording(type => MediaRecorder.isTypeSupported(type));
       try { recorder = new MediaRecorder(stream, {audioBitsPerSecond: voiceInputModel.BITS_PER_SECOND, ...(wanted ? {mimeType: wanted} : {})}); }
-      catch (failure) { release(); state = 'idle'; paint(); say('This browser cannot record audio.'); return; }
+      catch (failure) { release(); state = 'idle'; paint(); tell('This browser cannot record audio.'); return; }
       chunks = []; cancelled = false;
       const active = recorder;
       active.addEventListener('dataavailable', event => { if (event.data?.size) chunks.push(event.data); });
       active.addEventListener('stop', () => { void finish(active.mimeType || wanted || 'audio/webm'); });
-      active.addEventListener('error', () => { cancelled = true; say('The recording stopped unexpectedly.'); });
+      active.addEventListener('error', () => { cancelled = true; tell('The recording stopped unexpectedly.'); });
       active.start();
       startWave();
       timer = setTimeout(() => stop(), voiceInputModel.MAX_SECONDS * 1000);
@@ -257,7 +307,7 @@ const voiceInput = (() => {
       // The composer's own lock (no session to send to, a send in flight) also locks the microphone.
       setLocked(value, why = '') { locked = !!value; lockedWhy = locked ? String(why || '') : ''; paint(); },
       dispose() {
-        disposed = true; controllers.delete(controller); after = null;
+        clearWords(); disposed = true; controllers.delete(controller); after = null;
         stop(true); release();
         button.removeEventListener('click', onClick); form.removeEventListener('keydown', onKey);
         button.remove(); wave.remove();

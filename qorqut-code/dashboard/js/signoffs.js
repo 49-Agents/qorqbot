@@ -325,7 +325,6 @@ function sgPlatformPreview(s) {
   if (!sgPlatformComplete(s)) return "";
   const sub = s.platform.submission, p = sub.payload;
   const line = (label, value) => value == null || value === "" || Array.isArray(value) && !value.length ? "" : `<div class="sg-platform-field"><strong>${esc(label)}</strong><span>${esc(Array.isArray(value) ? value.join(", ") : String(value))}</span></div>`;
-  const message = (subject, body) => `${subject ? `<h3>${esc(subject)}</h3>` : ""}<pre class="sg-message">${esc(body)}</pre>`;
   const content = line("From", p.from_address) + line("To", p.to) + line("CC", p.cc) + line("BCC", p.bcc) + sgEmailTextHtml(p.subject, p.body);
   return `<div class="sg-platform">${sub.why ? `<div class="sg-rationale"><h3>Purpose</h3>${sgRichText(sub.why)}</div>` : ""}
     ${content}${line("Attachments", p.media)}${line("Scheduled after", sub.not_before)}${line("Window ends", sub.window_end)}</div>`;
@@ -586,6 +585,7 @@ function sgFrozenFields(preview, resourceType) {
   return map;
 }
 const sgNonblank = v => typeof v === 'string' && v.trim() !== '';
+// Used by the email cards of the Fastmail and Google extensions, not here.
 const sgStringList = v => Array.isArray(v) && v.every(sgNonblank);
 const sgUnavailable = what => ({ ok: false, html: `<div class="sg-content sg-unavailable" role="alert"><h3>Preview unavailable</h3><p>The exact ${esc(what)} could not be shown, so this proposal cannot be approved from here.</p></div>` });
 const sgField = (label, valueHtml) => `<div class="sg-content-row" data-sg-field="${esc(String(label).toLowerCase())}"><span class="sg-content-label">${esc(label)}</span><span class="sg-content-value">${valueHtml}</span></div>`;
@@ -612,6 +612,8 @@ function registerSignoffRenderer(operation, renderer) {
       || !renderer || !['preview','values','fieldError'].every(name => typeof renderer[name] === 'function'))
     throw new Error('Invalid or duplicate Signoff renderer');
   SG_MESSAGE_RENDERERS.set(operation, Object.freeze(renderer));
+  // An extension loads after the page: its messages waiting on the strip move from Signoffs to Messages or Emails at once.
+  if (typeof attentionQueue !== 'undefined') attentionQueue.paintSignoffs?.();
 }
 window.registerSignoffRenderer = registerSignoffRenderer;
 window.signoffMessageRenderer = operation => SG_MESSAGE_RENDERERS.get(operation);
@@ -894,13 +896,12 @@ function sgCreateView(options) {
     slug: null, projectId: null, generation: 0, mount: null, session: null,
     items: new Map(), order: [], selected: null, selections: new Map(),
     verified: new Map(), detailErrors: new Map(), detailRequest: 0, detailLoading: null,
-    counts: null, nextCursor: null, loading: false, loaded: false,
+    nextCursor: null, loading: false, loaded: false,
     listRequest: 0, error: null, changed: new Set(), provisional: new Set(), ...sgShared,
   };
   const active = options.active;
   const workspace = options.workspace || (() => state.project);
-  const prefix = options.prefix || "";
-  const questionPrefix = `${prefix}q${++sgQuestionViewSequence}-`;
+  const questionPrefix = `q${++sgQuestionViewSequence}-`;
   const capture = () => ({ slug: sg.slug, generation: sg.generation, mount: sg.mount });
   const mounted = c => c.slug === workspace() && c.slug === sg.slug && c.generation === sg.generation && c.mount === sg.mount && c.mount && c.mount.isConnected;
   const current = c => active() && mounted(c);
@@ -955,7 +956,7 @@ function sgCreateView(options) {
     const project = options.global ? (state.projects || []).find(b => b.id === projectId || b.project_id === projectId) : null;
     return { type: "signoff", id, project: options.global ? project?.slug || null : sg.slug };
   };
-  const errorHtml = (error, action) => `<div class="sg-error" role="alert"><span>${esc(error.message || error)}</span>${action ? `<button type="button" class="sg-command" data-sg="${action}">Retry</button>` : ""}</div>`;
+  const errorHtml = (error, action) => `<div class="sg-error" role="alert"><span>${esc(error.message || error)}</span>${action ? `<button type="button" class="btn-line btn-sm sg-command" data-sg="${action}">Retry</button>` : ""}</div>`;
   // Message drafts belong to this mounted view and survive background refreshes.
   const messageEdits = new Map(), ownedWrites = new Set();
   const reviewEdits = new Map();
@@ -1101,7 +1102,7 @@ function sgCreateView(options) {
     else { const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is no longer open.'; host.replaceChildren(note); }
   }
   // A card already put off says when it returns instead.
-  const askTomorrowButton = (s, locked) => sgSnoozed(s) ? '' : `<button type="button" class="sg-reject" data-sg="ask-tomorrow"${locked}>Ask tomorrow</button>`;
+  const laterButton = (s, locked) => sgSnoozed(s) ? '' : `<button type="button" class="sg-later" data-sg="later"${locked}>Later</button>`;
   // The answer buttons (Done and Could not do it on a browser action's card; Approve and Reject): whether they are offered and
   // whether they can be pressed now.
   function browserAnswerState(s) {
@@ -1127,7 +1128,7 @@ function sgCreateView(options) {
       if (!field) {
         const group = document.createElement('div'); group.className = 'sg-draft-field' + (spec.multiline === false ? ' sg-content-row' : '');
         if (spec.multiline !== false) group.dataset.draftMultiline = 'true';
-        const control = sgAnswerTextField(spec.label, `sg-draft-${prefix}${s.id}-${spec.id}`, 'sg-text sg-message-editor sg-draft-editor', 16000);
+        const control = sgAnswerTextField(spec.label, `sg-draft-${s.id}-${spec.id}`, 'sg-text sg-message-editor sg-draft-editor', 16000);
         field = control.field; field.dataset.sgDraftField = spec.id;
         group.append(control.caption, field); fields.append(group);
       }
@@ -1143,7 +1144,7 @@ function sgCreateView(options) {
     const edit = reviewEdits.get(s.id);
     if (!edit) return '';
     const stale = edit.revision !== s.status_revision, locked = !!busy || edit.saving;
-    return `<div class="sg-actions"><button type="button" class="sg-approve" data-sg="save-draft"${locked || (stale && !edit.receipt) || !canReview || s.state !== 'pending' ? ' disabled' : ''}>${edit.saving ? 'Saving…' : edit.receipt ? 'Retry save' : 'Save'}</button><button type="button" class="sg-reject" data-sg="discard-draft"${locked || edit.receipt ? ' disabled' : ''}>Discard</button>${stale && canReview && s.state === 'pending' && !edit.receipt ? '<button type="button" class="sg-reject" data-sg="rebase-draft">Keep my edits</button>' : ''}</div>`;
+    return `<div class="sg-actions"><button type="button" class="sg-approve sg-primary-action" data-sg="save-draft"${locked || (stale && !edit.receipt) || !canReview || s.state !== 'pending' ? ' disabled' : ''}>${edit.saving ? 'Saving…' : edit.receipt ? 'Retry save' : 'Save'}</button><button type="button" class="sg-reject" data-sg="discard-draft"${locked || edit.receipt ? ' disabled' : ''}>Discard</button>${stale && canReview && s.state === 'pending' && !edit.receipt ? '<button type="button" class="sg-reject" data-sg="rebase-draft">Keep my edits</button>' : ''}</div>`;
   }
   async function saveReviewDraft(s) {
     const edit = reviewEdits.get(s.id);
@@ -1211,7 +1212,7 @@ function sgCreateView(options) {
     const edit=messageEdits.get(s.id);
     if(!edit)return '';
     const stale=edit.binding!==binding(s) || edit.revision!==s.status_revision || s.state!=='pending' || s.superseded_by_id;
-    return `<p class="sg-notice" role="status">${esc(edit.error || (stale?'This proposal changed. Your text is kept; discard to load the current proposal.':''))}</p><div class="sg-actions"><button type="button" class="sg-approve" data-sg="save-message"${edit.saving || (stale && !edit.receipt)?' disabled':''}>${edit.saving?'Saving…':edit.receipt?'Retry save':'Save'}</button><button type="button" class="sg-reject" data-sg="cancel-message"${edit.saving || edit.receipt?' disabled':''}>Discard</button></div>`;
+    return `<p class="sg-notice" role="status">${esc(edit.error || (stale?'This proposal changed. Your text is kept; discard to load the current proposal.':''))}</p><div class="sg-actions"><button type="button" class="sg-approve sg-primary-action" data-sg="save-message"${edit.saving || (stale && !edit.receipt)?' disabled':''}>${edit.saving?'Saving…':edit.receipt?'Retry save':'Save'}</button><button type="button" class="sg-reject" data-sg="cancel-message"${edit.saving || edit.receipt?' disabled':''}>Discard</button></div>`;
   }
 
   async function saveMessage(s) {
@@ -1286,10 +1287,6 @@ function sgCreateView(options) {
       return false;
     }
     if (!old) sg.order.push(item.id);
-    if (old && old.state !== item.state && sg.counts) {
-      sg.counts[old.state] = Math.max(0, (sg.counts[old.state] || 0) - 1);
-      sg.counts[item.state] = (sg.counts[item.state] || 0) + 1;
-    }
     // Background send results change without a new status_revision; the newest outcome object replaces the old one, and a
     // message that went out or was cancelled is no longer held.
     const next = { ...old, ...item };
@@ -1335,16 +1332,13 @@ function sgCreateView(options) {
     if (s.state !== "applied" || sg.refreshed.has(key) || workspace() !== slug) return;
     sg.refreshed.add(key);
     if (["project_archive", "project_create"].includes(s.operation_name)) loadProject({ preserveNavigation: true });
-    if (options.global) { if (typeof rtRefresh === "function") rtRefresh(); return; }
+    if (options.global) return;
     if (typeof refreshTasksSoon === "function") refreshTasksSoon();
-    // Each affected view owns its normal refresh and editor protections.
-    if (typeof acRefresh === "function") acRefresh();
-    if (typeof rtRefresh === "function" && tView === "routines") rtRefresh();
+    // The affected view owns its normal refresh and editor protections.
     if (typeof refreshSideSoon === "function") refreshSideSoon();
   }
-  // A decision leaves at once (its chip or row goes before the server answers) in the Focus cards the top row opens and in the full
-  // Signoffs list. Every other view, and a browser action whose live tab is shown in the card, waits for the server as before.
-  const instantView = () => typeof options.onResolved === 'function' || options.waitingOnly === true;
+  // A decision leaves at once (its chip goes before the server answers) in the Focus cards the top row opens. Every other view, and a browser action whose live tab is shown in the card, waits for the server as before.
+  const instantView = () => typeof options.onResolved === 'function';
   const liveBrowserMounted = s => {
     if (!sgIsBrowserAction(s)) return false;
     const row = sg.mount && [...sg.mount.querySelectorAll('.sg-row')].find(node => node.dataset.id === s.id), host = row?.querySelector('.sg-browser-tab');
@@ -1359,18 +1353,21 @@ function sgCreateView(options) {
     if (edit) { edit.instant = true; sg.reviewKept.set(s.id, {values: {...edit.values}, revision: edit.revision}); }
   }
   const leaving = s => sg.busy.get(busyKey(sg.slug, s))?.instant === true;
-  // A decision that left at once and was then refused: the chip or row comes back marked, with a note that says why. The answers and
-  // drafts the owner typed are still in the shared maps; opening the Signoff shows the card's own error box and Retry.
+  // The result of the owner's own press, at the bottom of the pane, for what has no place on the card.
+  const sayHere = (text, more = {}) => say(text, {at: sg.mount?.isConnected ? sg.mount : document.querySelector('.agpad'), error: true, ...more});
+  // A decision that left at once and was then refused: the chip or row comes back marked and its card opens again, with its own error
+  // box and Retry; the answers and drafts the owner typed are still in the shared maps. An owner who is typing somewhere by then is not
+  // taken away from it: a line says why, and opens the card on request.
   function decisionRefused(receipt, error, form = false) {
     sg.busy.delete(receipt.key);
     const edit = reviewEdits.get(receipt.id);
     if (edit) edit.instant = false;
     sg.notSaved.set(receipt.id, {error, form});
     if (typeof attentionQueue !== 'undefined') attentionQueue.signoffNotSaved?.(receipt.id);
-    const text = `${receipt.noun} not saved. ${error.message}`, id = receipt.id;
-    const openAgain = () => (typeof attentionQueue !== 'undefined' && attentionQueue.openSignoff?.(id))
-      || (options.waitingOnly ? view.open(id) : window.sgAttentionNavigate?.(receipt.slug === 'scope:global' ? null : receipt.slug, id));
-    if (typeof notify === 'function') notify({text, actions: [{label: 'Open', run: openAgain}]}); else toast(text);
+    const id = receipt.id, onStrip = () => typeof attentionQueue !== 'undefined' && !!attentionQueue.openSignoff?.(id);
+    const typing = document.activeElement?.matches?.('textarea, input, select, [contenteditable="true"]');
+    if (typing || !onStrip()) sayHere(`${receipt.noun} not saved. ${error.message}`, {action: {label: 'Open',
+      run: () => onStrip() || window.sgAttentionNavigate?.(receipt.slug === 'scope:global' ? null : receipt.slug, id)}});
     sgViews.forEach(peer => peer.render());
   }
   // A Signoff opened again after its decision was refused: the error box with Retry, and the text typed into a draft review.
@@ -1380,15 +1377,18 @@ function sgCreateView(options) {
     if (kept && !reviewEdits.has(s.id)) reviewEdits.set(s.id, {values: {...kept.values}, revision: kept.revision, saving: false, receipt: null, error: ''});
     if (failed && !failed.form) { sg.detailErrors.set(s.id, failed.error); sg.verified.delete(s.id); }
   }
-  // A rejection that needs a message: inline cards reveal and focus the existing feedback field, other views toast as before.
+  // A rejection that needs a reason: the cursor goes to the reason box and the words stand under it until something is typed.
   function messageRequired() {
-    if (!options.inline) { toast('Add a message before rejecting. Use the decision message field.'); return; }
-    const row = sg.mount && sg.mount.querySelector('.sg-row');
-    if (!row) return;
-    row.classList.add('sg-open');
-    const toggle = row.querySelector('.sg-inline-toggle');
-    if (toggle) { toggle.setAttribute('aria-expanded', 'true'); toggle.textContent = 'Hide details'; }
-    row.querySelector('.sg-feedback')?.focus({ preventScroll: true });
+    const row = [...(sg.mount?.querySelectorAll('.sg-row') || [])].find(node => node.dataset.id === sg.selected);
+    const field = row?.querySelector('.sg-feedbackwrap .sg-feedback');
+    if (!field) return;
+    if (options.inline) row.classList.add('sg-open');
+    if (!field.parentNode.querySelector('.sg-reason-missing')) {
+      const note = elt('p', 'sg-reason-missing', 'Add a reason to reject.'); note.id = `${field.id}-missing`; note.setAttribute('role', 'alert');
+      field.after(note); field.setAttribute('aria-invalid', 'true'); field.setAttribute('aria-describedby', note.id);
+      field.addEventListener('input', () => { note.remove(); field.removeAttribute('aria-invalid'); field.removeAttribute('aria-describedby'); }, {once: true});
+    }
+    field.focus({ preventScroll: !!options.inline });
   }
 
   function detailPaint(row, s) {
@@ -1441,7 +1441,7 @@ function sgCreateView(options) {
     let history=detail.querySelector('.sg-edit-history');
     if(!options.inline && s.preview?.owner_edit && !history){
       history=document.createElement('details');history.className='sg-edit-history';
-      history.innerHTML='<summary>Message edit history</summary><p>Edited by the owner. The previous proposal is retained.</p><button type="button" class="sg-command" data-previous-message>Show previous message</button><div class="sg-previous-message"></div>';
+      history.innerHTML='<summary>Message edit history</summary><p>Edited by the owner. The previous proposal is retained.</p><button type="button" class="btn-line btn-sm sg-command" data-previous-message>Show previous message</button><div class="sg-previous-message"></div>';
       detail.querySelector('.sg-preview').after(history);
       history.querySelector('button').onclick=async()=>{
         const host=history.querySelector('.sg-previous-message');
@@ -1455,7 +1455,7 @@ function sgCreateView(options) {
     const submitted = s.decision?.selected_choices || [];
     const choiceMode = s.input?.selection_mode;
     html(detail.querySelector(".sg-choices"), s.input && Array.isArray(s.input.choices) && choiceMode !== "none" && !sgIsBrowserAction(s) && !sgIsApproveReject(s) ?
-      `${options.focusLayout && !sgIsAsk(s) ? `<h3 class="sg-choices-title" id="sg-choices-title-${prefix}${esc(s.id)}">Choices</h3>` : ""}<div role="${choiceMode === "single" ? "radiogroup" : "group"}" ${options.focusLayout && !sgIsAsk(s) ? `aria-labelledby="sg-choices-title-${prefix}${esc(s.id)}"` : 'aria-label="Answer choices"'}>${s.input.choices.map((choice,index) => {
+      `${options.focusLayout && !sgIsAsk(s) ? `<h3 class="sg-choices-title" id="sg-choices-title-${esc(s.id)}">Choices</h3>` : ""}<div role="${choiceMode === "single" ? "radiogroup" : "group"}" ${options.focusLayout && !sgIsAsk(s) ? `aria-labelledby="sg-choices-title-${esc(s.id)}"` : 'aria-label="Answer choices"'}>${s.input.choices.map((choice,index) => {
         const checked = (s.state === "pending" ? chosen : submitted).includes(choice.id);
         return `<button type="button" class="sg-choice" role="${choiceMode === "single" ? "radio" : "checkbox"}" aria-checked="${checked}" data-choice="${esc(choice.id)}" ${!canReview || busy || s.state !== "pending" ? "disabled" : ""}>
           ${options.inline ? "" : `<span class="sg-choice-marker ${choiceMode === "single" ? "sg-choice-letter" : "sg-choice-ball"}" aria-hidden="true">${choiceMode === "single" ? String.fromCharCode(65+index) : ""}</span>`}
@@ -1470,7 +1470,7 @@ function sgCreateView(options) {
     if ((s.state === "pending" || retainedFeedback) && completePreview(s) && owner() && !s.superseded_by_id && (!options.inline || s.input || rejectionNeedsMessage(s))) {
       const requirement = s.input ? (s.input.notes_required ? "(required)" : "(optional)") : rejectionNeedsMessage(s) ? "(required to reject)" : "(optional)";
       if (!feedback.querySelector("textarea")) {
-        const fieldId = `sg-feedback-${prefix}${esc(s.id)}`;
+        const fieldId = `sg-feedback-${esc(s.id)}`;
         // Inline action cards drop the visible label: the one-line field is named by aria-label and placeholder. Questions keep "Answer".
         const unlabeled = !s.input || sgIsDraftReview(s) || sgIsAsk(s) || sgIsBrowserAction(s) || sgIsAcknowledge(s) || sgIsQuestionnaire(s);
         const offered = Array.isArray(s.input?.choices) && s.input.choices.length && s.input.selection_mode !== "none";
@@ -1486,22 +1486,22 @@ function sgCreateView(options) {
     let controls = "";
     const withFeedback = !s.input && !!draft(s).trim();
     const plainDecisionControls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id
-      ? `<div class="sg-actions">${verified ? `<button type="button" class="sg-approve${withFeedback ? "" : " sg-primary-action"}" data-sg="approve"${disabled}>${SVG_CHECK}${esc(sgApproveLabel(s))}</button>` : ""}${verified && sgAmendAndApprove(s) ? `<button type="button" class="sg-approve" data-sg="amend-approve"${disabled}>${esc(sgAmendAndApprove(s).label)}</button>` : ""}<button type="button" class="sg-reject${withFeedback ? " sg-primary-action" : ""}" data-sg="reject"${disabled}>${SVG_X}Reject</button></div>` : "";
+      ? `<div class="sg-actions">${verified ? laterButton(s, disabled) : ""}${verified ? `<button type="button" class="sg-approve${withFeedback ? "" : " sg-primary-action"}" data-sg="approve"${disabled}>${SVG_CHECK}${esc(sgApproveLabel(s))}</button>` : ""}${verified && sgAmendAndApprove(s) ? `<button type="button" class="sg-approve" data-sg="amend-approve"${disabled}>${esc(sgAmendAndApprove(s).label)}</button>` : ""}<button type="button" class="sg-reject${withFeedback ? " sg-primary-action" : ""}" data-sg="reject"${disabled}>${SVG_X}Reject</button></div>` : "";
     // Two answers, each sent with the note through the ordinary respond request.
     if (sgIsBrowserAction(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
-      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
+      controls = answers.shown ? `<div class="sg-actions">${laterButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
     else if (sgIsApproveReject(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
-      controls = answers.shown ? `<div class="sg-actions">${askTomorrowButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
-    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${sgIsAsk(s) ? askTomorrowButton(s, disabled) : ''}<button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
+      controls = answers.shown ? `<div class="sg-actions">${laterButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
+    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${laterButton(s, disabled)}<button type="button" class="sg-approve sg-primary-action" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
-    if (busy?.unknown) controls += `<p class="sg-notice" role="status">The response was lost. Checking the saved decision...</p><button type="button" class="sg-command" data-sg="reconcile"${busy.checking ? " disabled" : ""}>Check decision</button>`;
+    if (busy?.unknown) controls += `<p class="sg-notice" role="status">The response was lost. Checking the saved decision...</p><button type="button" class="btn-line btn-sm sg-command" data-sg="reconcile"${busy.checking ? " disabled" : ""}>Check decision</button>`;
     if (verified && !owner()) controls += `<p class="sg-notice">Signoff review requires an owner session.</p>`;
-    if (options.execution && s.category === "platform_action" && s.state !== "pending") {
+    if (s.category === "platform_action" && s.state !== "pending") {
       const execution = s.platform?.execution || {};
       const pending = sg.executions.get(`${sg.slug}:${s.id}:execution`);
       const disabledExecution = !verified || !owner() || !!sg.error || !!error || !!pending;
-      const command = (action, label) => `<button type="button" class="sg-command" data-sg="${action}"${disabledExecution ? " disabled" : ""}>${label}</button>`;
+      const command = (action, label) => `<button type="button" class="btn-line btn-sm sg-command" data-sg="${action}"${disabledExecution ? " disabled" : ""}>${label}</button>`;
       const cancellation = sgPlatformCancellation(s);
       if (cancellation.canCancel) controls += command("cancel-execution", cancellation.label);
       if (cancellation.notice) controls += `<p class="sg-notice">${esc(cancellation.notice)}</p>`;
@@ -1511,7 +1511,7 @@ function sgCreateView(options) {
       if (execution.historical) controls += '<p class="sg-notice">Imported history. Execution is disabled.</p>';
       if (execution.cancellation) controls += `<p class="sg-notice">Cancellation: ${esc(execution.cancellation.outcome || execution.cancellation.state || "requested")}</p>`;
       if (execution.result?.url && /^https?:\/\//.test(execution.result.url)) controls += `<p><a href="${esc(execution.result.url)}" target="_blank" rel="noopener">View result</a></p>`;
-      if (pending) controls += `<p class="sg-notice">${pending.unknown ? "Response lost. Check the saved execution request." : "Saving execution request…"}</p>${pending.unknown ? '<button type="button" class="sg-command" data-sg="check-execution">Check execution</button>' : ""}`;
+      if (pending) controls += `<p class="sg-notice">${pending.unknown ? "Response lost. Check the saved execution request." : "Saving execution request…"}</p>${pending.unknown ? '<button type="button" class="btn-line btn-sm sg-command" data-sg="check-execution">Check execution</button>' : ""}`;
     } else if (s.state !== "pending" && s.category !== "platform_action" && s.execution?.error?.message
       && !(s.preview?.not_before && s.execution_state === "canceled")) {   // the send time's line says it
       controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;
@@ -1521,7 +1521,7 @@ function sgCreateView(options) {
     }
     if (s.held_until && owner()) {
       const held = !verified || busy || error || sg.error ? " disabled" : "";
-      controls += `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="cancel-send"${held}>Cancel sending</button><button type="button" class="sg-approve" data-sg="send-now"${held}>Send now</button></div>`;
+      controls += `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="cancel-send"${held}>Cancel sending</button><button type="button" class="sg-approve sg-primary-action" data-sg="send-now"${held}>Send now</button></div>`;
     }
     if (expertRetryable(s) && owner()) {
       const retryDisabled = !verified || !!sg.error || !!error || !!busy ? " disabled" : "";
@@ -1544,16 +1544,13 @@ function sgCreateView(options) {
     // The global endpoint returns the same project-scoped proposals as a project
     // queue, so render from that unified result instead of duplicating attention
     // summaries (which used to produce a broken, non-actionable urgent toast).
-    // The selected account-email Signoff stays visible after approval so its send outcome can be read, and one that became
-    // outdated so that its reason can; deselecting drops it.
-    const retainedEmail = s => !options.execution && s.id === sg.selected && s.state !== "pending" && (s.outcome?.kind === "account_email" || s.operation_name === "expert_message_send" || s.state === "conflicted" || s.held_until || sgIsDraftReview(s) || sgIsQuestionnaire(s));
     const urgentLocal = s => s.state === 'pending' && (s.attention?.urgent || s.attention?.blocking);
-    // Something to read is not a decision: it has its own group, and stays there while selected after it is acknowledged.
-    const toRead = s => sgIsAcknowledge(s) && (s.state === 'pending' || (!options.execution && s.id === sg.selected && s.state === 'answered'));
+    // Something to read is not a decision: it has its own group.
+    const toRead = s => sgIsAcknowledge(s) && s.state === 'pending';
     // A decision that left at once takes its row with it, before the server answers.
-    const groups = { urgent: sg.order.map(id=>sg.items.get(id)).filter(s=>s && !leaving(s) && urgentLocal(s)), waiting: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && !sgIsAcknowledge(s) && (s.state === "pending" || messageEdits.has(s.id) || retainedEmail(s))),
-      toread: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && toRead(s)) };
-    if (options.execution) groups.execution = sg.order.map(id => sg.items.get(id)).filter(s => s && s.state !== "pending" && !messageEdits.has(s.id));
+    const groups = { urgent: sg.order.map(id=>sg.items.get(id)).filter(s=>s && !leaving(s) && urgentLocal(s)), waiting: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && !sgIsAcknowledge(s) && (s.state === "pending" || messageEdits.has(s.id))),
+      toread: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && toRead(s)),
+      execution: sg.order.map(id => sg.items.get(id)).filter(s => s && s.state !== "pending" && !messageEdits.has(s.id)) };
     for (const name of Object.keys(groups)) {
       const container = sg.mount.querySelector(`.sg-${name}`);
       const content = container.querySelector(".sg-rows");
@@ -1565,7 +1562,7 @@ function sgCreateView(options) {
         let row = [...sg.mount.querySelectorAll(".sg-row")].find(node => node.dataset.id === s.id);
         if (!row) {
           row = document.createElement("article"); row.className = "sg-row mkcard"; row.dataset.id = s.id;
-          row.innerHTML = `<button type="button" class="sg-rowhead" aria-expanded="false" aria-controls="sg-detail-${prefix}${esc(s.id)}"><span class="sg-rowtitle"></span><span class="sg-state"></span><span class="sg-rowmeta"></span></button><div class="sg-row-actions"></div><div class="sg-detail" id="sg-detail-${prefix}${esc(s.id)}" hidden></div>`;
+          row.innerHTML = `<button type="button" class="sg-rowhead" aria-expanded="false" aria-controls="sg-detail-${esc(s.id)}"><span class="sg-rowtitle"></span><span class="sg-state"></span><span class="sg-rowmeta"></span></button><div class="sg-row-actions"></div><div class="sg-detail" id="sg-detail-${esc(s.id)}" hidden></div>`;
         }
         if (content.children[index] !== row) content.insertBefore(row, content.children[index] || null);
         row.dataset.state = s.state;
@@ -1604,13 +1601,10 @@ function sgCreateView(options) {
       });
       [...content.children].forEach(row => { if (!groups[name].some(s => s.id === row.dataset.id)) row.remove(); });
     }
-    const foreign = [];
     const urgentSection = sg.mount.querySelector('.sg-urgent');
-    urgentSection.hidden = !groups.urgent.length && !foreign.length;
-    html(urgentSection.querySelector('.sg-foreign'), foreign.map(item=>`<button type="button" class="sg-urgent-link" data-attention-id="${esc(item.id)}"><small>${esc(item.project_name)}</small><span>${esc(item.title)}</span>${sgAttentionTags(item)}</button>`).join(''));
+    urgentSection.hidden = !groups.urgent.length;
     const more = sg.mount.querySelector(".sg-more");
-    const loadedPending = [...sg.items.values()].filter(s => s.state === 'pending').length;
-    more.hidden = !sg.nextCursor || (options.waitingOnly && Number.isInteger(sg.counts?.pending) && loadedPending >= sg.counts.pending);
+    more.hidden = !sg.nextCursor;
     more.disabled = sg.loading;
     if (focused && !focused.isConnected && oldRow) {
       const row = [...sg.mount.querySelectorAll(".sg-row")].find(r => r.dataset.id === oldRow.dataset.id);
@@ -1646,10 +1640,6 @@ function sgCreateView(options) {
     } finally {
       if (mounted(c) && request === sg.detailRequest) {
         sg.detailLoading = null; render();
-        if (sg.reveal === id && sg.selected === id) {
-          [...sg.mount.querySelectorAll('.sg-row')].find(row=>row.dataset.id===id)?.scrollIntoView({block:'nearest'});
-          sg.reveal=null;
-        }
       }
     }
   }
@@ -1772,8 +1762,7 @@ function sgCreateView(options) {
         if (merge(item) && ["project_archive", "project_create"].includes(item.operation_name)) appliedRefresh(item, c.slug);
       });
       if (!cursor || more) sg.nextCursor = data.next_cursor || null;
-      sg.counts = data.counts; sg.error = null; sg.loaded = true;
-      if (options.onItems) options.onItems([...sg.items.values()]);
+      sg.error = null; sg.loaded = true;
       if (!sg.selected) {
         const previous = sg.selections.get(sg.slug);
         if (previous && sg.items.has(previous)) sg.selected = previous;
@@ -1875,9 +1864,9 @@ function sgCreateView(options) {
       if (s && s.id === receipt.id && (!options.expectedBinding || binding(s) === receipt.binding) && serverSettled(receipt, s)) {
         finishReceipt(receipt, s);
         if (receipt.instant) {
-          // Already gone from the screen: it stays resolved, and the note says it was someone else's decision.
+          // Already gone from the screen: it stays resolved, and a line says it was decided somewhere else first.
           if (workspace() === receipt.slug && sg.slug === receipt.slug) { merge(s); sg.verified.set(s.id, s.status_revision); sg.detailErrors.delete(s.id); }
-          if (typeof notify === 'function') notify({text: 'Already decided elsewhere.'}); else toast('Already decided elsewhere.');
+          sayHere('This was already decided somewhere else.', {error: false});
         } else if (workspace() === receipt.slug && sg.slug === receipt.slug) {
           merge(s); sg.verified.delete(s.id); sg.detailErrors.set(s.id, error);
           if (active() && sg.selected === s.id) loadDetail(s.id, true);
@@ -1931,7 +1920,7 @@ function sgCreateView(options) {
       else await submit(receipt);
     } catch (error) {
       sg.busy.delete(key);
-      if (current(c)) { sg.detailErrors.set(id, error); if (isAuth(error)) sessionLost(); toast(error.message || "Could not save the decision."); }
+      if (current(c)) { sg.detailErrors.set(id, error); if (isAuth(error)) sessionLost(); if (sg.selected !== id) sayHere(`Not rejected. ${error.message || 'Try again.'}`); }
     } finally { render(); }
   }
   function decide(action, answer) {
@@ -1991,11 +1980,15 @@ function sgCreateView(options) {
     // The write is on its way; the chip or row goes now, and the queue opens the next Signoff.
     if (atOnce) options.onResolved?.(s);
   }
-  // Ask tomorrow decides nothing: the card leaves the queue and comes back tomorrow at 9:00, still waiting, with what was typed kept.
-  async function askTomorrow() {
-    const s = sg.items.get(sg.selected);
-    if (!s || !sgIsAsk(s) || browserAnswerState(s).disabled || !active() || s.state !== 'pending' || sgSnoozed(s)) return;
-    const c = capture(), key = busyKey(c.slug, s), until = remSnoozeTime('tomorrow').toISOString();
+  // Later decides nothing: the card leaves the queue and comes back at the chosen time, still waiting, with what was typed kept.
+  function later(button) {
+    const id = sg.selected;
+    laterMenu(button, date => void putOff(id, date.toISOString()), {days: 30});
+  }
+  async function putOff(id, until) {
+    const s = sg.items.get(id);
+    if (!s || sg.selected !== id || browserAnswerState(s).disabled || !active() || s.state !== 'pending' || sgSnoozed(s)) return;
+    const c = capture(), key = busyKey(c.slug, s);
     ownedWrites.add(key); sg.busy.set(key, { key, loading: true }); sgViews.forEach(peer => peer.render());
     let saved = false;
     try {
@@ -2005,7 +1998,7 @@ function sgCreateView(options) {
       if (item) sg.items.set(s.id, { ...item, attention: { ...item.attention, snoozed_until: until } });
     } catch (error) {
       if (isAuth(error)) sessionLost();
-      toast(error.message || 'Could not put this off until tomorrow.');
+      sayHere(`Not put off. ${error.message || 'Try again.'}`);
     } finally { sg.busy.delete(key); sgViews.forEach(peer => peer.render()); }
     if (!saved) return;
     storeLocalChange('signoffs', s.review_project_id ?? null);
@@ -2029,7 +2022,7 @@ function sgCreateView(options) {
           || next.state !== "pending") throw new Error("The edited proposal could not be verified. Reload it before deciding.");
     } catch (error) {
       sg.busy.delete(key);
-      if (current(c)) { if (error.details?.signoff) merge(error.details.signoff); sg.detailErrors.set(s.id, error); toast(error.message || "Could not save the choice."); }
+      if (current(c)) { if (error.details?.signoff) merge(error.details.signoff); sg.detailErrors.set(s.id, error); }
       render(); return;
     }
     sg.busy.delete(key);
@@ -2057,14 +2050,14 @@ function sgCreateView(options) {
     if (sg.busy.has(key)) return;
     ownedWrites.add(key); sg.busy.set(key, { key, loading: true }); render();
     try { coreData(await post(`${path(c.slug, s.id)}/${action}`, {})); }
-    catch (error) { toast(error.message || 'Could not change the message.'); }
+    catch (error) { sayHere(`${action === 'send-now' ? 'Not sent now.' : 'Sending was not cancelled.'} ${error.message || 'Try again.'}`); }
     sg.busy.delete(key);
     if (current(c) && sg.selected === s.id) await loadDetail(s.id, true);
     sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
   }
   async function executionCommand(action) {
     const s = sg.items.get(sg.selected);
-    if (!options.execution || !active() || !s || !owner()) return;
+    if (!active() || !s || !owner()) return;
     const key = `${sg.slug}:${s.id}:execution`;
     let receipt = sg.executions.get(key);
     if (receipt && action !== "check-execution") return;
@@ -2112,17 +2105,10 @@ function sgCreateView(options) {
     body.classList.add("sg-body");
     body.classList.toggle("sg-inline", !!options.inline);
     body.classList.toggle("sg-single", !!options.item);
-    body.innerHTML = `<div class="sg"><div class="sg-listnotice"></div><section class="sg-urgent"><h2>Urgent / blocking · All projects</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div><div class="sg-foreign"></div></section><section class="sg-waiting"><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-toread" hidden><h2>For your attention</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>${options.execution ? '<section class="sg-execution"><h2>Execution and history</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>' : ""}<button type="button" class="sg-command sg-more" data-sg="more" hidden>Load more</button></div>`;
+    body.innerHTML = `<div class="sg"><div class="sg-listnotice"></div><section class="sg-urgent"><h2>Urgent / blocking · All projects</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-waiting"><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-toread" hidden><h2>For your attention</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-execution"><h2>Execution and history</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><button type="button" class="sg-command sg-more" data-sg="more" hidden>Load more</button></div>`;
     body.onclick = event => {
       if (event.target.matches('.sg-draft-editor')) return;
       if(event.target.matches('.sg-message-editor'))return;
-      const toggle = event.target.closest('.sg-inline-toggle');
-      if (toggle) {
-        const open = toggle.closest('.sg-row').classList.toggle('sg-open');
-        toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? 'Hide details' : 'Details'; return;
-      }
-      const urgent = event.target.closest('[data-attention-id]');
-      if (urgent) { const item=sgAttention.urgent.find(i=>i.id===urgent.dataset.attentionId); if(item) sgAttentionNavigate(item.project_slug,item.id); return; }
       const notNow = event.target.closest('[data-question-not-now]');
       if (notNow && !notNow.disabled) {
         const s = sg.items.get(notNow.closest('.sg-row').dataset.id), a = questionDraft(s).answers.find(a => a.question_id === notNow.dataset.questionNotNow);
@@ -2130,12 +2116,12 @@ function sgCreateView(options) {
         else { a.not_now = true; a.selected_choices = []; a.notes = ''; }
         questionChanged(s); notNow.focus(); return;
       }
-      const questionChoice = event.target.closest('[data-question-choice], [data-question-clear]');
+      const questionChoice = event.target.closest('[data-question-choice]');
       if (questionChoice && !questionChoice.disabled) {
         const s = sg.items.get(questionChoice.closest('.sg-row').dataset.id), group = questionChoice.closest('.sg-question');
         const q = s.input.questions.find(q => q.id === group.dataset.questionId), a = questionDraft(s).answers.find(a => a.question_id === q.id);
         const id = questionChoice.dataset.questionChoice;
-        a.selected_choices = !id ? [] : q.selection_mode === 'single' ? (a.selected_choices.includes(id) ? [] : [id]) : a.selected_choices.includes(id) ? a.selected_choices.filter(x => x !== id) : [...a.selected_choices,id].sort();
+        a.selected_choices = q.selection_mode === 'single' ? (a.selected_choices.includes(id) ? [] : [id]) : a.selected_choices.includes(id) ? a.selected_choices.filter(x => x !== id) : [...a.selected_choices,id].sort();
         questionChanged(s);
         ([...group.querySelectorAll('[data-question-choice]')].find(el => el.dataset.questionChoice === id) || group.querySelector('button'))?.focus();
         return;
@@ -2153,11 +2139,6 @@ function sgCreateView(options) {
       if (command && !command.disabled) {
         const commandRow = command.closest(".sg-row");
         const action = command.dataset.sg;
-        if (action === 'edit-message') {
-          const s = sg.items.get(commandRow?.dataset.id);
-          if (s && canEditMessage(s)) commandRow.querySelector('textarea.sg-message-editor[data-editable="true"]')?.focus({preventScroll:true});
-          return;
-        }
         if (['save-draft', 'discard-draft', 'rebase-draft'].includes(action)) {
           const s = sg.items.get(commandRow?.dataset.id), edit = s && reviewEdits.get(s.id);
           if (!s) return;
@@ -2191,7 +2172,7 @@ function sgCreateView(options) {
         else if (action === "reconcile") { const s = sg.items.get(sg.selected); const receipt = s && sg.busy.get(busyKey(sg.slug, s)); if (receipt) reconcile(receipt); }
         else if (["cancel-execution", "retry-execution", "check-execution"].includes(action)) executionCommand(action);
         else if (action === "amend-approve") void amendAndApprove();
-        else if (action === "ask-tomorrow") void askTomorrow();
+        else if (action === "later") later(command);
         else if (["send-now", "cancel-send"].includes(action)) void heldCommand(action);
         else decide(action, command.dataset.answer);
         return;
@@ -2241,14 +2222,12 @@ function sgCreateView(options) {
   function projectChanged() {
     if (sg.slug === workspace()) return;
     sg.slug = workspace(); sg.projectId = null; sg.generation++;
-    sg.items.clear(); sg.order = []; sg.selected = null; sg.reveal=null;
+    sg.items.clear(); sg.order = []; sg.selected = null;
     sg.verified.clear(); sg.detailErrors.clear(); sg.detailRequest++;
-    sg.counts = null; sg.nextCursor = null; sg.error = null; sg.loaded = false; sg.loading = false;
+    sg.nextCursor = null; sg.error = null; sg.loaded = false; sg.loading = false;
     mount();
   };
   const view = {
-    open(id) { sg.reveal=id; sg.selected=id; sg.selections.set(workspace(),id); if (active()) { refresh(); loadDetail(id,true); } },
-    projectChanged,
     render,
     // A decision that left at once is no unsaved edit and no write the card must wait for: its receipt carries on without the card.
     hasUnsaved: () => messageEdits.size > 0 || [...reviewEdits.values()].some(edit => !edit.instant),
@@ -2289,14 +2268,10 @@ function sgCreateView(options) {
     },
     suspend() { stopFollowing?.();stopFollowing=null;readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
     dispose() { this.suspend();window.removeEventListener('focus',markSelectedRead);document.removeEventListener('visibilitychange',markSelectedRead);window.removeEventListener('resize',resizeMessages); widthObserver?.disconnect(); document.fonts?.removeEventListener?.('loadingdone', refitAll); sgViews.delete(view); document.removeEventListener('click', outsideClick); },
-    livePaint(slug, live) {
-      if (slug !== workspace() || slug !== sg.slug || active() || !live || !Number.isInteger(live.signoffs_pending)) return;
-      sg.counts = { ...(sg.counts || {}), pending: live.signoffs_pending };
-    },
   };
   const outsideClick = event => {
     if (options.item || !active() || !sg.selected || !sg.mount) return;
-    if (event.composedPath().some(node => node.dataset?.action === 'open' || node.dataset?.attentionId)) return;
+    if (event.composedPath().some(node => node.dataset?.action === 'open')) return;
     const row = event.composedPath().find(node => node.classList?.contains('sg-row'));
     if (row && sg.mount.contains(row)) return;
     sg.selected=null; sg.selections.delete(sg.slug); sg.detailRequest++; render();
@@ -2305,25 +2280,6 @@ function sgCreateView(options) {
   sgViews.add(view);
   return view;
 }
-const sgDrawer = sgCreateView({
-  waitingOnly: true,
-  active: () => state.scope !== "global" && typeof tView !== "undefined" && tView === "signoffs" && tPanelOpen(),
-  body: () => $("#tbody"),
-});
-window.sgProjectChanged = () => sgDrawer.projectChanged();
-const sgGlobal = sgCreateView({
-  waitingOnly: true,
-  global: true,
-  workspace: () => state.scope === "global" ? "scope:global" : null,
-  active: () => state.scope === "global" && typeof tView !== "undefined" && tView === "signoffs" && tPanelOpen(),
-  body: () => $("#tbody"),
-  prefix: "global-",
-});
-window.tPaintSignoffs = () => {
-  const global = state.scope === "global";
-  (global ? sgDrawer : sgGlobal).suspend();
-  (global ? sgGlobal : sgDrawer).paint();
-};
 // A Signoff in Chat or a record thread is one row: its kind's icon, its title, its state and age, and a chevron. The row
 // is a button that opens the Signoff in Focus, where all reading, editing, notes and answering happen; it carries no
 // content, editor or decision of its own. Showing it is never an owner read (only opening it in Focus is), and a nearby
@@ -2347,7 +2303,7 @@ function sgChatMount(ref, host, options = {}) {
   const [icon, title, word, time] = ['icon', 'title', 'word'].map(name => row.querySelector('.sg-chat-row-' + name)).concat(row.querySelector('time'));
   const failure = document.createElement('div');
   failure.className = 'sg-error'; failure.setAttribute('role', 'alert'); failure.hidden = true;
-  failure.innerHTML = '<span></span><button type="button" class="sg-command">Retry</button>';
+  failure.innerHTML = '<span></span><button type="button" class="btn-line btn-sm sg-command">Retry</button>';
   failure.querySelector('button').onclick = () => void refresh();
   host.classList.add('sg-chat-ref');
   host.replaceChildren(row, failure);
@@ -2413,14 +2369,11 @@ function sgChatMount(ref, host, options = {}) {
     render: paint, refresh, paint,
     adopt(s) { if (disposed || s.id !== ref.id || (s.review_project_id ?? null) !== (ref.project_id || null)) return; signoff = s; error = null; paint(); },
     hasUnsaved: () => false, hasPendingWrite: () => false,
-    syncDraft() {}, livePaint() {},
+    syncDraft() {},
     dispose() { disposed = true; observer?.disconnect(); clearInterval(ageTimer); sgViews.delete(view); },
   };
   sgViews.add(view);
   paint();
   return view;
 }
-window.sgRefresh = () => Promise.all([...sgViews].map(view => view.refresh()));
-window.sgLivePaint = (slug, live) => sgViews.forEach(view => view.livePaint(slug, live));
-
 window.sgAttentionViewsPaint = () => sgViews.forEach(view => view.render());

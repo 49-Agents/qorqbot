@@ -1,2 +1,2 @@
-.agpad .agent-refresh { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:1px solid var(--line-2); border-radius:8px; background:transparent; color:var(--fg-2); box-shadow:none; }
-.agpad .agent-refresh:hover { background:var(--wash); color:var(--fg); transform:none; }
+.agpad .agent-refresh { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:1px solid var(--line-2); border-radius:8px; background:transparent; color:var(--fg-2); }
+@media (hover:hover) { .agpad .agent-refresh:hover { background:var(--wash); color:var(--fg); } }

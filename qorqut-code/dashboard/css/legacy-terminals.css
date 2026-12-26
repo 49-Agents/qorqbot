@@ -5,7 +5,7 @@
 /* The Terminal view inside an agent's panel (js/global-chat.js, js/terminal.js): its header, the frame and the mirror. */
 .gchat-top { position:absolute; top:4px; left:4px; z-index:2; display:flex; align-items:center; gap:8px; max-width:calc(100% - 8px); padding:5px 9px; border:0; border-radius:6px; background:color-mix(in srgb, var(--bg) 68%, transparent); backdrop-filter:blur(8px); pointer-events:none; font-size:12px; }
 .gchat-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; letter-spacing:-.011em; }
-.gchat-status { font-size:11px; color:var(--fg-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.gchat-status { font-size:12px; color:var(--fg-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .gchat-status[data-state="error"] { color:var(--danger); }
 .gchat-status[data-state="ready"] { color:var(--fg); }
 .gchat-terminal { position:relative; box-sizing:border-box; padding-top:var(--ag-ctl, 30px); display:flex; flex-direction:column; flex:1; min-height:0; height:100%; }
@@ -36,7 +36,3 @@
 .global-agents .global-workspace-terminal svg { width:20px; height:20px; flex:none; }
 .global-agents .global-workspace-terminal .nm { gap:6px; }
 .agent-workspace-app .global-agents .global-workspace-terminal svg { width:24px; height:24px; }
-
-/* Light theme: the selected Chat/Terminal fill is hard-coded for dark above. */
-:root[data-theme="light"] .gchat-view-toggle .ttab[aria-pressed="true"],
-:root[data-theme="light"] .agent-workspace-app .gchat-view-toggle .ttab[aria-pressed="true"] { background:var(--nav-selected); }

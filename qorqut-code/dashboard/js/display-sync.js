@@ -6,7 +6,6 @@
 const displaySync = (() => {
   const KEY = 'qorqbot:display-applied';
   const ALERTS = {notify_replies: 'replies', notify_signoffs: 'signoffs', notify_reminders: 'reminders', notify_routines: 'routines'};
-  const NAMES = {replies: 'agent replies', signoffs: 'Signoffs', reminders: 'reminders', routines: 'failed routines'};
   // What a browser that applied everything up to revision `applied` still has to apply: {appearance, alerts, revision}.
   function plan(view, applied) {
     const fields = view && typeof view.fields === 'object' && view.fields ? view.fields : {};
@@ -21,13 +20,6 @@ const displaySync = (() => {
     }
     return result;
   }
-  // The sentence for alerts that were turned on but that this browser has not allowed yet, or '' when there are none.
-  function blockedNote(kinds) {
-    if (!kinds.length) return '';
-    const named = kinds.map(kind => NAMES[kind] || kind);
-    const list = named.length > 1 ? named.slice(0, -1).join(', ') + ' and ' + named.at(-1) : named[0];
-    return `Ordubashy turned on desktop alerts for ${list}. This browser has not allowed notifications yet: turn them on in Settings, Notifications.`;
-  }
   const applied = () => { try { return Number.parseInt(localStorage.getItem(KEY) || '0', 10) || 0; } catch (_) { return 0; } };
   let running = null, again = false;
   async function sync() {
@@ -41,19 +33,16 @@ const displaySync = (() => {
           document.querySelectorAll('[data-choice]').forEach(button =>
             button.setAttribute('aria-checked', String(look[button.dataset.choice] === button.dataset.value)));
         }
-        const blocked = [];
         for (const [kind, on] of Object.entries(next.alerts)) {
           const now = desktopNotify.set(kind, on);
-          if (on && !now[kind]) blocked.push(kind);
           document.querySelectorAll(`[data-switch="${kind}"]`).forEach(box => { box.checked = !!now[kind]; });
         }
-        if (blocked.length && typeof toast === 'function') toast(blockedNote(blocked));
         if (next.revision > applied()) { try { localStorage.setItem(KEY, String(next.revision)); } catch (_) { /* Applied again next time. */ } }
       } catch (_) { /* Tried again on the next change or page load. */ }
     })().finally(() => { running = null; if (again) { again = false; void sync(); } });
     return running;
   }
-  return {plan, blockedNote, sync};
+  return {plan, sync};
 })();
 if (typeof module !== 'undefined') module.exports = displaySync;
 

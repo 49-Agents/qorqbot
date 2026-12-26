@@ -172,7 +172,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
   }
 
   function paintPageControls() {
-    root.dataset.focusId = state.focusId || "";
     const choices = [...new Set([state.focusId, ...visibleState.includedOwners].filter(id => model.knowledgeIds.has(id)))];
     pageOwner.replaceChildren(...choices.map(id => {
       const option = document.createElement("option"); option.value = id; option.textContent = byId.get(id).label; return option;
@@ -184,10 +183,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
     const previousButton = root.querySelector('[data-page="-1"]'), nextButton = root.querySelector('[data-page="1"]');
     previousButton.disabled = !info.previous; nextButton.disabled = !info.next;
     const backButton = root.querySelector('[data-action="back"]'); backButton.disabled = !state.history.length;
-    root.dataset.pageCapacity = String(state.pageSize); root.dataset.canvasWidth = String(width); root.dataset.canvasHeight = String(height);
-    root.dataset.visibleLimit = String(canvasLimit());
-    root.dataset.overflowOwners = visibleState.overflowOwners.join(",");
-    root.dataset.suspendedOwners = visibleState.suspendedOwners.join(",");
   }
 
   function updateCount() {
@@ -215,7 +210,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
       ? "No eligible objects are available in this view. Search all stored records to open any canonical object or relationship."
       : "No knowledge objects are available in the default graph. Search all stored records to open canonical sources and relationships.";
     else if (visibleNotice) emptyState.textContent = visibleNotice;
-    root.dataset.visibleObjects = String(objectCount); root.dataset.visibleRelationships = String(relationCount);
   }
 
   function makeRenderedEdges(sourceEdges) {
@@ -268,7 +262,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
         prior.forEach(boxOther => { if (intersects(box, boxOther)) score += 30; });
         if (!best || score < best.score) best = { side, box, score };
       });
-      label.dataset.side = best.side; label.dataset.collision = String(best.score > 0);
+      label.dataset.side = best.side;
       prior.push(label.getBoundingClientRect());
     }
   }
@@ -453,8 +447,8 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
     else if (button.dataset.action === "open" && selected) opts.onOpen(byId.get(selected));
     else if (button.dataset.action === "copy") {
       const text = ctxGraphMermaid(graph);
-      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast("Context graph copied"), () => {
-        if (!destroyed) modal({ title: "Recorded context graph · Mermaid", body: "<pre>" + esc(text) + "</pre>", width: 620 });
+      copyFrom(button, text).then(copied => {
+        if (!copied && !destroyed) modal({ title: "Recorded context graph · Mermaid", body: "<pre>" + esc(text) + "</pre>", width: 620 });
       });
     }
   });
@@ -595,7 +589,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts) {
     if (!w || !h || (w === width && h === height)) return;
     const first = width === 0;
     camera.x += (w - width) / 2; camera.y += (h - height) / 2; width = w; height = h;
-    root.dataset.canvasWidth = String(width); root.dataset.canvasHeight = String(height);
     model.setCapacity(state, pageCapacityFor(w, h), selected, shownKinds);
     limitMessage = ""; projectionNotice = "";
     rebuild();

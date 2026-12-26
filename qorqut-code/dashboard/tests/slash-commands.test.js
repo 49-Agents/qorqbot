@@ -36,8 +36,8 @@ test('Qorqbot-owned session commands are tagged and recognized case-insensitivel
   assert.equal(slash.sessionCommand({name: '/clear', where: 'chat'}), null);
   assert.equal(slash.sessionCommand({name: '/other', where: 'qorqbot'}), null);
   assert.equal(slash.sessionCommand(null), null);
-  assert.equal(slash.refusal({}, catalog[0], 'Ada'), null, 'a session command has no changed refusal');
-  assert.equal(slash.refusal({}, catalog[2], 'Ada'), '/model isn’t available when Qorqbot runs Ada.');
+  assert.equal(slash.unavailableRefusal(catalog[0], 'Ada'), null, 'a session command is not refused');
+  assert.equal(slash.unavailableRefusal(catalog[2], 'Ada'), '/model isn’t available when Qorqbot runs Ada.');
 });
 
 test('the catalog-unknown fallback reads only an exact first command word', () => {
@@ -61,7 +61,7 @@ test('a command the catalog marks unavailable is refused with plain words, and n
   assert.equal(refuse('/model sonnet'), null);
   assert.equal(refuse('/unknown'), null);
   assert.equal(refuse('hello'), null);
-  assert.equal(slash.refusal({}, list[0], 'Ada'), '/cost isn’t available when Qorqbot runs Ada.');
+  assert.equal(refuse('/cost'), '/cost isn’t available when Qorqbot runs Ada.');
   assert.doesNotMatch(refuse('/cost'), /terminal|tmux|CLI/i);
 });
 
@@ -86,6 +86,6 @@ test('the menu tags a command that finishes in the Terminal, and an unavailable 
     const terminalMenu = draw(terminalView.catalog(catalog));
     assert.match(terminalMenu, /slash-tag" title="Opens a menu you finish in the agent’s Terminal">Terminal/);
     assert.doesNotMatch(terminalMenu, /Not available/);
-    assert.equal(slash.refusal({execution: 'terminal'}, terminalView.catalog(catalog)[2], 'Ada'), null, 'a Terminal entry is never refused');
+    assert.equal(slash.unavailableRefusal(terminalView.catalog(catalog)[2], 'Ada'), null, 'a Terminal entry is never refused');
   } finally { delete global.document; }
 });

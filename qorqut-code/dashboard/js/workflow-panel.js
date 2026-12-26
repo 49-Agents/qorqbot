@@ -28,7 +28,7 @@ function sessionDuration(startMs, now = Date.now()) {
 const ENDED_SESSION_STATES = new Set(['ended', 'crashed']);
 
 // The session list replaces the focus projection in the existing composer strip.
-function chatSessionsPanelMount(composer, agentId, {agent, visible, onChange, workingTag, openSession}) {
+function chatSessionsPanelMount(composer, {agent, visible, onChange, workingTag, openSession}) {
   const panel = document.createElement('section');
   panel.className = 'wfpanel'; panel.setAttribute('aria-label', 'Sessions');
   panel.innerHTML = '<div class="wfpanel-context-row"><div class="gchat-context" tabindex="0" aria-label="Sessions"><dl><dt class="wfpanel-focus-icon" aria-label="Ordubashy"></dt><dd class="gchat-focus-label">Sessions</dd></dl></div></div>';

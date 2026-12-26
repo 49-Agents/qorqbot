@@ -831,7 +831,10 @@ class DashboardCompatibility:
                 args.update(target)
                 operation, revision = domain + "_create", None
             else:
-                doc = self.document_selector(context, tail[1], domain + "_list", arguments=target)
+                # The list leaves archived notes out, so the one to bring back is read by its id, with the same access rules.
+                restore = tail[2:] == ["restore"]
+                doc = (self.data(context, domain + "_get", {"document_id": tail[1]})["document"] if restore
+                       else self.document_selector(context, tail[1], domain + "_list", arguments=target))
                 revision = doc["revision"]
                 args = {"document_id": doc["id"], "expected_content_hash": body.get("expected_content_hash", doc["content_hash"]),
                         **(target if doc["kind"] == "project_owned_note" else {})}
@@ -840,6 +843,8 @@ class DashboardCompatibility:
                     if "content" in body:
                         args["body"] = body["content"]
                     args["metadata"] = {key: body[key] for key in ("title", "pinned", "tags", "statuses", "ordubashy_visible") if key in body}
+                elif restore:
+                    operation, args["restore"] = domain + "_delete", True
                 elif len(tail) == 3 and tail[2] in {"delete", "upload"}:
                     operation = ("journal_upload_to_filer" if context.project_id is None and tail[2] == "upload"
                                  else domain + "_" + tail[2])

@@ -94,7 +94,7 @@ async function fixture(t) {
     };
   `});
   await page.addScriptTag({content: adapterSource});
-  for (const file of ['js/status-ball.js', 'js/lines-editor.js', 'js/agentic-layer.js', 'js/agent-workspace.js'])
+  for (const file of ['js/feedback.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/agentic-layer.js', 'js/agent-workspace.js'])
     await page.addScriptTag({path: path.join(dashboard, file)});
   return page;
 }

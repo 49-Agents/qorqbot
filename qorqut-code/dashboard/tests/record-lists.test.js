@@ -83,7 +83,7 @@ function harness(response = {groups: []}) {
     $: (selector, host) => selector === '#agpad-body' ? host.body || null : null,
     state: {projects: [{id: 'p1', project_id: 'p1', slug: 'alpha', name: 'Alpha'}]},
     coreData: value => value,
-    toast: message => calls.push({toast: String(message)}),
+    say: message => calls.push({say: String(message)}),
     post: (url, args) => { calls.push({url, args});
       return Promise.resolve(typeof answer === 'function' ? answer(url, args) : answer); },
     taskOpenReference: reference => { opened.push(reference); return Promise.resolve(true); },
@@ -92,6 +92,7 @@ function harness(response = {groups: []}) {
     agpadActive: () => true,
   });
   vm.runInContext(read('js/agentpane.js'), context);
+  vm.runInContext(read('js/feedback.js'), context);
   vm.runInContext(read('js/record-panel.js'), context);
   vm.runInContext(read('js/context-published.js'), context);
   vm.runInContext(read('js/global-context-base.js'), context);

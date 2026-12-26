@@ -1,7 +1,11 @@
-// Navigation chords never intercept an editor, composer, terminal or open dialog.
+// Navigation keys never intercept an editor, a composer with text in it, a terminal or an open dialog.
+// Alt+Up and Alt+Down go to the previous or next agent of the menu; hold Tab and press O for Ordubashy.
 (() => {
   let tabHeld=false, chordAllowed=false, navigating=false;
   const typing=target=>target instanceof Element && !!target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,.agentchat,[role="dialog"]');
+  // The keys do nothing in an empty composer, so they may switch agents from there too.
+  const editing=target=>target instanceof Element && !(target.matches('.gchat-composer textarea') && !target.value)
+    && !!target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,[role="dialog"]');
   const reset=()=>{tabHeld=false;chordAllowed=false;};
   async function jump(role) {
     if(navigating)return;
@@ -9,24 +13,25 @@
     try {
       const agents=await loadGlobalAgentProfiles();
       const agent=agents.find(agent=>agent.role?.id===role && globalRosterAgent(agent));
-      if(!agent){toast('This agent is not available.');return;}
+      if(!agent){say('This agent is not available.',{error:true});return;}
       ls('ag:scope:global',agent.agent_id);
       await selectGlobal('agents');
-    } catch(error){toast(uiFailure(error, {load: true}));}
+    } catch(error){say(uiFailure(error, {load: true}),{error:true});}
     finally {navigating=false;}
   }
   document.addEventListener('keydown',event=>{
-    if(event.isComposing || event.ctrlKey || event.metaKey || event.altKey)return;
+    if(event.isComposing || event.ctrlKey || event.metaKey)return;
+    if(event.altKey) {
+      if(event.shiftKey || !['ArrowUp','ArrowDown'].includes(event.key) || editing(event.target) || document.querySelector('.overlay'))return;
+      const agents=document.querySelector('.global-agents');
+      if(!agents?.stepAgent)return;
+      event.preventDefault();event.stopImmediatePropagation();
+      if(!event.repeat)agents.stepAgent(event.key==='ArrowDown'?1:-1);
+      return;
+    }
     if(event.key==='Tab') {
       if(event.repeat)return;
-      const blocked=typing(event.target) || !!document.querySelector('.overlay');
-      if(event.shiftKey && !blocked && state.scope==='global' && state.globalTab==='agents') {
-        // Global agents in roster order, then the owner's workspace Terminal when agents run in terminals.
-        const rows=[...document.querySelectorAll('.global-agents [data-global-agent]')]
-          .filter(node=>!node.disabled && node.getClientRects().length);
-        if(rows.length){event.preventDefault();event.stopImmediatePropagation();const index=rows.findIndex(row=>row.classList.contains('on'));const next=rows[(index+1)%rows.length];next.click();next.focus({preventScroll:true});reset();return;}
-      }
-      tabHeld=true;chordAllowed=!blocked && !event.shiftKey;return;
+      tabHeld=true;chordAllowed=!event.shiftKey && !typing(event.target) && !document.querySelector('.overlay');return;
     }
     if(tabHeld && chordAllowed && !event.shiftKey && event.key.toLowerCase()==='o') {
       event.preventDefault();event.stopImmediatePropagation();reset();void jump('ordubashy');

@@ -1,4 +1,4 @@
-/* How agents run (js/agent-mode.js): one Settings row. It reuses .st-row, .st-choice, .st-help, .ac-progress and .ac-error. */
+/* How agents run (js/agent-mode.js): one Settings row. It reuses .st-row, .seg, .st-help, .ac-progress and .ac-error. */
 .am-list { display: grid; }
 /* Without the row (a server that does not have the setting) the next block is first again. */
 .st-rows[data-agent-mode][style*="none"] + .st-rows { margin-top: 0; }
@@ -15,7 +15,7 @@
 .am-trust input { margin: 3px 0 0; flex: none; }
 .am-trust-help { margin: 6px 0 0 24px; font-size: 12.5px; line-height: 1.5; }
 @media (max-width: 860px) {
-  .am-row .st-control, .am-row .st-choice { width: 100%; }
-  .am-row .st-choice { display: flex; flex-direction: column; }
-  .am-row .st-choice button { height: auto; min-height: 34px; padding: 6px 12px; white-space: normal; text-align: left; }
+  .am-row .st-control, .am-row .seg { width: 100%; }
+  .am-row .seg { display: flex; flex-direction: column; align-items: stretch; height: auto; }
+  .am-row .seg button { height: auto; min-height: 34px; padding: 6px 12px; white-space: normal; text-align: left; }
 }

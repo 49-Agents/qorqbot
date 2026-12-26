@@ -20,7 +20,7 @@ const crmPath = (project, op) => project == null ? `/root/operations/${op}` : `/
 // Global operations declare their scope; a project operation is called in that project's route.
 async function crmCall(project, op, args = {}) {
   const result = await post(crmPath(project, op), project == null ? {scope: 'global', ...args} : args);
-  if (result?.status === 'signoff_required') throw new Error('This change is awaiting signoff. Your draft is retained.');
+  if (result?.status === 'signoff_required') throw Object.assign(new Error('Waiting for approval. Nothing has changed yet, and what you typed is still here.'), {code: 'signoff_required'});
   return coreData(result);
 }
 const crmConflict = error => /conflict|stale|revision|precondition/i.test(String(error?.code || ''));
@@ -29,13 +29,7 @@ const crmValue = value => value == null ? '' : Array.isArray(value) ? value.join
 const crmStageName = (table, id) => id == null ? '' : (table?.crm_config?.stages || []).find(stage => stage.id === id)?.name || id;
 const crmActor = actor => !actor ? '' : typeof actor === 'string' ? actor : actor.display_name || actor.name || actor.id || '';
 const crmDate = value => { try { return value ? sjDateTime(value) : ''; } catch (_) { return String(value || ''); } };
-function crmNode(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
-const crmButton = (label, className = 'quiet', text = label) => { const button = crmNode('button', className, text); button.type = 'button'; button.setAttribute('aria-label', label); return button; };
+const crmButton = (label, className = 'btn-line btn-sm', text = label) => { const button = elt('button', className, text); button.type = 'button'; button.setAttribute('aria-label', label); return button; };
 
 // ---------------------------------------------------------------- records
 function crmRecordRef(entry) {
@@ -51,7 +45,7 @@ function crmRecordDescriptor(ref, entry) {
 function crmOpenRecord(entry, {onClosed = null} = {}) {
   const ref = crmRecordRef(entry);
   const record = ref && !entry.unavailable ? crmRecordDescriptor(ref, entry) : null;
-  if (!record || record.scopeMissing) { toast('This record is unavailable.'); return null; }
+  if (!record || record.scopeMissing) { say('This record is unavailable.', {error: true}); return null; }
   let workspace = null;
   // Every close route (X, Escape, backdrop) goes through the workspace's own unsaved-change guard, and a nested record stacks
   // above this dialog instead of replacing it. The Table is refreshed from the authorized source when the record closes.
@@ -62,36 +56,37 @@ function crmOpenRecord(entry, {onClosed = null} = {}) {
     onOpen: el => {
       const host = el.querySelector('.crm-record-host');
       workspace = recordWorkspaceMount(host, {entry: 'threads', visible: () => host.isConnected, onClose: () => dialog.close()});
-      void workspace.open(record, {root: true, tab: 'dashboard'}).then(opened => { if (opened === false) toast('This record is unavailable.'); });
+      void workspace.open(record, {root: true, tab: 'dashboard'}).then(opened => { if (opened === false) say('This record is unavailable.', {at: host, error: true}); });
     }});
   return dialog;
 }
+const crmConfirmRemove = () => taskConfirm({title: 'Remove from this CRM?', confirmLabel: 'Remove from CRM',
+  message: 'This removes the entry from this table only. The record, its history and its other tables are unchanged.'});
 // ---------------------------------------------------------------- Table team thread
 // The shared team discussion of a Table. It is never the owner's private conversation: that keeps its own tab and
 // draft. The draft below is keyed by Table scope so it survives a re-render, and a failed send keeps it.
 const _crmThreadDrafts = new Map();
-function crmThreadMount(host, {project, table: initialTable, navigate = null}) {
-  let table = initialTable;
+function crmThreadMount(host, {project, table, navigate = null}) {
   const key = JSON.stringify(['table-team', project ?? null, table.id]);
   host.replaceChildren();
   host.classList.add('crm-thread');
-  const head = crmNode('div', 'crm-thread-head');
-  const title = crmNode('h4', '', 'Team discussion');
-  const follow = crmButton('Follow this table', 'quiet crm-follow', 'Follow');
+  const head = elt('div', 'crm-thread-head');
+  const title = elt('h4', '', 'Team discussion');
+  const follow = crmButton('Follow this table', 'btn-line btn-sm crm-follow', 'Follow');
   head.append(title, follow);
-  const status = crmNode('p', 'muted crm-thread-status'); status.setAttribute('role', 'status');
-  const list = crmNode('ol', 'crm-thread-list'); list.setAttribute('aria-label', 'Team discussion messages');
-  const older = crmButton('Older messages', 'quiet', 'Older messages'); older.hidden = true;
-  const form = crmNode('form', 'crm-thread-compose');
-  const field = crmNode('textarea', 'inp'); field.rows = 3; field.maxLength = 20000; field.setAttribute('aria-label', 'Team message');
+  const status = elt('p', 'muted crm-thread-status'); status.setAttribute('role', 'status');
+  const list = elt('ol', 'crm-thread-list'); list.setAttribute('aria-label', 'Team discussion messages');
+  const older = crmButton('Older messages', 'btn-line btn-sm', 'Older messages'); older.hidden = true;
+  const form = elt('form', 'crm-thread-compose');
+  const field = elt('textarea', 'inp'); field.rows = 3; field.maxLength = 20000; field.setAttribute('aria-label', 'Team message');
   field.placeholder = 'Message the team about this table';
-  const send = crmNode('button', 'btn primary', 'Send to team'); send.type = 'submit';
-  const error = crmNode('p', 'ferr'); error.setAttribute('role', 'alert'); error.hidden = true;
-  const note = crmNode('p', 'muted', 'Visible to everyone who can read this table. Your private conversation with Ordubashy is separate.');
+  const send = elt('button', 'btn-main btn-sm', 'Send to team'); send.type = 'submit';
+  const error = elt('p', 'ferr'); error.setAttribute('role', 'alert'); error.hidden = true;
+  const note = elt('p', 'muted', 'Visible to everyone who can read this table. Your private conversation with Ordubashy is separate.');
   // The installation owner reads the team discussion here but writes through the private conversation (the backend refuses
   // a shared comment from that actor with channel_required). Until the session is known, the owner side is assumed.
   const ownerSide = () => state.session ? state.session.is_owner === true : true;
-  const ownerNote = crmNode('p', 'muted crm-thread-owner', 'You can read this discussion here but cannot post to it. The Chat tab is your private conversation with Ordubashy; nothing you write there is posted or forwarded to the team.');
+  const ownerNote = elt('p', 'muted crm-thread-owner', 'You can read this discussion here but cannot post to it. The Chat tab is your private conversation with Ordubashy; nothing you write there is posted or forwarded to the team.');
   ownerNote.hidden = true;
   form.append(field, send);
   host.append(head, status, older, list, form, ownerNote, error, note);
@@ -104,29 +99,29 @@ function crmThreadMount(host, {project, table: initialTable, navigate = null}) {
   const paint = () => {
     list.replaceChildren();
     for (const message of messages) {
-      const item = crmNode('li', `crm-thread-message${message.kind === 'system' ? ' crm-thread-system' : ''}`);
+      const item = elt('li', `crm-thread-message${message.kind === 'system' ? ' crm-thread-system' : ''}`);
       item.dataset.messageId = message.id;
       const who = message.kind === 'system' ? 'System' : crmActor(message.author) || message.author_name || message.author_id || 'Someone';
-      item.append(crmNode('strong', '', who), crmNode('time', 'muted', ' ' + crmDate(message.created_at)));
-      const body = crmNode('p', 'crm-thread-body'); body.innerHTML = renderSafeLinks(message.body || '');
+      item.append(elt('strong', '', who), elt('time', 'muted', ' ' + crmDate(message.created_at)));
+      const body = elt('p', 'crm-thread-body'); body.innerHTML = renderSafeLinks(message.body || '');
       item.append(body);
       const change = message.change || message.change_json;
       if (change?.kind === 'crm_membership') {
-        const detail = crmNode('p', 'muted crm-thread-change');
+        const detail = elt('p', 'muted crm-thread-change');
         const fields = Array.isArray(change.changed_fields) && change.changed_fields.length
           ? ' · ' + change.changed_fields.map(id => table.columns?.find(column => column.id === id)?.name || id).join(', ') : '';
         const record = change.record && change.record.id ? 'Open entry' : '';
         detail.textContent = `Entry ${change.operation || 'changed'}${fields}${stageNote(change)}`;
         item.append(detail);
         if (record && navigate && !change.unavailable) {
-          const open = crmButton('Open record ' + (change.record_label || change.record.id), 'quiet', 'Open record');
+          const open = crmButton('Open record ' + (change.record_label || change.record.id), 'btn-line btn-sm', 'Open record');
           open.onclick = () => navigate({type: 'task', id: change.record.id, project_id: change.record.project_id ?? null});
           item.append(open);
         }
       }
       list.append(item);
     }
-    if (!messages.length) list.append(Object.assign(crmNode('li', 'muted', loading ? 'Loading discussion…' : 'No discussion yet.')));
+    if (!messages.length) list.append(Object.assign(elt('li', 'muted', loading ? 'Loading discussion…' : 'No discussion yet.')));
     older.hidden = !cursor;
     form.hidden = ownerSide() || unavailable; ownerNote.hidden = !ownerSide() || unavailable; note.hidden = unavailable;
     follow.textContent = following ? 'Following' : 'Follow';
@@ -151,7 +146,7 @@ function crmThreadMount(host, {project, table: initialTable, navigate = null}) {
       loading = false;
       if (accessLost(failure) || sourceGone(failure)) { revoke(); return; }
       status.textContent = uiFailure(failure, {load: true}) + ' ';
-      const retry = crmButton('Retry loading discussion', 'quiet', 'Retry'); retry.onclick = () => load(more); status.append(retry);
+      const retry = crmButton('Retry loading discussion', 'btn-line btn-sm', 'Try again'); retry.onclick = () => load(more); status.append(retry);
     }
   };
   // Revoked or removed access: no cached messages, no editor and no kept draft stay on screen. A later refresh may recover.
@@ -197,8 +192,7 @@ function crmThreadMount(host, {project, table: initialTable, navigate = null}) {
     finally { follow.disabled = false; }
   };
   paint(); void load();
-  // A Table configuration change (stage names, columns) must reach membership notes already captured by this thread.
-  return {refresh: () => load(), setTable(next) { table = next; if (alive) paint(); }, dispose() { alive = false; generation++; host.replaceChildren(); }, dirty: () => false};
+  return {dispose() { alive = false; generation++; host.replaceChildren(); }};
 }
 
 // ---------------------------------------------------------------- Task activity and recorded history
@@ -209,34 +203,34 @@ function crmActivityLabel(item) {
   return ({signoff: 'Signoff', action: 'Action', task: 'Linked task', table: 'Table', document: 'Document', material: 'Document'})[item.source?.type] || (item.origin === 'linked' ? 'Linked record' : 'Discussion');
 }
 function crmActivityItem(item, navigate) {
-  const li = crmNode('li', `crm-activity-item crm-origin-${/^[a-z_]+$/.test(item.origin || '') ? item.origin : 'own'}`);
+  const li = elt('li', `crm-activity-item crm-origin-${/^[a-z_]+$/.test(item.origin || '') ? item.origin : 'own'}`);
   li.dataset.activityId = item.id;
-  const head = crmNode('div', 'crm-activity-head');
-  head.append(crmNode('strong', '', crmActivityLabel(item)), crmNode('time', 'muted', ' ' + crmDate(item.occurred_at)));
+  const head = elt('div', 'crm-activity-head');
+  head.append(elt('strong', '', crmActivityLabel(item)), elt('time', 'muted', ' ' + crmDate(item.occurred_at)));
   const actor = crmActor(item.actor);
-  if (actor) head.append(crmNode('span', 'muted', ' · ' + actor));
+  if (actor) head.append(elt('span', 'muted', ' · ' + actor));
   li.append(head);
-  li.append(crmNode('p', 'crm-activity-summary', item.summary || ''));
+  li.append(elt('p', 'crm-activity-summary', item.summary || ''));
   if (item.body) {
-    const details = crmNode('details', 'crm-activity-body'); details.append(crmNode('summary', '', 'Show text'));
-    details.append(crmNode('pre', '', item.body)); li.append(details);
+    const details = elt('details', 'crm-activity-body'); details.append(elt('summary', '', 'Show text'));
+    details.append(elt('pre', '', item.body)); li.append(details);
   }
   if (item.origin === 'recorded') {
-    const meta = crmNode('p', 'muted crm-activity-meta');
+    const meta = elt('p', 'muted crm-activity-meta');
     meta.textContent = `Recorded${item.recorded_at ? ' ' + crmDate(item.recorded_at) : ''}${actor ? ' by ' + actor : ''}. This is an agent's note of the ${item.kind || 'message'}; it was not sent from here and is not provider-verified.`;
     li.append(meta);
   }
   const source = item.source || {};
   const href = source.url ? safeLinkUrl(source.url) : null;
   if (source.label || href) {
-    const line = crmNode('p', 'muted crm-activity-source');
+    const line = elt('p', 'muted crm-activity-source');
     line.append('Source: ');
-    if (href) { const a = crmNode('a', 'safe-link', source.label || href); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; line.append(a); }
+    if (href) { const a = elt('a', 'safe-link', source.label || href); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; line.append(a); }
     else line.append(source.label);
     li.append(line);
-  } else if (source.type) li.append(crmNode('p', 'muted crm-activity-source', 'Source: ' + source.type));
+  } else if (source.type) li.append(elt('p', 'muted crm-activity-source', 'Source: ' + source.type));
   if (navigate && source.type && source.id && ['task', 'signoff', 'action', 'table'].includes(source.type) && item.origin !== 'recorded') {
-    const open = crmButton('Open ' + (source.label || source.type), 'quiet', 'Open source');
+    const open = crmButton('Open ' + (source.label || source.type), 'btn-line btn-sm', 'Open source');
     open.onclick = () => navigate({type: source.type, id: source.id, project_id: source.project_id ?? null, label: source.label});
     li.append(open);
   }
@@ -246,12 +240,12 @@ function crmActivityItem(item, navigate) {
 function crmActivityMount(host, {project, task, navigate = null}) {
   host.replaceChildren();
   host.classList.add('crm-activity');
-  const head = crmNode('div', 'crm-activity-top');
-  const refresh = crmButton('Refresh activity', 'quiet', 'Refresh');
-  head.append(crmNode('h4', '', 'Activity'), refresh);
-  const status = crmNode('p', 'muted crm-activity-status'); status.setAttribute('role', 'status');
-  const list = crmNode('ol', 'crm-activity-list'); list.setAttribute('aria-label', 'Record activity');
-  const older = crmButton('Older activity', 'quiet', 'Older activity'); older.hidden = true;
+  const head = elt('div', 'crm-activity-top');
+  const refresh = crmButton('Refresh activity', 'btn-line btn-sm', 'Refresh');
+  head.append(elt('h4', '', 'Activity'), refresh);
+  const status = elt('p', 'muted crm-activity-status'); status.setAttribute('role', 'status');
+  const list = elt('ol', 'crm-activity-list'); list.setAttribute('aria-label', 'Record activity');
+  const older = crmButton('Older activity', 'btn-line btn-sm', 'Older activity'); older.hidden = true;
   const form = crmRecordForm(project, task, () => load());
   host.append(head, status, list, older, form.el);
   let items = [], cursor = null, alive = true, generation = 0, loading = false;
@@ -275,7 +269,7 @@ function crmActivityMount(host, {project, task, navigate = null}) {
       loading = false;
       if (accessLost(failure) || sourceGone(failure)) { items = []; cursor = null; form.reset(); form.el.hidden = true; paint(); status.textContent = 'Activity for this record is unavailable.'; return; }
       status.textContent = uiFailure(failure, {load: true}) + ' ';
-      const retry = crmButton('Retry loading activity', 'quiet', 'Retry'); retry.onclick = () => load(more); status.append(retry);
+      const retry = crmButton('Retry loading activity', 'btn-line btn-sm', 'Try again'); retry.onclick = () => load(more); status.append(retry);
     }
   }
   refresh.onclick = () => { cursor = null; void load(); };
@@ -286,9 +280,9 @@ function crmActivityMount(host, {project, task, navigate = null}) {
 // crm_activity_record: a recorded observation. It stores a note with its source reference; it does not send,
 // connect a mailbox, approve anything or contact a provider.
 function crmRecordForm(project, task, onRecorded) {
-  const details = crmNode('details', 'crm-record-form');
-  details.append(crmNode('summary', '', 'Record an email or message'));
-  const form = crmNode('form');
+  const details = elt('details', 'crm-record-form');
+  details.append(elt('summary', '', 'Record an email or message'));
+  const form = elt('form');
   form.innerHTML = `<p class="muted">Records what an agent or you saw, with its source. It does not send mail, connect a mailbox or verify a provider.</p>
     <label>Kind<select name="kind" class="inp"><option value="email">Email</option><option value="message">Message</option><option value="development">Development</option></select></label>
     <label>Summary<input class="inp" name="summary" maxlength="500" required autocomplete="off"></label>
@@ -301,7 +295,7 @@ function crmRecordForm(project, task, onRecorded) {
     <label>Source link <span class="muted">(optional, http or https)</span><input class="inp" name="url" maxlength="4000" autocomplete="off"></label>
     <label>Source title <span class="muted">(optional)</span><input class="inp" name="title" maxlength="500" autocomplete="off"></label>
     <label>Event key <span class="muted">(optional; stops duplicate imports)</span><input class="inp" name="event_key" maxlength="300" autocomplete="off"></label>
-    <button type="submit" class="btn primary">Record</button><p class="ferr" role="alert" hidden></p><p class="muted" role="status" hidden></p>`;
+    <button type="submit" class="btn-main btn-sm">Record</button><p class="ferr" role="alert" hidden></p><p class="muted" role="status" hidden></p>`;
   details.append(form);
   const error = form.querySelector('.ferr'), done = form.querySelector('[role=status]');
   let attempt = null, busy = false;

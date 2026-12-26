@@ -15,7 +15,7 @@ const srcOpPath = (scope, op) => scope.kind === 'root' ? `/root/operations/${op}
 const SRC_RAW_READS = new Set(['context_get', 'context_list', 'context_search']);
 const srcRead = (scope, op, args) =>
   pageReadPost(srcOpPath(scope, op), SRC_RAW_READS.has(op) ? {scope: scope.kind === 'root' ? 'shared' : 'project', ...args} : args).then(coreData);
-const SRC_COPY = {loadFailed: "Couldn't load. Retry", saveFailed: "Couldn't save. Try again", changed: 'Changed since you opened it. Refresh', unconfirmed: "Couldn't confirm. Try again"};
+const SRC_COPY = {loadFailed: "Couldn't load this.", saveFailed: "Couldn't save. Try again", changed: 'Changed since you opened it.', unconfirmed: "Couldn't confirm. Try again"};
 
 // ------------------------------------------------------------- filing presentation
 // state + completion_state + operation -> one plain label. `status` is only the derived summary and never decides the label.
@@ -127,13 +127,13 @@ function srcMountSource(host, scope, docId, opts = {}) {
     const busy = [...srcBusy].some(id => id.endsWith(`|${docId}`));
     const processedNow = filing && filing.status === 'processed' && filing.operation !== 'remove' && filing.completion_state === 'applied';
     const retryable = filing?.retryable === true;
-    const addLabel = !filing || filing.state === 'unfiled' ? 'Add to Context' : 'Retry';
+    const addLabel = !filing || filing.state === 'unfiled' ? 'Add to Context' : 'Try again';
     q('filing').innerHTML = `<div class="src-filing" data-src-filing>${srcFilingChip(filing)}</div>
       <div class="src-actions" data-src-actions>
-        ${retryable ? `<button type="button" class="ghost sm" data-src-retry ${busy ? 'disabled' : ''}>${addLabel}</button>` : ''}
-        ${processedNow ? `<button type="button" class="ghost sm" data-src-retract ${busy ? 'disabled' : ''}>Remove from Context</button>` : ''}
-        <button type="button" class="ghost sm" data-src-refresh>Refresh</button>
-        ${doc.canonical_ref && opts.openObject ? `<button type="button" class="ghost sm" data-src-object="${esc(doc.canonical_ref)}">Open in Context</button>` : ''}
+        ${retryable ? `<button type="button" class="btn-line btn-sm" data-src-retry ${busy ? 'disabled' : ''}>${addLabel}</button>` : ''}
+        ${processedNow ? `<button type="button" class="btn-line btn-sm" data-src-retract ${busy ? 'disabled' : ''}>Remove from Context</button>` : ''}
+        <button type="button" class="btn-line btn-sm" data-src-refresh>Refresh</button>
+        ${doc.canonical_ref && opts.openObject ? `<button type="button" class="btn-line btn-sm" data-src-object="${esc(doc.canonical_ref)}">Open in Context</button>` : ''}
       </div>
       <p class="src-note" data-src-message role="status" data-tone="${esc(state.message?.tone || '')}">${esc(state.message?.text || '')}</p>`;
     const send = (op, success, shown) => srcAct({scope, op, target: docId, live: alive, report, refresh: refreshStatus, success,
@@ -146,7 +146,7 @@ function srcMountSource(host, scope, docId, opts = {}) {
       retract.hidden = true;
       const confirm = document.createElement('span');
       confirm.className = 'src-confirm';
-      confirm.innerHTML = 'Remove this from Context? <button type="button" class="ghost sm" data-src-retract-confirm>Remove</button> <button type="button" class="ghost sm" data-src-retract-cancel>Cancel</button>';
+      confirm.innerHTML = 'Remove this from Context? <button type="button" class="btn-line btn-sm" data-src-retract-confirm>Remove</button> <button type="button" class="btn-line btn-sm" data-src-retract-cancel>Cancel</button>';
       retract.after(confirm);
       confirm.querySelector('[data-src-retract-cancel]').onclick = () => { confirm.remove(); retract.hidden = false; };
       confirm.querySelector('[data-src-retract-confirm]').onclick = () => { confirm.remove(); retract.hidden = false; send('context_retract', 'Removal requested.', shown); };
@@ -160,7 +160,7 @@ function srcMountSource(host, scope, docId, opts = {}) {
   const paintBody = () => {
     const el = q('body'); if (!el) return;
     if (!state.doc) {   // nothing was read: never label it complete
-      el.innerHTML = state.bodyError ? `<p class="bad" role="alert" data-src-body-error>${esc(state.bodyError)}</p><button type="button" class="ghost" data-src-reload ${state.loading ? 'disabled' : ''}>Retry</button>` : '';
+      el.innerHTML = state.bodyError ? `<p class="bad" role="alert" data-src-body-error>${esc(state.bodyError)}</p><button type="button" class="btn-line btn-sm" data-src-reload ${state.loading ? 'disabled' : ''}>Try again</button>` : '';
       const reload = el.querySelector('[data-src-reload]');
       if (reload) reload.onclick = () => loadBody(true).then(() => { if (alive() && state.doc) scheduleRefresh(); });
       return;
@@ -181,9 +181,9 @@ function srcMountSource(host, scope, docId, opts = {}) {
     let button = el.querySelector('[data-src-more],[data-src-restart]');
     if (button && (!state.cursor && !state.restart || !button.hasAttribute(attr))) { button.remove(); button = null; }
     if (state.cursor || state.restart) {
-      if (!button) { button = document.createElement('button'); button.type = 'button'; button.className = 'ghost'; button.setAttribute(attr, ''); el.append(button); }
+      if (!button) { button = document.createElement('button'); button.type = 'button'; button.className = 'btn-line btn-sm'; button.setAttribute(attr, ''); el.append(button); }
       button.disabled = state.loading;
-      const label = state.restart ? 'Refresh' : state.bodyError ? 'Retry' : 'Load more';
+      const label = state.restart ? 'Refresh' : state.bodyError ? 'Try again' : 'Load more';
       if (button.textContent !== label) button.textContent = label;
       // The server refused the cursor (the body changed): never append; read the first page again, keeping this body until it arrives.
       button.onclick = state.restart ? () => restartBody() : () => loadBody();
@@ -295,7 +295,7 @@ function srcMountList(host, scope, kinds, opts = {}) {
   const generation = ++srcMountGeneration;
   const alive = () => generation === srcMountGeneration && host.isConnected && (opts.live ? opts.live() : true);
   const sections = kinds.map(k => ({...k, items: [], cursor: null, loading: false, error: '', loaded: false, request: 0}));
-  host.innerHTML = sections.map(s => `<div class="sec" data-src-list="${esc(s.kind)}"><div class="sh">${esc(s.label)}</div><div class="cards" data-src-items></div><p class="src-note" data-src-status role="status"></p><button type="button" class="ghost" data-src-more hidden>Load more</button></div>`).join('');
+  host.innerHTML = sections.map(s => `<div class="sec" data-src-list="${esc(s.kind)}"><div class="sh">${esc(s.label)}</div><div class="cards" data-src-items></div><p class="src-note" data-src-status role="status"></p><button type="button" class="btn-line btn-sm" data-src-more hidden>Load more</button></div>`).join('');
   const paint = s => {
     const el = host.querySelector(`[data-src-list="${s.kind}"]`); if (!el) return;
     el.querySelector('[data-src-items]').innerHTML = s.items.map(item => `<div class="card u d" tabindex="0" role="link" data-src-open="${esc(item.id)}"><div class="ct"><span class="tt">${esc(item.title || 'Untitled source')}</span>${item.filing || /^context_(upload|dump)$/.test(item.kind) ? srcFilingChip(item.filing) : ''}</div><div class="cb">${esc(item.summary || '')}</div></div>`).join('');
@@ -304,7 +304,7 @@ function srcMountList(host, scope, kinds, opts = {}) {
     status.textContent = s.error ? s.error : s.loading ? 'Loading…' : s.loaded && !s.items.length ? 'None.' : '';
     status.classList.toggle('bad', !!s.error);
     const more = el.querySelector('[data-src-more]');
-    more.hidden = !(s.cursor || s.error); more.disabled = s.loading; more.textContent = s.error ? 'Retry' : 'Load more';
+    more.hidden = !(s.cursor || s.error); more.disabled = s.loading; more.textContent = s.error ? 'Try again' : 'Load more';
     more.onclick = () => load(s);
   };
   const load = async s => {
