@@ -102,8 +102,8 @@ class RoleAdoptionTest(unittest.TestCase):
             removed=("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"))
         self.shipped = list(role_carry.shipped_roles())
         # Versions count from the shipped Ordubashy role, so a later release of it does not change what is tested.
-        major, minor, _ = map(int, yaml.safe_load((self.export / ROLES / "ordubashy/role.yaml").read_text())["version"].split("."))
-        self.v = lambda ahead, patch: f"{major}.{minor + ahead}.{patch}"
+        major, minor, last = map(int, yaml.safe_load((self.export / ROLES / "ordubashy/role.yaml").read_text())["version"].split("."))
+        self.v = lambda ahead, patch: f"{major}.{minor + ahead}.{patch if ahead else last + patch}"
         patched = mock.patch.object(role_carry, "shipped_roles", lambda: tuple(self.shipped))
         patched.start()
         self.addCleanup(patched.stop)

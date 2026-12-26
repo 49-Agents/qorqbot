@@ -236,6 +236,8 @@ function sgReadingTable(list) {
   list.outerHTML = `<table class="sg-read-table"><tbody>${rows.join('')}</tbody></table>`;
 }
 function sgIsQuestionnaire(s) { return s.category === 'input_request' && s.input?.schema_version === 2; }
+// A card the owner put off: still waiting, out of the queue until this time.
+function sgSnoozed(s) { return Date.parse(s.attention?.snoozed_until || '') > Date.now(); }
 // A question for the owner (asking or requesting something), as opposed to a draft to review or something to read.
 function sgIsAsk(s) { return s.category === 'input_request' && ['question', 'request'].includes(s.input?.kind); }
 // Something the owner does in a browser tab: the tab's card, one optional note and two answers (Done, Could not do it), no radios.
@@ -1090,6 +1092,8 @@ function sgCreateView(options) {
     else if (open) { const card = chatViewTabButton(tab); host.replaceChildren(card.el); host._sgCard = card; }
     else { const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is no longer open.'; host.replaceChildren(note); }
   }
+  // A card already put off says when it returns instead.
+  const askTomorrowButton = (s, locked) => sgSnoozed(s) ? '' : `<button type="button" class="sg-reject" data-sg="ask-tomorrow"${locked}>Ask tomorrow</button>`;
   // The answer buttons (Done and Could not do it on a browser action's card; Approve and Reject): whether they are offered and
   // whether they can be pressed now.
   function browserAnswerState(s) {
@@ -1403,7 +1407,7 @@ function sgCreateView(options) {
     const attentionText = [options.focusLayout ? '' : priorityText.replace(/ · Set by .*/, ''), attention.reason || '',
       options.focusLayout ? '' : priorityText ? `Set by ${attention.priority_updated_by_name || 'not recorded'}` : '',
       attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}${sgInstant(attention.deadline) ? ` (${sgInstant(attention.deadline)})` : ''}` : '',
-      attention.snoozed_until && Date.parse(attention.snoozed_until) > Date.now() ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
+      sgSnoozed(s) ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
     html(detail.querySelector('.sg-attention-meta'), attentionText ? `<p class="sg-notice">${esc(attentionText)}</p>` : '');
     // A card shown from the chip's row while its detail is read: the header and the reason, and decision buttons that do nothing yet.
     if (sg.provisional.has(s.id) && !verified) {
@@ -1475,8 +1479,8 @@ function sgCreateView(options) {
     if (sgIsBrowserAction(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
       controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
     else if (sgIsApproveReject(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
-      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="talk-first"${locked}>Talk first</button><button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
-    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${sgIsAsk(s) ? `<button type="button" class="sg-reject" data-sg="talk-first"${disabled}>Talk first</button>` : ''}<button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
+      controls = answers.shown ? `<div class="sg-actions">${askTomorrowButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
+    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${sgIsAsk(s) ? askTomorrowButton(s, disabled) : ''}<button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
     if (busy?.unknown) controls += `<p class="sg-notice" role="status">The response was lost. Checking the saved decision...</p><button type="button" class="sg-command" data-sg="reconcile"${busy.checking ? " disabled" : ""}>Check decision</button>`;
@@ -1787,15 +1791,6 @@ function sgCreateView(options) {
   }
   function finishReceipt(receipt, s) {
     sg.busy.delete(receipt.key);
-    if (receipt.action === 'respond' && receipt.body.talk_first) {
-      if (s.state !== 'answered' || s.decision?.talk_first !== true || (sgIsQuestionnaire(s) && !sgQuestionDecisionValid(s))) {
-        if (sgIsQuestionnaire(s)) {
-          const draft = questionDraft(s); draft.conflict = 'This request was closed or answered elsewhere. Your unsubmitted answers are kept below.';
-        }
-        return;
-      }
-      if (sgIsQuestionnaire(s)) sg.questionDrafts.delete(receipt.draftKey);
-    }
     if (receipt.action === 'respond' && receipt.body.answers) {
       if (!sgQuestionFormValid(s) || !sgQuestionMatches(s, receipt.body.answers)) {
         sg.questionDrafts.set(receipt.draftKey, {answers:receipt.body.answers, errors:{},
@@ -1899,7 +1894,7 @@ function sgCreateView(options) {
         if (autoReconcile) await reconcile(receipt);
         else if (receipt.instant) decisionRefused(receipt, error);
       }
-    } finally { if (receipt.body.answers || receipt.body.talk_first) sgViews.forEach(peer => peer.render()); else render(); }
+    } finally { if (receipt.body.answers) sgViews.forEach(peer => peer.render()); else render(); }
   }
   async function quickDecide(id, action) {
     const listed = sg.items.get(id);
@@ -1934,9 +1929,6 @@ function sgCreateView(options) {
   function decide(action, answer) {
     const s = sg.items.get(sg.selected);
     if (!s) return;
-    const talkFirst = action === 'talk-first';
-    if (talkFirst && !sgIsAsk(s)) return;
-    if (talkFirst) action = 'respond';
     if (!["approve", "reject", "respond", "retry"].includes(action)) return;
     const allowed = action === "retry" ? expertRetryable(s) : (!!s && expected(s) && s.state === "pending");
     if (!active() || !allowed || !owner() || !completePreview(s) || sg.error || sg.detailErrors.has(s.id) || sg.verified.get(s.id) !== s.status_revision || s.superseded_by_id) return;
@@ -1946,8 +1938,7 @@ function sgCreateView(options) {
     const body = { proposal_revision: s.proposal_revision, payload_hash: s.payload_hash, expected_status_revision: s.status_revision, idempotency_key: newRequestId() };
     if (action === "respond") {
       // Acknowledging picks nothing; a comment, when written, goes as the notes.
-      if (talkFirst) body.talk_first = true;
-      else if (sgIsAcknowledge(s)) { if (draft(s).trim()) body.notes = draft(s); }
+      if (sgIsAcknowledge(s)) { if (draft(s).trim()) body.notes = draft(s); }
       else if (sgIsQuestionnaire(s)) {
         const comment = draft(s);
         const answersDraft = questionDraft(s);
@@ -1991,6 +1982,27 @@ function sgCreateView(options) {
     sgViews.forEach(peer => peer.render()); void submit(receipt);
     // The write is on its way; the chip or row goes now, and the queue opens the next Signoff.
     if (atOnce) options.onResolved?.(s);
+  }
+  // Ask tomorrow decides nothing: the card leaves the queue and comes back tomorrow at 9:00, still waiting, with what was typed kept.
+  async function askTomorrow() {
+    const s = sg.items.get(sg.selected);
+    if (!s || !sgIsAsk(s) || browserAnswerState(s).disabled || !active() || s.state !== 'pending' || sgSnoozed(s)) return;
+    const c = capture(), key = busyKey(c.slug, s), until = remSnoozeTime('tomorrow').toISOString();
+    ownedWrites.add(key); sg.busy.set(key, { key, loading: true }); sgViews.forEach(peer => peer.render());
+    let saved = false;
+    try {
+      coreData(await post(`/me/attention/signoffs/${encodeURIComponent(s.id)}/snooze`, { until }));
+      saved = true; sgDetails.delete(s.id);
+      const item = sg.items.get(s.id);
+      if (item) sg.items.set(s.id, { ...item, attention: { ...item.attention, snoozed_until: until } });
+    } catch (error) {
+      if (isAuth(error)) sessionLost();
+      toast(error.message || 'Could not put this off until tomorrow.');
+    } finally { sg.busy.delete(key); sgViews.forEach(peer => peer.render()); }
+    if (!saved) return;
+    storeLocalChange('signoffs', s.review_project_id ?? null);
+    if (typeof sgAttentionRefresh === 'function') void sgAttentionRefresh();
+    options.onResolved?.(s, { snoozedUntil: until });
   }
   // The second approve button: the owner's edit first, then the approval of the edited proposal. Once the edit is saved
   // the card is the edited proposal, so an approval that then fails leaves it waiting for a decision, never half done.
@@ -2171,6 +2183,7 @@ function sgCreateView(options) {
         else if (action === "reconcile") { const s = sg.items.get(sg.selected); const receipt = s && sg.busy.get(busyKey(sg.slug, s)); if (receipt) reconcile(receipt); }
         else if (["cancel-execution", "retry-execution", "check-execution"].includes(action)) executionCommand(action);
         else if (action === "amend-approve") void amendAndApprove();
+        else if (action === "ask-tomorrow") void askTomorrow();
         else if (["send-now", "cancel-send"].includes(action)) void heldCommand(action);
         else decide(action, command.dataset.answer);
         return;

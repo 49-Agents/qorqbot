@@ -231,9 +231,11 @@ currently deliverable items. The same owner/scope checks apply to every read.
 `POST /api/me/attention/deliveries/<id>/dismiss` takes `{}` and acknowledges only
 that delivery, idempotently. `POST /api/me/attention/signoffs/<id>/snooze` takes an
 absolute timezone-aware `until` in the next 30 days. Retrying the same future
-value is safe. Snooze defers delivery, not resolution or red indicators. The UI
-provides a four-hour snooze shortcut; an item is delivered again when its snooze
-ends. Normal hourly repetition is automatic and requires no snooze action.
+value is safe. Snooze defers delivery, not resolution or red indicators, and keeps
+the item out of the Signoff queue in Focus until its time. The UI provides a
+four-hour snooze shortcut on the pop-up, and an **Ask tomorrow** button on question
+cards that snoozes until 9:00 the next day on the viewer's clock; the card stays
+`pending` and no agent is told. An item is delivered again when its snooze ends. Normal hourly repetition is automatic and requires no snooze action.
 
 The dashboard polls attention every 15 seconds and on window focus. Bell toasts
 appear bottom-right across workspaces, never navigate automatically, and provide

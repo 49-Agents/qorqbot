@@ -18,7 +18,7 @@ const attentionQueue=(()=>{
   const rememberedFields=s=>({id:s.id,title:s.title,state:s.state,operation_name:s.operation_name,category:s.category,to_read:s.to_read,asks:s.asks,
     request_key:s.request_key,input:s.input?.kind?{kind:s.input.kind}:undefined,platform:s.platform?.submission?.tool?{submission:{tool:s.platform.submission.tool}}:undefined,
     proposal_revision:s.proposal_revision,payload_hash:s.payload_hash,status_revision:s.status_revision,review_project_id:s.review_project_id,created_at:s.created_at,
-    attention:s.attention?.blocking?{blocking:true}:undefined,proposer_display_name:s.proposer_display_name,initiated_by_display_name:s.initiated_by_display_name});
+    attention:{blocking:!!s.attention?.blocking,snoozed_until:s.attention?.snoozed_until},proposer_display_name:s.proposer_display_name,initiated_by_display_name:s.initiated_by_display_name});
   let rememberedText='';
   function readRemembered(){
     try{
@@ -55,10 +55,12 @@ const attentionQueue=(()=>{
   // A mounted queue may show only some Signoffs (the record-list tab shows those of its own records); the Focus row
   // mounts no filter. The filter is read at paint and at every list lookup, so a filter that throws hides, never breaks.
   const mountedFilter = host => signoffMounts.get(host)?.filter || null;
+  // A snoozed Signoff is off the strip and its lists until its time; the repaint each minute brings it back.
+  const snoozed = item => Date.parse(item.attention?.snoozed_until || '') > Date.now();
   const shownSignoffs = host => {
-    const filter = mountedFilter(host);
-    if (!filter) return signoffs;
-    return signoffs.filter(item => { try { return !!filter(item); } catch (_) { return false; } });
+    const filter = mountedFilter(host), awake = signoffs.filter(item => !snoozed(item));
+    if (!filter) return awake;
+    return awake.filter(item => { try { return !!filter(item); } catch (_) { return false; } });
   };
   const entries = (host) => {
     const shown = shownSignoffs(host);
@@ -96,13 +98,15 @@ const attentionQueue=(()=>{
     const pending = entries(host).filter(entry=>entryKey(entry)!==without && (entry.kind!=='signoff' || !groupKinds.includes(signoffKind(entry.item)))), candidates = [...order.slice(index+1),...order.slice(0,index)];
     return candidates.map(key=>pending.find(entry=>entryKey(entry)===key)).find(Boolean) || pending[0];
   }
-  async function finishEntry(session) {
+  async function finishEntry(session,snoozedUntil) {
     if (session.resolved) return;
     session.resolved = true;
     const before = entries(session.host), order = before.some(entry=>entryKey(entry)===session.key) ? before.map(entryKey) : session.order;
     const index = order.indexOf(session.key), kind = session.entry.kind === 'signoff' ? signoffKind(session.entry.item) : null;
-    resolved.add(occurrenceKey(session.entry));
-    if (session.entry.kind === 'signoff') {
+    // Put off, not decided: it stays in the list and shows again at its time.
+    if (snoozedUntil) signoffs = signoffs.map(item=>item.id===session.entry.id?{...item,attention:{...item.attention,snoozed_until:snoozedUntil}}:item);
+    else resolved.add(occurrenceKey(session.entry));
+    if (session.entry.kind === 'signoff' && !snoozedUntil) {
       const at = signoffs.findIndex(item=>item.id===session.entry.id);
       if (at >= 0) { left.set(session.entry.id,{item:signoffs[at],index:at}); if (left.size > 100) left.delete(left.keys().next().value); }
       notSaved.delete(session.entry.id);
@@ -318,7 +322,7 @@ const attentionQueue=(()=>{
     if (selected?.host === host && selected.key === entryKey(entry) && selected.handle?.isCurrent?.()) return;
     const previous = selected, session = {entry,host,key:entryKey(entry),order:entries(host).map(entryKey),handle:null};
     selected = session; paintSelection();
-    const hooks = {onClose:()=>clearSelection(session),onResolved:()=>void finishEntry(session),onSelectedItem:item=>{selectedSignoff(session,item);readAhead(session);}};
+    const hooks = {onClose:()=>clearSelection(session),onResolved:(_,put)=>void finishEntry(session,put?.snoozedUntil),onSelectedItem:item=>{selectedSignoff(session,item);readAhead(session);}};
     session.opening = (async()=>{
       const item = entry.item, mount = signoffMounts.get(host);
       if (entry.kind === 'reminder') return remindersOpenDetail(item,{onClose:hooks.onClose,onChange:(next,op)=>{

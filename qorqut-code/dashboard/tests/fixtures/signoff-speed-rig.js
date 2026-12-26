@@ -50,6 +50,11 @@
     if (pure === '/root/attention-queue') { if (method === 'POST') rig.viewed.push(...(body.viewed || [])); return ok({items: [], discarded: []}); }
     if (method === 'GET' && pure === '/me/attention') return ok({projects: [], urgent: []});
     if (method === 'GET' && pure === '/me/attention/deliveries') return ok({items: []});
+    if (method === 'POST' && (m = /^\/me\/attention\/signoffs\/([^/]+)\/snooze$/.exec(pure))) {
+      const s = rig.signoffs[decodeURIComponent(m[1])];
+      rig.signoffs[s.id] = {...s, attention: {...s.attention, snoozed_until: body.until}};
+      return ok({signoff_id: s.id, snoozed_until: body.until});
+    }
     if (method === 'GET' && pure === '/root/signoffs') return ok({items: rig.pending().map(clone), next_cursor: null, counts: {pending: rig.pending().length}});
     if (method === 'GET' && (m = /^\/root\/signoffs\/([^/]+)$/.exec(pure))) {
       const s = rig.signoffs[decodeURIComponent(m[1])];

@@ -297,3 +297,28 @@ browserTest('a draft review closes at once and comes back with its text when the
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
+
+browserTest('Ask tomorrow takes the question off the strip undecided, opens the next one, and it returns at its time',async()=>{
+  const {page,errors,close}=await open(rig=>{rig.add(rig.make.questionnaire('q1'));rig.add(rig.make.questionnaire('q2'));});
+  const later='.sg-detail-footer [data-sg="ask-tomorrow"]:not([disabled])',title=()=>page.locator('.agfocus-surface-title').textContent();
+  try {
+    await page.evaluate(()=>{window.snoozeFor=4000;});
+    await page.waitForSelector(questions);
+    await page.click(questions);
+    await page.click('[data-queue-id="q2"]');
+    await page.waitForSelector(later);
+    await page.click(later);
+    await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Question q1');
+    assert.match(await page.locator(questions).getAttribute('aria-label'),/1/);
+    // A fresh list read still has it, waiting, and it stays off the strip.
+    await page.evaluate(()=>attentionQueue.refreshSignoffs(false,['signoffs']));
+    assert.equal(await page.evaluate(()=>rig.signoffs.q2.state),'pending');
+    assert.match(await page.locator(questions).getAttribute('aria-label'),/1/);
+    assert.equal((await posts(page,/q2\/respond$/)).length,0);
+    await sleep(4200);
+    await page.evaluate(()=>attentionQueue.refreshSignoffs(false,['signoffs']));
+    assert.match(await page.locator(questions).getAttribute('aria-label'),/2/);
+    assert.equal(await title(),'Question q1');
+    assert.deepEqual(errors,[]);
+  } finally { await close(); }
+});
