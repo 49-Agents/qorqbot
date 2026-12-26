@@ -50,6 +50,8 @@ async function fixture(browser, {paired = false, kept = null, mount = true} = {}
     window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     window.$ = (selector, host = document) => host.querySelector(selector);
     window.coreData = value => value;
+    // This server has no read of a whole Task page, so the reader asks for each part itself.
+    window.dataChanges = 0; window.dataChangedSince = () => false; window.cloneJson = value => structuredClone(value); window.api = async () => { throw new Error('404'); };
     window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {tasks: '<svg data-icon="tasks"></svg>', signoffs: '', timeline: '<svg data-icon="timeline"></svg>'};
     window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
     window.taskTypeIcon = type => ['story', 'customer', 'email'].includes(type) ? `<span class="task-type-icon task-type-icon-${type}"></span>` : '';

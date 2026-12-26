@@ -215,6 +215,8 @@ if (typeof testingModeSubscribe === 'function') testingModeSubscribe(() => {
 // The Calendar view and its Focus launcher follow whether a calendar is connected. global-calendar.js loads after this file,
 // so the first registered agent pane starts the watch and the one start-up check.
 let agpadCalendarWatched = false;
+// What only decides which further tabs and launchers there are waits for the first content of the page.
+const agpadLater = run => { if (typeof pageStart === "undefined") run(); else pageStart.later(run); };
 function agpadCalendarWatch() {
   if (agpadCalendarWatched || typeof calendarConnection !== "object") return;
   agpadCalendarWatched = true;
@@ -226,7 +228,7 @@ function agpadCalendarWatch() {
     else agpadWorkspaceViewsSync(p);
     p.focusSurfaces?.paint?.();
   });
-  void calendarConnection.check();
+  agpadLater(() => void calendarConnection.check());
 }
 
 function agpadWorkspaceMount(p, view) {
@@ -483,8 +485,8 @@ function agpadMount(name, el, options = {}) {
   if (initialView === "browser") p.browserRequested = true;
   p.views = agentPaneViews(workspaceScope, p.workspaceRole, workspaceBase, agpadBrowserTab(p), p.agentId);
   if (p.agentId) agpadCalendarWatch();
-  if (p.workspaceRole) workspaceTypesLoad();
-  if (typeof agbrowserDiscover === "function") agbrowserDiscover(p);
+  if (p.workspaceRole) agpadLater(() => void workspaceTypesLoad());
+  if (typeof agbrowserDiscover === "function") agpadLater(() => { if (_agpad === p) agbrowserDiscover(p); });
   p.dividerDispose = agentPaneDividerMount(el.closest?.(".agsplit"));
   agpadVisibility(p);
   if (!name) { el.innerHTML = ""; return; }

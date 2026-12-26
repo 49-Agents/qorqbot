@@ -338,6 +338,11 @@ class TaskOperations:
         signoffs = getattr(self.application, "signoffs", None)
         return signoffs.sources.project_tasks(ctx, tasks, uow) if signoffs else tasks
 
+    def waiting(self):
+        """SQL for the ids of every Task whose status a pending Signoff may change; None when none can."""
+        signoffs = getattr(self.application, "signoffs", None)
+        return signoffs.sources.waiting_ids("task") if signoffs else None
+
     def read(self, operation, ctx, arguments, uow):
         ctx = task_context(ctx, arguments, uow)
         if operation == ASSOCIATED:
@@ -414,7 +419,11 @@ class TaskOperations:
         if len(states) == len(STATES):
             selected, cursor = newest_page(uow, "tasks", project_id, arguments, "tasks_list", **condition)
         else:
-            # The status depends on the pending Signoffs, so SQL cannot filter it.
+            # The status depends on the pending Signoffs, so SQL only leaves out what no Signoff could bring into these states.
+            waiting = self.waiting()
+            possible = f"(status IN {marks(states)} OR status='needs_input'" + (f" OR id IN ({waiting})" if waiting else "") + ")"
+            condition = {"where": " AND ".join(filter(None, (condition["where"], possible))),
+                         "parameters": [*condition["parameters"], *states]}
             tasks = self.project_input(ctx, rows(uow, "tasks", project_id, **condition), uow)
             selected, cursor = page([task for task in tasks if task["status"] in states], arguments, project_id, "tasks_list")
         result = {"tasks": self.details(ctx, selected, uow, now), "next_cursor": cursor}

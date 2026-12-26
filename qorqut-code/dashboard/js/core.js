@@ -226,31 +226,66 @@ function etagCacheTouch(key, entry) {
   if (etagCache.size > ETAG_CACHE_MAX) etagCache.delete(etagCache.keys().next().value);
 }
 function clearEtagCache() { etagCache.clear(); apiReadFlights.clear(); apiReadGeneration++; }
+// The changes this page knows of: every change event (js/events.js) and every write of its own, as it leaves and as it returns.
+// A read made ahead of its use is void after a change of a kind it shows (`dataChangedSince` the count at which it began), and a
+// read that began before a change is not shared with one that begins after it.
+// `kinds`, `project` (an id) and `scopes` (kind -> where it changed: ids of projects, 'global') are those of the change event; without
+// kinds, or with '*', anything may have changed.
+let dataChanges = 0;
+const dataChangedAt = new Map();   // kind, and kind + project -> the count at its last change
+function dataChanged(kinds = null, project = null, scopes = null) {
+  const all = !kinds?.length || kinds.includes('*');
+  dataChanges++;
+  for (const kind of all ? ['*'] : kinds) {
+    dataChangedAt.set(kind, dataChanges);
+    for (const where of scopes?.[kind] || [project]) dataChangedAt.set(`${kind} ${where === 'global' ? '' : where ?? ''}`, dataChanges);
+  }
+  apiReadFlights.clear();
+  if (typeof pageStart !== 'undefined') pageStart.drop(all ? null : kinds);
+}
+// Whether one of `kinds` changed after the count `began`, in `project` or without a project (null: only without; undefined: in any).
+function dataChangedSince(began, kinds, project) {
+  const after = key => (dataChangedAt.get(key) || 0) > began;
+  return after('*') || kinds.some(kind => project === undefined ? after(kind) : after(`${kind} `) || after(`${kind} ${project ?? ''}`));
+}
+// Operations are asked by POST; these only read.
+const API_READS = /\/operations\/\w+_(list|get|search|types|view|history|overview)$/;
+// The kinds that a write of this page changes, where its name says so. A chat's read mark moves only what the replies show. Any
+// other write may change anything, but the size of a terminal is no data.
+const API_WRITES = [[/\/operations\/tasks_\w+$/, ['tasks', 'signoffs', 'timeline']], [/\/operations\/timeline_\w+$/, ['timeline']],
+  [/\/operations\/schedules_\w+$/, ['jobs_routines', 'schedules']], [/\/agents\/[^/]+\/chat\/read$/, ['attention']]];
 // Cached bodies are served again on later hits; clone so repeat callers never share
 // mutable state with each other or with the object sitting in the cache.
 const cloneJson = x => (typeof structuredClone === "function" ? structuredClone(x) : JSON.parse(JSON.stringify(x)));
-const api = async (p, opt = {}) => {
+// A read may find its answer among the parts of the page's start (js/start.js), by its path or by the name of the `part`.
+const api = async (p, opt = {}, part = null) => {
   const url = "/api" + p;
   const method = (opt.method || "GET").toUpperCase();
   const cached = method === "GET" ? etagCache.get(url) : null;
   const generation = apiReadGeneration;
+  const writes = method !== "GET" && !API_READS.test(url) && !/\/resize$/.test(url), changes = writes ? API_WRITES.find(([name]) => name.test(url))?.[1] : null;
+  if (writes) dataChanged(changes);
   const requestOptions = cached ? { ...opt, headers: { ...(opt.headers || {}), "If-None-Match": cached.etag } } : opt;
+  const ask = async () => {
+    if (method !== 'GET' || Object.keys(opt).length) return fetch(url, requestOptions);
+    let flight = apiReadFlights.get(url);
+    if (!flight) {
+      flight = fetch(url, requestOptions);
+      apiReadFlights.set(url, flight);
+      const clear = () => { if (apiReadFlights.get(url) === flight) apiReadFlights.delete(url); };
+      flight.then(clear, clear);
+    }
+    return (await flight).clone();
+  };
+  const plain = method === 'GET' && Object.keys(opt).every(name => name === 'signal' || name === 'cache');
   let r;
   try {
-    if (method === 'GET' && !Object.keys(opt).length) {
-      let flight = apiReadFlights.get(url);
-      if (!flight) {
-        flight = fetch(url, requestOptions);
-        apiReadFlights.set(url, flight);
-        const clear = () => { if (apiReadFlights.get(url) === flight) apiReadFlights.delete(url); };
-        flight.then(clear, clear);
-      }
-      r = (await flight).clone();
-    } else r = await fetch(url, requestOptions);
+    r = await ((part || plain) && typeof pageStart !== 'undefined' ? pageStart.read(part || p, ask) : ask());
+    if (plain) opt.signal?.throwIfAborted();   // it may have waited for a part, which knows no signal
   } catch (error) {
     if (error?.name !== 'TypeError') throw error;   // A caller's own abort or timeout keeps its meaning.
     throw failureError('network_unavailable');
-  }
+  } finally { if (writes) dataChanged(changes); }
   let body;
   if (cached && r.status === 304) {
     if (generation === apiReadGeneration) etagCacheTouch(url, cached);
@@ -275,7 +310,7 @@ const api = async (p, opt = {}) => {
   return body;
 };
 // Whatever `options` holds goes to fetch as it is (a decision asks for keepalive, so closing the tab right after a click still delivers it).
-const post = (p, body, options = {}) => api(p, {...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const post = (p, body, options = {}, part = null) => api(p, {...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, part);
 // ---- failure wording: what happened and what to do next, in the owner's language
 const FAILURE_RESTART = "If it keeps happening, restart Qorqbot.";
 const FAILURE_EXPLANATIONS = {

@@ -603,6 +603,24 @@ class Application:
         self.authority.guard(context, descriptor, uow, arguments=arguments)
         return _Call(context, descriptor, arguments, options, namespace)
 
+    def open_read(self, context, operation_name, arguments, uow):
+        """The checks ``invoke`` makes for a read, in a unit the caller has open: the call as it may run there."""
+        descriptor = self.registry.get(operation_name)
+        if descriptor.effect_kind != "read" or descriptor.read_outside is not None or descriptor.transport_only:
+            raise ValueError(f"{operation_name} cannot run in the unit of its caller")
+        return self._open(context, operation_name, descriptor, arguments, InvocationOptions(), uow)
+
+    def read_within(self, context, operation_name, arguments, uow):
+        """What ``invoke`` answers for a read, from a unit the caller has open: several reads then share one snapshot."""
+        try:
+            call = self.open_read(context, operation_name, arguments, uow)
+            descriptor = call.descriptor
+            result = descriptor.validate_output(self.result(
+                call.context, descriptor.read(call.context, call.arguments, call.options, uow)))
+            return descriptor.project_result(result) if descriptor.project_result else result
+        except DomainError as exc:
+            return self.result(context, OperationResult.failure(exc))
+
     def _replayed(self, call, uow):
         saved = IdempotencyReceipts(uow).lookup(*call.key, call.input_hash)
         if saved is None:

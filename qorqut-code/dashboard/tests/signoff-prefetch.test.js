@@ -312,37 +312,24 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
       .map(r=>[r.method,r.path,r.status,r.body?.expected_status_revision]),from);
     assert.deepEqual(actions,[['POST','/root/signoffs/r3/respond',200,1],['GET','/root/signoffs/r2',undefined,undefined]]);
 
-    // The list and card have separate debounced listeners. Wait for the list response and for the
-    // card to look up the very same in-flight GET before letting either reader have its answer.
-    const eventFrom=await page.evaluate(()=>{
-      const url='/api/root/signoffs/r2', get=apiReadFlights.get.bind(apiReadFlights);
-      const held=get(url);
-      apiReadFlights.get=key=>{
-        const flight=get(key);
-        if(key===url && held && flight===held){rig.joined=true;delete apiReadFlights.get;}
-        return flight;
-      };
-      const start=rig.log.length;
-      storeNotify('signoffs',null);
-      return start;
-    });
-    await page.waitForFunction(start=>rig.joined && rig.log.slice(start).some(r=>
-      r.method==='GET' && r.path.startsWith('/root/signoffs?') && [200,304].includes(r.status)),eventFrom);
-    assert.deepEqual((await gets(page,/^\/root\/signoffs\/r2$/,from)).map(r=>r.status),[undefined]);
+    // The list and card have separate debounced listeners. The first read began before the decision was saved, so the card asks
+    // once more after it. Wait for the list response and for that second read before either gets its answer.
+    const eventFrom=await page.evaluate(()=>{const start=rig.log.length;storeNotify('signoffs',null);return start;});
+    await page.waitForFunction(start=>{const later=rig.log.slice(start).filter(r=>r.method==='GET');
+      return later.some(r=>r.path==='/root/signoffs/r2') && later.some(r=>r.path.startsWith('/root/signoffs?') && [200,304].includes(r.status));},eventFrom);
+    assert.deepEqual((await gets(page,/^\/root\/signoffs\/r2$/,from)).map(r=>r.status),[undefined,undefined]);
     assert.equal(await page.evaluate(()=>sgDetails.has('r3')),false);
     assert.deepEqual(await page.evaluate(()=>sgDetails.get('r2')),copy);
     assert.equal(await page.locator('.sg-row[data-id="r2"] '+respond).isVisible(),true);
     await page.evaluate(()=>gate.release());
-    await page.waitForFunction(from=>rig.log.slice(from).some(r=>r.method==='GET' && r.path==='/root/signoffs/r2' && r.status===304),from);
+    await page.waitForFunction(from=>rig.log.slice(from).filter(r=>r.method==='GET' && r.path==='/root/signoffs/r2' && r.status===304).length===2,from);
     const after=await gets(page,/^\/root\/signoffs\/r2$/,from);
-    assert.equal(after.length,1);
-    assert.equal(after[0].status,304);
+    assert.deepEqual(after.map(r=>r.status),[304,304]);
     assert.deepEqual(await page.evaluate(()=>sgDetails.get('r2')),copy);
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Report r2');
     assert.equal(await page.locator('.sg-row[data-id="r2"] '+respond).isVisible(),true);
     assert.equal(await page.locator('.sg-changed').count(),0);
-    t.diagnostic(JSON.stringify({actions,joined:await page.evaluate(()=>rig.joined),
-      list:(await gets(page,/^\/root\/signoffs\?/,eventFrom)).map(r=>r.status),checks:after.map(r=>r.status)}));
+    t.diagnostic(JSON.stringify({actions,list:(await gets(page,/^\/root\/signoffs\?/,eventFrom)).map(r=>r.status),checks:after.map(r=>r.status)}));
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
