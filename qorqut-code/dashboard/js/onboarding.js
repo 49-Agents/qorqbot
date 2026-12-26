@@ -12,7 +12,7 @@ const onboarding = (() => {
       // terminals-end
     },
     {id: 'focus', view: 'focus', title: 'focus',
-      body: 'The right side is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
+      body: 'This is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
       hint: 'Only you see these notes; agents never read them.',
       target: pane},
     {id: 'chat', title: 'say hello', hello: true,
@@ -33,6 +33,7 @@ const onboarding = (() => {
   const terminalsOn = () => typeof agentMode !== 'undefined' && agentMode.terminals();
   // terminals-end
   const HELLO = 'hi, help me get set up';
+  const DRAFT = 'qorqbot:onboarding-draft';
   const FOCUSABLE = 'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]';
   const HINT_CHIPS = '.focus-signoff-chip:is([data-signoff-key],[data-signoff-group])';
   let root = null, card = null, target = null, index = 0, generation = 0, busy = false;
@@ -49,6 +50,7 @@ const onboarding = (() => {
   const findAgent = role => globalAgentProfiles.find(a => globalRosterAgent(a) && (a.role?.id || a.role_id) === role);
   const appDialog = () => [...document.querySelectorAll('.overlay,.cmenu')].some(visible);
   const isCurrent = token => root && token === generation;
+  const read = path => api(path, {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null);
 
   function waitFor(resolve, timeout = 6000) {
     const existing = resolve();
@@ -57,7 +59,7 @@ const onboarding = (() => {
       const stop = () => { clearTimeout(timer); watch.disconnect(); };
       const watch = new MutationObserver(() => { const value = resolve(); if (value) { stop(); done(value); } });
       const timer = setTimeout(() => { stop(); reject(new Error('This part of the workspace isn’t available yet.')); }, timeout);
-      watch.observe(document.body, {childList: true, subtree: true});
+      watch.observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['disabled']});
     });
   }
   // Writes are serialized so an older one never lands last.
@@ -79,9 +81,14 @@ const onboarding = (() => {
       if (targetDescription === null) target.removeAttribute('aria-describedby');
       else target.setAttribute('aria-describedby', targetDescription);
     }
+    const previous = target;
     target = next;
     targetDescription = target?.getAttribute('aria-describedby') ?? null;
     target?.setAttribute('aria-describedby', [targetDescription, 'onboarding-description'].filter(Boolean).join(' '));
+    // The message box stays open while it is highlighted (js/chat-view.js `tuck`).
+    previous?.removeAttribute('data-tour-target');
+    target?.setAttribute('data-tour-target', '');
+    for (const el of [previous, target]) el?.dispatchEvent(new Event('tourtarget'));
     resize?.disconnect();
     if (target) resize?.observe(target);
     if (card) resize?.observe(card);
@@ -151,19 +158,29 @@ const onboarding = (() => {
       .catch(() => {});
     if (unanswered) say('Connect Claude Code or Codex under Settings > Agents, then say hello to Ordubashy in Chat.');
   }
-  // Sends the hello only if the box still holds it (or nothing); otherwise just focuses the composer.
   async function sendHello(send) {
     // terminals-begin
     if (send && terminalsOn()) send = onboardingPlan.helloLive(await readChat(findAgent('ordubashy')?.agent_id));
     // terminals-end
+    await compose(HELLO, send);
+  }
+  // Sends `text` only if the box still holds it (or nothing); otherwise just focuses the composer and answers false.
+  // Once the text is in the box it stays there, whether or not it could be sent.
+  async function compose(text, send) {
     const input = await waitFor(() => document.querySelector('#global-agent-chat .gchat-composer textarea:not(:disabled)'), 10000);
-    if (!send || ![HELLO, ''].includes(input.value.trim())) return input.focus({preventScroll: true});
-    input.value = HELLO; input.dispatchEvent(new Event('input', {bubbles: true}));
-    const button = await waitFor(() => { const b = input.form?.querySelector('.gchat-send'); return b && !b.disabled && b; }, 4000);
-    if (input.value === HELLO) input.form.requestSubmit(button);
+    if (!send || ![text, ''].includes(input.value.trim())) { input.focus({preventScroll: true}); return false; }
+    input.value = text; input.dispatchEvent(new Event('input', {bubbles: true}));
+    try {
+      const button = await waitFor(() => { const b = input.form?.querySelector('.gchat-send'); return b && !b.disabled && b; }, 4000);
+      if (input.value === text) input.form.requestSubmit(button);
+      // With a mouse the box tucks itself away; the cursor in it shows a new owner where to write next.
+      if (matchMedia('(hover: hover) and (pointer: fine)').matches) input.focus({preventScroll: true});
+    } catch (_) {}
+    return true;
   }
   // Esc: a welcome or replay just closes; a first walkthrough keeps its place for next time.
   function pause() {
+    if (root.classList.contains('is-form')) { dispose(); say('Questions paused. They come back next time.'); return; }
     if (welcome || replay) return dispose();
     persist('in_progress').catch(() => {});
     dispose();
@@ -178,7 +195,7 @@ const onboarding = (() => {
     focusQuietly(card.querySelector('[data-tour-next], [data-tour-start], button'));
   }
   function keydown(event) {
-    if (!root || appDialog()) return;
+    if (!root || appDialog() || event.isComposing) return;
     // The highlighted pane stays live: what the owner opened in it closes on Esc first.
     if (event.key === 'Escape' && !welcome) {
       const close = find('#agpad [data-surface-close]');
@@ -246,12 +263,11 @@ const onboarding = (() => {
     const intro = resume ? `<p>You stopped at <b>${steps[resume].title}</b>, ${resume + 1} of ${steps.length}.</p>`
       : menu ? `<p>${steps.length} short cards: meet Ordubashy, see Focus, say hello.</p>`
       : `<p>Qorqbot runs AI agents for you on this computer. ${steps.length} short cards introduce Ordubashy, show you around and end with your first conversation. You can skip them, or take them again anytime.</p>`;
-    const promise = `<p class="onboarding-private"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12.2l2.2 2.2 4.3-4.6"/></svg><span><b>Private by design.</b> Your work stays on this computer. Qorqbot only knows your email and that it is in use.</span></p>`;
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close walkthrough">×</button>
       <div class="onboarding-mark" aria-hidden="true">${mascot ? agentGlyph(mascot, 48) : ""}</div>
       <h2 id="onboarding-title">${menu ? 'walkthrough' : 'welcome to qorqbot'}</h2>
       <p class="onboarding-notice" data-tour-notice role="status"></p>
-      ${intro}${menu ? '' : promise}
+      ${intro}${menu ? '' : onboardingPlan.privateNote}
       <div class="onboarding-welcome-actions"><button type="button" data-tour-skip>${menu ? 'close' : 'skip'}</button>${resume ? '<button type="button" class="btn-line" data-tour-restart>start over</button>' : ''}<button type="button" class="btn-main" data-tour-start>${resume ? 'continue' : menu ? 'start' : 'next'}</button></div>`;
     const close = () => menu ? dispose() : exit();
     card.querySelector('.onboarding-close').onclick = close;
@@ -259,6 +275,75 @@ const onboarding = (() => {
     part('start').onclick = () => showStep(resume);
     part('restart')?.addEventListener('click', () => showStep(0));
     position(); focusQuietly(part('start'));
+  }
+  // ---- the first run: a few questions whose answers are the owner's first message to Ordubashy
+  const draft = () => { try { return JSON.parse(sessionStorage.getItem(DRAFT)) || {}; } catch (_) { return {}; } };
+  const keepDraft = answers => {
+    try { answers ? sessionStorage.setItem(DRAFT, JSON.stringify(answers)) : sessionStorage.removeItem(DRAFT); } catch (_) {}
+  };
+  function questions() {
+    create(); setWelcome(true); describeTarget(null);
+    root.classList.add('is-form');
+    card.setAttribute('aria-describedby', 'onboarding-description');
+    card.tabIndex = -1;
+    persist('in_progress', 'chat').catch(() => {});
+    const choices = onboardingPlan.TOOLS.map(([id, label, small]) =>
+      `<label class="onboarding-tool"><input type="checkbox" name="tools" value="${id}"><b>${label}</b>${small ? `<small>${small}</small>` : ''}</label>`).join('');
+    card.innerHTML = `<h2 id="onboarding-title">a few quick questions</h2>
+      <p id="onboarding-description">Everything is optional. Ordubashy, your lead agent, takes it from here.</p>
+      <p class="onboarding-notice" data-tour-notice role="status"></p>
+      <form class="onboarding-form" autocomplete="off">
+        <label for="onboarding-name">What should I call you?</label>
+        <input type="text" id="onboarding-name" name="name" maxlength="200">
+        <label for="onboarding-work">What do you do?</label>
+        <p class="onboarding-help" id="onboarding-work-help">Your work or company and your role, in a sentence. Or drop your LinkedIn link, or anything else that gives quick context.</p>
+        <input type="text" id="onboarding-work" name="work" maxlength="1000" aria-describedby="onboarding-work-help">
+        <label for="onboarding-todo">What’s your todo list right now?</label>
+        <p class="onboarding-help" id="onboarding-todo-help">You can paste it in.</p>
+        <textarea id="onboarding-todo" name="todo" rows="4" maxlength="14000" aria-describedby="onboarding-todo-help"></textarea>
+        <fieldset aria-describedby="onboarding-tools-help"><legend>Which tools should I connect?</legend>
+          <p class="onboarding-help" id="onboarding-tools-help">Email and calendar are a good start.</p><div class="onboarding-tools">${choices}</div>
+          <input type="text" name="other" maxlength="500" placeholder="Something else…" aria-label="Something else"></fieldset>
+        <div class="onboarding-welcome-actions"><button type="button" data-tour-skip>skip</button><button type="button" class="btn-main" data-tour-start>start</button></div>
+      </form>`;
+    const form = card.querySelector('form'), kept = draft();
+    for (const name of ['name', 'work', 'todo', 'other']) form.elements[name].value = kept[name] || '';
+    for (const box of form.querySelectorAll('[name=tools]')) box.checked = !!kept.tools?.includes(box.value);
+    const answers = () => ({...Object.fromEntries(['name', 'work', 'todo', 'other'].map(name => [name, form.elements[name].value])),
+      tools: [...form.querySelectorAll('[name=tools]:checked')].map(box => box.value)});
+    form.oninput = () => keepDraft(answers());
+    form.onsubmit = event => event.preventDefault();
+    part('skip').onclick = () => { keepDraft(null); exit(); };
+    part('start').onclick = () => { keepDraft(answers()); send(onboardingPlan.firstMessage(answers())); };
+    position();
+    focusQuietly(matchMedia('(pointer: fine)').matches ? form.elements.name : card);
+  }
+  async function send(message) {
+    persist('completed', 'chat').catch(() => {});
+    dispose();
+    try {
+      const assistant = findAgent('ordubashy');
+      if (!(state.scope === 'global' && state.globalTab === 'agents')) await selectGlobal('agents');
+      await waitFor(() => find('.global-agents')?.openAgent);
+      if (!await globalAgentsNavigate(assistant.agent_id, {chat: true}) || !await compose(message, true)) throw new Error('not sent');
+      keepDraft(null);
+    } catch (_) {
+      persist('in_progress', 'chat').catch(() => {});
+      say('Your answers couldn’t be sent. Reload Qorqbot to try again.', {error: true});
+    }
+  }
+  // An owner who already wrote to Ordubashy is not asked; without a ready client the questions wait for one.
+  async function firstRun() {
+    await waitFor(() => findAgent('ordubashy'));
+    const [chat, clients] = await Promise.all([read(`${globalChatBase(findAgent('ordubashy').agent_id)}?limit=20`), read('/root/agent-clients')]);
+    if (root || _modal || !chat) return;
+    if (onboardingPlan.hasWritten(chat)) { keepDraft(null); await persist('completed', 'chat'); return; }
+    if (onboardingPlan.helloReadiness(clients).state === 'ready') return questions();
+    say('Connect Claude Code or Codex under Settings > Agents to start Ordubashy.');
+    watchClients(async () => {
+      saved = await read('/root/onboarding') || saved;
+      if (['new', 'in_progress'].includes(saved.status)) await firstRun();
+    }, true);
   }
   // terminals-begin
   const readChat = id => id ? api(`${globalChatBase(id)}?limit=20`, {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null) : Promise.resolve(null);
@@ -268,7 +353,7 @@ const onboarding = (() => {
     if (!isCurrent(token)) return;
     const description = card.querySelector('#onboarding-description');
     if (!onboardingPlan.helloLive(chat)) { description.textContent = step.offline; return; }
-    const written = (chat.entries || []).some(entry => entry.speaker === 'user') || (chat.inputs || []).some(item => item.origin === 'owner');
+    const written = onboardingPlan.hasWritten(chat);
     const input = step.target()?.querySelector('textarea');
     if (!replay && !written && input && !input.disabled && [HELLO, ''].includes(input.value.trim())) {
       greet = assistant.agent_id;
@@ -295,7 +380,6 @@ const onboarding = (() => {
       // terminals-begin
       if (terminalsOn()) { await terminalHello(step, assistant, token); return; }
       // terminals-end
-      const read = path => api(path, {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null);
       const [chat, clients, options] = await Promise.all([read(`${globalChatBase(assistant.agent_id)}?limit=20`), read('/root/agent-clients'),
         read(`${globalChatBase(assistant.agent_id)}/options`)]);
       if (!isCurrent(token)) return;
@@ -309,8 +393,7 @@ const onboarding = (() => {
         if (open) open.hidden = false;
         return;
       }
-      const written = !chat || (chat.entries || []).some(entry => entry.speaker === 'user')
-        || (chat.inputs || []).some(item => item.origin === 'owner');
+      const written = !chat || onboardingPlan.hasWritten(chat);
       const input = step.target()?.querySelector('textarea');
       if (!replay && !written && input && !input.disabled && [HELLO, ''].includes(input.value.trim())) {
         greet = assistant.agent_id;
@@ -331,17 +414,25 @@ const onboarding = (() => {
       if (typeof settingsShowSection === 'function') settingsShowSection('agents');
     } catch (_) {}
     say('Connect Claude Code or Codex here. The walkthrough comes back when one is ready.', {at: document.querySelector('.settingspane')});
+    watchClients(() => { index = last; create(); return showStep(last); });
+  }
+  // Calls `back` once a client is ready, reading only while Settings is open (and once on leaving it). Without
+  // `mustBeReady`, leaving Settings is enough.
+  function watchClients(back, mustBeReady = false) {
+    let inSettings = false;
     stopWatching();
     comeBack = setInterval(async () => {
       if (root) return stopWatching();
       if (document.hidden || _modal) return;
-      if (state.scope === 'global' && state.globalTab === 'settings') {
-        const clients = await api('/root/agent-clients', {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null);
+      const settings = state.scope === 'global' && state.globalTab === 'settings', left = inSettings && !settings;
+      inSettings = settings;
+      if (mustBeReady && !settings && !left) return;
+      if (settings || mustBeReady) {
+        const clients = await read('/root/agent-clients');
         if (!clients || onboardingPlan.helloReadiness(clients).state !== 'ready') return;
       }
       stopWatching();
-      if (root) return;
-      index = last; create(); await showStep(last);
+      if (!root) await Promise.resolve(back()).catch(() => {});
     }, 2500);
   }
   async function showStep(next) {
@@ -412,9 +503,15 @@ const onboarding = (() => {
         saved = coreData(await api('/root/onboarding'));
         hint = saved.signoff_hint || null;
         if (!['new', 'in_progress'].includes(saved.status) || root) return signoffHint();
+        // terminals-begin
+        if (typeof agentMode !== 'undefined' && !agentMode.view()) await agentMode.load();
+        // terminals-end
         await waitFor(() => find('.global-agents,.settingspane'));
         if (root || _modal) return;
-        invitation(onboardingPlan.resumeIndex(steps, saved));
+        // terminals-begin
+        if (terminalsOn()) return invitation(onboardingPlan.resumeIndex(steps, saved));
+        // terminals-end
+        await firstRun();
       } catch (_) {}   // a walkthrough never blocks loading the app
     },
     async start() {

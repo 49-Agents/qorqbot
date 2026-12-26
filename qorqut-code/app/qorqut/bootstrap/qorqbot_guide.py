@@ -182,10 +182,13 @@ approval, then makes the Google app in the owner's Google account and connects i
 
 ## The walkthrough
 
-Three short cards: Ordubashy, Focus, and saying hello. It ends in Chat:
-the owner types "hi, help me get set up" and Ordubashy starts the get-set-up workflow, asking a few questions,
-connecting the tools the owner wants and offering voice input. Reopen it with **Settings > About & privacy**, then **Take
-the walkthrough again**, or in the Mac app with **Help > Show Walkthrough**.
+At first run the owner signs in with an emailed code, presses **Connect** for Claude Code or Codex, then answers a few
+optional questions and presses **start**. The answers become their first Chat message to Ordubashy, who starts the
+get-set-up workflow, connects the chosen tools and offers voice input. An owner who skipped the questions can type "hi,
+help me get set up" in his Chat at any time.
+
+The walkthrough is three short cards (Ordubashy, Focus, saying hello). It does not start by itself; open it with
+**Settings > About & privacy**, then **Take the walkthrough again**, or in the Mac app with **Help > Show Walkthrough**.
 
 ## The Mac app and the qorqbot command
 

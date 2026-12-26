@@ -1,7 +1,7 @@
 # About you
 
-Learn the basics about the owner, and which tools they want connected, from one
-short set-up form. This should take the owner about a minute. It is a first
+Learn the basics about the owner, and which tools they want connected, from
+their first message or one short set-up form. This should take the owner about a minute. It is a first
 conversation, not a full profile: more will be captured later from ordinary
 work.
 
@@ -13,6 +13,16 @@ holds.
 If `personal_get` returns no `ref`, do not create a profile.
 Ask only the tools question below, tell the owner the personal store is
 unavailable on this installation, and complete the step with that as the reason.
+
+## Answers in the first message
+
+The app may have asked the questions already. The owner's first message then
+holds the answers as `Name:`, `What I do:`, `Tools to connect:` and `My todo
+list:` (an empty one is left out), or says they skipped the questions. In either
+case do not create the form or ask these questions again. Save what the message
+holds as under Saving; `tools` comes from its `Tools to connect` line, `todo` is
+everything under `My todo list:`, and `signoff` is null. A bare "hi, help me get
+set up" holds no answers: use the form.
 
 ## The set-up form
 
@@ -30,14 +40,14 @@ question the personal context node already answers. Every question has
 3. `todo`, no choices: "What's your todo list right now?", explained as "You can
    paste it in."
 4. `tools`, multiple choice: "Which tools should I connect?", explained as
-   "Email and calendar are a good start. Gmail and Google Calendar are set up
-   by me in a later step." Choices `email` (Email: Gmail, Outlook or similar),
-   `calendar` (Calendar: Google Calendar or similar), `chat` (Chat: Slack or
-   similar) and `documents` (Documents: Google Drive, Notion or similar).
+   "Email and calendar are a good start." Choices `gmail` (Gmail),
+   `google_calendar` (Google Calendar), `outlook` (Outlook: email and
+   calendar), `slack` (Slack), `whatsapp` (WhatsApp), `telegram` (Telegram),
+   `google_drive` (Google Drive) and `notion` (Notion).
 
 Show it in Chat with `request_user_input` and the form's Signoff reference. Its
 message, such as "A few quick questions to get you set up.", is the only text
-you write for the form: nothing before the call, and no reply after it. Then
+you write about the form: no other line about it, and no reply after it. Then
 wait for the answer.
 
 When the form is answered, read the decision with `signoffs_get`. Use each
@@ -77,6 +87,6 @@ Complete the step with output:
 - `edit`: the queue input ID of the edit and its outcome, or null when nothing changed
 - `tools`: the tools the owner chose, as written (an empty list when none)
 - `todo`: the owner's todo list as written, or null when they skipped it
-- `signoff`: the form's Signoff ID
+- `signoff`: the form's Signoff ID, or null when there was no form
 
 Then move to the next ready step without waiting to be asked.

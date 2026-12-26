@@ -132,12 +132,12 @@ const view = (claude = {}, codex = {}) => ({claude: client(claude), codex: clien
 const row = (provider, over, extra) => clients.rowState(provider, client(over), extra);
 const installed = {installed: true, version: '2.1.3', source: 'managed', install: {phase: 'ready', progress: 100, message: null}};
 
-test('nothing installed: the button is Download and the row says Qorqbot does it', () => {
+test('nothing installed: the button is Connect and the row says Qorqbot downloads it and opens sign-in', () => {
   const state = row('claude', {});
   assert.equal(state.key, 'download');
   assert.equal(state.pill, 'Not installed');
-  assert.deepEqual(state.actions.map(a => [a.id, a.label]), [['download', 'Download']]);
-  assert.match(state.detail, /Qorqbot downloads Claude Code for you\./);
+  assert.deepEqual(state.actions.map(a => [a.id, a.label]), [['download', 'Connect']]);
+  assert.equal(state.detail, 'Qorqbot downloads Claude Code, then opens its sign-in page.');
   assert.equal(row('codex', {}).name, 'Codex');
 });
 
@@ -280,7 +280,7 @@ test('a download is polled until it is installed, then reading stops', async () 
 test('pressing Download sends the action, marks the row busy meanwhile, then keeps reading while it downloads', async () => {
   const downloading = view({install: {phase: 'downloading', progress: 0}});
   const busy = [];
-  const h = harness([view({...installed})], {download: downloading});
+  const h = harness([view({...installed})], {download: downloading, connect: view({...installed, sign_in: {state: 'connecting'}})});
   const watched = clients.controller({read: async () => view(), act: async () => { busy.push({...watched.state.pending}); return downloading; },
     schedule: () => 1, cancel() {}});
   await watched.refresh();
@@ -292,6 +292,39 @@ test('pressing Download sends the action, marks the row busy meanwhile, then kee
   assert.deepEqual(h.sent, [['claude', 'download']]);
   assert.equal(await h.fire(), true);
   assert.equal(h.ctl.state.view.claude.installed, true);
+  assert.deepEqual(h.sent, [['claude', 'download'], ['claude', 'connect']]);
+});
+
+test('one press on a client that is not installed downloads it, then opens its sign-in once', async () => {
+  let current = view();
+  const acts = [];
+  const downloading = view({install: {phase: 'downloading', progress: 10, message: null}});
+  const ctl = clients.controller({view: current, read: async () => current, schedule: () => 1, cancel() {},
+    act: async (provider, action) => { acts.push(action); if (action === 'download') current = downloading; return current; }});
+  await ctl.refresh();
+  await ctl.run('claude', 'download');
+  assert.deepEqual(acts, ['download']);
+  current = view(installed);
+  await ctl.refresh({quiet: true}); await flush();
+  assert.deepEqual(acts, ['download', 'connect']);
+  await ctl.refresh({quiet: true}); await flush();
+  assert.deepEqual(acts, ['download', 'connect'], 'never a second time for one press');
+});
+
+test('a cancelled or failed download, and a client that arrives without a press, open no sign-in', async () => {
+  for (const end of ['cancel', 'error', 'none']) {
+    let current = view();
+    const acts = [];
+    const ctl = clients.controller({view: current, read: async () => current, schedule: () => 1, cancel() {},
+      act: async (provider, action) => { acts.push(action); return current; }});
+    await ctl.refresh();
+    if (end !== 'none') await ctl.run('claude', 'download');
+    if (end === 'cancel') await ctl.run('claude', 'cancel_download');
+    if (end === 'error') { current = view({install: {phase: 'error', progress: null, message: 'no network'}}); await ctl.refresh({quiet: true}); }
+    current = view(installed);
+    await ctl.refresh({quiet: true}); await flush();
+    assert.ok(!acts.includes('connect'), end);
+  }
 });
 
 test('a failed action is reported on its own row and the view is kept', async () => {
@@ -378,9 +411,9 @@ test('an owner copy that is too old shows the server message above Download, not
   assert.equal(state.key, 'download');
   assert.equal(state.detail, 'The Claude Code on this computer is too old to use.');
   assert.ok(!state.detail.includes('Qorqbot downloads'));
-  assert.deepEqual(state.actions.map(a => [a.id, a.label]), [['download', 'Download']]);
-  assert.match(row('claude', {install: {phase: 'not_downloaded', message: '  '}}).detail, /^Qorqbot downloads Claude Code for you/);
-  assert.match(row('claude', {install: {phase: 'not_downloaded', message: {}}}).detail, /^Qorqbot downloads Claude Code for you/);
+  assert.deepEqual(state.actions.map(a => [a.id, a.label]), [['download', 'Connect']]);
+  assert.match(row('claude', {install: {phase: 'not_downloaded', message: '  '}}).detail, /^Qorqbot downloads Claude Code, then/);
+  assert.match(row('claude', {install: {phase: 'not_downloaded', message: {}}}).detail, /^Qorqbot downloads Claude Code, then/);
 });
 
 test('signed in with an API key reads sensibly and never prints undefined or null', () => {
@@ -649,7 +682,7 @@ test('the screen blocks the page, keeps Continue off with its reason until Ready
   current = finished;
   await tick.fire();
   assert.equal(next.disabled, false);
-  assert.equal(hint.textContent, 'You are set. Continue to your workspace.');
+  assert.equal(hint.textContent, 'You are set. Opening your workspace…');
   assert.equal(later.hidden, true);
   assert.equal(doc.activeElement, next);
   assert.match(gate.querySelector('[data-ac-row="claude"] .ac-note').textContent, /from their next session on/);
@@ -676,6 +709,19 @@ test('Set up later resolves, remembers the choice for this session and restores 
   assert.equal(app.inert, false);
   assert.equal(visited['qorqbot:agent-setup-later'], '1');
   assert.equal(await clients.preflight({read: async () => { throw new Error('not asked again'); }}), null);
+});
+
+test('the screen moves on by itself once a client is Ready', async () => {
+  freshPage('app');
+  let current = view(installed);
+  const tick = clock();
+  const result = clients.preflight({read: async () => current, schedule: tick.schedule, cancel: tick.cancel, doneAfter: 20,
+    act: async () => (current = view(signedIn()))});
+  await flush();
+  click(gateEl().querySelector('[data-provider="claude"][data-ac-action="connect"]')); await flush();
+  assert.match(gateEl().querySelector('[data-ac-gate-hint]').textContent, /You are set/);
+  assert.equal(await result, current);
+  assert.equal(gateEl(), undefined);
 });
 
 test('the screen is also dismissed only once: a second press does not resolve again or restore twice', async () => {

@@ -24,13 +24,14 @@ test('a first walkthrough types the hello and done sends it, only while the owne
   assert.match(step('chat'), /typed: '“hi, help me get set up” is typed in below. Press done to send it/);
   const hello = tour.slice(tour.indexOf('if (step.hello) {'), tour.indexOf('async function showStep'));
   assert.match(hello, /!replay && !written/);
-  assert.match(hello, /entry\.speaker === 'user'/);
-  assert.match(hello, /item\.origin === 'owner'/);
+  assert.match(hello, /onboardingPlan\.hasWritten\(chat\)/);
+  assert.match(read('js/onboarding-plan.js'), /entry\.speaker === 'user'[^\n]*item\.origin === 'owner'/);
   assert.match(hello, /greet = assistant\.agent_id/);
   // Done sends it only when the box still holds the hello; anything the owner typed instead is left for them.
   assert.match(tour, /sendHello\(greet === assistant\.agent_id\)/);
   const send = tour.slice(tour.indexOf('async function sendHello'), tour.indexOf('// Esc:'));
-  assert.match(send, /\[HELLO, ''\]\.includes\(input\.value\.trim\(\)\)/);
+  assert.match(send, /compose\(HELLO, send\)/);
+  assert.match(send, /\[text, ''\]\.includes\(input\.value\.trim\(\)\)/);
   assert.match(send, /requestSubmit/);
   // Leaving the step forgets the pending hello.
   assert.match(tour, /const step = steps\[index\]; greet = null; unanswered = false;/);

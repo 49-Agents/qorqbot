@@ -25,6 +25,13 @@ test('the Focus step points at the feather that returns to the notes, and no Tod
   assert.match(tour, /\{id: 'focus'[^\n]*\n\s*body: '[^']*feather beside Browser/);
 });
 
+test('the first message carries the answers in a fixed order and leaves empty ones out', () => {
+  assert.equal(plan.firstMessage({name: ' Sam ', work: 'I run a bakery', tools: ['slack', 'gmail'], other: 'Trello', todo: '\n\n- a\n- b\n'}),
+    'Hi, help me get set up.\n\nName: Sam\nWhat I do: I run a bakery\nTools to connect: Gmail, Slack, Trello\nMy todo list:\n- a\n- b');
+  assert.equal(plan.firstMessage({tools: ['google-calendar']}), 'Hi, help me get set up.\n\nTools to connect: Google Calendar');
+  assert.equal(plan.firstMessage({name: '  ', tools: [], todo: '\n'}), 'Hi, help me get set up. I skipped the questions for now.');
+});
+
 // Key handling: a stand-in for the tour's DOM. An element is a name; `inside` lists the ones the highlighted area holds.
 function tour({step, inside = [], focusables = ['next', 'skip'], active = 'next'}) {
   const calls = {exits: 0, focused: []};
@@ -202,7 +209,7 @@ test('the last step offers Settings > Agents, steps aside, and comes back to the
   const aside = source.slice(source.indexOf('  async function openSettings()'), source.indexOf('  async function showStep(next)'));
   assert.match(aside, /dispose\(\);/, 'the tour is removed from the screen, so nothing of it blocks a click');
   assert.match(aside, /settingsShowSection\('agents'\)/);
-  assert.match(aside, /index = last; create\(\); await showStep\(last\)/, 'it comes back to the same, last step');
+  assert.match(aside, /index = last; create\(\); return showStep\(last\)/, 'it comes back to the same, last step');
   assert.match(aside, /state\.globalTab === 'settings'/, 'when Settings is left');
   assert.match(aside, /helloReadiness\(clients\)\.state !== 'ready'/, 'or when a client becomes ready');
   assert.match(source, /function create\(\) \{\s*stopWatching\(\);/, 'starting the tour any other way stops the watch');

@@ -577,7 +577,7 @@ test('cannot start: the owner is pointed to Settings (where Claude Code and Code
     assert.match(runtime.refusalText(code), /Claude Code or Codex/, code);
   }
   assert.match(runtime.refusalText('driver_unavailable'), /^Couldn’t start\. Check in Settings that Claude Code or Codex is connected, then send again\.$/);
-  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Download it under Settings > Agents, then send again\.$/);
+  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Connect it under Settings > Agents, then send again\.$/);
   assert.equal(runtime.refusalText('open_timeout'), 'Still starting. Try again in a moment.');
   assert.equal(runtime.refusalText('resume_failed'), 'Couldn’t continue the earlier conversation, so nothing was started.');
   assert.equal(runtime.refusalText('resume_unavailable'), 'The earlier conversation can’t be continued because its file is missing.');
@@ -806,7 +806,7 @@ test('the server\'s own sentence for a missing or signed-out client is shown as 
   assert.equal(runtime.refusalText('cli_not_signed_in', sentence), sentence);
   assert.equal(runtime.refusalText('cli_unavailable', '  ' + sentence + ' '), sentence);
   assert.match(runtime.refusalText('cli_not_signed_in'), /isn’t signed in yet\. Sign in under Settings > Agents/);
-  assert.match(runtime.refusalText('cli_unavailable', ''), /Download it under Settings > Agents/);
+  assert.match(runtime.refusalText('cli_unavailable', ''), /Connect it under Settings > Agents/);
   // only these codes carry a sentence written for the owner; any other code keeps the dashboard's own wording
   assert.equal(runtime.refusalText('open_busy', 'Something internal'), 'Several sessions are starting right now. Try again in a moment.');
   assert.equal(runtime.refusalText('cli_unavailable', 'x'.repeat(500)).includes('xxxx'), false);

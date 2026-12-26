@@ -1,6 +1,6 @@
 schema_version: 1
 id: get-set-up
-description: One short conversation in which Ordubashy asks the owner a few optional questions in one set-up form, records the basic facts, connects the tools the owner chose and offers voice input.
+description: One short conversation in which Ordubashy takes the owner's answers to a few optional questions (from their first message or one set-up form), records the basic facts, connects the tools the owner chose and offers voice input.
 arguments: []
 steps:
   - id: about-you

@@ -93,7 +93,8 @@ function chatSessionsPanelMount(composer, {agent, visible, onChange, workingTag,
     const {node, state} = startRow({id: watcher.id, title: 'Watcher', watcher: true}, {agent_id: watcher.id, role: {id: 'watcher'}}, tip, running);
     if (!running) {
       const next = sessionStartTime(watcher.next_run_at);
-      state.textContent = watcher.state === 'queued' ? 'starting soon' : watcher.state === 'off' ? 'off' : next ? `next ${next}` : 'waiting';
+      state.textContent = watcher.state === 'queued' ? 'starting soon' : watcher.state === 'no_client' ? 'waiting for Claude Code or Codex'
+        : watcher.state === 'off' ? 'off' : next ? `next ${next}` : 'waiting';
     }
     node.append(state);
     return node;

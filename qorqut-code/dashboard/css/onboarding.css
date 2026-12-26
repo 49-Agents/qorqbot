@@ -42,6 +42,32 @@
 .onboarding-mark { display:block; width:48px; height:48px; margin-bottom:25px; }
 .onboarding.is-welcome h2 { max-width:none; font-size:30px; margin-top:11px; margin-bottom:14px; }
 .onboarding-welcome-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:27px; }
+/* The first run's questions. */
+.onboarding.is-form .onboarding-card { width:540px; padding:26px 30px; }
+.onboarding.is-form h2 { margin:0 0 6px; font-size:26px; }
+.onboarding-form { display:flex; flex-direction:column; margin-top:14px; }
+.onboarding-form label[for] { margin:12px 0 6px; }
+.onboarding-form label[for], .onboarding-form legend { padding:0; font-size:13px; color:var(--fg); }
+.onboarding-form legend { margin-bottom:6px; }
+.onboarding-card .onboarding-help { margin:-3px 0 6px; font-size:12px; line-height:1.5; color:#909090; }
+.onboarding-form input[type=text], .onboarding-form textarea { box-sizing:border-box; width:100%; flex:none; padding:8px 11px; font:13px/1.5 var(--sans); color:var(--fg);
+  background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.14); border-radius:var(--r-sm); }
+.onboarding-form textarea { resize:none; }
+.onboarding-form :is(input[type=text], textarea):focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.onboarding-form fieldset { margin:12px 0 0; padding:0; border:0; min-width:0; }
+.onboarding-form legend + .onboarding-help { margin:0 0 7px; }
+.onboarding-tools { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+.onboarding-tool { position:relative; display:flex; align-items:center; gap:6px; min-height:32px; padding:0 13px; border:1px solid rgba(255,255,255,.12); border-radius:16px; cursor:pointer; }
+@media (pointer:coarse) { .onboarding-tool { min-height:40px; border-radius:20px; } }
+.onboarding-tool input { position:absolute; inset:0; margin:0; opacity:0; cursor:pointer; }
+.onboarding-tool b { font-size:12.5px; font-weight:500; color:#c0c0c0; }
+.onboarding-tool small { font-size:11.5px; color:#909090; }
+.onboarding-tool:has(input:checked) { background:rgba(255,255,255,.14); border-color:rgba(255,255,255,.55); }
+.onboarding-tool:has(input:checked) b { color:var(--fg); }
+.onboarding-tool:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+/* The buttons stay in sight while a low window scrolls the card. */
+.onboarding-form .onboarding-welcome-actions { position:sticky; bottom:-26px; margin:8px 0 -26px; padding:10px 0 26px; background:#171717; }
+.onboarding.is-form .onboarding-card:focus { outline:none; }
 @keyframes tour-pulse { 0% { opacity:.9; transform:scale(1); } 70%,100% { opacity:0; transform:scale(1.035); } }
 @keyframes tour-in { from { opacity:0; transform:translateY(5px); } to { opacity:1; transform:none; } }
 @media (max-width:600px) {
@@ -57,5 +83,10 @@
   .onboarding.is-welcome .onboarding-card { padding:24px; }
   .onboarding-mark { margin-bottom:16px; }
   .onboarding-welcome-actions { margin-top:18px; }
+}
+@media (max-width:600px) {
+  .onboarding.is-form .onboarding-card { width:100%; padding:20px; }
+  .onboarding-form .onboarding-welcome-actions { bottom:-20px; margin-bottom:-20px; padding-bottom:20px; }
+  .onboarding-form input[type=text], .onboarding-form textarea { font-size:16px; }
 }
 @media (prefers-reduced-motion:reduce) { .onboarding-card, .onboarding-shade, .onboarding-outline { animation:none; transition:none; } .onboarding-outline::after { animation:none; opacity:0; } }

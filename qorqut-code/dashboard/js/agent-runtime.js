@@ -91,7 +91,7 @@ const agentRuntime = (() => {
     terminal_changed: 'Not delivered. The session changed. Try again.',
     managed_command: 'This command isn’t available when Qorqbot runs the agent.',
     driver_unavailable: 'Couldn’t start. Check in Settings that Claude Code or Codex is connected, then send again.',
-    cli_unavailable: 'This agent’s client (Claude Code or Codex) isn’t installed yet. Download it under Settings > Agents, then send again.',
+    cli_unavailable: 'This agent’s client (Claude Code or Codex) isn’t installed yet. Connect it under Settings > Agents, then send again.',
     cli_not_signed_in: 'This agent’s client (Claude Code or Codex) isn’t signed in yet. Sign in under Settings > Agents, then send again.',
     resume_failed: 'Couldn’t continue the earlier conversation, so nothing was started.',
     resume_unavailable: 'The earlier conversation can’t be continued because its file is missing.',

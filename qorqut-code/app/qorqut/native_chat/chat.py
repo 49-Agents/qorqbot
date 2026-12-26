@@ -79,7 +79,7 @@ _TERMINAL_REFUSALS = {
 }
 # By the code of the manager's error, whose own message may carry paths.
 _OPEN_REFUSALS = {
-    **_own(cli_unavailable="The agent's client is not installed. Download it under Settings > Agents first",
+    **_own(cli_unavailable="The agent's client is not installed. Connect it under Settings > Agents first",
            cli_not_signed_in="The agent's client is not signed in. Sign in under Settings > Agents first",
            resume_failed="The earlier conversation could not be resumed, so no session was started",
            resume_unavailable="The earlier conversation can't be continued because its file is missing. "

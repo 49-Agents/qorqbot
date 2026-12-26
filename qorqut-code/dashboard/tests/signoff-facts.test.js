@@ -1,6 +1,7 @@
 'use strict';
 // node --test qorqut-code/dashboard/tests/signoff-facts.test.js
-// What a card shows beside the change: the facts the program read for the owner, with every time in the owner's zone.
+// What a card shows beside the change: the facts the program read for the owner, with every time in the owner's zone;
+// and which changed values it shows with what they were before.
 const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
 const read=file=>fs.readFileSync(path.join(__dirname,'../js',file),'utf8');
 const source=read('signoffs.js');
@@ -29,4 +30,14 @@ test('what was written before waits closed under its own recipient; everything e
 test('only a value that is wholly an instant is shown as a time',()=>{
   assert.match(context.instant('2026-12-01T15:00:00Z'),/10:00\sAM EST/);
   for(const value of ['2026-12-01','2026-12-01T15:00:00','See 2026-12-01T15:00:00Z',null,5])assert.equal(context.instant(value),'');
+});
+test('a group with no earlier value shows only the new values',()=>{
+  vm.runInContext(part('const SG_HIDDEN_KEY','function sgJobRows')
+    +part('// Queue jobs are listed','// null unless exactly one')+'\nthis.changes=sgChangesHtml;',context);
+  const change=(label,...fields)=>({kind:'structured',resource:{resource_id:'1',label},fields});
+  const html=context.changes({changes:[change('Profile',{path:'name',before:null,after:'Dana'},{path:'work',after:'Design'}),
+    change('Task',{path:'status',before:'open',after:'done'},{path:'due',before:null,after:'Friday'})]});
+  const [profile,task]=html.split('<section').slice(1);
+  assert.ok(profile.includes('Dana')&&!profile.includes('→')&&!profile.includes('None'));
+  assert.equal(task.split('→').length,3);
 });

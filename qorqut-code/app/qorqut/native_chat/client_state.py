@@ -9,7 +9,7 @@ PLACE = "Settings > Agents"
 
 _OWN_COPY = f"Download Qorqbot's own copy under {PLACE}"
 _REFUSALS = {
-    "not_installed": (CLI_UNAVAILABLE, "{} isn't installed yet", f"Download it under {PLACE}"),
+    "not_installed": (CLI_UNAVAILABLE, "{} isn't installed yet", f"Connect it under {PLACE}"),
     "downloading": (CLI_UNAVAILABLE, "{} is still downloading", f"Wait for the download to finish under {PLACE}"),
     "too_old": (CLI_UNAVAILABLE, "the {} on this computer is too old", _OWN_COPY),
     "no_version": (CLI_UNAVAILABLE, "the {} on this computer didn't report its version", _OWN_COPY),
@@ -63,4 +63,4 @@ def refusal(label, client, found: dict):
 def missing_text(label, client) -> str:
     """The launch did not find the client although the status said otherwise."""
     name = table.NAMES[client]
-    return f"{_who(label)} is set to use {name}, and {name} couldn't be found. Download it under {PLACE}, then send again."
+    return f"{_who(label)} is set to use {name}, and {name} couldn't be found. Connect it under {PLACE}, then send again."

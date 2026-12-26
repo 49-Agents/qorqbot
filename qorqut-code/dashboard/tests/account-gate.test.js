@@ -175,8 +175,10 @@ test('a dropped connection while signing in keeps the code, the use and the comp
         return url.endsWith('/verify') ? {signed_in: true} : {sent: true};
       };
     });
+    await page.addScriptTag({path: path.join(__dirname, '../js/onboarding-plan.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/account-gate.js')});
     await page.evaluate(() => { accountGate.boot().then(view => { window.done = view; }); });
+    assert.match(await page.locator('.account-gate .onboarding-private').innerText(), /Private by design/);
     await page.fill('input[name=email]', 'sam@example.com'); await page.click('button[type=submit]');
     await page.fill('input[name=code]', '123456'); await page.check('input[value=work]', {force: true});
     await page.fill('input[name=company]', 'Acme');

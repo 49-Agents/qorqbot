@@ -135,8 +135,14 @@ class RowTest(FixedCase):
             row = self.watcher_row()
             return row['state'], row['can_turn_on'], row['next_run_at'] is None
 
+        clients = patch('qorqut.account_state.clients_view', return_value={'claude': {'installed': True, 'signed_in': True}})
+        status = clients.start()
+        self.addCleanup(clients.stop)
         self.run_row('queued', '2026-11-22T00:00:00.000000Z')
         self.assertEqual(state(), ('queued', False, True))
+        status.return_value = {'claude': {'installed': True, 'signed_in': False}, 'codex': {'installed': False}}
+        self.assertEqual(state(), ('no_client', False, True))
+        status.return_value = {}                                       # a status that cannot be read says nothing
         self.desired('paused')
         self.assertEqual(state(), ('queued', False, True))
         self.desired('stopped')                                        # a queued run does not start
